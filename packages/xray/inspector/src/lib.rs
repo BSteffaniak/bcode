@@ -36,6 +36,65 @@ impl From<std::io::Error> for InspectorError {
     }
 }
 
+/// What the person should know about a started inspector. The inspector never writes to the
+/// terminal itself; whoever launched it shows these.
+///
+/// [`Display`](std::fmt::Display) is the text for a terminal. There is no `Debug`, so that a
+/// pairing code does not reach diagnostics.
+#[derive(Clone, PartialEq, Eq)]
+pub enum InspectorNotice {
+    /// The inspector shows synthetic data.
+    Demo,
+    /// Where the inspector is.
+    Address {
+        /// The browser address, without any pairing ticket.
+        url: String,
+    },
+    /// Other machines can reach the inspector, unencrypted.
+    NetworkAccessible,
+    /// The code to enter in the inspector.
+    PairingCode {
+        /// The single-use code; a secret.
+        code: String,
+    },
+    /// The launcher runs in an SSH session, so the port must be forwarded and no browser was
+    /// opened.
+    ForwardPort {
+        /// The port to forward.
+        port: u16,
+    },
+    /// The browser did not open; the person must open the address.
+    BrowserNotOpened,
+}
+
+impl std::fmt::Display for InspectorNotice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Demo => formatter.write_str(
+                "SYNTHETIC X-ray demo. No session is opened and no model/provider request is made.",
+            ),
+            Self::Address { url } => write!(formatter, "X-ray inspector: {url}"),
+            Self::NetworkAccessible => formatter.write_str(
+                "WARNING: network-accessible inspector over unencrypted HTTP. Without \
+                 --require-pairing, anyone who can reach this port can observe this session.",
+            ),
+            Self::PairingCode { code } => write!(
+                formatter,
+                "Enter this one-time pairing code in the inspector (expires in 45 seconds): {code}"
+            ),
+            Self::ForwardPort { port } => write!(
+                formatter,
+                "SSH: forward this single port, preserving the local port: \
+                 ssh -L {port}:127.0.0.1:{port} <your-ssh-destination>, then open the address \
+                 locally"
+            ),
+            Self::BrowserNotOpened => {
+                formatter.write_str("Browser could not be opened; open the address manually.")
+            }
+        }
+    }
+}
+
 /// Browser access policy for the inspector.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PairingMode {
@@ -97,8 +156,15 @@ impl Default for LaunchOptions {
 pub struct InspectorHandle {
     shutdown: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<Result<(), InspectorError>>>,
+    notices: Vec<InspectorNotice>,
 }
 impl InspectorHandle {
+    /// What to show the person: the address, any pairing code, and warnings, in that order of
+    /// use.
+    #[must_use]
+    pub fn notices(&self) -> &[InspectorNotice] {
+        &self.notices
+    }
     /// Stop observation and await owned resource cleanup.
     /// # Errors
     /// Returns failure when the host fails, when host settlement or endpoint revocation cannot
@@ -139,8 +205,8 @@ impl Drop for InspectorHandle {
 
 /// Launch using the caller's exact public client; never select an alternate daemon.
 ///
-/// The inspector URL and any pairing code are printed to standard error; the handle exposes
-/// neither.
+/// The inspector URL and any pairing code are in [`InspectorHandle::notices`] for the caller to
+/// show; nothing is printed.
 /// # Errors
 /// Returns invalid options, rejected authorization, unavailable assets, or host setup failure.
 pub async fn start(
@@ -152,7 +218,7 @@ pub async fn start(
 }
 /// Launch explicitly synthetic in-memory evidence with no daemon or provider access.
 ///
-/// Prints to standard error like [`start`].
+/// Reports notices like [`start`].
 /// # Errors
 /// Returns invalid options or unavailable local assets/hosting.
 pub async fn start_demo(options: LaunchOptions) -> Result<InspectorHandle, InspectorError> {
@@ -191,11 +257,13 @@ async fn launch(
     let mut handle = InspectorHandle {
         shutdown,
         task: Some(task),
+        notices: Vec::new(),
     };
-    if started.await.is_err() {
+    let Ok(notices) = started.await else {
         handle.wait_task().await?;
         return Err(InspectorError::Local);
-    }
+    };
+    handle.notices = notices;
     Ok(handle)
 }
 #[cfg(test)]
@@ -208,9 +276,39 @@ mod tests {
         let mut handle = InspectorHandle {
             shutdown,
             task: Some(tokio::spawn(async { Ok(()) })),
+            notices: Vec::new(),
         };
         handle.settled().await.unwrap();
         assert!(matches!(handle.settled().await, Err(InspectorError::Local)));
+    }
+
+    #[tokio::test]
+    async fn a_started_inspector_reports_its_address_code_and_warnings_to_the_caller() {
+        let assets = tempfile::tempdir().unwrap();
+        std::fs::write(assets.path().join("index.html"), "<html></html>").unwrap();
+        let handle = start_demo(LaunchOptions {
+            asset_dir: Some(assets.path().canonicalize().unwrap()),
+            no_open: true,
+            local_browser: true,
+            host: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            advertise_host: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+            pairing: PairingMode::Required,
+            ..LaunchOptions::default()
+        })
+        .await
+        .unwrap();
+        let [
+            InspectorNotice::Demo,
+            InspectorNotice::Address { url },
+            InspectorNotice::NetworkAccessible,
+            InspectorNotice::PairingCode { code },
+        ] = handle.notices()
+        else {
+            panic!("unexpected notices");
+        };
+        assert!(url.starts_with("http://127.0.0.1:") && url.ends_with('/'));
+        assert!(!url.contains(code.as_str()));
+        handle.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -225,6 +323,7 @@ mod tests {
                     .map_err(|_| InspectorError::Local)?;
                 Ok(())
             })),
+            notices: Vec::new(),
         };
         handle.stop().await.unwrap();
     }

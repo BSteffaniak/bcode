@@ -1722,7 +1722,7 @@ pub enum TuiEffectResult {
     /// Secret-safe result of a shallow observation launch.
     XrayOpened {
         session_id: SessionId,
-        message: &'static str,
+        message: String,
     },
     /// Targeted recovery action and fresh bounded status.
     QueueRecovery {
@@ -2433,7 +2433,7 @@ impl TuiEffect {
             },
             Self::OpenXray { request } => TuiEffectResult::XrayOpened {
                 session_id: request.session_id,
-                message: "X-ray requires existing application access",
+                message: "X-ray requires existing application access".to_owned(),
             },
             Self::QueueRecovery {
                 session_id,
