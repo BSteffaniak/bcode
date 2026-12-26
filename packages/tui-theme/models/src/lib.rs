@@ -51,7 +51,7 @@ pub const BACKGROUND_TINT_MAX: f64 = 2.0;
 /// Step of the interactive vibrance, richness and background-tint sliders.
 pub const COLOR_ADJUSTMENT_STEP: f64 = 0.05;
 
-/// Why a contrast value was rejected.
+/// Why a contrast or color value was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContrastValueError(String);
 
@@ -263,8 +263,8 @@ bounded_setting! {
     /// lightness and hue.
     /// `0.0` keeps the theme's exact colors. With relative chroma `r = C / Cmax(L, H)`, a
     /// positive vibrance `v` gives `r + (1 − r) × v` and a negative one `r × (1 + v)`;
-    /// lightness and hue stay. `1.0` reaches the gamut edge, `-1.0` grey. Always finite and
-    /// within [`VIBRANCE_MIN`]..=[`VIBRANCE_MAX`].
+    /// lightness and hue stay. `1.0` reaches the gamut edge, `-1.0` grey; tinted fills receive
+    /// only half of `v`. Always finite and within [`VIBRANCE_MIN`]..=[`VIBRANCE_MAX`].
     Vibrance, key = "vibrance", exact = 0.0, min = VIBRANCE_MIN, max = VIBRANCE_MAX,
     step = COLOR_ADJUSTMENT_STEP
 }
@@ -292,8 +292,9 @@ bounded_setting! {
     max = BACKGROUND_TINT_MAX, step = COLOR_ADJUSTMENT_STEP
 }
 
-/// An optional floor on the WCAG contrast ratio of every adjusted color against its
-/// background. Written as a number from 1 to 21, or `"off"`.
+/// An optional floor on the WCAG contrast ratio of the text, syntax and ANSI colors that
+/// contrast adjusts, each against its background; fills and ANSI black and white are exempt.
+/// Written as a number from 1 to 21, or `"off"`.
 ///
 /// When set, a color still below the floor after the [`ContrastFactor`] changes lightness by
 /// the minimum needed to reach it; colors already at or above it stay as they are.
@@ -413,8 +414,9 @@ pub struct ContrastParts {
     /// Syntax colors (`syntax.*` and `markdown.code.*`) against the code background.
     #[serde(default = "on")]
     pub syntax: bool,
-    /// Fills (surfaces, selection, line highlight, diff rows, state surfaces), pushed away from
-    /// the canvas; text on them is then measured against the changed fill.
+    /// Fills (surfaces, selection, line highlight, diff rows, state surfaces), moved away from
+    /// (factor above 1) or toward (below 1) the canvas; text on them is then measured against
+    /// the changed fill.
     #[serde(default = "on")]
     pub fills: bool,
     /// The theme's ANSI palette for terminal output, against the terminal background.
