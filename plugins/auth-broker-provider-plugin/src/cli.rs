@@ -143,7 +143,7 @@ enum Machines {
     Remove { name: String },
 }
 
-/// Compatibility registration for callers not yet using portable declarations.
+/// The whole `auth-broker` command, whose grammar also serves [`invoke_structured`].
 #[must_use]
 pub fn registration() -> StaticCliRegistration {
     StaticCliRegistration {
