@@ -3,6 +3,9 @@ use std::collections::BTreeMap;
 
 /// Prepare namespace-specific login handoff data without launching or reading credentials.
 ///
+/// Of `options.environment`, the plan keeps only basic, proxy and certificate variables;
+/// sign-in and other variables are dropped without an error.
+///
 /// # Errors
 /// Returns [`HarnessFailure::InvalidRequest`] for an invalid instance, or an environment value
 /// that is oversized or contains NUL. Returns [`HarnessFailure::Policy`] for another plugin or
