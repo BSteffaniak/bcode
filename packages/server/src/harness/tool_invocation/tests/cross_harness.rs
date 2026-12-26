@@ -486,6 +486,106 @@ async fn single_hop_auto_approval_matches_claude_and_antigravity_manifests_only_
     );
 }
 
+/// The effective configuration of a `build` agent that denies rebases, with a layer over it that
+/// allows everything and one that denies merges.
+fn layered_command_config() -> bcode_config::BcodeConfig {
+    toml::from_str(
+        r#"
+[agent.build.tools]
+"shell.run" = true
+
+[agent.build.permission.command_patterns]
+"git <options>* rebase ..." = "deny"
+
+[agent.build.permission.command_policy]
+version = 1
+
+[[agent.build.permission.command_policy.layers]]
+command = { "*" = "allow" }
+
+[[agent.build.permission.command_policy.layers]]
+command_patterns = { "git <options>* merge ..." = "deny" }
+"#,
+    )
+    .expect("layered command configuration")
+}
+
+/// Whether the host approves Claude Code's `Bash` approval for `command`, and why not.
+async fn decide_bash(
+    state: &Arc<ServerState>,
+    session: SessionId,
+    command: &str,
+) -> (bool, Option<String>) {
+    let observations = [HarnessObservation {
+        observation_id: "obs-bash".into(),
+        session_id: session.to_string(),
+        generation: 1,
+        native_correlations: Vec::new(),
+        completeness: HarnessCompleteness::Complete,
+        kind: HarnessObservationKind::Interaction {
+            interaction: HarnessInteraction {
+                request_id: "req-bash".into(),
+                session_id: session.to_string(),
+                generation: 1,
+                kind: HarnessInteractionKind::Approval,
+                prompt: "Allow Bash?".into(),
+                scope: String::new(),
+                choices: Vec::new(),
+                tool_name: Some("Bash".into()),
+                input_preview: Some(serde_json::json!({ "command": command }).to_string()),
+            },
+        },
+    }];
+    let mut decisions = decide_page(state, session, CLAUDE_PLUGIN_ID, &observations, &[]).await;
+    assert_eq!(decisions.len(), 1, "{command}: {decisions:?}");
+    let decision = decisions.remove(0);
+    assert_eq!(decision.decided_by, HostApprovalAuthority::AgentPolicy);
+    (decision.approved, decision.reason)
+}
+
+#[tokio::test]
+async fn native_bash_approvals_follow_command_layers_behind_an_assignment() {
+    for stored in [false, true] {
+        let root = tempfile::tempdir().expect("tempdir");
+        let sessions =
+            bcode_session::SessionManager::persistent(root.path()).expect("session manager");
+        let session = sessions
+            .create_session(None, root.path().to_path_buf())
+            .await
+            .expect("create session")
+            .id;
+        let mut state = bundled_cross_harness_server(sessions, &[]);
+        if stored {
+            state
+                .session_configs
+                .lock()
+                .await
+                .insert(session, layered_command_config());
+        } else {
+            Arc::get_mut(&mut state)
+                .expect("unique server state during setup")
+                .startup_config = layered_command_config();
+        }
+        for command in [
+            "git rebase --continue",
+            "GIT_EDITOR=true git rebase --continue",
+            "git rebase origin/master; GIT_EDITOR=true git rebase --continue",
+        ] {
+            assert_eq!(
+                decide_bash(&state, session, command).await,
+                (true, None),
+                "{command}, stored: {stored}"
+            );
+        }
+        let (approved, reason) =
+            decide_bash(&state, session, "GIT_EDITOR=true git merge topic").await;
+        assert!(!approved, "stored: {stored}");
+        let reason = reason.expect("a denial says why");
+        assert!(reason.contains("command policy layer 2"), "{reason}");
+        drop(state);
+    }
+}
+
 #[tokio::test]
 async fn disabling_one_harness_plugin_preserves_tool_bridging_on_other_harnesses() {
     for disabled_plugin in ALL_HARNESS_PLUGIN_IDS {
