@@ -8,6 +8,7 @@ use bcode_harness_models::{
     HarnessPrepareCandidateResponse, HarnessPrepareCandidateResponseKind,
 };
 use bcode_harness_models::{HarnessInstanceSelection, HarnessNativeSetup as NativeSetup};
+use std::collections::BTreeSet;
 
 /// Result of one setup journey.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +76,8 @@ fn unavailable(reason: &'static str) -> CliError {
 }
 
 /// Discover native-owned installation/account observations, not provider credentials.
-async fn candidates() -> Result<(Vec<HarnessInstallationCandidate>, bool), CliError> {
+/// Also returns the plugins that could not look everywhere.
+async fn candidates() -> Result<(Vec<HarnessInstallationCandidate>, BTreeSet<String>), CliError> {
     let observed = bcode_client::ManagedSessionClient::default_endpoint()
         .discover_candidates(
             bcode_plugin_sdk::managed_session::ManagedCandidatesRequest {
@@ -84,7 +86,7 @@ async fn candidates() -> Result<(Vec<HarnessInstallationCandidate>, bool), CliEr
         )
         .await?;
     let mut candidates = Vec::new();
-    let mut complete = true;
+    let mut incomplete = BTreeSet::new();
     for plugin in observed.plugins {
         match plugin.kind {
             bcode_harness_models::HarnessCandidatesResponseKind::Candidates {
@@ -92,12 +94,16 @@ async fn candidates() -> Result<(Vec<HarnessInstallationCandidate>, bool), CliEr
                 complete: covered,
             } => {
                 candidates.extend(found);
-                complete &= covered;
+                if !covered {
+                    incomplete.insert(plugin.plugin_id);
+                }
             }
-            bcode_harness_models::HarnessCandidatesResponseKind::Failure { .. } => complete = false,
+            bcode_harness_models::HarnessCandidatesResponseKind::Failure { .. } => {
+                incomplete.insert(plugin.plugin_id);
+            }
         }
     }
-    Ok((candidates, complete))
+    Ok((candidates, incomplete))
 }
 
 /// One explicit setup journey; closing never falls through to a provider connection.
@@ -108,7 +114,7 @@ pub async fn run(
     if no_discovery {
         return Ok(NativeSetupOutcome::Unchanged);
     }
-    let Some((observed, complete)) =
+    let Some((observed, incomplete)) =
         Box::pin(shell.wait("Inspecting native installations", async {
             candidates().await
         }))
@@ -169,7 +175,7 @@ pub async fn run(
     });
     let outcome = crate::run_backend_selection_in_shell(shell, crate::QuickOnboardingInput {
         choices,
-        recovery: Some(format!("{} Each tool keeps its own sign-in; nothing is installed or changed until you confirm.", if complete { "Found these coding agents on this machine." } else { "Found these coding agents; some locations could not be checked." })),
+        recovery: Some(format!("{} Each tool keeps its own sign-in; nothing is installed or changed until you confirm.", if incomplete.is_empty() { "Found these coding agents on this machine." } else { "Found these coding agents; some locations could not be checked." })),
     }).await?;
     match outcome {
         crate::QuickOnboardingOutcome::Selected(index) if index < provider_index => {
@@ -475,11 +481,11 @@ pub async fn harness_instance(
     if let Some(instance) = only(name, of_the_tool, |instance| instance.instance_id.clone())? {
         return Ok(instance);
     }
-    let (found, complete) = candidates().await?;
+    let (found, incomplete) = candidates().await?;
     let known = found
         .iter()
         .map(|candidate| candidate.plugin_id.clone())
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     let mut installed = found
         .into_iter()
         .filter(|candidate| names_harness(name, &candidate.plugin_id))
@@ -493,11 +499,15 @@ pub async fn harness_instance(
         } else {
             known
         };
+        // Whether another tool answered does not matter.
+        let unsure = incomplete
+            .iter()
+            .any(|plugin_id| names_harness(name, plugin_id));
         return Err(CliError::Io(std::io::Error::new(
-            if complete {
-                std::io::ErrorKind::NotFound
-            } else {
+            if unsure {
                 std::io::ErrorKind::TimedOut
+            } else {
+                std::io::ErrorKind::NotFound
             },
             format!("there is no harness \"{name}\" on this computer (installed: {known})"),
         )));

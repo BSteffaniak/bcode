@@ -121,6 +121,8 @@ fn may_work_later(error: &CliError) -> bool {
                 ClientError::RequestTimeout { .. }
                 | ClientError::ConnectTimeout { .. }
                 | ClientError::DaemonStartupTimeout { .. } => true,
+                // It ended at once, and would do so again.
+                ClientError::DaemonStart(_) => false,
                 ClientError::Server { code, .. } => matches!(
                     code.as_str(),
                     "managed_session_deadline"
@@ -150,11 +152,16 @@ where
     F: Future<Output = Result<T, CliError>> + Send,
 {
     let end = tokio::time::Instant::now() + patience;
+    let mut said = String::new();
     loop {
         // The futures of a session's start are large.
         match Box::pin(attempt()).await {
             Err(error) if may_work_later(&error) && tokio::time::Instant::now() + PAUSE < end => {
-                eprintln!("not ready yet, trying again: {error}");
+                let reason = error.to_string();
+                if reason != said {
+                    eprintln!("not ready yet, trying again: {reason}");
+                    said = reason;
+                }
                 tokio::time::sleep(PAUSE).await;
             }
             result => return result,
