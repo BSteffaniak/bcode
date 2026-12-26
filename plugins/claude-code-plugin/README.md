@@ -1,7 +1,9 @@
 # Claude Code managed harness
 
-`ClaudeCodePlugin` is a native Rust plugin (`cdylib` and statically usable `rlib`).
-Its manifest declares `harness/v1` and the optional host-tool queue service
+`ClaudeCodePlugin` is a native Rust plugin (an `rlib` for static bundling; the packager builds
+the dynamic library).
+Its manifest declares `harness/v1`, `harness-candidates/v1`, `harness-models/v1`,
+`harness-terminal-auth/v1`, `harness-recovery/v1` and the optional host-tool queue service
 `harness-tool-queue/v1` with `[managed_tools]` metadata (`bridge_tool_prefix =
 "mcp__bcode-tools__"` and `covered_tools` for Claude Code's native filesystem, shell, web, and
 question tools). It never registers a model provider or executes an observed native tool through
@@ -11,10 +13,11 @@ host-admitted `harness-tool-queue/v1` completions.
 
 ## Integration
 
-The coordinator must register workspace membership/dependencies for
-`bcode_claude_code_plugin`, `bcode_claude_code`, and `bcode_harness_models`, and add
-the plugin to the bundled inventory. Other dependencies are existing workspace
-`bcode_plugin_sdk`, `bcode_provider_auth_models`, `serde`, `serde_json`, and `tokio`.
+`bcode_claude_code_plugin`, `bcode_claude_code`, and `bcode_harness_models` are workspace
+members, and the plugin is in the bundled inventory (feature
+`static-bundled-claude-code-plugin`). Other dependencies are workspace
+`bcode_model_provider_runtime`, `bcode_plugin_sdk`, `bcode_provider_auth_models`,
+`bmux_plugin_sdk`, `serde`, `serde_json`, `tokio`, and `tracing`.
 Entry type: `bcode_claude_code_plugin::ClaudeCodePlugin`, exposed through the shared
 `plugin_definition()`. Dynamic packaging uses BMUX's shared packager around that same
 definition; the implementation exports no ABI symbols.
@@ -47,6 +50,10 @@ Resolved plugin configuration is a typed `instances` map. Each instance has:
 * `setting_sources`: absent preserves native settings inheritance; a list selects
   explicit native sources (an empty list excludes optional sources). Managed
   policy is never bypassed.
+* `billing`: defaults to `route = "native"`, which also accepts `environment = false` to leave
+  the sign-in variables out for this instance. `route = "api_key"` (with `provider_id`,
+  `profile`, `credential_namespace`) uses a key Bcode keeps; see
+  [Explicit Claude API-key custody](../../docs/managed-external-sessions.md#explicit-claude-api-key-custody).
 
 Claude Code signs in the way it does in a terminal. With `billing.route = "native"`, the
 default, it uses its own login, its settings, or the daemon's sign-in variables, in
@@ -128,9 +135,9 @@ interrupts and tool-queue drains are never queued behind it.
 * Public `native_login_handoff_data(instance, options)` returns a versioned,
   namespace-bound direct-execution plan (`HarnessLoginPlan`). The plugin serves it
   through `harness-terminal-auth/v1`, operation `prepare_login`, without starting a
-  runtime or process. Lane 11 must route this plan to a user-authorized
-  client terminal, verify exact version, clear ambient environment and use the
-  plan's complete allowlisted environment, then reinspect native status.
+  runtime or process. The client runs this plan on a user-authorized
+  terminal: it verifies the expected version, clears the ambient environment, uses the
+  plan's complete allowlisted environment, then has native status reinspected.
   The shared `NativeHandoff` interaction still carries only a request ID; this
   extension supplies the concrete execution data. Never run it on daemon stdio.
   Native-auth provider contribution/registry routing remains coordinator-owned.
@@ -191,8 +198,7 @@ completion still requires independently verified assignment-correlated
 terminal and background-settlement evidence. No artificial identity prompt,
 UUID-as-turn-ID substitution or automatic resend fills that gap.
 
-The service boundary is `bcode.harness/v2`; old v1 plugins are not admitted as
-compatible v2 producers. See the session persistence architecture for durable
+The service boundary is `harness/v1`; older plugins are not admitted. See the session persistence architecture for durable
 schema/writer migration.
 
 ## Native login evidence and client-terminal integration
@@ -226,9 +232,8 @@ API prerequisite is unsatisfiable with the currently supported CLI. A generic
 typed host-reservation/client-owned execution contract is required instead;
 this plugin cannot relax admission or silently substitute that contract.
 
-Behavioral tests are written in `src/tests.rs` and `src/capabilities.rs`. They have
-not been compiled or executed. Runtime/package/plugin/architecture validation and
-end-to-end acceptance remain pending.
+Behavioral tests are in `src/`. The opt-in native CLI acceptance test is described in
+[managed external sessions](../../docs/managed-external-sessions.md#opt-in-native-cli-acceptance).
 
 ## Native parity
 
@@ -268,7 +273,7 @@ tools, and nothing here authorizes a native action.
   so streaming does not force one canonical commit per coalesced window. Under pressure a segment's updates are dropped and later appends
   for that segment are suppressed instead of leaving an offset hole; durable text stays
   authoritative. Subagent streams, signatures and tool-input deltas are not presented. A
-  waiting `observe` returns when live text is pending, after a 40 ms coalescing window.
+  waiting `observe` returns when live text is pending, after a 10 ms coalescing window.
 * **Approvals.** `can_use_tool` approvals carry `tool_name` and a pretty-printed,
   8 KiB-bounded `input_preview`. Questions keep their shape and no tool metadata.
   `AskUserQuestion` with `multiSelect` (and multi-question forms) stay fail-closed: the
