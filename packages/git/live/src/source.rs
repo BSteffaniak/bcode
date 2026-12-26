@@ -352,6 +352,16 @@ fn wants_git_dir(relative: &Path) -> bool {
         .any(|skipped| relative.starts_with(skipped))
 }
 
+/// Whether an event of `kind` names something that was removed or moved away.
+const fn names_departed(kind: notify::EventKind) -> bool {
+    use notify::event::{ModifyKind, RenameMode};
+    matches!(
+        kind,
+        notify::EventKind::Remove(_)
+            | notify::EventKind::Modify(ModifyKind::Name(RenameMode::From))
+    )
+}
+
 enum Command {
     Watch(WatchTarget, mpsc::Sender<Result<(), SourceError>>),
     Unwatch(PathBuf),
@@ -632,26 +642,38 @@ impl Pruner {
         // Opening, reading or listing is no change. inotify reports all of them, and acting
         // on them feeds back on itself: walking directories and loading ignore files (ours,
         // or git's own reads) read them again.
-        let paths = match &result {
+        let (paths, left) = match &result {
             Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => return,
-            Ok(event) => event.paths.clone(),
-            Err(_) => Vec::new(),
+            Ok(event) => (event.paths.clone(), names_departed(event.kind)),
+            Err(_) => (Vec::new(), false),
         };
         forward(result, &self.sink, &self.counters);
         for path in paths {
+            // A directory's watch goes with it, also when another of the same name has
+            // already taken its place: that one needs a watch of its own.
+            if left {
+                self.departed(&path);
+            }
             if path.file_name().is_some_and(|name| name == ".gitignore") {
                 self.ignore_changed(&path);
             } else if path.is_dir() {
                 self.directory_appeared(&path);
-            } else if self.watched.contains(&path) {
-                let gone: Vec<PathBuf> = self
-                    .watched
-                    .iter()
-                    .filter(|watched| watched.starts_with(&path))
-                    .cloned()
-                    .collect();
-                self.remove_watches(&gone);
+            } else {
+                self.departed(&path);
             }
+        }
+    }
+
+    /// `path` is gone: forget the watches of the directories that were there, if any.
+    fn departed(&mut self, path: &Path) {
+        if self.watched.contains(path) {
+            let gone: Vec<PathBuf> = self
+                .watched
+                .iter()
+                .filter(|watched| watched.starts_with(path))
+                .cloned()
+                .collect();
+            self.remove_watches(&gone);
         }
     }
 
