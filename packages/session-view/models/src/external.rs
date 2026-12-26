@@ -200,10 +200,6 @@ pub enum ManagedModelSource {
     Reported,
 }
 
-/// Native model of a managed external conversation, derived from canonical harness evidence.
-///
-/// This is display state only. It is independent of the Bcode model selection, which a managed
-/// conversation never executes with.
 /// Native requests Bcode denied since the conversation's last message, which the next message
 /// tells the native agent about (some native protocols carry no reason with a denial).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +222,10 @@ pub struct NativeDenialView {
     pub text: String,
 }
 
+/// Native model of a managed external conversation, derived from canonical harness evidence.
+///
+/// This is display state only. It is independent of the Bcode model selection, which a managed
+/// conversation never executes with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedModelView {
     /// Native model identity as the harness reported or acknowledged it.

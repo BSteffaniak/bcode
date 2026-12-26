@@ -1068,7 +1068,8 @@ pub fn clone_snapshot_bounded(
 
 /// Account for every retained lifecycle field, including spare collection and string capacity.
 /// # Errors
-/// Rejects values exceeding the observation retention budget.
+/// Rejects values exceeding the observation retention budget, or failing
+/// [`ExecutionLifecycleView::is_bounded`](crate::execution::ExecutionLifecycleView::is_bounded).
 pub fn inspect_execution_lifecycle(
     value: &crate::execution::ExecutionLifecycleView,
     limits: ObservationRetentionLimits,
@@ -1122,7 +1123,10 @@ pub fn inspect_execution_lifecycle(
     Ok(walker.usage)
 }
 
-/// Inspect the complete retained semantic snapshot without serializing or cloning it.
+/// Inspect the retained semantic snapshot without serializing or cloning it.
+///
+/// Page resources are not included (see [`inspect_page_resources`]), nor are the descriptions of
+/// pending external interaction choices.
 /// # Errors
 /// Returns an error on an owning nested rejection, structural limit, or overflow.
 pub fn inspect_snapshot(

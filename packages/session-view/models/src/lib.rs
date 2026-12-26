@@ -572,13 +572,18 @@ impl SessionViewSnapshot {
     ///
     /// Full snapshot resets remain the correctness fallback: when `patch.reset` is present, the
     /// entire snapshot is replaced after base-revision validation. Otherwise, transcript operations
-    /// are applied and collection fields in the patch are upserted.
+    /// are applied, `removed_contributions` are removed, keyed collections and permissions are
+    /// upserted, and the other replacements the patch carries are applied. Interaction updates
+    /// never overwrite an already resolved interaction.
     ///
     /// # Errors
     ///
     /// Returns an error when the snapshot, patch, or reset snapshot uses an unsupported schema
-    /// version; when the snapshot or transcript revision does not match the patch base; or when a
-    /// transcript operation references a missing or duplicate item.
+    /// version; when the snapshot or transcript revision does not match the patch base; when a
+    /// reset snapshot or transcript document does not carry the patch's target revision; or when a
+    /// transcript operation references a missing or duplicate item, or does not advance the
+    /// revision of the item it replaces or removes. A failing transcript operation does not undo
+    /// the transcript operations applied before it.
     pub fn apply_patch(
         &mut self,
         patch: &SessionViewPatch,
@@ -653,7 +658,7 @@ impl SessionViewSnapshot {
     }
 }
 
-/// Incremental renderer-neutral session view update prepared for future patch streaming.
+/// Incremental renderer-neutral session view update.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionViewPatch {
     /// Patch schema version.
@@ -756,9 +761,16 @@ impl SessionViewPatch {
 
     /// Build a correctness-preserving patch between two snapshots.
     ///
-    /// Transcript item operations remain incremental when collection changes are additive or
-    /// replace existing keyed entries. Changes that require deletion, reordering, or replacement of
-    /// non-keyed collections fall back to a complete snapshot reset.
+    /// Transcript changes use [`Self::transcript_between`]. Additions and replacements of keyed
+    /// entries, removal of contributions, and changes to runtime work or runtime state are carried
+    /// incrementally. A complete snapshot reset is used when the execution lifecycle, schema
+    /// version, session, title, working directory, permissions, active skills, composer, thinking
+    /// state, interactions, pending external interactions or session summary differ, or when an
+    /// active exchange, active invocation, tool or plugin status entry was removed.
+    ///
+    /// Differences only in the connection status, catalog status, notice, text streams, native
+    /// context compaction count, native connection end or page resources are neither carried nor
+    /// cause a reset.
     #[must_use]
     pub fn between_snapshots(base: &SessionViewSnapshot, next: &SessionViewSnapshot) -> Self {
         let mut patch = Self::transcript_between(
@@ -830,13 +842,13 @@ pub enum TranscriptViewPatchError {
         /// Missing item identifier.
         id: TranscriptViewItemId,
     },
-    /// A replace operation did not advance the existing item revision.
+    /// A replace or remove operation did not advance the existing item revision.
     NonMonotonicItemRevision {
-        /// Item whose replacement revision was stale or unchanged.
+        /// Item whose replacement or removal revision was stale or unchanged.
         id: TranscriptViewItemId,
         /// Existing accepted item revision.
         current: ViewRevision,
-        /// Revision carried by the replacement.
+        /// Revision carried by the replacement or removal.
         replacement: ViewRevision,
     },
     /// An append operation attempted to add an item that is already present.
@@ -895,7 +907,11 @@ impl TranscriptViewDocument {
     ///
     /// * the document revision does not match `patch.base_revision`
     /// * a replace or remove operation targets a missing item
+    /// * a replace or remove operation does not advance the item revision
     /// * an append operation would duplicate an existing item id
+    /// * a reset document does not carry `patch.revision`
+    ///
+    /// Operations applied before a failing one are not undone.
     pub fn apply_patch(
         &mut self,
         patch: &SessionViewPatch,
@@ -1227,7 +1243,8 @@ pub struct TranscriptViewItem {
     pub id: TranscriptViewItemId,
     /// Item revision.
     pub revision: ViewRevision,
-    /// Source event sequence that first produced this item, when known.
+    /// Source event sequence of this item, when known. A later durable event that updates the
+    /// item can replace it.
     pub sequence: Option<u64>,
     /// Source event timestamp in Unix milliseconds, when known.
     pub timestamp_ms: Option<u64>,
@@ -1541,14 +1558,22 @@ pub struct ToolRequestDraftView {
 /// Renderer-neutral current plugin presentation attached to a tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPresentationView {
+    /// Plugin, direct tool, or adapter that owns the payload schema.
     pub producer_id: String,
+    /// Invocation-local update generation.
     pub generation: u64,
+    /// Monotonic revision within the generation and presentation identity.
     pub revision: u64,
+    /// Whether the value is kept after the invocation's update scope closes.
     pub retention: ToolPresentationRetention,
+    /// Producer-owned payload schema.
     pub schema: String,
+    /// Version of `schema` used by `payload`.
     pub schema_version: u32,
+    /// Artifact revision attached to the presentation, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<bcode_session_models::ToolContributionArtifact>,
+    /// Opaque producer-owned visual payload.
     pub payload: serde_json::Value,
 }
 
@@ -1609,11 +1634,11 @@ pub enum ToolInvocationViewStatus {
     Running,
     /// The invocation is active but waiting for external input or a resource.
     Waiting,
-    /// Final result was observed or lifecycle completed successfully.
+    /// A successful final result was observed or lifecycle completed successfully.
     Finished,
     /// The owning invocation or turn was cancelled.
     Cancelled,
-    /// The invocation lifecycle completed with an error.
+    /// The invocation lifecycle or its final result reported an error.
     Failed,
 }
 
@@ -1699,7 +1724,7 @@ pub struct PermissionBatchView {
     pub call_count: usize,
 }
 
-/// Pending permission request visible to renderers.
+/// Permission request visible to renderers, pending or settled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionView {
     /// Permission identifier.
@@ -1925,7 +1950,8 @@ pub struct SessionCostSummary {
 }
 
 impl SessionCostSummary {
-    /// Rebuild fixed-cost totals from the latest canonical observation for each request.
+    /// Rebuild fixed-cost totals from the given observations. Every one is counted, so the caller
+    /// must supply only the latest canonical observation for each request.
     pub fn rebuild<'a>(usage: impl Iterator<Item = &'a SessionTokenUsage>) -> Self {
         let mut summary = Self::default();
         for usage in usage {
@@ -2036,6 +2062,7 @@ impl SessionCostSummary {
     }
 }
 
+/// Runtime, model, agent, turn, queue and usage state of a session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRuntimeViewState {
     /// The session's runtime permission mode, once known (read at attach, then live).
