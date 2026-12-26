@@ -3,8 +3,8 @@
 //! Translates `harness/v1` operations onto a single `agy acp --stdio --disable-telemetry`
 //! process bound to one confirmed ACP `sessionId`.
 use crate::display::{
-    Display, bounded_id, extract_chunk_text, format_permission_preview, native_tool_name,
-    truncate_text,
+    Display, bounded_id, extract_chunk_text, format_permission_preview, launches_subagents,
+    native_tool_name, truncate_text,
 };
 use crate::language_server::WaitingApproval;
 use crate::retention::Retention;
@@ -35,8 +35,6 @@ const MAX_PUMPED_EVENTS_PER_CYCLE: usize = 512;
 const MAX_SUBAGENT_STATUSES: usize = 64;
 /// Bytes of a waiting step's target quoted in a subagent status line.
 const MAX_STATUS_TARGET_BYTES: usize = 200;
-/// Native tools that start Antigravity subagents.
-const SUBAGENT_LAUNCH_TOOLS: [&str; 2] = ["invoke_subagent", "start_subagent"];
 
 struct ActiveTurn {
     attempt: HarnessAttemptIdentity,
@@ -939,10 +937,7 @@ impl AcpSession {
                 }
             }
             "tool_call" | "tool_call_update" => {
-                if self.active_turn.is_some()
-                    && native_tool_name(update)
-                        .is_some_and(|name| SUBAGENT_LAUNCH_TOOLS.contains(&name.as_str()))
-                {
+                if self.active_turn.is_some() && launches_subagents(update) {
                     self.subagents.set_active(true);
                 }
                 let observations = self.display.project_tool_update(update);

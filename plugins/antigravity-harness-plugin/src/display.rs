@@ -49,8 +49,8 @@ impl StartedTool {
         update: &Value,
         named: Option<&str>,
     ) -> Option<HarnessObservationKind> {
-        let title = update.get("title").and_then(Value::as_str).map(str::trim);
-        let invocation_title = matches!(title, Some("invoke_subagent" | "Invoke Subagent"));
+        let title = trimmed_title(update);
+        let invocation_title = is_invocation_title(title);
         let invocation =
             if named == Some("invoke_subagent") || (named.is_none() && invocation_title) {
                 self.invocation.get_or_insert_default()
@@ -93,6 +93,22 @@ impl StartedTool {
             status: format!("{label} · {stage}"),
         })
     }
+}
+
+fn trimmed_title(update: &Value) -> Option<&str> {
+    update.get("title").and_then(Value::as_str).map(str::trim)
+}
+
+fn is_invocation_title(title: Option<&str>) -> bool {
+    matches!(title, Some("invoke_subagent" | "Invoke Subagent"))
+}
+
+/// Whether a tool call starts native subagents: by its explicit name or, without one, its title.
+pub fn launches_subagents(tool_call: &Value) -> bool {
+    explicit_tool_name(tool_call).map_or_else(
+        || is_invocation_title(trimmed_title(tool_call)),
+        |name| matches!(name.as_str(), "invoke_subagent" | "start_subagent"),
+    )
 }
 
 fn short_label(text: &str) -> Option<String> {

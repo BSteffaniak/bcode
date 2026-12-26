@@ -189,12 +189,12 @@ fn cancels_sent(launch: &Launch) -> usize {
 /// A native subagent's approval, which agy never sends over ACP, is offered as an ordinary
 /// approval carrying the native tool and input (what the agent policy decides on), and the
 /// answer reaches the subagent so it and the parent turn can finish.
-fn run_subagent_approval(approved: bool) {
+fn run_subagent_approval(prompt: &str, approved: bool) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let launch = test_launch(tmp.path());
     let mut session = open(&launch);
     session
-        .submit(&submission("sub-agent", "TRIGGER_SUBAGENT"))
+        .submit(&submission("sub-agent", prompt))
         .expect("submit");
     let offered = drain(&mut session, |all| subagent_approval(all).is_some());
     let interaction = subagent_approval(&offered).expect("subagent approval offered");
@@ -260,12 +260,12 @@ fn run_subagent_approval(approved: bool) {
 
 #[test]
 fn approving_a_native_subagent_request_lets_the_subagent_and_turn_finish() {
-    run_subagent_approval(true);
+    run_subagent_approval("TRIGGER_SUBAGENT", true);
 }
 
 #[test]
 fn denying_a_native_subagent_request_reaches_the_subagent() {
-    run_subagent_approval(false);
+    run_subagent_approval("TRIGGER_SUBAGENT", false);
 }
 
 #[test]
@@ -325,6 +325,11 @@ fn without_the_local_api_the_session_says_subagent_approvals_are_not_visible() {
         terminal(&finished),
         Some(HarnessTerminalDisposition::Interrupted)
     );
+}
+
+#[test]
+fn a_launch_known_only_by_its_title_offers_its_approvals() {
+    run_subagent_approval("TRIGGER_SUBAGENT_BY_TITLE", true);
 }
 
 /// Esc Esc: the first interrupt stops the stuck turn, the queued follow-up starts at once, and
