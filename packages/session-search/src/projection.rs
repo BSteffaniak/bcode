@@ -11,7 +11,7 @@ use bcode_session_models::{
     ToolInvocationLifecycleStage, ToolInvocationResult,
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const SHELL_RUN_TOOL_NAME: &str = "shell.run";
 const SHELL_RUN_SCHEMA: &str = "bcode.shell.run";
@@ -57,10 +57,20 @@ pub struct SearchProjectionPolicy {
     pub trace_metadata: ProjectionContentPolicy,
     /// Copy allowlisted tool artifact identity/schema metadata without opaque metadata or URIs.
     ///
-    /// When included, an artifact result produces only this metadata record, not its shell output,
-    /// tool output or error text, even if that output is also included.
+    /// This record is independent of the output of the same result: shell output, tool output and
+    /// error text follow their own policies whether this metadata is included or not.
     pub artifact_metadata: ProjectionContentPolicy,
 }
+
+/// Revision of the records that ingestion derives with [`project_event`].
+///
+/// It is part of the identity of indexed sessions, so that an index that can lack records is
+/// ingested again, one session at a time.
+///
+/// * Revision 1 kept only the metadata of a tool result with an artifact, and marked events as
+///   indexed although their text did not fit the batch. Any content can be missing from it.
+/// * Revision 2 projects the output next to the metadata, and ingestion indexes every event.
+pub const PROJECTION_REVISION: u16 = 2;
 
 impl SearchProjectionPolicy {
     /// Build the host projection policy for one provider's advertised content coverage.
@@ -69,9 +79,7 @@ impl SearchProjectionPolicy {
     /// method maps only independently gated sensitive categories; a provider cannot receive a
     /// gated category that it did not advertise.
     #[must_use]
-    pub fn for_content_kinds(
-        content_kinds: &std::collections::BTreeSet<SearchContentKind>,
-    ) -> Self {
+    pub fn for_content_kinds(content_kinds: &BTreeSet<SearchContentKind>) -> Self {
         let enabled = |kind| {
             if content_kinds.contains(&kind) {
                 ProjectionContentPolicy::Include
@@ -799,17 +807,26 @@ fn project_sensitive_metadata_event(
             let Some(ToolInvocationResult::Artifact { artifact }) = &record.result else {
                 return None;
             };
-            Some(if policy.artifact_metadata.enabled() {
+            if !policy.artifact_metadata.enabled() {
+                return None;
+            }
+            let mut records = Vec::new();
+            append_projected_records(
+                &mut records,
                 project_artifact_metadata(
                     event,
                     &record.invocation_id,
                     artifact,
                     policy.max_text_bytes_per_record,
-                )
-            } else if record.is_error || policy.tool_output.enabled() {
-                return None;
+                ),
+            );
+            if let Some(output) = project_tool_event(event, policy) {
+                append_projected_records(&mut records, output);
+            }
+            Some(if records.is_empty() {
+                EventProjection::Excluded(ProjectionExclusion::EmptyAfterNormalization)
             } else {
-                EventProjection::Excluded(ProjectionExclusion::DisabledByPolicy)
+                EventProjection::Records(records)
             })
         }
         _ => None,
@@ -2975,6 +2992,117 @@ mod tests {
         assert!(!encoded.contains("do-not-index"));
         assert!(!encoded.contains("file:///secret/artifact"));
         assert!(!encoded.contains("visible model output"));
+    }
+
+    fn artifact_result(
+        sequence: u64,
+        schema: &str,
+        metadata: serde_json::Value,
+        is_error: bool,
+    ) -> SessionEvent {
+        event(
+            sequence,
+            SessionEventKind::ToolInvocationResultRecorded {
+                record: bcode_session_models::ToolInvocationResultRecord {
+                    invocation_id: "call-1".to_owned(),
+                    model_output: "visible model output".to_owned(),
+                    is_error,
+                    presentation: None,
+                    result: Some(ToolInvocationResult::Artifact {
+                        artifact: Box::new(bcode_session_models::ToolArtifact {
+                            artifact_id: "artifact-1".to_owned(),
+                            producer_plugin_id: "plugin".to_owned(),
+                            schema: schema.to_owned(),
+                            schema_version: 1,
+                            tool_call_id: Some("call-1".to_owned()),
+                            title: Some("Report".to_owned()),
+                            metadata,
+                            refs: vec![bcode_session_models::ToolArtifactRef {
+                                key: "payload".to_owned(),
+                                content_type: Some("text/plain".to_owned()),
+                                storage_uri: Some("file:///secret/artifact".to_owned()),
+                                byte_len: Some(100),
+                                metadata: Some(serde_json::json!({"ref": "do-not-index"})),
+                            }],
+                        }),
+                    }),
+                    content: Vec::new(),
+                },
+            },
+        )
+    }
+
+    fn projected(event: &SessionEvent, kinds: &[SearchContentKind]) -> Vec<SessionSearchRecord> {
+        let policy = SearchProjectionPolicy::for_content_kinds(
+            &kinds.iter().copied().collect::<BTreeSet<_>>(),
+        );
+        match project_event(event, &policy).expect("project artifact result") {
+            EventProjection::Records(records) => records,
+            EventProjection::Excluded(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn artifact_results_project_their_output_next_to_their_metadata() {
+        use SearchContentKind::{ArtifactMetadata, ShellOutput, ToolError, ToolOutput};
+        let kinds = |event: &SessionEvent, allowed: &[SearchContentKind]| {
+            projected(event, allowed)
+                .into_iter()
+                .map(|record| record.content_kind)
+                .collect::<Vec<_>>()
+        };
+
+        let private = serde_json::json!({"secret": "do-not-index"});
+        let generic = artifact_result(23, "example.artifact", private.clone(), false);
+        assert_eq!(
+            kinds(&generic, &[ArtifactMetadata, ToolOutput]),
+            [ArtifactMetadata, ToolOutput]
+        );
+        assert_eq!(kinds(&generic, &[ToolOutput]), [ToolOutput]);
+        assert_eq!(kinds(&generic, &[ArtifactMetadata]), [ArtifactMetadata]);
+        assert_eq!(kinds(&generic, &[ShellOutput]), []);
+
+        let failed = artifact_result(24, "example.artifact", private, true);
+        assert_eq!(
+            kinds(&failed, &[ArtifactMetadata]),
+            [ArtifactMetadata, ToolError]
+        );
+
+        let shell = artifact_result(
+            25,
+            SHELL_RUN_SCHEMA,
+            serde_json::json!({
+                "mode": "terminal",
+                "exit_code": 0,
+                "timed_out": false,
+                "cancelled": false,
+                "output_tail": "shell text",
+                "output_truncated": false,
+                "private": "do-not-index"
+            }),
+            false,
+        );
+        assert_eq!(kinds(&shell, &[ShellOutput]), [ShellOutput]);
+        assert_eq!(
+            kinds(&shell, &[ArtifactMetadata, ShellOutput]),
+            [ArtifactMetadata, ShellOutput]
+        );
+        assert_eq!(kinds(&shell, &[ToolOutput]), []);
+
+        for event in [&generic, &failed, &shell] {
+            let records = projected(event, &[ArtifactMetadata, ShellOutput, ToolOutput]);
+            assert_eq!(
+                records
+                    .iter()
+                    .map(|record| record.record_id.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+                records.len()
+            );
+            let encoded = serde_json::to_string(&records).expect("encode records");
+            assert!(!encoded.contains("do-not-index"));
+            assert!(!encoded.contains("file:///secret/artifact"));
+        }
     }
 
     #[test]
