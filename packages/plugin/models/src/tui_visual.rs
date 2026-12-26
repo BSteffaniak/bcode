@@ -158,7 +158,9 @@ pub struct SerializedTuiRow {
 /// Renderer-owned context supplied to a serialized extension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SerializedTuiVisualContext {
+    /// Width in terminal cells.
     pub width: u16,
+    /// Name of the renderer's diff layout, such as `Unified`.
     pub diff_layout: String,
     pub working_directory: Option<PathBuf>,
     /// Stable renderer-owned presentation identity. Plugins may use this only
@@ -482,6 +484,7 @@ impl SerializedTuiToolPresentation {
 /// Request to render one exact manifest adapter through a dynamic plugin service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderTuiVisualRequest {
+    /// Adapter contract version the host speaks.
     pub version: u32,
     pub adapter_id: String,
     pub invocation_id: String,
@@ -518,7 +521,11 @@ pub struct TuiVisualSourceRange {
 /// Validate bounded correspondence before accepting a plugin layout.
 ///
 /// # Errors
-/// Returns an error for excessive, duplicate, empty, or out-of-range anchors.
+/// Returns an error for:
+/// * more than two anchors per row, or twice [`MAX_SERIALIZED_TUI_VISUAL_ROWS`] in total;
+/// * an empty or over-long (more than 256 bytes) key or source identity;
+/// * a repeated key, a row not below `rows`, or a source range that ends before it starts;
+/// * ranges of one source identity that overlap or share a start.
 pub fn validate_visual_anchors(anchors: &[TuiVisualAnchor], rows: usize) -> Result<(), String> {
     if anchors.len()
         > rows
@@ -560,10 +567,13 @@ pub fn validate_visual_anchors(anchors: &[TuiVisualAnchor], rows: usize) -> Resu
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderTuiVisualResponse {
     pub version: u32,
+    /// `inline`, `transcript_block`, `full_block`, or empty for the adapter manifest's mode.
     #[serde(default)]
     pub render_mode: String,
+    /// Title for the host's transcript header.
     #[serde(default)]
     pub title: Option<String>,
+    /// Configured invocation timeout in milliseconds, when known, for the host's header.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     pub rows: Vec<SerializedTuiRow>,
@@ -577,8 +587,9 @@ impl RenderTuiVisualResponse {
     ///
     /// # Errors
     ///
-    /// Returns an error for unsupported versions, invalid render modes, or excessive rows, spans,
-    /// or text bytes.
+    /// Returns an error for unsupported versions, invalid render modes, excessive rows, spans,
+    /// or text bytes, invalid anchors (see [`validate_visual_anchors`]), or semantic roles,
+    /// anchors, or source ranges in a response version older than 2, 3, or 4 respectively.
     pub fn validate(&self) -> Result<(), String> {
         if !(MIN_TUI_VISUAL_ADAPTER_CONTRACT_VERSION..=TUI_VISUAL_ADAPTER_CONTRACT_VERSION)
             .contains(&self.version)
@@ -847,6 +858,7 @@ pub struct SerializedTuiArtifactChunkRequest {
 pub struct SerializedTuiArtifactChunk {
     pub tool_call_id: String,
     pub artifact_id: String,
+    /// Which artifact reference this is; adapters use it to choose what they accept.
     pub reference_key: String,
     pub producer_plugin_id: String,
     pub schema: String,

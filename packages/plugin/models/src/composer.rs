@@ -309,7 +309,7 @@ impl ComposerDocument {
     /// Validate identity, size and UTF-8 insertion boundary.
     ///
     /// # Errors
-    /// Returns `InvalidPayload` for invalid identity, size or cursor.
+    /// Returns `InvalidPayload` for invalid identity, size, cursor or selection.
     pub fn validate(&self) -> Result<(), ComposerValidationError> {
         if !valid_id(&self.document_id)
             || self.text.len() > MAX_COMPOSER_DOCUMENT_BYTES
@@ -338,7 +338,8 @@ impl ComposerActivation {
     /// Validate bounds against the originating document.
     ///
     /// # Errors
-    /// Returns `InvalidPayload` for invalid documents, ranges or oversized queries.
+    /// Returns `InvalidPayload` for invalid documents, noncollapsed selections, invalid ranges,
+    /// a cursor outside the range or oversized queries.
     pub fn validate(&self, document: &ComposerDocument) -> Result<(), ComposerValidationError> {
         document.validate()?;
         if !document.allows_activation()
@@ -392,7 +393,8 @@ impl ComposerSearchRequest {
     /// enabled-manifest membership and legacy uniqueness. New callers set an ID.
     ///
     /// # Errors
-    /// Returns `InvalidPayload` for invalid identities, activation or result bounds.
+    /// Returns `InvalidPayload` for invalid identities, activation, interaction state or result
+    /// bounds.
     pub fn validate(&self) -> Result<(), ComposerValidationError> {
         self.activation.validate(&self.document)?;
         if (!self.contribution_id.is_empty() && !valid_id(&self.contribution_id))
@@ -422,8 +424,10 @@ impl ComposerSnapshot {
     /// Hosts must additionally match the request document to the live document.
     ///
     /// # Errors
-    /// Returns `Stale` for request/document mismatch, or `InvalidPayload` for bounds,
-    /// duplicate IDs, unsafe display text or edits outside the activated token.
+    /// Returns `Stale` for request/document mismatch, or `InvalidPayload` for an invalid
+    /// request, bounds, duplicate IDs, unsafe display text or edits whose range is not the
+    /// activated token. Each candidate's edit is also trial-applied, so any error of
+    /// [`ComposerEdit::apply`] can be returned.
     pub fn validate_for(
         &self,
         request: &ComposerSearchRequest,
@@ -518,8 +522,9 @@ impl ComposerEdit {
     /// Apply a validated text replacement without mutating the source on failure.
     ///
     /// # Errors
-    /// Returns `Stale` for identity/revision/text mismatch, `InvalidPayload` for
-    /// invalid ranges, sizes or resulting cursor, or `RevisionExhausted` at u64 max.
+    /// Returns `Stale` for identity/revision/text mismatch, `InvalidPayload` for an
+    /// invalid document, a noncollapsed selection, invalid ranges, sizes or resulting
+    /// cursor, or `RevisionExhausted` at u64 max.
     pub fn apply(
         &self,
         document: &ComposerDocument,

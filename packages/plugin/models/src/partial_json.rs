@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 /// The string-valued members of a JSON object whose text may stop anywhere, decoded.
 ///
 /// A string cut off mid-way is decoded up to its last complete character (an escape split mid-way,
-/// `\u` sequences included, is left out); members after it are not reached.
+/// `\u` sequences included, is left out); members after it are not reached. A string cut between
+/// the two `\u` escapes of a surrogate pair is omitted entirely.
 #[must_use]
 pub fn partial_json_object_strings(input: &str) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::new();
@@ -58,8 +59,10 @@ pub fn partial_json_object_strings(input: &str) -> BTreeMap<String, String> {
 /// The members of a JSON object (or the elements of an array, with empty keys) whose text may
 /// stop anywhere, as raw value slices, in order.
 ///
-/// Parsing stops at the first member that is not
-/// complete enough to delimit; at most 1024 members are returned.
+/// A value cut off mid-way is returned as the last
+/// member, its slice running to the end of the text (empty when the text stops before the value
+/// of an object member). Parsing stops at a key that is not complete; at most 1024 members are
+/// returned.
 #[must_use]
 pub fn partial_json_members(input: &str, array: bool) -> Vec<(String, &str)> {
     let mut cursor = skip_json_whitespace(input, 0);
@@ -100,6 +103,9 @@ pub fn partial_json_members(input: &str, array: bool) -> Vec<(String, &str)> {
 
 /// Decode the body of a JSON string (after its opening quote) that may stop anywhere: up to its
 /// closing quote, or up to the last complete character when it was cut off.
+///
+/// Returns `None` when that text does not decode, for example when it was cut between the two
+/// `\u` escapes of a surrogate pair.
 #[must_use]
 pub fn decode_partial_json_string(encoded: &str) -> Option<String> {
     let mut escaped = false;

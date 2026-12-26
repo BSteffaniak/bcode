@@ -15,7 +15,8 @@ pub struct HarnessContribution {
 impl HarnessContribution {
     /// Validate portable discovery metadata. Does not load or inspect native programs.
     /// # Errors
-    /// Rejects unsupported versions/interfaces, blank or excessive identifiers/labels.
+    /// Rejects unsupported versions/interfaces, and identifiers/labels that are blank, excessive,
+    /// padded with whitespace or contain control characters.
     pub fn validate(&self) -> Result<(), HarnessContractError> {
         if self.schema_version != HARNESS_SCHEMA_VERSION
             || self.service_interface_id != contract::INTERFACE_ID_STR

@@ -19,8 +19,9 @@
 //!   `None` means anything may have changed.
 //! * The invocation's event credit window is the backpressure: a provider whose consumer is
 //!   behind waits to emit, and coalesces further changes into its next notification.
-//! * A provider that does not serve `plugin-notification/v1`, or answers the watch with an
-//!   unsupported-interface error, is reported as [`PluginNotificationStatus::Unsupported`].
+//! * A provider that does not serve `plugin-notification/v1`, runs exclusively, or answers the
+//!   watch with an unsupported-interface error before its first notification, is reported as
+//!   [`PluginNotificationStatus::Unsupported`].
 //!
 //! # Host to client
 //!
@@ -170,7 +171,8 @@ pub enum PluginNotificationStatus {
     Unavailable {
         /// Stable failure code.
         code: String,
-        /// Bounded, secret-safe message.
+        /// Failure message, possibly taken from the provider's own error; the host truncates
+        /// it to [`MAX_NOTIFICATION_MESSAGE_BYTES`].
         message: String,
     },
 }

@@ -31,7 +31,7 @@ pub enum PluginConcurrency {
     Concurrent,
     /// Serialize invocations for this plugin on a dedicated worker.
     Exclusive,
-    /// Reserve support for bounded concurrent plugin execution.
+    /// Allow at most this many concurrent invocations of this plugin; zero is treated as one.
     Limited(usize),
 }
 
@@ -66,6 +66,7 @@ pub struct PluginCommandContribution {
     pub description: Option<String>,
     #[serde(default)]
     pub category: Option<String>,
+    /// Surface the manifest names for the command, such as `palette`; free-form text.
     #[serde(default)]
     pub surface: Option<String>,
 }
@@ -93,7 +94,9 @@ pub struct PluginConfigExtension {
     pub plugin_id: String,
     pub section: Option<String>,
     pub aliases: Vec<PluginConfigAlias>,
+    /// Ownership labels for plugin-owned config categories.
     pub categories: Vec<String>,
+    /// Version of the plugin-owned config schema.
     pub schema_version: Option<u16>,
     pub schema_file: Option<PathBuf>,
 }
@@ -124,7 +127,9 @@ pub enum PluginSelectionMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginSelection {
     pub mode: PluginSelectionMode,
+    /// Selected plugin IDs; consulted only in [`PluginSelectionMode::Explicit`].
     pub enabled: BTreeSet<String>,
+    /// Plugin IDs that are never enabled, even when also listed in `enabled`.
     pub disabled: BTreeSet<String>,
 }
 
@@ -166,10 +171,14 @@ impl PluginSelection {
 pub struct PluginVisualAdapterRoute {
     pub plugin_id: String,
     pub adapter_id: String,
+    /// Payload schema the adapter renders.
     pub schema: String,
     pub service_interface_id: String,
+    /// Surfaces the adapter supports; empty means every surface.
     pub surfaces: Vec<String>,
+    /// Higher values take precedence.
     pub priority: i32,
+    /// Whether the adapter wins a priority tie when its plugin produced the payload.
     pub producer_default: bool,
     pub render_mode: PluginVisualAdapterRenderMode,
 }
@@ -186,8 +195,11 @@ impl PluginVisualAdapterRoute {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginVisualAdapterRenderMode {
+    /// Rows sit inside the host header and chrome.
     #[default]
     Inline,
+    /// Rows sit inside the host chrome under the adapter's title.
     TranscriptBlock,
+    /// Rows draw their own header; the host header shows only while not expanded.
     FullBlock,
 }

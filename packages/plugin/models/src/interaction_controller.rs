@@ -520,7 +520,8 @@ pub enum DurableInteractionResponse {
     Capabilities(Vec<DurableInteractionCapability>),
     /// Explicit producer checkpoint.
     Exported(ProducerInteractionCheckpoint),
-    /// Recreated ephemeral controller and authoritative producer snapshot.
+    /// Recreated ephemeral controller and authoritative producer snapshot; also the terminal
+    /// transition that answers `Respond` or `Cancel`.
     Restored(InteractionControllerTransition),
     /// Pure terminal response; not evidence that the host committed it.
     Completed(DurableInvocationCompletion),

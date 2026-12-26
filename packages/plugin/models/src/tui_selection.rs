@@ -5,18 +5,26 @@
 /// Byte ranges must come from the producer's source model, never inferred by the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginTuiSelectionCell {
+    /// First terminal column of the cell within the row.
     pub column: u16,
+    /// Width in terminal cells.
     pub width: u16,
+    /// Source bytes the cell shows, in the same coordinates as
+    /// [`PluginTuiSelectionRow::byte_start`] (not relative to the row's text).
     pub bytes: std::ops::Range<usize>,
 }
 
 /// Bounded source text and geometry for a visual row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginTuiSelectionRow {
+    /// Producer-scoped identity of the source the row's text comes from.
     pub identity: String,
+    /// Byte offset of `text` within that source.
     pub byte_start: usize,
+    /// Source text the row shows.
     pub text: String,
     pub cells: Vec<PluginTuiSelectionCell>,
+    /// Producer-defined revision of the source.
     pub revision: u64,
 }
 
