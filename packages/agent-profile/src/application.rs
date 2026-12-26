@@ -14,7 +14,9 @@ pub struct AgentApplicationFailure {
 /// Agent metadata access bound to a verified caller's effective configuration.
 /// Session agent mutation remains owned by the session application contract.
 pub trait AgentApplication: Sync {
-    /// List enabled profiles for the caller, rather than daemon defaults.
+    /// List the provided profiles for the caller, rather than daemon defaults.
+    ///
+    /// Agents that only the configuration defines are not listed.
     ///
     /// # Errors
     ///
