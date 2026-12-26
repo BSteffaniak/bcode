@@ -119,9 +119,10 @@ pub const BMUX_IMPORTABLE: &[(&str, &str, &str)] = &[(
 /// # Panics
 ///
 /// When a schema cannot be read or does not compile, an import is in neither
-/// [`IMPORTABLE`] nor [`BMUX_IMPORTABLE`] or is owned by a crate the caller does not depend
-/// on, the calling crate owns an importable schema without setting `links`, or the output
-/// cannot be written.
+/// [`IMPORTABLE`] nor [`BMUX_IMPORTABLE`], an imported schema that the caller does not own
+/// has its path published by no direct dependency (a BMUX package needs its owning crate as
+/// one), the calling crate owns an importable schema without setting `links`, a variable
+/// Cargo sets for build scripts is missing, or the output cannot be written.
 pub fn generate(schema_path: &str, output: &str) {
     let mut resolver = Resolver::from_environment();
     let path = resolver.manifest_dir.join(schema_path);
