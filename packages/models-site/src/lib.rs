@@ -13,11 +13,15 @@ use hyperchad::router::Router;
 
 static BACKGROUND_COLOR: LazyLock<Color> = LazyLock::new(|| Color::from_hex("#0d1117"));
 
-/// Default viewport meta tag for responsive design.
+/// Default viewport meta tag content for responsive design.
 pub static VIEWPORT: LazyLock<String> =
     LazyLock::new(|| "width=device-width, initial-scale=1".to_string());
 
-/// Application router.
+/// Application router, serving the catalog home page at `/` and `/home`.
+///
+/// The page shows the curated catalog without live snapshots, read from
+/// `packages/model-catalog/catalog` under the working directory if present, otherwise from the
+/// build checkout. If loading fails, the page shows an empty catalog.
 pub static ROUTER: LazyLock<Router> = LazyLock::new(|| {
     Router::new().with_static_route(&["/", "/home"], |_| async {
         let catalog = load_catalog(&default_source_dir()).unwrap_or_else(|_| {
@@ -31,6 +35,8 @@ pub static ROUTER: LazyLock<Router> = LazyLock::new(|| {
 });
 
 /// Initialize the application builder with default configuration.
+///
+/// [`VIEWPORT`] is not applied; pass it to the builder separately.
 #[must_use]
 pub fn init() -> AppBuilder {
     AppBuilder::new()
@@ -67,13 +73,19 @@ pub fn build_offline_catalog(output_dir: &std::path::Path) -> bcode_model_catalo
 
 /// Build catalog API artifacts next to the HyperChad-generated static site.
 ///
-/// The `HyperChad` runner owns the process CLI and rejects unknown flags, so live snapshots are
-/// supplied through the `BCODE_MODEL_CATALOG_LIVE_DIR` environment variable rather than a `--live`
-/// argument.
+/// Artifacts are written to `v1` under `output_dir`, overwriting files of the same name. Sources
+/// are read from `packages/model-catalog/catalog` under the working directory if present,
+/// otherwise from the build checkout. Live snapshots are merged from the JSON files in `live_dir`;
+/// `None` or a nonexistent directory adds none.
+///
+/// The `HyperChad` runner owns the process CLI and rejects unknown flags, so the
+/// `bcode-models-site` binary takes `live_dir` from the `BCODE_MODEL_CATALOG_LIVE_DIR` environment
+/// variable rather than a `--live` argument. This function does not read that variable.
 ///
 /// # Errors
 ///
-/// Returns an error if catalog artifacts cannot be generated.
+/// Returns an error if the source catalog cannot be loaded or validated, a live snapshot cannot
+/// be read or parsed, or serialization or file output fails.
 pub fn build_catalog_artifacts(
     output_dir: &std::path::Path,
     live_dir: Option<&std::path::Path>,
