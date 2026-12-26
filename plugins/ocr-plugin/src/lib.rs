@@ -368,7 +368,10 @@ impl OcrPlugin {
     }
 }
 
-/// Arguments of the `ocr.extract` tool. Exactly one of `path` and `url` must be nonempty.
+/// Arguments of the `ocr.extract` tool.
+///
+/// Exactly one of `path` and `url` must be nonempty. `timeout_ms` does not limit recognition by the
+/// bundled `tesseract` engine, and `tesseract-cli` ignores `options.tesseract_version`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ExtractRequest {
     #[serde(default)]
