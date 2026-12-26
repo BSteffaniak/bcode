@@ -24,6 +24,8 @@ pub struct EditArgs {
     pub id: FeedbackId,
     /// Triage again after the edit (the default when the item was triaged or triage was asked
     /// for).
+    ///
+    /// An unchanged text changes nothing, even with this.
     #[arg(long, conflicts_with = "no_retriage")]
     pub retriage: bool,
     /// Keep the current triage.
@@ -43,9 +45,15 @@ pub struct AttachArgs {
     /// Item id, such as fb-12.
     pub id: FeedbackId,
     /// Files or directories to copy into the item.
+    ///
+    /// An item holds at most 16, each up to 256 MiB and, for a directory, 1024 files; symbolic
+    /// links are refused. A failure stops the command, keeping the copies already made.
     #[arg(required = true)]
     pub paths: Vec<PathBuf>,
     /// Name of the copy (one path only); defaults to the file name.
+    ///
+    /// In the default, characters outside `[A-Za-z0-9._-]` become `_` and leading dots are
+    /// dropped.
     #[arg(long)]
     pub name: Option<String>,
     /// Media type, such as image/png; detected from the file name by default.
@@ -120,6 +128,8 @@ pub struct SetArgs {
     #[arg(long, value_enum)]
     pub severity: Option<SeverityArg>,
     /// Add a tag (`perf` or `+perf`) or remove one (`-perf`); repeatable.
+    ///
+    /// Either makes the whole tag set yours, until cleared.
     #[arg(long = "tag", value_name = "[+|-]TAG", allow_hyphen_values = true)]
     pub tags: Vec<String>,
     /// Add or replace context as KEY=VALUE (repeatable).
@@ -129,6 +139,8 @@ pub struct SetArgs {
     #[arg(long = "sensitive-facet", value_name = "KEY=VALUE", value_parser = parse_facet)]
     pub sensitive_facets: Vec<(String, String)>,
     /// Remove context by key (repeatable).
+    ///
+    /// A key the item does not have is ignored.
     #[arg(long = "unset-facet", value_name = "KEY")]
     pub unset_facets: Vec<String>,
     /// Hand a field back to triage (repeatable).

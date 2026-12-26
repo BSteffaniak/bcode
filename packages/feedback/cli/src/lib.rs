@@ -9,8 +9,9 @@
 //! note `fix` and `investigate` leave about their session. `submit` records the item together with the decision to triage it, so neither is
 //! lost when triage cannot run now, then delivers it to the single intake session as a
 //! follow-up turn whose context blocks carry the item id, application and facets. What cannot
-//! be delivered now stays queued and the daemon delivers it later; `show` and `inbox` say
-//! where each item's triage stands, and `triage` asks again for a blocked one.
+//! be delivered now stays queued and the daemon delivers it later, unless the failure blocks
+//! it; `show` and `inbox` say where each item's triage stands, and `triage` asks again for a
+//! blocked one.
 //!
 //! After recording, `edit`, `note`, `answer`, `set`, `attach` and `detach` change an item; each
 //! change is kept in its history (`history`), so an edited text keeps its previous wording.
@@ -86,6 +87,9 @@ pub enum FeedbackCommand {
     /// Items an agent resolved that await your verification, items with open questions,
     /// triaged items ready for an agent, and untriaged items whose triage is blocked or
     /// retrying, or that have no triage request.
+    ///
+    /// Looks only at the newest 100 agent-resolved, 100 open triaged and 100 open untriaged
+    /// items.
     Inbox {
         /// Print JSON.
         #[arg(long)]
@@ -130,6 +134,8 @@ pub enum FeedbackCommand {
         /// Item id, such as fb-12.
         id: FeedbackId,
         /// Attachment number, as `show` lists it, or its name.
+        ///
+        /// Digits alone are always read as a number.
         attachment: String,
         /// Print JSON.
         #[arg(long)]
@@ -214,7 +220,7 @@ pub enum FeedbackCommand {
         /// Only reports from this session.
         #[arg(long)]
         session: Option<String>,
-        /// Maximum reports.
+        /// Maximum reports, from 1 to 64.
         #[arg(long, default_value_t = 25)]
         limit: usize,
         /// Print JSON.
@@ -268,9 +274,14 @@ pub struct SubmitArgs {
     #[arg(long = "sensitive-facet", value_name = "KEY=VALUE", value_parser = parse_facet)]
     pub sensitive_facets: Vec<(String, String)>,
     /// Read the whole request as JSON from stdin: {"app", "text", "facets": [{"key", "value", "sensitive"}]}.
+    ///
+    /// Other fields are ignored.
     #[arg(long, conflicts_with_all = ["app", "facets", "sensitive_facets", "text"])]
     pub request_json: bool,
     /// Copy a file or directory into the item before triage (repeatable).
+    ///
+    /// A missing path records nothing; a copy that fails after recording is only reported on
+    /// stderr.
     #[arg(long = "attach", value_name = "PATH")]
     pub attach: Vec<std::path::PathBuf>,
     /// Record only; do not send the item to the intake agent.
@@ -318,6 +329,8 @@ pub struct ListArgs {
     #[arg(long)]
     pub search: Option<String>,
     /// Continue after this id, from a previous page.
+    ///
+    /// Ignored with --sort other than newest.
     #[arg(long)]
     pub before: Option<FeedbackId>,
     /// Only items filed by this kind of reporter.
@@ -329,7 +342,7 @@ pub struct ListArgs {
     /// With --sort other than newest: skip this many items, from a previous page.
     #[arg(long)]
     pub offset: Option<usize>,
-    /// Maximum items.
+    /// Maximum items, from 1 to 100.
     #[arg(long, default_value_t = 25)]
     pub limit: usize,
     /// Print JSON.
