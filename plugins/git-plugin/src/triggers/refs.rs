@@ -51,7 +51,8 @@ fn snapshot(repo: &Repository, config: &Config) -> Result<BTreeMap<String, Strin
         };
         if matcher.is_match(name) {
             if refs.len() == MAX_REFS {
-                return Err(PollError::Config(format!(
+                // The repository's state may pass, such as refs not pruned yet.
+                return Err(PollError::Failed(format!(
                     "more than {MAX_REFS} refs match {:?}; narrow the globs",
                     config.refs
                 )));

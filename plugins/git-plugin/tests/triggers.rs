@@ -148,6 +148,19 @@ fn the_plugin_describes_its_kinds_and_reports_commits_from_a_cursor() {
     assert!(
         matches!(relative, Err(PluginCallError::Service { code, .. }) if code == "invalid_config")
     );
+    // A checkout that is missing now may appear later: the engine keeps trying.
+    let empty = tempfile::tempdir().expect("directory");
+    let missing = call(
+        &plugin,
+        "poll",
+        json!({"request": {"kind": "git.commit", "binding": "w#b", "config": {
+            "repo": empty.path(), "branch": "main"
+        }}}),
+    );
+    assert!(
+        matches!(&missing, Err(PluginCallError::Service { code, .. }) if code == "trigger_failed"),
+        "{missing:?}"
+    );
 }
 
 #[test]
@@ -206,6 +219,59 @@ fn ref_and_file_triggers_report_each_change_once() {
         modified.events[0].payload["modified"],
         json!(["src/deep/lib.rs"])
     );
+}
+
+#[test]
+fn a_trigger_over_its_limit_goes_on_once_the_repository_is_back_under_it() {
+    let plugin = GitPlugin::default();
+    let repo = repository();
+    let refused = |kind: &str, config: &Value, cursor: &Value| {
+        let request = json!({
+            "kind": kind, "binding": "w#b", "config": config, "cursor": cursor, "max_events": 64,
+        });
+        match call(&plugin, "poll", json!({ "request": request })) {
+            // Not `invalid_config`, which would stop the binding for good.
+            Err(PluginCallError::Service { code, message }) => {
+                assert_eq!(code, "trigger_failed", "{message}");
+                assert!(message.contains("narrow the globs"), "{message}");
+            }
+            other => panic!("{kind} over its limit: {other:?}"),
+        }
+    };
+
+    let files = json!({ "repo": repo.path(), "paths": ["**/*.js"] });
+    let start = poll(&plugin, "fs.change", files.clone(), None)
+        .cursor
+        .expect("cursor");
+    let modules = repo.path().join("node_modules");
+    std::fs::create_dir(&modules).unwrap();
+    for index in 0..=2_000 {
+        std::fs::write(modules.join(format!("{index}.js")), "").unwrap();
+    }
+    refused("fs.change", &files, &start);
+    std::fs::write(repo.path().join(".gitignore"), "node_modules\n").unwrap();
+    std::fs::write(repo.path().join("main.js"), "1;").unwrap();
+    let changes = poll(&plugin, "fs.change", files, Some(start));
+    assert_eq!(changes.events.len(), 1);
+    assert_eq!(changes.events[0].payload["added"], json!(["main.js"]));
+
+    let refs = json!({ "repo": repo.path(), "refs": ["refs/heads/**"] });
+    let start = poll(&plugin, "git.ref", refs.clone(), None)
+        .cursor
+        .expect("cursor");
+    let head = git(repo.path(), &["rev-parse", "HEAD"]);
+    // With the branch that is there, one more than the limit.
+    let many = repo.path().join(".git/refs/heads/many");
+    std::fs::create_dir(&many).unwrap();
+    for index in 0..1_000 {
+        std::fs::write(many.join(index.to_string()), format!("{head}\n")).unwrap();
+    }
+    refused("git.ref", &refs, &start);
+    std::fs::remove_dir_all(&many).unwrap();
+    git(repo.path(), &["branch", "topic"]);
+    let changes = poll(&plugin, "git.ref", refs, Some(start));
+    assert_eq!(changes.events.len(), 1);
+    assert_eq!(changes.events[0].payload["ref"], json!("refs/heads/topic"));
 }
 
 /// The git plugin behind a host's plugin runtime: calls block, so they run off the runtime.

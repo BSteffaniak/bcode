@@ -53,7 +53,8 @@ fn snapshot(repo: &Repository, config: &Config) -> Result<BTreeMap<String, Strin
     paths.sort();
     paths.dedup();
     if paths.len() > MAX_FILES {
-        return Err(PollError::Config(format!(
+        // The repository's state may pass, such as files not ignored yet.
+        return Err(PollError::Failed(format!(
             "more than {MAX_FILES} files match {:?}; narrow the globs",
             config.paths
         )));

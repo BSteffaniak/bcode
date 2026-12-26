@@ -154,7 +154,83 @@ async fn changed_configuration_restarts_the_handle(backend: Backend) {
     engine.stop_triggers().await.expect("stop");
 }
 
+/// Supervise until a pass reports a failed trigger.
+async fn until_failed(engine: &Engine) {
+    eventually("the ended handle to be noticed", || {
+        let engine = engine.clone();
+        async move { engine.supervise_triggers().await.expect("pass").failed == 1 }
+    })
+    .await;
+}
+
+async fn a_panicked_trigger_is_shown_and_restarted(backend: Backend) {
+    let store = Store::new(backend).await;
+    let clock = ManualClock::new(START);
+    let source = Arc::new(Source::default());
+    source.panic_runs.store(1, Ordering::SeqCst);
+    source.push_many(3);
+    let engine = backoff_engine(&store, &clock, &source);
+    engine
+        .bind_triggers(&sources(&[watched(json!({}))]), &[])
+        .await
+        .expect("bind");
+    until_failed(&engine).await;
+    let health = health_of(&engine, BINDING).await;
+    assert_eq!(backoff(&health), (1, START.0 + 1_000));
+    assert!(
+        matches!(&health, TriggerHealth::Backoff { error, .. } if error.contains("the watcher tripped")),
+        "{health:?}"
+    );
+    clock.advance(1_000);
+    engine.supervise_triggers().await.expect("restart");
+    assert_eq!(health_of(&engine, BINDING).await, TriggerHealth::Running);
+    wait_for_cursor(&store, 3).await;
+    engine.stop_triggers().await.expect("stop");
+}
+
+async fn a_wrong_configuration_waits_for_its_change(backend: Backend) {
+    let store = Store::new(backend).await;
+    let clock = ManualClock::new(START);
+    let source = Arc::new(Source::default());
+    source.misconfigured_runs.store(1, Ordering::SeqCst);
+    source.push_many(2);
+    let engine = backoff_engine(&store, &clock, &source);
+    engine
+        .bind_triggers(&sources(&[watched(json!({}))]), &[])
+        .await
+        .expect("bind");
+    until_failed(&engine).await;
+    let failed = TriggerHealth::Failed {
+        error: "no such stream".into(),
+    };
+    for _ in 0..3 {
+        clock.advance(TTL);
+        let pass = engine.supervise_triggers().await.expect("pass");
+        assert_eq!((pass.started, pass.next_wake), (0, None));
+        assert_eq!(health_of(&engine, BINDING).await, failed);
+    }
+    assert_eq!(source.starts("a"), 1, "the same configuration is not tried");
+    let lease = store
+        .storage
+        .trigger_lease(BINDING)
+        .await
+        .expect("lease")
+        .expect("stored");
+    assert!(lease.released, "nothing runs under the lease");
+
+    engine
+        .bind_triggers(&sources(&[watched(json!({ "batch": 5 }))]), &[])
+        .await
+        .expect("reconfigure");
+    engine.supervise_triggers().await.expect("pass");
+    assert_eq!(source.starts("a"), 2);
+    assert_eq!(health_of(&engine, BINDING).await, TriggerHealth::Running);
+    engine.stop_triggers().await.expect("stop");
+}
+
 both_backends!(
+    a_panicked_trigger_is_shown_and_restarted,
+    a_wrong_configuration_waits_for_its_change,
     failed_triggers_restart_with_backoff,
     changed_configuration_restarts_the_handle,
 );

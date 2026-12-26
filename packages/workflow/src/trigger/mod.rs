@@ -69,7 +69,8 @@ pub const TRIGGER_CONTRACT_VERSION: u32 = bcode_workflow_models::contract::CONTR
 /// A trigger failed or was refused.
 #[derive(Debug, Error)]
 pub enum TriggerError {
-    /// The binding's configuration is invalid for its kind.
+    /// The binding's configuration is invalid for its kind; the trigger is not started again
+    /// until the configuration changes.
     #[error("invalid trigger configuration: {0}")]
     Config(String),
     /// The trigger failed; the supervisor restarts it with backoff.

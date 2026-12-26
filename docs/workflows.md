@@ -718,10 +718,11 @@ config = { repo = "/Users/me/src/app", branch = "main" }
   A daemon that lost a binding can neither admit runs for it nor move its cursor. Signals and
   webhooks need no lease: any daemon accepts them, and the idempotency key keeps them
   exactly-once.
-* **Supervision.** A trigger that fails is restarted with exponential backoff; the backoff
-  starts over once it admits an event again. Each binding reports its health (running, on
-  standby behind another daemon, backing off, failed, finished), its cursor, its last event
-  and its diagnostics.
+* **Supervision.** A trigger that fails or crashes is restarted with exponential backoff; the
+  backoff starts over once it admits an event again. A trigger that finds its configuration
+  wrong is shown as failed and starts again only when its configuration changes, or in another
+  daemon. Each binding reports its health (running, on standby behind another daemon, backing
+  off, failed, finished), its cursor, its last event and its diagnostics.
 
 ## Running workflows in bcode
 

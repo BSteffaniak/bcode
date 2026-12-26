@@ -9,6 +9,8 @@
 //!   lease expires;
 //! * a handle that failed is restarted after an exponential backoff, which resets once the
 //!   trigger admits an event again; a handle that finished on its own stays finished;
+//! * a trigger that reports its configuration as invalid, at its start or later, stays failed
+//!   without a restart until the binding's kind or configuration changes;
 //! * held leases are renewed every third of their lifetime, and a handle whose lease could not
 //!   be renewed is stopped.
 //!
@@ -73,7 +75,7 @@ pub struct TriggerPass {
     pub started: usize,
     /// Handles stopped because their binding was removed, changed or lost.
     pub stopped: usize,
-    /// Handles that failed and were scheduled for restart.
+    /// Triggers that failed: scheduled for restart, or settled by a wrong configuration.
     pub failed: usize,
     /// When the next pass has work to do: a lease renewal, a restart or a takeover.
     pub next_wake: Option<Timestamp>,
@@ -113,7 +115,25 @@ impl Slot {
         }
     }
 
+    /// Whether nothing is left to do until the binding changes: the trigger finished, or its
+    /// configuration is invalid.
+    const fn is_settled(&self) -> bool {
+        matches!(
+            self.health,
+            TriggerHealth::Finished | TriggerHealth::Failed { .. }
+        )
+    }
+
+    /// Record a failure: a wrong configuration settles the slot, anything else schedules a
+    /// restart.
     fn fail(&mut self, error: &TriggerError, now: Timestamp, backoff: TriggerBackoff) {
+        if let TriggerError::Config(problem) = error {
+            self.retry_at = None;
+            self.health = TriggerHealth::Failed {
+                error: problem.clone(),
+            };
+            return;
+        }
         let healthy = self.emitted.swap(0, Ordering::SeqCst) > 0;
         self.restarts = if healthy { 1 } else { self.restarts + 1 };
         let retry_at = now.plus_millis(backoff.delay(self.restarts));
@@ -306,6 +326,9 @@ async fn supervise(
             }
         }
     }
+    if slot.is_settled() {
+        return settle(core, id, slot, now).await;
+    }
     if let Some(lease) = slot.lease.clone()
         && now.since(slot.renewed_at) >= renew_every
     {
@@ -325,14 +348,6 @@ async fn supervise(
             }
         }
     }
-    if matches!(slot.health, TriggerHealth::Finished) {
-        if let Some(lease) = slot.lease.take() {
-            core.storage
-                .release_trigger_lease(id.as_str(), &lease, now)
-                .await?;
-        }
-        return Ok(());
-    }
     if slot.handle.is_none() {
         if let Some(retry_at) = slot.retry_at
             && retry_at > now
@@ -347,9 +362,27 @@ async fn supervise(
             return Ok(());
         }
         start(core, id, bound, kind, slot, now, report).await?;
+        if slot.is_settled() {
+            return settle(core, id, slot, now).await;
+        }
     }
     if slot.lease.is_some() {
         report.wake_at(slot.renewed_at.plus_millis(renew_every));
+    }
+    Ok(())
+}
+
+/// Release the lease of a slot that starts nothing more.
+async fn settle(
+    core: &Core,
+    id: &BindingId,
+    slot: &mut Slot,
+    now: Timestamp,
+) -> Result<(), EngineError> {
+    if let Some(lease) = slot.lease.take() {
+        core.storage
+            .release_trigger_lease(id.as_str(), &lease, now)
+            .await?;
     }
     Ok(())
 }
@@ -427,9 +460,6 @@ async fn start(
             slot.retry_at = None;
             slot.health = TriggerHealth::Running;
             report.started += 1;
-        }
-        Err(TriggerError::Config(problem)) => {
-            slot.health = TriggerHealth::Failed { error: problem };
         }
         Err(error) => {
             slot.fail(&error, now, core.triggers.backoff);

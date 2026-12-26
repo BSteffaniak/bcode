@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bcode_workflow_models::contract::{
-    HANDLE_UNKNOWN_CODE, RuntimeDescription, StepAbortRequest, StepKindDescriptor,
-    StepKindsDescription, StepRunRequest, StepRunResponse, TriggerKindDescriptor,
-    TriggerKindsDescription, TriggerPollRequest, TriggerPollResponse, runtime, step, trigger,
+    HANDLE_UNKNOWN_CODE, INVALID_CONFIG_CODE, RuntimeDescription, StepAbortRequest,
+    StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
+    TriggerKindDescriptor, TriggerKindsDescription, TriggerPollRequest, TriggerPollResponse,
+    runtime, step, trigger,
 };
 use bcode_workflow_models::{
     Diagnostic, EffectClass, PluginStep, ScriptStep, Step, StepKind, Submission, TaskId,
-    TaskOutcome, Timestamp, TriggerBinding, TriggerEvent, Workflow,
+    TaskOutcome, Timestamp, TriggerBinding, TriggerEvent, TriggerHealth, Workflow,
 };
 use serde_json::{Value, json};
 
@@ -550,6 +551,56 @@ async fn plugin_triggers_admit_each_event_once_with_its_cursor() {
     }
     engine.stop_triggers().await.unwrap();
     assert_eq!(runs(&*storage).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_plugin_that_refuses_the_configuration_is_not_polled_again() {
+    let feed = Arc::new(Feed::default());
+    let handler_feed = Arc::clone(&feed);
+    let services: Arc<dyn PluginServices> = Arc::new(FakeServices::default().plugin(
+        "test.feed",
+        &[TRIGGER_INTERFACE_ID],
+        move |op, payload| {
+            if op == trigger_op("poll") {
+                feed_plugin(&handler_feed, op, payload);
+                return Err(PluginCallError::Service {
+                    code: INVALID_CONFIG_CODE.into(),
+                    message: "there is no topic named news".into(),
+                });
+            }
+            Ok(feed_plugin(&handler_feed, op, payload))
+        },
+    ));
+    let contributions = collect_contributions(
+        &services,
+        &[],
+        TaskRegistry::with_builtins(),
+        TriggerKinds::with_builtins(),
+        ContributionOptions::default(),
+    )
+    .await;
+    let clock = ManualClock::new(Timestamp(1_000));
+    let (engine, _) = engine(contributions, &clock);
+    let mut workflow = Workflow::new("fed", Vec::new());
+    workflow
+        .triggers
+        .push(TriggerBinding::new("feed", json!({"topic": "news"})).named("news"));
+    engine
+        .bind_triggers(&[TriggerSource::new(workflow)], &[])
+        .await
+        .unwrap();
+    let failed = TriggerHealth::Failed {
+        error: "there is no topic named news".into(),
+    };
+    eventually(|| async {
+        engine.supervise_triggers().await.unwrap();
+        engine.trigger_status().await.unwrap()[0].health == failed
+    })
+    .await;
+    clock.advance(1_000_000);
+    engine.supervise_triggers().await.unwrap();
+    assert_eq!(engine.trigger_status().await.unwrap()[0].health, failed);
+    assert_eq!(feed.polls.lock().unwrap().len(), 1);
 }
 
 async fn runs(storage: &dyn Storage) -> Vec<String> {

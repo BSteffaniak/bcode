@@ -36,6 +36,10 @@ pub struct Source {
     pub fail_starts: AtomicU32,
     /// Runs that fail right after emitting an event.
     pub fail_runs: AtomicU32,
+    /// Runs that panic right after emitting an event.
+    pub panic_runs: AtomicU32,
+    /// Runs that find their configuration wrong right after emitting an event.
+    pub misconfigured_runs: AtomicU32,
 }
 
 impl Default for Source {
@@ -46,6 +50,8 @@ impl Default for Source {
             starts: Mutex::new(BTreeMap::new()),
             fail_starts: AtomicU32::new(0),
             fail_runs: AtomicU32::new(0),
+            panic_runs: AtomicU32::new(0),
+            misconfigured_runs: AtomicU32::new(0),
         }
     }
 }
@@ -86,6 +92,14 @@ pub struct WatcherKind {
     pub owner: String,
 }
 
+/// Use up one of the planned failures in `left`, if any is left.
+fn take(left: &AtomicU32) -> bool {
+    left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+        left.checked_sub(1)
+    })
+    .is_ok()
+}
+
 fn sequence(cursor: Option<&Value>) -> usize {
     cursor
         .and_then(|cursor| cursor.get("seq"))
@@ -124,14 +138,7 @@ impl TriggerKind for WatcherKind {
             .expect("starts")
             .entry(self.owner.clone())
             .or_default() += 1;
-        if self
-            .source
-            .fail_starts
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
-        {
+        if take(&self.source.fail_starts) {
             return Err(TriggerError::Failed(
                 "the change stream is unavailable".into(),
             ));
@@ -163,14 +170,12 @@ impl TriggerKind for WatcherKind {
                 ))
                 .await?;
                 seq = next;
-                if source
-                    .fail_runs
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                        left.checked_sub(1)
-                    })
-                    .is_ok()
-                {
+                if take(&source.fail_runs) {
                     return Err(TriggerError::Failed("the change stream broke".into()));
+                }
+                assert!(!take(&source.panic_runs), "the watcher tripped");
+                if take(&source.misconfigured_runs) {
+                    return Err(TriggerError::Config("no such stream".into()));
                 }
             }
         }))

@@ -36,7 +36,7 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 /// Why a poll produced no answer.
 #[derive(Debug)]
 pub enum PollError {
-    /// The binding's configuration is unusable; the engine stops the binding.
+    /// The binding's configuration is unusable; the engine stops the binding until it changes.
     Config(String),
     /// Reading the repository failed; the engine retries with backoff.
     Failed(String),
@@ -156,9 +156,10 @@ fn repository(path: &str) -> Result<Repository, PollError> {
             path.display()
         )));
     }
+    // A path without a checkout may get one later, so the configuration is not at fault.
     Repository::discover(&path, CommandLog::default()).map_err(|error| match error {
         bcode_git::GitError::NotARepository(_) => {
-            PollError::Config(format!("{} is not inside a git worktree", path.display()))
+            PollError::Failed(format!("{} is not inside a git worktree", path.display()))
         }
         other => PollError::Failed(other.to_string()),
     })

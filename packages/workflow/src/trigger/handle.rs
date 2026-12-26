@@ -31,14 +31,15 @@ impl StopSignal {
 #[derive(Debug)]
 pub struct TriggerHandle {
     stop: watch::Sender<bool>,
-    done: watch::Receiver<bool>,
+    /// Closes when the task ends, however it ends.
+    running: watch::Receiver<()>,
     task: Option<JoinHandle<Result<(), TriggerError>>>,
 }
 
 impl TriggerHandle {
     /// Run `trigger` on its own task. It receives a [`StopSignal`] and should return `Ok(())`
-    /// soon after a stop is requested; returning an error asks the supervisor to restart it
-    /// with backoff, and returning `Ok(())` on its own marks the binding finished.
+    /// soon after a stop is requested; returning an error or panicking asks the supervisor to
+    /// restart it with backoff, and returning `Ok(())` on its own marks the binding finished.
     ///
     /// # Panics
     ///
@@ -49,16 +50,16 @@ impl TriggerHandle {
         Fut: Future<Output = Result<(), TriggerError>> + Send + 'static,
     {
         let (stop, stopped) = watch::channel(false);
-        let (finished, done) = watch::channel(false);
+        let (alive, running) = watch::channel(());
         let future = trigger(StopSignal(stopped));
         let task = tokio::spawn(async move {
-            let result = future.await;
-            finished.send_replace(true);
-            result
+            // Dropped on every way out of the task: a return, a panic and an abort.
+            let _alive = alive;
+            future.await
         });
         Self {
             stop,
-            done,
+            running,
             task: Some(task),
         }
     }
@@ -76,18 +77,16 @@ impl TriggerHandle {
         })
     }
 
-    /// Whether the trigger's task has ended.
+    /// Whether the trigger's task has ended: by returning, by panicking or by being ended.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        *self.done.borrow()
+        self.running.has_changed().is_err()
     }
 
     /// Resolves when the trigger's task ends.
     pub(crate) fn finished(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut done = self.done.clone();
-        async move {
-            let _ = done.wait_for(|done| *done).await;
-        }
+        let mut running = self.running.clone();
+        async move { while running.changed().await.is_ok() {} }
     }
 
     /// Ask the trigger to stop and wait for it. Dropping this future aborts the task.
@@ -161,6 +160,17 @@ mod tests {
             std::future::pending().await
         });
         (handle, ended)
+    }
+
+    #[tokio::test]
+    async fn a_panic_ends_the_trigger_with_its_message() {
+        let mut handle = TriggerHandle::spawn(|_stop| async { panic!("the stream is gone") });
+        tokio::time::timeout(Duration::from_secs(10), handle.finished())
+            .await
+            .expect("the end is noticed");
+        assert!(handle.is_finished());
+        let error = handle.join().await.expect_err("a panic is a failure");
+        assert!(error.to_string().contains("the stream is gone"), "{error}");
     }
 
     #[tokio::test]
