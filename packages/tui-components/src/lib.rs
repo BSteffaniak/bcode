@@ -3,6 +3,9 @@
 #![allow(clippy::multiple_crate_versions)]
 
 //! Reusable Bcode TUI components.
+//!
+//! Each module needs the Cargo feature of its name. Syntax highlighting also needs `syntax`,
+//! which `all` does not enable.
 
 #[cfg(any(feature = "source-viewer", feature = "diff-viewer"))]
 mod source_text;

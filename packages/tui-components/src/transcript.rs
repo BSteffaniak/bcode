@@ -97,7 +97,7 @@ impl TranscriptContainerStyle {
     /// Resolve the full-width geometry producers lay out against.
     ///
     /// Content width, content column, and border/padding rows all come from
-    /// the same frame that [`apply_transcript_container`] paints with.
+    /// the same frame that [`apply_transcript_container`] paints with. `None` for plain recipes.
     #[must_use]
     pub fn geometry(self, width: u16) -> Option<LineFrameGeometry> {
         let available = usize::from(width.max(1));

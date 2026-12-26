@@ -60,7 +60,7 @@ pub fn tool_card_header(icon: Span, title: Span) -> Line {
     Line::from_spans(vec![icon, title])
 }
 
-/// Append a Bcode tool-card key/value row when a value is present.
+/// Append a Bcode tool-card key/value row when a value is present and non-empty.
 pub fn push_tool_card_detail(
     rows: &mut Vec<Line>,
     key: &str,

@@ -85,7 +85,8 @@ pub fn diff_from_text_at_lines(
     )
 }
 
-/// Build a line-offset Bcode diff document with an optional syntax palette.
+/// Build a line-offset Bcode diff document with an optional syntax palette; `None` highlights
+/// with the default one.
 #[must_use]
 pub fn diff_from_text_at_lines_with_palette(
     label: &str,

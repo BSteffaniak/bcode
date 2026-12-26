@@ -87,6 +87,7 @@ pub struct PortableArtifactChunk<'a> {
 /// Stateful artifact acquisition remains an explicit separate producer capability.
 pub trait PortableVisualAdapter {
     /// Maximum bytes needed from this reference; `None` disables automatic fetching.
+    /// The registry caps it at 64 KiB.
     fn artifact_preview_limit(
         &self,
         _reference_key: &str,
@@ -337,7 +338,7 @@ impl PortableVisualRegistry {
 
     /// Deliver a bounded verified artifact chunk only to an enabled compatible
     /// static producer. Successful delivery invalidates all older prepared output
-    /// through the registry's artifact-state revision.
+    /// through the registry's artifact-state revision. A chunk over 64 KiB is rejected.
     #[must_use]
     pub fn deliver_artifact(
         &self,

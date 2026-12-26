@@ -19,7 +19,7 @@ pub fn source_viewer_style(theme: bmux_tui_components::theme::ComponentTheme) ->
 pub struct SourceViewerInput<'a> {
     /// Path or language hint used for syntax highlighting.
     pub label: &'a str,
-    /// Optional semantic syntax palette.
+    /// Semantic syntax palette; `None` highlights with the default one.
     #[cfg(feature = "syntax")]
     pub syntax_palette: Option<SyntaxPalette>,
     /// Source text to display.

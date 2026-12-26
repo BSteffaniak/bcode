@@ -39,11 +39,14 @@ pub struct CanonicalPluginVisual {
     /// Plugin-owned payload.
     pub payload: Value,
     /// Whether this visual is from live partial arguments.
+    /// [`CanonicalToolVisual::from_draft_view`] leaves it `false`.
     pub streaming: bool,
 }
 
 impl CanonicalToolVisual {
     /// Build a plugin visual from one complete canonical tool request.
+    ///
+    /// Returns `None` if `arguments_json` is not valid JSON.
     #[must_use]
     pub fn from_request(
         invocation_id: &str,
@@ -75,6 +78,9 @@ impl CanonicalToolVisual {
 
     /// Build the existing native contribution adapter envelope without decoding
     /// or formatting the opaque plugin payload.
+    ///
+    /// A payload that is not a JSON object is discarded. The contribution's `operation` is not
+    /// applied.
     #[must_use]
     pub fn from_contribution(contribution: &bcode_session_models::ToolContributionEvent) -> Self {
         Self::from_artifact(&ToolArtifact {
@@ -136,6 +142,8 @@ impl CanonicalToolVisual {
     }
 
     /// Build a canonical plugin visual from a final semantic artifact.
+    ///
+    /// Metadata that is not a JSON object is left out of the payload.
     #[must_use]
     pub fn from_artifact(artifact: &ToolArtifact) -> Self {
         let mut payload = if artifact.metadata.is_object() {

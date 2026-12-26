@@ -20,7 +20,7 @@ pub struct SourcePreviewOptions<'a> {
     pub syntax_hint: &'a str,
     /// Available terminal width in cells.
     pub width: u16,
-    /// Optional semantic syntax palette.
+    /// Semantic syntax palette; `None` highlights with the default one.
     #[cfg(feature = "syntax")]
     pub syntax_palette: Option<SyntaxPalette>,
     /// Maximum number of source lines to render.
@@ -99,7 +99,8 @@ impl<'a> SourcePreviewOptions<'a> {
 /// The renderer highlights only the source lines that will be displayed,
 /// preserves syntax state across those lines, and clips styled spans after
 /// highlighting so horizontal truncation does not affect tokenization.
-/// It never reads beyond `options.max_lines + 1` lines from `contents`.
+/// It never reads beyond `options.max_lines + 1` lines from `contents`. ANSI escape sequences
+/// in them are not interpreted.
 #[must_use]
 pub fn source_preview_lines(contents: &str, options: &SourcePreviewOptions<'_>) -> Vec<Line> {
     let max_width = preview_width(options.width, options.line_prefix);

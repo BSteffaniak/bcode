@@ -155,6 +155,8 @@ impl PermissionDialogState {
     }
 
     /// Update the count of currently pending requests sharing this permission's batch.
+    ///
+    /// `None` counts the requests from this one to the end of the batch; 0 counts as 1.
     pub fn set_batch_remaining(&mut self, remaining: Option<usize>) {
         self.batch_remaining = remaining.map(|count| count.max(1));
     }
@@ -653,12 +655,12 @@ impl PermissionDialogState {
         true
     }
 
-    /// Focus next action.
+    /// Focus next action, keeping any pending decline confirmation.
     pub fn focus_next(&mut self) {
         self.focused_action = self.focused_action.saturating_add(1) % self.action_count();
     }
 
-    /// Focus previous action.
+    /// Focus previous action, keeping any pending decline confirmation.
     pub fn focus_previous(&mut self) {
         if self.focused_action == 0 {
             self.focused_action = self.action_count().saturating_sub(1);
