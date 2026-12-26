@@ -91,7 +91,7 @@ pub fn synthesize(prompt: &str) -> Result<String, String> {
     synthesize_inner(prompt, false)
 }
 
-/// Produce source-backed section updates for the opt-in `progressive-v1` fixture.
+/// Produce source-backed section updates when the host instructions ask for them.
 /// Facts, decisions and unfinished work are independent keyed records, never size padding.
 ///
 /// # Errors
