@@ -2578,7 +2578,7 @@ impl Assistant {
         self.scroll.set(next.min(max));
     }
 
-    /// A pointer event. `None` when it is outside the panel (and no divider drag runs).
+    /// A pointer event. `None` when it is outside the panel.
     pub fn mouse(&mut self, event: &Event, place: &Place, ui: &UiContext) -> Option<Outcome> {
         let Event::Mouse(mouse) = event else {
             return None;

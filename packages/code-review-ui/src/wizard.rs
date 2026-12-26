@@ -136,7 +136,6 @@ impl SourceType {
     }
 }
 
-/// What an input on the wizard asks the app to do.
 /// Picker id of the row that looks a typed pull request up with the provider.
 const PULL_LOOKUP_ID: &str = "pull-lookup";
 
@@ -158,6 +157,7 @@ fn names_pull(query: &str, pull: &PullRequestSummary) -> bool {
 /// Picker id of the stack step's over-limit warning row (`enter` dismisses it).
 const STACK_LIMIT_WARNING_ID: &str = "stack-limit-warning";
 
+/// What an input on the wizard asks the app to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WizardOutcome {
     /// Nothing happened.
@@ -594,13 +594,13 @@ impl Wizard {
             .collect()
     }
 
-    /// Ids marked in the current listing (commit ids or paths).
+    /// Ids of the commits marked in the current listing.
     #[must_use]
     pub fn marked(&self) -> &[String] {
         &self.marked
     }
 
-    /// Whether any listing or provider call is running.
+    /// Whether the step's listing or the provider's pull requests are loading.
     #[must_use]
     pub const fn loading(&self) -> bool {
         self.listing.loading || (self.pulls_requested && self.pulls.is_none())

@@ -1065,7 +1065,8 @@ pub async fn discover(services: ReviewServices) -> Vec<PublisherEntry> {
 ///
 /// # Errors
 ///
-/// Returns the first failing hunk, attribution, or preview call's message.
+/// Returns a message when nothing is selected to publish, or the first failing preview call's
+/// message.
 pub async fn prepare(
     services: ReviewServices,
     context: PrepareContext,

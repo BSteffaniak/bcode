@@ -1136,7 +1136,6 @@ const fn pill(tiers: &Tiers) -> Style {
     tiers.overlay.patch(tiers.text)
 }
 
-/// `a` mixed into `b` by `share`, when both are RGB colors.
 /// Most of the comparison hue in the row tint of lines new since a baseline.
 const SINCE_TINT_SHARE: f64 = 0.22;
 
@@ -1413,6 +1412,7 @@ fn lift_styles(tiers: &Tiers) -> LiftStyles {
     }
 }
 
+/// `a` mixed into `b` by `share`, when both are RGB colors.
 fn mixed(a: Option<Color>, b: Option<Color>, share: f64) -> Option<Color> {
     match (a?, b?) {
         (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => Some(Color::from(bmux_color::mix(
@@ -1424,8 +1424,8 @@ fn mixed(a: Option<Color>, b: Option<Color>, share: f64) -> Option<Color> {
     }
 }
 
-/// Text color readable on a `fill` background: the tiers' `on_accent` ink when the fill is
-/// RGB, else the canvas color.
+/// Text color readable on a `fill` background: black or white when the fill is RGB, else the
+/// canvas color.
 fn on(fill: Color, tiers: &Tiers) -> Color {
     match fill {
         Color::Rgb(r, g, b) => Color::from(tiers::readable_extreme(Rgb::new(r, g, b))),

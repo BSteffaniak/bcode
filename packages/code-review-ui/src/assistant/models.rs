@@ -202,7 +202,7 @@ impl ModelState {
         )
     }
 
-    /// The model and effort `target` runs with: the session's own when known, else the app
+    /// The model and effort `session` runs with: the session's own when known, else the app
     /// default's (else Bcode's default model).
     #[must_use]
     pub fn effective(&self, session: Option<&str>) -> (Option<ModelOption>, Option<String>) {

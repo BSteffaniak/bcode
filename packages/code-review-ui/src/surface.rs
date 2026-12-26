@@ -8,7 +8,7 @@
 //!   Frames never call services: rendering reports the visible range to the document, and the
 //!   next `poll` issues what it asks for.
 //! * **Screen.** A header row ([`super::chrome`]), the body, and a footer row. The body is a BMUX
-//!   `panel_group` of bordered panes ([`super::panels`]): the file panel ([`super::files`]), the
+//!   `panel_layout` of bordered panes ([`super::panels`]): the file panel ([`super::files`]), the
 //!   review document, and the optional threads panel. Each frame lays the body out twice: once
 //!   with a probe in the document's place to learn its size, then, after the document list is
 //!   prepared at exactly that size, for real. Painting and event routing use that second layout,

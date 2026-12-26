@@ -267,7 +267,7 @@ pub async fn count_waiting(services: &ReviewServices, sessions: &[String]) -> us
 /// Prompts already waiting when sessions stepped in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Waiting {
-    /// None waited, or stepping out.
+    /// None waited, stepping out, or left uncounted ([`BypassWaitingPrompts::Leave`]).
     #[default]
     None,
     /// This many were approved.

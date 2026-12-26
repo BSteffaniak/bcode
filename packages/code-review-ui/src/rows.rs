@@ -2333,15 +2333,15 @@ fn indented(lines: Vec<Line>, prefix: &str, width: usize) -> Vec<Line> {
         .collect()
 }
 
-/// `text` rendered as markdown in `width` cells, at most `max` rows (an ellipsis row after
-/// them marks elided rows).
+/// `text` rendered as markdown in `width` cells, at most `max` rows (the last an ellipsis row
+/// when rows were elided).
 #[must_use]
 pub fn markdown_lines(text: &str, width: usize, max: usize, theme: &ReviewTheme) -> Vec<Line> {
     markdown(text, width, max, theme)
 }
 
-/// `text` rendered as markdown in `width` cells: its first `max` rows, with an ellipsis row
-/// after them when rows were elided.
+/// `text` rendered as markdown in `width` cells: at most `max` rows, the last an ellipsis row
+/// when rows were elided.
 fn markdown(text: &str, width: usize, max: usize, theme: &ReviewTheme) -> Vec<Line> {
     markdown_cut(text, width, max, theme).0
 }

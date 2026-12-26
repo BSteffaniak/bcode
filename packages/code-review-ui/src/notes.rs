@@ -193,7 +193,7 @@ pub struct RemoteNote {
 /// One queued service call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mutation {
-    /// Save a new draft (a new thread, or a reply when `thread_id` names an existing thread).
+    /// Save a new draft (a new thread, or a reply when a thread with this `anchor` exists).
     Save {
         /// Local comment id until the save completes.
         local: String,

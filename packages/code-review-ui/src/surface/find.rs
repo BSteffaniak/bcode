@@ -641,7 +641,7 @@ impl ReviewSurface {
     }
 
     /// Store the current presentation state on the workspace and save it when it changed
-    /// (checked at most once per interval unless `now` is forced).
+    /// (checked at most once per interval unless `force`).
     pub(super) fn persist_presentation(&mut self, force: bool) {
         let now = Instant::now();
         if !force

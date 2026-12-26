@@ -570,7 +570,7 @@ impl Composer {
     }
 }
 
-/// `path:12-14`, `path`, or `review` for an anchor.
+/// `path:12-14`, `path`, or `the review` for an anchor.
 #[must_use]
 pub fn anchor_label(anchor: &DocAnchor) -> String {
     let path = anchor

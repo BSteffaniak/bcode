@@ -397,12 +397,12 @@ pub enum ClientToolReply {
 /// Whether the app's tools and profile are registered with Bcode.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ToolLinkState {
-    /// Connecting (or connecting again after Bcode went away).
+    /// Connecting for the first time.
     #[default]
     Connecting,
     /// Registered; sessions claimed are offered the tools.
     Ready,
-    /// Registration failed, with why (retried later).
+    /// Registration failed or the connection closed, with why (retried later).
     Failed(String),
 }
 

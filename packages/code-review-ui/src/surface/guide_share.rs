@@ -11,8 +11,8 @@
 //! * **Browser.** "Guide: Open in browser" renders the whole version as one HTML page (every
 //!   section, citations linking to their excerpts) and asks the page plugin to serve it on its
 //!   own localhost origin, under the same capability token and content security policy as any
-//!   page (scripts and network off). Without the plugin it writes a self-contained file to the
-//!   temporary directory and opens that.
+//!   page (network off, scripts as `[page] js` allows). Without the plugin it writes a
+//!   self-contained file to the temporary directory and opens that.
 //! * **Template.** "Guide: walk me through this review, with a template…" lists the built-in
 //!   and configured templates; choosing one puts the request with that template in the
 //!   assistant's input for the reviewer to add directions.

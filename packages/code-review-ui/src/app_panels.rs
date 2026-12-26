@@ -163,7 +163,7 @@ const fn dock_size(length: DockLength) -> Size {
 }
 
 impl AppPanels {
-    /// Lay the app out in `area`: the assistant present while `open` (`sizing` its sizes),
+    /// Lay the app out in `area`: the assistant present while there is a `sizing` (its sizes),
     /// shown alone where only one panel fits while `focused`.
     pub fn sync(&mut self, area: Rect, sizing: Option<AssistantSizing>, focused: bool) {
         let layout = self.layout.get_mut();

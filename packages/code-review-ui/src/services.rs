@@ -418,8 +418,8 @@ impl ReviewServices {
 
     /// The providers and contributors to ask now: the built-in ones, plus those a running
     /// Bcode's plugins offer once they are found. Finding them starts on the first call, in the
-    /// background, so nothing built in waits for Bcode (or starts it) and the standalone app works
-    /// without it.
+    /// background (a [`crate::host::StandaloneHost`] starts Bcode for it when needed), so nothing
+    /// built in waits for Bcode and the standalone app works without it.
     #[must_use]
     pub fn providers(&self) -> ProviderRegistry {
         if !self
@@ -518,7 +518,7 @@ impl ReviewServices {
         Arc::clone(&self.conversation)
     }
 
-    /// The review assistant's tool categories.
+    /// The review assistant's configuration.
     #[must_use]
     pub fn assistant_config(&self) -> Arc<crate::assistant::profile::AssistantConfig> {
         Arc::clone(&self.assistant)

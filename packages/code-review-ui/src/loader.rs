@@ -1042,7 +1042,7 @@ pub async fn token(
     Ok(response.token)
 }
 
-/// Save `workspace` (its presentation state) with `workspace-update`.
+/// Save the whole record `workspace` with `workspace-update`, replacing the stored one.
 ///
 /// # Errors
 ///
@@ -1102,7 +1102,7 @@ pub fn transient_viewed_record(
 ///
 /// # Errors
 ///
-/// Returns the first failing call's message.
+/// Returns the first failing call's message; the review created and what moved before it stay.
 pub async fn save_as(
     services: ReviewServices,
     transient: bcode_code_review_models::ReviewWorkspace,

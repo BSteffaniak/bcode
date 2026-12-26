@@ -176,7 +176,7 @@ impl PathCompletion {
         (outcome, accepted)
     }
 
-    /// Whether the completion was dismissed.
+    /// Whether the completion is open (neither dismissed nor accepted).
     #[must_use]
     pub const fn is_active(&self) -> bool {
         self.state.is_active()
