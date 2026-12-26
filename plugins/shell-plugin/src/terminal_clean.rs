@@ -24,6 +24,8 @@ const RETAINED_HISTORY_ROWS: usize = 0;
 pub struct TerminalCleanSummary {
     /// Number of bytes written to the normalized transcript.
     pub bytes_written: u64,
+    /// Number of lines written to the normalized transcript.
+    pub lines_written: u64,
     /// Bounded head of the normalized transcript, cut at a character boundary.
     pub head: String,
     /// Bounded tail of the normalized transcript.
@@ -39,6 +41,7 @@ pub struct TerminalCleanWriter<W> {
     head: ByteHead,
     tail: ByteTail,
     bytes_written: u64,
+    lines_written: u64,
     /// The previous byte was a carriage return.
     after_return: bool,
 }
@@ -62,6 +65,7 @@ impl<W: Write> TerminalCleanWriter<W> {
             head: ByteHead::new(max_tail_bytes),
             tail: ByteTail::new(max_tail_bytes),
             bytes_written: 0,
+            lines_written: 0,
             after_return: false,
         }
     }
@@ -94,6 +98,9 @@ impl<W: Write> TerminalCleanWriter<W> {
             bytes_written: self
                 .bytes_written
                 .saturating_add(u64::try_from(remaining.len()).unwrap_or(u64::MAX)),
+            lines_written: self
+                .lines_written
+                .saturating_add(line_count(remaining.as_bytes())),
             head: head.text(),
             tail: tail.text(),
             tail_truncated: tail.truncated,
@@ -107,6 +114,7 @@ impl<W: Write> TerminalCleanWriter<W> {
         self.writer.flush()?;
         Ok(TerminalCleanSummary {
             bytes_written: self.bytes_written,
+            lines_written: self.lines_written,
             head: self.head.text(),
             tail: self.tail.text(),
             tail_truncated: self.tail.truncated,
@@ -132,8 +140,15 @@ impl<W: Write> TerminalCleanWriter<W> {
         self.bytes_written = self
             .bytes_written
             .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        self.lines_written = self.lines_written.saturating_add(line_count(bytes));
         Ok(())
     }
+}
+
+/// Lines of normalized text, each of which ends in a newline.
+fn line_count(text: &[u8]) -> u64 {
+    let lines = text.split(|byte| *byte == b'\n').count() - 1;
+    u64::try_from(lines).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +456,7 @@ mod tests {
             let summary = cleaner.finish().expect("cleaner finishes");
             assert_eq!(String::from_utf8(log).unwrap(), expected, "{chunk}");
             assert_eq!(summary.bytes_written, expected.len() as u64);
+            assert_eq!(summary.lines_written, expected.lines().count() as u64);
             assert!(summary.tail_truncated && expected.ends_with(&summary.tail));
             assert!(summary.head.len() <= 64 && summary.head.len() > 32);
             assert!(expected.starts_with(&summary.head), "{chunk}");

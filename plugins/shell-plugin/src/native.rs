@@ -7,9 +7,9 @@ use bcode_config::{
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
-    ToolArtifact, ToolArtifactRef, ToolContributionArtifact, ToolDefinition,
-    ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage, ToolInvocationRequest,
-    ToolInvocationResponse, ToolInvocationResult, ToolList,
+    TOOL_ARTIFACT_OUTPUT_LINES_KEY, ToolArtifact, ToolArtifactRef, ToolContributionArtifact,
+    ToolDefinition, ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage,
+    ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult, ToolList,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use contracts::{
@@ -873,6 +873,8 @@ struct TerminalStreamOutput {
     clean: LimitedOutput,
     /// Leading bytes of the normalized output, bounded like the tail in `clean`.
     clean_head: String,
+    /// Lines of the whole normalized output, also when `clean` holds only its tail.
+    clean_lines: u64,
     raw_artifact_path: Option<PathBuf>,
     replay_artifact_path: Option<PathBuf>,
     clean_artifact_path: Option<PathBuf>,
@@ -2094,6 +2096,7 @@ fn terminal_shell_response(
                 format_commands: input.format_commands,
                 presentation_policy: Some(input.presentation_policy),
             },
+            input.stream_output.clean_lines,
             Some(semantic_ref),
             replay_ref,
         )),
@@ -2551,6 +2554,7 @@ where
     let clean_bytes = clean_summary.tail.into_bytes();
     Ok(TerminalStreamOutput {
         clean_head: clean_summary.head,
+        clean_lines: clean_summary.lines_written,
         raw: raw.limited_output(DEFAULT_MAX_OUTPUT_BYTES),
         replay: replay.limited_output(DEFAULT_MAX_OUTPUT_BYTES),
         clean: limit_output_bytes_with_original(
@@ -2818,9 +2822,12 @@ fn valid_utf8_prefix_len(bytes: &[u8], max_len: usize) -> usize {
 fn shell_run_artifact(
     tool_call_id: &str,
     result: &ShellRunResult,
+    output_lines: u64,
     clean_ref: Option<ToolArtifactRef>,
     raw_ref: Option<ToolArtifactRef>,
 ) -> ToolInvocationResult {
+    let mut metadata = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
+    metadata[TOOL_ARTIFACT_OUTPUT_LINES_KEY] = output_lines.into();
     ToolInvocationResult::Artifact {
         artifact: ToolArtifact {
             artifact_id: format!("{tool_call_id}-shell-run"),
@@ -2829,7 +2836,7 @@ fn shell_run_artifact(
             schema_version: SHELL_SCHEMA_VERSION,
             tool_call_id: Some(tool_call_id.to_string()),
             title: Some("Shell run".to_string()),
-            metadata: serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+            metadata,
             refs: clean_ref.into_iter().chain(raw_ref).collect(),
         },
     }
@@ -4538,6 +4545,46 @@ mod tests {
             serde_json::from_str(&response.output).expect("terminal response JSON");
         assert_eq!(final_output["columns"], 132);
         assert_eq!(final_output["rows"], 40);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_result_states_the_lines_of_its_whole_output() {
+        let environment = isolated_config_environment("output-lines");
+        for (command, lines) in [("seq 3000", 3000), ("printf 'one'", 1), ("true", 0)] {
+            let response = run_terminal_shell_command_with_environment(
+                ServiceEventEmitter::default(),
+                &bcode_plugin_sdk::ServiceCancellation::default(),
+                bcode_plugin_sdk::TransientProgressLimits::default(),
+                "test-output-lines",
+                &ShellRunArguments {
+                    background: None,
+                    leave_running: None,
+                    command: command.to_owned(),
+                    cwd: None,
+                    timeout_ms: Some(60_000),
+                    columns: Some(80),
+                    rows: Some(24),
+                    format_commands: None,
+                },
+                json!({}),
+                TerminalRunPaths {
+                    bcode_runtime: None,
+                    session_cwd: None,
+                    artifact_dir: None,
+                    inputs: None,
+                    primary_presentation: None,
+                },
+                &environment,
+            );
+            let Some(ToolInvocationResult::Artifact { artifact }) = response.result else {
+                panic!("expected shell artifact");
+            };
+            assert_eq!(
+                artifact.metadata[TOOL_ARTIFACT_OUTPUT_LINES_KEY], lines,
+                "{command}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -6419,6 +6466,7 @@ mod tests {
                 started: Instant::now(),
                 stream_output: &TerminalStreamOutput {
                     clean_head: String::new(),
+                    clean_lines: 0,
                     raw,
                     replay,
                     clean,
@@ -6506,6 +6554,7 @@ mod tests {
                 started: Instant::now(),
                 stream_output: &TerminalStreamOutput {
                     clean_head: String::new(),
+                    clean_lines: 0,
                     raw,
                     replay,
                     clean,
