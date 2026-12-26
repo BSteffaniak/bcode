@@ -48,6 +48,8 @@ impl DaemonHistoryContextProvider {
     ///
     /// `privacy` is the caller's classification of the requested history. This constructor
     /// grants incorporation into the conversational model, not transfer to judgement.
+    /// Nothing is searched when `budget_bytes` is zero, the policy's execution class is not
+    /// ordinary, or the request or policy fails validation.
     #[must_use]
     pub fn new(
         client: BcodeClient,

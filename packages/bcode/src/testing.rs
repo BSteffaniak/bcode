@@ -660,7 +660,7 @@ fn run_scripted_tool_outcome(
     })
 }
 
-/// Finite deterministic permission-decision script.
+/// Finite deterministic permission-decision script. Requests are denied once it is exhausted.
 #[derive(Debug, Clone)]
 pub struct ScriptedPermissionPolicy {
     state: Arc<Mutex<ScriptedPermissionState>>,

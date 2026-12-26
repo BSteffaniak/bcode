@@ -288,6 +288,7 @@ impl ConfiguredModelOptions {
     /// Fingerprint effective configuration and normalized selection without exposing
     /// configuration contents, credentials, or provider-private data. This is a
     /// compatibility guard, not a durable configuration snapshot or authorization.
+    /// [`Self::plugin_config`] is not part of the fingerprint.
     /// # Errors
     /// Returns a configuration error if loading, selection or serialization fails.
     pub fn configuration_fingerprint(&self) -> Result<String> {
@@ -347,7 +348,9 @@ impl ConfiguredModelOptions {
     /// Inspect central configuration and bundled model metadata without provider requests.
     ///
     /// # Errors
-    /// Returns a secret-safe configuration error for an invalid explicit selection.
+    /// Returns a secret-safe configuration error when configuration cannot be loaded, the
+    /// selection or its authentication reference is invalid, or the bundled model catalog is
+    /// unavailable.
     pub fn discover(&self) -> Result<ConfiguredModelDiscovery> {
         let config = self.load()?;
         let resolved = self.selection(&config);
@@ -486,6 +489,9 @@ impl ModelSelector {
     }
 
     /// Parse either `model` or `provider:model` selector text.
+    ///
+    /// The text is split at its first `:`, so use [`Self::new`] or [`Self::with_provider`] for
+    /// model IDs that contain one.
     #[must_use]
     pub fn from_text(selector: impl AsRef<str>) -> Self {
         let selector = selector.as_ref();
@@ -548,6 +554,9 @@ impl RetryPolicy {
     }
 
     /// Require a normalized retryable provider failure; opaque invocation failures stay terminal.
+    ///
+    /// Only rate-limit, network, timeout, provider-internal, and overload failures are retried. A
+    /// provider retry hint longer than the maximum delay ends retrying.
     #[must_use]
     pub const fn normalized_only(mut self) -> Self {
         self.normalized_only = true;
@@ -555,6 +564,9 @@ impl RetryPolicy {
     }
 
     /// Configure exponential backoff capped at `max_delay`.
+    ///
+    /// A provider retry hint also lengthens the delay. Without [`Self::normalized_only`], a hint
+    /// beyond the cap is shortened to it.
     #[must_use]
     pub const fn with_max_delay(mut self, max_delay: Duration) -> Self {
         self.max_delay = max_delay;
@@ -564,6 +576,8 @@ impl RetryPolicy {
     /// Configure deterministic bounded jitter in milliseconds.
     ///
     /// Jitter is derived from request identity and attempt, requiring no RNG/global state.
+    /// It never extends a delay past the maximum, so it has no effect unless
+    /// [`Self::with_max_delay`] leaves headroom. It is ignored with [`Self::normalized_only`].
     #[must_use]
     pub const fn with_jitter_millis(mut self, jitter_millis: u64) -> Self {
         self.jitter_millis = jitter_millis;
@@ -576,7 +590,9 @@ impl RetryPolicy {
         self.max_retries
     }
 
-    /// Return the fixed delay before each retry.
+    /// Return the base delay before the first retry.
+    ///
+    /// Later delays can be longer when [`Self::with_max_delay`] raises the cap.
     #[must_use]
     pub const fn delay(self) -> Duration {
         self.base_delay
@@ -721,6 +737,10 @@ impl FallbackPolicy {
     }
 
     /// Append a provider/model fallback.
+    ///
+    /// A fallback replaces both the provider and the model; an unqualified selector clears the
+    /// provider. Only rate-limit, network, timeout, model-not-found, unsupported-feature,
+    /// provider-internal, overload, and opaque invocation failures move on to a fallback.
     #[must_use]
     pub fn fallback(mut self, selector: impl Into<ModelSelector>) -> Self {
         self.fallbacks.push(selector.into());
@@ -856,6 +876,7 @@ impl<S> TypedToolContext<S> {
     /// # Errors
     ///
     /// Returns an error when `metadata` cannot be serialized.
+    /// `Ok(false)` means the event was not accepted.
     pub fn report_progress<M>(
         &self,
         message: impl Into<String>,
@@ -1122,13 +1143,17 @@ impl GenerateTextBuilder {
     }
 
     /// Configure ordered provider/model fallbacks for provider-originated failures.
+    ///
+    /// Replaces a configured [`Self::retry_policy`].
     #[must_use]
     pub fn fallback_policy(mut self, policy: FallbackPolicy) -> Self {
         self.agent = self.agent.fallback_policy(policy);
         self
     }
 
-    /// Configure fixed-delay retries for provider-originated failures.
+    /// Configure bounded retries for provider-originated failures.
+    ///
+    /// Replaces a configured [`Self::fallback_policy`].
     #[must_use]
     pub fn retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.agent = self.agent.retry_policy(policy);
@@ -1362,6 +1387,8 @@ impl StreamTextBuilder {
     }
 
     /// Configure ordered provider/model fallbacks for this streaming request.
+    ///
+    /// Replaces a configured [`Self::retry_policy`].
     #[must_use]
     pub fn fallback_policy(mut self, policy: FallbackPolicy) -> Self {
         self.agent = self.agent.fallback_policy(policy);
@@ -1369,6 +1396,8 @@ impl StreamTextBuilder {
     }
 
     /// Configure bounded cancellation-aware retries for this streaming request.
+    ///
+    /// Replaces a configured [`Self::fallback_policy`].
     #[must_use]
     pub fn retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.agent = self.agent.retry_policy(policy);
@@ -1389,6 +1418,10 @@ impl StreamTextBuilder {
     }
 
     /// Run the request with a caller-supplied provider.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[must_use]
     pub fn run<P>(self, provider: P) -> TextStream
     where
@@ -1655,13 +1688,17 @@ impl<T> GenerateObjectBuilder<T> {
     }
 
     /// Configure ordered provider/model fallbacks for provider-originated failures.
+    ///
+    /// Replaces a configured [`Self::retry_policy`].
     #[must_use]
     pub fn fallback_policy(mut self, policy: FallbackPolicy) -> Self {
         self.agent = self.agent.fallback_policy(policy);
         self
     }
 
-    /// Configure fixed-delay retries for provider-originated failures.
+    /// Configure bounded retries for provider-originated failures.
+    ///
+    /// Replaces a configured [`Self::fallback_policy`].
     #[must_use]
     pub fn retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.agent = self.agent.retry_policy(policy);
@@ -1690,8 +1727,8 @@ impl<T> GenerateObjectBuilder<T> {
     /// # Errors
     ///
     /// Returns an error when provider invocation fails, the runtime is cancelled, the provider
-    /// reports an error, the model output is not valid JSON, schema validation fails, or decoding
-    /// into `T` fails.
+    /// reports an error, the model output is not valid JSON, schema validation fails, repair
+    /// attempts configured with [`Self::options`] are exhausted, or decoding into `T` fails.
     pub async fn run<P>(self, provider: &mut P) -> Result<T>
     where
         T: DeserializeOwned + schemars::JsonSchema,
@@ -1711,6 +1748,8 @@ impl<T> GenerateObjectBuilder<T> {
         .await
     }
     /// Run the request with explicit structured-output options and a caller-supplied provider.
+    ///
+    /// `options` replaces any set with [`Self::options`].
     ///
     /// # Errors
     ///
@@ -1753,7 +1792,9 @@ pub enum ObjectStreamItem<T> {
     ///
     /// Incomplete object/string/array delimiters are closed only when the strict JSON parser
     /// reports an end-of-input error. Syntactically invalid prefixes are never repaired into a
-    /// partial value. A value is emitted only when it differs from the prior partial value.
+    /// partial value. Once the buffer has a closing brace, only the text from the first `{` to
+    /// the last `}` is parsed, without repair. A value is emitted only when it differs from the
+    /// prior partial value.
     Partial(serde_json::Value),
     /// Parsed partial JSON object state that currently satisfies the configured schema.
     ///
@@ -2014,6 +2055,9 @@ impl<T> StreamObjectBuilder<T> {
     }
 
     /// Configure structured-output options.
+    ///
+    /// Currently has no effect: neither [`Self::run`] nor [`Self::run_with_options`] reads them.
+    /// Pass options to [`Self::run_with_options`] instead.
     #[must_use]
     pub fn options(mut self, options: StructuredOutputOptions) -> Self {
         self.options = Some(options);
@@ -2062,6 +2106,10 @@ impl<T> StreamObjectBuilder<T> {
     }
 
     /// Run the request with a caller-supplied provider and schema derived from `T`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[must_use]
     pub fn run<P>(self, provider: P) -> ObjectStream<T>
     where
@@ -2072,6 +2120,13 @@ impl<T> StreamObjectBuilder<T> {
     }
 
     /// Run the request with explicit structured-output options.
+    ///
+    /// Failures arrive as [`ObjectStreamItem::Error`]. Nonzero `max_repairs` is rejected with
+    /// [`BcodeError::StructuredStreamingRepairsUnsupported`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[must_use]
     pub fn run_with_options<P>(
         self,
@@ -2152,6 +2207,10 @@ pub fn stream_object_builder<T>() -> StreamObjectBuilder<T> {
 }
 
 /// Stream a typed structured object with a caller-supplied provider using default settings.
+///
+/// # Panics
+///
+/// Panics when called outside a Tokio runtime.
 #[must_use]
 pub fn stream_object<T, P>(provider: P, prompt: impl Into<String>) -> ObjectStream<T>
 where
@@ -2228,8 +2287,13 @@ where
 
 /// Stream text with a caller-supplied provider using default agent settings.
 ///
-/// This is the smallest lean-core streaming helper. It returns normalized [`AgentStreamItem`]
-/// values and does not launch the TUI, require the daemon, or enable app/bundled-plugin features.
+/// This is the smallest lean-core streaming helper. It returns a [`TextStream`] of
+/// [`TextStreamItem`] values and does not launch the TUI, require the daemon, or enable
+/// app/bundled-plugin features.
+///
+/// # Panics
+///
+/// Panics when called outside a Tokio runtime.
 #[must_use]
 pub fn stream_text<P>(provider: P, prompt: impl Into<String>) -> TextStream
 where
@@ -2304,6 +2368,10 @@ where
 }
 
 /// Stream text with a caller-supplied provider and model selector using default agent settings.
+///
+/// # Panics
+///
+/// Panics when called outside a Tokio runtime.
 #[must_use]
 pub fn stream_text_with_model<P>(
     provider: P,
@@ -2364,7 +2432,7 @@ pub enum BcodeError {
     #[cfg(feature = "config")]
     #[error("failed to load Bcode provider defaults: {0}")]
     Config(#[from] bcode_config::ConfigError),
-    /// Hook callback failed.
+    /// Hook callback failed, or a hook or model middleware panicked.
     #[error("hook error: {0}")]
     Hook(String),
     /// Response cache lookup, storage, or coordination failed.
@@ -4280,7 +4348,9 @@ fn text_from_message(message: &ModelMessage) -> Option<String> {
     })
 }
 
-/// Policy for runtime tool invocation failures.
+/// Policy for inline tool handler failures.
+///
+/// It does not apply to plugin-backed tools or to a custom [`AgentBuilder::tool_invoker`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolFailurePolicy {
     /// Fail the complete turn immediately.
@@ -5494,7 +5564,7 @@ impl ProviderRegistry {
         Ok(self)
     }
 
-    /// Register provider capabilities.
+    /// Register provider capabilities under the plugin ID in their `provider_id`.
     #[must_use]
     pub fn provider_capabilities(mut self, capabilities: ProviderCapabilities) -> Self {
         let provider_plugin_id = capabilities.provider_id.clone();
@@ -5628,7 +5698,8 @@ pub enum BcodeMode {
     /// Run directly in-process without daemon IPC.
     #[default]
     Embedded,
-    /// Route operations through a daemon-backed client.
+    /// Give the handle a daemon client (with the `daemon-client` feature) for daemon operations.
+    /// Agents built from the handle still run in-process.
     Daemon,
 }
 
@@ -5670,7 +5741,8 @@ pub struct ProviderSetupAuthReport {
 /// One effective or named model candidate from Bcode configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderSetupCandidateReport {
-    /// Named model profile, or `None` for the effective default selection.
+    /// Named model profile behind the candidate; `None` when the effective default selection
+    /// uses no profile.
     pub model_profile: Option<String>,
     /// Selected model provider plugin ID.
     pub provider_plugin_id: String,
@@ -5683,7 +5755,8 @@ pub struct ProviderSetupCandidateReport {
 /// Safe read-only provider setup report for embedding applications.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderSetupReport {
-    /// Effective default followed by configured named model profiles.
+    /// Effective default followed by configured named model profiles. Profiles without a model
+    /// ID, or repeating a listed provider/model pair, are omitted.
     pub candidates: Vec<ProviderSetupCandidateReport>,
 }
 
@@ -5736,7 +5809,8 @@ impl Bcode {
     ///
     /// # Errors
     ///
-    /// Returns an error if an existing config layer cannot be read, parsed, or composed.
+    /// Returns an error if an existing config layer cannot be read, parsed, or composed, or if
+    /// required runtime authentication metadata is invalid.
     #[cfg(feature = "config")]
     pub fn configured() -> Result<Self> {
         Ok(Self::builder().load_provider_defaults()?.build())
@@ -5746,7 +5820,9 @@ impl Bcode {
     /// This does not contact a provider; callers may explicitly discover capabilities afterward.
     ///
     /// # Errors
-    /// Returns a secret-safe configuration error or a provider discovery error.
+    /// Returns a secret-safe configuration error for an invalid selection, a missing model or
+    /// provider, or unavailable authentication, and a plugin error when plugin discovery or
+    /// loading fails.
     #[cfg(all(feature = "config", feature = "embedded-plugins"))]
     pub async fn configured_embedded_with_options(
         options: &ConfiguredModelOptions,
@@ -6084,7 +6160,9 @@ impl Bcode {
         Ok(self.provider_setup_report_from_config(&config, &runtime_auth))
     }
 
-    /// Build a deterministic safe setup report from explicit configuration and runtime auth state.
+    /// Build a safe setup report from explicit configuration and runtime auth state.
+    ///
+    /// The effective default selection still applies process environment overrides.
     #[cfg(all(feature = "config", feature = "embedded-plugins"))]
     #[must_use]
     pub fn provider_setup_report_from_config(
@@ -6256,6 +6334,8 @@ impl Bcode {
         self.daemon_client.as_ref()
     }
     /// Return provider capabilities for an embedded provider plugin.
+    ///
+    /// The request carries an empty provider context, not this handle's.
     ///
     /// # Errors
     ///
@@ -6666,6 +6746,8 @@ impl BcodeBuilder {
     }
 
     /// Configure provider/model defaults from a Bcode configuration and explicit environment.
+    ///
+    /// The provider request context is left unchanged.
     #[cfg(feature = "config")]
     #[must_use]
     pub fn provider_defaults_from_config_environment(
@@ -6803,7 +6885,8 @@ impl BcodeBuilder {
     ///
     /// # Errors
     ///
-    /// Returns an error if an existing config layer cannot be read, parsed, or composed.
+    /// Returns an error if an existing config layer cannot be read, parsed, or composed, or if
+    /// required runtime authentication metadata is invalid.
     #[cfg(feature = "config")]
     pub fn load_provider_defaults(self) -> Result<Self> {
         let config = bcode_config::load_config()?;
@@ -7244,9 +7327,11 @@ pub struct FrontendTurnSnapshot {
     pub turn_id: String,
     /// Current materialized lifecycle status.
     pub status: FrontendTurnStatus,
-    /// Concatenated visible assistant text.
+    /// Concatenated visible assistant text from output and text-delta events.
+    /// [`FrontendEvent::TextStreamUpdated`] operations are not added to it.
     pub text: String,
-    /// Ordered assistant segment stream states keyed by stable segment identity.
+    /// Latest text stream operation per assistant segment, keyed by stable segment identity.
+    /// Earlier operations are not accumulated.
     #[serde(default)]
     pub text_streams: BTreeMap<String, bcode_session_models::TextStreamUpdate>,
     /// Concatenated compatibility projection of visible reasoning text.
@@ -7257,7 +7342,8 @@ pub struct FrontendTurnSnapshot {
     /// Provider-neutral reasoning operations in provider order.
     #[serde(default)]
     pub reasoning_events: Vec<ReasoningActivityEvent>,
-    /// Ordered structured-reasoning part stream states keyed by `activity_id/part_id`.
+    /// Latest stream operation per structured-reasoning part, keyed by `activity_id/part_id`.
+    /// Earlier operations are not accumulated.
     #[serde(default)]
     pub reasoning_text_streams: BTreeMap<String, bcode_session_models::TextStreamUpdate>,
     /// Latest cumulative provider usage.
@@ -7698,7 +7784,9 @@ impl LocalSessionStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when parent directories or files cannot be written.
+    /// Returns an error when the session has an unsupported schema version or memory records
+    /// inconsistent with its transcript, cannot be encoded, or parent directories or files cannot
+    /// be written.
     pub fn save(&self, session: &PersistedSession) -> Result<()> {
         validate_persisted_session(session)?;
         if let Some(parent) = self.path.parent() {
@@ -7987,7 +8075,8 @@ pub struct MemoryPolicy {
     pub max_item_bytes: usize,
     /// Maximum serialized bytes across accepted item messages.
     pub max_total_bytes: usize,
-    /// Most sensitive privacy class admitted to model context.
+    /// Most sensitive privacy class admitted to model context. A more sensitive item is invalid
+    /// and handled according to `failure_policy`.
     pub max_privacy: MemoryPrivacy,
     /// Failure behavior for retrieval and validation.
     pub failure_policy: MemoryFailurePolicy,
@@ -8018,10 +8107,10 @@ pub struct RetrievedMemoryEvidence {
     pub byte_len: usize,
 }
 
-/// Report for the latest memory assembly attempt.
+/// Report for the latest successful memory assembly.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemoryRetrievalReport {
-    /// Accepted items in final relevance order.
+    /// Accepted items in admission order: by relevance, unless a context ranker reordered them.
     pub accepted: Vec<RetrievedMemoryEvidence>,
     /// Stable non-secret failure/filter diagnostics.
     pub diagnostics: Vec<String>,
@@ -8180,6 +8269,8 @@ impl AgentSession {
     }
 
     /// Return the latest memory retrieval/filtering report.
+    ///
+    /// A request that fails during memory retrieval leaves the previous report in place.
     #[must_use]
     pub const fn memory_report(&self) -> &MemoryRetrievalReport {
         &self.memory_report
@@ -8287,6 +8378,9 @@ impl AgentSession {
     }
 
     /// Create an in-memory branch of this session without copying the configured persistence store.
+    ///
+    /// Only the agent and session state are copied. Context, history, and memory providers, the
+    /// memory policy and ranker, and the memory report are reset to their defaults.
     #[must_use]
     pub fn branch(&self) -> Self {
         Self::new(self.agent.clone(), self.session.clone())
@@ -8439,8 +8533,8 @@ impl AgentSession {
     ///
     /// # Errors
     ///
-    /// Returns an error when provider invocation fails, the runtime is cancelled, or the provider
-    /// reports an error.
+    /// Returns an error when context or memory retrieval fails, provider invocation fails, the
+    /// runtime is cancelled, the provider reports an error, or persistence fails.
     pub async fn generate_text_with_provider<P>(
         &mut self,
         provider: &mut P,
@@ -8823,6 +8917,8 @@ impl fmt::Debug for Agent {
 
 impl Agent {
     /// Replace the nonblocking runtime event sink for subsequent turns.
+    ///
+    /// This also removes persistence and observability adapters configured on the builder.
     #[must_use]
     pub fn with_invocation_event_sink(mut self, sink: Arc<dyn TurnEventSink>) -> Self {
         self.invocation_event_sink = sink;
@@ -8989,11 +9085,12 @@ impl Agent {
         .await
     }
 
-    /// Generate and deserialize a structured object using the agent's embedded provider.
+    /// Generate and deserialize a structured object using the agent's configured provider (its
+    /// provider factory, otherwise the embedded plugin provider).
     ///
     /// # Errors
     ///
-    /// Returns an error when no embedded provider is configured, provider invocation fails,
+    /// Returns an error when no provider is configured, provider invocation fails,
     /// structured JSON cannot be extracted, schema validation fails, or deserialization fails.
     #[cfg(feature = "embedded-plugins")]
     pub async fn generate_object<T>(&self, prompt: impl Into<String>) -> Result<T>
@@ -9014,7 +9111,8 @@ impl Agent {
             .await
     }
 
-    /// Run multimodal structured generation using the configured embedded provider.
+    /// Run multimodal structured generation using the configured provider (the provider factory,
+    /// otherwise the embedded plugin provider).
     ///
     /// This preserves the configured provider's authentication and model selection. No tools
     /// are discovered by this method; the caller supplies bounded normalized messages.
@@ -9055,11 +9153,13 @@ impl Agent {
     /// Generate and deserialize a structured object using explicit options and cancellation.
     ///
     /// This is the application-facing embedded-provider path when callers need bounded repair and
-    /// end-to-end cancellation without taking ownership of provider construction.
+    /// end-to-end cancellation without taking ownership of provider construction. A configured
+    /// provider factory takes precedence. `timeout` and `metadata` replace the agent's own for
+    /// this call, and `timeout` applies to each attempt separately.
     ///
     /// # Errors
     ///
-    /// Returns an error when no embedded provider is configured, provider invocation fails,
+    /// Returns an error when no provider is configured, provider invocation fails,
     /// cancellation is requested, structured JSON cannot be extracted, schema validation fails,
     /// repair attempts are exhausted, or deserialization fails.
     #[cfg(feature = "embedded-plugins")]
@@ -9352,14 +9452,19 @@ impl Agent {
         .await
     }
 
-    /// Stream text using the agent's configured embedded provider.
+    /// Stream text using the agent's configured provider (its provider factory, otherwise the
+    /// embedded plugin provider).
     ///
     /// The returned stream yields high-level [`TextStreamItem`] values and does not require the
     /// TUI or daemon when an embedded plugin provider is configured.
     ///
     /// # Errors
     ///
-    /// Returns an error when no embedded provider is configured.
+    /// Returns an error when no provider is configured.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[cfg(feature = "embedded-plugins")]
     pub fn stream_text(&self, prompt: impl Into<String>) -> Result<TextStream> {
         let provider: Box<dyn ModelProviderInvoker> = self.provider_factory.as_ref().map_or_else(
@@ -9387,6 +9492,10 @@ impl Agent {
     /// # Errors
     ///
     /// Returns an error when no provider factory is configured.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[cfg(not(feature = "embedded-plugins"))]
     pub fn stream_text(&self, prompt: impl Into<String>) -> Result<TextStream> {
         let provider = self
@@ -9405,7 +9514,8 @@ impl Agent {
         ))
     }
 
-    /// Stream text using the agent's configured embedded provider and cancellation token.
+    /// Stream text using the agent's configured provider (its provider factory, otherwise the
+    /// embedded plugin provider) and a cancellation token.
     ///
     /// Cancelling the token requests provider cancellation and terminates the stream with a
     /// [`TextStreamItem::Error`] containing [`BcodeError::Runtime`] and
@@ -9413,7 +9523,11 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// Returns an error when no embedded provider is configured.
+    /// Returns an error when no provider is configured.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[cfg(feature = "embedded-plugins")]
     pub fn stream_text_with_cancellation(
         &self,
@@ -9441,6 +9555,10 @@ impl Agent {
     /// # Errors
     ///
     /// Returns an error when no provider factory is configured.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[cfg(not(feature = "embedded-plugins"))]
     pub fn stream_text_with_cancellation(
         &self,
@@ -9463,6 +9581,10 @@ impl Agent {
     ///
     /// The returned stream yields text deltas, reasoning deltas, tool-call events, warnings, usage,
     /// a final response, or an error.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[must_use]
     pub fn stream_text_with_provider<P>(&self, provider: P, prompt: impl Into<String>) -> TextStream
     where
@@ -9476,6 +9598,10 @@ impl Agent {
     /// Cancelling the token requests provider cancellation and terminates the stream with a
     /// [`TextStreamItem::Error`] containing [`BcodeError::Runtime`] and
     /// [`RuntimeError::Cancelled`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[must_use]
     pub fn stream_text_with_provider_and_cancellation<P>(
         &self,
@@ -9494,6 +9620,10 @@ impl Agent {
     }
 
     /// Stream a complete provider/tool turn through the generic scoped event surface.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[must_use]
     pub fn stream<P>(&self, provider: P, prompt: impl Into<String>) -> ScopedAgentStream
     where
@@ -9503,6 +9633,10 @@ impl Agent {
     }
 
     /// Stream a complete provider/tool turn with explicit cancellation.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[must_use]
     pub fn stream_with_cancellation<P>(
         &self,
@@ -9619,9 +9753,13 @@ impl Agent {
     /// delegates scheduling exactly once to the canonical runtime, and returns per-call results in
     /// provider order.
     ///
+    /// SDK tool hooks are not run, and calls resolve against every registered tool, including those
+    /// excluded by [`AgentBuilder::restrict_tools`] or [`AgentBuilder::read_only_tools`].
+    ///
     /// # Errors
     ///
-    /// Returns an error when the round budget is exhausted or complete-batch authorization fails.
+    /// Returns an error when the round budget is exhausted, complete-batch authorization fails, or
+    /// the tool host context cannot be built (for example, from a relative artifact root).
     pub async fn execute_tool_batch_with_round_state(
         &self,
         calls: &[ToolCall],
@@ -10034,6 +10172,8 @@ impl Agent {
 
     /// Create a stateful session backed by an extensible persistence adapter.
     ///
+    /// A restored session's ID replaces the agent's session ID.
+    ///
     /// # Errors
     ///
     /// Returns an error when persisted state exists but cannot be read or requires repair.
@@ -10404,6 +10544,9 @@ impl AgentBuilder {
     }
 
     /// Configure provider/model selection from a [`ModelSelector`].
+    ///
+    /// An unqualified selector clears any configured provider plugin ID; use [`Self::model`] to
+    /// keep it.
     #[must_use]
     pub fn model_selector(mut self, selector: impl Into<ModelSelector>) -> Self {
         let selector = selector.into();
@@ -10676,7 +10819,10 @@ impl AgentBuilder {
         self
     }
 
-    /// Configure fixed-delay retry behavior for provider-originated failures.
+    /// Configure bounded retry behavior for provider-originated failures.
+    ///
+    /// Replaces any planner set by [`Self::fallback_policy`] or
+    /// [`Self::provider_round_planner`].
     #[must_use]
     pub fn retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.provider_round_planner = Arc::new(policy);
@@ -10685,6 +10831,8 @@ impl AgentBuilder {
     }
 
     /// Configure ordered provider/model fallbacks for provider-originated failures.
+    ///
+    /// Replaces any planner set by [`Self::retry_policy`] or [`Self::provider_round_planner`].
     #[must_use]
     pub fn fallback_policy(mut self, policy: FallbackPolicy) -> Self {
         self.cache_routing_identity = Some(format!("fallback:{policy:?}"));
@@ -10938,14 +11086,21 @@ impl AgentBuilder {
     /// Restrict this agent to an exact set of tool names.
     ///
     /// This only narrows the tools enabled by the active agent profile; it cannot expose a tool
-    /// disabled by that profile.
+    /// disabled by that profile. It limits the tools advertised to the model and those resolved by
+    /// non-streaming generation; streaming turns and the direct tool execution methods still
+    /// resolve calls to any registered tool.
     #[must_use]
     pub fn restrict_tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.tool_restriction = Some(tools.into_iter().map(Into::into).collect());
         self
     }
 
-    /// Restrict this agent to tools declared read-only by their owners.
+    /// Restrict this agent to inline tools whose policy preparation declares a web, read, or
+    /// read-only operation.
+    ///
+    /// Plugin-backed tools are excluded, whatever their owners declare. As with
+    /// [`Self::restrict_tools`], streaming turns and the direct tool execution methods still
+    /// resolve calls to any registered tool.
     #[must_use]
     pub const fn read_only_tools(mut self) -> Self {
         self.read_only_tools = true;
@@ -10953,6 +11108,9 @@ impl AgentBuilder {
     }
 
     /// Configure the active agent/profile ID used by shared policy evaluation.
+    ///
+    /// This replaces any configured agent policy with the built-in default for this ID and
+    /// discards a custom permission policy, so call it before other policy setters.
     #[must_use]
     pub fn agent_id(mut self, agent_id: impl Into<String>) -> Self {
         self.profile_id = agent_id.into();
@@ -10971,7 +11129,8 @@ impl AgentBuilder {
         self
     }
 
-    /// Configure the working directory used by shared path-boundary policy evaluation.
+    /// Configure the working directory used by shared path-boundary policy evaluation and passed
+    /// to tools.
     #[must_use]
     pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(cwd.into());
@@ -11053,6 +11212,9 @@ impl AgentBuilder {
     }
 
     /// Configure a custom permission policy implementation.
+    ///
+    /// It takes the place of the agent policy and ask callback. A later [`Self::agent_id`],
+    /// [`Self::agent_config`], or other agent-policy setter discards it.
     #[must_use]
     pub fn custom_permission_policy<P>(mut self, policy: P) -> Self
     where
@@ -11062,7 +11224,7 @@ impl AgentBuilder {
         self
     }
 
-    /// Discover plugin-backed tools from the configured embedded plugin runtime.
+    /// Discover plugin-backed tools from the configured embedded plugin runtime and register them.
     ///
     /// # Errors
     ///
@@ -11174,6 +11336,8 @@ impl AgentBuilder {
 }
 
 /// Request for text generation.
+///
+/// No method of this crate accepts it; use [`GenerateTextBuilder`].
 #[derive(Debug, Clone)]
 pub struct GenerateTextRequest {
     /// User prompt.
@@ -11245,9 +11409,9 @@ pub struct GenerateTextResponse {
 impl GenerateTextResponse {
     /// Return aggregate provider-reported usage across all completed provider rounds.
     ///
-    /// This is `None` when the provider supplied no usage. Individual buckets remain `None` when
-    /// any completed provider round omitted that bucket. Estimated values are never mixed into
-    /// this provider-reported aggregate.
+    /// This is `None` when the provider supplied no usage. Rounds that report no usage at all are
+    /// left out of the sums; a bucket is `None` when any round that did report usage omitted it.
+    /// Estimated values are never mixed into this provider-reported aggregate.
     #[must_use]
     pub const fn usage(&self) -> Option<&TokenUsage> {
         self.runtime.usage.as_ref()

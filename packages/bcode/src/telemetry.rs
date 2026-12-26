@@ -25,7 +25,7 @@ mod metrics {
 
     /// Stable SDK metric names emitted by [`SdkMetricsLayer`].
     pub mod names {
-        /// Completed model requests.
+        /// Finished model requests, whether they succeeded or failed.
         pub const MODEL_REQUESTS: &str = "bcode.sdk.model_requests";
         /// Model request wall-clock latency in milliseconds.
         pub const MODEL_REQUEST_LATENCY_MS: &str = "bcode.sdk.model_request.latency_ms";
@@ -71,7 +71,7 @@ mod metrics {
         pub const USAGE_UNAVAILABLE: &str = "bcode.sdk.usage_unavailable";
         /// Estimated monetary cost in micros of the labeled currency.
         pub const COST_MICROS: &str = "bcode.sdk.cost_micros";
-        /// Requests for which no non-zero cost estimate was available.
+        /// Requests for which no cost estimate was available.
         pub const COST_UNAVAILABLE: &str = "bcode.sdk.cost_unavailable";
     }
 
