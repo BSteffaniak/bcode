@@ -2,7 +2,7 @@
 //!
 //! This module owns clap, never the plugin ABI. Static and native hosts supply
 //! the same inert declarations and dispatch the resulting `CliInvocation` through
-//! the activation-scoped `bcode.cli/v1` extension.
+//! an activation-scoped [`PortableCliInvoker`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,7 +36,7 @@ pub struct PortableCliRegistry {
 /// Activation-bound local extension adapter supplied by the plugin host.
 /// Implementations must retain the selected instance until the returned future settles.
 pub trait PortableCliInvoker: Send + Sync {
-    /// Invoke exactly once, using `bcode.cli/v1`; never use model-tool routing.
+    /// Invoke exactly once; never use model-tool routing.
     fn invoke(
         &self,
         plugin_id: String,

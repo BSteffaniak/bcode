@@ -10,7 +10,8 @@ use bcode_provider_auth_models::external::{
 };
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 
-/// Discover, review and approve a connection through the daemon, then offer model selection.
+/// Discover, review and approve a connection through the daemon, then save its recommended model
+/// for startup unless a provider or model is already selected explicitly.
 pub async fn connect_command() -> Result<(), CliError> {
     require_terminal()?;
     let config = bcode_config::load_config()?;

@@ -15,7 +15,7 @@ mod external_setup;
 mod native_setup;
 pub use external_setup::save_recommended_external_model;
 
-/// Interactive startup is opt-in for terminal launches, not automation.
+/// Interactive startup is opt-out for terminal launches, and never runs in automation.
 const fn interactive_startup(terminal: bool, ci: bool, opted_out: bool) -> bool {
     terminal && !ci && !opted_out
 }
