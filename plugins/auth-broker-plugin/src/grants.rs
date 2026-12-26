@@ -16,8 +16,10 @@ use std::{
     sync::Arc,
 };
 
-/// A stored key does not expire. Reading it again this often picks up a replacement even when the
-/// old key still works; a refused key is read again at once.
+/// The lifetime given to a stored key, which has none.
+///
+/// Reading it again `RENEW_AHEAD_SECONDS` before the end picks up a replacement even when the old
+/// key still works; a refused key is read again at once.
 const KEY_REREAD_SECONDS: u64 = 1800;
 
 type Clock = fn() -> u64;
