@@ -932,6 +932,49 @@ impl SessionManager {
         Ok(event)
     }
 
+    /// Commit an import record and the imported history after it in one transaction.
+    ///
+    /// Subscribers are notified of each event after the commit, no faster than they follow.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session does not exist or the events cannot be persisted. No
+    /// event is stored then.
+    pub(crate) async fn append_imported_events(
+        &self,
+        session_id: SessionId,
+        events: Vec<(SessionEventKind, Option<SessionEventProvenance>)>,
+    ) -> Result<(), SessionError> {
+        /// Notices sent between two looks at how far the subscribers are.
+        const NOTICES: usize = 256;
+        /// Longest wait for a subscriber that does not follow.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_millis(20);
+
+        Box::pin(self.ensure_session_loaded(session_id)).await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let events = handle
+                .append_imported_events(events, self.next_activity_timestamp_ms())
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, SessionError>((events, summary))
+        }
+        .await;
+        self.release_persistent_idle_session_resources(session_id)
+            .await;
+        let (events, summary) = outcome?;
+        for (index, event) in events.into_iter().enumerate() {
+            if index % NOTICES == NOTICES - 1 {
+                let deadline = tokio::time::Instant::now() + PATIENCE;
+                while self.mutation_tx.len() >= NOTICES && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }
+            self.publish_committed_mutation(event, summary.clone());
+        }
+        Ok(())
+    }
+
     pub(crate) fn next_activity_timestamp_ms(&self) -> u64 {
         loop {
             let previous = self.activity_clock_ms.load(Ordering::Acquire);

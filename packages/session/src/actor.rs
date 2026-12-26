@@ -646,6 +646,19 @@ impl SessionHandle {
         .await?
     }
 
+    pub(crate) async fn append_imported_events(
+        &self,
+        events: Vec<(SessionEventKind, Option<SessionEventProvenance>)>,
+        activity_timestamp_ms: u64,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        self.send(|reply| SessionCommand::AppendImportedEvents {
+            events,
+            activity_timestamp_ms,
+            reply,
+        })
+        .await?
+    }
+
     pub(crate) async fn harness_submission_evidence(
         &self,
         submission_id: String,
@@ -1865,6 +1878,11 @@ enum SessionCommand {
         activity_timestamp_ms: u64,
         reply: oneshot::Sender<Result<Vec<SessionEvent>, SessionError>>,
     },
+    AppendImportedEvents {
+        events: Vec<(SessionEventKind, Option<SessionEventProvenance>)>,
+        activity_timestamp_ms: u64,
+        reply: oneshot::Sender<Result<Vec<SessionEvent>, SessionError>>,
+    },
     AppendEvent {
         kind: SessionEventKind,
         provenance: Option<SessionEventProvenance>,
@@ -2135,6 +2153,20 @@ enum SessionCommand {
         reply: oneshot::Sender<()>,
     },
     Shutdown(oneshot::Sender<()>),
+}
+
+/// Let an imported compaction summarize everything before it.
+///
+/// Source ordinals are not canonical sequences: creation and import events precede the imported
+/// history and must be accounted for.
+const fn rebase_imported_compaction(kind: &mut SessionEventKind, sequence: u64) {
+    if let SessionEventKind::ContextCompacted {
+        compacted_through_sequence,
+        ..
+    } = kind
+    {
+        *compacted_through_sequence = sequence.saturating_sub(1);
+    }
 }
 
 struct SessionActor {
@@ -2424,6 +2456,15 @@ impl SessionActor {
                     .await,
                 );
             }
+            SessionCommand::AppendImportedEvents {
+                events,
+                activity_timestamp_ms,
+                reply,
+            } => {
+                let _ = reply.send(
+                    Box::pin(self.append_imported_events(events, activity_timestamp_ms)).await,
+                );
+            }
             command => return Box::pin(self.handle_read_command(command)).await,
         }
         false
@@ -2567,6 +2608,7 @@ impl SessionActor {
             | SessionCommand::RepriceUsage { .. }
             | SessionCommand::AppendUsage { .. }
             | SessionCommand::ResolvePermissionBatch { .. }
+            | SessionCommand::AppendImportedEvents { .. }
             | SessionCommand::AppendEvent { .. }
             | SessionCommand::RecordChildTransition { .. }
             | SessionCommand::GuardedAppend { .. }
@@ -4703,6 +4745,62 @@ impl SessionActor {
         self.state.load_status = SessionLoadStatusKind::Current;
         self.refresh_snapshot();
         Ok(events.into_iter().map(|(event, _)| event).collect())
+    }
+
+    /// Commit an import record and the history after it together.
+    async fn append_imported_events(
+        &mut self,
+        events: Vec<(SessionEventKind, Option<SessionEventProvenance>)>,
+        activity_timestamp_ms: u64,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        self.ensure_ownership()?;
+        let Some(store) = self.store.clone() else {
+            let mut appended = Vec::with_capacity(events.len());
+            for (mut kind, provenance) in events {
+                rebase_imported_compaction(&mut kind, self.state.next_sequence);
+                appended.push(
+                    self.append_event(kind, provenance, activity_timestamp_ms)
+                        .await?,
+                );
+            }
+            return Ok(appended);
+        };
+        let metrics = store.metrics();
+        let _write_guard =
+            crate::lease::acquire_session_write_lock(&store.root_path(), self.state.summary.id)?;
+        self.ensure_session_db_for_write().await?;
+        self.refresh_state_from_db_for_write().await?;
+        let mut sequence = self.state.next_sequence;
+        let mut batch = Vec::with_capacity(events.len());
+        for (mut kind, provenance) in events {
+            crate::ensure_durable_session_event_kind(&kind, Some(&metrics))?;
+            rebase_imported_compaction(&mut kind, sequence);
+            let timestamp_ms = provenance
+                .as_ref()
+                .and_then(|provenance| provenance.source_timestamp_ms)
+                .unwrap_or(activity_timestamp_ms);
+            let mut event = self.state.build_next_event(kind, timestamp_ms);
+            event.sequence = sequence;
+            event.provenance = provenance;
+            sequence = sequence.checked_add(1).ok_or_else(|| {
+                SessionError::EventSerialization("import sequence overflow".into())
+            })?;
+            batch.push((event, Some(timestamp_ms)));
+        }
+        self.db
+            .as_ref()
+            .ok_or(SessionError::DbUnavailable(self.state.summary.id))?
+            .append_event_batch(&batch)
+            .await?;
+        for (event, _) in &batch {
+            crate::record_session_event_domain_metrics(&metrics, event);
+            self.apply_appended_event(event, activity_timestamp_ms)
+                .await?;
+        }
+        self.update_manifest_and_schedule_catalog().await;
+        self.state.load_status = SessionLoadStatusKind::Current;
+        self.refresh_snapshot();
+        Ok(batch.into_iter().map(|(event, _)| event).collect())
     }
 
     async fn append_event(
