@@ -3,9 +3,9 @@ use bcode_plugin_sdk::definition::invocation_services::{Artifact, ArtifactOutcom
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
-    ImageMetadata, ImageRefContent, ToolArtifact, ToolDefinition, ToolInvocationLifecycleEvent,
-    ToolInvocationLifecycleStage, ToolInvocationRequest, ToolInvocationResponse,
-    ToolInvocationResult, ToolList, ToolResultContent,
+    ImageMetadata, ImageRefContent, TOOL_ARTIFACT_OUTPUT_LINES_KEY, ToolArtifact, ToolDefinition,
+    ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage, ToolInvocationRequest,
+    ToolInvocationResponse, ToolInvocationResult, ToolList, ToolResultContent,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::{Deserialize, Serialize};
@@ -1275,6 +1275,7 @@ fn text_tool_response(
                 "start_line": start_line.saturating_add(1),
                 "end_line": start_line.saturating_add(selected.len()),
                 "total_lines": total_lines,
+                (TOOL_ARTIFACT_OUTPUT_LINES_KEY): selected.len(),
                 "line_offset_bytes": first_line_offset,
                 "next_line_offset_bytes": next_line_offset,
                 "returned_bytes": retained_bytes,
@@ -4079,6 +4080,10 @@ mod tests {
         assert!(!response.is_error);
         assert!(response.output.starts_with("two\nthree"));
         assert!(response.output.contains("Use offset=4 to continue"));
+        let Some(ToolInvocationResult::Artifact { artifact }) = response.result else {
+            panic!("expected a file artifact");
+        };
+        assert_eq!(artifact.metadata[TOOL_ARTIFACT_OUTPUT_LINES_KEY], 2);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -10,13 +10,13 @@ pub mod interaction;
 pub use bcode_tool_models::arguments;
 pub use bcode_tool_models::client_tool;
 pub use bcode_tool_models::{
-    ToolContributionArtifact, ToolContributionEnvelope, ToolContributionEvent,
-    ToolContributionOperation, ToolContributionPersistence, ToolContributionPlacement,
-    ToolExchangeRequest, ToolExchangeResolution, ToolExchangeResolutionEvent,
-    ToolExchangeResponsePolicy, ToolInvocationInput, ToolInvocationInputResolution,
-    ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage, ToolPresentationIdentity,
-    ToolPresentationRetention, ToolPresentationScopeState, ToolPresentationUpdate,
-    ToolPresentationUpdateError, ToolPresentationUpdateScope,
+    TOOL_ARTIFACT_OUTPUT_LINES_KEY, ToolContributionArtifact, ToolContributionEnvelope,
+    ToolContributionEvent, ToolContributionOperation, ToolContributionPersistence,
+    ToolContributionPlacement, ToolExchangeRequest, ToolExchangeResolution,
+    ToolExchangeResolutionEvent, ToolExchangeResponsePolicy, ToolInvocationInput,
+    ToolInvocationInputResolution, ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage,
+    ToolPresentationIdentity, ToolPresentationRetention, ToolPresentationScopeState,
+    ToolPresentationUpdate, ToolPresentationUpdateError, ToolPresentationUpdateScope,
 };
 pub use contracts::{
     PreparedToolInvocation, TOOL_ARTIFACT_CONTEXT_SCHEMA, TOOL_ARTIFACT_CONTEXT_SCHEMA_VERSION,

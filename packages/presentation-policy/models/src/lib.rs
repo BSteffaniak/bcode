@@ -711,8 +711,8 @@ impl ResolvedSection {
 /// The terminal renderer draws only `marker`, `label`, `title`, `tool`, `target`, and `status` on
 /// message units. `count` is the number of members of a group (`5 tool calls`) and of result lines
 /// of a tool unit (`14 lines`); a template substitutes the bare number, and `plural` the `s` for
-/// it. In `fields`, `plural` joins a `tool` or `label` listed just before it, and adds nothing after
-/// other or empty fields.
+/// it. A plugin's structured result has a count only when it states one. In `fields`, `plural` joins
+/// a `tool` or `label` listed just before it, and adds nothing after other or empty fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeaderSpec {

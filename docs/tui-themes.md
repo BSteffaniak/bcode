@@ -448,10 +448,11 @@ or `visible = false` omits it. Fields of the same section (for example one
 use `marker` (the disclosure glyph), `bullet` (the theme's bullet glyph), `icon`,
 `label` (for example `Tool result`), `tool` (the display name when a rule sets
 one), `target`, `status`, `timing`, `elapsed` (the bare duration of a finished
-call), `count` (lines of the result, `14 lines`), `plural`, and `title` (the
-producer's title). Group headers may use `marker`, `bullet`, `count`
-(`5 tool calls`), `plural`, `tool` (the tool every member shares), `tools`
-(`read ×3, grep ×2`), `status`, `timing` (total duration), and `elapsed`.
+call), `count` (lines of the result, `14 lines`; none when a plugin's structured
+result does not state them), `plural`, and `title` (the producer's title). Group
+headers may use `marker`, `bullet`, `count` (`5 tool calls`), `plural`, `tool`
+(the tool every member shares), `tools` (`read ×3, grep ×2`), `status`, `timing`
+(total duration), and `elapsed`.
 
 | Unit | Default header |
 |---|---|

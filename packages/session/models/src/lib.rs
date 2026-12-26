@@ -4512,12 +4512,23 @@ pub struct ToolArtifact {
     /// Optional display title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Plugin-owned artifact metadata.
+    /// Plugin-owned artifact metadata. Hosts read only
+    /// [`bcode_tool_models::TOOL_ARTIFACT_OUTPUT_LINES_KEY`].
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub metadata: serde_json::Value,
     /// Artifact byte/sidecar references.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<ToolArtifactRef>,
+}
+
+impl ToolArtifact {
+    /// Lines of output the result stands for, when its plugin states them.
+    #[must_use]
+    pub fn output_lines(&self) -> Option<u64> {
+        self.metadata
+            .get(bcode_tool_models::TOOL_ARTIFACT_OUTPUT_LINES_KEY)?
+            .as_u64()
+    }
 }
 
 /// Reference to plugin-owned artifact bytes or structured sidecar data.
