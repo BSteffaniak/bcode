@@ -1534,8 +1534,9 @@ impl LoadedPlugin {
     ///
     /// # Errors
     ///
-    /// Returns an error when secret resolution fails, the plugin is not active, or the invocation
-    /// itself fails. A service error reported by the plugin is returned in the response.
+    /// Returns an error when the plugin is not active or the invocation itself fails. A service
+    /// error reported by the plugin is returned in the response, and a failed secret resolution is
+    /// reported to the plugin.
     pub fn invoke_service(
         &self,
         interface_id: impl Into<String>,

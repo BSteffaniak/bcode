@@ -1450,7 +1450,7 @@ impl ProductHostJob {
     /// Release of the joined job remains a separate explicit lifecycle operation.
     ///
     /// # Errors
-    /// Rejects pending, foreign, unknown, or mismatched receipts.
+    /// Rejects pending, unknown, or mismatched receipts.
     pub fn acknowledge_callback(&self, index: usize, receipt: u64) -> bmux_plugin_sdk::Result<()> {
         if self.callback_receipt(index)? != Some(receipt) {
             return Err(host_session_error("product host terminal receipt mismatch"));
