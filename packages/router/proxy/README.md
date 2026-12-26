@@ -13,7 +13,7 @@ Lightweight forwarding proxy for LLM API requests with structured observability.
 
 ```bash
 # Build/start brouter and start the proxy in one terminal.
-cargo run --package brouter_proxy -- up
+BROUTER_LOG_FILE=off cargo run --package brouter_proxy -- up
 
 # Configure pi/opencode to point to port 8581.
 # Run pi or opencode and see backend/proxy traces in the same terminal.
@@ -55,6 +55,10 @@ brouter-proxy serve --backend http://127.0.0.1:8582 --port 8581
 - `RUST_LOG=info` (default) - Request/response summary and backend output from `up`
 - `RUST_LOG=debug` or `trace` - The proxy adds no logs of its own; headers and bodies are not dumped
 
+`brouter` writes its logs to a file by default, `router/brouter.log` in the
+[Bcode state directory](../README.md#build-and-run), so they do not appear in the
+`up` terminal. Set `BROUTER_LOG_FILE=off` to see them there.
+
 Request logs include:
 
 - `request_id` - UUID for correlating requests (sent to the backend as `X-Request-ID`)
@@ -74,8 +78,11 @@ The proxy listens on all interfaces (`0.0.0.0`) and adds no authentication of it
 Only `/v1/*` paths are forwarded, so set the backend URL without `/v1` and the client
 base URL to `http://127.0.0.1:8581/v1`.
 
+The client's `Host` header is passed on to the backend, so a remote backend that
+routes by host name, such as a hosted provider API, may reject requests.
+
 ## pi/opencode Integration
 
-1. Start both services: `RUST_LOG=trace cargo run --package brouter_proxy -- up`
+1. Start both services: `BROUTER_LOG_FILE=off RUST_LOG=trace cargo run --package brouter_proxy -- up`
 2. Update provider configs to use port `8581`
 3. Run pi/opencode and observe multiplexed backend/proxy logs
