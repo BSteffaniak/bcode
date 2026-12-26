@@ -200,7 +200,7 @@ struct FakeSessions {
     lose_first_turn: AtomicBool,
     /// This daemon does not schedule the sessions: their activity is unknown.
     unscheduled: AtomicBool,
-    /// Another live daemon owns the sessions: reads and writes are refused.
+    /// Another live daemon owns the sessions: reading a turn's result is refused.
     elsewhere: AtomicBool,
     /// How the first turn ends instead of completing: `(reason, message)`.
     first_turn_fails: Mutex<Option<(String, String)>>,

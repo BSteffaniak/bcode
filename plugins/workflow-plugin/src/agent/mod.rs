@@ -52,10 +52,11 @@
 //! continuation turn in the same session (under its own idempotency key, memoed like the
 //! first) and follows that one instead, a bounded number of times.
 //!
-//! The step continues a turn only when it is provably lost: it ended as interrupted, or this
-//! daemon schedules the session and has shown it idle for `LOST_TURN_IDLE_MS` with the turn
-//! unfinished. A session this daemon does not schedule may be running in another daemon, so
-//! the step waits; one another live daemon owns (`session_active_elsewhere`) is waited on too.
+//! The step continues a turn only when it counts as lost: it ended as interrupted, or this
+//! daemon has shown the session idle for `LOST_TURN_IDLE_MS` with the turn unfinished, whether
+//! or not it schedules the session. A session whose activity it cannot tell may be running in
+//! another daemon, so the step waits; one another live daemon owns (`session_active_elsewhere`)
+//! is waited on too.
 //!
 //! # Passing problems
 //!
