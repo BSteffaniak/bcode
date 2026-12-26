@@ -314,6 +314,8 @@ pub fn retained_migration_backups(
 }
 
 /// Timing, size, and retained path for one verified migration backup.
+///
+/// A reused backup has zero plan and copy durations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedMigrationBackup {
     /// Retained backup directory.
@@ -437,6 +439,10 @@ fn required_file_evidence(
 ///
 /// Returns an error if the clock is invalid, manifest serialization fails, the source cannot be
 /// copied, the destination conflicts, destination verification fails, or the worker cannot run.
+///
+/// # Panics
+///
+/// Panics if polled outside a Tokio runtime.
 pub async fn create_retained_migration_backup(
     request: MigrationBackupRequest,
     progress: Option<BackupProgressCallback>,
@@ -454,6 +460,9 @@ pub type BackupSpacePreflight = Arc<dyn Fn(u64, bool, &Path) -> std::io::Result<
 ///
 /// # Errors
 /// Returns backup errors or a capacity-preflight failure without beginning migration.
+///
+/// # Panics
+/// Panics if polled outside a Tokio runtime.
 pub async fn create_retained_migration_backup_with_preflight(
     request: MigrationBackupRequest,
     progress: Option<BackupProgressCallback>,
@@ -602,6 +611,10 @@ fn reusable_backup(
 /// Returns an error if the blocking worker cannot run, the destination already exists, a source
 /// file cannot be copied, the destination does not match the source, or the manifest cannot be
 /// written. Incomplete destinations are retained for diagnosis.
+///
+/// # Panics
+///
+/// Panics if polled outside a Tokio runtime.
 pub async fn create_verified_migration_backup(
     source: &Path,
     destination: &Path,

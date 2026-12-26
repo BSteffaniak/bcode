@@ -558,7 +558,7 @@ pub struct SessionMigrationCanonicalReceiptEvidence {
     pub event_digest_sha256: String,
 }
 
-/// Inputs required to construct a validated migration receipt.
+/// Inputs required to construct a migration receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionMigrationReceiptRequest {
     /// Stable migration operation identity.

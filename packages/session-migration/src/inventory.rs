@@ -1476,6 +1476,9 @@ pub enum ReleasedEventKindClassification {
 }
 
 /// Return whether an event kind/schema pair belongs to the released persistence inventory.
+///
+/// At [`CURRENT_EVENT_SCHEMA`] this is `false` for many kinds that are persisted now; use
+/// [`classify_event_kind_schema`] to recognize them.
 #[must_use]
 pub fn is_released_event_kind_schema(kind: &str, schema: u16) -> bool {
     RELEASED_EVENT_VARIANTS
@@ -2461,7 +2464,9 @@ pub struct ReleasedWriterSchemaDescriptor {
     pub event_schema: u16,
 }
 
-/// Exact writer/schema combinations observed across all available refs.
+/// Writer/schema combinations observed in Git history.
+///
+/// The list is not exhaustive, so an absent pair is not proof that no build emitted it.
 pub const RELEASED_WRITER_SCHEMA_COMBINATIONS: &[ReleasedWriterSchemaDescriptor] = &[
     ReleasedWriterSchemaDescriptor {
         writer_epoch: 1,

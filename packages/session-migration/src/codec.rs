@@ -54,6 +54,8 @@ impl HistoricalEnvelope {
 
     /// Decode a recognized retired event as inert current history.
     ///
+    /// The kind and schema are not checked: any well-formed kind is wrapped.
+    ///
     /// # Errors
     ///
     /// Returns an error when the historical envelope kind is malformed.

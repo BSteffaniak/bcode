@@ -37,7 +37,8 @@ impl SessionMigrationProgressReporter {
         self.operation.snapshot().operation_id
     }
 
-    /// Publish one update, throttling intermediate determinate progress by the default interval.
+    /// Publish one update, throttling intermediate determinate progress within a stage to steps of
+    /// at least 1,048,576 units, whatever the unit.
     pub fn publish(&self, update: SessionMigrationProgress) {
         if let (Some(completed), Some(total)) = (update.completed_units, update.total_units) {
             let boundary = completed == 0 || completed == total;
@@ -145,6 +146,9 @@ impl SessionMigrationOperation {
     }
 
     /// Publish monotonic progress unless the operation is already terminal.
+    ///
+    /// An update from an earlier stage, or with lower or missing `completed_units` within the
+    /// current stage, is dropped.
     pub fn publish_progress(&self, progress: SessionMigrationProgress) {
         let Ok(_publication) = self.publication.lock() else {
             return;
@@ -226,6 +230,11 @@ impl SessionMigrationOperations {
     }
 
     /// Start detached work or join the reusable operation for the same session.
+    ///
+    /// A finished operation, even a failed one, is reused until it is pruned, unless it failed
+    /// with `OwnedByOtherDaemon` or called
+    /// [`SessionMigrationOperation::retry_after_completion`]. If `run` panics, the operation gets
+    /// no outcome and stays active.
     ///
     /// # Panics
     ///

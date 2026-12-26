@@ -141,7 +141,8 @@ impl AuthoritativeMigrationState {
 pub struct NormalizedCanonicalEvent {
     /// Current event ready for canonical replacement and projector ingestion.
     pub event: SessionEvent,
-    /// Historical source metadata when explicit conversion or inert preservation occurred.
+    /// Source schema and kind of an event counted as converted or retired, which includes events
+    /// of schemas 51–60 carried over unchanged; `None` for an event passed through.
     pub historical: Option<HistoricalEventMetadata>,
     /// Whether the historical event is intentionally inert current history.
     pub retired_known: bool,
@@ -150,6 +151,8 @@ pub struct NormalizedCanonicalEvent {
 }
 
 /// Build one durable target receipt from policy-free replay facts.
+///
+/// A missing operation ID is recorded as `explicit-maintenance`.
 ///
 /// # Errors
 ///

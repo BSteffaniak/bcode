@@ -40,9 +40,13 @@ struct Fragment<'a> {
 
 /// Reconstruct the retired v1 fragment manifest from canonical source, validating every digest.
 ///
+/// A `requests` or `consolidation_requests` that is not an array, or an unreadable
+/// `contract_continuation.requests`, counts as zero reservations.
+///
 /// # Errors
 /// Rejects invalid JSON, unknown format or packing, malformed manifests/cursors, source changes,
-/// invalid or overflowing request reservations, or oversized input.
+/// invalid or overflowing request reservations, or oversized input (a payload over 256 KiB,
+/// records totalling over 512,000 bytes, or more than 32 chunks).
 #[allow(clippy::too_many_lines)] // One bounded frozen source reconstruction and verification.
 pub fn convert_character_compaction(
     payload: &str,

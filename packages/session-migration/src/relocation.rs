@@ -342,10 +342,16 @@ pub fn plan_session_relocation<E>(
 /// such as catalogs and search indexes is not carried across (`Derived state is disposable`).
 /// Per-root leases and locks are not copied either.
 ///
+/// Symlinks and special files are not copied, and removing the source session directory drops
+/// those inside it. An artifact directory that already exists at the destination is left as it is.
+///
 /// # Errors
 ///
 /// Returns an error when the roots are identical, or discovery, copy, verification, publish,
-/// unlink, or fencing fails. Sessions relocated before the failure stay relocated.
+/// unlink, or fencing fails. Sessions relocated before the failure stay relocated. A failure after
+/// publication, such as while copying artifacts, leaves that session in both roots, possibly with
+/// missing or partial artifacts at the destination; later plans report
+/// [`SessionRelocationBlock::DestinationConflict`].
 pub fn relocate_sessions<E, F>(
     source_root: &Path,
     destination_root: &Path,
