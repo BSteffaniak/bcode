@@ -68,6 +68,9 @@ pub struct MachineLook {
     /// The sessions, most recently used first: the newest ones, and every one that needs an answer.
     #[serde(default)]
     pub agents: Vec<AgentStatus>,
+    /// Whether agents may work there that it did not tell of. A machine without Bcode has none.
+    #[serde(default)]
+    pub agents_unknown: bool,
     /// What could not be found out, one line for each. Empty when the look is whole.
     #[serde(default)]
     pub problems: Vec<String>,
