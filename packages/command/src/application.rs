@@ -64,12 +64,13 @@ pub struct CommandInvocationResult {
 pub enum CommandInvocationOutcome {
     /// Plugin returned a valid command response; `success` remains authoritative.
     Completed(InvokeCommandResponse),
-    /// Host routing, request encoding or plugin execution failed, or the invocation was cancelled.
-    /// This includes an expired deadline; effects may have committed.
+    /// Host routing, request encoding or plugin execution failed, or the invocation was cancelled
+    /// or its deadline expired before the command started.
     Failed(CommandApplicationFailure),
     /// No trustworthy settled owner response arrived. Effects may have committed.
     /// This does not establish cancellation, rollback, or safe replay.
-    /// A response that is invalid or over 1 MiB is reported this way.
+    /// A response that is invalid or over 1 MiB is reported this way, as is a command that was
+    /// cancelled or whose deadline expired after it started.
     Unknown(CommandApplicationFailure),
 }
 

@@ -2847,9 +2847,30 @@ type InvocationBridgeHandler = dyn Fn(ServiceBridgeRequest, bcode_plugin_sdk::Se
     + Send
     + Sync;
 
+/// Decides once whether an invocation starts or its caller gives up on it before.
+///
+/// An invocation can wait for its plugin. A caller that stops waiting learns here whether the
+/// plugin was entered, and may have had effects, or never will be.
+#[derive(Debug, Clone, Default)]
+pub struct InvocationStart(Arc<std::sync::OnceLock<bool>>);
+
+impl InvocationStart {
+    /// Let the plugin be entered; `false` when the caller gave up before.
+    fn begin(&self) -> bool {
+        *self.0.get_or_init(|| true)
+    }
+
+    /// Give up on the invocation. Returns whether it had not started; it never will then.
+    #[must_use]
+    pub fn abandon(&self) -> bool {
+        !*self.0.get_or_init(|| false)
+    }
+}
+
 /// Thread-safe request/reply handler attached to one plugin invocation.
 #[derive(Clone)]
 pub struct PluginInvocationBridge {
+    start: Option<InvocationStart>,
     credentials: Option<SensitiveCredentialResolver>,
     host: Option<Arc<dyn bcode_plugin_sdk::InvocationHost>>,
     handler: Arc<InvocationBridgeHandler>,
@@ -2886,6 +2907,13 @@ impl PluginInvocationBridge {
         self
     }
 
+    /// Tell `start` when the plugin is entered, and do not enter it once the caller gave up.
+    #[must_use]
+    pub fn with_start(mut self, start: InvocationStart) -> Self {
+        self.start = Some(start);
+        self
+    }
+
     /// Create a bridge from a thread-safe request handler.
     #[must_use]
     pub fn new(
@@ -2898,6 +2926,7 @@ impl PluginInvocationBridge {
         + 'static,
     ) -> Self {
         Self {
+            start: None,
             credentials: None,
             host: None,
             handler: Arc::new(handler),
@@ -2943,6 +2972,17 @@ struct PluginInvocation {
     response: oneshot::Sender<Result<ServiceResponse, PluginLoadError>>,
     event_sender: Option<event_credit::EventSender>,
     resource_permit: Option<Arc<PluginResourcePermit>>,
+}
+
+impl PluginInvocation {
+    /// Let the plugin be entered; `false` when the caller cancelled or gave up before.
+    fn begin(&self) -> bool {
+        let start = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.start.as_ref());
+        !self.cancellation.is_cancelled() && start.is_none_or(InvocationStart::begin)
+    }
 }
 
 #[derive(Debug)]
@@ -5716,7 +5756,7 @@ fn execute_plugin_service_invocation(
     invocation: PluginInvocation,
     metrics: &PluginExecutorMetrics,
 ) -> Result<ServiceResponse, PluginLoadError> {
-    if invocation.cancellation.is_cancelled() {
+    if !invocation.begin() {
         metrics.failed.fetch_add(1, Ordering::Relaxed);
         return Err(PluginLoadError::InvocationCancelled {
             invocation_id: invocation.id,

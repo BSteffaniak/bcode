@@ -29,7 +29,7 @@ impl<'a> CommandApplicationHandle<'a> {
     async fn invoke(
         &self,
         mut request: CommandInvocationRequest,
-    ) -> Result<InvokeCommandResponse, CommandApplicationFailure> {
+    ) -> Result<InvokeCommandResponse, InvokeFailure> {
         if request.command.command_id.len() > 256
             || request.command.args.len() > 1024
             || request
@@ -44,7 +44,8 @@ impl<'a> CommandApplicationHandle<'a> {
             return Err(invalid(
                 "command_request_too_large",
                 "command request exceeds the bounded input allowance",
-            ));
+            )
+            .into());
         }
         request.command.args = declared_arguments(
             self.state,
@@ -113,27 +114,75 @@ impl<'a> CommandApplicationHandle<'a> {
             return Err(invalid(
                 "command_request_too_large",
                 "command request exceeds the bounded input allowance",
-            ));
+            )
+            .into());
         }
-        let response = ServicesApplicationHandle::new(self.state, self.client_id)
-            .invoke_plugin_service_contextual(
-                PluginServiceContext {
-                    agent_id: request.agent_id,
-                    invocation_id: request.invocation_id,
-                    workspace: bcode_plugin_sdk::WorkspaceContext {
-                        session_id: session_id.map(|id| id.to_string()),
-                        launch_root: canonical_launch_root,
-                    },
-                    deadline_ms: request.deadline_ms,
+        self.dispatch(
+            PluginServiceContext {
+                agent_id: request.agent_id,
+                invocation_id: request.invocation_id,
+                workspace: bcode_plugin_sdk::WorkspaceContext {
+                    session_id: session_id.map(|id| id.to_string()),
+                    launch_root: canonical_launch_root,
                 },
-                request.plugin_id,
+                deadline_ms: request.deadline_ms,
+            },
+            request.plugin_id,
+            payload,
+        )
+        .await
+    }
+
+    /// Run an admitted command, and tell a failure before it started from one after.
+    async fn dispatch(
+        &self,
+        context: PluginServiceContext,
+        plugin_id: String,
+        payload: Vec<u8>,
+    ) -> Result<InvokeCommandResponse, InvokeFailure> {
+        let start = bcode_plugin::InvocationStart::default();
+        let response = ServicesApplicationHandle::new(self.state, self.client_id)
+            .invoke_contextual(
+                context,
+                plugin_id,
                 bcode_command::contract::INTERFACE_ID_STR.to_owned(),
                 bcode_command::contract::OP_INVOKE.as_str().to_owned(),
                 payload,
+                &start,
             )
             .await
-            .map_err(plugin_failure)?;
-        decode::<InvokeEndpoint>(response)
+            .map_err(|error| {
+                // These end the wait for the command, not the command.
+                let given_up =
+                    matches!(error.code.as_str(), "plugin_cancelled" | "plugin_deadline");
+                InvokeFailure {
+                    unknown: given_up && !start.abandon(),
+                    failure: plugin_failure(error),
+                }
+            })?;
+        decode::<InvokeEndpoint>(response).map_err(|failure| InvokeFailure {
+            unknown: matches!(
+                failure.code.as_str(),
+                "invalid_command_response" | "command_response_too_large"
+            ),
+            failure,
+        })
+    }
+}
+
+/// Why no command response was obtained.
+struct InvokeFailure {
+    failure: CommandApplicationFailure,
+    /// Whether the command started, and may have taken effect or still run.
+    unknown: bool,
+}
+
+impl From<CommandApplicationFailure> for InvokeFailure {
+    fn from(failure: CommandApplicationFailure) -> Self {
+        Self {
+            failure,
+            unknown: false,
+        }
     }
 }
 
@@ -350,15 +399,8 @@ impl CommandApplication for CommandApplicationHandle<'_> {
         let invocation_id = request.invocation_id.clone();
         let outcome = match self.invoke(request).await {
             Ok(response) => CommandInvocationOutcome::Completed(response),
-            Err(error)
-                if matches!(
-                    error.code.as_str(),
-                    "invalid_command_response" | "command_response_too_large"
-                ) =>
-            {
-                CommandInvocationOutcome::Unknown(error)
-            }
-            Err(error) => CommandInvocationOutcome::Failed(error),
+            Err(error) if error.unknown => CommandInvocationOutcome::Unknown(error.failure),
+            Err(error) => CommandInvocationOutcome::Failed(error.failure),
         };
         CommandInvocationResult {
             invocation_id,
@@ -401,12 +443,21 @@ title = "Block until cancelled"
 type = "native"
 abi_version = 5
 library = "libtest_blocked_command.dylib"
+[concurrency]
+type = "limited"
+max = 1
 "#;
 
     static ENTERED_COMMANDS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
     static CANCELLED_COMMANDS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
+
+    /// Every `args.name` the command was entered with.
+    static ENTERED_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Lets the command named `deadline-running` return.
+    static RELEASE_RUNNING: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
     #[derive(Default)]
     struct BlockedCommand;
@@ -429,9 +480,21 @@ library = "libtest_blocked_command.dylib"
         async fn invoke(
             &self,
             cx: &Call,
-            _request: bcode_command::InvokeCommandRequest,
+            request: bcode_command::InvokeCommandRequest,
         ) -> author::Result<bcode_command::InvokeCommandResponse> {
+            ENTERED_NAMES
+                .lock()
+                .unwrap()
+                .extend(request.args.get("name").cloned());
             ENTERED_COMMANDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if request
+                .args
+                .get("name")
+                .is_some_and(|name| name == "deadline-running")
+            {
+                RELEASE_RUNNING.notified().await;
+                return Err(author::Error::service("released", "released"));
+            }
             let cancelled = crate::fixture_plugin::cancelled(cx.cancellation());
             if tokio::time::timeout(std::time::Duration::from_secs(12), cancelled)
                 .await
@@ -621,7 +684,7 @@ library = "libtest_blocked_command.dylib"
             .unwrap()
             .unwrap();
         assert!(
-            matches!(result.outcome, CommandInvocationOutcome::Failed(ref failure) if failure.code == "plugin_cancelled")
+            matches!(result.outcome, CommandInvocationOutcome::Unknown(ref failure) if failure.code == "plugin_cancelled")
         );
         tokio::time::timeout(Duration::from_secs(2), async {
             while CANCELLED_COMMANDS.load(Ordering::SeqCst) == cancelled_before {
@@ -636,6 +699,87 @@ library = "libtest_blocked_command.dylib"
                 .await
                 .unwrap()
                 .accepted
+        );
+        stop.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_deadline_is_a_failure_before_the_command_starts_and_unknown_after() {
+        use std::time::Duration;
+        let root = crate::tests::test_socket_dir().unwrap();
+        let directory = root.path().canonicalize().unwrap();
+        let (state, _endpoint, stop, server) = blocked_command_server(&directory);
+        let client = ClientId::new();
+        state
+            .set_client_runtime_context(
+                client,
+                Some(bcode_ipc::ClientRuntimeContext {
+                    working_directory: Some(directory.clone()),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        let invoke = |name: &'static str, deadline_ms| {
+            let (state, directory) = (Arc::clone(&state), directory.clone());
+            async move {
+                CommandApplicationHandle::new(&state, client)
+                    .invoke_command(CommandInvocationRequest {
+                        plugin_id: "test.blocked-command".into(),
+                        invocation_id: name.into(),
+                        agent_id: None,
+                        launch_root: Some(directory),
+                        deadline_ms,
+                        command: bcode_command::InvokeCommandRequest {
+                            command_id: "block".into(),
+                            args: [("name".to_owned(), name.to_owned())].into(),
+                            context: None,
+                        },
+                    })
+                    .await
+                    .outcome
+            }
+        };
+        let entered = |name: &str| ENTERED_NAMES.lock().unwrap().iter().any(|n| n == name);
+        let running = tokio::spawn(invoke("deadline-running", 60_000));
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !entered("deadline-running") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The plugin runs one command at a time, so this one waits for it past its deadline.
+        let waiting = invoke("deadline-waiting", 200).await;
+        assert!(
+            matches!(&waiting, CommandInvocationOutcome::Failed(failure) if failure.code == "plugin_deadline"),
+            "{waiting:?}"
+        );
+        RELEASE_RUNNING.notify_one();
+        running.await.unwrap();
+        // The next one gets in, and runs past its deadline. On a slow machine a short deadline can
+        // pass before it does, which the outcome must tell.
+        for (name, deadline_ms) in [
+            ("deadline-1", 1_000),
+            ("deadline-2", 5_000),
+            ("deadline-3", 10_000),
+        ] {
+            let outcome = invoke(name, deadline_ms).await;
+            let (started, failure) = match &outcome {
+                CommandInvocationOutcome::Unknown(failure) => (true, failure),
+                CommandInvocationOutcome::Failed(failure) => (false, failure),
+                CommandInvocationOutcome::Completed(_) => panic!("{outcome:?}"),
+            };
+            assert_eq!(failure.code, "plugin_deadline");
+            assert!(started || !entered(name), "{outcome:?}");
+            if started {
+                break;
+            }
+            assert_ne!(name, "deadline-3", "the command never started");
+        }
+        assert!(
+            !entered("deadline-waiting"),
+            "an abandoned command stays out"
         );
         stop.send(()).unwrap();
         server.await.unwrap();

@@ -17,6 +17,7 @@ use bcode_session_models::{ClientId, SessionId};
 use super::ServerState;
 use super::nested_services::{self, Caller, Service};
 use super::plugin_operations::{PluginServiceOperationResult, PublicPluginError};
+use bcode_plugin::InvocationStart;
 
 #[derive(Debug, Default)]
 pub struct InvocationRegistry {
@@ -358,6 +359,8 @@ pub async fn resolve_invocation_root(
 }
 
 struct BoundContext {
+    /// Told when the invocation enters its own plugin, not the ones that plugin calls.
+    start: InvocationStart,
     id: String,
     root: PathBuf,
     /// Whether `root` is the canonical workspace rather than a workspace-free command's
@@ -513,6 +516,7 @@ async fn bind(
         )
     };
     Ok(BoundContext {
+        start: InvocationStart::default(),
         id: context.invocation_id.clone(),
         root: root.path,
         workspace: root.workspace,
@@ -642,7 +646,9 @@ fn admitted_command(
     }
 }
 
-/// Invoke with one validated client context; nested providers inherit its bridge.
+/// Invoke with one validated client context; nested providers inherit its bridge. `start` tells
+/// whether an invocation that was cancelled or ran out of time had entered its plugin.
+#[allow(clippy::too_many_arguments)]
 pub async fn invoke(
     state: &ServerState,
     client: ClientId,
@@ -651,6 +657,7 @@ pub async fn invoke(
     interface: String,
     operation: String,
     payload: Vec<u8>,
+    start: &InvocationStart,
 ) -> Result<PluginServiceOperationResult, PublicPluginError> {
     if !valid_lifetime(&context) || payload.len() > 256 * 1024 {
         return Err(rejected_stage("lifetime_or_payload_bound"));
@@ -692,7 +699,7 @@ pub async fn invoke(
                 )
             },
         );
-        let bound = bind(state, client, &context, requirement)
+        let mut bound = bind(state, client, &context, requirement)
             .await
             .inspect_err(|_| {
                 tracing::warn!(
@@ -703,6 +710,7 @@ pub async fn invoke(
                     "plugin invocation rejected"
                 );
             })?;
+        bound.start = start.clone();
         if !route_policy_allows(&bound, &plugin, &interface, &operation) {
             tracing::warn!(
                 plugin_id = plugin,
@@ -795,7 +803,10 @@ fn route<'a>(
                 .as_ref()
                 .map(|_| (plugin.to_owned(), bound.id.clone())),
         };
-        let (bridge, service_calls) = nested_services::services_only();
+        let (mut bridge, service_calls) = nested_services::services_only();
+        if depth == 0 {
+            bridge = bridge.with_start(bound.start.clone());
+        }
         // Only the admitted top-level command has a session. Nested providers and composers
         // cannot inherit it.
         let is_command = command_id.is_some();
@@ -1613,6 +1624,7 @@ library = "libtest_command_context.dylib"
             bcode_command::contract::INTERFACE_ID_STR.into(),
             bcode_command::contract::OP_INVOKE.as_str().into(),
             command_payload("literal"),
+            &InvocationStart::default(),
         )
         .await
         .unwrap();
@@ -1689,7 +1701,8 @@ library = "libtest_command_context.dylib"
                 "test.command-context".into(),
                 bcode_command::contract::INTERFACE_ID_STR.into(),
                 bcode_command::contract::OP_INVOKE.as_str().into(),
-                command_payload("literal")
+                command_payload("literal"),
+                &InvocationStart::default(),
             )
             .await
             .is_err(),
@@ -1718,7 +1731,8 @@ library = "libtest_command_context.dylib"
                     "test.command-context".into(),
                     interface.into(),
                     operation.into(),
-                    command_payload(command)
+                    command_payload(command),
+                    &InvocationStart::default(),
                 )
                 .await
                 .is_err()
@@ -1740,7 +1754,8 @@ library = "libtest_command_context.dylib"
                 "test.command-context".into(),
                 bcode_command::contract::INTERFACE_ID_STR.into(),
                 bcode_command::contract::OP_INVOKE.as_str().into(),
-                command_payload("literal")
+                command_payload("literal"),
+                &InvocationStart::default(),
             )
             .await,
             Err(PublicPluginError {
@@ -2337,6 +2352,7 @@ library = "libtest_composer_dispatch.dylib"
                 bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR.into(),
                 "search".into(),
                 bcode_plugin_sdk::composer::composer_search_payload(&request).unwrap(),
+                &InvocationStart::default(),
             )
             .await;
             if ["first", "second"].contains(selected) {
@@ -2770,6 +2786,7 @@ library = "libtest_wait_second.dylib"
 
     fn bound_fixture(root: PathBuf) -> BoundContext {
         BoundContext {
+            start: InvocationStart::default(),
             id: "outer".into(),
             root,
             workspace: true,
@@ -2981,6 +2998,7 @@ library = "libtest_wait_second.dylib"
             bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR.into(),
             "search".into(),
             bcode_plugin_sdk::composer::composer_search_payload(&request).unwrap(),
+            &InvocationStart::default(),
         )
         .await
     }
@@ -3599,6 +3617,7 @@ library = "libtest_wait_second.dylib"
     fn explicit_route_denial_overrides_manifest_opt_in() {
         let key = route_policy_key("producer", "service/v1", "discover");
         let mut bound = BoundContext {
+            start: InvocationStart::default(),
             id: "outer".into(),
             root: PathBuf::from("/workspace"),
             workspace: true,

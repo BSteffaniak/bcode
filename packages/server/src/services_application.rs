@@ -102,6 +102,48 @@ impl<'a> ServicesApplicationHandle<'a> {
         Ok(())
     }
 
+    /// Invoke in the caller's context; `start` tells whether an invocation that was cancelled or
+    /// ran out of time had entered its plugin.
+    ///
+    /// # Errors
+    /// Rejects a stopping daemon and an invocation that is not allowed, fails, is cancelled or
+    /// runs out of time.
+    pub async fn invoke_contextual(
+        &self,
+        context: PluginServiceContext,
+        plugin_id: String,
+        interface_id: String,
+        operation: String,
+        payload: Vec<u8>,
+        start: &bcode_plugin::InvocationStart,
+    ) -> Result<PluginServiceResponse, PluginApplicationFailure> {
+        self.require_running()
+            .map_err(|(code, message)| PluginApplicationFailure {
+                code: code.into(),
+                message: message.into(),
+            })?;
+        let _admission =
+            self.state
+                .shutdown_admission
+                .admit()
+                .map_err(|_| PluginApplicationFailure {
+                    code: "daemon_stopping".into(),
+                    message: "daemon is not admitting plugin work".into(),
+                })?;
+        Box::pin(crate::plugin_context::invoke(
+            self.state,
+            self.client_id,
+            context,
+            plugin_id,
+            interface_id,
+            operation,
+            payload,
+            start,
+        ))
+        .await
+        .map_err(|error| plugin_failure(&error))
+    }
+
     async fn selected_session(&self, session_id: SessionId) -> Result<(), (String, String)> {
         self.require_running()
             .map_err(|(code, message)| (code.into(), message.into()))?;
@@ -484,30 +526,15 @@ impl PluginApplication for ServicesApplicationHandle<'_> {
         operation: String,
         payload: Vec<u8>,
     ) -> Result<PluginServiceResponse, PluginApplicationFailure> {
-        self.require_running()
-            .map_err(|(code, message)| PluginApplicationFailure {
-                code: code.into(),
-                message: message.into(),
-            })?;
-        let _admission =
-            self.state
-                .shutdown_admission
-                .admit()
-                .map_err(|_| PluginApplicationFailure {
-                    code: "daemon_stopping".into(),
-                    message: "daemon is not admitting plugin work".into(),
-                })?;
-        Box::pin(crate::plugin_context::invoke(
-            self.state,
-            self.client_id,
+        self.invoke_contextual(
             context,
             plugin_id,
             interface_id,
             operation,
             payload,
-        ))
+            &bcode_plugin::InvocationStart::default(),
+        )
         .await
-        .map_err(|error| plugin_failure(&error))
     }
 
     fn cancel_plugin_service_invocation(

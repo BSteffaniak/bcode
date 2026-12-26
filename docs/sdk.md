@@ -315,8 +315,9 @@ Handle every `CommandInvocationOutcome` explicitly:
 
 * `Completed(response)`: inspect the command owner's `success` before applying effects.
 * `Failed(error)`: known application failure, not an automatic replay instruction.
-* `Unknown(error)`: no trustworthy settled response; effects may have committed. Report
-  uncertainty and do not retry automatically or fabricate a terminal failed command.
+* `Unknown(error)`: no trustworthy settled response, or a cancellation or deadline after the
+  command started; effects may have committed. Report uncertainty and do not retry
+  automatically or fabricate a terminal failed command.
 
 CLI and TUI consume typed command results and adapt effects natively. Failed commands do
 not drive success effects; unknown outcomes supply none. Status/copy presentation is
