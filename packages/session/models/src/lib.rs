@@ -193,6 +193,8 @@ pub use activity_watch::*;
 /// Bounded card-band session glances.
 pub mod glance;
 pub use glance::*;
+pub mod status;
+pub use status::*;
 
 /// Multiplexed connection-owned session subscriptions.
 pub mod subscription;
