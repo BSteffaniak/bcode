@@ -103,7 +103,7 @@ bcode auth resets use openai --profile openai-2 --credit credit-123
 
 ## Declarative config
 
-The CLI writes ordinary declarative config. You can also author it directly:
+The CLI writes ordinary declarative config into your user `bcode.toml` (or `$BCODE_CONFIG`). It changes only its own keys and keeps comments, order and all other settings. If the selected account or pool belongs to another provider, the new account is selected instead and the command says so. A file that is read-only (for example managed by Nix) or does not load is left alone with a message. You can also author it directly:
 
 ```toml
 [auth.profiles.openai]

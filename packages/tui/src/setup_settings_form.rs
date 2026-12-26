@@ -375,6 +375,7 @@ impl SetupSettingsForm {
                     "Saved. Higher-priority overrides may still apply. Cancel returns to setup."
                         .to_owned()
                 }
+                Err(error @ bcode_config::ConfigError::ReadOnly { .. }) => error.to_string(),
                 Err(_) => "Could not save safely. Configuration may have changed; review again."
                     .to_owned(),
             };

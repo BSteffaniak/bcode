@@ -1294,6 +1294,8 @@ impl From<bcode_config::ConfigError> for PermissionRuleError {
             bcode_config::ConfigError::UnknownPermissionAction(_) => Self::UnknownAction,
             bcode_config::ConfigError::Io { .. }
             | bcode_config::ConfigError::Composition { .. }
+            | bcode_config::ConfigError::ReadOnly { .. }
+            | bcode_config::ConfigError::NotEditable { .. }
             | bcode_config::ConfigError::RemovedShorthandToolId { .. }
             | bcode_config::ConfigError::RemovedPermissionCategory { .. } => Self::StateUnavailable,
         }

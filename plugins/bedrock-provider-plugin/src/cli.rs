@@ -70,19 +70,22 @@ fn run(command: ProviderCommand) -> Result<(), String> {
     if !model_ids.contains(&model) {
         model_ids.insert(0, model.clone());
     }
-    let config_path = bcode_config::set_bedrock_model_profile(
+    let result = bcode_config::set_bedrock_model_profile(
         &profile,
-        model,
-        aws_profile,
-        region,
+        &model,
+        aws_profile.as_deref(),
+        region.as_deref(),
         endpoint_url.as_deref(),
         &model_ids,
     )
     .map_err(|error| error.to_string())?;
     println!(
         "Bedrock provider profile '{profile}' configured; config updated: {}",
-        display_from_current_dir(&config_path)
+        display_from_current_dir(&result.path)
     );
+    for note in result.selection_notes {
+        println!("{note}");
+    }
     Ok(())
 }
 

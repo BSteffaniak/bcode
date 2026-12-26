@@ -1,0 +1,154 @@
+# My configuration. Setup commands must leave all of this alone.
+
+web_search = { engine = 'custom', limit = 0x10 }   # odd on purpose
+
+[composition]
+active_profile = "laptop"
+
+[composition.profiles.laptop.patch.metrics]
+enabled = true # comes from the profile
+
+[plugins]
+default = 'bundled'
+enabled = [
+    "example.one", # first
+    "example.two", # second
+]
+
+[plugins.config."example.one"]
+path   =   '/opt/one'
+
+[plugins.config."example.one".instances.primary] # nested settings
+executable = '/native'
+options = { deep = [{ key = 'value' }] }
+
+# How answers are made.
+[model]
+# The provider I normally use.
+provider_plugin_id = 'example.provider' # do not touch lightly
+model_id = "example-model"
+auth_profile = "example"
+auth_pool = 'example-pool'
+external_auth_binding = "sha256:example"
+default_thinking_level = 'low'
+settings = { tier = "flex" }
+
+[model.reasoning]
+effort = "high"
+
+[model.profiles.example]
+display_name = "Example"
+provider_plugin_id = "example.provider"
+model_id = "example-model"
+auth_pool = "example-pool"
+
+[model.profiles.example.reasoning]
+effort = "low" # cheaper
+summary = "auto"
+
+[judgement]
+mode = "off"
+
+[milestones]
+first_turns = 7
+
+[execution.default_selection]
+model_id = "native-model"
+account_reference = "native"
+route = { kind = "managed_harness", instance_id = "primary", plugin_id = "example.native" }
+
+[harness.context]
+max_chars = 1_234
+
+[agent.build]
+accent = "#112233"
+
+[agent.build.permission.command]
+"rm *" = "deny" # safety rule
+"git push *" = "ask"
+
+[permissions]
+bypass_step_out = "immediate"
+bypass_waiting_prompts = "ask"
+
+[auth.profiles.example]
+backend = "sshenv"
+provider_id = "example"
+owner_plugin_id = "example.provider"
+
+[auth.bindings.example]
+profile = "example"
+
+[auth.pools.example-pool]
+provider_plugin_id = "example.provider"
+profiles = ["example"] # one for now
+
+[onboarding]
+open_browser = false
+
+[observability]
+level = "standard"
+max_blob_bytes = 1048576
+
+[metrics]
+startup_reports = true
+
+[skills]
+preview_max_chars = 1500
+
+[invariants]
+max_selected = 3
+
+[config_recovery]
+allowed_roots = ["/srv/config"]
+
+[system_prompt.sections]
+locale = false
+
+[prompt_profile.default]
+system_prompt_mode = "append"
+system_prompt = """
+Be brief.
+  Keep the indentation.
+"""
+
+[presentation.streaming]
+smooth = false
+
+[tui]
+transcript_scrollbar = "off"
+
+[tui.keybindings.chat]
+"ctrl+x" = ""
+
+[page]
+network_hosts = ["example.org"]
+
+[notifications]
+bell = true
+
+[session_import]
+enabled = false
+
+[session_search]
+enabled = false
+
+[session_storage]
+light_after_days = 2
+
+[state]
+root = "/volumes/state"
+
+[client]
+request_timeout_secs = 42
+
+[daemon]
+idle_shutdown_after_secs = 60
+
+[worktree]
+branch_prefix = "me/"
+
+[tools.shell]
+inline_output_bytes = 4096
+
+# The end.

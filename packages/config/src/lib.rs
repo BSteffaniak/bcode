@@ -5663,6 +5663,14 @@ pub enum ConfigError {
     /// conflicts with existing data.
     #[error("composition error: {message}")]
     Composition { message: String },
+    /// The configuration file, or the directory it is in, cannot be written.
+    #[error(
+        "{path} is read-only, so nothing was changed. If it is managed declaratively, for example by Nix or Home Manager, make the change there; otherwise make the file and its directory writable"
+    )]
+    ReadOnly { path: PathBuf },
+    /// The configuration file is not valid configuration, so it is not edited.
+    #[error("{path} was not changed because {reason}; correct the file and try again")]
+    NotEditable { path: PathBuf, reason: String },
     #[error("unknown permission category: {0}")]
     UnknownPermissionCategory(String),
     #[error("unknown permission action: {0}")]
@@ -5873,402 +5881,11 @@ pub fn upsert_agent_permission_rule(
     })
 }
 
-/// Configure OpenAI-compatible provider (`OpenAI`, xAI/Grok, etc.) authentication
-/// backed by an `sshenv` vault.
-///
-/// Rewrites the file, losing settings; see [`set_openai_compatible_sshenv_auth_method`].
-///
-/// # Errors
-///
-/// Returns an error when the config cannot be read, updated, or written.
-pub fn set_openai_sshenv_auth(
-    profile: String,
-    vault: PathBuf,
-    model_id: Option<String>,
-) -> Result<PathBuf, ConfigError> {
-    set_openai_sshenv_auth_mode(profile, vault, model_id, AuthMode::ApiKey)
-}
-
-/// Configure OpenAI-compatible provider authentication mode backed by an `sshenv` vault.
-///
-/// Rewrites the file, losing settings; see [`set_openai_compatible_sshenv_auth_method`].
-///
-/// # Errors
-///
-/// Returns an error when the config cannot be read, updated, or written.
-pub fn set_openai_sshenv_auth_mode(
-    profile: String,
-    vault: PathBuf,
-    model_id: Option<String>,
-    mode: AuthMode,
-) -> Result<PathBuf, ConfigError> {
-    set_openai_compatible_sshenv_auth_mode("openai", profile, vault, model_id, mode, None)
-}
-
-/// Configure an OpenAI-compatible provider auth profile backed by an `sshenv` vault.
-///
-/// Rewrites the file, losing settings; see [`set_openai_compatible_sshenv_auth_method`].
-///
-/// # Errors
-///
-/// Returns an error when the config cannot be read, updated, or written.
-pub fn set_openai_compatible_sshenv_auth_mode(
-    provider: &str,
-    profile: String,
-    vault: PathBuf,
-    model_id: Option<String>,
-    mode: AuthMode,
-    base_url: Option<&str>,
-) -> Result<PathBuf, ConfigError> {
-    let method = auth_mode_setting(&mode);
-    set_openai_compatible_sshenv_auth_method(OpenAiCompatibleAuthConfigUpdate {
-        provider,
-        profile,
-        vault,
-        model_id,
-        mode,
-        method,
-        base_url,
-    })
-}
-
-/// Options for writing OpenAI-compatible provider configuration after enrollment.
-pub struct OpenAiCompatibleAuthConfigUpdate<'a> {
-    /// Provider ID registered by the OpenAI-compatible plugin.
-    pub provider: &'a str,
-    /// Auth profile to select.
-    pub profile: String,
-    /// Credential vault path.
-    pub vault: PathBuf,
-    /// Optional model selection.
-    pub model_id: Option<String>,
-    /// Provider auth mode.
-    pub mode: AuthMode,
-    /// Registered auth method ID.
-    pub method: &'a str,
-    /// Optional provider API base URL.
-    pub base_url: Option<&'a str>,
-}
-
-/// Configure an OpenAI-compatible provider auth profile with a registered auth method.
-///
-/// Writes to `BCODE_CONFIG`, else `bcode.toml` in [`default_config_dir`]. The whole file is
-/// rewritten: comments are lost and, unless the file has `contexts`, so are many settings, such
-/// as `daemon`, `worktree`, `tools.shell`, `auth.pools`, `auth.bindings` and model profiles'
-/// `auth_pool`.
-///
-/// # Errors
-///
-/// Returns an error when the config cannot be read, updated, or written.
-pub fn set_openai_compatible_sshenv_auth_method(
-    options: OpenAiCompatibleAuthConfigUpdate<'_>,
-) -> Result<PathBuf, ConfigError> {
-    let OpenAiCompatibleAuthConfigUpdate {
-        provider,
-        profile,
-        vault,
-        model_id,
-        mode,
-        method,
-        base_url,
-    } = options;
-    update_writable_config(|config| {
-        let vault_setting = vault.display().to_string();
-        let mode_setting = auth_mode_setting(&mode);
-        config
-            .plugins
-            .enabled
-            .insert("bcode.openai-compatible".to_string());
-        config.model.provider_plugin_id = Some("bcode.openai-compatible".to_string());
-        // xAI and other OpenAI-compatibles reuse the same plugin ID + service
-        if let Some(model_id) = model_id {
-            config.model.model_id = Some(model_id);
-        }
-        let auth_map = openai_compatible_auth_map(provider, &mode);
-        if provider == "openai" {
-            config.auth.openai = Some(AuthProviderConfig {
-                backend: "sshenv".to_string(),
-                mode,
-                profile: profile.clone(),
-                vault: Some(vault),
-            });
-        }
-        let mut settings = BTreeMap::new();
-        settings.insert("provider".to_string(), provider.to_string());
-        settings.insert("profile".to_string(), profile.clone());
-        settings.insert("vault".to_string(), vault_setting);
-        settings.insert("mode".to_string(), mode_setting.to_string());
-        if let Some(base_url) = base_url {
-            settings.insert("base_url".to_string(), base_url.to_string());
-        }
-        config.auth.profiles.insert(
-            profile.clone(),
-            AuthProfileConfig {
-                backend: "sshenv".to_string(),
-                provider_id: Some(provider.to_string()),
-                owner_plugin_id: Some("bcode.openai-compatible".to_string()),
-                scheme: Some(method.to_string()),
-                map: auth_map,
-                settings,
-            },
-        );
-        if let Some(model_id) = config.model.model_id.clone() {
-            config
-                .model
-                .profiles
-                .entry(profile.clone())
-                .or_insert_with(|| ModelProfileConfig {
-                    display_name: None,
-                    provider_plugin_id: "bcode.openai-compatible".to_string(),
-                    model_id: Some(model_id),
-                    auth_profile: Some(profile),
-                    auth_pool: None,
-                    settings: BTreeMap::new(),
-                    reasoning: ReasoningConfig::default(),
-                    request: BTreeMap::new(),
-                });
-        }
-        Ok(())
-    })
-}
-
-/// Configure an `OpenAI` `ChatGPT` subscription auth profile and add it to a failover auth pool.
-///
-/// The pool is saved only if the file has `contexts`. Rewrites the file, losing settings; see
-/// [`set_openai_compatible_sshenv_auth_method`].
-///
-/// # Errors
-///
-/// Returns an error when the config cannot be read, updated, or written.
-pub fn add_openai_chatgpt_subscription_auth(
-    pool: &str,
-    profile: &str,
-    vault: &Path,
-    model_id: Option<String>,
-) -> Result<PathBuf, ConfigError> {
-    update_writable_config(|config| {
-        let vault_setting = vault.display().to_string();
-        config
-            .plugins
-            .enabled
-            .insert("bcode.openai-compatible".to_string());
-        config.model.provider_plugin_id = Some("bcode.openai-compatible".to_string());
-        if let Some(model_id) = model_id {
-            config.model.model_id = Some(model_id);
-        }
-        let mut settings = BTreeMap::new();
-        settings.insert("provider".to_string(), "openai".to_string());
-        settings.insert("profile".to_string(), profile.to_string());
-        settings.insert("vault".to_string(), vault_setting);
-        settings.insert("mode".to_string(), "chatgpt".to_string());
-        config.auth.profiles.insert(
-            profile.to_string(),
-            AuthProfileConfig {
-                backend: "sshenv".to_string(),
-                provider_id: Some("openai".to_owned()),
-                owner_plugin_id: Some("bcode.openai-compatible".to_owned()),
-                scheme: Some("chatgpt".to_string()),
-                map: openai_compatible_auth_map("openai", &AuthMode::ChatGpt),
-                settings,
-            },
-        );
-        let auth_pool = config
-            .auth
-            .pools
-            .entry(pool.to_string())
-            .or_insert_with(|| AuthPoolConfig {
-                automatic_provider: None,
-                automatic_group: None,
-                provider_plugin_id: Some("bcode.openai-compatible".to_string()),
-                strategy: AuthPoolStrategy::Failover,
-                preferred_profile: None,
-                profiles: Vec::new(),
-                priming: AuthPoolPrimingConfig::default(),
-                quota: AuthPoolQuotaConfig::default(),
-            });
-        auth_pool.provider_plugin_id = Some("bcode.openai-compatible".to_string());
-        auth_pool.strategy = AuthPoolStrategy::Failover;
-        if !auth_pool
-            .profiles
-            .iter()
-            .any(|candidate| candidate == profile)
-        {
-            auth_pool.profiles.push(profile.to_string());
-        }
-        if let Some(model_id) = config.model.model_id.clone() {
-            config
-                .model
-                .profiles
-                .entry(pool.to_string())
-                .and_modify(|model_profile| {
-                    model_profile.auth_profile = None;
-                    model_profile.auth_pool = Some(pool.to_string());
-                })
-                .or_insert_with(|| ModelProfileConfig {
-                    display_name: None,
-                    provider_plugin_id: "bcode.openai-compatible".to_string(),
-                    model_id: Some(model_id),
-                    auth_profile: None,
-                    auth_pool: Some(pool.to_string()),
-                    settings: BTreeMap::new(),
-                    reasoning: ReasoningConfig::default(),
-                    request: BTreeMap::new(),
-                });
-        }
-        Ok(())
-    })
-}
-
-fn openai_compatible_auth_map(
-    provider: &str,
-    mode: &AuthMode,
-) -> BTreeMap<String, AuthCredentialMapping> {
-    match mode {
-        AuthMode::ApiKey => BTreeMap::from([(
-            "api_key".to_string(),
-            AuthCredentialMapping {
-                env: Some(match provider {
-                    "xai" | "grok" => "BCODE_XAI_API_KEY".to_string(),
-                    _ => "BCODE_OPENAI_API_KEY".to_string(),
-                }),
-                key: None,
-            },
-        )]),
-        AuthMode::ChatGpt => BTreeMap::from([
-            (
-                "access_token".to_string(),
-                AuthCredentialMapping {
-                    env: Some("BCODE_OPENAI_CODEX_ACCESS_TOKEN".to_string()),
-                    key: None,
-                },
-            ),
-            (
-                "refresh_token".to_string(),
-                AuthCredentialMapping {
-                    env: Some("BCODE_OPENAI_CODEX_REFRESH_TOKEN".to_string()),
-                    key: None,
-                },
-            ),
-            (
-                "id_token".to_string(),
-                AuthCredentialMapping {
-                    env: Some("BCODE_OPENAI_CODEX_ID_TOKEN".to_string()),
-                    key: None,
-                },
-            ),
-            (
-                "expires_at".to_string(),
-                AuthCredentialMapping {
-                    env: Some("BCODE_OPENAI_CODEX_EXPIRES_AT".to_string()),
-                    key: None,
-                },
-            ),
-            (
-                "account_id".to_string(),
-                AuthCredentialMapping {
-                    env: Some("BCODE_OPENAI_CODEX_ACCOUNT_ID".to_string()),
-                    key: None,
-                },
-            ),
-        ]),
-    }
-}
-
-const fn auth_mode_setting(mode: &AuthMode) -> &'static str {
-    match mode {
-        AuthMode::ApiKey => "api_key",
-        AuthMode::ChatGpt => "chatgpt",
-    }
-}
-
-/// Configure a generic Bedrock model profile using AWS's default credential chain.
-///
-/// Rewrites the file, losing settings; see [`set_openai_compatible_sshenv_auth_method`].
-///
-/// # Errors
-///
-/// Returns an error when the config cannot be read, updated, or written.
-pub fn set_bedrock_model_profile(
-    profile: &str,
-    model_id: String,
-    aws_profile: Option<String>,
-    region: Option<String>,
-    endpoint_url: Option<&str>,
-    model_ids: &[String],
-) -> Result<PathBuf, ConfigError> {
-    update_writable_config(|config| {
-        config.plugins.enabled.insert("bcode.bedrock".to_string());
-        config.model.profile = Some(profile.to_string());
-        config.model.provider_plugin_id = Some("bcode.bedrock".to_string());
-        config.model.model_id = Some(model_id.clone());
-        let auth_profile = format!("{profile}-aws");
-        let mut settings = BTreeMap::new();
-        if let Some(region) = region.clone() {
-            settings.insert("region".to_string(), region);
-        }
-        if let Some(endpoint_url) = endpoint_url {
-            settings.insert("endpoint_url".to_string(), endpoint_url.to_string());
-        }
-        if !model_ids.is_empty() {
-            settings.insert("models".to_string(), model_ids.join(","));
-        }
-        config.model.profiles.insert(
-            profile.to_string(),
-            ModelProfileConfig {
-                display_name: None,
-                provider_plugin_id: "bcode.bedrock".to_string(),
-                model_id: Some(model_id),
-                auth_profile: Some(auth_profile.clone()),
-                auth_pool: None,
-                settings,
-                reasoning: ReasoningConfig::default(),
-                request: BTreeMap::new(),
-            },
-        );
-        let mut auth_settings = BTreeMap::new();
-        if let Some(aws_profile) = aws_profile {
-            auth_settings.insert("profile".to_string(), aws_profile);
-        }
-        if let Some(region) = region {
-            auth_settings.insert("region".to_string(), region);
-        }
-        config.auth.profiles.insert(
-            auth_profile,
-            AuthProfileConfig {
-                backend: "aws_default_chain".to_string(),
-                provider_id: None,
-                owner_plugin_id: None,
-                scheme: Some("aws_default_chain".to_string()),
-                settings: auth_settings,
-                ..AuthProfileConfig::default()
-            },
-        );
-        Ok(())
-    })
-}
-
-fn update_writable_config(
-    update: impl FnOnce(&mut BcodeConfig) -> Result<(), ConfigError>,
-) -> Result<PathBuf, ConfigError> {
-    let path = writable_config_path();
-    let mut config = if path.exists() {
-        read_config(&path)?
-    } else {
-        BcodeConfig::default()
-    };
-    update(&mut config)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    std::fs::write(&path, config_to_toml(&config)).map_err(|source| ConfigError::Io {
-        path: path.clone(),
-        source,
-    })?;
-    Ok(path)
-}
+mod setup;
+pub use setup::{
+    OpenAiCompatibleAuthConfigUpdate, SetupResult, set_bedrock_model_profile,
+    set_openai_compatible_sshenv_auth_method, set_openai_compatible_sshenv_auth_mode,
+};
 
 mod auth_enrollment;
 mod auth_pool_reconciliation;
@@ -6356,7 +5973,7 @@ pub struct RuntimeAuthSubscriptionProfile {
 /// Return the runtime auth subscription registry path.
 #[must_use]
 pub fn runtime_auth_subscriptions_path() -> PathBuf {
-    if let Ok(path) = env::var("BCODE_AUTH_SUBSCRIPTIONS") {
+    if let Some(path) = ProcessConfigEnvironment.non_empty_var("BCODE_AUTH_SUBSCRIPTIONS") {
         return PathBuf::from(path);
     }
     default_state_dir().join("auth").join("subscriptions.json")
@@ -7145,7 +6762,7 @@ pub fn default_session_store_dir_with_environment(environment: &impl ConfigEnvir
     if let Some(sessions_root) = process_state_sessions_root() {
         return sessions_root;
     }
-    if let Some(path) = environment.var(BCODE_SESSION_STORE_DIR_ENV) {
+    if let Some(path) = environment.non_empty_var(BCODE_SESSION_STORE_DIR_ENV) {
         return PathBuf::from(path);
     }
     default_state_dir_with_environment(environment).join("sessions")
@@ -7605,7 +7222,7 @@ fn resolve_primary_state_location(
             &format!("--state-profile {profile}"),
         );
     }
-    if let Some(root) = environment.var(BCODE_STATE_DIR_ENV) {
+    if let Some(root) = environment.non_empty_var(BCODE_STATE_DIR_ENV) {
         return build_state_location(
             Path::new(&root),
             sessions_override,
@@ -7782,7 +7399,7 @@ pub fn default_auth_vault_path() -> PathBuf {
 /// Return the default Bcode auth vault path for an explicit environment.
 #[must_use]
 pub fn default_auth_vault_path_with_environment(environment: &impl ConfigEnvironment) -> PathBuf {
-    if let Some(path) = environment.var("BCODE_AUTH_VAULT") {
+    if let Some(path) = environment.non_empty_var("BCODE_AUTH_VAULT") {
         return PathBuf::from(path);
     }
     default_state_dir_with_environment(environment)
@@ -7811,7 +7428,7 @@ pub fn default_permissions_state_path() -> PathBuf {
 pub fn default_permissions_state_path_with_environment(
     environment: &impl ConfigEnvironment,
 ) -> PathBuf {
-    if let Some(path) = environment.var("BCODE_PERMISSIONS_STATE") {
+    if let Some(path) = environment.non_empty_var("BCODE_PERMISSIONS_STATE") {
         return PathBuf::from(path);
     }
     default_state_dir_with_environment(environment).join("permissions.toml")
@@ -8519,7 +8136,7 @@ fn write_tui_state(path: &Path, state: &TuiState) -> Result<PathBuf, ConfigError
 /// Return the default runtime model ignores state file path.
 #[must_use]
 pub fn default_model_ignores_state_path() -> PathBuf {
-    if let Ok(path) = env::var("BCODE_MODEL_IGNORES_STATE") {
+    if let Some(path) = ProcessConfigEnvironment.non_empty_var("BCODE_MODEL_IGNORES_STATE") {
         return PathBuf::from(path);
     }
     default_state_dir().join("model-ignores.toml")
@@ -8833,1276 +8450,20 @@ pub fn default_config_dir() -> PathBuf {
 /// Return the default Bcode config directory for an explicit environment.
 #[must_use]
 pub fn default_config_dir_with_environment(environment: &impl ConfigEnvironment) -> PathBuf {
-    if let Some(config_home) = environment.var("XDG_CONFIG_HOME") {
+    if let Some(config_home) = environment.non_empty_var("XDG_CONFIG_HOME") {
         return PathBuf::from(config_home).join("bcode");
     }
-    if let Some(home) = environment.var("HOME") {
+    if let Some(home) = environment.non_empty_var("HOME") {
         return PathBuf::from(home).join(".config").join("bcode");
     }
     env::temp_dir().join("bcode")
 }
 
 fn writable_config_path() -> PathBuf {
-    if let Ok(path) = env::var("BCODE_CONFIG") {
+    if let Some(path) = ProcessConfigEnvironment.non_empty_var_os(BCODE_CONFIG_ENV) {
         return PathBuf::from(path);
     }
     default_config_dir().join(DEFAULT_CONFIG_FILE_NAME)
-}
-
-fn config_to_toml(config: &BcodeConfig) -> String {
-    if config.contexts.is_some() {
-        return toml::to_string_pretty(config).expect("serializable context configuration");
-    }
-    let mut output = String::new();
-    write_plugins_toml(&mut output, &config.plugins);
-    write_tools_toml(&mut output, &config.tools);
-    write_model_toml(&mut output, &config.model);
-    write_agents_toml(&mut output, &config.agent);
-    write_auth_toml(&mut output, &config.auth);
-    if config.onboarding != OnboardingConfig::default() {
-        output.push_str("[onboarding]\n");
-        writeln!(
-            output,
-            "credential_discovery = {}",
-            config.onboarding.credential_discovery
-        )
-        .expect("write string");
-        writeln!(
-            output,
-            "open_browser = {}\n",
-            config.onboarding.open_browser
-        )
-        .expect("write string");
-    }
-    write_observability_toml(&mut output, &config.observability);
-    write_skills_toml(&mut output, &config.skills);
-    write_invariants_toml(&mut output, &config.invariants);
-    write_system_prompt_toml(&mut output, &config.system_prompt);
-    write_prompt_profile_toml(&mut output, &config.prompt_profile);
-    write_presentation_toml(&mut output, &config.presentation);
-    write_tui_toml(&mut output, &config.tui);
-    write_client_toml(&mut output, &config.client);
-    write_state_toml(&mut output, &config.state);
-    if config.page != PageConfig::default()
-        && let Ok(page) = toml::Value::try_from(&config.page)
-    {
-        write_domain_toml(&mut output, "page", &page);
-    }
-    if config.notifications != NotificationsConfig::default()
-        && let Ok(notifications) = toml::Value::try_from(config.notifications)
-    {
-        write_domain_toml(&mut output, "notifications", &notifications);
-    }
-    write_domain_toml(&mut output, "web_search", &config.web_search);
-    output
-}
-
-fn write_state_toml(output: &mut String, state: &StateConfig) {
-    if state == &StateConfig::default() {
-        return;
-    }
-    output.push_str("[state]\n");
-    if let Some(root) = &state.root {
-        writeln!(
-            output,
-            "root = {}",
-            toml_string(&root.display().to_string())
-        )
-        .expect("writing to string should not fail");
-    }
-    if let Some(sessions_root) = &state.sessions_root {
-        writeln!(
-            output,
-            "sessions_root = {}",
-            toml_string(&sessions_root.display().to_string())
-        )
-        .expect("writing to string should not fail");
-    }
-    if let Some(default_profile) = &state.default_profile {
-        writeln!(output, "default_profile = {}", toml_string(default_profile))
-            .expect("writing to string should not fail");
-    }
-    if !state.readable_profiles.is_empty() {
-        let entries = state
-            .readable_profiles
-            .iter()
-            .map(|profile| toml_string(profile))
-            .collect::<Vec<_>>()
-            .join(", ");
-        writeln!(output, "readable_profiles = [{entries}]")
-            .expect("writing to string should not fail");
-    }
-    output.push('\n');
-    for (name, profile) in &state.profile {
-        writeln!(output, "[state.profile.{}]", toml_table_key(name))
-            .expect("writing to string should not fail");
-        if let Some(root) = &profile.root {
-            writeln!(
-                output,
-                "root = {}",
-                toml_string(&root.display().to_string())
-            )
-            .expect("writing to string should not fail");
-        }
-        if let Some(sessions_root) = &profile.sessions_root {
-            writeln!(
-                output,
-                "sessions_root = {}",
-                toml_string(&sessions_root.display().to_string())
-            )
-            .expect("writing to string should not fail");
-        }
-        output.push('\n');
-    }
-}
-
-fn write_client_toml(output: &mut String, client: &ClientConfig) {
-    if client == &ClientConfig::default() {
-        return;
-    }
-    output.push_str("[client]\n");
-    writeln!(
-        output,
-        "request_timeout_secs = {}",
-        client.request_timeout_secs
-    )
-    .expect("writing to string should not fail");
-    output.push('\n');
-}
-
-fn write_domain_toml(output: &mut String, section: &str, value: &toml::Value) {
-    let Some(table) = value.as_table() else {
-        return;
-    };
-    if table.is_empty() {
-        return;
-    }
-    writeln!(output, "[{}]", toml_table_key(section)).expect("writing to string should not fail");
-    for (key, value) in table {
-        write_toml_value(output, key, value);
-    }
-    output.push('\n');
-}
-
-fn write_model_compaction_toml(output: &mut String, compaction: &CompactionConfig) {
-    if compaction == &CompactionConfig::default() {
-        return;
-    }
-    output.push_str("[model.compaction]\n");
-    writeln!(
-        output,
-        "mode = {}",
-        toml_string(compaction_mode_name(compaction.mode))
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "backend = {}",
-        toml_string(compaction_backend_name(compaction.backend))
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "experimental_adaptive_packing = {}",
-        compaction.experimental_adaptive_packing
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "proactive_threshold_percent = {}",
-        compaction.proactive_threshold_percent
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "keep_recent_tokens = {}",
-        compaction.keep_recent_tokens
-    )
-    .expect("writing to string should not fail");
-    if compaction.context_chars > 0 {
-        writeln!(output, "context_chars = {}", compaction.context_chars)
-            .expect("writing to string should not fail");
-    }
-    output.push('\n');
-    for (model_id, policy) in &compaction.models {
-        writeln!(output, "[model.compaction.models.{}]", toml_key(model_id))
-            .expect("writing to string should not fail");
-        if let Some(provider_plugin_id) = &policy.provider_plugin_id {
-            writeln!(
-                output,
-                "provider_plugin_id = {}",
-                toml_string(provider_plugin_id)
-            )
-            .expect("writing to string should not fail");
-        }
-        if let Some(mode) = policy.mode {
-            writeln!(output, "mode = {}", toml_string(compaction_mode_name(mode)))
-                .expect("writing to string should not fail");
-        }
-        if let Some(backend) = policy.backend {
-            writeln!(
-                output,
-                "backend = {}",
-                toml_string(compaction_backend_name(backend))
-            )
-            .expect("writing to string should not fail");
-        }
-        if let Some(enabled) = policy.experimental_adaptive_packing {
-            writeln!(output, "experimental_adaptive_packing = {enabled}")
-                .expect("writing to string should not fail");
-        }
-        if let Some(tokens) = policy.proactive_threshold_tokens {
-            writeln!(output, "proactive_threshold_tokens = {tokens}")
-                .expect("writing to string should not fail");
-        }
-        if let Some(percent) = policy.proactive_threshold_percent {
-            writeln!(output, "proactive_threshold_percent = {percent}")
-                .expect("writing to string should not fail");
-        }
-        if let Some(tokens) = policy.keep_recent_tokens {
-            writeln!(output, "keep_recent_tokens = {tokens}")
-                .expect("writing to string should not fail");
-        }
-        output.push('\n');
-    }
-}
-
-fn write_model_tool_output_toml(output: &mut String, tool_output: &ToolOutputConfig) {
-    if tool_output == &ToolOutputConfig::default() {
-        return;
-    }
-    output.push_str("[model.tool_output]\n");
-    writeln!(output, "context_chars = {}", tool_output.context_chars)
-        .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "fallback_argument_chars = {}",
-        tool_output.fallback_argument_chars
-    )
-    .expect("writing to string should not fail");
-    output.push('\n');
-}
-
-fn write_model_retry_toml(output: &mut String, retry: &ModelRetryConfig) {
-    if retry == &ModelRetryConfig::default() {
-        return;
-    }
-    output.push_str("[model.retry]\n");
-    if retry.enabled != default_model_retry_enabled() {
-        writeln!(output, "enabled = {}", retry.enabled).expect("writing to string should not fail");
-    }
-    if retry.overload_enabled != default_overload_retry_enabled() {
-        writeln!(output, "overload_enabled = {}", retry.overload_enabled)
-            .expect("writing to string should not fail");
-    }
-    if let Some(retry_forever) = retry.overload_retry_forever {
-        writeln!(output, "overload_retry_forever = {retry_forever}")
-            .expect("writing to string should not fail");
-    }
-    if let Some(max_retries) = retry.max_overload_retries {
-        writeln!(output, "max_overload_retries = {max_retries}")
-            .expect("writing to string should not fail");
-    }
-    writeln!(
-        output,
-        "overload_initial_delay_ms = {}",
-        retry.overload_initial_delay_ms
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "overload_max_delay_ms = {}",
-        retry.overload_max_delay_ms
-    )
-    .expect("writing to string should not fail");
-    if retry.no_progress_timeout_enabled != default_no_progress_timeout_retry_enabled() {
-        writeln!(
-            output,
-            "no_progress_timeout_enabled = {}",
-            retry.no_progress_timeout_enabled
-        )
-        .expect("writing to string should not fail");
-    }
-    if let Some(retry_forever) = retry.no_progress_timeout_retry_forever {
-        writeln!(
-            output,
-            "no_progress_timeout_retry_forever = {retry_forever}"
-        )
-        .expect("writing to string should not fail");
-    }
-    if let Some(max_retries) = retry.max_no_progress_timeout_retries {
-        writeln!(output, "max_no_progress_timeout_retries = {max_retries}")
-            .expect("writing to string should not fail");
-    }
-    writeln!(
-        output,
-        "no_progress_timeout_initial_delay_ms = {}",
-        retry.no_progress_timeout_initial_delay_ms
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "no_progress_timeout_max_delay_ms = {}",
-        retry.no_progress_timeout_max_delay_ms
-    )
-    .expect("writing to string should not fail");
-    if retry.remote_catalog_rules_enabled != default_remote_catalog_retry_rules_enabled() {
-        writeln!(
-            output,
-            "remote_catalog_rules_enabled = {}",
-            retry.remote_catalog_rules_enabled
-        )
-        .expect("writing to string should not fail");
-    }
-    output.push('\n');
-    for rule in &retry.rules {
-        write_model_retry_rule_toml(output, rule);
-    }
-}
-
-fn write_model_retry_rule_toml(output: &mut String, rule: &ModelRetryRuleConfig) {
-    output.push_str("[[model.retry.rules]]\n");
-    writeln!(output, "id = {}", toml_string(&rule.id)).expect("writing to string should not fail");
-    if let Some(enabled) = rule.enabled {
-        writeln!(output, "enabled = {enabled}").expect("writing to string should not fail");
-    }
-    write_optional_string(
-        output,
-        "provider_plugin_id",
-        rule.provider_plugin_id.as_ref(),
-    );
-    write_optional_string(
-        output,
-        "provider_plugin_id_contains",
-        rule.provider_plugin_id_contains.as_ref(),
-    );
-    write_optional_string(output, "model_id", rule.model_id.as_ref());
-    write_optional_string(output, "model_id_contains", rule.model_id_contains.as_ref());
-    if let Some(retry_forever) = rule.retry_forever {
-        writeln!(output, "retry_forever = {retry_forever}")
-            .expect("writing to string should not fail");
-    }
-    if let Some(max_retries) = rule.max_retries {
-        writeln!(output, "max_retries = {max_retries}").expect("writing to string should not fail");
-    }
-    if let Some(initial_delay_ms) = rule.initial_delay_ms {
-        writeln!(output, "initial_delay_ms = {initial_delay_ms}")
-            .expect("writing to string should not fail");
-    }
-    if let Some(max_delay_ms) = rule.max_delay_ms {
-        writeln!(output, "max_delay_ms = {max_delay_ms}")
-            .expect("writing to string should not fail");
-    }
-    if let Some(use_provider_retry_hint) = rule.use_provider_retry_hint {
-        writeln!(
-            output,
-            "use_provider_retry_hint = {use_provider_retry_hint}"
-        )
-        .expect("writing to string should not fail");
-    }
-    output.push('\n');
-    output.push_str("[model.retry.rules.match]\n");
-    write_model_retry_rule_match_toml(output, &rule.r#match);
-    output.push('\n');
-}
-
-fn write_model_retry_rule_match_toml(output: &mut String, matcher: &ModelRetryRuleMatchConfig) {
-    if let Some(category) = matcher.category {
-        writeln!(
-            output,
-            "category = {}",
-            toml_string(provider_error_category_name(category))
-        )
-        .expect("writing to string should not fail");
-    }
-    write_optional_string(output, "code", matcher.code.as_ref());
-    write_optional_string(output, "message_equals", matcher.message_equals.as_ref());
-    write_optional_string(
-        output,
-        "message_contains",
-        matcher.message_contains.as_ref(),
-    );
-    write_optional_string(
-        output,
-        "provider_message_equals",
-        matcher.provider_message_equals.as_ref(),
-    );
-    write_optional_string(
-        output,
-        "provider_message_contains",
-        matcher.provider_message_contains.as_ref(),
-    );
-}
-
-const fn provider_error_category_name(
-    category: bcode_model::ProviderErrorCategory,
-) -> &'static str {
-    match category {
-        bcode_model::ProviderErrorCategory::Auth => "auth",
-        bcode_model::ProviderErrorCategory::Config => "config",
-        bcode_model::ProviderErrorCategory::InvalidRequest => "invalid_request",
-        bcode_model::ProviderErrorCategory::ModelNotFound => "model_not_found",
-        bcode_model::ProviderErrorCategory::ContextLength => "context_length",
-        bcode_model::ProviderErrorCategory::Network => "network",
-        bcode_model::ProviderErrorCategory::Timeout => "timeout",
-        bcode_model::ProviderErrorCategory::RateLimit => "rate_limit",
-        bcode_model::ProviderErrorCategory::UnsupportedFeature => "unsupported_feature",
-        bcode_model::ProviderErrorCategory::ProviderInternal => "provider_internal",
-        bcode_model::ProviderErrorCategory::Overloaded => "overloaded",
-        bcode_model::ProviderErrorCategory::Cancelled => "cancelled",
-    }
-}
-
-fn write_optional_string(output: &mut String, key: &str, value: Option<&String>) {
-    if let Some(value) = value {
-        writeln!(output, "{key} = {}", toml_string(value))
-            .expect("writing to string should not fail");
-    }
-}
-
-fn write_model_streaming_toml(output: &mut String, streaming: &StreamingConfig) {
-    if streaming == &StreamingConfig::default() {
-        return;
-    }
-    output.push_str("[model.streaming]\n");
-    writeln!(
-        output,
-        "no_progress_warning_secs = {}",
-        streaming.no_progress_warning_secs
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "no_progress_timeout_secs = {}",
-        streaming.no_progress_timeout_secs
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "tool_argument_repetition_window_bytes = {}",
-        streaming.tool_argument_repetition_window_bytes
-    )
-    .expect("writing to string should not fail");
-    output.push('\n');
-}
-
-fn write_model_toml(output: &mut String, model: &ModelConfig) {
-    if model.provider_plugin_id.is_some()
-        || model.model_id.is_some()
-        || model.default_thinking_level.is_some()
-        || model.reasoning != ReasoningConfig::default()
-        || model.max_tool_rounds.is_some()
-        || model.profile.is_some()
-        || !model.aliases.is_empty()
-        || !model.metadata.is_empty()
-        || model.context_strategy != ContextStrategyConfig::default()
-        || model.prompt_cache != PromptCacheConfig::default()
-        || model.conversation_reuse != ConversationReuseConfig::default()
-        || model.tool_output != ToolOutputConfig::default()
-        || model.streaming != StreamingConfig::default()
-        || model.retry != ModelRetryConfig::default()
-        || model.compaction != CompactionConfig::default()
-    {
-        output.push_str("[model]\n");
-        if let Some(profile) = &model.profile {
-            writeln!(output, "profile = {}", toml_string(profile))
-                .expect("writing to string should not fail");
-        }
-        if let Some(provider_plugin_id) = &model.provider_plugin_id {
-            writeln!(
-                output,
-                "provider_plugin_id = {}",
-                toml_string(provider_plugin_id)
-            )
-            .expect("writing to string should not fail");
-        }
-        if let Some(model_id) = &model.model_id {
-            writeln!(output, "model_id = {}", toml_string(model_id))
-                .expect("writing to string should not fail");
-        }
-        if let Some(level) = &model.default_thinking_level {
-            writeln!(output, "default_thinking_level = \"{level:?}\"")
-                .expect("writing to string should not fail");
-        }
-        write_reasoning_inline_toml(output, &model.reasoning);
-        if let Some(max_tool_rounds) = model.max_tool_rounds {
-            writeln!(output, "max_tool_rounds = {max_tool_rounds}")
-                .expect("writing to string should not fail");
-        }
-        output.push('\n');
-    }
-    if model.context_strategy != ContextStrategyConfig::default() {
-        output.push_str("[model.context_strategy]\n");
-        writeln!(
-            output,
-            "mode = {}",
-            toml_string(context_strategy_mode_name(model.context_strategy.mode))
-        )
-        .expect("writing to string should not fail");
-        output.push('\n');
-    }
-    if model.prompt_cache != PromptCacheConfig::default() {
-        output.push_str("[model.prompt_cache]\n");
-        writeln!(
-            output,
-            "mode = {}",
-            toml_string(prompt_cache_mode_name(model.prompt_cache.mode))
-        )
-        .expect("writing to string should not fail");
-        output.push('\n');
-    }
-    if model.conversation_reuse != ConversationReuseConfig::default() {
-        output.push_str("[model.conversation_reuse]\n");
-        writeln!(
-            output,
-            "mode = {}",
-            toml_string(conversation_reuse_mode_name(model.conversation_reuse.mode))
-        )
-        .expect("writing to string should not fail");
-        output.push('\n');
-    }
-    write_model_tool_output_toml(output, &model.tool_output);
-    write_model_streaming_toml(output, &model.streaming);
-    write_model_retry_toml(output, &model.retry);
-    if model.compaction != CompactionConfig::default() {
-        write_model_compaction_toml(output, &model.compaction);
-    }
-    write_model_profiles_toml(output, &model.profiles);
-    write_model_aliases_toml(output, &model.aliases);
-    write_model_metadata_toml(output, &model.metadata);
-}
-
-fn write_reasoning_inline_toml(output: &mut String, reasoning: &ReasoningConfig) {
-    if let Some(effort) = &reasoning.effort {
-        writeln!(output, "reasoning_effort = {}", toml_string(effort))
-            .expect("writing to string should not fail");
-    }
-    if let Some(summary) = &reasoning.summary {
-        writeln!(output, "reasoning_summary = {}", toml_string(summary))
-            .expect("writing to string should not fail");
-    }
-    if !reasoning.effort_values.is_empty() {
-        write_string_array(output, "reasoning_effort_values", &reasoning.effort_values);
-    }
-    if !reasoning.summary_values.is_empty() {
-        write_string_array(
-            output,
-            "reasoning_summary_values",
-            &reasoning.summary_values,
-        );
-    }
-    if let Some(default_effort) = &reasoning.default_effort {
-        writeln!(
-            output,
-            "reasoning_default_effort = {}",
-            toml_string(default_effort)
-        )
-        .expect("writing to string should not fail");
-    }
-    if let Some(default_summary) = &reasoning.default_summary {
-        writeln!(
-            output,
-            "reasoning_default_summary = {}",
-            toml_string(default_summary)
-        )
-        .expect("writing to string should not fail");
-    }
-    if let Some(supported) = reasoning.visible_summary_supported {
-        writeln!(output, "reasoning_visible_summary_supported = {supported}")
-            .expect("writing to string should not fail");
-    }
-    if let Some(supported) = reasoning.raw_reasoning_supported {
-        writeln!(output, "reasoning_raw_supported = {supported}")
-            .expect("writing to string should not fail");
-    }
-}
-
-fn write_string_array(output: &mut String, key: &str, values: &[String]) {
-    let rendered = values
-        .iter()
-        .map(|value| toml_string(value))
-        .collect::<Vec<_>>()
-        .join(", ");
-    writeln!(output, "{key} = [{rendered}]").expect("writing to string should not fail");
-}
-
-fn write_model_profiles_toml(output: &mut String, profiles: &BTreeMap<String, ModelProfileConfig>) {
-    for (profile_name, profile) in profiles {
-        writeln!(output, "[model.profiles.{}]", toml_key(profile_name))
-            .expect("writing to string should not fail");
-        writeln!(
-            output,
-            "provider_plugin_id = {}",
-            toml_string(&profile.provider_plugin_id)
-        )
-        .expect("writing to string should not fail");
-        if let Some(model_id) = &profile.model_id {
-            writeln!(output, "model_id = {}", toml_string(model_id))
-                .expect("writing to string should not fail");
-        }
-        if let Some(auth_profile) = &profile.auth_profile {
-            writeln!(output, "auth_profile = {}", toml_string(auth_profile))
-                .expect("writing to string should not fail");
-        }
-        write_reasoning_inline_toml(output, &profile.reasoning);
-        output.push('\n');
-        write_string_map_table(
-            output,
-            &format!("model.profiles.{}.settings", toml_key(profile_name)),
-            &profile.settings,
-        );
-        write_json_map_table(
-            output,
-            &format!("model.profiles.{}.request", toml_key(profile_name)),
-            &profile.request,
-        );
-    }
-}
-
-fn write_model_aliases_toml(output: &mut String, aliases: &BTreeMap<String, ModelAliasConfig>) {
-    for (alias_name, alias) in aliases {
-        writeln!(output, "[model.aliases.{}]", toml_key(alias_name))
-            .expect("writing to string should not fail");
-        if let Some(provider_plugin_id) = &alias.provider_plugin_id {
-            writeln!(
-                output,
-                "provider_plugin_id = {}",
-                toml_string(provider_plugin_id)
-            )
-            .expect("writing to string should not fail");
-        }
-        writeln!(output, "model_id = {}", toml_string(&alias.model_id))
-            .expect("writing to string should not fail");
-        output.push('\n');
-        write_json_map_table(
-            output,
-            &format!("model.aliases.{}.request", toml_key(alias_name)),
-            &alias.request,
-        );
-    }
-}
-
-fn write_model_metadata_toml(
-    output: &mut String,
-    metadata: &BTreeMap<String, ModelMetadataConfig>,
-) {
-    for (model_id, metadata) in metadata {
-        writeln!(output, "[model.metadata.{}]", toml_key(model_id))
-            .expect("writing to string should not fail");
-        if let Some(provider_plugin_id) = &metadata.provider_plugin_id {
-            writeln!(
-                output,
-                "provider_plugin_id = {}",
-                toml_string(provider_plugin_id)
-            )
-            .expect("writing to string should not fail");
-        }
-        if let Some(context_window) = metadata.context_window {
-            writeln!(output, "context_window = {context_window}")
-                .expect("writing to string should not fail");
-        }
-        if let Some(max_output_tokens) = metadata.max_output_tokens {
-            writeln!(output, "max_output_tokens = {max_output_tokens}")
-                .expect("writing to string should not fail");
-        }
-        output.push('\n');
-    }
-}
-
-fn write_invariants_toml(output: &mut String, invariants: &InvariantsConfig) {
-    if invariants == &InvariantsConfig::default() {
-        return;
-    }
-    output.push_str("[invariants]\n");
-    if !invariants.enabled {
-        output.push_str("enabled = false\n");
-    }
-    if invariants.mode != InvariantGuidanceMode::Full {
-        output.push_str("mode = \"relevant\"\n");
-    }
-    if invariants.max_selected != default_invariant_max_selected() {
-        writeln!(output, "max_selected = {}", invariants.max_selected).expect("write to string");
-    }
-    if !invariants.include_task_summary {
-        output.push_str("include_task_summary = false\n");
-    }
-    output.push('\n');
-
-    if invariants.selector != InvariantSelectorConfig::default() {
-        output.push_str("[invariants.selector]\n");
-        if let Some(profile) = &invariants.selector.model_profile {
-            writeln!(output, "model_profile = {}", toml_string(profile)).expect("write to string");
-        }
-        if let Some(timeout) = invariants.selector.initial_timeout_ms {
-            writeln!(output, "initial_timeout_ms = {timeout}").expect("write to string");
-        }
-        if let Some(timeout) = invariants.selector.background_timeout_ms {
-            writeln!(output, "background_timeout_ms = {timeout}").expect("write to string");
-        }
-        if invariants.selector.wait_for_background_on_next_prompt {
-            output.push_str("wait_for_background_on_next_prompt = true\n");
-        }
-        if invariants.selector.cancel_on_timeout {
-            output.push_str("cancel_on_timeout = true\n");
-        }
-        if invariants.selector.cancel_stale {
-            output.push_str("cancel_stale = true\n");
-        }
-        if invariants.selector.on_timeout != InvariantSelectorTimeoutPolicy::Full {
-            writeln!(
-                output,
-                "on_timeout = {}",
-                toml_string(match invariants.selector.on_timeout {
-                    InvariantSelectorTimeoutPolicy::Full => "full",
-                    InvariantSelectorTimeoutPolicy::Previous => "previous",
-                    InvariantSelectorTimeoutPolicy::Deterministic => "deterministic",
-                    InvariantSelectorTimeoutPolicy::None => "none",
-                })
-            )
-            .expect("write to string");
-        }
-        output.push('\n');
-    }
-}
-
-fn write_system_prompt_toml(output: &mut String, system_prompt: &SystemPromptConfig) {
-    if system_prompt == &SystemPromptConfig::default() {
-        return;
-    }
-    output.push_str("[system_prompt]\n");
-    if system_prompt.mode != SystemPromptMode::Default {
-        writeln!(
-            output,
-            "mode = {}",
-            toml_string(system_prompt_mode_name(system_prompt.mode))
-        )
-        .expect("write to string");
-    }
-    if let Some(text) = &system_prompt.text {
-        writeln!(output, "text = {}", toml_string(text)).expect("write to string");
-    }
-    if let Some(max_chars) = system_prompt.repository_instructions_max_chars {
-        writeln!(output, "repository_instructions_max_chars = {max_chars}")
-            .expect("write to string");
-    }
-    if let Some(max_chars) = system_prompt.repository_invariants_max_chars {
-        writeln!(output, "repository_invariants_max_chars = {max_chars}").expect("write to string");
-    }
-    if let Some(max_chars) = system_prompt.user_instructions_max_chars {
-        writeln!(output, "user_instructions_max_chars = {max_chars}").expect("write to string");
-    }
-    if system_prompt.git_status_max_chars != default_git_status_max_chars() {
-        writeln!(
-            output,
-            "git_status_max_chars = {}",
-            system_prompt.git_status_max_chars
-        )
-        .expect("write to string");
-    }
-    output.push('\n');
-    if system_prompt.sections != SystemPromptSectionsConfig::default() {
-        output.push_str("[system_prompt.sections]\n");
-        if !system_prompt.sections.current_datetime {
-            output.push_str("current_datetime = false\n");
-        }
-        if !system_prompt.sections.execution_environment {
-            output.push_str("execution_environment = false\n");
-        }
-        if !system_prompt.sections.hosting_environment {
-            output.push_str("hosting_environment = false\n");
-        }
-        if !system_prompt.sections.locale {
-            output.push_str("locale = false\n");
-        }
-        if !system_prompt.sections.git_revision {
-            output.push_str("git_revision = false\n");
-        }
-        if !system_prompt.sections.runtime_mode {
-            output.push_str("runtime_mode = false\n");
-        }
-        if system_prompt.sections.toolchain_context {
-            output.push_str("toolchain_context = true\n");
-        }
-        if !system_prompt.sections.worktree_context {
-            output.push_str("worktree_context = false\n");
-        }
-        if !system_prompt.sections.config_selection {
-            output.push_str("config_selection = false\n");
-        }
-        if !system_prompt.sections.config_profile {
-            output.push_str("config_profile = false\n");
-        }
-        if !system_prompt.sections.repository_invariants {
-            output.push_str("repository_invariants = false\n");
-        }
-        if !system_prompt.sections.repository_context {
-            output.push_str("repository_context = false\n");
-        }
-        if !system_prompt.sections.user_instructions {
-            output.push_str("user_instructions = false\n");
-        }
-        if !system_prompt.sections.dynamic_repository_context {
-            output.push_str("dynamic_repository_context = false\n");
-        }
-        if !system_prompt.sections.agent_suffix {
-            output.push_str("agent_suffix = false\n");
-        }
-        if !system_prompt.sections.user_authority {
-            output.push_str("user_authority = false\n");
-        }
-        if !system_prompt.sections.skill_catalog {
-            output.push_str("skill_catalog = false\n");
-        }
-        if !system_prompt.sections.model_profile {
-            output.push_str("model_profile = false\n");
-        }
-        output.push('\n');
-    }
-}
-
-fn write_prompt_profile_toml(output: &mut String, profile: &PromptProfileConfig) {
-    if profile == &PromptProfileConfig::default() {
-        return;
-    }
-    let encoded = toml::to_string(profile).expect("prompt profile encodes as TOML");
-    for line in encoded.lines() {
-        if let Some(table) = line
-            .strip_prefix('[')
-            .and_then(|line| line.strip_suffix(']'))
-        {
-            writeln!(output, "[prompt_profile.{table}]").expect("write to string");
-        } else if !line.is_empty() {
-            output.push_str(line);
-            output.push('\n');
-        }
-    }
-    output.push('\n');
-}
-
-const fn system_prompt_mode_name(mode: SystemPromptMode) -> &'static str {
-    match mode {
-        SystemPromptMode::Default => "default",
-        SystemPromptMode::Replace => "replace",
-    }
-}
-
-fn write_presentation_toml(output: &mut String, presentation: &PresentationConfig) {
-    if *presentation == PresentationConfig::default() {
-        return;
-    }
-    write_presentation_rules_toml(output, &presentation.rules);
-    if presentation.completion != CompletionConfig::default() {
-        let completion = presentation.completion;
-        writeln!(output, "[presentation.completion]").expect("writing to string should not fail");
-        let match_mode = match completion.match_mode {
-            CompletionMatchMode::Fuzzy => "fuzzy",
-            CompletionMatchMode::Prefix => "prefix",
-            CompletionMatchMode::Substring => "substring",
-        };
-        writeln!(output, "match_mode = {}", toml_string(match_mode))
-            .expect("writing to string should not fail");
-        writeln!(output, "sort_order = {}", toml_string("alphabetical"))
-            .expect("writing to string should not fail");
-        let filtered_sort_order = match completion.filtered_sort_order {
-            CompletionFilteredSortOrder::Relevance => "relevance",
-            CompletionFilteredSortOrder::Alphabetical => "alphabetical",
-            CompletionFilteredSortOrder::Inherit => "inherit",
-        };
-        writeln!(
-            output,
-            "filtered_sort_order = {}",
-            toml_string(filtered_sort_order)
-        )
-        .expect("writing to string should not fail");
-        output.push('\n');
-    }
-    if presentation.streaming == PresentationStreamingConfig::default() {
-        return;
-    }
-    let streaming = presentation.streaming;
-    writeln!(output, "[presentation.streaming]").expect("writing to string should not fail");
-    writeln!(output, "live = {}", toml_string(streaming.live.name()))
-        .expect("writing to string should not fail");
-    writeln!(output, "smooth = {}", streaming.smooth).expect("writing to string should not fail");
-    writeln!(
-        output,
-        "curve = {}",
-        toml_string(streaming_curve_name(streaming.curve))
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "graphemes_per_second = {}",
-        streaming.graphemes_per_second
-    )
-    .expect("writing to string should not fail");
-    writeln!(output, "max_lag_ms = {}", streaming.max_lag_ms)
-        .expect("writing to string should not fail");
-    output.push('\n');
-    for (name, kind) in [
-        (
-            "markdown",
-            bcode_session_view_models::StreamingKind::Markdown,
-        ),
-        (
-            "reasoning",
-            bcode_session_view_models::StreamingKind::Reasoning,
-        ),
-        ("pages", bcode_session_view_models::StreamingKind::Pages),
-        (
-            "tool_previews",
-            bcode_session_view_models::StreamingKind::ToolPreviews,
-        ),
-    ] {
-        writeln!(output, "[presentation.streaming.{name}]")
-            .expect("writing to string should not fail");
-        writeln!(
-            output,
-            "live = {}",
-            toml_string(streaming.kind_live(kind).name())
-        )
-        .expect("writing to string should not fail");
-        if let Some(smooth) = streaming.kind_smooth(kind) {
-            writeln!(output, "smooth = {}", smooth.name())
-                .expect("writing to string should not fail");
-        }
-        if kind == bcode_session_view_models::StreamingKind::Pages {
-            writeln!(output, "interval_ms = {}", streaming.pages.interval_ms)
-                .expect("writing to string should not fail");
-        }
-        output.push('\n');
-    }
-}
-
-const fn streaming_curve_name(curve: StreamingInterpolationCurveConfig) -> &'static str {
-    match curve {
-        StreamingInterpolationCurveConfig::Linear => "linear",
-        StreamingInterpolationCurveConfig::EaseIn => "ease_in",
-        StreamingInterpolationCurveConfig::EaseOut => "ease_out",
-        StreamingInterpolationCurveConfig::EaseInOut => "ease_in_out",
-    }
-}
-
-fn write_presentation_rules_toml(
-    output: &mut String,
-    rules: &[bcode_presentation_policy_models::PresentationRule],
-) {
-    #[derive(Serialize)]
-    struct Rules<'a> {
-        rules: &'a [bcode_presentation_policy_models::PresentationRule],
-    }
-    #[derive(Serialize)]
-    struct Section<'a> {
-        presentation: Rules<'a>,
-    }
-    if rules.is_empty() {
-        return;
-    }
-    let encoded = toml::to_string(&Section {
-        presentation: Rules { rules },
-    })
-    .expect("presentation rules are TOML-representable");
-    output.push_str(&encoded);
-    output.push('\n');
-}
-
-fn write_tui_toml(output: &mut String, tui: &TuiConfig) {
-    write_tui_theme_toml(output, &tui.theme);
-    if !tui.keybindings.is_empty() {
-        write_tui_keybinding_section(output, "chat", &tui.keybindings.chat);
-        write_tui_keybinding_section(output, "permission", &tui.keybindings.permission);
-        write_tui_keybinding_section(output, "session_picker", &tui.keybindings.session_picker);
-        write_tui_keybinding_section(output, "skill_picker", &tui.keybindings.skill_picker);
-        for (scope, bindings) in &tui.keybindings.scopes {
-            write_tui_keybinding_section(output, &format!("scopes.{}", toml_key(scope)), bindings);
-        }
-    }
-    write_tui_mouse_toml(output, &tui.mouse);
-    write_tui_selection_toml(output, tui.selection);
-    write_tui_interactions_toml(output, tui.interactions);
-    write_tui_markdown_toml(output, tui.markdown);
-    writeln!(output, "[tui.thinking]").expect("writing to string should not fail");
-    writeln!(output, "show = {}", tui.thinking.show).expect("writing to string should not fail");
-    writeln!(
-        output,
-        "mode = \"{}\"",
-        tui_thinking_mode_name(tui.thinking.mode)
-    )
-    .expect("writing to string should not fail");
-}
-
-fn write_tui_selection_toml(output: &mut String, selection: TuiSelectionConfig) {
-    if selection == TuiSelectionConfig::default() {
-        return;
-    }
-    writeln!(output, "[tui.selection]").expect("writing to string should not fail");
-    writeln!(
-        output,
-        "auto_copy_on_mouse_release = {}",
-        selection.auto_copy_on_mouse_release
-    )
-    .expect("writing to string should not fail");
-    writeln!(output, "clear_after_copy = {}", selection.clear_after_copy)
-        .expect("writing to string should not fail");
-    writeln!(output, "clear_delay_ms = {}", selection.clear_delay_ms)
-        .expect("writing to string should not fail");
-}
-
-fn write_tui_theme_toml(output: &mut String, theme: &TuiThemeConfig) {
-    if theme == &TuiThemeConfig::default() {
-        return;
-    }
-    writeln!(output, "[tui.theme]").expect("writing to string should not fail");
-    writeln!(output, "name = {}", toml_string(&theme.name))
-        .expect("writing to string should not fail");
-    if let Some(profile) = &theme.profile {
-        writeln!(output, "profile = {}", toml_string(profile))
-            .expect("writing to string should not fail");
-    }
-    if !theme.overlays.is_empty() {
-        write!(output, "overlays = [").expect("writing to string should not fail");
-        for (index, overlay) in theme.overlays.iter().enumerate() {
-            if index > 0 {
-                output.push_str(", ");
-            }
-            output.push_str(&toml_string(overlay));
-        }
-        output.push_str("]\n");
-    }
-    writeln!(
-        output,
-        "variant = {}",
-        toml_string(match theme.variant {
-            TuiThemeVariant::Auto => "auto",
-            TuiThemeVariant::Dark => "dark",
-            TuiThemeVariant::Light => "light",
-        })
-    )
-    .expect("writing to string should not fail");
-    if !theme.paths.is_empty() {
-        write!(output, "paths = [").expect("writing to string should not fail");
-        for (index, path) in theme.paths.iter().enumerate() {
-            if index > 0 {
-                output.push_str(", ");
-            }
-            output.push_str(&toml_string(&path.to_string_lossy()));
-        }
-        output.push_str("]\n");
-    }
-    writeln!(
-        output,
-        "agent_accent = {}",
-        toml_string(match theme.agent_accent {
-            TuiAgentAccentPolicy::ThemeOnly => "theme_only",
-            TuiAgentAccentPolicy::AgentWithThemeFallback => "agent_with_theme_fallback",
-        })
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "accent_transition = {}",
-        toml_string(match theme.accent_transition {
-            TuiAccentTransitionMode::Immediate => "immediate",
-            TuiAccentTransitionMode::Transition => "transition",
-        })
-    )
-    .expect("writing to string should not fail");
-    if let Some(accent_transition_ms) = theme.accent_transition_ms {
-        writeln!(output, "accent_transition_ms = {accent_transition_ms}")
-            .expect("writing to string should not fail");
-    }
-    writeln!(
-        output,
-        "accent_transition_curve = {}",
-        toml_string(match theme.accent_transition_curve {
-            TuiAccentTransitionCurve::Linear => "linear",
-            TuiAccentTransitionCurve::EaseIn => "ease_in",
-            TuiAccentTransitionCurve::EaseOut => "ease_out",
-            TuiAccentTransitionCurve::EaseInOut => "ease_in_out",
-        })
-    )
-    .expect("writing to string should not fail");
-    if theme.terminal_palette == TuiTerminalPalette::Terminal {
-        writeln!(output, "terminal_palette = \"terminal\"")
-            .expect("writing to string should not fail");
-    }
-    write_tui_theme_contrast_toml(output, &theme.contrast_preferences());
-    output.push('\n');
-}
-
-/// `value` as an inline TOML value.
-fn inline_toml(value: &impl Serialize) -> String {
-    toml::Value::try_from(value).map_or_else(|_| String::new(), |value| value.to_string())
-}
-
-/// Write the non-default contrast and color keys of `[tui.theme]`, with the per-theme overrides as
-/// inline tables so they stay inside the section.
-fn write_tui_theme_contrast_toml(
-    output: &mut String,
-    contrast: &bcode_tui_theme_models::ContrastPreferences,
-) {
-    if !contrast.contrast.is_exact() {
-        writeln!(output, "contrast = {}", contrast.contrast.get())
-            .expect("writing to string should not fail");
-    }
-    if contrast.minimum_contrast != bcode_tui_theme_models::MinimumContrast::OFF {
-        writeln!(
-            output,
-            "minimum_contrast = {}",
-            inline_toml(&contrast.minimum_contrast)
-        )
-        .expect("writing to string should not fail");
-    }
-    if contrast.contrast_parts != bcode_tui_theme_models::ContrastParts::ALL {
-        writeln!(
-            output,
-            "contrast_parts = {}",
-            inline_toml(&contrast.contrast_parts)
-        )
-        .expect("writing to string should not fail");
-    }
-    if !contrast.vibrance.is_exact() {
-        writeln!(output, "vibrance = {}", contrast.vibrance.get())
-            .expect("writing to string should not fail");
-    }
-    if !contrast.richness.is_exact() {
-        writeln!(output, "richness = {}", contrast.richness.get())
-            .expect("writing to string should not fail");
-    }
-    if !contrast.background_tint.is_exact() {
-        writeln!(
-            output,
-            "background_tint = {}",
-            contrast.background_tint.get()
-        )
-        .expect("writing to string should not fail");
-    }
-    if contrast.color_parts != bcode_tui_theme_models::ColorParts::ALL {
-        writeln!(
-            output,
-            "color_parts = {}",
-            inline_toml(&contrast.color_parts)
-        )
-        .expect("writing to string should not fail");
-    }
-    if !contrast.overrides.is_empty() {
-        write!(output, "overrides = {{ ").expect("writing to string should not fail");
-        for (index, (theme, values)) in contrast.overrides.iter().enumerate() {
-            if index > 0 {
-                output.push_str(", ");
-            }
-            write!(output, "{} = {}", toml_string(theme), inline_toml(values))
-                .expect("writing to string should not fail");
-        }
-        output.push_str(" }\n");
-    }
-}
-
-const fn tui_thinking_mode_name(mode: TuiThinkingMode) -> &'static str {
-    match mode {
-        TuiThinkingMode::All => "all",
-        TuiThinkingMode::Summary => "summary",
-        TuiThinkingMode::Raw => "raw",
-    }
-}
-
-fn write_tui_interactions_toml(output: &mut String, interactions: TuiInteractionConfig) {
-    if interactions == TuiInteractionConfig::default() {
-        return;
-    }
-    writeln!(output, "[tui.interactions]").expect("writing to string should not fail");
-    writeln!(
-        output,
-        "placement = {}",
-        toml_string(match interactions.placement {
-            TuiInteractionPlacement::Transcript => "transcript",
-            TuiInteractionPlacement::Pinned => "pinned",
-        })
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "offscreen_focus = {}",
-        toml_string(match interactions.offscreen_focus {
-            TuiInteractionOffscreenFocus::Retain => "retain",
-            TuiInteractionOffscreenFocus::Suspend => "suspend",
-        })
-    )
-    .expect("writing to string should not fail");
-    output.push('\n');
-}
-
-fn write_tui_markdown_toml(output: &mut String, markdown: TuiMarkdownConfig) {
-    if markdown == TuiMarkdownConfig::default() {
-        return;
-    }
-    writeln!(output, "[tui.markdown]").expect("writing to string should not fail");
-    writeln!(output, "network_images = {}", markdown.network_images)
-        .expect("writing to string should not fail");
-    writeln!(output, "mermaid = {}", markdown.mermaid).expect("writing to string should not fail");
-    writeln!(output, "html = \"{}\"", markdown.html.as_str())
-        .expect("writing to string should not fail");
-}
-
-fn write_tui_mouse_toml(output: &mut String, mouse: &TuiMouseConfig) {
-    if mouse == &TuiMouseConfig::default() {
-        return;
-    }
-    writeln!(output, "[tui.mouse]").expect("writing to string should not fail");
-    writeln!(
-        output,
-        "selection_autoscroll = {}",
-        mouse.selection_autoscroll
-    )
-    .expect("writing to string should not fail");
-    writeln!(output, "scroll_rows = {}", mouse.scroll_rows)
-        .expect("writing to string should not fail");
-    writeln!(output, "multi_click_ms = {}", mouse.multi_click_ms)
-        .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "multi_click_max_distance = {}",
-        mouse.multi_click_max_distance
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "double_click_select = {}",
-        toml_string(tui_mouse_click_selection_name(mouse.double_click_select))
-    )
-    .expect("writing to string should not fail");
-    writeln!(
-        output,
-        "triple_click_select = {}",
-        toml_string(tui_mouse_click_selection_name(mouse.triple_click_select))
-    )
-    .expect("writing to string should not fail");
-    output.push('\n');
-}
-
-const fn tui_mouse_click_selection_name(selection: TuiMouseClickSelection) -> &'static str {
-    match selection {
-        TuiMouseClickSelection::Disabled => "disabled",
-        TuiMouseClickSelection::Word => "word",
-        TuiMouseClickSelection::Line => "line",
-        TuiMouseClickSelection::All => "all",
-    }
-}
-
-fn write_tui_keybinding_section(
-    output: &mut String,
-    section: &str,
-    bindings: &BTreeMap<String, String>,
-) {
-    if bindings.is_empty() {
-        return;
-    }
-    writeln!(output, "[tui.keybindings.{section}]").expect("writing to string should not fail");
-    for (key, action) in bindings {
-        writeln!(output, "{} = {}", toml_string(key), toml_string(action))
-            .expect("writing to string should not fail");
-    }
-    output.push('\n');
 }
 
 fn write_agents_toml(
@@ -10190,46 +8551,6 @@ fn write_action_map(
     output.push_str(" }\n");
 }
 
-const fn context_strategy_mode_name(mode: ContextStrategyMode) -> &'static str {
-    match mode {
-        ContextStrategyMode::ProviderReuse => "provider_reuse",
-        ContextStrategyMode::ExplicitCachedTranscript => "explicit_cached_transcript",
-    }
-}
-
-const fn prompt_cache_mode_name(mode: bcode_model::PromptCacheMode) -> &'static str {
-    match mode {
-        bcode_model::PromptCacheMode::Off => "off",
-        bcode_model::PromptCacheMode::Auto => "auto",
-        bcode_model::PromptCacheMode::Aggressive => "aggressive",
-    }
-}
-
-const fn conversation_reuse_mode_name(mode: bcode_model::ConversationReuseMode) -> &'static str {
-    match mode {
-        bcode_model::ConversationReuseMode::Off => "off",
-        bcode_model::ConversationReuseMode::Auto => "auto",
-    }
-}
-
-const fn compaction_backend_name(backend: CompactionBackend) -> &'static str {
-    match backend {
-        CompactionBackend::Auto => "auto",
-        CompactionBackend::ProviderNative => "provider_native",
-        CompactionBackend::Local => "local",
-    }
-}
-
-const fn compaction_mode_name(mode: CompactionMode) -> &'static str {
-    match mode {
-        CompactionMode::Off => "off",
-        CompactionMode::OnOverflow => "on_overflow",
-        CompactionMode::Proactive => "proactive",
-        CompactionMode::ProactiveAndOverflow => "proactive_and_overflow",
-        CompactionMode::Auto => "auto",
-    }
-}
-
 const fn action_name(action: bcode_agent_policy_models::Action) -> &'static str {
     match action {
         bcode_agent_policy_models::Action::Allow => "allow",
@@ -10247,434 +8568,6 @@ fn toml_table_key(key: &str) -> String {
         toml_string(key)
     } else {
         key.to_string()
-    }
-}
-
-fn write_auth_toml(output: &mut String, auth: &AuthConfig) {
-    if let Some(openai) = &auth.openai {
-        output.push_str("[auth.openai]\n");
-        writeln!(output, "backend = {}", toml_string(&openai.backend))
-            .expect("writing to string should not fail");
-        writeln!(
-            output,
-            "mode = {}",
-            toml_string(auth_mode_name(&openai.mode))
-        )
-        .expect("writing to string should not fail");
-        writeln!(output, "profile = {}", toml_string(&openai.profile))
-            .expect("writing to string should not fail");
-        if let Some(vault) = &openai.vault {
-            writeln!(
-                output,
-                "vault = {}",
-                toml_string(&vault.display().to_string())
-            )
-            .expect("writing to string should not fail");
-        }
-        output.push('\n');
-    }
-    for (profile_name, profile) in &auth.profiles {
-        writeln!(output, "[auth.profiles.{}]", toml_key(profile_name))
-            .expect("writing to string should not fail");
-        writeln!(output, "backend = {}", toml_string(&profile.backend))
-            .expect("writing to string should not fail");
-        if let Some(provider_id) = &profile.provider_id {
-            writeln!(output, "provider_id = {}", toml_string(provider_id))
-                .expect("writing to string should not fail");
-        }
-        if let Some(owner_plugin_id) = &profile.owner_plugin_id {
-            writeln!(output, "owner_plugin_id = {}", toml_string(owner_plugin_id))
-                .expect("writing to string should not fail");
-        }
-        if let Some(scheme) = &profile.scheme {
-            writeln!(output, "scheme = {}", toml_string(scheme))
-                .expect("writing to string should not fail");
-        }
-        output.push('\n');
-        write_auth_mapping_tables(output, profile_name, &profile.map);
-        write_string_map_table(
-            output,
-            &format!("auth.profiles.{}.settings", toml_key(profile_name)),
-            &profile.settings,
-        );
-    }
-}
-
-const fn auth_mode_name(mode: &AuthMode) -> &'static str {
-    match mode {
-        AuthMode::ApiKey => "api_key",
-        AuthMode::ChatGpt => "chatgpt",
-    }
-}
-
-fn write_skills_toml(output: &mut String, skills: &SkillsConfig) {
-    if skills == &SkillsConfig::default() {
-        return;
-    }
-    output.push_str("[skills]\n");
-    if !skills.enabled {
-        output.push_str("enabled = false\n");
-    }
-    if skills.auto_activate != SkillAutoActivateMode::Suggest {
-        writeln!(
-            output,
-            "auto_activate = {}",
-            toml_string(skill_auto_activate_mode_name(skills.auto_activate))
-        )
-        .expect("write to string");
-    }
-    if !skills.include_repo_skills {
-        output.push_str("include_repo_skills = false\n");
-    }
-    if !skills.include_generic_repo_skills {
-        output.push_str("include_generic_repo_skills = false\n");
-    }
-    if !skills.include_user_skills {
-        output.push_str("include_user_skills = false\n");
-    }
-    if !skills.include_compat_claude_skills {
-        output.push_str("include_compat_claude_skills = false\n");
-    }
-    if let Some(max_context_bytes) = skills.max_context_bytes {
-        writeln!(output, "max_context_bytes = {max_context_bytes}").expect("write to string");
-    }
-    if skills.max_skill_file_bytes != default_skill_file_bytes() {
-        writeln!(
-            output,
-            "max_skill_file_bytes = {}",
-            skills.max_skill_file_bytes
-        )
-        .expect("write to string");
-    }
-    if skills.preview_max_chars != default_skill_preview_chars() {
-        writeln!(output, "preview_max_chars = {}", skills.preview_max_chars)
-            .expect("write to string");
-    }
-    if !skills.follow_symlinks {
-        output.push_str("follow_symlinks = false\n");
-    }
-    output.push('\n');
-
-    if skills.prompt != SkillPromptConfig::default() {
-        output.push_str("[skills.prompt]\n");
-        if skills.prompt.catalog != SkillPromptCatalogMode::Summary {
-            writeln!(
-                output,
-                "catalog = {}",
-                toml_string(skill_prompt_catalog_mode_name(skills.prompt.catalog))
-            )
-            .expect("write to string");
-        }
-        if let Some(max_bytes) = skills.prompt.max_bytes {
-            writeln!(output, "max_bytes = {max_bytes}").expect("write to string");
-        }
-        if let Some(max_description_chars) = skills.prompt.max_description_chars {
-            writeln!(output, "max_description_chars = {max_description_chars}")
-                .expect("write to string");
-        }
-        if !skills.prompt.include_sources {
-            output.push_str("include_sources = false\n");
-        }
-        if skills.prompt.include_keywords {
-            output.push_str("include_keywords = true\n");
-        }
-        output.push('\n');
-    }
-
-    if !skills.sources.paths.is_empty() {
-        output.push_str("[skills.sources]\npaths = [");
-        for (index, path) in skills.sources.paths.iter().enumerate() {
-            if index > 0 {
-                output.push_str(", ");
-            }
-            output.push_str(&toml_string(&path.to_string_lossy()));
-        }
-        output.push_str("]\n\n");
-    }
-
-    if !skills.disabled.ids.is_empty() {
-        output.push_str("[skills.disabled]\n");
-        write_string_set(output, "ids", &skills.disabled.ids);
-        output.push('\n');
-    }
-}
-
-const fn skill_auto_activate_mode_name(mode: SkillAutoActivateMode) -> &'static str {
-    match mode {
-        SkillAutoActivateMode::Off => "off",
-        SkillAutoActivateMode::Suggest => "suggest",
-        SkillAutoActivateMode::On => "on",
-    }
-}
-
-const fn skill_prompt_catalog_mode_name(mode: SkillPromptCatalogMode) -> &'static str {
-    match mode {
-        SkillPromptCatalogMode::Off => "off",
-        SkillPromptCatalogMode::NamesOnly => "names_only",
-        SkillPromptCatalogMode::Summary => "summary",
-    }
-}
-
-fn write_observability_toml(output: &mut String, observability: &ObservabilityConfig) {
-    if observability == &ObservabilityConfig::default() {
-        return;
-    }
-    output.push_str("[observability]\n");
-    writeln!(
-        output,
-        "level = {}",
-        toml_string(observability_level_name(observability.level))
-    )
-    .expect("writing to string should not fail");
-    if observability.persist_model_requests {
-        output.push_str("persist_model_requests = true\n");
-    }
-    if !observability.persist_tool_io {
-        output.push_str("persist_tool_io = false\n");
-    }
-    if observability.max_blob_bytes != default_max_trace_blob_bytes() {
-        writeln!(output, "max_blob_bytes = {}", observability.max_blob_bytes)
-            .expect("writing to string should not fail");
-    }
-    output.push('\n');
-}
-
-const fn observability_level_name(level: ObservabilityLevel) -> &'static str {
-    match level {
-        ObservabilityLevel::Off => "off",
-        ObservabilityLevel::Standard => "standard",
-        ObservabilityLevel::Debug => "debug",
-        ObservabilityLevel::Raw => "raw",
-    }
-}
-
-fn write_plugins_toml(output: &mut String, plugins: &PluginConfig) {
-    if plugins == &PluginConfig::default() {
-        return;
-    }
-    output.push_str("[plugins]\n");
-    if plugins.default != PluginDefaultMode::Bundled {
-        writeln!(
-            output,
-            "default = {}",
-            toml_string(plugin_default_mode_name(plugins.default))
-        )
-        .expect("writing to string should not fail");
-    }
-    write_string_set(output, "enabled", &plugins.enabled);
-    write_string_set(output, "disabled", &plugins.disabled);
-    output.push('\n');
-    for (plugin_id, source) in &plugins.sources {
-        writeln!(output, "[plugins.sources.{}]", toml_table_key(plugin_id))
-            .expect("writing to string should not fail");
-        match source {
-            PluginSourceOverride::Bundled => output.push_str("kind = \"bundled\"\n"),
-            PluginSourceOverride::Dynamic { path } => {
-                output.push_str("kind = \"dynamic\"\n");
-                writeln!(output, "path = {}", toml_string(&path.to_string_lossy()))
-                    .expect("writing to string should not fail");
-            }
-        }
-        output.push('\n');
-    }
-    for (plugin_id, value) in &plugins.config {
-        if let Some(table) = value.as_table() {
-            writeln!(output, "[plugins.config.{}]", toml_table_key(plugin_id))
-                .expect("writing to string should not fail");
-            for (key, value) in table {
-                write_toml_value(output, key, value);
-            }
-            output.push('\n');
-        }
-    }
-}
-
-fn write_tools_toml(output: &mut String, tools: &ToolsConfig) {
-    if tools == &ToolsConfig::default() {
-        return;
-    }
-    output.push_str("[tools]\n");
-    if tools.default != ToolDefaultMode::Agent {
-        writeln!(
-            output,
-            "default = {}",
-            toml_string(tool_default_mode_name(tools.default))
-        )
-        .expect("writing to string should not fail");
-    }
-    write_string_set(output, "enabled", &tools.enabled);
-    write_string_set(output, "disabled", &tools.disabled);
-    output.push('\n');
-}
-
-const fn plugin_default_mode_name(mode: PluginDefaultMode) -> &'static str {
-    match mode {
-        PluginDefaultMode::Bundled => "bundled",
-        PluginDefaultMode::None => "none",
-        PluginDefaultMode::All => "all",
-    }
-}
-
-const fn tool_default_mode_name(mode: ToolDefaultMode) -> &'static str {
-    match mode {
-        ToolDefaultMode::Agent => "agent",
-        ToolDefaultMode::None => "none",
-        ToolDefaultMode::All => "all",
-    }
-}
-
-fn write_toml_value(output: &mut String, key: &str, value: &toml::Value) {
-    let encoded = toml_value_literal(value);
-    writeln!(output, "{} = {}", toml_key(key), encoded.trim())
-        .expect("writing to string should not fail");
-}
-
-fn toml_value_literal(value: &toml::Value) -> String {
-    match value {
-        toml::Value::String(value) => toml_string(value),
-        toml::Value::Integer(value) => value.to_string(),
-        toml::Value::Float(value) => value.to_string(),
-        toml::Value::Boolean(value) => value.to_string(),
-        toml::Value::Datetime(value) => value.to_string(),
-        toml::Value::Array(values) => {
-            let values = values
-                .iter()
-                .map(toml_value_literal)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("[{values}]")
-        }
-        toml::Value::Table(_) => "{}".to_string(),
-    }
-}
-
-fn write_string_set(output: &mut String, key: &str, values: &BTreeSet<String>) {
-    if values.is_empty() {
-        return;
-    }
-    let values = values
-        .iter()
-        .map(|value| toml_string(value))
-        .collect::<Vec<_>>()
-        .join(", ");
-    writeln!(output, "{key} = [{values}]").expect("writing to string should not fail");
-}
-
-fn write_auth_mapping_tables(
-    output: &mut String,
-    profile_name: &str,
-    values: &BTreeMap<String, AuthCredentialMapping>,
-) {
-    if values.is_empty() {
-        return;
-    }
-    for (credential, mapping) in values {
-        writeln!(
-            output,
-            "[auth.profiles.{}.map.{}]",
-            toml_key(profile_name),
-            toml_key(credential)
-        )
-        .expect("writing to string should not fail");
-        if let Some(env) = &mapping.env {
-            writeln!(output, "env = {}", toml_string(env))
-                .expect("writing to string should not fail");
-        }
-        if let Some(key) = &mapping.key {
-            writeln!(output, "key = {}", toml_string(key))
-                .expect("writing to string should not fail");
-        }
-        output.push('\n');
-    }
-}
-
-fn write_string_map_table(output: &mut String, table: &str, values: &BTreeMap<String, String>) {
-    if values.is_empty() {
-        return;
-    }
-    writeln!(output, "[{table}]").expect("writing to string should not fail");
-    for (key, value) in values {
-        writeln!(output, "{} = {}", toml_key(key), toml_string(value))
-            .expect("writing to string should not fail");
-    }
-    output.push('\n');
-}
-
-fn write_json_map_table(
-    output: &mut String,
-    table: &str,
-    values: &BTreeMap<String, serde_json::Value>,
-) {
-    if values.is_empty() {
-        return;
-    }
-    writeln!(output, "[{table}]").expect("writing to string should not fail");
-    for (key, value) in values {
-        write_json_toml_value(output, table, key, value);
-    }
-    output.push('\n');
-}
-
-fn write_json_toml_value(output: &mut String, table: &str, key: &str, value: &serde_json::Value) {
-    match value {
-        serde_json::Value::Object(values) => {
-            output.push('\n');
-            writeln!(output, "[{table}.{}]", toml_key(key))
-                .expect("writing to string should not fail");
-            for (child_key, child_value) in values {
-                write_json_toml_value(
-                    output,
-                    &format!("{table}.{}", toml_key(key)),
-                    child_key,
-                    child_value,
-                );
-            }
-        }
-        serde_json::Value::Array(values) => {
-            let values = values
-                .iter()
-                .map(json_toml_inline_value)
-                .collect::<Vec<_>>()
-                .join(", ");
-            writeln!(output, "{} = [{values}]", toml_key(key))
-                .expect("writing to string should not fail");
-        }
-        _ => writeln!(
-            output,
-            "{} = {}",
-            toml_key(key),
-            json_toml_inline_value(value)
-        )
-        .expect("writing to string should not fail"),
-    }
-}
-
-fn json_toml_inline_value(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Null => "\"\"".to_string(),
-        serde_json::Value::Bool(value) => value.to_string(),
-        serde_json::Value::Number(value) => value.to_string(),
-        serde_json::Value::String(value) => toml_string(value),
-        serde_json::Value::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(json_toml_inline_value)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        serde_json::Value::Object(_) => toml_string(&value.to_string()),
-    }
-}
-
-fn toml_key(value: &str) -> String {
-    if value
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
-    {
-        value.to_string()
-    } else {
-        toml_string(value)
     }
 }
 
@@ -10949,15 +8842,13 @@ fn load_toml_file(path: &Path) -> Result<toml::Value, ConfigError> {
     )
 }
 
-fn read_config(path: &Path) -> Result<BcodeConfig, ConfigError> {
-    let raw = load_toml_file(path)?;
-    let (resolved, _resolution) = resolve_composed_config_value(&raw)?;
-    let context = format!("config {}", display_from_current_dir(path));
-    validate_config_value(resolved, &context)
-}
-
 #[cfg(test)]
 mod tests {
+    /// Load the file as the only configuration file.
+    fn read_config(path: &std::path::Path) -> Result<super::BcodeConfig, super::ConfigError> {
+        super::setup::resolve(&std::fs::read_to_string(path).expect("config file"), path)
+    }
+
     #[test]
     fn shell_env_fallback_defaults_and_explicit_policy_round_trip() {
         use super::{ShellToolEnvAutoFallback, ShellToolEnvConfig};
@@ -10988,7 +8879,7 @@ command_patterns = { "git ..." = "ask" }
 command_policy = { version = 1, layers = [ { command = { "git *" = "deny" } }, { command_patterns = { "git status" = "allow" } } ] }
 "#;
         let config: super::BcodeConfig = toml::from_str(raw).unwrap();
-        let encoded = super::config_to_toml(&config);
+        let encoded = toml::to_string(&config).expect("serialize config");
         let decoded: super::BcodeConfig = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.agent, config.agent);
         let mut state = String::new();
@@ -11071,7 +8962,7 @@ command_policy = { version = 1, layers = [{ command = { z = "deny" } }, { comman
             },
             ..super::BcodeConfig::default()
         };
-        let encoded = super::config_to_toml(&config);
+        let encoded = toml::to_string(&config).expect("serialize config");
         let decoded: super::BcodeConfig = toml::from_str(&encoded).expect("config parses");
         assert!(!decoded.onboarding.credential_discovery);
     }
@@ -11117,7 +9008,7 @@ command_policy = { version = 1, layers = [{ command = { z = "deny" } }, { comman
         config.onboarding.open_browser = false;
         assert!(!config.onboarding.browser_opening_enabled(&environment));
         let decoded: super::BcodeConfig =
-            toml::from_str(&super::config_to_toml(&config)).expect("config");
+            toml::from_str(&toml::to_string(&config).expect("serialize config")).expect("config");
         assert!(!decoded.onboarding.open_browser);
     }
 
@@ -11338,10 +9229,6 @@ command_policy = { version = 1, layers = [{ command = { z = "deny" } }, { comman
         let serialized = toml::to_string(&config).expect("serialize config");
         let restored: BcodeConfig = toml::from_str(&serialized).expect("parse serialized config");
         assert_eq!(restored.tui.keybindings, config.tui.keybindings);
-        let mut rendered = String::new();
-        super::write_tui_toml(&mut rendered, &config.tui);
-        let restored: BcodeConfig = toml::from_str(&rendered).expect("parse rendered config");
-        assert_eq!(restored.tui.keybindings, config.tui.keybindings);
     }
 
     #[test]
@@ -11366,7 +9253,7 @@ command_policy = { version = 1, layers = [{ command = { z = "deny" } }, { comman
             TuiInteractionOffscreenFocus::Suspend
         );
 
-        let rendered = super::config_to_toml(&configured);
+        let rendered = toml::to_string(&configured).expect("serialize config");
         assert!(rendered.contains("[tui.interactions]"), "{rendered}");
         assert!(rendered.contains("placement = \"pinned\""), "{rendered}");
         assert!(
@@ -11406,7 +9293,7 @@ command_policy = { version = 1, layers = [{ command = { z = "deny" } }, { comman
             base_url: Some("https://openai.example/v1"),
         })
         .expect("write OpenAI compatibility configuration");
-        let openai = super::read_config(&config_path).expect("read OpenAI configuration");
+        let openai = read_config(&config_path).expect("read OpenAI configuration");
         let profile = &openai.auth.profiles["openai"];
         assert_eq!(profile.provider_id.as_deref(), Some("openai"));
         assert_eq!(
@@ -11438,7 +9325,7 @@ command_policy = { version = 1, layers = [{ command = { z = "deny" } }, { comman
             base_url: Some("https://api.x.ai/v1"),
         })
         .expect("write xAI compatibility configuration");
-        let xai = super::read_config(&config_path).expect("read xAI configuration");
+        let xai = read_config(&config_path).expect("read xAI configuration");
         let profile = &xai.auth.profiles["xai-work"];
         assert_eq!(profile.provider_id.as_deref(), Some("xai"));
         assert_eq!(
@@ -11478,7 +9365,7 @@ command_policy = { version = 1, layers = [{ command = { z = "deny" } }, { comman
             base_url: None,
         })
         .expect("write compatibility configuration");
-        let config = super::read_config(&config_path).expect("read compatibility configuration");
+        let config = read_config(&config_path).expect("read compatibility configuration");
         let profile = &config.auth.profiles["openai"];
         assert_eq!(profile.scheme.as_deref(), Some("device"));
         assert_eq!(
@@ -11851,7 +9738,7 @@ scheme = "api_key"
     fn thinking_defaults_to_all_and_preserves_explicit_legacy_modes() {
         let default = BcodeConfig::default();
         assert_eq!(default.tui.thinking.mode, super::TuiThinkingMode::All);
-        let rendered = super::config_to_toml(&default);
+        let rendered = toml::to_string(&default).expect("serialize config");
         assert!(rendered.contains("[tui.thinking]\nshow = true\nmode = \"all\""));
 
         for (name, expected) in [
@@ -11969,7 +9856,7 @@ max_lag_ms = 5000
             bcode_session_view_models::StreamingPresentationPolicy::MAX_LAG_MS
         );
 
-        let rendered = super::config_to_toml(&config);
+        let rendered = toml::to_string(&config).expect("serialize config");
         assert!(rendered.contains("[presentation.streaming]"), "{rendered}");
         assert!(rendered.contains("smooth = false"), "{rendered}");
         assert!(rendered.contains("curve = \"ease_in_out\""), "{rendered}");
@@ -11994,7 +9881,7 @@ max_lag_ms = 5000
                     "[presentation.completion]\nmatch_mode = {mode:?}\nsort_order = \"alphabetical\"\nfiltered_sort_order = {order:?}\n"
                 );
                 let config: BcodeConfig = toml::from_str(&input).expect("completion config parses");
-                let rendered = super::config_to_toml(&config);
+                let rendered = toml::to_string(&config).expect("serialize config");
                 let reparsed: BcodeConfig = toml::from_str(&rendered).expect("config round trips");
                 assert_eq!(reparsed.presentation, config.presentation);
             }
@@ -12013,14 +9900,14 @@ max_lag_ms = 5000
         let directory = tempfile::tempdir().expect("temporary configuration directory");
         let path = directory.path().join("bcode.toml");
         std::fs::write(&path, "[presentation.streaming]\nenabled = false\n").expect("config");
-        let config = super::read_config(&path).expect("alias composes over typed defaults");
+        let config = read_config(&path).expect("alias composes over typed defaults");
         assert!(!config.presentation.streaming.smooth);
         std::fs::write(
             &path,
             "[presentation.streaming]\nenabled = false\nsmooth = true\n",
         )
         .expect("config");
-        assert!(super::read_config(&path).is_err());
+        assert!(read_config(&path).is_err());
     }
 
     #[test]
@@ -12361,7 +10248,7 @@ enabled = false
                         assert_eq!(policy.smooths(StreamingKind::Pages), expected_smooth);
                         assert_eq!(policy.smooths(StreamingKind::Reasoning), global_smooth);
                         assert!(!policy.smooths(StreamingKind::ToolPreviews));
-                        let rendered = super::config_to_toml(&config);
+                        let rendered = toml::to_string(&config).expect("serialize config");
                         let reparsed: BcodeConfig =
                             toml::from_str(&rendered).expect("rendered config parses");
                         assert_eq!(reparsed.presentation, config.presentation, "{rendered}");
@@ -13045,7 +10932,7 @@ enabled = false
                     clear_delay_ms,
                 };
                 for encoded in [
-                    super::config_to_toml(&config),
+                    toml::to_string(&config).expect("serialize config"),
                     super::encode_effective_config(&config).expect("effective config encodes"),
                 ] {
                     let decoded: BcodeConfig =
@@ -13436,7 +11323,7 @@ accent_transition_curve = "ease_in_out"
             config.tui.theme.accent_transition_curve,
             TuiAccentTransitionCurve::EaseInOut
         );
-        let rendered = super::config_to_toml(&config);
+        let rendered = toml::to_string(&config).expect("serialize config");
         let round_trip: BcodeConfig = toml::from_str(&rendered).expect("rendered config parses");
         assert_eq!(round_trip.tui.theme, config.tui.theme);
     }
@@ -13496,7 +11383,7 @@ accent_transition_curve = "ease_in_out"
         assert_eq!(nord.richness.get(), 0.25);
         assert_eq!(nord.background_tint.get(), 1.5);
 
-        let rendered = super::config_to_toml(&parsed);
+        let rendered = toml::to_string(&parsed).expect("serialize config");
         let round_trip: BcodeConfig = toml::from_str(&rendered).expect("rendered config parses");
         assert_eq!(round_trip.tui.theme, parsed.tui.theme, "{rendered}");
 
@@ -13557,7 +11444,7 @@ accent_transition_curve = "ease_in_out"
     fn unset_accent_transition_duration_defers_to_theme_motion() {
         let defaults = BcodeConfig::default();
         assert_eq!(defaults.tui.theme.explicit_accent_transition_ms(), None);
-        let rendered = super::config_to_toml(&defaults);
+        let rendered = toml::to_string(&defaults).expect("serialize config");
         let round_trip: BcodeConfig = toml::from_str(&rendered).expect("rendered config parses");
         assert_eq!(round_trip.tui.theme.explicit_accent_transition_ms(), None);
 
@@ -13627,7 +11514,7 @@ accent_transition_curve = "ease_in_out"
         );
         config.plugins.disabled.insert("example.dynamic".to_owned());
         super::validate_config(&config).expect("absolute source is valid");
-        let encoded = super::config_to_toml(&config);
+        let encoded = toml::to_string(&config).expect("serialize config");
         let decoded: BcodeConfig = toml::from_str(&encoded).expect("round trip config");
         assert_eq!(decoded.plugins, config.plugins);
         let selection = bcode_plugin_models::PluginSelection::from(&decoded.plugins);
@@ -13886,7 +11773,7 @@ disabled = ["shell.run"]
     }
 
     #[test]
-    fn config_to_toml_preserves_auth_profile_ownership() {
+    fn config_serialization_preserves_auth_profile_ownership() {
         let mut config = BcodeConfig::default();
         config.auth.profiles.insert(
             "openai".to_owned(),
@@ -13899,7 +11786,7 @@ disabled = ["shell.run"]
                 settings: BTreeMap::new(),
             },
         );
-        let rendered = super::config_to_toml(&config);
+        let rendered = toml::to_string(&config).expect("serialize config");
         let decoded: BcodeConfig = toml::from_str(&rendered).expect("rendered config parses");
         assert_eq!(
             decoded.auth.profiles["openai"],
@@ -13910,139 +11797,6 @@ disabled = ["shell.run"]
             rendered.contains("owner_plugin_id = \"bcode.openai-compatible\""),
             "{rendered}"
         );
-    }
-
-    #[test]
-    fn config_to_toml_writes_plugin_and_tool_selection_modes() {
-        let config: BcodeConfig = toml::from_str(
-            r#"
-[plugins]
-default = "none"
-enabled = ["bcode.vim-edit"]
-
-[tools]
-default = "none"
-enabled = ["vim_edit.preview"]
-disabled = ["vim_edit.apply"]
-"#,
-        )
-        .expect("config parses");
-        let rendered = super::config_to_toml(&config);
-
-        assert!(rendered.contains("[plugins]"), "{rendered}");
-        assert!(rendered.contains("default = \"none\""), "{rendered}");
-        assert!(
-            rendered.contains("enabled = [\"bcode.vim-edit\"]"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("[tools]"), "{rendered}");
-        assert!(
-            rendered.contains("enabled = [\"vim_edit.preview\"]"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("disabled = [\"vim_edit.apply\"]"),
-            "{rendered}"
-        );
-    }
-
-    #[test]
-    fn config_to_toml_writes_repository_invariant_prompt_settings() {
-        let mut config = BcodeConfig::default();
-        config.system_prompt.repository_instructions_max_chars = std::num::NonZeroUsize::new(6_000);
-        config.system_prompt.repository_invariants_max_chars = std::num::NonZeroUsize::new(8_000);
-        config.system_prompt.git_status_max_chars = std::num::NonZeroUsize::new(12_000).unwrap();
-        config.system_prompt.sections.current_datetime = false;
-        config.system_prompt.sections.execution_environment = false;
-        config.system_prompt.sections.hosting_environment = false;
-        config.system_prompt.sections.locale = false;
-        config.system_prompt.sections.git_revision = false;
-        config.system_prompt.sections.runtime_mode = false;
-        config.system_prompt.sections.toolchain_context = true;
-        config.system_prompt.sections.worktree_context = false;
-        config.system_prompt.sections.config_profile = false;
-        config.system_prompt.sections.repository_invariants = false;
-        config.system_prompt.user_instructions_max_chars = std::num::NonZeroUsize::new(3_000);
-        config.system_prompt.sections.user_instructions = false;
-        config.skills.max_skill_file_bytes = std::num::NonZeroU64::new(512_000).unwrap();
-        config.skills.preview_max_chars = std::num::NonZeroUsize::new(4_000).unwrap();
-        config.model.tool_output.fallback_argument_chars =
-            std::num::NonZeroUsize::new(9_000).unwrap();
-
-        let rendered = super::config_to_toml(&config);
-
-        assert!(
-            rendered.contains("repository_instructions_max_chars = 6000"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("repository_invariants_max_chars = 8000"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("git_status_max_chars = 12000"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("max_skill_file_bytes = 512000"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("preview_max_chars = 4000"), "{rendered}");
-        assert!(
-            rendered.contains("fallback_argument_chars = 9000"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("repository_invariants = false"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("current_datetime = false"), "{rendered}");
-        assert!(
-            rendered.contains("execution_environment = false"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("hosting_environment = false"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("locale = false"), "{rendered}");
-        assert!(rendered.contains("git_revision = false"), "{rendered}");
-        assert!(rendered.contains("runtime_mode = false"), "{rendered}");
-        assert!(rendered.contains("toolchain_context = true"), "{rendered}");
-        assert!(rendered.contains("worktree_context = false"), "{rendered}");
-        assert!(rendered.contains("config_profile = false"), "{rendered}");
-
-        let parsed: BcodeConfig = toml::from_str(&rendered).expect("rendered config parses");
-        assert_eq!(
-            parsed.system_prompt.repository_instructions_max_chars,
-            std::num::NonZeroUsize::new(6_000)
-        );
-        assert_eq!(
-            parsed.system_prompt.repository_invariants_max_chars,
-            std::num::NonZeroUsize::new(8_000)
-        );
-        assert_eq!(parsed.system_prompt.git_status_max_chars.get(), 12_000);
-        assert_eq!(parsed.skills.max_skill_file_bytes.get(), 512_000);
-        assert_eq!(parsed.skills.preview_max_chars.get(), 4_000);
-        assert_eq!(
-            parsed.model.tool_output.fallback_argument_chars.get(),
-            9_000
-        );
-        assert!(!parsed.system_prompt.sections.repository_invariants);
-        assert!(!parsed.system_prompt.sections.current_datetime);
-        assert!(!parsed.system_prompt.sections.execution_environment);
-        assert!(!parsed.system_prompt.sections.hosting_environment);
-        assert!(!parsed.system_prompt.sections.locale);
-        assert!(!parsed.system_prompt.sections.git_revision);
-        assert!(!parsed.system_prompt.sections.runtime_mode);
-        assert!(parsed.system_prompt.sections.toolchain_context);
-        assert!(!parsed.system_prompt.sections.worktree_context);
-        assert!(!parsed.system_prompt.sections.config_profile);
-        assert_eq!(
-            parsed.system_prompt.user_instructions_max_chars,
-            std::num::NonZeroUsize::new(3_000)
-        );
-        assert!(!parsed.system_prompt.sections.user_instructions);
     }
 
     #[test]
@@ -14103,18 +11857,6 @@ auth_profile = "fast-auth"
     }
 
     #[test]
-    fn invariant_kill_switch_serializes_without_selector_settings() {
-        let mut config = BcodeConfig::default();
-        config.invariants.enabled = false;
-        let rendered = super::config_to_toml(&config);
-        assert!(
-            rendered.contains("[invariants]\nenabled = false"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("[invariants.selector]"), "{rendered}");
-    }
-
-    #[test]
     fn invariant_guidance_config_round_trips() {
         let config: BcodeConfig = toml::from_str(
             r#"
@@ -14135,7 +11877,7 @@ on_timeout = "deterministic"
 "#,
         )
         .expect("invariant config parses");
-        let rendered = super::config_to_toml(&config);
+        let rendered = toml::to_string(&config).expect("serialize config");
         assert!(rendered.contains("[invariants]"), "{rendered}");
         assert!(rendered.contains("mode = \"relevant\""), "{rendered}");
         assert!(rendered.contains("[invariants.selector]"), "{rendered}");
@@ -14182,17 +11924,6 @@ on_timeout = "deterministic"
     }
 
     #[test]
-    fn config_to_toml_writes_client_request_timeout() {
-        let mut config = BcodeConfig::default();
-        config.client.request_timeout_secs = 60;
-
-        let rendered = super::config_to_toml(&config);
-
-        assert!(rendered.contains("[client]"), "{rendered}");
-        assert!(rendered.contains("request_timeout_secs = 60"), "{rendered}");
-    }
-
-    #[test]
     fn state_config_round_trips_and_is_documented() {
         let mut config = BcodeConfig::default();
         config.state.root = Some(PathBuf::from("/volumes/big/bcode-state"));
@@ -14207,7 +11938,7 @@ on_timeout = "deterministic"
             },
         );
 
-        let rendered = super::config_to_toml(&config);
+        let rendered = toml::to_string(&config).expect("serialize config");
         let decoded: BcodeConfig = toml::from_str(&rendered).expect("decode rendered config");
 
         assert_eq!(decoded.state, config.state, "{rendered}");
@@ -15048,7 +12779,7 @@ experimental_adaptive_packing = false
                     global
                 );
             }
-            let rendered = super::config_to_toml(&config);
+            let rendered = toml::to_string(&config).expect("serialize config");
             let round_trip: BcodeConfig =
                 toml::from_str(&rendered).expect("rendered config parses");
             assert_eq!(round_trip.model.compaction, config.model.compaction);
@@ -16227,7 +13958,7 @@ extends = ["a"]
             let input = format!("[system_prompt.sections]\nuser_authority = {enabled}\n");
             let config: BcodeConfig = toml::from_str(&input).expect("explicit setting");
             assert_eq!(config.system_prompt.sections.user_authority, enabled);
-            let rendered = super::config_to_toml(&config);
+            let rendered = toml::to_string(&config).expect("serialize config");
             let decoded: BcodeConfig = toml::from_str(&rendered).expect("round trip");
             assert_eq!(
                 decoded.system_prompt.sections,
@@ -16260,7 +13991,7 @@ extends = ["a"]
         );
         config.system_prompt.sections.model_profile = false;
 
-        let rendered = super::config_to_toml(&config);
+        let rendered = toml::to_string(&config).expect("serialize config");
         let decoded: BcodeConfig = toml::from_str(&rendered).expect("decode rendered config");
         assert_eq!(decoded.prompt_profile, config.prompt_profile);
         assert!(!decoded.system_prompt.sections.model_profile);
@@ -16271,13 +14002,6 @@ extends = ["a"]
                 .iter()
                 .any(|field| field.toml_key == "prompt_profile")
         );
-    }
-
-    #[test]
-    fn default_config_does_not_render_prompt_profile_tables() {
-        let rendered = super::config_to_toml(&BcodeConfig::default());
-        assert!(!rendered.contains("prompt_profile"));
-        assert!(!rendered.contains("model_profile"));
     }
 
     #[test]

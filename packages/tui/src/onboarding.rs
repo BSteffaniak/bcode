@@ -571,7 +571,14 @@ impl OnboardingShell {
         };
         let secure_import_plans =
             bcode_settings::secure_import_plans_from_detection(&detection_entries);
-        apply_draft_to_user_config(&draft)?;
+        let selection_notes = match apply_draft_to_user_config(&draft) {
+            Ok(notes) => notes,
+            Err(error) => {
+                // Keep the setup open, so that the file can be corrected and the plan applied again.
+                self.status_message = Some(format!("Setup plan not applied: {error}"));
+                return Ok(OnboardingActionOutcome::Ignored);
+            }
+        };
         let config = bcode_config::load_config()?;
         let plan = bcode_settings::generate_setup_plan_from_draft(
             &draft,
@@ -586,11 +593,16 @@ impl OnboardingShell {
             &serde_json::to_value(&reconciliation)?,
             at_ms,
         )?;
-        self.status_message = Some(format!(
+        let mut message = format!(
             "applied {} setup actions; {} actions need external/domain follow-up",
             applied.applied_actions.len(),
             applied.skipped_actions.len()
-        ));
+        );
+        for note in selection_notes {
+            message.push_str(". ");
+            message.push_str(note.trim_end_matches('.'));
+        }
+        self.status_message = Some(message);
         Ok(OnboardingActionOutcome::Selected(SetupSectionId::Launch))
     }
 
@@ -938,11 +950,13 @@ fn setup_section_id_from_str(value: &str) -> Option<SetupSectionId> {
         .find(|section| section.as_str() == value)
 }
 
+/// Returns what the setup commands tell the user about the account selection.
 fn apply_draft_to_user_config(
     draft: &bcode_settings::OnboardingDraftSetup,
-) -> Result<(), SettingsError> {
+) -> Result<Vec<String>, bcode_config::ConfigError> {
+    let mut notes = Vec::new();
     for provider in &draft.providers {
-        match provider.as_str() {
+        let result = match provider.as_str() {
             "openai-compatible" | "openrouter" | "xai" => {
                 let provider_name = match provider.as_str() {
                     "openrouter" => "openrouter",
@@ -961,22 +975,21 @@ fn apply_draft_to_user_config(
                     draft.model_profile.clone(),
                     bcode_config::AuthMode::ApiKey,
                     None,
-                )?;
+                )?
             }
-            "bedrock" => {
-                bcode_config::set_bedrock_model_profile(
-                    draft.model_profile.as_deref().unwrap_or("default"),
-                    "anthropic.claude-3-5-sonnet-20241022-v2:0".to_owned(),
-                    None,
-                    None,
-                    None,
-                    &[],
-                )?;
-            }
-            _ => {}
-        }
+            "bedrock" => bcode_config::set_bedrock_model_profile(
+                draft.model_profile.as_deref().unwrap_or("default"),
+                "anthropic.claude-3-5-sonnet-20241022-v2:0",
+                None,
+                None,
+                None,
+                &[],
+            )?,
+            _ => continue,
+        };
+        notes.extend(result.selection_notes);
     }
-    Ok(())
+    Ok(notes)
 }
 
 #[cfg(test)]
@@ -1044,6 +1057,46 @@ mod tests {
         check_shell_actions_and_render_model();
     }
 
+    /// Applying to a file that cannot be written says so and leaves the setup open.
+    fn check_read_only_apply(
+        shell: &mut OnboardingShell,
+        store: &SettingsStore,
+        config_path: &std::path::Path,
+    ) {
+        let writable = std::fs::metadata(config_path)
+            .expect("config metadata")
+            .permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(config_path, read_only).expect("read-only config");
+        for action in [
+            OnboardingInputAction::ApplyPlan,
+            OnboardingInputAction::Confirm,
+        ] {
+            assert_eq!(
+                shell.handle_action(action, store, 58).expect("no failure"),
+                OnboardingActionOutcome::Ignored
+            );
+        }
+        let status = shell.status_message.clone().expect("status message");
+        assert!(status.contains("read-only"), "{status}");
+        std::fs::set_permissions(config_path, writable).expect("writable config");
+    }
+
+    /// A selected account pool that belongs to a provider the setup does not choose.
+    const FOREIGN_POOL: &str = "\n[model]\nauth_pool = 'theirs'\n[auth.pools.theirs]\nprovider_plugin_id = 'example.provider'\nprofiles = ['a']\n[auth.profiles.a]\nbackend = 'sshenv'\n";
+
+    /// The plan is added to the file, and the setup says that the foreign pool was deselected.
+    fn check_written_config(shell: &OnboardingShell, path: &std::path::Path, configured: &str) {
+        let written = std::fs::read_to_string(path).expect("config should be written");
+        assert!(written.starts_with(configured), "{written}");
+        assert!(written.contains("bcode.openai-compatible"));
+        assert!(written.contains("backend = \"sshenv\""));
+        assert!(!written.contains("auth_pool"), "{written}");
+        let status = shell.status_message().expect("setup reports the selection");
+        assert!(status.contains("Account pool 'theirs'"), "{status}");
+    }
+
     fn check_shell_actions_and_render_model() {
         let (_temp, store, config_path) = isolated_config_store();
         let summary = SetupConfigSummary::default();
@@ -1102,6 +1155,10 @@ mod tests {
         assert!(draft.auth_profiles.contains("default"));
         assert_eq!(draft.model_profile.as_deref(), Some("default"));
         assert_eq!(draft.permission_preset.as_deref(), Some("cautious"));
+        let configured = "# mine\n[worktree]\nbranch_prefix = 'me/' # keep\n";
+        std::fs::write(&config_path, format!("{configured}{FOREIGN_POOL}"))
+            .expect("config fixture");
+        check_read_only_apply(&mut shell, &store, &config_path);
         assert_eq!(
             shell
                 .handle_action(OnboardingInputAction::ApplyPlan, &store, 58)
@@ -1123,10 +1180,7 @@ mod tests {
                 .expect("reconciliation should load")
                 .is_some()
         );
-        let written_config =
-            std::fs::read_to_string(&config_path).expect("config should be written");
-        assert!(written_config.contains("bcode.openai-compatible"));
-        assert!(written_config.contains("backend = \"sshenv\""));
+        check_written_config(&shell, &config_path, configured);
         let render = shell.render_model(&SettingsDbHealth::Available, None);
         assert!(render.has_visual_composition());
 

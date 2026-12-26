@@ -21,50 +21,439 @@ impl ConfigEdit {
         &self.path
     }
 
-    /// Apply only if the reviewed source is unchanged. Writes use atomic replacement.
+    /// Apply only if the source is unchanged since it was read. The replacement is atomic, follows
+    /// a symbolic link to the file it names, and keeps the mode of an existing file. An edit that
+    /// changes nothing writes nothing.
     ///
     /// # Errors
-    /// Returns an error on concurrent modification, lock failure, or I/O failure.
+    /// * [`ConfigError::ReadOnly`] when the file or its directory cannot be written.
+    /// * The file changed since it was read.
+    /// * Locking or other I/O failed.
     pub fn apply(self) -> Result<PathBuf, ConfigError> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| invalid("Configuration parent is unavailable"))?;
-        std::fs::create_dir_all(parent).map_err(|source| io_error(&self.path, source))?;
-        let lock_path = self.path.with_extension("toml.lock");
+        let path =
+            std::path::absolute(&self.path).map_err(|source| io_error(&self.path, source))?;
+        self.check_unchanged(&path)?;
+        if self.updated == self.original.as_deref().unwrap_or_default() {
+            return Ok(self.path);
+        }
+        let target = link_target(&path)?;
+        let existing = writable_metadata(&target)?;
+        for file in [&path, &target] {
+            let parent = file
+                .parent()
+                .ok_or_else(|| invalid("Configuration parent is unavailable"))?;
+            std::fs::create_dir_all(parent).map_err(|source| write_error(&path, source))?;
+        }
+        let lock_path = path.with_extension("toml.lock");
         let lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&lock_path)
-            .map_err(|source| io_error(&lock_path, source))?;
+            .map_err(|source| write_error(&path, source))?;
         lock.lock().map_err(|source| io_error(&lock_path, source))?;
-        if read_optional(&self.path)? != self.original {
-            return Err(invalid(
-                "Configuration changed since review; review the changes again",
-            ));
-        }
-        atomic_replace(&self.path, self.updated.as_bytes())
-            .map_err(|source| io_error(&self.path, source))?;
+        let temporary = staged(&target, self.updated.as_bytes(), existing.as_ref())
+            .map_err(|source| write_error(&path, source))?;
+        // Editors do not take the lock, so compare as late as possible.
+        self.check_unchanged(&path)?;
+        publish(temporary, &target).map_err(|source| write_error(&path, source))?;
         Ok(self.path)
+    }
+
+    fn check_unchanged(&self, path: &Path) -> Result<(), ConfigError> {
+        if read_optional(path)? == self.original {
+            Ok(())
+        } else {
+            Err(invalid(
+                "Configuration changed in the meantime and was not written; review it and try again",
+            ))
+        }
     }
 }
 
-/// Replace a file with synced contents on the same filesystem. Caller owns locking.
-pub(crate) fn atomic_replace(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
+/// The file a write to `path` must replace: `path` itself, or what its symbolic links name.
+fn link_target(path: &Path) -> Result<PathBuf, ConfigError> {
+    let mut target = path.to_owned();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let link =
+                    std::fs::read_link(&target).map_err(|source| io_error(&target, source))?;
+                target = target.parent().unwrap_or(&target).join(link);
+            }
+            Ok(_) => return Ok(target),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(target),
+            Err(error) => return Err(io_error(&target, error)),
+        }
+    }
+    Err(invalid("Configuration file has too many symbolic links"))
+}
+
+/// Metadata of an existing file that may be changed, or `None` when there is no file yet.
+///
+/// A rename needs only a writable directory, so the file itself is checked explicitly.
+fn writable_metadata(target: &Path) -> Result<Option<std::fs::Metadata>, ConfigError> {
+    let metadata = match std::fs::metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(target, error)),
+    };
+    if !metadata.is_file() {
+        return Err(invalid("Configuration is not a regular file"));
+    }
+    if metadata.permissions().readonly() {
+        return Err(ConfigError::ReadOnly {
+            path: target.to_owned(),
+        });
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(target)
+        .map_err(|source| write_error(target, source))?;
+    Ok(Some(metadata))
+}
+
+/// Write synced contents beside `target`, with the mode and owner of the file they replace.
+fn staged(
+    target: &Path,
+    contents: &[u8],
+    existing: Option<&std::fs::Metadata>,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut temporary = tempfile::NamedTempFile::new_in(parent_of(target)?)?;
+    temporary.write_all(contents)?;
+    if let Some(existing) = existing {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            // Matters when root edits a user's file; other users may not be allowed to.
+            let _ = std::os::unix::fs::fchown(
+                temporary.as_file(),
+                Some(existing.uid()),
+                Some(existing.gid()),
+            );
+        }
+        temporary
+            .as_file()
+            .set_permissions(existing.permissions())?;
+    }
+    temporary.as_file().sync_all()?;
+    Ok(temporary)
+}
+
+fn publish(temporary: tempfile::NamedTempFile, target: &Path) -> std::io::Result<()> {
+    bcode_confined_fs::persist(temporary, target)?;
+    bcode_confined_fs::sync_directory_path(parent_of(target)?)
+}
+
+fn parent_of(path: &Path) -> std::io::Result<&Path> {
+    path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "file parent is unavailable",
         )
-    })?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(contents)?;
-    temporary.as_file().sync_all()?;
-    bcode_confined_fs::persist(temporary, path)?;
-    bcode_confined_fs::sync_directory_path(parent)?;
+    })
+}
+
+/// Replace a file with synced contents on the same filesystem. Caller owns locking.
+pub(crate) fn atomic_replace(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    publish(staged(path, contents, None)?, path)
+}
+
+/// One configuration file being edited in place: only the keys that are set or removed change.
+///
+/// Every edit of a configuration file's values goes through this type, so comments, order and
+/// formatting of the rest of the file survive. The one exception is the TOML editor's: dotted keys
+/// of one table that have keys of another table between them (`a.x`, `b.x`, `a.y`) are brought
+/// together.
+pub(crate) struct ConfigDocument {
+    path: PathBuf,
+    original: Option<String>,
+    document: toml_edit::DocumentMut,
+}
+
+impl ConfigDocument {
+    /// Read the file, or start an empty one when it is missing.
+    ///
+    /// # Errors
+    /// Returns an error when the file cannot be read or is not valid TOML.
+    pub(crate) fn read(path: PathBuf) -> Result<Self, ConfigError> {
+        let original = read_optional(&path)?;
+        let text = original.as_deref().unwrap_or_default();
+        let document = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|error| unparsable(&path, text, &error))?;
+        Ok(Self {
+            path,
+            original,
+            document,
+        })
+    }
+
+    /// Set the value at `keys`, creating missing tables. An equal value stays as it is written, and
+    /// a table is changed key by key, so that it keeps its header and comments.
+    ///
+    /// # Errors
+    /// Returns an error when a parent is not a table or the value cannot be written as TOML.
+    pub(crate) fn set(&mut self, keys: &[&str], value: &toml::Value) -> Result<(), ConfigError> {
+        let (key, table) = self.parent(keys)?;
+        set_in(table, key, value)
+    }
+
+    /// Set a string value; see [`Self::set`].
+    pub(crate) fn set_str(&mut self, keys: &[&str], value: &str) -> Result<(), ConfigError> {
+        self.set(keys, &toml::Value::String(value.to_owned()))
+    }
+
+    /// Remove the value or table at `keys` when it is present.
+    ///
+    /// # Errors
+    /// Returns an error when a parent is not a table.
+    pub(crate) fn remove(&mut self, keys: &[&str]) -> Result<(), ConfigError> {
+        if self.contains(keys) {
+            let (key, table) = self.parent(keys)?;
+            table.remove(key);
+        }
+        Ok(())
+    }
+
+    /// Whether the file itself has a value or table at `keys`.
+    pub(crate) fn contains(&self, keys: &[&str]) -> bool {
+        keys.iter()
+            .try_fold(self.document.as_item(), |item, key| {
+                item.as_table_like()?.get(key)
+            })
+            .is_some_and(|item| !item.is_none())
+    }
+
+    /// Append a string to the existing array at `keys`, following its layout.
+    ///
+    /// # Errors
+    /// Returns an error when there is no array at `keys`.
+    pub(crate) fn push_str(&mut self, keys: &[&str], value: &str) -> Result<(), ConfigError> {
+        let (key, table) = self.parent(keys)?;
+        let array = table
+            .get_mut(key)
+            .and_then(toml_edit::Item::as_array_mut)
+            .ok_or_else(|| invalid("Configuration value is not an array"))?;
+        if !array.iter().any(|item| item.as_str() == Some(value)) {
+            push_formatted(array, value);
+        }
+        Ok(())
+    }
+
+    fn parent<'a, 'k>(
+        &'a mut self,
+        keys: &[&'k str],
+    ) -> Result<(&'k str, &'a mut dyn toml_edit::TableLike), ConfigError> {
+        let (key, parents) = keys
+            .split_last()
+            .ok_or_else(|| invalid("Configuration path is empty"))?;
+        let mut item = self.document.as_item_mut();
+        for parent in parents {
+            let inline = item.is_inline_table();
+            let table = item
+                .as_table_like_mut()
+                .ok_or_else(|| invalid("Configuration path is not a table"))?;
+            if table.get(parent).is_none_or(toml_edit::Item::is_none) {
+                let new = if inline {
+                    toml_edit::Item::Value(toml_edit::InlineTable::new().into())
+                } else {
+                    // No header of its own unless it gets values.
+                    let mut table = toml_edit::Table::new();
+                    table.set_implicit(true);
+                    toml_edit::Item::Table(table)
+                };
+                table.insert(parent, new);
+            }
+            item = table
+                .get_mut(parent)
+                .ok_or_else(|| invalid("Configuration path is not a table"))?;
+        }
+        let table = item
+            .as_table_like_mut()
+            .ok_or_else(|| invalid("Configuration path is not a table"))?;
+        Ok((key, table))
+    }
+
+    /// The edited file contents.
+    pub(crate) fn render(&self) -> String {
+        let rendered = self.document.to_string();
+        let original = self.original();
+        // The TOML editor writes plain line feeds and no byte order mark.
+        let rendered = if original.contains("\r\n") {
+            rendered.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            rendered
+        };
+        if original.starts_with('\u{feff}') && !rendered.starts_with('\u{feff}') {
+            format!("\u{feff}{rendered}")
+        } else {
+            rendered
+        }
+    }
+
+    /// Path of the file being edited.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Contents the edit started from, empty for a missing file.
+    pub(crate) fn original(&self) -> &str {
+        self.original.as_deref().unwrap_or_default()
+    }
+
+    fn raw(&self) -> Result<toml::Value, ConfigError> {
+        toml::from_str(self.original())
+            .map_err(|_| invalid("Existing configuration cannot be edited safely"))
+    }
+
+    /// Finish without further checks; the caller validates the result.
+    pub(crate) fn into_edit(self) -> ConfigEdit {
+        ConfigEdit {
+            updated: self.render(),
+            path: self.path,
+            original: self.original,
+        }
+    }
+
+    /// Finish after checking that the file still has the configuration schema.
+    fn into_schema_checked_edit(self) -> Result<ConfigEdit, ConfigError> {
+        let edit = self.into_edit();
+        let mut resolved: toml::Value = toml::from_str(&edit.updated)
+            .map_err(|_| invalid("Edited configuration fails schema validation"))?;
+        crate::shared_pools::expand(&mut resolved, &edit.path)?;
+        resolved
+            .try_into::<BcodeConfig>()
+            .map_err(|_| invalid("Edited configuration fails schema validation"))?;
+        Ok(edit)
+    }
+}
+
+/// Set one key of a table; see [`ConfigDocument::set`].
+fn set_in(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    value: &toml::Value,
+) -> Result<(), ConfigError> {
+    match (table.get_mut(key), value) {
+        (Some(toml_edit::Item::ArrayOfTables(current)), toml::Value::Array(new))
+            if new.iter().all(toml::Value::is_table) =>
+        {
+            while current.len() > new.len() {
+                current.remove(current.len() - 1);
+            }
+            for (index, new) in new.iter().filter_map(toml::Value::as_table).enumerate() {
+                if current.get(index).is_none() {
+                    current.push(toml_edit::Table::new());
+                }
+                if let Some(current) = current.get_mut(index) {
+                    merge(current, new)?;
+                }
+            }
+        }
+        (Some(current), toml::Value::Table(new)) if current.is_table_like() => {
+            if let Some(current) = current.as_table_like_mut() {
+                merge(current, new)?;
+            }
+            if new.is_empty()
+                && let Some(current) = current.as_table_mut()
+            {
+                // Without keys, only a header of its own keeps the table in the file.
+                current.set_implicit(false);
+                current.set_dotted(false);
+            }
+        }
+        (Some(toml_edit::Item::Value(current)), _) => {
+            if plain(current).as_ref() != Some(value) {
+                // The decoration holds the spacing and a trailing comment.
+                let mut new = formatted(value)?;
+                *new.decor_mut() = current.decor().clone();
+                *current = new;
+            }
+        }
+        _ => {
+            table.insert(key, toml_edit::Item::Value(formatted(value)?));
+        }
+    }
     Ok(())
+}
+
+/// Give a table exactly the keys of `new`, touching only what differs.
+fn merge(table: &mut dyn toml_edit::TableLike, new: &toml::Table) -> Result<(), ConfigError> {
+    let removed: Vec<String> = table
+        .iter()
+        .map(|(key, _)| key.to_owned())
+        .filter(|key| !new.contains_key(key))
+        .collect();
+    for key in removed {
+        table.remove(&key);
+    }
+    new.iter()
+        .try_for_each(|(key, value)| set_in(table, key, value))
+}
+
+fn formatted(value: &toml::Value) -> Result<toml_edit::Value, ConfigError> {
+    format!("value = {value}")
+        .parse::<toml_edit::DocumentMut>()
+        .ok()
+        .and_then(|mut parsed| parsed.remove("value"))
+        .and_then(|item| item.into_value().ok())
+        .ok_or_else(|| invalid("Invalid TOML value"))
+}
+
+/// The value without its formatting.
+fn plain(value: &toml_edit::Value) -> Option<toml::Value> {
+    let mut value = value.clone();
+    value.decor_mut().clear();
+    toml::from_str::<toml::Table>(&format!("value = {value}"))
+        .ok()?
+        .remove("value")
+}
+
+/// Append to an array. In an array of several lines the value gets its own line, and comments
+/// stay behind the elements they follow.
+fn push_formatted(array: &mut toml_edit::Array, value: &str) {
+    let text = |raw: Option<&toml_edit::RawString>| {
+        raw.and_then(toml_edit::RawString::as_str)
+            .unwrap_or_default()
+            .replace("\r\n", "\n")
+    };
+    let mut prefix = "";
+    let mut rest = String::new();
+    let mut indent = "  ".to_owned();
+    if let Some(last) = array.iter_mut().last() {
+        prefix = " ";
+        rest = text(last.decor().suffix());
+        if let Some((_, own)) = text(last.decor().prefix()).rsplit_once('\n') {
+            own.clone_into(&mut indent);
+        }
+        last.decor_mut().set_suffix("");
+    }
+    let all = format!("{rest}{}", text(Some(array.trailing())));
+    let mut value = toml_edit::Value::from(value);
+    if let Some((before, after)) = all.rsplit_once('\n') {
+        *value.decor_mut() = toml_edit::Decor::new(format!("{before}\n{indent}"), "");
+        array.set_trailing(format!("\n{after}"));
+    } else {
+        *value.decor_mut() = toml_edit::Decor::new(prefix, rest);
+    }
+    array.push_formatted(value);
+}
+
+fn unparsable(path: &Path, text: &str, error: &toml_edit::TomlError) -> ConfigError {
+    // The parser's own message quotes the source, which may hold credentials.
+    let line = error
+        .span()
+        .and_then(|span| text.get(..span.start))
+        .map(|before| before.matches('\n').count() + 1);
+    ConfigError::NotEditable {
+        path: path.to_owned(),
+        reason: line.map_or_else(
+            || "it is not valid TOML".to_owned(),
+            |line| format!("line {line} is not valid TOML"),
+        ),
+    }
 }
 
 /// Plan one explicit non-secret TOML field edit or override removal.
@@ -188,26 +577,28 @@ pub fn plan_plugin_configuration(
     {
         return Err(invalid("Invalid plugin configuration target"));
     }
-    let original = read_optional(&path)?;
-    let parsed: toml::Value = toml::from_str(original.as_deref().unwrap_or(""))
-        .map_err(|_| invalid("Existing configuration cannot be edited safely"))?;
-    let current = parsed
+    let mut document = ConfigDocument::read(path)?;
+    require_plugin_settings(&document.raw()?, plugin_id, expected)?;
+    document.set(&["plugins", "config", plugin_id], settings)?;
+    document.into_schema_checked_edit()
+}
+
+fn require_plugin_settings(
+    raw: &toml::Value,
+    plugin_id: &str,
+    expected: Option<&toml::Value>,
+) -> Result<(), ConfigError> {
+    let current = raw
         .get("plugins")
         .and_then(|value| value.get("config"))
         .and_then(|value| value.get(plugin_id));
-    if current != expected {
-        return Err(invalid(
+    if current == expected {
+        Ok(())
+    } else {
+        Err(invalid(
             "Plugin configuration changed since setup preparation",
-        ));
+        ))
     }
-    let keys = ["plugins", "config", plugin_id].map(str::to_owned);
-    let edit = plan_validated_field_edit(path, &keys, Some(settings.clone()))?;
-    if edit.original != original {
-        return Err(invalid(
-            "Configuration changed during plugin setup; review again",
-        ));
-    }
-    Ok(edit)
 }
 
 /// Reviewed edit retaining the current configuration policy/provenance fence.
@@ -347,14 +738,8 @@ fn plan_execution_setup(
     if updates.is_empty() || updates.len() > 16 {
         return Err(invalid("Invalid execution setup update count"));
     }
-    let original = read_optional(&path)?;
-    let parsed: toml::Value = toml::from_str(original.as_deref().unwrap_or(""))
-        .map_err(|_| invalid("Existing configuration cannot be edited safely"))?;
-    let mut document = original
-        .as_deref()
-        .unwrap_or("")
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| invalid("Existing configuration cannot be edited safely"))?;
+    let mut document = ConfigDocument::read(path)?;
+    let raw = document.raw()?;
     let mut targets = std::collections::BTreeSet::new();
     for update in updates {
         if update.plugin_id.is_empty()
@@ -368,71 +753,22 @@ fn plan_execution_setup(
         {
             return Err(invalid("Invalid or duplicate plugin configuration target"));
         }
-        let current = parsed
-            .get("plugins")
-            .and_then(|v| v.get("config"))
-            .and_then(|v| v.get(update.plugin_id));
-        if current != update.expected {
-            return Err(invalid(
-                "Plugin configuration changed since setup preparation",
-            ));
-        }
-        set_setup_value(
-            &mut document,
-            &["plugins", "config", update.plugin_id],
-            update.settings,
-        )?;
+        require_plugin_settings(&raw, update.plugin_id, update.expected)?;
+        document.set(&["plugins", "config", update.plugin_id], update.settings)?;
     }
     if let Some(preference) = preference {
         let preference = toml::Value::try_from(preference)
             .map_err(|_| invalid("Invalid execution preference"))?;
-        set_setup_value(
-            &mut document,
-            &["execution", "default_selection"],
-            &preference,
-        )?;
+        document.set(&["execution", "default_selection"], &preference)?;
     }
-    let rendered = document.to_string();
-    let mut resolved: toml::Value =
-        toml::from_str(&rendered).map_err(|_| invalid("Invalid execution setup configuration"))?;
-    crate::shared_pools::expand(&mut resolved, &path)?;
-    resolved
-        .try_into::<BcodeConfig>()
-        .map_err(|_| invalid("Invalid execution setup configuration"))?;
+    let edit = document.into_schema_checked_edit()?;
     // Recheck provenance after constructing the entire proposal, not just at entry.
     policy_edit_path(effective, reference, allowed_roots)?;
     Ok(PolicyConfigEdit {
-        edit: ConfigEdit {
-            path,
-            original,
-            updated: rendered,
-        },
+        edit,
         reference: reference.clone(),
         allowed_roots: allowed_roots.to_vec(),
     })
-}
-
-fn set_setup_value(
-    document: &mut toml_edit::DocumentMut,
-    keys: &[&str],
-    value: &toml::Value,
-) -> Result<(), ConfigError> {
-    let mut table = document.as_table_mut();
-    for key in &keys[..keys.len() - 1] {
-        if !table.contains_key(key) {
-            table.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
-        }
-        table = table
-            .get_mut(key)
-            .and_then(toml_edit::Item::as_table_mut)
-            .ok_or_else(|| invalid("Configuration setup path is not a table"))?;
-    }
-    let encoded = format!("value = {value}");
-    let parsed = encoded
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| invalid("Invalid setup TOML value"))?;
-    table.insert(keys[keys.len() - 1], parsed["value"].clone());
-    Ok(())
 }
 
 fn policy_edit_path(
@@ -516,44 +852,13 @@ fn plan_validated_field_edit(
     keys: &[String],
     value: Option<toml::Value>,
 ) -> Result<ConfigEdit, ConfigError> {
-    let original = read_optional(&path)?;
-    let mut document = original
-        .as_deref()
-        .unwrap_or("")
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| invalid("Existing configuration cannot be edited safely"))?;
-    let mut table = document.as_table_mut();
-    for key in &keys[..keys.len() - 1] {
-        if !table.contains_key(key) {
-            table.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
-        }
-        table = table
-            .get_mut(key)
-            .and_then(toml_edit::Item::as_table_mut)
-            .ok_or_else(|| invalid("Configuration path is not a table"))?;
+    let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut document = ConfigDocument::read(path)?;
+    match value {
+        Some(value) => document.set(&keys, &value)?,
+        None => document.remove(&keys)?,
     }
-    let key = &keys[keys.len() - 1];
-    if let Some(value) = value {
-        let encoded = format!("value = {value}");
-        let parsed = encoded
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| invalid("Invalid TOML value"))?;
-        table.insert(key, parsed["value"].clone());
-    } else {
-        table.remove(key);
-    }
-    let updated = document.to_string();
-    let mut resolved: toml::Value = toml::from_str(&updated)
-        .map_err(|_| invalid("Edited configuration fails schema validation"))?;
-    crate::shared_pools::expand(&mut resolved, &path)?;
-    resolved
-        .try_into::<BcodeConfig>()
-        .map_err(|_| invalid("Edited configuration fails schema validation"))?;
-    Ok(ConfigEdit {
-        path,
-        original,
-        updated,
-    })
+    document.into_schema_checked_edit()
 }
 
 /// Plan creation of an empty user-defined context without selecting it or copying credentials.
@@ -566,28 +871,14 @@ pub fn plan_context_creation(
     label: &str,
 ) -> Result<ConfigEdit, ConfigError> {
     crate::contexts::qualify(context, "validation")?;
-    let original = read_optional(&path)?;
-    let parsed: toml::Value = toml::from_str(original.as_deref().unwrap_or(""))
-        .map_err(|_| invalid("Existing configuration cannot be edited safely"))?;
-    if parsed
-        .get("contexts")
-        .and_then(|value| value.get("entries"))
-        .and_then(|value| value.get(context))
-        .is_some()
-    {
+    let mut document = ConfigDocument::read(path)?;
+    if document.contains(&["contexts", "entries", context]) {
         return Err(invalid(
             "Context already exists; creation cannot overwrite its configuration",
         ));
     }
-    let keys = ["contexts", "entries", context, "label"].map(str::to_owned);
-    let edit = plan_validated_field_edit(path, &keys, Some(toml::Value::String(label.to_owned())))?;
-    // Preserve the original version used for duplicate detection across the second read.
-    if edit.original != original {
-        return Err(invalid(
-            "Configuration changed during context creation; review again",
-        ));
-    }
-    Ok(edit)
+    document.set_str(&["contexts", "entries", context, "label"], label)?;
+    document.into_schema_checked_edit()
 }
 
 /// Plan a context-local account declaration without writing credentials or changing bindings.
@@ -601,32 +892,17 @@ pub fn plan_context_auth_profile(
     profile: &crate::AuthProfileConfig,
 ) -> Result<ConfigEdit, ConfigError> {
     crate::contexts::qualify(context, local)?;
-    let original = read_optional(&path)?;
-    let parsed: toml::Value = toml::from_str(original.as_deref().unwrap_or(""))
-        .map_err(|_| invalid("Existing configuration cannot be edited safely"))?;
-    if parsed
-        .get("contexts")
-        .and_then(|v| v.get("entries"))
-        .and_then(|v| v.get(context))
-        .and_then(|v| v.get("auth"))
-        .and_then(|v| v.get("profiles"))
-        .and_then(|v| v.get(local))
-        .is_some()
-    {
+    let mut document = ConfigDocument::read(path)?;
+    let keys = ["contexts", "entries", context, "auth", "profiles", local];
+    if document.contains(&keys) {
         return Err(invalid(
             "Context account already exists; declaration cannot overwrite it",
         ));
     }
     let value =
         toml::Value::try_from(profile).map_err(|_| invalid("Invalid account declaration"))?;
-    let keys = ["contexts", "entries", context, "auth", "profiles", local].map(str::to_owned);
-    let edit = plan_validated_field_edit(path, &keys, Some(value))?;
-    if edit.original != original {
-        return Err(invalid(
-            "Configuration changed during declaration; review again",
-        ));
-    }
-    Ok(edit)
+    document.set(&keys, &value)?;
+    document.into_schema_checked_edit()
 }
 
 /// Plan a complete default model selection in one atomic file replacement.
@@ -679,45 +955,28 @@ fn plan_model_target_edit(
     model_id: Option<&str>,
     auth_profile: Option<&str>,
 ) -> Result<ConfigEdit, ConfigError> {
-    let original = read_optional(&path)?;
-    let mut document = original
-        .as_deref()
-        .unwrap_or("")
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| invalid("Existing configuration cannot be edited safely"))?;
-    let keys = context.map_or_else(
+    let mut document = ConfigDocument::read(path)?;
+    let model = context.map_or_else(
         || vec!["model"],
         |context| vec!["contexts", "entries", context, "model"],
     );
-    let mut model = document.as_table_mut();
-    for key in keys {
-        if !model.contains_key(key) {
-            model.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
-        }
-        model = model
-            .get_mut(key)
-            .and_then(toml_edit::Item::as_table_mut)
-            .ok_or_else(|| invalid("Model selection path must be a table"))?;
-    }
-    model.insert("provider_plugin_id", toml_edit::value(provider_plugin_id));
+    let key = |name| [model.as_slice(), &[name]].concat();
+    document.set_str(&key("provider_plugin_id"), provider_plugin_id)?;
     if let Some(model_id) = model_id {
-        model.insert("model_id", toml_edit::value(model_id));
+        document.set_str(&key("model_id"), model_id)?;
     } else {
-        model.remove("model_id");
+        document.remove(&key("model_id"))?;
     }
-    model.remove("profile");
+    document.remove(&key("profile"))?;
     if let Some(profile) = auth_profile {
-        model.insert("auth_profile", toml_edit::value(profile));
-        model.remove("auth_pool");
+        // An explicitly selected account replaces pool routing; otherwise references are preserved.
+        document.set_str(&key("auth_profile"), profile)?;
+        document.remove(&key("auth_pool"))?;
     }
-    // An explicitly selected account replaces pool routing; otherwise references are preserved.
-    let updated = document.to_string();
-    toml::from_str::<BcodeConfig>(&updated).map_err(|_| invalid("Invalid model configuration"))?;
-    Ok(ConfigEdit {
-        path,
-        original,
-        updated,
-    })
+    let edit = document.into_edit();
+    toml::from_str::<BcodeConfig>(&edit.updated)
+        .map_err(|_| invalid("Invalid model configuration"))?;
+    Ok(edit)
 }
 
 /// Plan a context-local account/provider selection, clearing model and pool overrides.
@@ -752,6 +1011,16 @@ fn invalid(message: &str) -> ConfigError {
         message: message.to_owned(),
     }
 }
+fn write_error(path: &Path, source: std::io::Error) -> ConfigError {
+    match source.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            ConfigError::ReadOnly {
+                path: path.to_owned(),
+            }
+        }
+        _ => io_error(path, source),
+    }
+}
 fn io_error(path: &Path, source: std::io::Error) -> ConfigError {
     ConfigError::Io {
         path: path.to_owned(),
@@ -762,6 +1031,213 @@ fn io_error(path: &Path, source: std::io::Error) -> ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edited(text: &str, change: impl FnOnce(&mut ConfigDocument)) -> String {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bcode.toml");
+        std::fs::write(&path, text).unwrap();
+        let mut document = ConfigDocument::read(path).unwrap();
+        change(&mut document);
+        document.render()
+    }
+
+    #[test]
+    fn a_document_keeps_everything_around_a_changed_value() {
+        let set = |document: &mut ConfigDocument| {
+            document.set_str(&["model", "model_id"], "new").unwrap();
+        };
+        for (before, after) in [
+            (
+                "# top\n[model]\n# why\nmodel_id  =  'old'  # note\n\n[tui] # last\n",
+                "# top\n[model]\n# why\nmodel_id  =  \"new\"  # note\n\n[tui] # last\n",
+            ),
+            // An equal value keeps its quotes.
+            ("[model]\nmodel_id = 'new'\n", "[model]\nmodel_id = 'new'\n"),
+            (
+                "model = { model_id = 'old', profile = 'a' } # one line\n",
+                "model = { model_id = \"new\", profile = 'a' } # one line\n",
+            ),
+            (
+                "model.profile = 'a'\nmodel.model_id = 'old'\n",
+                "model.profile = 'a'\nmodel.model_id = \"new\"\n",
+            ),
+            (
+                "[model]\r\nmodel_id = 'old' # crlf\r\n[tui]\r\n",
+                "[model]\r\nmodel_id = \"new\" # crlf\r\n[tui]\r\n",
+            ),
+            (
+                "\u{feff}[model]\nmodel_id = 'old'\n",
+                "\u{feff}[model]\nmodel_id = \"new\"\n",
+            ),
+            (
+                "[tui]\n[model]\nmodel_id = 'old'\n[page]\n[model.settings]\n[tui.mouse]\n",
+                "[tui]\n[model]\nmodel_id = \"new\"\n[page]\n[model.settings]\n[tui.mouse]\n",
+            ),
+        ] {
+            assert_eq!(edited(before, set), after);
+        }
+        let inline = edited("model = { model_id = 'm' }\n", |document| {
+            document
+                .set_str(&["model", "profiles", "a", "model_id"], "x")
+                .unwrap();
+        });
+        let parsed: toml::Value = toml::from_str(&inline).unwrap();
+        assert_eq!(
+            parsed["model"]["profiles"]["a"]["model_id"].as_str(),
+            Some("x")
+        );
+        assert_eq!(parsed["model"]["model_id"].as_str(), Some("m"));
+    }
+
+    #[test]
+    fn a_table_is_changed_key_by_key() {
+        let section = "# top\n[a] # header\n# why\nkeep = 'x' # note\nold = 1 # gone\n\n\
+            # nested\n[a.route] # path\nkind  =  'k'\n# id\nid = 'one'\n\n\
+            # list\n[[a.items]] # first\nn = 1 # n\n\n[[a.items]]\nn = 2\n\n[tail] # end\n";
+        let set = |text: &str, value: &str| {
+            let value: toml::Value = toml::from_str(value).unwrap();
+            let after = edited(text, |document| document.set(&["a"], &value).unwrap());
+            let parsed: toml::Value = toml::from_str(&after).unwrap();
+            assert_eq!(parsed["a"], value, "{after}");
+            after
+        };
+        let same = "keep = 'x'\nold = 1\nroute = { kind = 'k', id = 'one' }\nitems = [{ n = 1 }, { n = 2 }]";
+        assert_eq!(set(section, same), section);
+        assert_eq!(
+            set(
+                section,
+                "keep = 'x'\nnew = 2\nroute = { kind = 'k', id = 'two' }\nitems = [{ n = 3 }]"
+            ),
+            "# top\n[a] # header\n# why\nkeep = 'x' # note\nnew = 2\n\n\
+             # nested\n[a.route] # path\nkind  =  'k'\n# id\nid = \"two\"\n\n\
+             # list\n[[a.items]] # first\nn = 3 # n\n\n[tail] # end\n"
+        );
+        assert_eq!(
+            set("a = { x = 1, y = 'k' } # one line\n", "x = 2\ny = 'k'"),
+            "a = { x = 2, y = 'k' } # one line\n"
+        );
+        for text in [section, "[a.b]\nx = 1\n", "a.b = 1\n", "a = { b = 1 }\n"] {
+            set(text, "");
+            set(text, "b = {}");
+            set(text, "b = 'text'");
+            set(text, "b = { c = [{ d = 1 }] }");
+        }
+        set("a = 1\n", "b = 1");
+        // A remembered execution default is written as a section by hand.
+        let remembered = "[execution.default_selection] # mine\n# model\nmodel_id = 'm'\n";
+        assert_eq!(
+            edited(remembered, |document| {
+                let value = toml::from_str("model_id = 'n'").unwrap();
+                document
+                    .set(&["execution", "default_selection"], &value)
+                    .unwrap();
+            }),
+            remembered.replace("'m'", "\"n\"")
+        );
+    }
+
+    #[test]
+    fn a_list_keeps_its_layout_and_comments() {
+        for (before, after) in [
+            ("a = []\n", "a = [\"x\"]\n"),
+            ("a = ['b'] # c\n", "a = ['b', \"x\"] # c\n"),
+            ("a = [ 'b' ]\n", "a = [ 'b', \"x\" ]\n"),
+            ("a = ['b',]\n", "a = ['b', \"x\",]\n"),
+            ("a = ['x']\n", "a = ['x']\n"),
+            (
+                "a = [\n    'b', # one\n    # two\n]\n",
+                "a = [\n    'b', # one\n    # two\n    \"x\",\n]\n",
+            ),
+            (
+                "a = [\n\t'b' # one\n]\n",
+                "a = [\n\t'b', # one\n\t\"x\"\n]\n",
+            ),
+            ("a = [\n  # none\n]\n", "a = [\n  # none\n  \"x\"\n]\n"),
+        ] {
+            assert_eq!(
+                edited(before, |document| document.push_str(&["a"], "x").unwrap()),
+                after
+            );
+        }
+    }
+
+    fn model_edit(path: &Path) -> ConfigEdit {
+        plan_model_selection(path.to_owned(), "example.provider", "new").unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_keeps_the_mode_and_the_symbolic_link() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let dotfiles = temp.path().join("dotfiles");
+        let config = temp.path().join("config");
+        std::fs::create_dir(&dotfiles).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        let real = dotfiles.join("bcode.toml");
+        let link = config.join("bcode.toml");
+        for mode in [0o644, 0o600, 0o664] {
+            std::fs::write(&real, "[model]\nmodel_id = 'old'\n").unwrap();
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(mode)).unwrap();
+            let _ = std::fs::remove_file(&link);
+            symlink("../dotfiles/bcode.toml", &link).unwrap();
+            model_edit(&link).apply().unwrap();
+            assert_eq!(
+                std::fs::read_link(&link).unwrap(),
+                Path::new("../dotfiles/bcode.toml")
+            );
+            assert!(
+                std::fs::read_to_string(&real)
+                    .unwrap()
+                    .contains("model_id = \"new\"")
+            );
+            let after = std::fs::metadata(&real).unwrap().permissions().mode();
+            assert_eq!(after & 0o777, mode);
+        }
+        // A link to a file that does not exist yet stays a link too.
+        std::fs::remove_file(&real).unwrap();
+        model_edit(&link).apply().unwrap();
+        assert!(link.is_symlink() && real.is_file());
+        // Nothing temporary is left behind.
+        assert_eq!(std::fs::read_dir(&dotfiles).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_read_only_store_is_reported_and_kept() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store.toml");
+        let link = temp.path().join("bcode.toml");
+        std::fs::write(&store, "[model]\n").unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o444)).unwrap();
+        symlink(&store, &link).unwrap();
+        let error = model_edit(&link).apply().unwrap_err();
+        assert!(matches!(error, ConfigError::ReadOnly { .. }), "{error}");
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "[model]\n");
+        assert!(link.is_symlink());
+    }
+
+    #[test]
+    fn a_change_by_somebody_else_is_not_overwritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bcode.toml");
+        for (before, meanwhile) in [
+            (Some("[model]\n"), Some("[model]\nmodel_id = 'theirs'\n")),
+            (Some("[model]\n"), None),
+            (None, Some("[tui]\n")),
+        ] {
+            let write = |text: Option<&str>| match text {
+                Some(text) => std::fs::write(&path, text).unwrap(),
+                None => drop(std::fs::remove_file(&path)),
+            };
+            write(before);
+            let edit = model_edit(&path);
+            write(meanwhile);
+            assert!(edit.apply().is_err());
+            assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), meanwhile);
+        }
+    }
 
     #[test]
     fn native_setup_preserves_selection_and_rejects_stale_atomic_proposal() {

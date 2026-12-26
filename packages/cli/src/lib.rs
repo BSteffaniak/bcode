@@ -11868,7 +11868,10 @@ fn apply_legacy_login_configuration(options: LegacyLoginConfiguration<'_>) {
         .get("vault")
         .map_or_else(bcode_config::default_auth_vault_path, PathBuf::from);
     let update = if add_subscription {
-        Ok(bcode_config::runtime_auth_subscriptions_path())
+        Ok(bcode_config::SetupResult {
+            path: bcode_config::runtime_auth_subscriptions_path(),
+            selection_notes: Vec::new(),
+        })
     } else {
         bcode_config::set_openai_compatible_sshenv_auth_method(
             bcode_config::OpenAiCompatibleAuthConfigUpdate {
@@ -11883,7 +11886,12 @@ fn apply_legacy_login_configuration(options: LegacyLoginConfiguration<'_>) {
         )
     };
     match update {
-        Ok(config_path) => println!("Config updated: {}", display_from_current_dir(&config_path)),
+        Ok(result) => {
+            println!("Config updated: {}", display_from_current_dir(&result.path));
+            for note in result.selection_notes {
+                println!("{note}");
+            }
+        }
         Err(error) => {
             println!("Config update failed: {error}");
             println!(
