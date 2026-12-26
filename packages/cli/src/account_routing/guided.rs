@@ -179,7 +179,7 @@ impl Draft {
 }
 
 fn missing() -> CliError {
-    CliError::InvalidArguments("Missing account selection. Use an interactive terminal, or pass --session <id> and, for account actions, <profile> --provider <plugin-id>. Use `bcode account --help` for explicit forms.".into())
+    CliError::InvalidArguments("Missing account selection. Use an interactive terminal, or pass --session <id> and, for account actions, <profile> --provider <plugin-id>. Use `bcode auth account --help` for explicit forms.".into())
 }
 
 fn choose<R: std::io::Read, W: std::io::Write>(
@@ -618,6 +618,23 @@ mod tests {
             }
         ));
         assert!(Args::try_parse_from(["account", "remove", "work", "--all"]).is_err());
+    }
+
+    #[test]
+    fn the_missing_selection_message_names_a_command_that_exists() {
+        let message = missing().to_string();
+        let command = message
+            .split('`')
+            .find(|text| text.starts_with("bcode "))
+            .expect("a command");
+        let error = crate::Cli::try_parse_from(command.split_whitespace())
+            .expect_err("help is reported as an error");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::DisplayHelp,
+            "{command}"
+        );
+        assert!(error.to_string().contains("bcode auth account"));
     }
 
     #[test]
