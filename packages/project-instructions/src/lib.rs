@@ -2,7 +2,7 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! Confined, deterministic discovery of repository project instructions and the user-scoped
+//! Deterministic discovery of repository project instructions, and loading of the user-scoped
 //! instructions file.
 
 use serde::{Deserialize, Serialize};
@@ -56,10 +56,15 @@ impl ProjectInstructionSet {
 /// Project-instruction discovery failure.
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectInstructionError {
+    /// An absolute target path does not start with the canonical repository root, or the
+    /// repository root is not a directory.
     #[error("project instruction path is outside the canonical repository root")]
     OutsideRepository,
+    /// A target path contains a `..`, root, or prefix component after the repository root is
+    /// stripped, or an instruction file is not a regular file.
     #[error("project instruction path is ambiguous or contains traversal")]
     AmbiguousPath,
+    /// A repository instruction file is itself a symlink, wherever it points.
     #[error("project instruction file escapes through a symlink: {0}")]
     SymlinkEscape(String),
     #[error("project instruction file exceeds {limit} bytes: {path}")]
@@ -68,6 +73,8 @@ pub enum ProjectInstructionError {
     InvalidEncoding(String),
     #[error("project instruction I/O failed for {path}: {source}")]
     Io {
+        /// The repository root as given if it cannot be canonicalized; otherwise the instruction
+        /// file, relative to the repository root or configuration directory.
         path: String,
         #[source]
         source: std::io::Error,
@@ -76,13 +83,27 @@ pub enum ProjectInstructionError {
 
 /// Discover applicable `AGENTS.md` files for one or more repository-relative target paths.
 ///
+/// Absolute target paths are also accepted if they start with the canonical repository root. An
+/// empty `target_paths` yields no files, not even the root `AGENTS.md`.
+///
 /// Files are returned in root-to-leaf precedence order. Duplicate files applicable to multiple
-/// targets are emitted once. Every read is bounded and confined beneath the canonical root.
+/// targets are emitted once. Each file's size is checked against `max_file_bytes` before it is
+/// read, but the read itself is not bounded, so a file that grows in between can exceed the limit.
+///
+/// An `AGENTS.md` that is itself a symlink is rejected. Symlinked directories along a target path
+/// are followed, so a file read through one can lie outside the repository root.
 ///
 /// # Errors
 ///
-/// Returns an error for a non-canonical root, target traversal or escape, symlink escape, oversized
-/// content, malformed UTF-8, or I/O failure.
+/// * [`ProjectInstructionError::OutsideRepository`] when `repository_root` is not a directory,
+///   or an absolute target path does not start with the canonical root.
+/// * [`ProjectInstructionError::AmbiguousPath`] when a target path contains traversal, or an
+///   `AGENTS.md` is not a regular file.
+/// * [`ProjectInstructionError::SymlinkEscape`] when an `AGENTS.md` is a symlink.
+/// * [`ProjectInstructionError::Oversized`] when a file exceeds `max_file_bytes`.
+/// * [`ProjectInstructionError::InvalidEncoding`] when a file is not valid UTF-8.
+/// * [`ProjectInstructionError::Io`] when the root cannot be canonicalized, or for any other
+///   I/O failure.
 pub fn discover_project_instructions(
     repository_root: &Path,
     target_paths: &[PathBuf],
