@@ -2985,7 +2985,7 @@ fn definition_on<C: path_search::SearchClock + Default + 'static>()
 /// This crate's plugin definition (inert until the host creates an instance).
 ///
 /// # Panics
-/// Panics when the embedded declaration is invalid, which the crate's tests catch.
+/// Panics when the embedded declaration is invalid.
 #[must_use]
 pub fn plugin_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
     definition_on::<path_search::SystemClock>()
@@ -2996,7 +2996,7 @@ bcode_plugin_sdk::__shared::packaged_entry!(plugin_definition);
 /// instead of the system clock, for hosts and tests that decide when time passes.
 ///
 /// # Panics
-/// Panics when the embedded declaration is invalid, which the crate's tests catch.
+/// Panics when the embedded declaration is invalid.
 #[must_use]
 pub fn plugin_definition_with_search_clock<C: path_search::SearchClock + Default + 'static>()
 -> bcode_plugin_sdk::definition::PluginDefinition {

@@ -633,8 +633,8 @@ struct Snapshot {
     metadata: std::fs::Metadata,
 }
 
-/// Whether file metadata observed through one handle is unchanged. Identity and link
-/// counts are compared separately through confined metadata.
+/// Whether file metadata is unchanged, also when observed through a reopened handle.
+/// Identity and link counts are compared separately through confined metadata.
 fn metadata_unchanged(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
