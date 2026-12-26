@@ -63,7 +63,12 @@ bcode_tui = { workspace = true }
 bcode_tui_transcript = { workspace = true }
 bcode_tui_web = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+tokio = { workspace = true, features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+] }
 
 [features]
 default = []
@@ -78,6 +83,11 @@ renderer-html-actix = [
     "hyperchad/renderer-vanilla-js-plugin-idiomorph",
     "hyperchad/renderer-vanilla-js-plugin-nav",
     "hyperchad/renderer-vanilla-js-plugin-routing",
+    # Receives the live updates of a page. The secure variant of the identity that it needs stops
+    # the whole script on a page served over plain HTTP from another host. It is not a secret here:
+    # the access token guards the updates.
+    "hyperchad/renderer-vanilla-js-plugin-sse",
+    "hyperchad/renderer-vanilla-js-plugin-uuid-insecure",
     "hyperchad/renderer-vanilla-js-script",
     "hyperchad/router-static-routes",
 ]

@@ -63316,7 +63316,11 @@ library = "libbcode_shell_plugin.dylib"
             .expect("invalid submit content");
         let invalid_submit = format!("{invalid_submit:?}");
         assert!(invalid_submit.contains("prompt cannot be empty"));
-        assert!(invalid_submit.contains("selected-session-draft"));
+        assert!(
+            !invalid_submit.contains("selected-session-draft")
+                && !invalid_submit.contains("composer-message"),
+            "a refused prompt stays in the page as its user left it"
+        );
 
         let mut missing_submission_id = hyperchad::router::RouteRequest::from_path(
             "/actions/submit-message?token=route-token",
@@ -63412,7 +63416,8 @@ library = "libbcode_shell_plugin.dylib"
             .expect("history action content");
         let history = format!("{history:?}");
         assert!(history.contains("load newer history"));
-        assert!(history.contains("history-preserved-draft"));
+        assert!(!history.contains("history-preserved-draft"));
+        assert!(!history.contains("composer-message"));
         assert!(history.contains(&session.id.to_string()));
 
         let mut newer = hyperchad::router::RouteRequest::from_path(
@@ -63439,7 +63444,7 @@ library = "libbcode_shell_plugin.dylib"
         let newer = format!("{newer:?}");
         assert!(newer.contains("load older history"));
         assert!(!newer.contains("load newer history"));
-        assert!(newer.contains("history-preserved-draft"));
+        assert!(!newer.contains("composer-message"));
         assert!(newer.contains(&session.id.to_string()));
 
         let mut submit = hyperchad::router::RouteRequest::from_path(
@@ -63463,7 +63468,23 @@ library = "libbcode_shell_plugin.dylib"
             .await
             .expect("submit action route")
             .expect("submit action content");
-        assert!(format!("{submit:?}").contains("submission accepted; activation pending"));
+        let submit = format!("{submit:?}");
+        assert!(submit.contains("submission accepted; activation pending"));
+        assert!(submit.contains("composer-message"));
+        assert!(
+            !submit.contains("history-preserved-draft"),
+            "a sent message leaves an empty composer"
+        );
+        assert_eq!(
+            state
+                .sessions
+                .session_composer_draft(session.id)
+                .await
+                .expect("draft after sending")
+                .as_deref(),
+            Some("history-preserved-draft"),
+            "the draft that another page saved stays"
+        );
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let history = state
@@ -63515,7 +63536,9 @@ library = "libbcode_shell_plugin.dylib"
             .await
             .expect("action route")
             .expect("action content");
-        assert!(format!("{action:?}").contains("draft saved"));
+        let action = format!("{action:?}");
+        assert!(action.contains("draft saved"));
+        assert!(!action.contains("composer-message"));
         assert_eq!(
             state
                 .sessions

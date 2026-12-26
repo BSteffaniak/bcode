@@ -15,6 +15,7 @@ use super::components::{
     truncation_notice,
 };
 use super::permissions::permission_history;
+use super::regions::transcript_region;
 use super::semantic_dom_id;
 use super::tools::render_tool_lifecycle_with_context;
 
@@ -54,10 +55,12 @@ pub(super) fn transcript_section(
     snapshot: &SessionViewSnapshot,
     context: &impl PresentationContext,
 ) -> Containers {
+    let region =
+        hyperchad::template::Selector::Id(transcript_region(snapshot).id(snapshot.session_id));
     conversation_timeline(container! {
             @if snapshot.transcript.has_older_history {
                 @if let (Some(session_id), Some(anchor_sequence)) = (snapshot.session_id, snapshot.transcript.source_start_sequence) {
-                    form hx-post=(context.action_target(PresentationAction::MoveHistoryWindow)) hx-target="#bcode-web-shell" hx-swap=this margin-bottom=((space::MD)) {
+                    form hx-post=(context.action_target(PresentationAction::MoveHistoryWindow)) hx-target=(region.clone()) hx-swap=this margin-bottom=((space::MD)) {
                         input type=hidden name="session_id" value=(session_id.to_string());
                         input type=hidden name="direction" value="older";
                         input type=hidden name="anchor_sequence" value=(anchor_sequence.to_string());
@@ -82,7 +85,7 @@ pub(super) fn transcript_section(
             }
             @if snapshot.transcript.has_newer_history {
                 @if let (Some(session_id), Some(anchor_sequence)) = (snapshot.session_id, snapshot.transcript.source_end_sequence) {
-                    form hx-post=(context.action_target(PresentationAction::MoveHistoryWindow)) hx-target="#bcode-web-shell" hx-swap=this margin-top=((space::MD)) {
+                    form hx-post=(context.action_target(PresentationAction::MoveHistoryWindow)) hx-target=(region.clone()) hx-swap=this margin-top=((space::MD)) {
                         input type=hidden name="session_id" value=(session_id.to_string());
                         input type=hidden name="direction" value="newer";
                         input type=hidden name="anchor_sequence" value=(anchor_sequence.to_string());

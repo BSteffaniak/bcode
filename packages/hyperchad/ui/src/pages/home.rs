@@ -7,6 +7,7 @@ mod composer;
 mod interactions;
 mod navigation;
 mod permissions;
+mod regions;
 mod shell;
 mod theme;
 mod tools;
@@ -24,7 +25,11 @@ pub(super) fn semantic_dom_id(prefix: &str, value: &str) -> String {
     format!("{prefix}-{hash:016x}-{}", value.len())
 }
 
-pub use shell::{home, home_content};
+pub use regions::{ACTION_NOTICE_ID, PageRegion, history_refresh, liveness_region};
+pub use shell::{
+    action_notice, composer_identity, composer_region, history_window, home, home_content,
+    live_regions, status_regions,
+};
 
 #[cfg(test)]
 mod tests;

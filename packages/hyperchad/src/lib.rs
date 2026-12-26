@@ -7,6 +7,8 @@
 mod browser_api;
 mod browser_origin;
 pub mod harness_sessions;
+mod live_pages;
+mod live_sessions;
 
 #[cfg(feature = "renderer-html-actix")]
 mod html_actix;
@@ -22,9 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr as _;
 use std::sync::{Arc, Mutex};
 
-use bcode_client::{
-    AttachedSessionHistory, BcodeClient, ClientError, SessionWatchEvent, SessionWatcher,
-};
+use bcode_client::{AttachedSessionHistory, BcodeClient, ClientError, SessionWatchEvent};
+use bcode_hyperchad_ui::pages::home::PageRegion;
 use bcode_plugin_sdk::interaction_application::{
     DURABLE_INTERACTION_VERSION, DurableInteractionInput, DurableInteractionOperation,
     DurableInteractionPage, DurableInteractionQuery, DurableInteractionReceipt,
@@ -38,18 +39,16 @@ use bcode_session_models::{
 use bcode_session_view::{SessionView, execute_session_view_action};
 use bcode_session_view_models::{
     ComposerDraftViewScope, InteractionViewSummary, MessageAcceptanceDispositionView,
-    PromptPlacementView, ReasoningPresentationPolicy, SessionViewAction, SessionViewPatch,
-    SessionViewSnapshot, StreamingPresentationPolicy,
+    PromptPlacementView, ReasoningPresentationPolicy, SessionViewAction, SessionViewSnapshot,
+    StreamingPresentationPolicy,
 };
+use hyperchad::renderer::{Content, View};
 use hyperchad::router::{RoutePath, RouteRequest, Router};
 use serde::Deserialize;
 
 /// Maximum transcript projection items in one history window, including the initial one.
 /// A window scans at most four times as many source events.
 pub const INITIAL_HISTORY_EVENT_LIMIT: usize = 500;
-
-/// Delay between failed daemon watcher reconnection attempts.
-const WATCH_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// `HyperChad` application state shared by route and action handlers.
 ///
@@ -64,8 +63,7 @@ pub struct HyperChadAppState {
     client: BcodeClient,
     access_token: Arc<str>,
     launch_working_directory: Arc<std::path::PathBuf>,
-    watched_sessions: Arc<Mutex<BTreeSet<SessionId>>>,
-    history_windows: Arc<Mutex<BTreeMap<SessionId, ProjectionWindowRequest>>>,
+    live_sessions: Arc<live_sessions::LiveSessions>,
     interaction_controllers: Arc<Mutex<LocalInteractionControllers>>,
     interaction_submissions: Arc<Mutex<BTreeSet<String>>>,
     /// Bounded exact HTML confirmations, retained across live updates.
@@ -87,8 +85,7 @@ impl std::fmt::Debug for HyperChadAppState {
             .field("client", &self.client)
             .field("access_token", &"[REDACTED]")
             .field("launch_working_directory", &self.launch_working_directory)
-            .field("watched_sessions", &self.watched_sessions)
-            .field("history_windows", &self.history_windows)
+            .field("watched_session_count", &self.live_sessions.len())
             .field("interaction_controllers", &self.interaction_controllers)
             .field("interaction_submissions", &self.interaction_submissions)
             .field(
@@ -112,7 +109,7 @@ impl std::fmt::Debug for HyperChadAppState {
 }
 
 #[derive(Default)]
-struct LocalInteractionControllers {
+pub(crate) struct LocalInteractionControllers {
     durable: BTreeMap<String, DurableInteractionView>,
     /// This attachment's focus in each pending durable interaction. Focus is presentation, so it
     /// is applied over the committed view rather than committed with it.
@@ -225,27 +222,37 @@ impl std::fmt::Debug for RenderSubscriptionScope {
     }
 }
 
+/// The newest state for the open pages of one session.
 #[derive(Debug)]
 #[cfg_attr(not(feature = "renderer-html-actix"), allow(dead_code))]
-struct ScopedSnapshotUpdate {
+pub(crate) struct ScopedSnapshotUpdate {
     scope: RenderSubscriptionScope,
-    snapshot: SessionViewSnapshot,
-    patch: Option<SessionViewPatch>,
-    sessions: Vec<SessionSummary>,
+    session_id: SessionId,
+    state: live_sessions::LiveState,
+    /// Whether interactions or permissions changed.
+    requests_changed: bool,
+    /// Whether pages should say that they are still open.
+    ask_for_viewers: bool,
 }
 
-#[derive(Default)]
-struct LatestSnapshotUpdates {
+#[derive(Debug, Default)]
+pub(crate) struct LatestSnapshotUpdates {
     by_scope: Mutex<BTreeMap<RenderSubscriptionScope, ScopedSnapshotUpdate>>,
     notify: tokio::sync::Notify,
 }
 
 impl LatestSnapshotUpdates {
-    fn publish(&self, update: ScopedSnapshotUpdate) {
-        self.by_scope
+    fn publish(&self, mut update: ScopedSnapshotUpdate) {
+        let mut by_scope = self
+            .by_scope
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(update.scope.clone(), update);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(replaced) = by_scope.get(&update.scope) {
+            update.ask_for_viewers |= replaced.ask_for_viewers;
+            update.requests_changed |= replaced.requests_changed;
+        }
+        by_scope.insert(update.scope.clone(), update);
+        drop(by_scope);
         self.notify.notify_one();
     }
 
@@ -265,17 +272,6 @@ impl LatestSnapshotUpdates {
             self.notify.notified().await;
         }
     }
-}
-
-struct SessionWatchContext {
-    client: BcodeClient,
-    render_scope: RenderSubscriptionScope,
-    session_id: SessionId,
-    renderer_tx: Arc<Mutex<Option<Arc<LatestSnapshotUpdates>>>>,
-    history_windows: Arc<Mutex<BTreeMap<SessionId, ProjectionWindowRequest>>>,
-    interaction_controllers: Arc<Mutex<LocalInteractionControllers>>,
-    reasoning_presentation_policy: ReasoningPresentationPolicy,
-    streaming_presentation_policy: StreamingPresentationPolicy,
 }
 
 #[derive(Debug, Deserialize)]
@@ -306,6 +302,9 @@ struct QueueRecoveryForm {
     confirmation: String,
     #[serde(default)]
     confirmed: bool,
+    /// Whether to close the confirmation instead.
+    #[serde(default)]
+    dismiss: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -527,8 +526,7 @@ impl HyperChadAppState {
             access_token: access_token.into(),
             launch_working_directory: Arc::new(launch_working_directory),
             browser_consumers: Arc::default(),
-            watched_sessions: Arc::new(Mutex::new(BTreeSet::new())),
-            history_windows: Arc::new(Mutex::new(BTreeMap::new())),
+            live_sessions: Arc::default(),
             interaction_controllers: Arc::new(Mutex::new(LocalInteractionControllers::default())),
             interaction_submissions: Arc::new(Mutex::new(BTreeSet::new())),
             managed_composer_pending: Arc::new(Mutex::new(BTreeMap::new())),
@@ -569,102 +567,47 @@ impl HyperChadAppState {
         Ok(self)
     }
 
-    fn lifecycle_page(
-        mut page: hyperchad::template::Containers,
-        snapshot: &SessionViewSnapshot,
-    ) -> hyperchad::template::Containers {
-        if snapshot.execution_lifecycle.session_id.is_some() {
-            let summary = snapshot.execution_lifecycle.summary();
-            let details = snapshot.execution_lifecycle.details();
-            let blocks = hyperchad::template::container! {
-                section {
-                    h3 { (summary) }
-                    details {
-                        summary { "Native tasks and automatic continuations" }
-                        div white-space="preserve-wrap" { (details) }
-                    }
-                }
-            };
-            if let Some(shell) = page.first_mut() {
-                shell.children.splice(0..0, blocks);
-            }
-        }
-        page
+    /// Destinations for a page that the selected renderer shows.
+    ///
+    /// `streaming` tells whether that page receives updates as they happen.
+    #[cfg(feature = "renderer-html-actix")]
+    fn presentation_context(&self, streaming: bool) -> html_actix::HtmlActixPresentationContext {
+        html_actix::HtmlActixPresentationContext::new(Arc::clone(&self.access_token))
+            .with_streaming(streaming)
+    }
+
+    /// Destinations for a page that the selected renderer shows.
+    #[cfg(not(feature = "renderer-html-actix"))]
+    const fn presentation_context(
+        &self,
+        _streaming: bool,
+    ) -> bcode_hyperchad_ui::context::StaticPresentationContext {
+        let _ = self;
+        bcode_hyperchad_ui::context::StaticPresentationContext
     }
 
     #[cfg(feature = "renderer-html-actix")]
-    fn render_home(
-        &self,
-        snapshot: &SessionViewSnapshot,
-        sessions: &[SessionSummary],
-    ) -> hyperchad::template::Containers {
-        let context = html_actix::HtmlActixPresentationContext::new(Arc::clone(&self.access_token));
-        Self::lifecycle_page(
-            bcode_hyperchad_ui::pages::home::home(snapshot, sessions, &context),
-            snapshot,
-        )
+    fn render_scope(&self, session_id: SessionId) -> RenderSubscriptionScope {
+        self.presentation_context(true).render_scope(session_id)
     }
 
     #[cfg(not(feature = "renderer-html-actix"))]
+    fn render_scope(&self, session_id: SessionId) -> RenderSubscriptionScope {
+        let _ = self;
+        RenderSubscriptionScope(session_id.to_string())
+    }
+
     fn render_home(
         &self,
         snapshot: &SessionViewSnapshot,
         sessions: &[SessionSummary],
+        streaming: bool,
     ) -> hyperchad::template::Containers {
-        let _ = self;
-        Self::lifecycle_page(
-            bcode_hyperchad_ui::pages::home::home(
-                snapshot,
-                sessions,
-                &bcode_hyperchad_ui::context::StaticPresentationContext,
-            ),
+        bcode_hyperchad_ui::pages::home::home(
             snapshot,
+            sessions,
+            &self.presentation_context(streaming),
         )
-    }
-
-    fn ensure_session_watcher(&self, session_id: SessionId) {
-        let mut watched = self
-            .watched_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !watched.insert(session_id) {
-            return;
-        }
-        drop(watched);
-
-        let client = self.client.clone();
-        #[cfg(feature = "renderer-html-actix")]
-        let render_scope =
-            html_actix::HtmlActixPresentationContext::new(Arc::clone(&self.access_token))
-                .render_scope(session_id);
-        #[cfg(not(feature = "renderer-html-actix"))]
-        let render_scope = RenderSubscriptionScope(session_id.to_string());
-        let renderer_tx = Arc::clone(&self.renderer_tx);
-        let history_windows = Arc::clone(&self.history_windows);
-        let interaction_controllers = Arc::clone(&self.interaction_controllers);
-        let watched_sessions = Arc::clone(&self.watched_sessions);
-        let reasoning_presentation_policy = self.reasoning_presentation_policy;
-        let streaming_presentation_policy = self.streaming_presentation_policy;
-        tokio::spawn(async move {
-            if let Err(error) = Box::pin(watch_session_updates(SessionWatchContext {
-                client,
-                render_scope,
-                session_id,
-                renderer_tx: Arc::clone(&renderer_tx),
-                history_windows,
-                interaction_controllers,
-                reasoning_presentation_policy,
-                streaming_presentation_policy,
-            }))
-            .await
-            {
-                tracing::error!("HyperChad session watcher failed for {session_id}: {error}");
-            }
-            watched_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&session_id);
-        });
     }
 
     /// Return the per-launch browser access token.
@@ -738,7 +681,7 @@ impl HyperChadAppState {
         self.session_snapshot(session.id).await.map(Some)
     }
 
-    /// Load a bounded renderer-neutral snapshot for one session.
+    /// Load a bounded renderer-neutral snapshot of the newest part of one session.
     ///
     /// # Errors
     ///
@@ -751,18 +694,11 @@ impl HyperChadAppState {
         Box<dyn std::future::Future<Output = Result<SessionViewSnapshot, ClientError>> + Send + '_>,
     > {
         Box::pin(async move {
-            let request = self
-                .history_windows
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&session_id)
-                .cloned()
-                .unwrap_or_else(hyperchad_projection_window_request);
             let mut connection = self.client.connect("bcode-hyperchad").await?;
             let attached = attach_hyperchad_projection_window_with_request(
                 &mut connection,
                 session_id,
-                request,
+                hyperchad_projection_window_request(),
             )
             .await?;
             session_view_from_attached_history(
@@ -1919,14 +1855,14 @@ pub fn router_from_state(state: HyperChadAppState) -> Router {
     let resume_state = state.clone();
     let cancel_pending_state = state.clone();
     let interaction_state = state.clone();
-    let router = browser_api::with_routes(Router::new(), state)
+    let router = browser_api::with_routes(live_pages::with_routes(Router::new(), &state), state)
         .with_route("/", move |request| {
             let state = root_state.clone();
             async move {
                 if state.authorizes(&request) {
                     state.render_initial().await
                 } else {
-                    unauthorized_page()
+                    unauthorized_page().into()
                 }
             }
         })
@@ -1998,36 +1934,79 @@ pub fn router_from_state(state: HyperChadAppState) -> Router {
 }
 
 impl HyperChadAppState {
-    async fn render_initial(&self) -> hyperchad::template::Containers {
-        match self.initial_state().await {
-            Ok((mut snapshot, sessions)) => {
-                if let Some(session_id) = snapshot.session_id {
-                    self.ensure_session_watcher(session_id);
-                } else {
-                    snapshot.connection_status =
-                        bcode_session_view_models::SessionConnectionViewStatus::Connected;
-                }
-                self.render_home(&snapshot, &sessions)
-            }
-            Err(error) => error_page(&client_error_message(&error)),
+    /// Open the most recently updated session, or a page to start one.
+    async fn render_initial(&self) -> Content {
+        let (mut snapshot, sessions) = match self.initial_state().await {
+            Ok(state) => state,
+            Err(error) => return error_page(&client_error_message(&error)).into(),
+        };
+        if snapshot.session_id.is_none() {
+            snapshot.connection_status =
+                bcode_session_view_models::SessionConnectionViewStatus::Connected;
         }
+        #[cfg_attr(not(feature = "renderer-html-actix"), allow(unused_mut))]
+        let mut page = View::from(self.render_home(&snapshot, &sessions, false));
+        #[cfg(feature = "renderer-html-actix")]
+        if let Some(session_id) = snapshot.session_id {
+            use bcode_hyperchad_ui::context::PresentationContext as _;
+            // Only the URL of a session names the updates that its page receives.
+            let target = self.presentation_context(true).session_target(session_id);
+            page.response.navigation =
+                hyperchad::renderer::ResponseNavigation::internal(target).ok();
+        }
+        page.into()
     }
 
     async fn render_session_request(
         &self,
         request: &RouteRequest,
     ) -> hyperchad::template::Containers {
-        let session_list = match self.client.list_sessions_with_status().await {
-            Ok(list) => list,
-            Err(error) => return error_page(&client_error_message(&error)),
-        };
-        let catalog_status = catalog_view_status(session_list.catalog_status);
-        let sessions = session_list.sessions;
         let Some(session_id) = session_id_from_path(&request.path) else {
             return error_page("invalid session path");
         };
-        self.render_session(session_id, &sessions, catalog_status)
+        let (snapshot, sessions) = match self.load_session_page(session_id).await {
+            Ok(loaded) => loaded,
+            Err(error) => return error_page(&client_error_message(&error)),
+        };
+        // Watching begins here, so that nothing is missed until the page first asks.
+        self.keep_live(session_id);
+        let streaming = request.query.contains_key("hyperchad-event-scope");
+        let page = self.render_home(&snapshot, &sessions, streaming);
+        if self
+            .client
+            .managed_session_binding(session_id)
             .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return self.with_native_composer(page, session_id);
+        }
+        page
+    }
+
+    /// Load what a page of `session_id` shows.
+    async fn load_session_page(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(SessionViewSnapshot, Vec<SessionSummary>), ClientError> {
+        let list = self.client.list_sessions_with_status().await?;
+        let mut snapshot = self.session_snapshot(session_id).await?;
+        snapshot.catalog_status = catalog_view_status(list.catalog_status);
+        Ok((snapshot, list.sessions))
+    }
+
+    /// Check that a page can open `session_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the user-facing reason when the daemon cannot be reached or does not open the
+    /// session.
+    pub async fn check_session_opens(&self, session_id: SessionId) -> Result<(), String> {
+        self.session_snapshot(session_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| client_error_message(&error))
     }
 
     /// Run a `/native` command against the open managed external session.
@@ -2035,29 +2014,47 @@ impl HyperChadAppState {
         &self,
         session_id: Option<SessionId>,
         text: &str,
-    ) -> hyperchad::template::Containers {
+        native_composer: bool,
+    ) -> Content {
         let Some(session_id) = session_id else {
-            return error_page("Open a managed external session before using /native");
+            return Self::failed_action("Open a managed external session before using /native");
         };
-        let message = match self.client.managed_session_command(session_id, text).await {
-            Ok(message) => message,
-            Err(error) => client_error_message(&error),
-        };
-        self.render_session_or_initial(Some(session_id), &message)
-            .await
+        match self.client.managed_session_command(session_id, text).await {
+            Ok(message) => {
+                let composer = self.empty_composer(session_id, native_composer);
+                self.completed_action(session_id, &message, composer).await
+            }
+            Err(error) => {
+                self.failed_session_action(Some(session_id), &client_error_message(&error))
+            }
+        }
     }
 
-    async fn handle_submit_message(
+    /// The composer that a message was sent from, ready for the next one.
+    fn empty_composer(
         &self,
-        request: RouteRequest,
+        session_id: SessionId,
+        native_composer: bool,
     ) -> hyperchad::template::Containers {
+        if native_composer {
+            return self.native_composer(session_id);
+        }
+        // The draft that the daemon keeps can be that of another page.
+        let mut snapshot = SessionViewSnapshot::empty();
+        snapshot.session_id = Some(session_id);
+        snapshot.composer.can_submit = true;
+        bcode_hyperchad_ui::pages::home::composer_region(
+            &snapshot,
+            &self.presentation_context(true),
+        )
+    }
+
+    async fn handle_submit_message(&self, request: RouteRequest) -> Content {
         if !self.authorizes(&request) {
-            return unauthorized_page();
+            return Self::unauthorized_action();
         }
         let Ok(form) = request.parse_form::<PromptForm>() else {
-            return error_page(
-                "The submitted form could not be read. Review the fields and try again.",
-            );
+            return Self::unreadable_form();
         };
         if form
             .managed_request
@@ -2065,31 +2062,25 @@ impl HyperChadAppState {
             .is_some_and(|value| value.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES)
             || form.text.len() > bcode_harness_models::MAX_HARNESS_TEXT_BYTES
         {
-            return error_page("Native submission exceeds the bounded request budget");
+            return Self::failed_action("Native submission exceeds the bounded request budget");
         }
         let session_id = form.session_id.as_deref().and_then(parse_session_id);
         if form.managed_request.is_none() && form.text.split_whitespace().next() == Some("/native")
         {
-            return self.handle_native_command(session_id, &form.text).await;
+            return self
+                .handle_native_command(session_id, &form.text, form.native_only)
+                .await;
         }
         if form.text.trim().is_empty() {
-            return self
-                .render_session_or_initial(session_id, "prompt cannot be empty")
-                .await;
+            return self.failed_session_action(session_id, "prompt cannot be empty");
         }
         if form.managed_request.is_none()
             && let Some(session_id) = session_id
+            && self.retained_composer_input(session_id).is_some()
         {
-            let retained = self
-                .managed_composer_pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&session_id)
-                .cloned();
-            if let Some(retained) = retained {
-                return self.managed_composer_confirmation(&retained,
-                        "Native input is already prepared or unresolved. Retry only this exact captured attempt.");
-            }
+            // That input can be another page's. The text here stays where it is.
+            return self.failed_session_action(Some(session_id),
+                "Another native input is prepared or unresolved. Open the session again to retry exactly that one, then send this message.");
         }
         if let Some(encoded) = form.managed_request.as_deref() {
             return self
@@ -2129,16 +2120,18 @@ impl HyperChadAppState {
                         || "Confirm native input. The exact target and attempt are retained; Send does not imply settlement.".to_owned(),
                         |reason| format!("Confirm native input, queued as a follow-up: {reason}. The exact target and attempt are retained; Send does not imply settlement."),
                     );
-                    return self.managed_composer_confirmation(&retained, &notice);
+                    return self.confirm_native_input(&retained, &notice, form.native_only);
                 }
                 Ok(None) if form.native_only => {
-                    return error_page("Native target unavailable; no model fallback");
+                    return self.failed_session_action(
+                        Some(session_id),
+                        "Native target unavailable; no model fallback",
+                    );
                 }
                 Ok(None) => {}
                 Err(error) => {
                     return self
-                        .render_session_or_initial(Some(session_id), &client_error_message(&error))
-                        .await;
+                        .failed_session_action(Some(session_id), &client_error_message(&error));
                 }
             }
         }
@@ -2149,47 +2142,102 @@ impl HyperChadAppState {
         &self,
         form: PromptForm,
         session_id: Option<SessionId>,
-    ) -> hyperchad::template::Containers {
+    ) -> Content {
         let launch_working_directory = session_id
             .is_none()
             .then(|| self.launch_working_directory.as_ref().clone());
+        let submission_id = bcode_session_models::SubmissionId(form.submission_id);
         let action = SessionViewAction::SubmitMessage {
-            submission_id: bcode_session_models::SubmissionId(form.submission_id),
+            submission_id: submission_id.clone(),
             session_id,
             launch_working_directory,
-            text: form.text,
+            text: form.text.clone(),
             placement: form.placement,
             execution: Box::default(),
         };
-        match execute_session_view_action(&self.client, action).await {
+        let (accepted, status) = match execute_session_view_action(&self.client, action).await {
             Ok(bcode_session_view_models::SessionViewActionOutcome::SubmissionAccepted {
                 session_id,
                 ..
-            }) => {
-                self.render_session_or_initial(
-                    Some(session_id),
-                    "submission accepted; activation pending",
-                )
-                .await
-            }
+            }) => (
+                Some(session_id),
+                "submission accepted; activation pending".to_owned(),
+            ),
             Ok(bcode_session_view_models::SessionViewActionOutcome::MessageAccepted {
                 session_id,
                 queue_position,
                 disposition,
                 ..
-            }) => {
-                let status = message_acceptance_status(disposition, queue_position);
-                self.render_session_or_initial(Some(session_id), &status)
-                    .await
-            }
-            Ok(_) => {
-                self.render_session_or_initial(session_id, "message accepted")
-                    .await
-            }
+            }) => (
+                Some(session_id),
+                message_acceptance_status(disposition, queue_position),
+            ),
+            Ok(_) => (session_id, "message accepted".to_owned()),
             Err(error) => {
-                self.render_session_or_initial(session_id, &client_error_message(&error))
+                return self
+                    .failed_submission(session_id, submission_id, &form.text, &error)
+                    .await;
+            }
+        };
+        let Some(accepted) = accepted else {
+            return Self::failed_action("The message was accepted without a session.");
+        };
+        if session_id.is_none() {
+            return self.open_in_page(accepted, &status).await;
+        }
+        self.sent_message(accepted, &status, &form.text).await
+    }
+
+    /// Empty the composer that `text` was sent from, and only that one.
+    async fn sent_message(&self, session_id: SessionId, status: &str, text: &str) -> Content {
+        // A page that opens later would show the message as a draft again. A draft that another
+        // page saved in the meantime stays.
+        let scope = bcode_session_models::ComposerDraftScope::Session { session_id };
+        if let Ok(Some(draft)) = self.client.composer_draft(scope.clone()).await
+            && draft == text
+            && let Err(error) = self.client.set_composer_draft(scope, String::new()).await
+        {
+            tracing::warn!("could not clear the sent draft of {session_id}: {error}");
+        }
+        let composer = self.empty_composer(session_id, false);
+        self.completed_action(session_id, status, composer).await
+    }
+
+    /// Keep the text of a message that was not sent, and find out whether it was after all.
+    async fn failed_submission(
+        &self,
+        session_id: Option<SessionId>,
+        submission_id: bcode_session_models::SubmissionId,
+        text: &str,
+        error: &ClientError,
+    ) -> Content {
+        let message = client_error_message(error);
+        let Some(session_id) = session_id else {
+            return Self::failed_action(&message);
+        };
+        // The page keeps the identity of the message, so sending it again is safe.
+        let recorded = self
+            .client
+            .get_submission(session_id, submission_id)
+            .await
+            .ok()
+            .flatten();
+        match recorded {
+            Some(record) if record.submission.text == text => {
+                self.sent_message(session_id, "message accepted", text)
                     .await
             }
+            Some(_) => {
+                // An earlier message took this identity, so this text needs one of its own.
+                let mut regions = bcode_hyperchad_ui::pages::home::action_notice(Some(
+                    "The previous message was sent after all. Send again to send this one too.",
+                ));
+                regions.extend(bcode_hyperchad_ui::pages::home::composer_identity(Some(
+                    session_id,
+                )));
+                View::builder().with_fragments(regions).build().into()
+            }
+            None => self.failed_session_action(Some(session_id), &message),
         }
     }
 
@@ -2198,53 +2246,88 @@ impl HyperChadAppState {
         form: &PromptForm,
         session_id: Option<SessionId>,
         encoded: &str,
-    ) -> hyperchad::template::Containers {
+    ) -> Content {
         let Ok(retained) =
             serde_json::from_str::<bcode_session_models::ExternalHarnessRequest>(encoded)
         else {
-            return error_page("Invalid retained native submission");
+            return Self::failed_action("Invalid retained native submission");
         };
         let bcode_session_models::ExternalHarnessRequestKind::Submit { submission, .. } =
             &retained.kind
         else {
-            return error_page("Expected a retained native submission");
+            return Self::failed_action("Expected a retained native submission");
+        };
+        let Some(session_id) = session_id else {
+            return Self::failed_action("invalid session id");
         };
         if Some(submission.session_id.as_str()) != form.session_id.as_deref()
             || submission.submission_id != form.submission_id
             || submission.text != form.text
         {
-            return error_page("Retained native submission does not match the form");
+            return Self::failed_action("Retained native submission does not match the form");
         }
         if let Err(reason) = self.retain_managed_composer(&retained) {
-            return error_page(reason);
+            return Self::failed_action(reason);
         }
         let response = self
             .client
             .submit_managed_composer_request(retained.clone())
             .await;
-        let status = match response {
-            Ok(response) => match response.kind {
-                bcode_session_models::ExternalHarnessResponseKind::Receipt(receipt)
-                    if receipt.state != bcode_harness_models::HarnessDeliveryState::Uncertain
-                        && receipt.state
-                            != bcode_harness_models::HarnessDeliveryState::DeliveryAttempted =>
-                {
-                    if let Some(session_id) = session_id {
-                        self.managed_composer_pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&session_id);
-                    }
-                    return self.render_session_or_initial(session_id,
-                            &format!("Native delivery {:?}; not native settlement or assignment completion", receipt.state)).await;
-                }
-                _ => "Native delivery unresolved. Only the exact retained input may be retried."
-                    .to_owned(),
-            },
-            Err(_) => "Native delivery unresolved. Only the exact retained input may be retried."
-                .to_owned(),
-        };
-        self.managed_composer_confirmation(&retained, &status)
+        if let Ok(response) = response
+            && let bcode_session_models::ExternalHarnessResponseKind::Receipt(receipt) =
+                response.kind
+            && receipt.state != bcode_harness_models::HarnessDeliveryState::Uncertain
+            && receipt.state != bcode_harness_models::HarnessDeliveryState::DeliveryAttempted
+        {
+            self.managed_composer_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&session_id);
+            let composer = self.empty_composer(session_id, form.native_only);
+            return self
+                .completed_action(
+                    session_id,
+                    &format!(
+                        "Native delivery {:?}; not native settlement or assignment completion",
+                        receipt.state
+                    ),
+                    composer,
+                )
+                .await;
+        }
+        self.confirm_native_input(
+            &retained,
+            "Native delivery unresolved. Only the exact retained input may be retried.",
+            form.native_only,
+        )
+    }
+
+    fn retained_composer_input(
+        &self,
+        session_id: SessionId,
+    ) -> Option<bcode_session_models::ExternalHarnessRequest> {
+        self.managed_composer_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session_id)
+            .cloned()
+    }
+
+    /// Put the confirmation of `retained` in place of the composer that it was sent from.
+    fn confirm_native_input(
+        &self,
+        retained: &bcode_session_models::ExternalHarnessRequest,
+        status: &str,
+        native_composer: bool,
+    ) -> Content {
+        match self.managed_composer_confirmation(retained, status, native_composer) {
+            Ok(confirmation) => {
+                let mut regions = confirmation;
+                regions.extend(bcode_hyperchad_ui::pages::home::action_notice(None));
+                View::builder().with_fragments(regions).build().into()
+            }
+            Err(reason) => Self::failed_action(reason),
+        }
     }
 
     fn retain_managed_composer(
@@ -2289,67 +2372,79 @@ impl HyperChadAppState {
         &self,
         retained: &bcode_session_models::ExternalHarnessRequest,
         status: &str,
-    ) -> hyperchad::template::Containers {
+        native_composer: bool,
+    ) -> Result<hyperchad::template::Containers, &'static str> {
         use bcode_hyperchad_ui::context::PresentationContext as _;
         let bcode_session_models::ExternalHarnessRequestKind::Submit { submission, .. } =
             &retained.kind
         else {
-            return error_page("Invalid native submission confirmation");
+            return Err("Invalid native submission confirmation");
         };
-        if let Err(reason) = self.retain_managed_composer(retained) {
-            return error_page(reason);
-        }
-        let Ok(encoded) = serde_json::to_string(retained) else {
-            return error_page("Native confirmation unavailable");
+        self.retain_managed_composer(retained)?;
+        let encoded =
+            serde_json::to_string(retained).map_err(|_| "Native confirmation unavailable")?;
+        let session_id = parse_session_id(&submission.session_id);
+        let context = self.presentation_context(true);
+        let confirmation = hyperchad::template::container! {
+            h2 { "Managed native input" }
+            div { (status) }
+            div { (format!("Generation {} · submission {} · attempt {} · {:?}", submission.generation, submission.submission_id, submission.attempt_id, submission.placement)) }
+            div white-space="preserve-wrap" { (&submission.text) }
+            form hx-post=(context.action_target(bcode_hyperchad_ui::context::PresentationAction::SubmitMessage)) hx-target="#bcode-web-shell" hx-swap=this {
+                input type=hidden name="session_id" value=(&submission.session_id);
+                input type=hidden name="submission_id" value=(&submission.submission_id);
+                input type=hidden name="text" value=(&submission.text);
+                input type=hidden name="native_only" value=(native_composer.to_string());
+                input type=hidden name="managed_request" value=(encoded);
+                button type=submit { "Send exact retained native input" }
+            }
+            div { "After an ambiguous response, retry this same form; do not create another attempt." }
         };
-        #[cfg(feature = "renderer-html-actix")]
-        let context = html_actix::HtmlActixPresentationContext::new(Arc::clone(&self.access_token));
-        #[cfg(not(feature = "renderer-html-actix"))]
-        let context = bcode_hyperchad_ui::context::StaticPresentationContext;
-        hyperchad::template::container! {
-            div #bcode-web-shell {
-                h2 { "Managed native input" }
-                div { (status) }
-                div { (format!("Generation {} · submission {} · attempt {} · {:?}", submission.generation, submission.submission_id, submission.attempt_id, submission.placement)) }
-                div white-space="preserve-wrap" { (&submission.text) }
-                form hx-post=(context.action_target(bcode_hyperchad_ui::context::PresentationAction::SubmitMessage)) hx-target="#bcode-web-shell" hx-swap=this {
-                    input type=hidden name="session_id" value=(&submission.session_id);
-                    input type=hidden name="submission_id" value=(&submission.submission_id);
-                    input type=hidden name="text" value=(&submission.text);
-                    input type=hidden name="managed_request" value=(encoded);
-                    button type=submit { "Send exact retained native input" }
-                }
-                div { "After an ambiguous response, retry this same form; do not create another attempt." }
+        let region = if native_composer {
+            PageRegion::NativeComposer
+        } else {
+            PageRegion::Composer
+        };
+        Ok(region.wrap(session_id, confirmation))
+    }
+
+    /// Run `action` for the page that asked for it. The answer never touches its composer.
+    async fn run_page_action(
+        &self,
+        session_id: SessionId,
+        action: SessionViewAction,
+        status: &str,
+    ) -> Content {
+        match execute_session_view_action(&self.client, action).await {
+            Ok(bcode_session_view_models::SessionViewActionOutcome::PermissionBatchResolved {
+                resolved_count,
+            }) => {
+                let status = format!("resolved {resolved_count} batched permissions");
+                self.completed_action(session_id, &status, Vec::new()).await
+            }
+            Ok(_) => self.completed_action(session_id, status, Vec::new()).await,
+            Err(error) => {
+                self.failed_session_action(Some(session_id), &client_error_message(&error))
             }
         }
     }
 
-    async fn handle_cancel_turn(&self, request: RouteRequest) -> hyperchad::template::Containers {
+    async fn handle_cancel_turn(&self, request: RouteRequest) -> Content {
         if !self.authorizes(&request) {
-            return unauthorized_page();
+            return Self::unauthorized_action();
         }
         let Ok(form) = request.parse_form::<CancelTurnForm>() else {
-            return error_page(
-                "The submitted form could not be read. Review the fields and try again.",
-            );
+            return Self::unreadable_form();
         };
         let Some(session_id) = parse_session_id(&form.session_id) else {
-            return error_page("invalid session id");
+            return Self::failed_action("invalid session id");
         };
         let action = SessionViewAction::CancelTurn {
             session_id,
             clear_queue: form.clear_queue,
         };
-        match execute_session_view_action(&self.client, action).await {
-            Ok(_) => {
-                self.render_session_or_initial(Some(session_id), "turn cancelled")
-                    .await
-            }
-            Err(error) => {
-                self.render_session_or_initial(Some(session_id), &client_error_message(&error))
-                    .await
-            }
-        }
+        self.run_page_action(session_id, action, "turn cancelled")
+            .await
     }
 
     async fn handle_queue_recovery(
@@ -2357,22 +2452,31 @@ impl HyperChadAppState {
         request: RouteRequest,
         resume: bool,
         cancel: bool,
-    ) -> hyperchad::template::Containers {
+    ) -> Content {
         if !self.authorizes(&request) {
-            return unauthorized_page();
+            return Self::unauthorized_action();
         }
         let Ok(form) = request.parse_form::<QueueRecoveryForm>() else {
-            return error_page("Invalid queue recovery form");
+            return Self::failed_action("Invalid queue recovery form");
         };
         let Some(session_id) = parse_session_id(&form.session_id) else {
-            return error_page("invalid session id");
+            return Self::failed_action("invalid session id");
         };
+        let no_confirmation = || PageRegion::ResumeConfirmation.wrap(Some(session_id), Vec::new());
+        if form.dismiss {
+            return View::builder()
+                .with_fragments(no_confirmation())
+                .build()
+                .into();
+        }
         let action = if resume {
             if !form.confirmed {
-                return error_page("Confirm the displayed execution settings before resuming.");
+                return Self::failed_action(
+                    "Confirm the displayed execution settings before resuming.",
+                );
             }
             let Ok(confirmation) = serde_json::from_str(&form.confirmation) else {
-                return error_page("Invalid resume confirmation");
+                return Self::failed_action("Invalid resume confirmation");
             };
             SessionViewAction::ResumeSubmission {
                 session_id,
@@ -2396,211 +2500,109 @@ impl HyperChadAppState {
         match execute_session_view_action(&self.client, action).await {
             Ok(bcode_session_view_models::SessionViewActionOutcome::SubmissionResumePrepared {
                 confirmation,
-            }) => {
-                use bcode_hyperchad_ui::context::PresentationContext as _;
-                let settings = bcode_session_view_models::submission_resume_settings(&confirmation);
-                let Ok(encoded) = serde_json::to_string(&confirmation) else {
-                    return error_page("Resume confirmation unavailable");
-                };
-                let operation_id = SessionId::new().to_string();
-                #[cfg(feature = "renderer-html-actix")]
-                let context =
-                    html_actix::HtmlActixPresentationContext::new(Arc::clone(&self.access_token));
-                #[cfg(not(feature = "renderer-html-actix"))]
-                let context = bcode_hyperchad_ui::context::StaticPresentationContext;
-                hyperchad::template::container! {
-                    div #bcode-web-shell {
-                        h2 { "Confirm queued message resume" }
-                        div white-space="preserve-wrap" { (settings) }
-                        form hx-post=(context.action_target(bcode_hyperchad_ui::context::PresentationAction::ResumeSubmission)) hx-target="#bcode-web-shell" hx-swap=this {
-                            input type=hidden name="session_id" value=(session_id.to_string());
-                            input type=hidden name="confirmation" value=(encoded);
-                            input type=hidden name="operation_id" value=(operation_id);
-                            input type=hidden name="confirmed" value="true";
-                            button type=submit { "Confirm settings and resume this message" }
-                        }
-                        anchor href=(context.session_target(session_id)) { "Back without resuming" }
-                    }
-                }
-            }
+            }) => self.confirm_submission_resume(session_id, &confirmation),
             Ok(_) => {
-                self.render_session_or_initial(Some(session_id), "Queued message updated")
+                self.completed_action(session_id, "Queued message updated", no_confirmation())
                     .await
             }
             Err(error) => {
-                self.render_session_or_initial(Some(session_id), &client_error_message(&error))
-                    .await
+                self.failed_session_action(Some(session_id), &client_error_message(&error))
             }
         }
     }
 
-    async fn handle_update_draft(&self, request: RouteRequest) -> hyperchad::template::Containers {
+    /// Show the settings that a queued message would resume with, beside the composer.
+    fn confirm_submission_resume(
+        &self,
+        session_id: SessionId,
+        confirmation: &bcode_session_models::SubmissionResumeConfirmation,
+    ) -> Content {
+        use bcode_hyperchad_ui::context::PresentationContext as _;
+        let settings = bcode_session_view_models::submission_resume_settings(confirmation);
+        let Ok(encoded) = serde_json::to_string(confirmation) else {
+            return Self::failed_action("Resume confirmation unavailable");
+        };
+        let operation_id = SessionId::new().to_string();
+        let target = self
+            .presentation_context(true)
+            .action_target(bcode_hyperchad_ui::context::PresentationAction::ResumeSubmission);
+        let content = hyperchad::template::container! {
+            h2 { "Confirm queued message resume" }
+            div white-space="preserve-wrap" { (settings) }
+            form hx-post=(target.clone()) hx-target="#bcode-web-shell" hx-swap=this {
+                input type=hidden name="session_id" value=(session_id.to_string());
+                input type=hidden name="confirmation" value=(encoded);
+                input type=hidden name="operation_id" value=(operation_id);
+                input type=hidden name="confirmed" value="true";
+                button type=submit { "Confirm settings and resume this message" }
+            }
+            form hx-post=(target) hx-target="#bcode-web-shell" hx-swap=this {
+                input type=hidden name="session_id" value=(session_id.to_string());
+                input type=hidden name="dismiss" value="true";
+                button type=submit { "Back without resuming" }
+            }
+        };
+        let mut regions = PageRegion::ResumeConfirmation.wrap(Some(session_id), content);
+        regions.extend(bcode_hyperchad_ui::pages::home::action_notice(None));
+        View::builder().with_fragments(regions).build().into()
+    }
+
+    async fn handle_update_draft(&self, request: RouteRequest) -> Content {
         if !self.authorizes(&request) {
-            return unauthorized_page();
+            return Self::unauthorized_action();
         }
         let Some(session_id) = request
             .path
             .strip_prefix("/actions/update-draft/")
             .and_then(parse_session_id)
         else {
-            return error_page("invalid session path");
+            return Self::failed_action("invalid session path");
         };
         let Ok(form) = request.parse_form::<UpdateDraftForm>() else {
-            return error_page(
-                "The submitted form could not be read. Review the fields and try again.",
-            );
+            return Self::unreadable_form();
         };
         let action = SessionViewAction::UpdateDraft {
             scope: ComposerDraftViewScope::Session { session_id },
             text: form.text,
         };
         match execute_session_view_action(&self.client, action).await {
-            Ok(_) => {
-                self.render_session_or_initial(Some(session_id), "draft saved")
-                    .await
-            }
+            Ok(_) => self.saved_draft(session_id).await,
             Err(error) => {
-                self.render_session_or_initial(Some(session_id), &client_error_message(&error))
-                    .await
+                self.failed_session_action(Some(session_id), &client_error_message(&error))
             }
         }
     }
 
-    async fn handle_permission(&self, request: RouteRequest) -> hyperchad::template::Containers {
+    async fn handle_permission(&self, request: RouteRequest) -> Content {
         if !self.authorizes(&request) {
-            return unauthorized_page();
+            return Self::unauthorized_action();
         }
         let Ok(form) = request.parse_form::<PermissionForm>() else {
-            return error_page(
-                "The submitted form could not be read. Review the fields and try again.",
-            );
+            return Self::unreadable_form();
         };
-        let (session_id, action) = match permission_action(form) {
-            Ok(value) => value,
-            Err(message) => return error_page(message),
-        };
-        match execute_session_view_action(&self.client, action).await {
-            Ok(_) => {
-                self.render_session_or_initial(Some(session_id), "permission resolved")
+        match permission_action(form) {
+            Ok((session_id, action)) => {
+                self.run_page_action(session_id, action, "permission resolved")
                     .await
             }
-            Err(error) => {
-                self.render_session_or_initial(Some(session_id), &client_error_message(&error))
-                    .await
-            }
+            Err(message) => Self::failed_action(message),
         }
     }
 
-    async fn handle_permission_batch(
-        &self,
-        request: RouteRequest,
-    ) -> hyperchad::template::Containers {
+    async fn handle_permission_batch(&self, request: RouteRequest) -> Content {
         if !self.authorizes(&request) {
-            return unauthorized_page();
+            return Self::unauthorized_action();
         }
         let Ok(form) = request.parse_form::<PermissionBatchForm>() else {
-            return error_page(
-                "The submitted form could not be read. Review the fields and try again.",
-            );
+            return Self::unreadable_form();
         };
-        let (session_id, action) = match permission_batch_action(form) {
-            Ok(value) => value,
-            Err(message) => return error_page(message),
-        };
-        match execute_session_view_action(&self.client, action).await {
-            Ok(bcode_session_view_models::SessionViewActionOutcome::PermissionBatchResolved {
-                resolved_count,
-            }) => {
-                self.render_session_or_initial(
-                    Some(session_id),
-                    &format!("resolved {resolved_count} batched permissions"),
-                )
-                .await
-            }
-            Ok(_) => {
-                self.render_session_or_initial(Some(session_id), "permission batch resolved")
+        match permission_batch_action(form) {
+            Ok((session_id, action)) => {
+                self.run_page_action(session_id, action, "permission batch resolved")
                     .await
             }
-            Err(error) => {
-                self.render_session_or_initial(Some(session_id), &client_error_message(&error))
-                    .await
-            }
+            Err(message) => Self::failed_action(message),
         }
-    }
-
-    async fn handle_history_window(
-        &self,
-        request: RouteRequest,
-    ) -> hyperchad::template::Containers {
-        if !self.authorizes(&request) {
-            return unauthorized_page();
-        }
-        let Ok(form) = request.parse_form::<HistoryWindowForm>() else {
-            return error_page(
-                "The submitted form could not be read. Review the fields and try again.",
-            );
-        };
-        let Some(session_id) = parse_session_id(&form.session_id) else {
-            return error_page("invalid session id");
-        };
-        let (anchor, direction) = match form.direction {
-            HistoryWindowDirection::Older => (
-                ProjectionWindowAnchor::BeforeSequence(form.anchor_sequence),
-                ProjectionWindowDirection::Backward,
-            ),
-            HistoryWindowDirection::Newer => (
-                ProjectionWindowAnchor::AfterSequence(form.anchor_sequence),
-                ProjectionWindowDirection::Forward,
-            ),
-        };
-        let request = hyperchad_projection_window_request_for_anchor(anchor, direction);
-        let mut connection = match self.client.connect("bcode-hyperchad-history").await {
-            Ok(connection) => connection,
-            Err(error) => return error_page(&client_error_message(&error)),
-        };
-        let attached = match attach_hyperchad_projection_window_with_request(
-            &mut connection,
-            session_id,
-            request.clone(),
-        )
-        .await
-        {
-            Ok(attached) => attached,
-            Err(error) => return error_page(&client_error_message(&error)),
-        };
-        let at_tail = attached
-            .projection_window
-            .as_ref()
-            .is_none_or(|window| !window.has_newer);
-        if at_tail {
-            self.history_windows
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&session_id);
-        } else {
-            self.history_windows
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(session_id, request);
-        }
-        let session_list = match self.client.list_sessions_with_status().await {
-            Ok(list) => list,
-            Err(error) => return error_page(&client_error_message(&error)),
-        };
-        let sessions = session_list.sessions.clone();
-        let mut snapshot = match session_view_from_attached_history(
-            &self.client,
-            attached,
-            &self.interaction_controllers,
-            self.reasoning_presentation_policy,
-        )
-        .await
-        {
-            Ok(snapshot) => snapshot,
-            Err(error) => return error_page(&client_error_message(&error)),
-        };
-        snapshot.catalog_status = catalog_view_status(session_list.catalog_status);
-        self.render_home(&snapshot, &sessions)
     }
 
     fn apply_local_interaction_input(
@@ -2619,56 +2621,51 @@ impl HyperChadAppState {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn handle_interaction(&self, request: RouteRequest) -> hyperchad::template::Containers {
+    async fn handle_interaction(&self, request: RouteRequest) -> Content {
         if !self.authorizes(&request) {
-            return unauthorized_page();
+            return Self::unauthorized_action();
         }
         let Ok(form) = request.parse_form::<InteractionForm>() else {
-            return error_page(
-                "The submitted form could not be read. Review the fields and try again.",
-            );
+            return Self::unreadable_form();
         };
         let Some(session_id) = parse_session_id(&form.session_id) else {
-            return error_page("invalid session id");
+            return Self::failed_action("invalid session id");
         };
+        let failed = |message: &str| self.failed_session_action(Some(session_id), message);
         let input = match interaction_input_from_form(&form) {
             Ok(input) => input,
             Err(message) => {
-                return self
-                    .render_session_or_initial(Some(session_id), &message)
-                    .await;
+                return failed(&message);
             }
         };
         let interaction_id = form.interaction_id.clone();
         let Ok(semantic) = interaction_input_from_form(&form) else {
-            return error_page("invalid interaction input");
+            return Self::failed_action("invalid interaction input");
         };
         // A retained network retry must reach its original receipt even after
         // terminal discovery no longer lists the exchange.
         let retry = match self.interaction_controllers.lock() {
             Ok(controllers) => controllers.pending_operations.contains_key(&interaction_id),
-            Err(_) => return error_page("interaction controller state is unavailable"),
+            Err(_) => return Self::failed_action("interaction controller state is unavailable"),
         };
         if !retry {
             // Rejoin obtains the binding from canonical discovery before legacy input.
             if let Err(error) = self.session_snapshot(session_id).await {
-                return error_page(&client_error_message(&error));
+                return failed(&client_error_message(&error));
             }
         }
         match self
             .durable_interaction_input(session_id, &interaction_id, semantic)
             .await
         {
-            Ok(true) => return self.render_session_or_initial(Some(session_id), "").await,
-            Err(error) => return error_page(&client_error_message(&error)),
+            Ok(true) => return self.completed_action(session_id, "", Vec::new()).await,
+            Err(error) => return failed(&client_error_message(&error)),
             Ok(false) => {}
         }
         let exchanges = match self.client.list_pending_tool_exchanges().await {
             Ok(exchanges) => exchanges,
             Err(error) => {
-                return self
-                    .render_session_or_initial(Some(session_id), &client_error_message(&error))
-                    .await;
+                return failed(&client_error_message(&error));
             }
         };
         let Some(exchange) = exchanges
@@ -2678,9 +2675,7 @@ impl HyperChadAppState {
             })
             .map(|pending| pending.request)
         else {
-            return self
-                .render_session_or_initial(Some(session_id), "interaction is no longer pending")
-                .await;
+            return failed(INTERACTION_ALREADY_RESOLVED);
         };
         // Fence controller mutation as well as the subsequent canonical resolution.
         let _submission = match InteractionSubmissionGuard::acquire(
@@ -2689,7 +2684,7 @@ impl HyperChadAppState {
         ) {
             Ok(guard) => guard,
             Err(InteractionSubmissionError::Unavailable) => {
-                return error_page(
+                return Self::failed_action(
                     "Interaction submission state is unavailable. Reopen the frontend to retry.",
                 );
             }
@@ -2706,13 +2701,13 @@ impl HyperChadAppState {
         };
         let controller_output = match self.apply_local_interaction_input(&exchange, input) {
             Ok(output) => output,
-            Err(error) => return error_page(&client_error_message(&error)),
+            Err(error) => return failed(&client_error_message(&error)),
         };
         let resolution_and_status = if let Some(output) = controller_output {
             match output {
                 bcode_tool::InteractionOutput::None | bcode_tool::InteractionOutput::Redraw => {
                     return self
-                        .render_session_or_initial(Some(session_id), "interaction input accepted")
+                        .completed_action(session_id, "interaction input accepted", Vec::new())
                         .await;
                 }
                 bcode_tool::InteractionOutput::Submitted { payload } => (
@@ -2728,17 +2723,12 @@ impl HyperChadAppState {
             match generic_interaction_resolution(&form) {
                 Ok(Some(resolution)) => resolution,
                 Ok(None) => {
-                    return self
-                        .render_session_or_initial(
-                            Some(session_id),
-                            "This interaction supports only submit or cancel in the generic controls.",
-                        )
-                        .await;
+                    return failed(
+                        "This interaction supports only submit or cancel in the generic controls.",
+                    );
                 }
                 Err(message) => {
-                    return self
-                        .render_session_or_initial(Some(session_id), &message)
-                        .await;
+                    return failed(&message);
                 }
             }
         };
@@ -2761,15 +2751,13 @@ impl HyperChadAppState {
                     &self.interaction_controllers,
                     &exchange.exchange_id,
                 ) {
-                    return error_page(&client_error_message(&error));
+                    return failed(&client_error_message(&error));
                 }
-                let status = if resolved {
-                    status
+                if resolved {
+                    self.completed_action(session_id, status, Vec::new()).await
                 } else {
-                    "interaction is no longer pending"
-                };
-                self.render_session_or_initial(Some(session_id), status)
-                    .await
+                    failed(INTERACTION_ALREADY_RESOLVED)
+                }
             }
             Err(error) => {
                 self.render_interaction_status(
@@ -2836,133 +2824,55 @@ impl HyperChadAppState {
         }
     }
 
+    /// Show `detail` at the interaction that it is about, and where it outlasts the next update.
     async fn render_interaction_status(
         &self,
         session_id: SessionId,
         interaction_id: &str,
         state: bcode_session_view_models::InteractionViewState,
-        detail: impl Into<String>,
-    ) -> hyperchad::template::Containers {
-        let session_list = match self.client.list_sessions_with_status().await {
-            Ok(list) => list,
-            Err(error) => return error_page(&client_error_message(&error)),
-        };
-        let sessions = session_list.sessions;
-        match self.session_snapshot(session_id).await {
-            Ok(mut snapshot) => {
-                if let Some(interaction) = snapshot
-                    .interactions
-                    .iter_mut()
-                    .find(|interaction| interaction.interaction_id == interaction_id)
-                {
-                    interaction.state = state;
-                    interaction.status_detail = Some(detail.into());
-                }
-                self.render_home(&snapshot, &sessions)
-            }
-            Err(error) => error_page(&client_error_message(&error)),
-        }
-    }
-
-    async fn render_session_or_initial(
-        &self,
-        session_id: Option<SessionId>,
-        status: &str,
-    ) -> hyperchad::template::Containers {
-        let (notice_level, notice_message) = semantic_notice(status);
-        let session_list = match self.client.list_sessions_with_status().await {
-            Ok(list) => list,
-            Err(error) => return error_page(&client_error_message(&error)),
-        };
-        let catalog_status = catalog_view_status(session_list.catalog_status);
-        let sessions = session_list.sessions;
-        match session_id {
-            Some(session_id) => {
-                self.render_session_with_status(session_id, &sessions, catalog_status, status)
-                    .await
-            }
-            None => match self.initial_state().await {
-                Ok((mut snapshot, sessions)) => {
-                    snapshot.notice = Some(bcode_session_view_models::SessionViewNotice {
-                        level: notice_level,
-                        message: notice_message,
-                    });
-                    self.render_home(&snapshot, &sessions)
-                }
-                Err(error) => error_page(&client_error_message(&error)),
-            },
-        }
-    }
-
-    async fn render_session(
-        &self,
-        session_id: SessionId,
-        sessions: &[SessionSummary],
-        catalog_status: bcode_session_view_models::SessionCatalogViewStatus,
-    ) -> hyperchad::template::Containers {
-        // Finish the initial bounded attach before the watcher opens its own
-        // connection. The watcher attaches independently to current session state.
-        let rendered = self
-            .render_session_with_status(session_id, sessions, catalog_status, "connected")
-            .await;
-        self.ensure_session_watcher(session_id);
-        rendered
-    }
-
-    fn render_session_with_status<'a>(
-        &'a self,
-        session_id: SessionId,
-        sessions: &'a [SessionSummary],
-        catalog_status: bcode_session_view_models::SessionCatalogViewStatus,
-        status: &'a str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = hyperchad::template::Containers> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            match self.session_snapshot(session_id).await {
-                Ok(mut snapshot) => {
-                    snapshot.catalog_status = catalog_status;
-                    let (level, message) = semantic_notice(status);
-                    snapshot.notice =
-                        Some(bcode_session_view_models::SessionViewNotice { level, message });
-                    let page = self.render_home(&snapshot, sessions);
-                    if self
-                        .client
-                        .managed_session_binding(session_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    {
-                        return self.managed_composer_page(page, session_id);
-                    }
-                    page
-                }
-                Err(error) => error_page(&client_error_message(&error)),
+        detail: impl Into<String> + Send,
+    ) -> Content {
+        let detail = detail.into();
+        let notice = bcode_hyperchad_ui::pages::home::action_notice(Some(&detail));
+        self.completed_action_with(session_id, "", notice, |snapshot| {
+            if let Some(interaction) = snapshot
+                .interactions
+                .iter_mut()
+                .find(|interaction| interaction.interaction_id == interaction_id)
+            {
+                interaction.state = state;
+                interaction.status_detail = Some(detail);
             }
         })
+        .await
     }
 
-    fn managed_composer_page(
+    /// Put the composer of a managed session in front of `page`.
+    fn with_native_composer(
         &self,
-        page: hyperchad::template::Containers,
+        mut page: hyperchad::template::Containers,
         session_id: SessionId,
     ) -> hyperchad::template::Containers {
-        use hyperchad::renderer::transformer::{Container, Element, Input};
-        let retained = self
-            .managed_composer_pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&session_id)
-            .cloned();
-        if let Some(retained) = retained {
-            return self.managed_composer_confirmation(&retained,
-                "Native input is prepared or unresolved. Live updates never replace its captured target or retry identity.");
+        let composer = self
+            .retained_composer_input(session_id)
+            .and_then(|retained| {
+                self.managed_composer_confirmation(
+                    &retained,
+                    "Native input is prepared or unresolved. Live updates never replace its captured target or retry identity.",
+                    true,
+                )
+                .ok()
+            })
+            .unwrap_or_else(|| self.native_composer(session_id));
+        if let Some(shell) = page.first_mut() {
+            shell.children.splice(0..0, composer);
         }
-        #[cfg(feature = "renderer-html-actix")]
-        let context = html_actix::HtmlActixPresentationContext::new(Arc::clone(&self.access_token));
-        #[cfg(not(feature = "renderer-html-actix"))]
-        let context = bcode_hyperchad_ui::context::StaticPresentationContext;
+        page
+    }
+
+    fn native_composer(&self, session_id: SessionId) -> hyperchad::template::Containers {
+        use hyperchad::renderer::transformer::{Container, Element, Input};
+        let context = self.presentation_context(true);
         let action = bcode_hyperchad_ui::context::PresentationContext::action_target(
             &context,
             bcode_hyperchad_ui::context::PresentationAction::SubmitMessage,
@@ -2993,9 +2903,7 @@ impl HyperChadAppState {
             },
             ..Container::default()
         };
-        let mut page = page;
         let controls = hyperchad::template::container! {
-            div {
                 h2 { "Native session composer" }
                 div { "Send queues a native follow-up. Steering requires the exact native turn displayed by native history; unsupported placement fails closed. Model settings are not applied." }
                 form hx-post=(action) hx-target="#bcode-web-shell" hx-swap=this {
@@ -3008,46 +2916,13 @@ impl HyperChadAppState {
                     (expected_turn)
                     button type=submit { "Prepare native input" }
                 }
-            }
         };
-        if let Some(shell) = page.first_mut() {
-            shell.children.splice(0..0, controls);
-        }
-        page
+        PageRegion::NativeComposer.wrap(Some(session_id), controls)
     }
 }
 
-fn semantic_notice(status: &str) -> (bcode_session_view_models::SessionViewNoticeLevel, String) {
-    let normalized = status.to_ascii_lowercase();
-    let level = if [
-        "error",
-        "failed",
-        "invalid",
-        "cannot",
-        "unavailable",
-        "no longer",
-    ]
-    .iter()
-    .any(|term| normalized.contains(term))
-    {
-        bcode_session_view_models::SessionViewNoticeLevel::Error
-    } else if ["reconnect", "resync", "degraded", "repair", "pending"]
-        .iter()
-        .any(|term| normalized.contains(term))
-    {
-        bcode_session_view_models::SessionViewNoticeLevel::Warning
-    } else {
-        bcode_session_view_models::SessionViewNoticeLevel::Info
-    };
-    let message = match normalized.as_str() {
-        "connected" => "Connected to the session.".to_owned(),
-        "interaction is no longer pending" => {
-            "This interaction was already resolved elsewhere.".to_owned()
-        }
-        _ => status.to_owned(),
-    };
-    (level, message)
-}
+/// What a page says about an interaction that another client answered first.
+const INTERACTION_ALREADY_RESOLVED: &str = "This interaction was already resolved elsewhere.";
 
 fn generic_interaction_resolution(
     form: &InteractionForm,
@@ -3204,28 +3079,6 @@ pub fn router(snapshot: SessionViewSnapshot, sessions: Vec<SessionSummary>) -> R
     })
 }
 
-async fn attach_watched_session(
-    client: &BcodeClient,
-    session_id: SessionId,
-    interaction_controllers: &Arc<Mutex<LocalInteractionControllers>>,
-    reasoning_presentation_policy: ReasoningPresentationPolicy,
-    streaming_presentation_policy: StreamingPresentationPolicy,
-) -> Result<(SessionWatcher, AttachedSessionHistory, SessionView), ClientError> {
-    let mut watcher = client
-        .watch_session_projection_window(session_id, hyperchad_projection_window_request())
-        .await?;
-    let attached = watcher
-        .take_initial()
-        .ok_or(ClientError::UnexpectedResponse)?;
-    let mut view = view_from_attached_history(&attached);
-    view.set_reasoning_presentation_policy(reasoning_presentation_policy);
-    let _ = view.set_streaming_presentation_policy(streaming_presentation_policy);
-    hydrate_session_model_status(client, session_id, &mut view).await?;
-    hydrate_pending_permissions(client, session_id, &mut view).await?;
-    hydrate_pending_interactions(client, session_id, &mut view, interaction_controllers).await?;
-    Ok((watcher, attached, view))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DurableEventDisposition {
     Apply,
@@ -3251,37 +3104,6 @@ fn browser_update_sender(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
-}
-
-async fn watched_session_snapshot(
-    client: &BcodeClient,
-    session_id: SessionId,
-    attached: &AttachedSessionHistory,
-    view: &SessionView,
-    history_windows: &Arc<Mutex<BTreeMap<SessionId, ProjectionWindowRequest>>>,
-    interaction_controllers: &Arc<Mutex<LocalInteractionControllers>>,
-    reasoning_presentation_policy: ReasoningPresentationPolicy,
-) -> Result<SessionViewSnapshot, ClientError> {
-    let history_request = history_windows
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&session_id)
-        .cloned();
-    if let Some(request) = history_request {
-        let mut connection = client.connect("bcode-hyperchad-history-refresh").await?;
-        let historical =
-            attach_hyperchad_projection_window_with_request(&mut connection, session_id, request)
-                .await?;
-        session_view_from_attached_history(
-            client,
-            historical,
-            interaction_controllers,
-            reasoning_presentation_policy,
-        )
-        .await
-    } else {
-        Ok(snapshot_from_view(view, attached))
-    }
 }
 
 fn apply_watched_event(
@@ -3313,160 +3135,20 @@ fn apply_watched_event(
     }
 }
 
-type AttachedWatchState = (SessionWatcher, AttachedSessionHistory, SessionView);
-
-async fn attach_watch_with_retry(
-    context: &SessionWatchContext,
-    operation: &str,
-) -> Result<Option<AttachedWatchState>, ClientError> {
-    loop {
-        match attach_watched_session(
-            &context.client,
-            context.session_id,
-            &context.interaction_controllers,
-            context.reasoning_presentation_policy,
-            context.streaming_presentation_policy,
-        )
-        .await
-        {
-            Ok(state) => return Ok(Some(state)),
-            Err(error) => {
-                if browser_update_sender(&context.renderer_tx).is_none() {
-                    return Ok(None);
-                }
-                tracing::warn!(
-                    "HyperChad session watcher {operation} failed for {}: {error}",
-                    context.session_id
-                );
-                tokio::time::sleep(WATCH_RECONNECT_DELAY).await;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 fn scoped_snapshot_patch(
     previous: &mut Option<SessionViewSnapshot>,
     snapshot: &SessionViewSnapshot,
-) -> Option<SessionViewPatch> {
+) -> Option<bcode_session_view_models::SessionViewPatch> {
     let patch = previous
         .as_ref()
-        .map(|base| SessionViewPatch::between_snapshots(base, snapshot));
+        .map(|base| bcode_session_view_models::SessionViewPatch::between_snapshots(base, snapshot));
     *previous = Some(snapshot.clone());
     patch
 }
 
-fn scoped_snapshot_update(
-    context: &SessionWatchContext,
-    snapshot: SessionViewSnapshot,
-    sessions: Vec<SessionSummary>,
-) -> ScopedSnapshotUpdate {
-    ScopedSnapshotUpdate {
-        scope: context.render_scope.clone(),
-        snapshot,
-        patch: None,
-        sessions,
-    }
-}
-
-async fn send_connection_update(
-    context: &SessionWatchContext,
-    attached: &AttachedSessionHistory,
-    view: &SessionView,
-    status: bcode_session_view_models::SessionConnectionViewStatus,
-) -> Result<bool, ClientError> {
-    let Some(sender) = browser_update_sender(&context.renderer_tx) else {
-        return Ok(false);
-    };
-    let session_list = context.client.list_sessions_with_status().await;
-    let (sessions, catalog_status) = match session_list {
-        Ok(list) => (list.sessions, catalog_view_status(list.catalog_status)),
-        Err(_) => (
-            vec![attached.session.clone()],
-            bcode_session_view_models::SessionCatalogViewStatus::Degraded(
-                "Session navigation is temporarily unavailable while reconnecting.".to_owned(),
-            ),
-        ),
-    };
-    let mut snapshot = watched_session_snapshot(
-        &context.client,
-        context.session_id,
-        attached,
-        view,
-        &context.history_windows,
-        &context.interaction_controllers,
-        context.reasoning_presentation_policy,
-    )
-    .await
-    .unwrap_or_else(|error| {
-        let mut snapshot = snapshot_from_view(view, attached);
-        snapshot.interactions.clear();
-        snapshot.transcript.items.retain(|item| {
-            !matches!(
-                item.kind,
-                bcode_session_view_models::TranscriptViewItemKind::Interaction { .. }
-            )
-        });
-        snapshot.notice = Some(bcode_session_view_models::SessionViewNotice {
-            level: bcode_session_view_models::SessionViewNoticeLevel::Error,
-            message: client_error_message(&error),
-        });
-        snapshot
-    });
-    snapshot.connection_status = status;
-    snapshot.catalog_status = catalog_status;
-    sender.publish(scoped_snapshot_update(context, snapshot, sessions));
-    Ok(true)
-}
-
-async fn send_watched_snapshot(
-    context: &SessionWatchContext,
-    attached: &mut AttachedSessionHistory,
-    view: &SessionView,
-) -> Result<bool, ClientError> {
-    let session_list = context.client.list_sessions_with_status().await?;
-    if let Some(summary) = session_list
-        .sessions
-        .iter()
-        .find(|summary| summary.id == context.session_id)
-    {
-        attached.session.clone_from(summary);
-    }
-    let mut snapshot = watched_session_snapshot(
-        &context.client,
-        context.session_id,
-        attached,
-        view,
-        &context.history_windows,
-        &context.interaction_controllers,
-        context.reasoning_presentation_policy,
-    )
-    .await?;
-    snapshot.catalog_status = catalog_view_status(session_list.catalog_status);
-    let Some(sender) = browser_update_sender(&context.renderer_tx) else {
-        return Ok(false);
-    };
-    sender.publish(scoped_snapshot_update(
-        context,
-        snapshot,
-        session_list.sessions,
-    ));
-    Ok(true)
-}
-
-async fn watch_session_updates(context: SessionWatchContext) -> Result<(), ClientError> {
-    let Some((watcher, attached, initial_view)) =
-        Box::pin(attach_watch_with_retry(&context, "attach")).await?
-    else {
-        return Ok(());
-    };
-    let view = Box::new(initial_view);
-
-    Box::pin(watch_session_event_loop(&context, watcher, attached, view)).await
-}
-
 async fn apply_watched_event_hydrated(
-    context: &SessionWatchContext,
+    client: &BcodeClient,
     view: &mut SessionView,
     session_id: SessionId,
     event: SessionWatchEvent,
@@ -3493,11 +3175,10 @@ async fn apply_watched_event_hydrated(
     let refresh_queue = matches!(&event, SessionWatchEvent::Durable(event) if bcode_session_view::submission_queue_needs_refresh(&event.kind));
     let resync = apply_watched_event(view, session_id, event);
     if refresh_queue {
-        bcode_session_view::hydrate_submission_queue(&context.client, session_id, view).await?;
+        bcode_session_view::hydrate_submission_queue(client, session_id, view).await?;
     }
     if let Some(id) = cancelled {
-        let record = context
-            .client
+        let record = client
             .get_submission(session_id, id)
             .await?
             .ok_or_else(|| ClientError::Protocol("submission lifecycle unavailable".to_owned()))?;
@@ -3505,138 +3186,6 @@ async fn apply_watched_event_hydrated(
     }
 
     Ok(resync)
-}
-
-async fn watch_session_event_loop(
-    context: &SessionWatchContext,
-    mut watcher: SessionWatcher,
-    mut attached: AttachedSessionHistory,
-    mut view: Box<SessionView>,
-) -> Result<(), ClientError> {
-    let SessionWatchContext {
-        client,
-        session_id,
-        renderer_tx,
-        interaction_controllers,
-        ..
-    } = context;
-
-    loop {
-        let presentation_deadline =
-            view.next_streaming_presentation_deadline(std::time::Instant::now());
-        let event = if let Some(deadline) = presentation_deadline {
-            let delay = deadline.saturating_duration_since(std::time::Instant::now());
-            tokio::select! {
-                event = watcher.next_event() => Some(event.map(Box::new)),
-                () = tokio::time::sleep(delay) => None,
-            }
-        } else {
-            Some(watcher.next_event().await.map(Box::new))
-        };
-        let Some(event) = event else {
-            if view.advance_streaming_presentation(std::time::Instant::now())
-                && !send_watched_snapshot(context, &mut attached, &view).await?
-            {
-                return Ok(());
-            }
-            continue;
-        };
-        let event = match event {
-            Ok(event) => event,
-            Err(error) => {
-                if browser_update_sender(renderer_tx).is_none() {
-                    return Ok(());
-                }
-                tracing::warn!("HyperChad session watcher disconnected for {session_id}: {error}");
-                if !send_connection_update(
-                    context,
-                    &attached,
-                    &view,
-                    bcode_session_view_models::SessionConnectionViewStatus::Reconnecting,
-                )
-                .await?
-                {
-                    return Ok(());
-                }
-                tokio::time::sleep(WATCH_RECONNECT_DELAY).await;
-                let Some((new_watcher, new_attached, new_view)) =
-                    Box::pin(attach_watch_with_retry(context, "reconnect")).await?
-                else {
-                    return Ok(());
-                };
-                watcher = new_watcher;
-                attached = new_attached;
-                *view = new_view;
-                if !send_connection_update(
-                    context,
-                    &attached,
-                    &view,
-                    bcode_session_view_models::SessionConnectionViewStatus::Attached,
-                )
-                .await?
-                {
-                    return Ok(());
-                }
-                continue;
-            }
-        };
-
-        let resync = apply_watched_event_hydrated(context, &mut view, *session_id, *event).await?;
-
-        if resync {
-            if !send_connection_update(
-                context,
-                &attached,
-                &view,
-                bcode_session_view_models::SessionConnectionViewStatus::Resyncing,
-            )
-            .await?
-            {
-                return Ok(());
-            }
-            let Some((new_watcher, new_attached, new_view)) =
-                Box::pin(attach_watch_with_retry(context, "resync")).await?
-            else {
-                return Ok(());
-            };
-            watcher = new_watcher;
-            attached = new_attached;
-            *view = new_view;
-        } else {
-            hydrate_session_model_status(client, *session_id, &mut view).await?;
-            hydrate_pending_permissions(client, *session_id, &mut view).await?;
-            hydrate_pending_interactions(client, *session_id, &mut view, interaction_controllers)
-                .await?;
-        }
-
-        if !send_watched_snapshot(context, &mut attached, &view).await? {
-            return Ok(());
-        }
-    }
-}
-
-#[cfg(any(test, feature = "renderer-html-actix"))]
-#[cfg(feature = "renderer-html-actix")]
-fn live_update_fragment(
-    snapshot: &SessionViewSnapshot,
-    sessions: &[SessionSummary],
-    context: &impl bcode_hyperchad_ui::context::PresentationContext,
-) -> Option<hyperchad::renderer::transformer::Container> {
-    let mut containers = bcode_hyperchad_ui::pages::home::home_content(snapshot, sessions, context);
-    (containers.len() == 1).then(|| containers.remove(0))
-}
-
-#[cfg(all(test, feature = "renderer-html-actix"))]
-fn live_update_view(
-    snapshot: &SessionViewSnapshot,
-    sessions: &[SessionSummary],
-    context: &impl bcode_hyperchad_ui::context::PresentationContext,
-) -> Option<hyperchad::renderer::View> {
-    live_update_fragment(snapshot, sessions, context).map(|fragment| {
-        hyperchad::renderer::View::builder()
-            .with_fragment(fragment)
-            .build()
-    })
 }
 
 /// Configure scoped live snapshot rendering through a `HyperChad` renderer.
@@ -3655,46 +3204,11 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&updates));
     let renderer = renderer.clone();
-    let application = state.clone();
-    let access_token = Arc::clone(&state.access_token);
+    let context = state.presentation_context(true);
     tokio::spawn(async move {
         loop {
             let update = updates.next().await;
-            if let Some(patch) = &update.patch {
-                tracing::trace!(
-                    base_revision = patch.base_revision,
-                    revision = patch.revision,
-                    transcript_operations = patch.transcript.len(),
-                    reset = patch.reset.is_some(),
-                    "rendering scoped HyperChad session-view patch"
-                );
-            }
-            let context = html_actix::HtmlActixPresentationContext::new(Arc::clone(&access_token));
-            let Some(mut fragment) =
-                live_update_fragment(&update.snapshot, &update.sessions, &context)
-            else {
-                tracing::error!("HyperChad live update produced no application fragment");
-                continue;
-            };
-            if let Some(session_id) = update.snapshot.session_id
-                && application
-                    .client
-                    .managed_session_binding(session_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some()
-            {
-                let mut page = application.managed_composer_page(vec![fragment], session_id);
-                fragment = page.remove(0);
-            }
-            if update.snapshot.execution_lifecycle.session_id.is_some() {
-                let mut page = HyperChadAppState::lifecycle_page(vec![fragment], &update.snapshot);
-                fragment = page.remove(0);
-            }
-            let view = hyperchad::renderer::View::builder()
-                .with_fragment(fragment)
-                .build();
+            let view = live_pages::live_update_view(&update, &context);
             if let Err(error) = renderer.render_scoped(update.scope.0, view).await {
                 tracing::error!("failed to render scoped HyperChad snapshot: {error}");
             }
@@ -3761,9 +3275,10 @@ mod tests {
         let mut snapshot = SessionViewSnapshot::empty();
         snapshot.execution_lifecycle = lifecycle;
         snapshot.execution_lifecycle.uncertain = true; // Same sticky fence published after page/status coverage loss.
-        let page = HyperChadAppState::lifecycle_page(
-            hyperchad::template::container! { div { } },
+        let page = bcode_hyperchad_ui::pages::home::live_regions(
             &snapshot,
+            &[],
+            &bcode_hyperchad_ui::context::StaticPresentationContext,
         );
         let mut visible = String::new();
         lifecycle_test_text(&page, &mut visible);
@@ -3824,7 +3339,8 @@ mod tests {
             .unwrap();
         let app = HyperChadAppState::new(BcodeClient::default_endpoint(), "test-token");
         app.retain_managed_composer(&retained).unwrap();
-        let page = app.managed_composer_page(Vec::new(), session_id);
+        let page =
+            app.with_native_composer(hyperchad::template::container! { div { } }, session_id);
 
         assert!(
             has_retained_field(&page),
@@ -3928,6 +3444,27 @@ mod tests {
         }
     }
 
+    fn update(
+        scope: &RenderSubscriptionScope,
+        revision: u64,
+        snapshot: SessionViewSnapshot,
+        ask_for_viewers: bool,
+    ) -> ScopedSnapshotUpdate {
+        ScopedSnapshotUpdate {
+            scope: scope.clone(),
+            session_id: snapshot.session_id.unwrap_or_default(),
+            requests_changed: true,
+            state: live_sessions::LiveState {
+                revision,
+                requests_revision: revision,
+                snapshot: Arc::new(snapshot),
+                sessions: Arc::from([]),
+                loaded: true,
+            },
+            ask_for_viewers,
+        }
+    }
+
     #[tokio::test]
     async fn latest_snapshot_updates_keep_newest_state_independently_per_scope() {
         let updates = LatestSnapshotUpdates::default();
@@ -3938,21 +3475,20 @@ mod tests {
             (scope_b.clone(), 4),
             (scope_a.clone(), 7),
         ] {
-            let mut snapshot = SessionViewSnapshot::empty();
-            snapshot.revision = revision;
-            updates.publish(ScopedSnapshotUpdate {
-                scope,
-                snapshot,
-                patch: None,
-                sessions: Vec::new(),
-            });
+            updates.publish(update(
+                &scope,
+                revision,
+                SessionViewSnapshot::empty(),
+                revision == 1,
+            ));
         }
         let first = updates.next().await;
         let second = updates.next().await;
         assert_eq!(first.scope, scope_a);
-        assert_eq!(first.snapshot.revision, 7);
+        assert_eq!(first.state.revision, 7);
+        assert!(first.ask_for_viewers, "a replaced question is still asked");
         assert_eq!(second.scope, scope_b);
-        assert_eq!(second.snapshot.revision, 4);
+        assert_eq!(second.state.revision, 4);
     }
 
     #[tokio::test]
@@ -3960,17 +3496,15 @@ mod tests {
         let updates = LatestSnapshotUpdates::default();
         let scope = RenderSubscriptionScope("scope".to_owned());
         for revision in 1..=3 {
-            let mut snapshot = SessionViewSnapshot::empty();
-            snapshot.revision = revision;
-            updates.publish(ScopedSnapshotUpdate {
-                scope: scope.clone(),
-                snapshot,
-                patch: None,
-                sessions: Vec::new(),
-            });
+            updates.publish(update(
+                &scope,
+                revision,
+                SessionViewSnapshot::empty(),
+                revision == 1,
+            ));
         }
         let received = updates.next().await;
-        assert_eq!(received.snapshot.revision, 3);
+        assert_eq!(received.state.revision, 3);
         assert!(
             updates
                 .by_scope
@@ -5328,7 +4862,7 @@ mod tests {
 
     #[cfg(feature = "renderer-html-actix")]
     #[test]
-    fn html_actix_launch_url_preserves_guard_and_exact_session_scope() {
+    fn html_actix_launch_url_opens_the_exact_guarded_session() {
         let address = "127.0.0.1:4321".parse().expect("socket address");
         let session_id = SessionId::new();
 
@@ -5339,7 +4873,7 @@ mod tests {
         assert_eq!(
             build_launch_url(address, "secret-token", Some(session_id)),
             format!(
-                "http://127.0.0.1:4321/?token=secret-token&hyperchad-event-scope=secret-token:{session_id}"
+                "http://127.0.0.1:4321/session/{session_id}?token=secret-token&hyperchad-event-scope=secret-token:{session_id}"
             )
         );
     }
@@ -5709,26 +5243,44 @@ mod tests {
 
     #[cfg(feature = "renderer-html-actix")]
     #[test]
-    fn live_updates_target_stable_application_content_fragment() {
+    fn live_updates_replace_regions_of_the_page_but_never_the_composer() {
+        use hyperchad::renderer::transformer::models::Selector;
+
         let context =
             html_actix::HtmlActixPresentationContext::new(Arc::<str>::from("fragment-token"));
-        let fragment = live_update_fragment(&SessionViewSnapshot::empty(), &[], &context)
-            .expect("application fragment");
-        assert_eq!(
-            fragment.str_id.as_deref(),
-            Some("bcode-application-content")
+        let session_id = SessionId::new();
+        let mut snapshot = SessionViewSnapshot::empty();
+        snapshot.session_id = Some(session_id);
+        snapshot.composer.draft = "draft of another page".to_owned();
+        let page = format!(
+            "{:?}",
+            bcode_hyperchad_ui::pages::home::home(&snapshot, &[], &context)
         );
-        assert!(format!("{fragment:?}").contains("composer-region"));
+        assert!(page.contains("draft of another page"));
 
-        let view = live_update_view(&SessionViewSnapshot::empty(), &[], &context)
-            .expect("application fragment view");
+        let scope = RenderSubscriptionScope("scope".to_owned());
+        let view = live_pages::live_update_view(&update(&scope, 1, snapshot, true), &context);
         assert!(view.primary.is_none());
-        assert_eq!(view.fragments.len(), 1);
-        assert!(matches!(
-            &view.fragments[0].selector,
-            hyperchad::renderer::transformer::models::Selector::Id(id)
-                if id == "bcode-application-content"
-        ));
+        for fragment in &view.fragments {
+            let Selector::Id(id) = &fragment.selector else {
+                panic!("a region is found by its identity: {:?}", fragment.selector);
+            };
+            assert_eq!(fragment.container.str_id.as_ref(), Some(id));
+            assert!(
+                page.contains(&format!("{id:?}")),
+                "the page has region {id}"
+            );
+            let region = format!("{:?}", fragment.container);
+            assert!(!region.contains("composer-message"), "{id}");
+            assert!(!region.contains("draft of another page"), "{id}");
+        }
+        let liveness = PageRegion::Liveness.id(Some(session_id));
+        assert!(
+            view.fragments
+                .iter()
+                .any(|fragment| matches!(&fragment.selector, Selector::Id(id) if *id == liveness)),
+            "pages are asked whether they are open"
+        );
     }
 
     #[cfg(feature = "renderer-html-actix")]
@@ -5765,12 +5317,11 @@ mod tests {
 
         let context = html_actix::HtmlActixPresentationContext::new(Arc::from("measure-token"));
         let started = std::time::Instant::now();
-        let initial_fragment = live_update_fragment(&snapshot, &[], &context)
-            .expect("representative application fragment");
+        let page = bcode_hyperchad_ui::pages::home::home(&snapshot, &[], &context);
         let build_elapsed = started.elapsed();
         let started = std::time::Instant::now();
         let html = hyperchad::renderer_html::html::container_to_html(
-            &initial_fragment,
+            &page[0],
             &hyperchad::renderer_html::DefaultHtmlTagRenderer::default(),
         )
         .expect("representative HTML");
@@ -5794,19 +5345,15 @@ mod tests {
                     "representative bounded content ".repeat(20)
                 )),
             };
-            let fragment =
-                live_update_fragment(&snapshot, &[], &context).expect("live application fragment");
-            assert_eq!(
-                fragment.str_id.as_deref(),
-                Some("bcode-application-content")
-            );
-            let update_html = hyperchad::renderer_html::html::container_to_html(
-                &fragment,
-                &hyperchad::renderer_html::DefaultHtmlTagRenderer::default(),
-            )
-            .expect("live update HTML");
-            assert!(!update_html.contains("id=\"bcode-web-shell\""));
-            transferred_bytes = transferred_bytes.saturating_add(update_html.len());
+            for region in bcode_hyperchad_ui::pages::home::live_regions(&snapshot, &[], &context) {
+                let update_html = hyperchad::renderer_html::html::container_to_html(
+                    &region,
+                    &hyperchad::renderer_html::DefaultHtmlTagRenderer::default(),
+                )
+                .expect("live update HTML");
+                assert!(!update_html.contains("id=\"bcode-web-shell\""));
+                transferred_bytes = transferred_bytes.saturating_add(update_html.len());
+            }
         }
         let live_elapsed = live_started.elapsed();
         let updates_per_second =

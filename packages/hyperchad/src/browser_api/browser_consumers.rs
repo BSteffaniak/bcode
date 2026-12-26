@@ -14,6 +14,9 @@ use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
 use super::live::LiveFeed;
 
+/// Pause before a consumer attaches to its session again.
+const WATCH_RECONNECT_DELAY: Duration = Duration::from_millis(250);
+
 const LEASE: Duration = Duration::from_secs(60);
 /// Concurrent live long-polls of one session (one per mounted tab of it).
 const MAX_SESSION_LIVE_WAITERS: usize = 4;
@@ -239,7 +242,7 @@ async fn drain(
             }
         }
         status.send_replace(false);
-        tokio::time::sleep(crate::WATCH_RECONNECT_DELAY).await;
+        tokio::time::sleep(WATCH_RECONNECT_DELAY).await;
     }
 }
 

@@ -1,0 +1,435 @@
+//! Answers to an open page, which replace regions of it and leave the composer alone.
+
+use std::sync::Arc;
+
+use bcode_client::ClientError;
+use bcode_hyperchad_ui::context::HistoryPosition;
+use bcode_hyperchad_ui::pages::home::{
+    self, PageRegion, action_notice, history_window, live_regions, liveness_region, status_regions,
+};
+use bcode_session_models::{ProjectionWindowAnchor, ProjectionWindowDirection, SessionId};
+use bcode_session_view_models::{SessionViewNotice, SessionViewNoticeLevel, SessionViewSnapshot};
+use hyperchad::renderer::transformer::models::Selector;
+use hyperchad::renderer::{Content, ReplaceContainer, View};
+use hyperchad::router::{RoutePath, RouteRequest, Router};
+use hyperchad::template::Containers;
+
+use crate::live_sessions::{self, LiveSession, LiveState, WatchContext};
+use crate::{
+    HistoryWindowDirection, HistoryWindowForm, HyperChadAppState, ScopedSnapshotUpdate,
+    attach_hyperchad_projection_window_with_request, client_error_message, error_page,
+    hyperchad_projection_window_request_for_anchor, parse_session_id,
+    session_view_from_attached_history,
+};
+
+/// Seconds between the requests of a page that also receives updates as they happen.
+const STREAMING_PAGE_INTERVAL: u32 = 5;
+
+/// Seconds until a page asks when that is how it learns of changes, or when it may have missed one.
+const ASKING_PAGE_INTERVAL: u32 = 1;
+
+/// Seconds between the requests that refresh a history window.
+const HISTORY_INTERVAL: u32 = 5;
+
+/// Replace the regions of an open page that `regions` are named after.
+fn replace_regions(regions: Containers) -> View {
+    View::builder().with_fragments(regions).build()
+}
+
+/// The regions of a page that show `state`.
+///
+/// People also type answers to requests, so those are left alone unless `requests_changed`.
+fn state_regions(
+    state: &LiveState,
+    requests_changed: bool,
+    context: &impl bcode_hyperchad_ui::context::PresentationContext,
+) -> Containers {
+    if state.loaded {
+        let mut regions = live_regions(&state.snapshot, &state.sessions, context);
+        if !requests_changed {
+            let requests = PageRegion::Requests.id(state.snapshot.session_id);
+            regions.retain(|region| region.str_id.as_ref() != Some(&requests));
+        }
+        regions
+    } else {
+        status_regions(&state.snapshot)
+    }
+}
+
+/// The view that brings every open page of a session up to date.
+#[cfg_attr(not(feature = "renderer-html-actix"), allow(dead_code))]
+pub fn live_update_view(
+    update: &ScopedSnapshotUpdate,
+    context: &impl bcode_hyperchad_ui::context::PresentationContext,
+) -> View {
+    let mut regions = state_regions(&update.state, update.requests_changed, context);
+    if update.ask_for_viewers {
+        regions.extend(liveness_region(
+            update.session_id,
+            update.state.revision,
+            0,
+            context,
+        ));
+    }
+    replace_regions(regions)
+}
+
+/// Replace the whole page, as opening another session does.
+fn replace_page(page: Containers) -> View {
+    replace_regions(page)
+}
+
+/// Add the routes that open pages ask on their own.
+pub fn with_routes(router: Router, state: &HyperChadAppState) -> Router {
+    let liveness_state = state.clone();
+    let history_state = state.clone();
+    router
+        .with_route(
+            RoutePath::LiteralPrefix("/live/session/".to_owned()),
+            move |request| {
+                let state = liveness_state.clone();
+                async move { state.handle_page_liveness(&request) }
+            },
+        )
+        .with_route(
+            RoutePath::LiteralPrefix("/live/history/".to_owned()),
+            move |request| {
+                let state = history_state.clone();
+                async move { Box::pin(state.handle_history_refresh(request)).await }
+            },
+        )
+}
+
+impl HyperChadAppState {
+    /// Note that a page shows `session_id`, which keeps it watched.
+    pub(crate) fn keep_live(&self, session_id: SessionId) -> Arc<LiveSession> {
+        live_sessions::keep_live(
+            || WatchContext {
+                client: self.client.clone(),
+                sessions: Arc::clone(&self.live_sessions),
+                renderer_tx: Arc::clone(&self.renderer_tx),
+                interaction_controllers: Arc::clone(&self.interaction_controllers),
+                reasoning_presentation_policy: self.reasoning_presentation_policy,
+                streaming_presentation_policy: self.streaming_presentation_policy,
+            },
+            &self.live_sessions,
+            session_id,
+            || self.render_scope(session_id),
+        )
+    }
+
+    /// The number of sessions that are watched because a page shows them.
+    #[must_use]
+    pub fn watched_session_count(&self) -> usize {
+        self.live_sessions.len()
+    }
+
+    /// Answer a page that is still open, with what changed since the revision it names.
+    pub(crate) fn handle_page_liveness(&self, request: &RouteRequest) -> Content {
+        if !self.authorizes(request) {
+            return Self::unauthorized_action();
+        }
+        let Some(session_id) = request
+            .path
+            .strip_prefix("/live/session/")
+            .and_then(parse_session_id)
+        else {
+            return Self::failed_action("invalid session path");
+        };
+        let seen = seen_revision(request);
+        let streaming = request
+            .query
+            .get("streaming")
+            .is_none_or(|value| value != "false");
+        let context = self.presentation_context(streaming);
+        let state = self.keep_live(session_id).state();
+        let interval = if streaming && state.loaded {
+            STREAMING_PAGE_INTERVAL
+        } else {
+            ASKING_PAGE_INTERVAL
+        };
+        let mut regions = if state.revision == 0 || state.revision == seen {
+            Vec::new()
+        } else {
+            state_regions(&state, state.requests_revision > seen, &context)
+        };
+        // Nothing was seen of a watch that has not loaded anything yet.
+        let seen = if state.revision == 0 {
+            seen
+        } else {
+            state.revision
+        };
+        regions.extend(liveness_region(session_id, seen, interval, &context));
+        replace_regions(regions).into()
+    }
+
+    /// Show an older or newer part of the transcript in the page that asked for it.
+    pub(crate) async fn handle_history_window(&self, request: RouteRequest) -> Content {
+        if !self.authorizes(&request) {
+            return Self::unauthorized_action();
+        }
+        let Ok(form) = request.parse_form::<HistoryWindowForm>() else {
+            return Self::unreadable_form();
+        };
+        let Some(session_id) = parse_session_id(&form.session_id) else {
+            return Self::failed_action("invalid session id");
+        };
+        let position = HistoryPosition {
+            older: matches!(form.direction, HistoryWindowDirection::Older),
+            anchor_sequence: form.anchor_sequence,
+        };
+        let seen = self.keep_live(session_id).state().revision;
+        match self
+            .history_window(session_id, position, seen, HISTORY_INTERVAL)
+            .await
+        {
+            Ok(mut window) if window.len() == 1 => View::builder()
+                .with_primary(window.remove(0))
+                .with_fragments(action_notice(None))
+                .build()
+                .into(),
+            Ok(_) => Self::failed_action("history is unavailable"),
+            Err(error) => Self::failed_action(&client_error_message(&error)),
+        }
+    }
+
+    /// Bring the history window of one page up to date, if the session changed.
+    pub(crate) async fn handle_history_refresh(&self, request: RouteRequest) -> Content {
+        if !self.authorizes(&request) {
+            return Self::unauthorized_action();
+        }
+        let (Some(session_id), Some(anchor_sequence)) = (
+            request
+                .path
+                .strip_prefix("/live/history/")
+                .and_then(parse_session_id),
+            request
+                .query
+                .get("anchor_sequence")
+                .and_then(|value| value.parse().ok()),
+        ) else {
+            return Self::failed_action("invalid history request");
+        };
+        let position = HistoryPosition {
+            older: request
+                .query
+                .get("direction")
+                .is_none_or(|direction| direction != "newer"),
+            anchor_sequence,
+        };
+        let seen = seen_revision(&request);
+        let state = self.keep_live(session_id).state();
+        let connected = state.loaded
+            && state.snapshot.connection_status
+                == bcode_session_view_models::SessionConnectionViewStatus::Attached;
+        if connected && state.revision != seen {
+            match self
+                .history_window(session_id, position, state.revision, HISTORY_INTERVAL)
+                .await
+            {
+                Ok(window) => {
+                    // The window that the page shows becomes the newest part of the transcript
+                    // when nothing follows it any more, and then has another identity.
+                    let selector = Selector::Id(PageRegion::TranscriptWindow.id(Some(session_id)));
+                    return View::builder()
+                        .with_fragments(window.into_iter().map(|container| ReplaceContainer {
+                            selector: selector.clone(),
+                            container,
+                        }))
+                        .build()
+                        .into();
+                }
+                Err(error) => {
+                    tracing::debug!("could not refresh a history window of {session_id}: {error}");
+                }
+            }
+        }
+        home::history_refresh(
+            session_id,
+            position,
+            seen,
+            HISTORY_INTERVAL,
+            &self.presentation_context(true),
+        )
+        .into()
+    }
+
+    async fn history_window(
+        &self,
+        session_id: SessionId,
+        position: HistoryPosition,
+        seen_revision: u64,
+        delay_seconds: u32,
+    ) -> Result<Containers, ClientError> {
+        let (anchor, direction) = if position.older {
+            (
+                ProjectionWindowAnchor::BeforeSequence(position.anchor_sequence),
+                ProjectionWindowDirection::Backward,
+            )
+        } else {
+            (
+                ProjectionWindowAnchor::AfterSequence(position.anchor_sequence),
+                ProjectionWindowDirection::Forward,
+            )
+        };
+        let mut connection = self.client.connect("bcode-hyperchad-history").await?;
+        let attached = attach_hyperchad_projection_window_with_request(
+            &mut connection,
+            session_id,
+            hyperchad_projection_window_request_for_anchor(anchor, direction),
+        )
+        .await?;
+        let snapshot = session_view_from_attached_history(
+            &self.client,
+            attached,
+            &self.interaction_controllers,
+            self.reasoning_presentation_policy,
+        )
+        .await?;
+        Ok(history_window(
+            &snapshot,
+            position,
+            seen_revision,
+            delay_seconds,
+            &self.presentation_context(true),
+        ))
+    }
+
+    /// Tell the page that asked why its action failed. Everything else in it stays.
+    pub(crate) fn failed_action(message: &str) -> Content {
+        replace_regions(action_notice(Some(message))).into()
+    }
+
+    pub(crate) fn unreadable_form() -> Content {
+        Self::failed_action(
+            "The submitted form could not be read. Review the fields and try again.",
+        )
+    }
+
+    pub(crate) fn unauthorized_action() -> Content {
+        Self::failed_action("missing or invalid HyperChad application access capability")
+    }
+
+    /// Tell the page why its action failed, and have it look at the session again.
+    pub(crate) fn failed_session_action(
+        &self,
+        session_id: Option<SessionId>,
+        message: &str,
+    ) -> Content {
+        let mut regions = action_notice(Some(message));
+        if let Some(session_id) = session_id {
+            regions.extend(self.look_again(session_id));
+        }
+        replace_regions(regions).into()
+    }
+
+    /// Show the outcome of an action together with the session, and `changed` regions with it.
+    pub(crate) async fn completed_action(
+        &self,
+        session_id: SessionId,
+        status: &str,
+        changed: Containers,
+    ) -> Content {
+        self.completed_action_with(session_id, status, changed, |_| {})
+            .await
+    }
+
+    /// Like [`Self::completed_action`], after `adjust` changed what is shown of the session.
+    pub(crate) async fn completed_action_with(
+        &self,
+        session_id: SessionId,
+        status: &str,
+        changed: Containers,
+        adjust: impl FnOnce(&mut SessionViewSnapshot) + Send,
+    ) -> Content {
+        let again = self.look_again(session_id);
+        let mut regions = match self.load_session_page(session_id).await {
+            Ok((mut snapshot, sessions)) => {
+                snapshot.notice = (!status.is_empty()).then(|| SessionViewNotice {
+                    level: if status.contains("pending") {
+                        SessionViewNoticeLevel::Warning
+                    } else {
+                        SessionViewNoticeLevel::Info
+                    },
+                    message: status.to_owned(),
+                });
+                adjust(&mut snapshot);
+                let mut regions =
+                    live_regions(&snapshot, &sessions, &self.presentation_context(true));
+                regions.extend(action_notice(None));
+                regions
+            }
+            // The action itself succeeded, so `changed` still holds.
+            Err(error) => {
+                action_notice(Some(&format!("{status}. {}", client_error_message(&error))))
+            }
+        };
+        regions.extend(changed);
+        regions.extend(again);
+        replace_regions(regions).into()
+    }
+
+    /// Say that a draft was saved. Nothing else in the page is new.
+    pub(crate) async fn saved_draft(&self, session_id: SessionId) -> Content {
+        let mut regions = action_notice(None);
+        if let Ok((mut snapshot, _)) = self.load_session_page(session_id).await {
+            snapshot.notice = Some(SessionViewNotice {
+                level: SessionViewNoticeLevel::Info,
+                message: "draft saved".to_owned(),
+            });
+            regions.extend(status_regions(&snapshot));
+        }
+        replace_regions(regions).into()
+    }
+
+    /// Open `session_id` in a page that showed no session.
+    pub(crate) async fn open_in_page(&self, session_id: SessionId, status: &str) -> Content {
+        // The URL of that page names no event scope, so it does not receive updates.
+        let context = self.presentation_context(false);
+        self.keep_live(session_id);
+        match self.load_session_page(session_id).await {
+            Ok((mut snapshot, sessions)) => {
+                snapshot.composer.draft.clear();
+                snapshot.notice = Some(SessionViewNotice {
+                    level: SessionViewNoticeLevel::Info,
+                    message: status.to_owned(),
+                });
+                replace_page(home::home(&snapshot, &sessions, &context)).into()
+            }
+            Err(error) => {
+                let mut page = error_page(&client_error_message(&error));
+                if let Some(shell) = page.first_mut() {
+                    shell.children.extend(liveness_region(
+                        session_id,
+                        0,
+                        ASKING_PAGE_INTERVAL,
+                        &context,
+                    ));
+                }
+                replace_page(page).into()
+            }
+        }
+    }
+
+    /// Have the watch load the session again, and the page ask for the result.
+    ///
+    /// The answer to an action can overtake or be overtaken by an update. Asking once more
+    /// afterwards settles on the newer one.
+    fn look_again(&self, session_id: SessionId) -> Containers {
+        self.keep_live(session_id).refresh();
+        liveness_region(
+            session_id,
+            0,
+            ASKING_PAGE_INTERVAL,
+            &self.presentation_context(true),
+        )
+    }
+}
+
+fn seen_revision(request: &RouteRequest) -> u64 {
+    request
+        .query
+        .get("seen")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_default()
+}
