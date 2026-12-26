@@ -19,6 +19,8 @@ pub enum CountsMode {
 }
 
 /// Lines changed in working tree files, by path. Untracked files count as unstaged.
+///
+/// At most 2000 untracked files are counted, each of at most 4 MiB; the rest have no entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LineCounts {

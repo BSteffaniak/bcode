@@ -34,7 +34,8 @@ pub struct EngineConfig {
     pub counts: CountsMode,
     /// Also keep the line totals of the repository's other worktrees.
     pub other_worktrees: bool,
-    /// Most other worktrees kept.
+    /// Most other worktrees kept. The largest among all clients applies, and worktrees that
+    /// clients show do not count toward it.
     pub max_other_worktrees: usize,
     /// How full scans run.
     pub scanner: ScannerKind,
@@ -75,6 +76,9 @@ pub struct WorktreeSnapshot {
 }
 
 /// Lines changed in another worktree.
+///
+/// At most 500 untracked files of at most 1 MiB each are counted, or as many as in
+/// [`LineCounts`] while a client shows the worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeTotal {
     /// Staged, unstaged and untracked changes together.
@@ -94,7 +98,8 @@ pub struct LiveUpdate {
     /// Refs, stashes, tags, configuration, operations in progress or the worktree list
     /// changed; reload what shows them.
     pub metadata: bool,
-    /// Files changed in the client's own worktree.
+    /// Change events named files in the client's own worktree; lost events and
+    /// [`Request::Full`] do not set this.
     pub files: bool,
     /// Failures, as messages.
     pub errors: Vec<String>,
@@ -315,7 +320,8 @@ impl Engine {
     }
 
     /// Keep what `interests` ask for (all clients' interests together). Worktrees newly
-    /// kept, or counted differently, are scanned in the next round.
+    /// kept, or counted differently, are scanned in the next round. Their `scanner` is
+    /// ignored; see [`Self::set_scanner`].
     pub fn set_interests(&mut self, interests: Vec<Interest>) {
         self.interests = interests;
         self.unsynced = true;
@@ -333,7 +339,8 @@ impl Engine {
     }
 
     /// Status and counts of the worktree at `root`, counted as `counts`; `None` until
-    /// scanned.
+    /// scanned. The counts are [`LineCounts::Off`] when interests do not have the worktree
+    /// counted that way.
     #[must_use]
     pub fn snapshot(&self, root: &Path, counts: CountsMode) -> Option<WorktreeSnapshot> {
         let worktree = self
@@ -348,7 +355,7 @@ impl Engine {
     }
 
     /// Totals of every scanned worktree: the path git lists it under, its root, its `HEAD`
-    /// and its total.
+    /// and its total (zero when its lines are not counted).
     pub fn totals(&self) -> impl Iterator<Item = (&Path, &Path, WorktreeTotalAt)> {
         self.worktrees
             .iter()

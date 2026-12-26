@@ -19,7 +19,7 @@ pub struct Subscriber {
 }
 
 impl Subscriber {
-    /// A client whose own worktree has `root`, wanting `config`.
+    /// A client whose own worktree has `root` (see [`Engine::root_of`]), wanting `config`.
     #[must_use]
     pub const fn new(root: PathBuf, config: EngineConfig) -> Self {
         Self {
@@ -37,7 +37,8 @@ impl Subscriber {
         self.config
     }
 
-    /// Want `config` from now on.
+    /// Want `config` from now on. The engine learns of it only through
+    /// [`Engine::set_interests`].
     pub const fn set_config(&mut self, config: EngineConfig) {
         self.config = config;
     }
