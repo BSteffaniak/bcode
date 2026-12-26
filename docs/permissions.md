@@ -89,6 +89,13 @@ write = { "**" = "deny" }
 edit  = { "**" = "deny" }
 ```
 
+### When changed rules apply
+
+Rules are read when a tool call or a native agent asks. A request that waits already keeps waiting
+after the rules change, even if they would now allow or deny it: it was put to you, and you answer
+it. The next request follows the new rules. This is the same for Bcode's own sessions and for
+managed external sessions.
+
 ## Categories
 
 * `command` — legacy Pi/OpenCode-style text globs matched against each shell command subject.
