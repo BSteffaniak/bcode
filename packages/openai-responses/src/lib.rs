@@ -124,6 +124,12 @@ where
 pub struct ResponsesRequestCapabilities {
     /// Endpoint accepts `previous_response_id` for server-side conversation reuse.
     pub supports_previous_response_id: bool,
+    /// Endpoint accepts `instructions` together with `previous_response_id`.
+    ///
+    /// The instructions of a previous response are not carried over, so a continued request sends
+    /// its own. When `false`, a request whose instructions differ from those the conversation
+    /// began with sends the full history instead of `previous_response_id`.
+    pub accepts_instructions_with_previous_response_id: bool,
     /// Endpoint accepts a `parallel_tool_calls` directive.
     pub supports_parallel_tool_calls: bool,
     /// Endpoint accepts a `prompt_cache_key` partition key.
@@ -156,6 +162,7 @@ impl ResponsesRequestCapabilities {
     pub const fn public_responses_api() -> Self {
         Self {
             supports_previous_response_id: true,
+            accepts_instructions_with_previous_response_id: true,
             supports_parallel_tool_calls: true,
             supports_prompt_cache_key: false,
             supports_max_output_tokens: true,

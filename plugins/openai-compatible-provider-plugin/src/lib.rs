@@ -2078,6 +2078,7 @@ impl OpenAiCompatibleDialect {
         let codex = self.uses_codex_request_shape();
         ResponsesRequestCapabilities {
             supports_previous_response_id: self.supports_previous_response_id(),
+            accepts_instructions_with_previous_response_id: self.supports_previous_response_id(),
             supports_parallel_tool_calls: self.supports_parallel_tool_policy(),
             // Codex partitions the prompt cache by session id; other deployments do not send a key.
             supports_prompt_cache_key: codex,
@@ -2099,6 +2100,16 @@ impl OpenAiCompatibleDialect {
             Self::ChatGptCodex => "chatgpt_codex",
         }
     }
+}
+
+/// The request shape the endpoint of `settings` accepts.
+fn responses_request_capabilities(settings: &Settings) -> ResponsesRequestCapabilities {
+    let mut capabilities = settings.dialect.responses_request_capabilities();
+    // xAI speaks the public dialect but refuses `instructions` next to `previous_response_id`.
+    if catalog_provider_id(settings) == Some("xai") {
+        capabilities.accepts_instructions_with_previous_response_id = false;
+    }
+    capabilities
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4375,7 +4386,7 @@ async fn verify_model_inner(
         }
         (AuthSettings::Missing, _) => unreachable!("missing auth handled above"),
     };
-    verify_stream_completion(response, &turn_request, settings.dialect).await?;
+    verify_stream_completion(response, &turn_request, &settings).await?;
     Ok(bcode_model::VerifyModelResponse {
         status: bcode_model::VerifyModelStatus::Working,
         latency_ms: u64::try_from(start.elapsed().as_millis()).ok(),
@@ -4387,14 +4398,14 @@ async fn verify_model_inner(
 async fn verify_stream_completion(
     response: reqwest::Response,
     request: &ModelTurnRequest,
-    dialect: OpenAiCompatibleDialect,
+    settings: &Settings,
 ) -> Result<(), ProviderError> {
     let turn = TurnState::default();
-    let outcome = match dialect {
+    let outcome = match settings.dialect {
         OpenAiCompatibleDialect::ChatCompletions => {
             read_stream_events(response, &turn, request).await?
         }
-        dialect => read_responses_stream_events(response, &turn, request, dialect).await?,
+        _ => read_responses_stream_events(response, &turn, request, settings).await?,
     };
     // The probe allows only a few output tokens, so reaching that limit is an expected answer.
     if !matches!(
@@ -4856,7 +4867,7 @@ async fn stream_chat_completion_attempt(
             let response =
                 send_responses_request(&client, &settings, api_key, request, &model_id, Some(turn))
                     .await?;
-            read_responses_stream_events(response, turn, request, settings.dialect).await
+            read_responses_stream_events(response, turn, request, &settings).await
         }
         (AuthSettings::ChatGpt { access_token, .. }, OpenAiCompatibleDialect::ChatGptCodex) => {
             let response = send_responses_request(
@@ -4868,7 +4879,7 @@ async fn stream_chat_completion_attempt(
                 Some(turn),
             )
             .await?;
-            read_responses_stream_events(response, turn, request, settings.dialect).await
+            read_responses_stream_events(response, turn, request, &settings).await
         }
         (AuthSettings::ChatGpt { .. }, _) => Err(provider_error(
             "invalid_dialect_for_auth",
@@ -5445,8 +5456,9 @@ async fn read_responses_stream_events(
     mut response: reqwest::Response,
     turn: &TurnState,
     request: &ModelTurnRequest,
-    dialect: OpenAiCompatibleDialect,
+    settings: &Settings,
 ) -> Result<StreamOutcome, ProviderError> {
+    let dialect = settings.dialect;
     let mut lines = StreamLineDecoder::default();
     let name_map = projected_tool_name_map(request, dialect)?;
     let mut tool_calls = BTreeMap::new();
@@ -5464,10 +5476,8 @@ async fn read_responses_stream_events(
         name_map: &name_map,
         suppress_provider_reuse_state,
         previous_provider_state: OpenAiProviderState::from_request(request),
-        uses_previous_response: request
-            .conversation_reuse
-            .previous_provider_response_id
-            .is_some(),
+        uses_previous_response: responses_previous_response_id(settings, request).is_some(),
+        instructions_digest: responses_continuation_digest(settings, request),
         saw_assistant_text: std::cell::Cell::new(false),
         saw_refusal: std::cell::Cell::new(false),
         completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
@@ -5519,6 +5529,9 @@ struct ResponsesStreamProcessor<'a> {
     /// Replayable reasoning state the request carried, advanced when the response completes.
     previous_provider_state: OpenAiProviderState,
     uses_previous_response: bool,
+    /// Digest of the request's instructions, for an endpoint that can only continue the response
+    /// with the same ones. A continued request had them in common with the whole conversation.
+    instructions_digest: Option<String>,
     saw_assistant_text: std::cell::Cell<bool>,
     saw_refusal: std::cell::Cell<bool>,
     completed_compaction_items: std::cell::RefCell<BTreeSet<(u32, String)>>,
@@ -5749,44 +5762,12 @@ fn process_responses_stream_line(
             } else {
                 return Err(empty_provider_response_error(event_type));
             };
-            if processor.dialect.supports_previous_response_id()
-                && !processor.suppress_provider_reuse_state
-                && let Some(response_id) = event
-                    .get("response")
-                    .and_then(|response| response.get("id"))
-                    .and_then(serde_json::Value::as_str)
-            {
-                processor.sink.push(ProviderTurnEvent::ProviderMetadata {
-                    metadata: bcode_model::ProviderMetadata {
-                        key: "provider_response_id".to_string(),
-                        value: response_id.to_string(),
-                    },
-                });
-            }
-            if !processor.suppress_provider_reuse_state {
-                push_responses_provider_state(processor, reasoning_items, tool_calls);
-            }
+            push_responses_reuse_state(processor, &event, reasoning_items, tool_calls);
             return Ok(outcome);
         }
         "response.incomplete" => {
             if responses_incomplete_reason(&event) == "max_output_tokens" {
-                if processor.dialect.supports_previous_response_id()
-                    && !processor.suppress_provider_reuse_state
-                    && let Some(response_id) = event
-                        .get("response")
-                        .and_then(|response| response.get("id"))
-                        .and_then(serde_json::Value::as_str)
-                {
-                    processor.sink.push(ProviderTurnEvent::ProviderMetadata {
-                        metadata: bcode_model::ProviderMetadata {
-                            key: "provider_response_id".to_string(),
-                            value: response_id.to_string(),
-                        },
-                    });
-                }
-                if !processor.suppress_provider_reuse_state {
-                    push_responses_provider_state(processor, reasoning_items, tool_calls);
-                }
+                push_responses_reuse_state(processor, &event, reasoning_items, tool_calls);
                 return Ok(StreamOutcome::MaxTokens);
             }
             if responses_incomplete_reason(&event) == "content_filter" {
@@ -5886,8 +5867,35 @@ fn responses_incomplete_error(event: &serde_json::Value) -> ProviderError {
     error
 }
 
+/// Report what a later request needs to continue the response that `event` ends.
+fn push_responses_reuse_state(
+    processor: &ResponsesStreamProcessor<'_>,
+    event: &serde_json::Value,
+    reasoning_items: &BTreeMap<u32, ReasoningItemAccumulator>,
+    tool_calls: &BTreeMap<u32, ToolCallAccumulator>,
+) {
+    if processor.suppress_provider_reuse_state {
+        return;
+    }
+    let response_id = event
+        .get("response")
+        .and_then(|response| response.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|_| processor.dialect.supports_previous_response_id());
+    if let Some(response_id) = response_id {
+        processor.sink.push(ProviderTurnEvent::ProviderMetadata {
+            metadata: bcode_model::ProviderMetadata {
+                key: "provider_response_id".to_string(),
+                value: response_id.to_string(),
+            },
+        });
+    }
+    push_responses_provider_state(processor, response_id, reasoning_items, tool_calls);
+}
+
 fn push_responses_provider_state(
     processor: &ResponsesStreamProcessor<'_>,
+    response_id: Option<&str>,
     reasoning_items: &BTreeMap<u32, ReasoningItemAccumulator>,
     tool_calls: &BTreeMap<u32, ToolCallAccumulator>,
 ) {
@@ -5907,6 +5915,13 @@ fn push_responses_provider_state(
         })
         .filter(|item| !item.id.is_empty() && !item.encrypted_content.is_empty())
         .collect::<Vec<_>>();
+    let instructions_origin =
+        response_id
+            .zip(processor.instructions_digest.as_ref())
+            .map(|(response_id, digest)| InstructionsOrigin {
+                response_id: response_id.to_string(),
+                instructions_digest: digest.clone(),
+            });
     let state = if processor
         .dialect
         .responses_request_capabilities()
@@ -5916,10 +5931,12 @@ fn push_responses_provider_state(
     } else {
         OpenAiProviderState {
             reasoning_items: response_items,
+            instructions_origin,
         }
     };
     // An empty state still replaces a previous one so superseded unanchored items stop replaying.
     if state.reasoning_items.is_empty()
+        && state.instructions_origin.is_none()
         && processor.previous_provider_state.reasoning_items.is_empty()
     {
         return;
@@ -6485,14 +6502,19 @@ fn build_responses_request_with_representation(
 > {
     validate_context_lineage(request)?;
     let previous_response_id = responses_previous_response_id(settings, request);
-    let capabilities = settings.dialect.responses_request_capabilities();
+    let capabilities = responses_request_capabilities(settings);
     let mut projection = responses_projection(
         request,
         responses_instruction_strategy(settings),
         capabilities.projects_reused_history && previous_response_id.is_some(),
         settings.dialect,
-        previous_response_id.as_deref(),
     );
+    if previous_response_id.is_some()
+        && !capabilities.accepts_instructions_with_previous_response_id
+    {
+        // The conversation began with the same instructions, see `responses_previous_response_id`.
+        projection.instructions = None;
+    }
     insert_provider_reasoning_state(&mut projection.input, settings.dialect, request);
     let typed_request = ResponsesRequest {
         model: model_id.to_string(),
@@ -6813,6 +6835,11 @@ const fn responses_store_enabled(settings: &Settings, request: &ModelTurnRequest
         && request.conversation_reuse.mode.is_enabled()
 }
 
+/// The stored response the request continues, if it can.
+///
+/// An endpoint that refuses `instructions` next to `previous_response_id` can only continue a
+/// conversation that began with the instructions of this request. Any other request sends the
+/// full history with its own instructions, which begins the conversation anew.
 fn responses_previous_response_id(
     settings: &Settings,
     request: &ModelTurnRequest,
@@ -6833,7 +6860,49 @@ fn responses_previous_response_id(
         .previous_provider_response_id
         .as_ref()
         .filter(|id| !id.trim().is_empty())
+        .filter(|id| {
+            responses_request_capabilities(settings).accepts_instructions_with_previous_response_id
+                || OpenAiProviderState::from_request(request).instructions_origin
+                    == Some(InstructionsOrigin {
+                        response_id: (*id).clone(),
+                        instructions_digest: responses_instructions_digest(
+                            settings.dialect,
+                            request,
+                        ),
+                    })
+        })
         .cloned()
+}
+
+/// The digest a later request compares its instructions with, where the endpoint makes it matter.
+fn responses_continuation_digest(
+    settings: &Settings,
+    request: &ModelTurnRequest,
+) -> Option<String> {
+    let capabilities = responses_request_capabilities(settings);
+    (capabilities.supports_previous_response_id
+        && !capabilities.accepts_instructions_with_previous_response_id)
+        .then(|| responses_instructions_digest(settings.dialect, request))
+}
+
+/// The top-level instructions of a request.
+fn responses_instructions(
+    dialect: OpenAiCompatibleDialect,
+    request: &ModelTurnRequest,
+) -> Option<String> {
+    if dialect == OpenAiCompatibleDialect::ChatGptCodex {
+        request.system_prompt.clone()
+    } else {
+        response_instruction_bundle(request.system_prompt.as_deref(), &request.messages)
+    }
+}
+
+fn responses_instructions_digest(
+    dialect: OpenAiCompatibleDialect,
+    request: &ModelTurnRequest,
+) -> String {
+    let instructions = responses_instructions(dialect, request).unwrap_or_default();
+    sha256_prefix(instructions.as_bytes(), 64)
 }
 
 fn responses_projection(
@@ -6841,23 +6910,13 @@ fn responses_projection(
     strategy: ResponsesInstructionStrategy,
     project_reused_history: bool,
     dialect: OpenAiCompatibleDialect,
-    previous_response_id: Option<&str>,
 ) -> ResponsesProjection {
-    let inline_instructions = dialect == OpenAiCompatibleDialect::ChatGptCodex;
-    let instruction_bundle = if inline_instructions {
-        request.system_prompt.clone()
-    } else {
-        response_instruction_bundle(request.system_prompt.as_deref(), &request.messages)
-    };
     let (input, context_representation) =
         responses_input_with_representation(request, project_reused_history, dialect);
-    // xAI (and public Responses API) forbid sending both `instructions` and `previous_response_id`.
-    // When reusing a prior response, the instructions are already attached to it.
-    let instructions = if previous_response_id.is_some() {
-        None
-    } else {
-        match strategy {
-            ResponsesInstructionStrategy::TopLevelInstructions => instruction_bundle,
+    // Continued requests send them too: a response does not pass its instructions on.
+    let instructions = match strategy {
+        ResponsesInstructionStrategy::TopLevelInstructions => {
+            responses_instructions(dialect, request)
         }
     };
     ResponsesProjection {
@@ -6871,6 +6930,16 @@ fn responses_projection(
 struct OpenAiProviderState {
     #[serde(default)]
     reasoning_items: Vec<OpenAiReasoningStateItem>,
+    /// Kept only for endpoints that refuse `instructions` next to `previous_response_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instructions_origin: Option<InstructionsOrigin>,
+}
+
+/// The instructions the stored conversation up to one response began with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct InstructionsOrigin {
+    response_id: String,
+    instructions_digest: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -6943,6 +7012,7 @@ impl OpenAiProviderState {
         retained.extend(response_items);
         Self {
             reasoning_items: retained,
+            instructions_origin: None,
         }
     }
 }
@@ -16137,7 +16207,6 @@ mod tests {
             ResponsesInstructionStrategy::TopLevelInstructions,
             false,
             OpenAiCompatibleDialect::ChatGptCodex,
-            None,
         );
         let instructions = projection.instructions.expect("instructions should exist");
         let encoded_items =
@@ -16239,6 +16308,7 @@ mod tests {
             suppress_provider_reuse_state: false,
             previous_provider_state: OpenAiProviderState::from_request(request),
             uses_previous_response: false,
+            instructions_digest: None,
             saw_assistant_text: std::cell::Cell::new(false),
             saw_refusal: std::cell::Cell::new(false),
             completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
@@ -16489,6 +16559,7 @@ mod tests {
     #[test]
     fn unanchored_reasoning_is_superseded_by_the_next_response() {
         let previous = OpenAiProviderState {
+            instructions_origin: None,
             reasoning_items: vec![
                 OpenAiReasoningStateItem {
                     id: "rs_final".into(),
@@ -16657,7 +16728,12 @@ mod tests {
             for grouped in [false, true] {
                 let mut messages = vec![text_message(MessageRole::User, "look")];
                 messages.extend(tool_round(ids, grouped));
+                messages.push(text_message(
+                    MessageRole::System,
+                    "Working directory: /work",
+                ));
                 let mut request = test_request(messages);
+                request.system_prompt = Some("Follow the rules".to_string());
                 attach_lineage(&mut request, &[(2, 0)]);
                 request.conversation_reuse = bcode_model::ConversationReuseHints {
                     mode: bcode_model::ConversationReuseMode::Auto,
@@ -16680,9 +16756,105 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(body["input"], serde_json::json!(expected));
+                // The stored response does not carry its instructions over.
+                assert_eq!(
+                    body["instructions"],
+                    "Follow the rules\n\nWorking directory: /work"
+                );
                 assert_eq!(receipt.unwrap().entries[0].disposition, D::Represented);
             }
         }
+    }
+
+    /// Stream one completed response to `request` and return the state it reports.
+    fn responses_provider_state(
+        settings: &Settings,
+        request: &ModelTurnRequest,
+        response_id: &str,
+    ) -> Option<serde_json::Value> {
+        let turn = TurnState::default();
+        let name_map = BTreeMap::new();
+        let mut processor = test_responses_stream_processor(&turn, &name_map);
+        processor.instructions_digest = responses_continuation_digest(settings, request);
+        processor.saw_assistant_text.set(true);
+        process_responses_stream_line(
+            &format!(
+                r#"data: {{"type":"response.completed","response":{{"id":"{response_id}"}}}}"#
+            ),
+            &processor,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &mut false,
+        )
+        .expect("completed response");
+        turn.drain().into_iter().find_map(|event| match event {
+            ProviderTurnEvent::ProviderMetadata { metadata }
+                if metadata.key == "provider_state" =>
+            {
+                Some(serde_json::from_str(&metadata.value).expect("provider state"))
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn instructions_restart_the_conversation_where_they_cannot_follow_a_response() {
+        let mut settings =
+            test_settings(test_api_key_auth(), OpenAiCompatibleDialect::ResponsesApi);
+        settings.base_url = "https://api.x.ai/v1".to_string();
+        let mut request = test_request(vec![text_message(MessageRole::User, "look")]);
+        request.system_prompt = Some("Follow the rules".to_string());
+        request.conversation_reuse.mode = bcode_model::ConversationReuseMode::Auto;
+        let body = build_responses_request(&settings, &request, "model").unwrap();
+        assert_eq!(body["instructions"], "Follow the rules");
+
+        // Equal instructions continue the response, which still has them, for any number of rounds.
+        for round in 1_u64..=2 {
+            let response_id = format!("resp_{round}");
+            let state = responses_provider_state(&settings, &request, &response_id);
+            assert!(state.is_some());
+            request
+                .messages
+                .extend(tool_round(&[&format!("call-{round}")], false));
+            request.conversation_reuse.previous_provider_response_id = Some(response_id.clone());
+            request.conversation_reuse.new_messages_start_index = Some(2 * round);
+            request.conversation_reuse.provider_state = state;
+            let body = build_responses_request(&settings, &request, "model").unwrap();
+            assert_eq!(body["previous_response_id"], response_id);
+            assert!(body.get("instructions").is_none());
+            assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        }
+
+        // Other instructions, or a response of unknown origin, need the whole history.
+        let mut changed = request.clone();
+        changed
+            .messages
+            .push(text_message(MessageRole::System, "Mode: read only"));
+        let mut unknown = request.clone();
+        unknown.conversation_reuse.previous_provider_response_id = Some("resp_other".to_string());
+        for (request, instructions) in [
+            (&changed, "Follow the rules\n\nMode: read only"),
+            (&unknown, "Follow the rules"),
+        ] {
+            let body = build_responses_request(&settings, request, "model").unwrap();
+            assert!(body.get("previous_response_id").is_none());
+            assert_eq!(body["instructions"], instructions);
+            assert_eq!(body["input"].as_array().unwrap().len(), 5);
+            let size = encode_request_body(&body).unwrap().len() as u64;
+            let projection = openai_request_projection(&settings, request, size, 5);
+            assert!(!projection.used_previous_response_id);
+            assert_eq!(projection.omitted_message_count, Some(0));
+        }
+
+        // The public API takes both and needs no record of the instructions.
+        settings.base_url = DEFAULT_BASE_URL.to_string();
+        assert_eq!(
+            responses_provider_state(&settings, &changed, "resp_3"),
+            None
+        );
+        let body = build_responses_request(&settings, &changed, "model").unwrap();
+        assert_eq!(body["previous_response_id"], "resp_2");
+        assert_eq!(body["instructions"], "Follow the rules\n\nMode: read only");
     }
 
     #[test]
@@ -17350,6 +17522,7 @@ mod tests {
             suppress_provider_reuse_state: false,
             previous_provider_state: OpenAiProviderState::default(),
             uses_previous_response: false,
+            instructions_digest: None,
             saw_assistant_text: std::cell::Cell::new(false),
             saw_refusal: std::cell::Cell::new(false),
             completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
@@ -17609,6 +17782,7 @@ mod tests {
             suppress_provider_reuse_state: false,
             previous_provider_state: OpenAiProviderState::default(),
             uses_previous_response: false,
+            instructions_digest: None,
             saw_assistant_text: std::cell::Cell::new(false),
             saw_refusal: std::cell::Cell::new(false),
             completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
@@ -17688,6 +17862,7 @@ mod tests {
             suppress_provider_reuse_state: false,
             previous_provider_state: OpenAiProviderState::default(),
             uses_previous_response: false,
+            instructions_digest: None,
             saw_assistant_text: std::cell::Cell::new(false),
             saw_refusal: std::cell::Cell::new(false),
             completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
