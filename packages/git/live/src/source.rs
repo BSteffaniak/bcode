@@ -939,7 +939,7 @@ impl Pruner {
 
     /// Watch `directory` and every directory beneath it that target `index` wants.
     ///
-    /// Every new watch starts in one change of the watcher's paths: notify's `FSEvents` backend
+    /// All new watches start in one change of the watcher's paths: notify's `FSEvents` backend
     /// restarts its stream for each change, and a restart per directory made watching even a
     /// fresh repository take seconds whenever the machine was busy.
     ///
@@ -949,8 +949,26 @@ impl Pruner {
     ///   be gone or unreadable: that is no error.
     fn add_tree(&mut self, index: usize, directory: &Path) -> Result<(), notify::Error> {
         self.counters.walks.fetch_add(1, Ordering::Relaxed);
+        let mut unwatched = self.unwatched(index, vec![directory.to_owned()], true);
+        while !unwatched.is_empty() {
+            let watched = self.add_watches(directory, unwatched)?;
+            // Nothing tells of a directory made after its parent was listed and before that
+            // was watched, so each new watch has its directory listed once more.
+            unwatched = self.unwatched(index, watched, false);
+        }
+        Ok(())
+    }
+
+    /// Directories target `index` wants that are not watched, among `directories` and all
+    /// beneath them. Without `everywhere`, watched directories beneath are not looked into.
+    fn unwatched(
+        &mut self,
+        index: usize,
+        directories: Vec<PathBuf>,
+        everywhere: bool,
+    ) -> Vec<PathBuf> {
         let mut unwatched = Vec::new();
-        let mut stack = vec![directory.to_owned()];
+        let mut stack = directories;
         while let Some(current) = stack.pop() {
             if !self.watched.contains(&current) {
                 unwatched.push(current.clone());
@@ -960,33 +978,47 @@ impl Pruner {
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
                 // Directories that belong to a deeper target are left to it.
-                if is_dir && self.target_of(&path) == Some(index) && self.wants(index, &path) {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && (everywhere || !self.watched.contains(&path))
+                    && self.target_of(&path) == Some(index)
+                    && self.wants(index, &path)
+                {
                     stack.push(path);
                 }
             }
         }
-        if unwatched.is_empty() {
-            return Ok(());
-        }
+        unwatched
+    }
+
+    /// Watch `directories`, found at and beneath `top`, all at once; those now watched.
+    ///
+    /// # Errors
+    /// * As for [`Self::add_tree`].
+    fn add_watches(
+        &mut self,
+        top: &Path,
+        directories: Vec<PathBuf>,
+    ) -> Result<Vec<PathBuf>, notify::Error> {
         let mut paths = self.watcher.paths_mut();
+        let mut added = Vec::new();
         let mut failed = None;
         let mut root = Ok(());
-        for current in unwatched {
+        for current in directories {
             let is_target = self
                 .targets
                 .iter()
                 .any(|(target, _)| target.path == current);
             match paths.add(&current, RecursiveMode::NonRecursive) {
                 Ok(()) => {
-                    self.watched.insert(current);
+                    self.watched.insert(current.clone());
+                    added.push(current);
                 }
                 // A directory gone again needs no watch. One that may not be read has nothing
                 // git could tell of either, and trying again would not change that; allowing
                 // it is a change seen from above.
                 Err(error) if !is_target && (is_denied(&error) || !current.is_dir()) => {}
-                Err(error) if current == directory => {
+                Err(error) if current == top => {
                     root = Err(error);
                     break;
                 }
@@ -1001,7 +1033,8 @@ impl Pruner {
         if let Some(error) = failed {
             self.degrade(&error);
         }
-        root.and(committed)
+        root.and(committed)?;
+        Ok(added)
     }
 
     fn native(&mut self, result: notify::Result<notify::Event>) {
@@ -1170,6 +1203,8 @@ mod tests {
         started: Vec<PathBuf>,
         /// Refused, as when the system's watch limit is reached.
         refused: BTreeSet<PathBuf>,
+        /// Directories made just before the watch of their parent starts.
+        appearing: BTreeSet<PathBuf>,
     }
 
     /// A watcher that, like notify's `FSEvents` backend, restarts its native stream on every
@@ -1183,6 +1218,11 @@ mod tests {
             let mut restarts = self.0.0.lock().unwrap();
             if restarts.refused.contains(path) {
                 return Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+            }
+            for directory in &restarts.appearing {
+                if directory.parent() == Some(path) {
+                    std::fs::create_dir(directory)?;
+                }
             }
             restarts.watched.insert(path.to_owned());
             restarts.started.push(path.to_owned());
@@ -1376,6 +1416,33 @@ mod tests {
         let count = |wanted: &SourceEvent| events.iter().filter(|event| *event == wanted).count();
         assert_eq!(count(&SourceEvent::Rescan(None)), 20);
         assert_eq!(count(&SourceEvent::Changed(vec![changed])), 20);
+    }
+
+    /// Nobody tells of a directory made after its parent was listed and before that was watched.
+    #[test]
+    fn directories_made_while_watches_start_are_watched() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let refs = root.join("refs");
+        std::fs::create_dir(&refs).unwrap();
+        let (made, inside) = (refs.join("made"), refs.join("made/inside"));
+        let restarts = Arc::new(Mutex::new(Restarts::default()));
+        restarts.lock().unwrap().appearing = BTreeSet::from([made.clone(), inside.clone()]);
+        let shared = restarts.clone();
+        let mut source = PrunedSource::start(Arc::new(|_| {}), move |_| {
+            Ok(Box::new(Restarting(shared)) as AnyWatcher)
+        })
+        .unwrap();
+        source
+            .watch(&WatchTarget {
+                path: root.clone(),
+                kind: WatchKind::GitDir,
+            })
+            .unwrap();
+        assert_eq!(
+            restarts.lock().unwrap().watched,
+            BTreeSet::from([root, refs, made, inside])
+        );
     }
 
     /// When the system lost events, directories came, went and were replaced without a word.
