@@ -1,6 +1,7 @@
 //! Optional `harness-terminal-auth/v1` preparation: a namespace-bound plan for the
-//! client to run `codex login` in its own terminal. Nothing is launched in the daemon, and a
-//! prepared plan is neither readiness nor permission; the host reinspects status afterwards.
+//! client to run `codex login` in its own terminal. The daemon launches at most a version
+//! probe, never the login. A prepared plan is neither readiness nor permission; the host
+//! reinspects status afterwards.
 use crate::config::Config;
 use crate::transport::CodexError;
 use crate::{AUTH_PROVIDER_ID, PLUGIN_ID};

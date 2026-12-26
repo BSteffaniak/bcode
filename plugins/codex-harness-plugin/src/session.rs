@@ -162,7 +162,7 @@ impl CodexSession {
 
     /// Open with optional model selection and host-supplied bridged tool advertisements.
     ///
-    /// Advertisements carry zero execution authority; bridged tool calls remain inert until
+    /// Advertisements carry zero execution authority; bridged tool calls fail immediately until
     /// the host binds `harness-tool-queue/v1` for this session and generation. Invalid or
     /// reserved-name advertisements are skipped. A resume sends native no tool declarations,
     /// including parent assistance; these advertisements only map the names of later calls.

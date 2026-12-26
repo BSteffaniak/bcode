@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 const MAX_PATH_BYTES: usize = 16 * 1024;
-/// Per-candidate bound for the version probe and readiness inspection.
+/// Bound for each version probe and each readiness call, not for a whole candidate.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Deliberately injectable search input; tests never read process globals.
