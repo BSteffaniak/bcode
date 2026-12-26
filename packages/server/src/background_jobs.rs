@@ -288,9 +288,19 @@ impl BackgroundJobs {
             .count()
     }
 
+    /// The jobs of `session_id` its turn waits for, by owning plugin and job.
+    #[must_use]
+    pub fn held_jobs(&self, session_id: SessionId) -> BTreeSet<(String, String)> {
+        self.lock()
+            .iter()
+            .filter(|(_, followed)| followed.session == session_id && followed.holds_turn)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     /// Change whether the owning session's turn waits for a followed job. `None` when
     /// `session_id` has no such job.
-    fn update(
+    pub(super) fn update(
         &self,
         plugin_id: &str,
         job_id: &str,

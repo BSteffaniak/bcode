@@ -497,6 +497,25 @@ pub enum SessionTurnRequest {
     },
 }
 
+/// Requests of a person about a session's background jobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundJobRequest {
+    List {
+        session_id: SessionId,
+    },
+    Read {
+        request: bcode_session_models::BackgroundJobReadRequest,
+    },
+    Stop {
+        session_id: SessionId,
+        job: bcode_session_models::BackgroundJobRef,
+    },
+    LeaveRunning {
+        session_id: SessionId,
+        job: bcode_session_models::BackgroundJobRef,
+    },
+}
+
 /// Requests owned by core session runtime, model selection, and auth configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreRuntimeRequest {
@@ -511,6 +530,7 @@ pub enum CoreRuntimeRequest {
     ListRuntimeWork {
         session_id: SessionId,
     },
+    BackgroundJob(BackgroundJobRequest),
     RuntimeWorkHistory {
         session_id: SessionId,
         limit: usize,
@@ -814,6 +834,10 @@ pub enum RoutedRequest {
 }
 
 impl RoutedRequest {
+    fn background_job(request: BackgroundJobRequest) -> Self {
+        Self::CoreRuntime(Box::new(CoreRuntimeRequest::BackgroundJob(request)))
+    }
+
     /// Bind a request to the domain that owns it.
     ///
     /// This `match` deliberately has no wildcard arm: a new `Request` variant fails to
@@ -1579,6 +1603,18 @@ impl RoutedRequest {
             }
             Request::ListRuntimeWork { session_id } => {
                 Self::CoreRuntime(Box::new(CoreRuntimeRequest::ListRuntimeWork { session_id }))
+            }
+            Request::ListBackgroundJobs { session_id } => {
+                Self::background_job(BackgroundJobRequest::List { session_id })
+            }
+            Request::ReadBackgroundJob { request } => {
+                Self::background_job(BackgroundJobRequest::Read { request })
+            }
+            Request::StopBackgroundJob { session_id, job } => {
+                Self::background_job(BackgroundJobRequest::Stop { session_id, job })
+            }
+            Request::LeaveBackgroundJobRunning { session_id, job } => {
+                Self::background_job(BackgroundJobRequest::LeaveRunning { session_id, job })
             }
             Request::RuntimeWorkHistory { session_id, limit } => {
                 Self::CoreRuntime(Box::new(CoreRuntimeRequest::RuntimeWorkHistory {

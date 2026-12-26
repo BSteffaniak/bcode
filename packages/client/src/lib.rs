@@ -11126,6 +11126,130 @@ impl bcode_session_models::application::RuntimeWorkApplication for BcodeClient {
 }
 
 impl BcodeClient {
+    /// List a session's running and recently ended background jobs.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot be reached or rejects the request.
+    pub async fn list_background_jobs(
+        &self,
+        session_id: SessionId,
+    ) -> Result<bcode_session_models::BackgroundJobList, ClientError> {
+        match self
+            .send_request(Request::ListBackgroundJobs { session_id })
+            .await?
+        {
+            ResponsePayload::BackgroundJobList { list } => Ok(list),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Read a bounded part of a background job's output, without the agent counting as having
+    /// seen it.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot be reached, the session has no such job, or its
+    /// plugin does not answer.
+    pub async fn read_background_job(
+        &self,
+        request: bcode_session_models::BackgroundJobReadRequest,
+    ) -> Result<bcode_session_models::BackgroundJobOutput, ClientError> {
+        match self
+            .send_request(Request::ReadBackgroundJob { request })
+            .await?
+        {
+            ResponsePayload::BackgroundJobOutput { output } => Ok(output),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Stop a background job for the user; the agent is told that the user did it.
+    ///
+    /// # Errors
+    /// As [`read_background_job`](Self::read_background_job). A failure does not prove that the
+    /// job still runs.
+    pub async fn stop_background_job(
+        &self,
+        session_id: SessionId,
+        job: bcode_session_models::BackgroundJobRef,
+    ) -> Result<bcode_session_models::BackgroundJobStop, ClientError> {
+        match self
+            .send_request(Request::StopBackgroundJob { session_id, job })
+            .await?
+        {
+            ResponsePayload::BackgroundJobStopped { result } => Ok(result),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Let the session's turn end while a background job runs on.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot be reached or does not follow the job.
+    pub async fn leave_background_job_running(
+        &self,
+        session_id: SessionId,
+        job: bcode_session_models::BackgroundJobRef,
+    ) -> Result<(), ClientError> {
+        match self
+            .send_request(Request::LeaveBackgroundJobRunning { session_id, job })
+            .await?
+        {
+            ResponsePayload::BackgroundJobLeftRunning => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+}
+
+impl bcode_session_models::BackgroundJobApplication for BcodeClient {
+    async fn list_background_jobs(
+        &self,
+        session_id: SessionId,
+    ) -> Result<
+        bcode_session_models::BackgroundJobList,
+        bcode_session_models::SessionApplicationFailure,
+    > {
+        Self::list_background_jobs(self, session_id)
+            .await
+            .map_err(session_application_failure)
+    }
+
+    async fn read_background_job(
+        &self,
+        request: bcode_session_models::BackgroundJobReadRequest,
+    ) -> Result<
+        bcode_session_models::BackgroundJobOutput,
+        bcode_session_models::SessionApplicationFailure,
+    > {
+        Self::read_background_job(self, request)
+            .await
+            .map_err(session_application_failure)
+    }
+
+    async fn stop_background_job(
+        &self,
+        session_id: SessionId,
+        job: bcode_session_models::BackgroundJobRef,
+    ) -> Result<
+        bcode_session_models::BackgroundJobStop,
+        bcode_session_models::SessionApplicationFailure,
+    > {
+        Self::stop_background_job(self, session_id, job)
+            .await
+            .map_err(session_application_failure)
+    }
+
+    async fn leave_background_job_running(
+        &self,
+        session_id: SessionId,
+        job: bcode_session_models::BackgroundJobRef,
+    ) -> Result<(), bcode_session_models::SessionApplicationFailure> {
+        Self::leave_background_job_running(self, session_id, job)
+            .await
+            .map_err(session_application_failure)
+    }
+}
+
+impl BcodeClient {
     /// Spawn through the canonical application operation, retaining partial receipts.
     /// # Errors
     /// Returns transport failure without claiming the remote operation had no effects.

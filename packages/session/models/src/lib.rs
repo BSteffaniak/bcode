@@ -203,6 +203,10 @@ pub use subscription::*;
 pub mod application;
 pub use application::*;
 
+/// Background jobs of a session as a person sees them.
+pub mod background_job;
+pub use background_job::*;
+
 pub mod progress;
 pub use progress::*;
 

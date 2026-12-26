@@ -23,6 +23,7 @@ mod active_skills_tests;
 pub(crate) mod artifact_operations;
 mod auxiliary_generation;
 mod background_interactions;
+mod background_job_operations;
 mod background_jobs;
 mod bcode_cli;
 mod child_outcome_notifications;
@@ -6412,9 +6413,13 @@ const fn request_session_id(request: &Request) -> Option<SessionId> {
         | Request::ChangeSessionWorkingDirectory { session_id, .. }
         | Request::RuntimeWorkObservations { session_id, .. }
         | Request::ListRuntimeWork { session_id }
+        | Request::ListBackgroundJobs { session_id }
+        | Request::StopBackgroundJob { session_id, .. }
+        | Request::LeaveBackgroundJobRunning { session_id, .. }
         | Request::RuntimeWorkHistory { session_id, .. }
         | Request::SubscribeRuntimeWork { session_id }
         | Request::AttachSessionProjectionWindow { session_id, .. } => Some(*session_id),
+        Request::ReadBackgroundJob { request } => Some(request.session_id),
         Request::RebuildSessionSummary { request } => Some(request.session_id),
         Request::PrepareSessionCompactionRecovery { request } => Some(request.session_id),
         Request::RestartSessionCompaction { request } => Some(request.session_id),
@@ -6569,6 +6574,10 @@ const fn request_kind(request: &Request) -> &'static str {
         Request::RuntimeWorkObservations { .. } => "runtime_work_observations",
         Request::RuntimeWorkPage { .. } => "runtime_work_page",
         Request::ListRuntimeWork { .. } => "list_runtime_work",
+        Request::ListBackgroundJobs { .. } => "list_background_jobs",
+        Request::ReadBackgroundJob { .. } => "read_background_job",
+        Request::StopBackgroundJob { .. } => "stop_background_job",
+        Request::LeaveBackgroundJobRunning { .. } => "leave_background_job_running",
         Request::CancelRuntimeWork { .. } => "cancel_runtime_work",
         Request::SubscribeRuntimeWork { .. } => "subscribe_runtime_work",
         Request::SubscribeCatalogUpdates => "subscribe_catalog_updates",
@@ -8698,6 +8707,9 @@ async fn handle_core_runtime_request(
                 |work| Response::Ok(ResponsePayload::RuntimeWorkList { work }),
             );
             send_response(writer, request_id, response).await
+        }
+        CoreRuntimeRequest::BackgroundJob(request) => {
+            background_job_operations::respond(request, request_id, client_id, state, writer).await
         }
         CoreRuntimeRequest::RuntimeWorkHistory { session_id, limit } => {
             let result = Box::pin(
@@ -38797,6 +38809,7 @@ const fn response_payload_kind(response: &Response) -> &'static str {
             ResponsePayload::PluginServiceResult { .. } => "plugin_service_result",
             ResponsePayload::RuntimeWorkObservations { .. } => "runtime_work_observations",
             ResponsePayload::RuntimeWorkList { .. } => "runtime_work_list",
+            ResponsePayload::BackgroundJobList { .. } => "background_job_list",
             ResponsePayload::SkillList { .. } => "skill_list",
             ResponsePayload::ActiveSkills { .. } => "active_skills",
             _ => "other",

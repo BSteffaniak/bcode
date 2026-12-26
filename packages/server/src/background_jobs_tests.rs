@@ -4,7 +4,7 @@
 use super::*;
 use crate::tests::{load_test_plugins, shared_test_plugin, test_server_state};
 use crate::{SessionManager, TurnCancelState, native_delegation};
-use bcode_plugin_sdk::background_job::{Notification, TerminateResponse};
+use bcode_plugin_sdk::background_job::{Notification, TerminateResponse, view_contract};
 use bcode_session_models::delegation::{
     NativeDelegateRequest, NativeDelegationLimits, NativeWaitUntil, SessionDelegationPermissions,
 };
@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 
 const PLUGIN: &str = "bcode.fake-jobs";
-const MANIFEST: &str = "id='bcode.fake-jobs'\nname='Jobs'\nversion='0.0.1'\n[[services]]\nclass='control'\ninterface_id='background-job/v1'\nname='Jobs'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+const MANIFEST: &str = "id='bcode.fake-jobs'\nname='Jobs'\nversion='0.0.1'\n[[services]]\nclass='control'\ninterface_id='background-job/v1'\nname='Jobs'\n[[services]]\nclass='control'\ninterface_id='background-job-view/v1'\nname='Job view'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 
 /// The fake plugin's jobs, by identifier: what `status` answers.
 static JOBS: Mutex<BTreeMap<String, StatusResponse>> = Mutex::new(BTreeMap::new());
@@ -44,6 +44,7 @@ struct FakeJobs;
 impl Plugin for FakeJobs {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::BackgroundJob>();
+        d.provide::<dyn view_contract::v1::BackgroundJobView>();
     }
 }
 
@@ -82,6 +83,25 @@ impl contract::v1::BackgroundJob for FakeJobs {
     }
 }
 
+fn fake_jobs_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
+        fixture_definition!(
+            FakeJobs,
+            MANIFEST,
+            [
+                (
+                    contract::SERVICE_DESCRIPTOR,
+                    bcode_plugin_sdk::background_job::bpdl::SERVICE_PACKAGES
+                ),
+                (
+                    view_contract::SERVICE_DESCRIPTOR,
+                    bcode_plugin_sdk::background_job::bpdl::SERVICE_PACKAGES
+                )
+            ]
+        )
+    })
+}
+
 struct Fixture {
     root: tempfile::TempDir,
     state: Arc<ServerState>,
@@ -106,16 +126,7 @@ impl Fixture {
                     include_str!("../../../plugins/fake-provider-plugin/bcode-plugin.toml"),
                     bcode_fake_provider_plugin::plugin_definition,
                 ),
-                bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
-                    fixture_definition!(
-                        FakeJobs,
-                        MANIFEST,
-                        [(
-                            contract::SERVICE_DESCRIPTOR,
-                            bcode_plugin_sdk::background_job::bpdl::SERVICE_PACKAGES
-                        )]
-                    )
-                }),
+                fake_jobs_plugin(),
             ],
         )
         .expect("load fixture plugins");
@@ -880,3 +891,6 @@ fn successive_sweeps_reach_every_registration() {
     assert!(!more);
     assert_eq!(rest, ["01025.json", "01026.json"]);
 }
+
+#[path = "background_job_operations_tests.rs"]
+mod operations;

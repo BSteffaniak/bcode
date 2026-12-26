@@ -1708,6 +1708,42 @@ impl bcode_session_models::application::RuntimeWorkApplication for SessionApplic
     }
 }
 
+impl bcode_session_models::BackgroundJobApplication for SessionApplicationHandle<'_> {
+    async fn list_background_jobs(
+        &self,
+        session_id: SessionId,
+    ) -> Result<bcode_session_models::BackgroundJobList, SessionApplicationFailure> {
+        self.selected_location(session_id).await?;
+        Ok(super::background_job_operations::list(self.state, session_id).await)
+    }
+
+    async fn read_background_job(
+        &self,
+        request: bcode_session_models::BackgroundJobReadRequest,
+    ) -> Result<bcode_session_models::BackgroundJobOutput, SessionApplicationFailure> {
+        self.selected_location(request.session_id).await?;
+        super::background_job_operations::read(self.state, request).await
+    }
+
+    async fn stop_background_job(
+        &self,
+        session_id: SessionId,
+        job: bcode_session_models::BackgroundJobRef,
+    ) -> Result<bcode_session_models::BackgroundJobStop, SessionApplicationFailure> {
+        self.selected_location(session_id).await?;
+        super::background_job_operations::stop(self.state, session_id, job).await
+    }
+
+    async fn leave_background_job_running(
+        &self,
+        session_id: SessionId,
+        job: bcode_session_models::BackgroundJobRef,
+    ) -> Result<(), SessionApplicationFailure> {
+        self.selected_location(session_id).await?;
+        super::background_job_operations::leave_running(self.state, session_id, &job)
+    }
+}
+
 fn history_failure_for_daemon(
     daemon_instance_id: &str,
     error: session_operations::ReadHistoryError,

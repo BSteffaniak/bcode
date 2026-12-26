@@ -24,7 +24,8 @@
 use super::{RuntimeCommandContext, ServerState, TurnCancelState};
 use bcode_session_models::outcome_ledger::{OutcomeLedger, OutcomeState};
 use bcode_session_models::{
-    SessionEvent, SessionEventKind, SessionId, SubmissionTarget, TurnId, WorkId,
+    SessionEvent, SessionEventKind, SessionId, SubmissionTarget, TURN_WAITING_PREFIX, TurnId,
+    WorkId, background_jobs_text,
 };
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -45,8 +46,6 @@ const DELIVERY_GRACE: Duration = Duration::from_secs(8);
 const DISPATCH_GRACE: Duration = Duration::from_mins(1);
 /// Prefix of the runtime work id of a model turn.
 const MODEL_WORK: &str = "model_";
-/// How the status of a sleeping turn starts.
-const WAITING_FOR: &str = "waiting for ";
 /// Silence after which the model is told once that its work still runs; doubles each time.
 const FIRST_SILENCE: Duration = Duration::from_mins(30);
 /// How far back the end of an interrupted turn is examined.
@@ -78,18 +77,25 @@ impl Live {
     }
 
     fn describe(self) -> String {
-        let mut parts = Vec::new();
-        for (count, one, many) in [
-            (self.children, "delegated child", "delegated children"),
-            (self.jobs, "background job", "background jobs"),
-            (self.queued, "queued task", "queued tasks"),
-            (self.questions, "answer", "answers"),
-        ] {
-            if count > 0 {
-                parts.push(format!("{count} {}", if count == 1 { one } else { many }));
-            }
-        }
-        parts.join(", ")
+        let words = |count: usize, one: &str, many: &str| {
+            format!("{count} {}", if count == 1 { one } else { many })
+        };
+        [
+            (
+                self.children,
+                words(self.children, "delegated child", "delegated children"),
+            ),
+            (self.jobs, background_jobs_text(self.jobs)),
+            (
+                self.queued,
+                words(self.queued, "queued task", "queued tasks"),
+            ),
+            (self.questions, words(self.questions, "answer", "answers")),
+        ]
+        .into_iter()
+        .filter_map(|(count, text)| (count > 0).then_some(text))
+        .collect::<Vec<_>>()
+        .join(", ")
     }
 }
 
@@ -408,7 +414,7 @@ pub async fn after_model_stop(
                 return Ok(Stop::Note(note));
             }
             if last_live != Some(current) {
-                let waiting = format!("{WAITING_FOR}{}", current.describe());
+                let waiting = format!("{TURN_WAITING_PREFIX}{}", current.describe());
                 show(state, session_id, &turn_id, waiting).await;
             }
             last_live = Some(current);
@@ -559,7 +565,7 @@ fn stopped_at_tail(tail: &[SessionEvent]) -> bool {
                 work_id, message, ..
             } if work_id.0.starts_with(MODEL_WORK) => {
                 // Only the latest status counts; an empty one says the model was woken.
-                waiting.get_or_insert_with(|| message.starts_with(WAITING_FOR));
+                waiting.get_or_insert_with(|| message.starts_with(TURN_WAITING_PREFIX));
             }
             // Recorded around a waiting turn without changing what its model was doing.
             SessionEventKind::RuntimeWorkProgress { .. }

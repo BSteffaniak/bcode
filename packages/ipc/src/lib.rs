@@ -173,7 +173,8 @@ const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
 /// Version 76 adds plugin service notification subscriptions on multiplexed connections.
 /// Version 77 adds the session choice of a named import file.
 /// Version 78 adds to session glances who works in the session and what came of it last.
-pub const CURRENT_PROTOCOL_VERSION: u16 = 78;
+/// Version 79 adds listing, reading, stopping and leaving behind a session's background jobs.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 79;
 
 /// Durable session-storage writer epoch expected by this IPC build.
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
@@ -1162,6 +1163,24 @@ pub enum Request {
     },
     ListRuntimeWork {
         session_id: SessionId,
+    },
+    /// List a session's running and recently ended background jobs.
+    ListBackgroundJobs {
+        session_id: SessionId,
+    },
+    /// Read a bounded part of a background job's output.
+    ReadBackgroundJob {
+        request: bcode_session_models::BackgroundJobReadRequest,
+    },
+    /// Stop a background job for the user.
+    StopBackgroundJob {
+        session_id: SessionId,
+        job: bcode_session_models::BackgroundJobRef,
+    },
+    /// Let the session's turn end while a background job runs on.
+    LeaveBackgroundJobRunning {
+        session_id: SessionId,
+        job: bcode_session_models::BackgroundJobRef,
     },
     RuntimeWorkHistory {
         session_id: SessionId,
@@ -2320,6 +2339,16 @@ pub enum ResponsePayload {
     RuntimeWorkList {
         work: Vec<RuntimeWorkSnapshot>,
     },
+    BackgroundJobList {
+        list: bcode_session_models::BackgroundJobList,
+    },
+    BackgroundJobOutput {
+        output: bcode_session_models::BackgroundJobOutput,
+    },
+    BackgroundJobStopped {
+        result: bcode_session_models::BackgroundJobStop,
+    },
+    BackgroundJobLeftRunning,
     RuntimeWorkCancellationRequested {
         cancelled: bool,
     },
@@ -4108,7 +4137,10 @@ mod tests {
             panic!("typed discovery response");
         };
         assert_eq!(actual, page);
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 78);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 79);
+        assert_ne!(ProtocolVersion(78), ProtocolVersion::current());
+        assert_ne!(ProtocolVersion(77), ProtocolVersion::current());
+        assert_ne!(ProtocolVersion(76), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(75), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(69), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(66), ProtocolVersion::current());
