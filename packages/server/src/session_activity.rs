@@ -49,6 +49,20 @@ impl ActivityFact {
             | SessionEventKind::SubmissionCancelled { submission_id } => {
                 Self::Submission(key(&submission_id.0)?, false)
             }
+            SessionEventKind::WorkSubmissionChanged {
+                submission_id,
+                change,
+            } => {
+                use bcode_session_models::WorkSubmissionChange as Change;
+                let pending = match change.as_ref() {
+                    Change::Accepted { .. } => true,
+                    Change::Started | Change::Cancelled | Change::PendingCancelled { .. } => false,
+                    Change::Finished { .. }
+                    | Change::RecoveryAuthorized { .. }
+                    | Change::ContextObserved { .. } => return None,
+                };
+                Self::Submission(key(&submission_id.0)?, pending)
+            }
             SessionEventKind::ModelTurnStarted { turn_id } => Self::TurnStarted(key(turn_id)?),
             SessionEventKind::ModelTurnFinished { turn_id, .. } => {
                 Self::TurnFinished(key(turn_id)?)

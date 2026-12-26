@@ -2002,6 +2002,8 @@ struct LatestTurn {
     pending_work: bool,
     /// The latest finished turn's identity.
     finished_turn: Option<String>,
+    /// Queued skills and compactions whose end was seen; their acceptance is older.
+    ended_work: BTreeSet<bcode_session_models::SubmissionId>,
 }
 
 impl LatestTurn {
@@ -2042,6 +2044,23 @@ impl LatestTurn {
             SessionEventKind::ModelTurnStarted { turn_id } => {
                 if turn.as_deref().is_none_or(|current| current == turn_id) {
                     return true;
+                }
+            }
+            SessionEventKind::WorkSubmissionChanged {
+                submission_id,
+                change,
+            } => {
+                use bcode_session_models::WorkSubmissionChange as Change;
+                match *change {
+                    Change::Finished { .. }
+                    | Change::Cancelled
+                    | Change::PendingCancelled { .. } => {
+                        self.ended_work.insert(submission_id);
+                    }
+                    // Unlike a message, work can end without a turn, so only what has not
+                    // ended is pending, wherever the latest turn lies.
+                    _ if !self.ended_work.contains(&submission_id) => self.pending_work = true,
+                    _ => {}
                 }
             }
             SessionEventKind::SubmissionAccepted { .. } | SessionEventKind::UserMessage { .. }
@@ -2615,6 +2634,63 @@ mod tests {
         ]);
         assert_eq!(recorded_status(&latest), None);
         assert!(latest.pending_work);
+    }
+
+    #[test]
+    fn queued_work_prevents_reporting_a_previous_outcome_until_it_ends() {
+        use bcode_session_models::{SubmissionId, WorkSubmissionChange, WorkSubmissionOutcome};
+        let work = |change| SessionEventKind::WorkSubmissionChanged {
+            submission_id: SubmissionId("compact".into()),
+            change: Box::new(change),
+        };
+        let accepted = || {
+            work(WorkSubmissionChange::Accepted {
+                submission: Box::new(bcode_session_models::PromptSubmission {
+                    id: SubmissionId("compact".into()),
+                    client_id: ClientId::new(),
+                    text: "/compact".into(),
+                    admission: TurnAdmissionMetadata::default(),
+                    requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
+                    target: bcode_session_models::SubmissionTarget::OwnTurn {
+                        turn_id: bcode_session_models::TurnId("own".into()),
+                    },
+                    execution_descriptor: None,
+                    redirected_from: None,
+                    steering_refusal: None,
+                    work: Some(Box::new(bcode_session_models::SubmissionWork::Compaction)),
+                }),
+            })
+        };
+        let previous = || SessionEventKind::ModelTurnFinished {
+            turn_id: "previous".into(),
+            outcome: ModelTurnOutcome::Completed,
+            message: None,
+        };
+        let ended = || {
+            work(WorkSubmissionChange::Finished {
+                outcome: WorkSubmissionOutcome::Ended,
+            })
+        };
+        let started = || work(WorkSubmissionChange::Started);
+        let settled = Some(SessionActivityState::Settled);
+        // Newest first.
+        for (events, expected) in [
+            (vec![accepted(), previous()], None),
+            (vec![started(), accepted(), previous()], None),
+            (vec![ended(), started(), accepted(), previous()], settled),
+            (
+                vec![
+                    work(WorkSubmissionChange::Cancelled),
+                    accepted(),
+                    previous(),
+                ],
+                settled,
+            ),
+            // Accepted while the previous turn still ran.
+            (vec![previous(), accepted()], None),
+        ] {
+            assert_eq!(recorded_status(&fold(events)), expected);
+        }
     }
 
     #[test]

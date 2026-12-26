@@ -120,6 +120,9 @@ mod session_subtree_probe;
 mod stalled_submissions;
 mod steering_redirect;
 mod tool_argument_repetition;
+mod work_submissions;
+#[cfg(test)]
+mod work_submissions_tests;
 use activity_changes::{ActivityChanges, ActivityCounter, ActivityMutex};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -536,6 +539,9 @@ pub struct ServerState {
     session_runtimes: ActivityMutex<BTreeMap<SessionId, SessionRuntimeHandle>>,
     /// Retry times of queued input without a runnable context (see [`stalled_submissions`]).
     stalled_submissions: stalled_submissions::StalledSubmissions,
+    /// Requesters waiting for the result of a queued compaction.
+    compaction_waiters: work_submissions::CompactionWaiters,
+    running_work: work_submissions::RunningWork,
     progress_observations: StdMutex<session_progress::SessionProgressRegistry>,
     /// Sessions whose model refused their last request because its use is limited.
     refused_requests: refused_requests::RefusedRequests,
@@ -966,16 +972,6 @@ enum FollowupCommand {
         recovering: bool,
         ownership: bcode_session::SessionOwnershipGuard,
     },
-    SkillInvocation {
-        client_id: ClientId,
-        runtime_context: Option<ClientRuntimeContext>,
-        skill_id: SkillId,
-        arguments: String,
-        source: Option<SkillSource>,
-        display_text: String,
-        execution: Box<bcode_session_models::TurnExecutionOptions>,
-        ownership: bcode_session::SessionOwnershipGuard,
-    },
     RebuildSessionSummary {
         client_id: ClientId,
         selection: SessionModelSelection,
@@ -987,12 +983,6 @@ enum FollowupCommand {
         client_id: ClientId,
         selection: SessionModelSelection,
         request: bcode_session_models::SessionCompactionRestartRequest,
-        response: oneshot::Sender<Result<String, CompactionError>>,
-        ownership: bcode_session::SessionOwnershipGuard,
-    },
-    CompactSession {
-        client_id: ClientId,
-        selection: SessionModelSelection,
         response: oneshot::Sender<Result<String, CompactionError>>,
         ownership: bcode_session::SessionOwnershipGuard,
     },
@@ -2146,6 +2136,8 @@ impl ServerState {
             turn_skills: Mutex::default(),
             session_runtimes: ActivityMutex::observed(BTreeMap::new(), activity_changes.clone()),
             stalled_submissions: stalled_submissions::StalledSubmissions::default(),
+            compaction_waiters: work_submissions::CompactionWaiters::default(),
+            running_work: work_submissions::RunningWork::default(),
             progress_observations: StdMutex::new(session_progress::SessionProgressRegistry::new(
                 std::num::NonZeroUsize::new(4096).expect("positive retention budget"),
             )),
@@ -3481,6 +3473,8 @@ impl ServerState {
             return;
         }
         clear_all_live_state(self);
+        // Queued compactions stay queued; nobody here gets their results any more.
+        self.compaction_waiters.forget_all();
         let _ = self.shutdown.send(());
     }
 }
@@ -5559,6 +5553,16 @@ async fn recover_abandoned_session_runtime_work_best_effort_inner(
         }
         // Its actor ends a turn that had only been waiting for work to report.
         Ok(_) if interrupted_turn_only_waited(state, session_id).await => {
+            let _handle = session_runtime_handle(state, session_id).await;
+        }
+        // Its actor tells the user about queued work the earlier daemon did not end.
+        Ok(_)
+            if state
+                .sessions
+                .started_work_submissions(session_id)
+                .await
+                .is_ok_and(|started| !started.is_empty()) =>
+        {
             let _handle = session_runtime_handle(state, session_id).await;
         }
         Ok(_) => {}
@@ -13873,34 +13877,6 @@ async fn enqueue_rebuild_summary_command(
     Ok(completion)
 }
 
-async fn enqueue_compact_session_command(
-    state: &Arc<ServerState>,
-    session_id: SessionId,
-    client_id: ClientId,
-    selection: SessionModelSelection,
-) -> Result<oneshot::Receiver<Result<String, CompactionError>>, ServerError> {
-    let (response, completion) = oneshot::channel();
-    let ownership = state
-        .sessions
-        .acquire_session_ownership(
-            session_id,
-            bcode_session::SessionOwnershipKind::QueuedCommand,
-        )
-        .await?;
-    enqueue_followup_command(
-        state,
-        session_id,
-        FollowupCommand::CompactSession {
-            client_id,
-            selection,
-            response,
-            ownership,
-        },
-    )
-    .await?;
-    Ok(completion)
-}
-
 async fn enqueue_restart_session_compaction_command(
     state: &Arc<ServerState>,
     session_id: SessionId,
@@ -14743,6 +14719,10 @@ async fn run_session_runtime_inner(
         .expect("session runtime cancel receiver should be present");
     let mut shutdown = state.subscribe_shutdown();
     let mut pending_cursor = None;
+    // Work an earlier daemon started runs nowhere now; it is over before anything else runs.
+    let mut work_settled = false;
+    // Work this actor started and whose end is not recorded yet.
+    let mut unrecorded_work = work_submissions::UnrecordedWork::new();
     let mut idle_since = Instant::now();
     loop {
         if state.shutdown_requested.load(Ordering::SeqCst) {
@@ -14769,6 +14749,14 @@ async fn run_session_runtime_inner(
             };
             followup_commands.retain(command, queued_followups.as_ref());
         }
+        if !work_settled {
+            work_settled = Box::pin(work_submissions::settle(
+                &state,
+                session_id,
+                &mut unrecorded_work,
+            ))
+            .await;
+        }
         let pending = match Box::pin(next_pending_submission_command(
             &state,
             session_id,
@@ -14793,6 +14781,7 @@ async fn run_session_runtime_inner(
             let guard = lock.lock().await;
             // A statement of its own releases the turn before the runtimes are locked.
             let idle = current_turn.lock().await.is_none()
+                && unrecorded_work.is_empty()
                 && state
                     .sessions
                     .pending_submissions(session_id, None, 1)
@@ -14811,6 +14800,8 @@ async fn run_session_runtime_inner(
                 state.stalled_submissions.clear_session(session_id);
                 steering_commands.close();
                 cancel_commands.close();
+                // Under the guard: whoever waits after it is answered by the next runtime.
+                state.compaction_waiters.forget_session(session_id);
                 drop(guard);
                 // Answer cancellations sent before the channel closed: nothing runs here.
                 service_cancel_commands(
@@ -14869,12 +14860,57 @@ async fn run_session_runtime_inner(
                 let admission_lock = turn_admission_lock(&state, session_id).await;
                 let guard = admission_lock.lock().await;
                 set_runtime_phase(&phase, SessionRuntimePhase::PreparingModelRequest).await;
-                let event = activated_submission_event(&state, session_id, submission_id).await;
+                let event =
+                    activated_submission_event(&state, session_id, submission_id.clone()).await;
+                let work = match &event {
+                    // Known as running before the admission lock is released, so a cancellation
+                    // finds the work either waiting or running.
+                    Ok(Some(event)) => {
+                        work_submissions::begin(&state, session_id, event, &mut unrecorded_work)
+                            .await
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        work_submissions::start_failed(&mut unrecorded_work, submission_id, error);
+                        work_settled = false;
+                        None
+                    }
+                };
                 drop(guard);
                 match event {
                     Ok(Some(event)) => {
                         let client_id = match &event.kind {
                             SessionEventKind::SubmissionActivated { client_id, .. } => *client_id,
+                            SessionEventKind::WorkSubmissionChanged { submission_id, .. } => {
+                                if let Some(work) = work {
+                                    let outcome = Box::pin(work_submissions::run(
+                                        &state,
+                                        &mut permit,
+                                        &phase,
+                                        &mut followup_commands,
+                                        &mut steering_commands,
+                                        &mut cancel_commands,
+                                        queued_followups.as_ref(),
+                                        &current_turn,
+                                        work,
+                                        runtime_context,
+                                    ))
+                                    .await;
+                                    unrecorded_work.insert(submission_id.clone(), Some(outcome));
+                                }
+                                state.running_work.end(session_id);
+                                set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
+                                // Recorded while the session is still owned for this work, so no
+                                // other daemon can find it started and take it for lost.
+                                work_settled = Box::pin(work_submissions::settle(
+                                    &state,
+                                    session_id,
+                                    &mut unrecorded_work,
+                                ))
+                                .await;
+                                drop(ownership);
+                                continue;
+                            }
                             _ => unreachable!(
                                 "submission activation must return its canonical event"
                             ),
@@ -14923,6 +14959,7 @@ async fn run_session_runtime_inner(
                             format!("submission activation failed: {error}"),
                         )
                         .await;
+                        set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
                     }
                 }
                 drop(ownership);
@@ -15003,36 +15040,6 @@ async fn run_session_runtime_inner(
                 .await;
                 drop(ownership);
             }
-            FollowupCommand::SkillInvocation {
-                client_id,
-                runtime_context,
-                skill_id,
-                arguments,
-                source,
-                display_text,
-                execution,
-                ownership,
-            } => {
-                Box::pin(process_skill_invocation_command(
-                    &state,
-                    &mut permit,
-                    Arc::clone(&phase),
-                    &mut followup_commands,
-                    &mut steering_commands,
-                    &mut cancel_commands,
-                    queued_followups.as_ref(),
-                    Arc::clone(&current_turn),
-                    client_id,
-                    runtime_context,
-                    skill_id,
-                    arguments,
-                    source,
-                    display_text,
-                    *execution,
-                ))
-                .await;
-                drop(ownership);
-            }
             FollowupCommand::RebuildSessionSummary {
                 client_id,
                 selection,
@@ -15080,31 +15087,14 @@ async fn run_session_runtime_inner(
                 let _sent = response.send(result);
                 drop(ownership);
             }
-            FollowupCommand::CompactSession {
-                client_id,
-                selection,
-                response,
-                ownership,
-            } => {
-                let result = Box::pin(process_compact_session_command(
-                    &state,
-                    permit.session_id(),
-                    Arc::clone(&phase),
-                    &mut followup_commands,
-                    &mut steering_commands,
-                    &mut cancel_commands,
-                    queued_followups.as_ref(),
-                    Arc::clone(&current_turn),
-                    client_id,
-                    selection,
-                ))
-                .await;
-                let _sent = response.send(result);
-                drop(ownership);
-            }
         }
     }
-    remove_session_runtime_if_current(&state, session_id, &current_turn).await;
+    let lock = turn_admission_lock(&state, session_id).await;
+    let _guard = lock.lock().await;
+    // A runtime that took over answers those whose work it accepted.
+    if remove_session_runtime_if_current(&state, session_id, &current_turn).await {
+        state.compaction_waiters.forget_session(session_id);
+    }
 }
 
 enum RuntimeQueueCommand {
@@ -15226,8 +15216,11 @@ async fn process_cancel_turn_command_inner(
             return;
         };
         let current_turn = handle.current_turn.lock().await;
-        if current_turn.as_ref().map(|turn| turn.turn_id.as_str())
-            != command.expected_turn_id.as_deref()
+        // Queued work is cancelled by the turn id it was listed with, whatever turn it runs.
+        let expected = command.expected_turn_id.as_deref();
+        if current_turn.as_ref().map(|turn| turn.turn_id.as_str()) != expected
+            && !(current_turn.is_some()
+                && expected.is_some_and(|id| state.running_work.targets(session_id, id)))
         {
             acknowledge_cancel_command(command, false);
             return;
@@ -15267,13 +15260,17 @@ async fn process_cancel_turn_command_inner(
             }
             let mut failed = false;
             for record in pending {
-                if let Err(error) = state
+                let id = record.receipt.submission_id;
+                match state
                     .sessions
-                    .cancel_submission(session_id, record.receipt.submission_id)
+                    .cancel_submission(session_id, id.clone())
                     .await
                 {
-                    tracing::warn!(%session_id, %error, "could not cancel pending submission");
-                    failed = true;
+                    Ok(_) => state.compaction_waiters.cancel(session_id, &id),
+                    Err(error) => {
+                        tracing::warn!(%session_id, %error, "could not cancel pending submission");
+                        failed = true;
+                    }
                 }
             }
             if failed {
@@ -15608,7 +15605,21 @@ async fn process_skill_invocation_command(
     source: Option<SkillSource>,
     display_text: String,
     execution: bcode_session_models::TurnExecutionOptions,
-) {
+) -> bool {
+    let available = state
+        .session_skills(permit.session_id())
+        .await
+        .is_some_and(|registry| registry.summary(&skill_id).is_some());
+    if !available {
+        append_skill_invocation_failed_event(
+            state,
+            permit.session_id(),
+            skill_id,
+            "skill is no longer available".to_owned(),
+        )
+        .await;
+        return false;
+    }
     let invocation = state
         .sessions
         .append_event(
@@ -15630,7 +15641,7 @@ async fn process_skill_invocation_command(
                 format!("failed to append skill invocation: {error}"),
             )
             .await;
-            return;
+            return false;
         }
     }
 
@@ -15645,7 +15656,7 @@ async fn process_skill_invocation_command(
             )
             .await;
             set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
-            return;
+            return false;
         }
     };
     let skill_model_policy_applied = !active_skills.contains(&skill_id);
@@ -15667,7 +15678,7 @@ async fn process_skill_invocation_command(
                 )
                 .await;
                 set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
-                return;
+                return false;
             }
         }
     } else {
@@ -15694,11 +15705,10 @@ async fn process_skill_invocation_command(
             .and_then(|reasoning| reasoning.summary.clone())
             .or_else(|| skill_selection.reasoning_summary.clone()),
     }));
-    let mut admission = bcode_session_models::TurnAdmissionMetadata {
+    let admission = bcode_session_models::TurnAdmissionMetadata {
         execution,
         ..bcode_session_models::TurnAdmissionMetadata::default()
     };
-    permission_mode::stamp(state, permit.session_id(), &mut admission.execution);
     if let Err(error) = admission.validate() {
         append_skill_invocation_failed_event(
             state,
@@ -15708,12 +15718,18 @@ async fn process_skill_invocation_command(
         )
         .await;
         set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
-        return;
+        return false;
     }
 
     set_runtime_phase(&phase, SessionRuntimePhase::AppendingUser).await;
-    match append_turn_user_message_with_admission(state, permit, client_id, display_text, admission)
-        .await
+    let ran = match append_turn_user_message_with_admission(
+        state,
+        permit,
+        client_id,
+        display_text,
+        admission,
+    )
+    .await
     {
         Ok(Some(user_event)) => {
             state.turn_skills.lock().await.insert(
@@ -15743,6 +15759,7 @@ async fn process_skill_invocation_command(
                 false,
             ))
             .await;
+            true
         }
         Ok(None) => {
             append_system_event(
@@ -15751,6 +15768,7 @@ async fn process_skill_invocation_command(
                 "no user message event was appended".to_string(),
             )
             .await;
+            false
         }
         Err(error) => {
             append_system_event(
@@ -15759,14 +15777,16 @@ async fn process_skill_invocation_command(
                 format!("failed to append skill user message: {error}"),
             )
             .await;
+            false
         }
-    }
+    };
     if skill_model_policy_applied {
         restore_skill_model_override(state, permit.session_id(), &skill_id)
             .await
             .ok();
     }
     set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
+    ran
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16934,6 +16954,9 @@ async fn apply_skill_model_policy(
 }
 
 async fn skill_preferred_model_can_apply(state: &ServerState, session_id: SessionId) -> bool {
+    // After a restart nothing else may have read the session's stored choice yet, and an unknown
+    // origin would read as "the user chose nothing".
+    session_model_selection(state, session_id).await;
     matches!(
         state
             .session_model_selection_origins
@@ -50420,35 +50443,10 @@ library = "test"
         }
         assert!(handle.phase.lock().await.has_active_work());
 
-        let selection = state
-            .session_model_selections
-            .lock()
+        let compact_rx = Box::pin(session_operations::compact(&state, client_id, session_id))
             .await
-            .get(&session_id)
-            .cloned()
-            .expect("selection");
-        let (compact_tx, compact_rx) = oneshot::channel();
-        let compact_ownership = state
-            .sessions
-            .acquire_session_ownership(
-                session_id,
-                bcode_session::SessionOwnershipKind::QueuedCommand,
-            )
-            .await
-            .expect("compaction ownership");
-        let status = enqueue_followup_command(
-            &state,
-            session_id,
-            FollowupCommand::CompactSession {
-                client_id,
-                selection,
-                response: compact_tx,
-                ownership: compact_ownership,
-            },
-        )
-        .await
-        .expect("queue manual compaction");
-        assert!(status.queued);
+            .unwrap_or_else(|error| panic!("queue manual compaction: {error}"));
+        assert_eq!(handle.queued_followups.load(Ordering::Acquire), 1);
         assert!(
             handle
                 .current_turn
@@ -57997,12 +57995,10 @@ library = "libbcode_shell_plugin.dylib"
             .await
             .expect("queued ownership");
         let (followup_sender, followup_receiver) = mpsc::channel(1);
-        let (response, _completion) = oneshot::channel();
         followup_sender
-            .send(FollowupCommand::CompactSession {
-                client_id: ClientId::new(),
-                selection: SessionModelSelection::default(),
-                response,
+            .send(FollowupCommand::ExecuteSubmission {
+                submission_id: bcode_session_models::SubmissionId("queued".to_owned()),
+                runtime_context: None,
                 ownership,
             })
             .await
@@ -58069,16 +58065,14 @@ library = "libbcode_shell_plugin.dylib"
             )
             .await
             .expect("queued ownership");
-        let (response, _completion) = oneshot::channel();
 
         assert!(
             enqueue_followup_command(
                 &state,
                 session.id,
-                FollowupCommand::CompactSession {
-                    client_id: ClientId::new(),
-                    selection: SessionModelSelection::default(),
-                    response,
+                FollowupCommand::ExecuteSubmission {
+                    submission_id: bcode_session_models::SubmissionId("queued".to_owned()),
+                    runtime_context: None,
                     ownership,
                 },
             )
@@ -58110,12 +58104,10 @@ library = "libbcode_shell_plugin.dylib"
             .await
             .expect("queued ownership");
         let (sender, receiver) = mpsc::channel(1);
-        let (response, _completion) = oneshot::channel();
         sender
-            .send(FollowupCommand::CompactSession {
-                client_id: ClientId::new(),
-                selection: SessionModelSelection::default(),
-                response,
+            .send(FollowupCommand::ExecuteSubmission {
+                submission_id: bcode_session_models::SubmissionId("queued".to_owned()),
+                runtime_context: None,
                 ownership,
             })
             .await

@@ -329,7 +329,7 @@ fn compaction_failure(error: session_operations::CompactError) -> SessionApplica
 }
 
 #[allow(clippy::too_many_lines)] // One public answer for each failure.
-fn compaction_failure_for_daemon(
+pub fn compaction_failure_for_daemon(
     daemon_instance_id: Option<&str>,
     error: session_operations::CompactError,
 ) -> SessionApplicationFailure {
@@ -356,6 +356,10 @@ fn compaction_failure_for_daemon(
                 failure("provider_unavailable", "model provider unavailable")
             }
             CompactionError::Cancelled => failure("cancelled", "context compaction cancelled"),
+            CompactionError::NotStarted => failure(
+                "compaction_not_started",
+                "the queued compaction could not be started and is not run again; request it again",
+            ),
             CompactionError::UncompactableCurrentTurn { .. } => failure(
                 "uncompactable_current_turn",
                 "current turn cannot fit the model input capacity and cannot be partially compacted",
@@ -1051,8 +1055,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
                 failure("unknown_skill", "skill is unavailable")
             }
             session_operations::InvokeSkillError::Invalid(error) => self.session_failure(&error),
-            session_operations::InvokeSkillError::Ownership(error)
-            | session_operations::InvokeSkillError::Admission(error) => self.server_failure(&error),
+            session_operations::InvokeSkillError::Admission(error) => self.server_failure(&error),
         })?;
         Ok(bcode_session_models::MessageAcceptance {
             queued: status.queued,

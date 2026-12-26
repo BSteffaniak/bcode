@@ -182,8 +182,9 @@ async fn dispatch_checkpoint(
         ..
     } = &activation.kind
     else {
-        // Older turns without immutable submission execution identity cannot be retargeted.
-        return Ok(true);
+        // A turn that began with a message of its own, as a skill's does and those of older
+        // sessions, has no immutable execution identity to continue with. It ends as failed.
+        return Ok(false);
     };
     let Some(record) = state
         .sessions

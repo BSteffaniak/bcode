@@ -458,8 +458,11 @@ pub async fn cancel_queued_turn(
     };
     state
         .sessions
-        .cancel_submission(session_id, record.receipt.submission_id)
+        .cancel_submission(session_id, record.receipt.submission_id.clone())
         .await?;
+    state
+        .compaction_waiters
+        .cancel(session_id, &record.receipt.submission_id);
     drop(guard);
     // Wake the actor so the next FIFO item can run.
     let _handle = live_submission_runtime(state, session_id).await;
@@ -891,9 +894,10 @@ pub async fn cancel(
     let guard = lock.lock().await;
     let result = state
         .sessions
-        .cancel_pending_submission(session_id, id, expected, operation_id)
+        .cancel_pending_submission(session_id, id.clone(), expected, operation_id)
         .await
         .map_err(|error| session_failure(state, &error))?;
+    state.compaction_waiters.cancel(session_id, &id);
     drop(guard);
     // Cancellation only changes this input. Wake the actor so the next FIFO item can run.
     let _handle = live_submission_runtime(state, session_id).await;

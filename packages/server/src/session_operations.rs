@@ -523,17 +523,16 @@ pub enum InvokeSkillError {
     Unknown,
     /// Execution metadata is invalid.
     Invalid(bcode_session::SessionError),
-    /// Session ownership could not be acquired.
-    Ownership(super::ServerError),
     /// Queue admission failed.
     Admission(super::ServerError),
 }
 
-/// Prepare and enqueue a skill invocation without writing a transport response.
+/// Durably accept a skill invocation into the session's queue without writing a transport
+/// response.
 ///
 /// # Errors
-/// Returns an error for disabled or unknown skills, invalid execution metadata,
-/// ownership acquisition failure, or queue admission failure.
+/// Returns an error for disabled or unknown skills, invalid execution metadata, or queue
+/// admission failure.
 #[allow(clippy::too_many_arguments)]
 pub async fn invoke_skill(
     state: &Arc<ServerState>,
@@ -562,31 +561,22 @@ pub async fn invoke_skill(
     })
     .validate()
     .map_err(|error| InvokeSkillError::Invalid(error.into()))?;
-    let ownership = state
-        .sessions
-        .acquire_session_ownership(
-            session_id,
-            bcode_session::SessionOwnershipKind::QueuedCommand,
-        )
-        .await
-        .map_err(|error| InvokeSkillError::Ownership(error.into()))?;
-    let mut execution = execution;
-    if execution.agent_profile.is_none() {
-        execution.agent_profile = Some(super::session_agent_selection(state, session_id).await);
-    }
-    let command = super::FollowupCommand::SkillInvocation {
+    super::work_submissions::enqueue(
+        state,
+        session_id,
         client_id,
-        runtime_context: state.client_runtime_context(client_id).await,
-        skill_id,
-        arguments,
-        source: Some(summary.source),
+        runtime_context,
         display_text,
-        execution: Box::new(execution),
-        ownership,
-    };
-    super::enqueue_followup_command(state, session_id, command)
-        .await
-        .map_err(InvokeSkillError::Admission)
+        bcode_session_models::SubmissionWork::Skill {
+            skill_id,
+            arguments,
+            source: Some(summary.source),
+        },
+        execution,
+        None,
+    )
+    .await
+    .map_err(InvokeSkillError::Admission)
 }
 
 /// Return the coherent bounded session catalog for one working directory.
@@ -1575,7 +1565,9 @@ pub async fn cancel_turn(
                 .await
                 .as_ref()
                 .is_some_and(|turn| turn.turn_id == turn_id);
-            current || starting_turn(state, session_id, turn_id).await
+            current
+                || state.running_work.targets(session_id, turn_id)
+                || starting_turn(state, session_id, turn_id).await
         } else {
             false
         }
@@ -1694,7 +1686,7 @@ pub enum CompactError {
     Server(#[from] super::ServerError),
 }
 
-/// Enqueue explicit compaction without waiting for provider execution.
+/// Durably accept an explicit compaction into the session's queue without waiting for provider execution.
 pub async fn compact(
     state: &Arc<ServerState>,
     client_id: bcode_session_models::ClientId,
@@ -1706,13 +1698,19 @@ pub async fn compact(
     {
         return Err(CompactError::IncompatibleActiveNamespace(namespace));
     }
-    let selection = super::session_model_selection_with_runtime_context(
+    let (response, completion) = tokio::sync::oneshot::channel();
+    super::work_submissions::enqueue(
         state,
         session_id,
+        client_id,
         state.client_runtime_context(client_id).await,
+        "/compact".to_owned(),
+        bcode_session_models::SubmissionWork::Compaction,
+        bcode_session_models::TurnExecutionOptions::default(),
+        Some(response),
     )
-    .await;
-    Ok(super::enqueue_compact_session_command(state, session_id, client_id, selection).await?)
+    .await?;
+    Ok(completion)
 }
 
 /// Enqueue an explicitly authorized replacement operation without resetting old allowances.
@@ -1747,7 +1745,17 @@ pub async fn restart_compaction(
 pub async fn complete_compaction(
     completion: tokio::sync::oneshot::Receiver<Result<String, super::CompactionError>>,
 ) -> Result<CompactResult, CompactError> {
-    match completion.await.map_err(super::ServerError::from)? {
+    compact_result(completion.await.map_err(super::ServerError::from)?)
+}
+
+/// What a finished compaction means to whoever asked for it.
+///
+/// # Errors
+/// Returns the failure of a compaction that neither happened nor was unnecessary.
+pub fn compact_result(
+    result: Result<String, super::CompactionError>,
+) -> Result<CompactResult, CompactError> {
+    match result {
         Ok(message) => Ok(CompactResult::Compacted(message)),
         Err(super::CompactionError::PlanUnavailable(reason)) => {
             Ok(CompactResult::Noop(reason.to_string()))

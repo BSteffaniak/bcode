@@ -502,6 +502,9 @@ pub enum CompactionError {
     ProviderUnavailable,
     #[error("compaction cancelled")]
     Cancelled,
+    /// Its start was recorded, but it could not be run; queued work starts at most once.
+    #[error("the queued compaction could not be started and is not run again")]
+    NotStarted,
     #[error(
         "current indivisible turn cannot fit available input capacity: estimated {estimated_tokens} tokens > available {available_input_tokens}"
     )]
