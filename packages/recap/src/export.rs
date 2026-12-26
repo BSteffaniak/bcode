@@ -117,9 +117,9 @@ pub enum ExportError {
 
 /// Render an offline editorial recap with no model-generated markup or remote dependencies.
 ///
-/// All content is escaped. Only explicit source links use HTTP(S), and only upon
-/// activation. Media failures preserve captions and provenance and appear in the
-/// report. A zero media budget produces a useful text-only recap.
+/// All content is escaped. Only explicit source and illustration credit links use
+/// HTTP(S), and only upon activation. Media failures preserve captions and provenance
+/// and appear in the report. A zero media budget produces a useful text-only recap.
 ///
 /// # Errors
 /// Returns an error for invalid/unsupported documents or an unsafe asset root.

@@ -277,7 +277,7 @@ pub enum BlockContent {
         /// Plain text.
         text: String,
     },
-    /// An extracted still image.
+    /// An extracted still image or an external illustration.
     Image {
         /// Image asset reference.
         asset_id: String,
