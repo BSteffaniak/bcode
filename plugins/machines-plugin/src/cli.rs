@@ -100,7 +100,8 @@ enum Operation {
     Stop { name: String },
     /// Set a machine up again, giving it a new identity at the broker.
     ///
-    /// Use it after a failure, or to change what kind of machine it is.
+    /// Use it after a failure, or to change what kind of machine it is. It adds no layers; `apply`
+    /// does.
     Setup {
         name: String,
         /// Kind of machine, from the configuration [default: as it was created].
@@ -112,7 +113,9 @@ enum Operation {
     },
     /// Send your current configuration, Git identity and credentials to machines again.
     ///
-    /// `open` and `start` do this by themselves when something changed.
+    /// `open` and `start` do this by themselves when something changed. They do not notice new
+    /// output of a credential's command, and leave Bcode settings that were edited there; this sets
+    /// those aside as `bcode.toml.replaced`.
     Sync {
         #[arg(required_unless_present = "all")]
         name: Option<String>,
@@ -157,7 +160,8 @@ enum Operation {
     /// End a machine's access and delete it with its disk.
     ///
     /// A computer added with `add` is only taken off the list. A running machine whose checkouts
-    /// hold work that was not pushed is kept, unless told otherwise.
+    /// hold work that was not pushed is kept, unless told otherwise. Work that a machine saved is
+    /// deleted too.
     Delete {
         name: String,
         /// Delete it with whatever was not pushed.
@@ -192,7 +196,7 @@ struct Prepare {
     /// Run every layer again, for example to bring finished builds up to date.
     #[arg(long)]
     again: bool,
-    /// Provider to create it with.
+    /// Provider to create it with. Ignored for a machine that exists.
     #[arg(long)]
     provider: Option<String>,
     /// Hours it may take before the machine stops by itself [default: as configured, else 2].
@@ -212,7 +216,7 @@ pub(crate) struct Create {
     /// Machine whose disk to copy.
     #[arg(long, value_name = "NAME")]
     pub copy_of: Option<String>,
-    /// Start from the provider's plain system, whatever the configuration says.
+    /// Copy no machine, whatever the configuration says. Packed layers are still unpacked.
     #[arg(long, conflicts_with = "copy_of")]
     pub plain: bool,
     /// Provider to create it with.
@@ -272,7 +276,8 @@ struct Task {
 pub(crate) struct Continue {
     /// The machine whose work to go on with.
     pub name: String,
-    /// Name of the new machine [default: the same]. One that exists gets the work added.
+    /// Name of the new machine [default: the same]. One that exists gets the work added, and the
+    /// options for creating one are ignored.
     #[arg(long = "as", value_name = "NAME")]
     pub target: Option<String>,
     /// Provider to create it with [default: the same].
