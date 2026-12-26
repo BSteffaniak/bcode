@@ -58,7 +58,8 @@ pub const TOOL_POLICY_AUTHORIZATION_ACTION_INVOKE: &str = "invoke";
 pub enum ToolPolicyOperation {
     /// Evaluate shell command policy using owner-produced structured analysis.
     Command {
-        /// Original command retained for diagnostics and schema compatibility checks.
+        /// Original command. Policy denies the call when it is missing or differs from the
+        /// analyzed source.
         command: Option<String>,
         /// Complete or explicitly incomplete analysis produced by the shell owner.
         analysis: Option<bcode_shell_command_analysis_models::ShellAnalysis>,
@@ -66,9 +67,10 @@ pub enum ToolPolicyOperation {
         /// expected for a well-formed shell authorization fact.
         analysis_error: Option<bcode_shell_command_analysis_models::ShellAnalysisError>,
     },
-    /// Evaluate web policy for an owner-extracted URL.
+    /// Evaluate web policy for an owner-extracted URL. Without one, web rules are matched against
+    /// `*`.
     Web { url: Option<String> },
-    /// Evaluate read policy for owner-extracted paths.
+    /// Evaluate read policy for owner-extracted paths. With none, no read rule applies.
     Read { paths: Vec<String> },
     /// Evaluate write/edit policy for owner-extracted paths.
     Write {
@@ -79,6 +81,10 @@ pub enum ToolPolicyOperation {
     },
     /// Literal, non-shell process execution. The executable has its own `process.<name>`
     /// tool selector; argv never becomes shell text or grants resource access.
+    ///
+    /// Policy denies an executable file name that is not ASCII alphanumerics or `._-`, more than
+    /// 256 arguments, an argument over 16 KiB or containing NUL, and more than 24 read paths,
+    /// write paths and URLs in total.
     Process {
         executable: String,
         arguments: Vec<String>,
@@ -87,7 +93,8 @@ pub enum ToolPolicyOperation {
         write_paths: Vec<String>,
         network_urls: Vec<String>,
     },
-    /// All resource operations must be authorized. Nested compounds are rejected by policy.
+    /// All resource operations must be authorized. Policy rejects nested compounds, an empty list
+    /// and more than 32 operations.
     Compound { operations: Vec<Self> },
     /// Read-only operation requiring no domain-specific evaluation.
     ReadOnly,
@@ -334,7 +341,8 @@ pub struct EvaluateToolCallRequest {
     /// Exact pinned policy/profile identity for unattended execution. Providers must evaluate the
     /// supplied normalized operation against this identity rather than ambient later policy.
     pub policy_profile: Option<AgentPolicyProfileIdentity>,
-    /// Host current working directory for path-boundary policy checks.
+    /// Host current working directory for path-boundary policy checks. The default agents plugin
+    /// answers `ask` to a request without it.
     pub cwd: Option<String>,
     /// Fully resolved declarative configuration encoded as TOML by the client.
     ///
@@ -419,7 +427,8 @@ pub const AGENT_POLICY_PROFILE_IDENTITY_VERSION: u32 = 1;
 ///
 /// # Errors
 ///
-/// Returns an error for empty provider/profile identities or a malformed SHA-256 digest.
+/// Returns an error for a blank provider or profile ID, or a digest that is not 64 lowercase hex
+/// digits.
 pub fn agent_policy_profile_identity(
     provider_id: &str,
     profile_id: &str,
