@@ -25,6 +25,9 @@ pub struct CommandInvocationRequest {
     pub plugin_id: String,
     /// Unique identity within this caller connection; reuse is rejected by the owner.
     /// 1 to 256 bytes without control characters.
+    ///
+    /// `BcodeClient` opens a connection per invocation, so reusing a settled identity there
+    /// runs the command again.
     pub invocation_id: String,
     /// Optional enabled-agent hint; not permission authority. With a session, it must name
     /// the session's selected agent.
