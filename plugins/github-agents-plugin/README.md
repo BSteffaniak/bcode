@@ -13,9 +13,14 @@ bcode github-agents init            # adds the workflows and asks what to sign i
 gh workflow run agents-rustdoc.yml  # or start it on the Actions page
 ```
 
+`init` needs the GitHub CLI (`gh`), signed in with the right to change the repository, and for a Claude
+subscription also Claude Code (`claude`). It commits the workflows `agents-readme.yml` and
+`agents-rustdoc.yml` to the repository on GitHub; `--jobs NAME,...` names other jobs.
+
 `init` shows what the agents can sign in with and lets you add, replace and remove it. Run it again at
-any time: what is right already stays. `--sign-in` and `--sign-out` do the same without asking. Signing
-out deletes the secret; revoke the key or token itself where you made it.
+any time: what is right already stays. `--sign-in` and `--sign-out` do the same without the list; both
+take `anthropic-key` or `claude-subscription`. Signing out deletes the secret; revoke the key or token
+itself where you made it.
 
 To do it by hand, add a workflow to your repository, for example `.github/workflows/rustdoc.yml`:
 
@@ -74,7 +79,7 @@ packages are left for the next run.
 | `guidance` | what the agents should observe besides, for this run |
 | `model` | Claude model |
 | `runners`, `per-runner`, `at-once` | 10 runners at most, 8 packages for each, 4 agents at once |
-| `bcode` | release of Bcode to use; it has to have this plugin |
+| `bcode` | release of Bcode to use, `latest` unless set; it has to have this plugin |
 | `setup` | shell commands that install what the check of the whole repository needs |
 
 ## Your own jobs
@@ -101,7 +106,9 @@ prompt = "Bring CHANGELOG.md of {package} in {path} up to date with the code."
 ```
 
 `only_docs = true` accepts changes to Rust's `///` and `//!` comments alone, so that a run cannot
-change what the code does. Packages are those of the Cargo workspace.
+change what the code does. Packages are those of the Cargo workspace; one in the repository's root
+directory counts only as part of the repository as a whole (`root = true`).
 
-The checks run in the job that has the sign-in, but without it in their environment. Only let people
-you trust start these workflows and change the files they read.
+`check` runs in the workflow job that has the sign-in, but without it in its environment; `verify` runs
+in a job that is not given it. Only let people you trust start these workflows and change the files they
+read.
