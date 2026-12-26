@@ -15,6 +15,9 @@ Read the code before you judge its documentation. For what other packages can us
   can panic have `# Panics`; unsafe ones have `# Safety`,
 * what the documentation claims is what the code does.
 
+Begin each with a paragraph of one short sentence, and say more in further ones. Put the names of code
+in backticks, or in links where they resolve.
+
 Correct what is wrong first; that matters most. Leave alone what is correct: do not rephrase it, and
 do not restate names or types in other words. Private items need documentation only where the present
 one is wrong. Do not add code examples.

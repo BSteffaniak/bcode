@@ -1,2 +1,6 @@
 extends = "rustdoc"
 context = ["AGENTS.md"]
+verify = """
+cargo clippy --workspace --all-targets --locked -- -D warnings &&
+cargo doc --workspace --no-deps --locked
+"""
