@@ -36,7 +36,8 @@ impl PoolMigration {
     /// Mark a reviewed pool as the automatic default using a registered provider capability.
     ///
     /// # Errors
-    /// Rejects missing pools, mismatched owners, and conflicting default identities.
+    /// Rejects empty identities, missing pools, mismatched owners, conflicting default
+    /// identities, and a missing, unreadable, or invalid shared policy.
     pub fn mark_default(
         &mut self,
         pool: &str,
@@ -125,7 +126,8 @@ impl PoolMigration {
     /// account metadata, cooldowns or preferences in runtime state are touched.
     ///
     /// # Errors
-    /// Rejects changed/symlink sources, locking or I/O failures. A publication I/O failure
+    /// Rejects changed/symlink sources, an existing backup with different contents, and
+    /// locking or I/O failures. A publication I/O failure
     /// may leave a prefix applied; backups are retained and replanning is supported.
     pub fn apply(self) -> Result<(), ConfigError> {
         let mut ordered: Vec<_> = self.edits.iter().collect();
@@ -229,8 +231,9 @@ fn document(contents: &str) -> Result<DocumentMut, ConfigError> {
 /// This is read-only until `apply`; differing definitions are never merged heuristically.
 ///
 /// # Errors
-/// Rejects conflicting policies, existing foreign references, malformed TOML, symlinks,
-/// duplicate paths. Context-local policy is untouched and is not globalized.
+/// Rejects an empty source list, missing presets, conflicting or invalid policies, existing
+/// foreign references, malformed TOML, symlinks, duplicate paths, and I/O failures.
+/// Context-local policy is untouched and is not globalized.
 pub fn plan(destination: &Path, sources: &[PathBuf]) -> Result<PoolMigration, ConfigError> {
     if sources.is_empty() {
         return Err(invalid("Select at least one model preset"));

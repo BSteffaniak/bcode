@@ -1,3 +1,4 @@
+//! User preferences for which model a launch starts with.
 //!
 //! Only confirmed interactive choices may update history.
 //! No project file or declarative configuration is a preference store.
@@ -53,7 +54,7 @@ pub enum Preference {
         /// Account to use without fallback.
         auth_profile: String,
     },
-    /// Require exactly one matching complete, authenticated model profile.
+    /// Require exactly one matching complete model profile with a declared account or pool.
     Partial {
         /// Provider identity is always required.
         provider_plugin_id: String,

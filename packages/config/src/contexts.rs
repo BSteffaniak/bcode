@@ -139,7 +139,8 @@ fn validate_id(id: &str) -> Result<(), ConfigError> {
 /// Length framing prevents ambiguous concatenation. This is an identity, never a path.
 ///
 /// # Errors
-/// Returns an error for an invalid context ID or empty local name.
+/// Returns an error for an invalid context ID, a local name that is empty, uses unsupported
+/// characters or the reserved `ctx-` prefix, or a qualified name over 64 bytes.
 pub fn qualify(context: &str, local: &str) -> Result<String, ConfigError> {
     validate_id(context)?;
     if local.is_empty()

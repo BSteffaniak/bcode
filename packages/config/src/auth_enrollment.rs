@@ -12,8 +12,9 @@ use super::{
 /// Credentials must already have been saved successfully by the caller.
 ///
 /// # Errors
-/// Returns an error without replacing registry state for concurrent edits, unreadable or
-/// unsupported state, conflicting profiles/bindings, or failed atomic persistence.
+/// Returns an error without replacing registry state for concurrent edits, lock failure,
+/// unreadable or unsupported state, empty identities, conflicting profile, binding or pool
+/// ownership, or failed atomic persistence.
 pub fn publish_auth_enrollment(
     expected: &RuntimeAuthSubscriptions,
     name: &str,

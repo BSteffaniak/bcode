@@ -1305,7 +1305,8 @@ impl OnboardingConfig {
 pub struct ConfigRecoveryConfig {
     /// `any` reads every file the launch loaded, wherever it lives or a symlink to it points;
     /// `confined` reads only the working directory, the configuration directory and
-    /// `allowed_roots`. Either way, a file that changed since launch is refused.
+    /// `allowed_roots`. Either way, replay is refused when a file appeared or disappeared since
+    /// launch, or an edit changed the configuration that affects execution.
     #[serde(default)]
     pub reads: ConfigRecoveryReads,
     /// Further absolute directories `confined` reads may use.
@@ -2265,7 +2266,8 @@ impl Default for SessionStorageConfig {
 pub struct StateConfig {
     /// Absolute primary state root. When unset, the XDG-derived default applies.
     pub root: Option<PathBuf>,
-    /// Absolute canonical session store root. When unset, `<root>/sessions` applies.
+    /// Absolute canonical session store root, used when the primary state root is `root` or the
+    /// XDG-derived default. When unset, `<root>/sessions` applies.
     pub sessions_root: Option<PathBuf>,
     /// Named state locations keyed by profile name.
     #[config_doc(nested, map_key = "<profile>")]
@@ -4559,7 +4561,8 @@ pub struct ModelConfig {
     #[config_doc(nested, map_key = "<alias>")]
     #[serde(default)]
     pub aliases: BTreeMap<String, ModelAliasConfig>,
-    /// Provider/model metadata keyed by provider and model id.
+    /// Model metadata keyed by model id; an entry's `provider_plugin_id` can restrict it to one
+    /// provider.
     #[config_doc(nested, map_key = "<provider-or-model>")]
     #[serde(default)]
     pub metadata: BTreeMap<String, ModelMetadataConfig>,
@@ -4593,6 +4596,7 @@ pub enum ModelIgnoreSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelIgnoreMatch {
     pub source: ModelIgnoreSource,
+    /// The matching model id or `*pattern*`; both, joined with `; `, when config and state match.
     pub rule: String,
 }
 
@@ -4604,6 +4608,7 @@ pub struct EffectiveModelIgnoreRules {
 }
 
 impl EffectiveModelIgnoreRules {
+    /// Return the rule that hides `model_id`, if any. Patterns match as substrings.
     #[must_use]
     pub fn is_ignored(&self, model_id: &str) -> Option<ModelIgnoreMatch> {
         let config_rule = ignore_rule_match(&self.config, model_id);
@@ -4638,11 +4643,13 @@ fn ignore_rule_match(rules: &ModelIgnoreConfig, model_id: &str) -> Option<String
 }
 
 impl ModelConfig {
+    /// The configured tool round limit, treating zero as unset.
     #[must_use]
     pub fn effective_max_tool_rounds(&self) -> Option<u32> {
         self.max_tool_rounds.filter(|rounds| *rounds > 0)
     }
 
+    /// The prompt cache mode, forced to aggressive by the explicit cached transcript strategy.
     #[must_use]
     pub const fn effective_prompt_cache_mode(&self) -> bcode_model::PromptCacheMode {
         match self.context_strategy.mode {
@@ -4653,6 +4660,7 @@ impl ModelConfig {
         }
     }
 
+    /// The conversation reuse mode, forced off by the explicit cached transcript strategy.
     #[must_use]
     pub const fn effective_conversation_reuse_mode(&self) -> bcode_model::ConversationReuseMode {
         match self.context_strategy.mode {
@@ -5340,6 +5348,8 @@ pub struct ResolvedModelSelection {
     pub model_id: Option<String>,
     /// Winning source of the effective model ID.
     pub model_source: Option<ModelSelectionSource>,
+    /// Configured model ID or alias name before alias resolution; environment model overrides
+    /// do not change it.
     pub selected_model_id: Option<String>,
     pub model_profile: Option<String>,
     pub auth_profile: Option<String>,
@@ -5625,14 +5635,17 @@ fn enable_plugin_unless_disabled(selection: &mut PluginSelection, plugin_id: &st
     }
 }
 
-/// Errors returned by config loading.
+/// Errors returned by configuration and user state operations.
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    /// A file or directory operation failed.
     #[error("I/O error while reading {path}: {source}")]
     Io {
         path: PathBuf,
         source: std::io::Error,
     },
+    /// Configuration or state could not be validated, parsed, encoded, locked or updated, or
+    /// conflicts with existing data.
     #[error("composition error: {message}")]
     Composition { message: String },
     #[error("unknown permission category: {0}")]
@@ -5820,8 +5833,9 @@ fn validate_config_value(value: toml::Value, context: &str) -> Result<BcodeConfi
 /// the runtime permissions state file.
 ///
 /// Runtime rules live in `$BCODE_STATE_DIR/permissions.toml` (or the XDG state
-/// directory) rather than `bcode.toml`, so declarative configuration (for
-/// example a read-only Nix-managed `bcode.toml`) is never touched. When merged
+/// directory; `$BCODE_PERMISSIONS_STATE` names a different file) rather than
+/// `bcode.toml`, so declarative configuration (for example a read-only
+/// Nix-managed `bcode.toml`) is never touched. When merged
 /// at load time, state-file rules win over same-pattern rules declared in
 /// `bcode.toml`.
 ///
@@ -6467,7 +6481,9 @@ pub fn load_runtime_auth_subscriptions() -> RuntimeAuthSubscriptions {
 ///
 /// # Errors
 ///
-/// Returns an error when the registry cannot be written.
+/// Returns an error when plugin ownership is missing, the auth profile, storage
+/// profile, provider, or scheme is empty, an existing profile, pool, or pool
+/// member conflicts, or the registry cannot be locked, read, or written.
 pub fn register_runtime_auth_subscription(
     pool: &str,
     profile: RuntimeAuthSubscriptionProfile,
@@ -6577,7 +6593,7 @@ pub fn register_runtime_auth_subscription(
 /// # Errors
 ///
 /// Returns an error when ownership is incomplete, an existing runtime entry conflicts, or the
-/// runtime metadata file cannot be written.
+/// runtime metadata file cannot be locked, read, or written.
 pub fn register_runtime_auth_profile(
     profile_name: &str,
     profile: RuntimeAuthProfile,
@@ -6661,7 +6677,7 @@ impl RuntimeAuthProfileRemoval {
 ///
 /// # Errors
 ///
-/// Returns an error when the runtime metadata file cannot be written.
+/// Returns an error when the runtime metadata file cannot be locked, read, or written.
 pub fn remove_runtime_auth_profile(
     profile_name: &str,
     owner_plugin_id: &str,
@@ -6746,7 +6762,8 @@ pub fn remove_runtime_auth_profile_from(
 ///
 /// # Errors
 ///
-/// Returns an error when the pool/profile is unknown or runtime metadata cannot be written.
+/// Returns an error when the pool ID is empty, the pool/profile is unknown, configuration
+/// cannot be loaded, or runtime metadata cannot be locked, read, or written.
 pub fn set_runtime_auth_pool_preference(
     pool: &str,
     profile: Option<&str>,
@@ -6827,7 +6844,8 @@ pub struct EffectiveAuthPoolOrder {
     pub preferred_profile: Option<String>,
     /// Preference source label: `interactive_state`, `declarative`, `selected_profile`, or `pool_order`.
     pub preference_source: Option<String>,
-    /// Invalid persisted/configured preference surfaced without guessing.
+    /// Conflicting automatic pools, or an invalid persisted/configured preference, surfaced
+    /// without guessing.
     pub degraded_reason: Option<String>,
 }
 
@@ -7078,7 +7096,8 @@ pub fn default_state_dir() -> PathBuf {
 ///
 /// Resolution precedence:
 ///
-/// * `$BCODE_SESSION_STORE_DIR` if set.
+/// * The session root of a process-scoped explicit state selection, if one is active.
+/// * Otherwise `$BCODE_SESSION_STORE_DIR` if set.
 /// * Otherwise `<default_state_dir>/sessions`.
 #[must_use]
 pub fn default_session_store_dir() -> PathBuf {
@@ -7099,9 +7118,10 @@ pub fn default_session_store_dir_with_environment(environment: &impl ConfigEnvir
 
 /// Return the default Bcode state directory for an explicit environment.
 ///
-/// Selection precedence matches [`resolve_state_location_set_with_environment`]:
-/// a process-scoped explicit selection outranks `BCODE_STATE_DIR`, which outranks
-/// the XDG-derived default chain. This function performs no validation; callers
+/// A process-scoped explicit selection outranks `BCODE_STATE_DIR`, which outranks
+/// the XDG-derived default chain. Unlike
+/// [`resolve_state_location_set_with_environment`], this does not consult `[state]`
+/// configuration. This function performs no validation; callers
 /// that must fail closed on an unavailable location use
 /// [`resolve_state_location_set`].
 #[must_use]
@@ -7462,9 +7482,10 @@ impl StateLocationSelection {
 ///
 /// # Errors
 ///
-/// Returns an error when a selected location is relative, undeclared, missing,
-/// not a directory, or not writable. Resolution never substitutes a different
-/// location.
+/// Returns an error when a selected or readable location is relative, names an
+/// undeclared profile or one without a root, cannot be created or reached, is not
+/// a directory, or is not writable. Missing directories are created. Resolution
+/// never substitutes a different location.
 pub fn resolve_state_location_set(
     config: &StateConfig,
     selection: &StateLocationSelection,
@@ -7483,17 +7504,20 @@ pub fn resolve_state_location_set(
 /// * `[state] root`.
 /// * XDG-derived default chain.
 ///
-/// Session-root selection precedence, highest first:
+/// Primary session-root selection precedence, highest first:
 ///
 /// * `BCODE_SESSION_STORE_DIR` environment variable.
 /// * The selected profile's `sessions_root`.
-/// * `[state] sessions_root`.
+/// * `[state] sessions_root`, only when the root is `[state] root` or the XDG default.
 /// * `<primary root>/sessions`.
+///
+/// Readable profiles use their own `sessions_root` or `<root>/sessions`.
 ///
 /// # Errors
 ///
-/// Returns an error when a selected location is relative, undeclared, missing,
-/// not a directory, or not writable.
+/// Returns an error when a selected or readable location is relative, names an
+/// undeclared profile or one without a root, cannot be created or reached, is not
+/// a directory, or is not writable. Missing directories are created.
 pub fn resolve_state_location_set_with_environment(
     config: &StateConfig,
     selection: &StateLocationSelection,
@@ -8119,7 +8143,7 @@ pub fn load_saved_tui_appearance_from(path: &Path) -> Result<SavedTuiAppearance,
 ///
 /// # Errors
 ///
-/// Returns an error when the name is empty or the state cannot be written.
+/// Returns an error when the name is empty or the state cannot be read or written.
 pub fn set_tui_theme_selection(name: &str) -> Result<PathBuf, ConfigError> {
     if name.trim().is_empty() {
         return Err(ConfigError::Composition {
@@ -8153,7 +8177,7 @@ pub fn load_tui_profile_selection_from(path: &Path) -> Result<Option<String>, Co
 ///
 /// # Errors
 ///
-/// Returns an error when the name is empty or the state cannot be written.
+/// Returns an error when the name is empty or the state cannot be read or written.
 pub fn set_tui_profile_selection(name: Option<&str>) -> Result<PathBuf, ConfigError> {
     set_tui_profile_selection_at(&default_tui_state_path(), name)
 }
@@ -8162,7 +8186,7 @@ pub fn set_tui_profile_selection(name: Option<&str>) -> Result<PathBuf, ConfigEr
 ///
 /// # Errors
 ///
-/// Returns an error when the name is empty or the state cannot be written.
+/// Returns an error when the name is empty or the state cannot be read or written.
 pub fn set_tui_profile_selection_at(
     path: &Path,
     name: Option<&str>,
@@ -8234,7 +8258,7 @@ pub fn update_tui_contrast_override_at(
 ///
 /// # Errors
 ///
-/// Returns an error when the state cannot be written.
+/// Returns an error when the state cannot be read or written.
 pub fn clear_tui_theme_selection() -> Result<PathBuf, ConfigError> {
     update_saved_tui_appearance(&default_tui_state_path(), |saved| saved.theme = None)
 }

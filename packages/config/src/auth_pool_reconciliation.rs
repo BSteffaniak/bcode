@@ -8,7 +8,9 @@ use super::{ConfigError, RuntimeAuthSubscriptionPool, RuntimeAuthSubscriptions};
 /// retain source observations so interruption before registry publication is retryable.
 ///
 /// # Errors
-/// Rejects stale snapshots, unknown registry representations, or failed observation preservation.
+/// Rejects stale snapshots, a missing source pool or one equal to the destination, unknown
+/// registry representations, failed observation preservation, or locking, backup, or write
+/// failures.
 pub fn publish_auth_pool_reconciliation<G>(
     expected: &RuntimeAuthSubscriptions,
     source: &str,

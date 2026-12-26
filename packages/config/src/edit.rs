@@ -73,7 +73,8 @@ pub(crate) fn atomic_replace(path: &Path, contents: &[u8]) -> std::io::Result<()
 /// Interactive presentation and authentication storage have dedicated APIs and are rejected.
 ///
 /// # Errors
-/// Returns an error for an unsupported field, malformed TOML, or invalid configuration.
+/// Returns an error for an unsupported field or value, an unreadable file, malformed TOML, or
+/// invalid configuration.
 pub fn plan_field_edit(
     path: PathBuf,
     keys: &[String],
@@ -238,8 +239,9 @@ impl PolicyConfigEdit {
 /// Plan remembering a default in the current, verified single-file configuration context.
 ///
 /// # Errors
-/// Rejects inline, layered, context-scoped, stale, unconfined, or otherwise unreproducible
-/// policy. Explicit multi-file/context editing requires a separate caller-owned workflow.
+/// Rejects inline, context-scoped, stale, unconfined, or otherwise unreproducible policy,
+/// several active files, an invalid preference, or an uneditable destination. Explicit
+/// multi-file/context editing requires a separate caller-owned workflow.
 pub fn plan_execution_preference_with_policy(
     effective: &BcodeConfig,
     reference: &crate::recovery::ConfigRecoveryReference,
@@ -298,8 +300,8 @@ pub struct PluginConfigurationUpdate<'a> {
 /// Native preparation must be revalidated immediately before application by the caller.
 ///
 /// # Errors
-/// Rejects unsupported/stale policy, duplicate targets, invalid plugin IDs/settings, stale
-/// expected values, invalid preference, malformed files, or I/O errors.
+/// Rejects unsupported/stale policy, no updates or more than 16, duplicate targets, invalid
+/// plugin IDs/settings, stale expected values, invalid preference, malformed files, or I/O errors.
 pub fn plan_execution_setup_with_policy(
     effective: &BcodeConfig,
     reference: &crate::recovery::ConfigRecoveryReference,
@@ -320,7 +322,8 @@ pub fn plan_execution_setup_with_policy(
 /// All plugin updates share one provenance-fenced atomic replacement.
 ///
 /// # Errors
-/// Rejects stale configuration, unsupported edit policy or conflicting plugin settings.
+/// Rejects stale configuration, unsupported edit policy, no updates or more than 16, duplicate
+/// or invalid targets, conflicting plugin settings, malformed files, or I/O errors.
 pub fn plan_native_setup_with_policy(
     effective: &BcodeConfig,
     reference: &crate::recovery::ConfigRecoveryReference,

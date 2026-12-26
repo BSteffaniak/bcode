@@ -114,7 +114,8 @@ fn read(path: &Path) -> Result<AccountSettings, super::ConfigError> {
 /// Read canonical account settings without creating or repairing state.
 ///
 /// # Errors
-/// Fails closed on corrupt, oversized, or unreadable metadata.
+/// Fails for an invalid configuration key, and closed on corrupt, oversized, or unreadable
+/// metadata.
 pub fn load(root: &Path, key: &str) -> Result<AccountSettings, super::ConfigError> {
     read(&path(root, key)?)
 }

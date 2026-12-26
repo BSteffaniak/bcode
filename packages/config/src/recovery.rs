@@ -1077,7 +1077,8 @@ pub fn load_config_with_recovery_context(
 }
 
 /// Retain load-time sources and recognize only typed context/profile patches.
-/// Other inline keys remain explicitly unavailable; their values are discarded.
+/// Other inline keys, except execution-neutral tables, mark inline overrides as present
+/// and therefore unavailable; their values are discarded.
 #[must_use]
 pub fn sources_from_overrides(
     cwd: &Path,

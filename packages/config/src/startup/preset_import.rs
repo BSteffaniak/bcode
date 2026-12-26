@@ -26,8 +26,9 @@ pub struct Review {
 /// credentials and arbitrary provider settings are deliberately not part of a target.
 ///
 /// # Errors
-/// Rejects unresolved, unowned, pooled or unsupported selections rather than choosing
-/// one member, copying secrets, or silently changing the account source.
+/// Rejects invalid preset names, a remembered startup choice as the active source, and
+/// unresolved, unowned, pooled or unsupported selections rather than choosing one member,
+/// copying secrets, or silently changing the account source.
 pub fn preview(config: &BcodeConfig, source: Source<'_>, name: &str) -> Result<Review, String> {
     if name.is_empty()
         || name.len() > 1024
