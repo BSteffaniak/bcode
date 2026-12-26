@@ -460,6 +460,23 @@ fn default_linked_tessdata_dir() -> PathBuf {
     bcode_tesseract_sys::compiled_tessdata_prefix().map_or_else(resolve_tessdata_dir, PathBuf::from)
 }
 
+/// Tessdata directory to initialize a linked backend with, or `None` for the library's own.
+///
+/// Only a system library has tessdata of its own. It is used when nobody chose a directory and
+/// the per-user one lacks a requested language.
+fn linked_tessdata_dir(language: &str) -> Option<PathBuf> {
+    let directory = default_linked_tessdata_dir();
+    let chosen = bcode_tesseract_sys::compiled_tessdata_prefix().is_some()
+        || env::var_os("TESSDATA_PREFIX").is_some();
+    let complete = language
+        .split('+')
+        .all(|language| directory.join(format!("{language}.traineddata")).is_file());
+    if cfg!(bcode_tesseract_system) && !chosen && !complete {
+        return None;
+    }
+    Some(directory)
+}
+
 fn resolve_confined_runtime_paths(
     runtime_root: &Path,
     version: &str,
@@ -760,6 +777,8 @@ pub struct InitOptions {
     /// Optional tessdata directory. Without one, a dynamic runtime uses its own
     /// tessdata; a linked backend uses embedded traineddata for the language,
     /// else the build-time `BCODE_TESSDATA_PREFIX`, else `resolve_tessdata_dir()`.
+    /// A system library uses its own tessdata when `TESSDATA_PREFIX` is not set and
+    /// that directory lacks the language.
     pub datapath: Option<PathBuf>,
     /// Tesseract language code, such as `eng`.
     pub language: String,
@@ -920,26 +939,27 @@ impl TesseractEngine {
             return self.init_embedded(data, &options.language, engine_mode);
         }
         let datapath = match (&self.backend, &options.datapath) {
-            (_, Some(datapath)) => datapath.clone(),
-            (Backend::Dynamic(runtime), None) => runtime.tessdata_dir.clone(),
-            (Backend::Linked, None) => default_linked_tessdata_dir(),
+            (_, Some(datapath)) => Some(datapath.clone()),
+            (Backend::Dynamic(runtime), None) => Some(runtime.tessdata_dir.clone()),
+            (Backend::Linked, None) => linked_tessdata_dir(&options.language),
         };
         // Tesseract appends `/<language>.traineddata`, which Win32 does not normalize
         // inside verbatim (`\\?\`) paths produced by canonicalization.
-        let datapath_string = dunce::simplified(&datapath).to_string_lossy().into_owned();
-        let datapath_c = CString::new(datapath_string.clone())?;
+        let datapath = datapath.map(|path| dunce::simplified(&path).to_string_lossy().into_owned());
+        let datapath_c = datapath.clone().map(CString::new).transpose()?;
+        // Without a datapath the library looks in its own tessdata directory.
+        let datapath_ptr = datapath_c
+            .as_ref()
+            .map_or(ptr::null(), |path| path.as_ptr());
         let language_c = CString::new(options.language.clone())?;
         let result = unsafe {
             match &self.backend {
-                Backend::Linked => linked_init2(
-                    self.handle,
-                    datapath_c.as_ptr(),
-                    language_c.as_ptr(),
-                    engine_mode,
-                ),
+                Backend::Linked => {
+                    linked_init2(self.handle, datapath_ptr, language_c.as_ptr(), engine_mode)
+                }
                 Backend::Dynamic(runtime) => (runtime.symbols.init2)(
                     self.handle,
-                    datapath_c.as_ptr(),
+                    datapath_ptr,
                     language_c.as_ptr(),
                     engine_mode,
                 ),
@@ -947,7 +967,7 @@ impl TesseractEngine {
         };
         if result != 0 {
             return Err(Error::Init {
-                datapath: datapath_string,
+                datapath: datapath.unwrap_or_else(|| "<library default>".to_string()),
                 language: options.language.clone(),
             });
         }

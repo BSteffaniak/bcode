@@ -22,8 +22,9 @@ linked engine without an explicit datapath initializes an embedded language from
 languages and `+`-joined combinations read `<language>.traineddata` from `TESSDATA_PREFIX`, or else
 from bcode's per-user data directory (`~/.local/share/bcode/tessdata` on Linux,
 `~/Library/Application Support/bcode/tessdata` on macOS, `%APPDATA%\bcode\tessdata` on Windows).
-System and vendored builds embed no tessdata, so this applies to every language there, and the
-system Tesseract's own tessdata directory is not used by default.
+System and vendored builds embed no tessdata, so this applies to every language there. A system
+library falls back to its own tessdata directory when `TESSDATA_PREFIX` is not set and bcode's
+directory lacks the language.
 
 `bundled-tesseract-dynamic` instead builds each selected version as a shared library with its own
 tessdata directory and loads it at runtime. Selecting more than one version requires dynamic

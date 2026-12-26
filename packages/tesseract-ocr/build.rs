@@ -7,11 +7,16 @@ use std::env;
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(bcode_tesseract_linked)");
     println!("cargo::rustc-check-cfg=cfg(bcode_tesseract_bundled_static)");
+    println!("cargo::rustc-check-cfg=cfg(bcode_tesseract_system)");
     println!("cargo::rerun-if-env-changed=BCODE_TESSERACT_LINK_MODE");
     let linkage = env::var("DEP_TESSERACT_LINKAGE")
         .expect("bcode_tesseract_sys must report its Tesseract linkage");
     match linkage.as_str() {
-        "system" | "vendored" => println!("cargo::rustc-cfg=bcode_tesseract_linked"),
+        "system" => {
+            println!("cargo::rustc-cfg=bcode_tesseract_linked");
+            println!("cargo::rustc-cfg=bcode_tesseract_system");
+        }
+        "vendored" => println!("cargo::rustc-cfg=bcode_tesseract_linked"),
         "bundled-static" => {
             println!("cargo::rustc-cfg=bcode_tesseract_linked");
             println!("cargo::rustc-cfg=bcode_tesseract_bundled_static");
