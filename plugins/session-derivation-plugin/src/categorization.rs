@@ -58,6 +58,9 @@ pub struct NewestRequestFacts {
 
 /// Extract signals from at most 8192 characters and 512 words of one request.
 /// The returned value contains only fixed vocabulary, regardless of input contents.
+///
+/// Quoted or backticked text gives no signals.
+/// Nor does a word with anything but ASCII letters and apostrophes inside its surrounding `.,;:!?`.
 #[must_use]
 pub fn newest_request_facts(input: &str) -> NewestRequestFacts {
     let bounded = intent::lexical_projection(input);
@@ -240,9 +243,11 @@ use bcode_plugin_sdk::categorization::contract::RankCandidate;
 
 /// Rank already eligible cards without IO, inference, persistence or title inspection.
 ///
+/// A query with no axis, or with `other` on either, matches nothing.
+///
 /// # Errors
-/// Rejects future versions, invalid axis vocabulary, oversized pages, duplicate
-/// identities and invalid label vocabulary. Stale/missing labels retain baseline.
+/// Rejects versions other than 1, invalid axis vocabulary, pages over 100 candidates,
+/// duplicate identities and invalid label vocabulary. Stale/missing labels retain baseline.
 pub fn rank(request: &RankRequest) -> Result<RankResponse, &'static str> {
     if request.version != 1 || request.candidates.len() > 100 {
         return Err("invalid ranking version or bound");
