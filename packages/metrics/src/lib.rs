@@ -977,6 +977,8 @@ impl MetricsRegistry {
     }
 
     /// Time an async operation and record its duration with the supplied labels.
+    ///
+    /// The outcome is `ok` whatever the output; use [`Self::time_result_async`] to record errors.
     pub async fn time_async<F, T>(
         &self,
         name: impl Into<String>,

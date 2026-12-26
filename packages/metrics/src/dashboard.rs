@@ -118,9 +118,9 @@ pub enum MetricFilterOp {
     Exists,
     /// Target is missing.
     Missing,
-    /// Numeric target is greater than value.
+    /// Event integer value is greater than value; never matches other targets, even numeric labels.
     GreaterThan,
-    /// Numeric target is less than value.
+    /// Event integer value is less than value; never matches other targets, even numeric labels.
     LessThan,
 }
 
