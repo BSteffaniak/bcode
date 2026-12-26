@@ -46,6 +46,8 @@ pub struct AuthStatus {
 }
 impl AuthStatus {
     /// What the installation is signed in with, in words.
+    ///
+    /// `None` if signed out, or if the method is [`AuthMethod::None`] or [`AuthMethod::Other`].
     #[must_use]
     pub fn sign_in(&self) -> Option<&'static str> {
         if !self.logged_in {

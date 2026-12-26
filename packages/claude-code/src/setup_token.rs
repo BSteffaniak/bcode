@@ -9,7 +9,7 @@ const LENGTH: usize = 80;
 ///
 /// # Errors
 ///
-/// * The text is something else, or only a part of a token
+/// * The text is something else, or a token missing its start or cut to under 80 characters
 pub fn parse_setup_token(text: &str) -> Result<String, String> {
     let token = text.trim();
     let whole = token.len() >= LENGTH

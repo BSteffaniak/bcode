@@ -52,7 +52,7 @@ pub enum Error {
     /// an error, or a submission UUID was reused.
     #[error("unsupported or malformed Claude Code protocol")]
     Protocol,
-    /// A configured memory/concurrency bound was exceeded.
+    /// A configured or fixed memory/concurrency bound was exceeded.
     #[error("Claude Code transport bound exceeded")]
     Capacity,
     /// Native process or observation stream ended without a delivery guarantee.
@@ -67,8 +67,8 @@ pub enum Error {
     /// No native-confirmed identity arrived, or it contradicted the requested association.
     #[error("Claude Code session identity is missing or mismatched")]
     SessionIdentity,
-    /// The `--version` probe failed, or its output is neither the expected version nor a
-    /// well-formed `X.Y.Z (Claude Code)`.
+    /// The `--version` probe exited unsuccessfully, or its output is neither the expected version
+    /// nor a well-formed `X.Y.Z (Claude Code)`.
     #[error("Claude Code executable version mismatch")]
     VersionMismatch,
 }

@@ -28,7 +28,8 @@ pub enum Settlement {
     Running,
     /// The native session or an unanswered callback is waiting on the host.
     RequiresAction,
-    /// Idle after a result, with no tracked or background work and nothing queued.
+    /// Idle after a result, with no tracked or background work and nothing queued. Never
+    /// reported once a background shell has been observed in this process.
     Settled,
     /// The transport was lost or faulted.
     Uncertain,
@@ -140,6 +141,8 @@ pub enum Event {
     CallbackCancelled {
         request_id: String,
     },
+    /// A native message changed the settlement. Changes from submissions, callbacks or transport
+    /// loss send no event of their own.
     Settlement(Settlement),
 }
 

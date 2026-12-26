@@ -383,6 +383,8 @@ impl ClaudeSession {
     }
     /// Launch with bounded in-process SDK MCP server names. `McpMessage` callbacks
     /// are routed to the caller; this library never executes tools itself.
+    /// It does answer `initialize`, `ping`, `notifications/initialized` and, during control
+    /// initialization, `tools/list` (with no tools).
     /// # Errors
     /// Same as `spawn`, or more than 32 or invalid/duplicate server identities.
     pub async fn spawn_with_sdk_servers(
@@ -729,6 +731,8 @@ impl ClaudeClient {
     }
     /// Wait for confirmed identity after custom control initialization (for example hooks).
     /// Does not consume the observation queue or send a native request.
+    /// Missing identity within the bound terminates the process; an ordinary new session reports
+    /// none before its first submission.
     /// # Errors
     /// Uninitialized or faulted transport, missing identity within the bound, or contradictory
     /// identity.
@@ -870,8 +874,9 @@ impl ClaudeClient {
     ) -> Result<DeliveryReceipt, Error> {
         self.submit_inner(text, native_session_id, Some(uuid)).await
     }
-    /// Read native MCP status and return only the host-tools connection category: `connected`,
-    /// `failed`, `pending`, `disabled`, `needs_auth`, `missing` or `unknown`.
+    /// Read native MCP status and return only the connection category of the host-tools server,
+    /// which must be named `bcode-tools`: `connected`, `failed`, `pending`, `disabled`,
+    /// `needs_auth`, `missing` or `unknown`.
     /// Raw native errors, server URLs and account metadata are never returned.
     /// # Errors
     /// Uninitialized/closed transport, unsupported native operation or bounded timeout.

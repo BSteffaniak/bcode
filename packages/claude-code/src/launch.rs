@@ -13,7 +13,8 @@ pub enum BillingRoute {
     /// Claude Code does, from its own login, its settings and the sign-in variables it is
     /// given: a Claude account, a token, an API key, a key helper or a cloud provider.
     NativeAccount,
-    /// An API key Bcode delivers to this process.
+    /// An API key Bcode delivers to this process as `ANTHROPIC_API_KEY` in
+    /// [`LaunchOptions::environment`]. Variables that would replace or redirect it are rejected.
     ApiKey,
 }
 /// Whether native user/project settings remain active. Managed policy is never bypassed.
@@ -28,12 +29,16 @@ pub enum SettingsInheritance {
 #[derive(Clone, Default)]
 pub struct NativeEnvironment(pub BTreeMap<String, String>);
 /// Memory and concurrency bounds, not completion timers.
+///
+/// Launch rejects zero values, `frame_bytes` above 64 MiB, `queued_event_bytes` below
+/// `frame_bytes` or above 1 GiB, `active_tasks` above 4096 and other counts above 1024.
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// Largest native frame read; a longer one is skipped with a notice. Also bounds outgoing
     /// frames and the output of the `auth status` probe made at launch.
     pub frame_bytes: usize,
-    /// Bytes of native frames held for a consumer that has fallen behind.
+    /// Bytes of native frames held for a consumer that has fallen behind; exceeding this ends
+    /// the transport with [`Error::Capacity`].
     pub queued_event_bytes: usize,
     /// Outgoing frames that may wait to be written.
     pub queued_writes: usize,
@@ -77,16 +82,18 @@ pub struct LaunchOptions {
     pub environment: NativeEnvironment,
     pub billing_route: BillingRoute,
     pub settings: SettingsInheritance,
-    /// Used only with `ExplicitSources`; empty disables optional settings sources. Each entry is
-    /// `user`, `project` or `local`.
+    /// Must be empty with `Native`; with `ExplicitSources`, empty disables optional settings
+    /// sources. Each entry is `user`, `project` or `local`.
     pub setting_sources: Vec<String>,
     /// A specific native identity, never `--continue` or most-recent selection.
     pub resume_session_id: Option<String>,
     /// Instructions appended to Claude Code's own system prompt (`--append-system-prompt`)
     /// for this process. Per process: a resumed session must be given it again.
+    /// Launch rejects blank text, more than 64 KiB or a NUL character.
     pub append_system_prompt: Option<String>,
     pub settlement_support: SettlementSupport,
-    /// Explicit exact-version native auth handoff attestation, unknown by default.
+    /// Exact-version native auth status and login attestation. On the `NativeAccount` route,
+    /// launch fails with `Unknown`.
     pub auth_support: NativeAuthSupport,
     pub limits: Limits,
 }
@@ -257,7 +264,7 @@ impl LaunchOptions {
 
 /// Validate the UUID required by the native `--session-id` create option.
 /// # Errors
-/// Returns `Protocol` for anything other than a canonical hyphenated UUID.
+/// Returns `Protocol` for anything other than a canonical, lower-case hyphenated UUID.
 pub fn validate_session_uuid(id: &str) -> Result<(), Error> {
     if id.len() != 36
         || !id.bytes().enumerate().all(|(index, byte)| {
