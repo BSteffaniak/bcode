@@ -1,6 +1,6 @@
 //! `OpenAI` strict JSON Schema dialect shared by Responses and Chat Completions integrations.
 
-/// Upper bound on the size of a schema after local references are inlined.
+/// Work budget, in serialized bytes visited, for inlining local references.
 const MAX_INLINED_SCHEMA_BYTES: usize = 1024 * 1024;
 
 /// The `OpenAI` strict-mode JSON Schema dialect.
@@ -9,8 +9,8 @@ const MAX_INLINED_SCHEMA_BYTES: usize = 1024 * 1024;
 /// accept `null` on the wire; [`bcode_model_schema::omit_null_optional_properties`] restores the
 /// canonical value. `default` and Rust integer/float `format` annotations are removed, annotated
 /// constant `oneOf` unions collapse to `enum`, and annotations beside `$ref` are dropped.
-/// Every subschema must constrain its type, so a tool with an unconstrained value is sent
-/// non-strict rather than failing the request.
+/// Every subschema must constrain its type, so a schema with an unconstrained value does not
+/// normalize; a tool that has one can be sent non-strict.
 #[must_use]
 pub fn strict_schema_dialect() -> bcode_model_schema::SchemaDialect {
     bcode_model_schema::SchemaDialect {
@@ -40,7 +40,9 @@ pub fn strict_schema_dialect() -> bcode_model_schema::SchemaDialect {
 /// # Errors
 ///
 /// Returns an error when the schema is not a JSON object, cannot be represented in the strict
-/// dialect (see [`bcode_model_schema::normalize`]), or exceeds the inlining size bound.
+/// dialect (see [`bcode_model_schema::normalize`]), or cannot be inlined (see
+/// [`bcode_model_schema::inline_local_references`]), including when that exceeds a 1 MiB work
+/// budget.
 pub fn strict_schema(
     schema: &serde_json::Value,
 ) -> Result<serde_json::Value, bcode_model_schema::SchemaPortabilityError> {

@@ -64,10 +64,11 @@ struct OpenAiOutputTokenDetails {
 /// Billing context resolved from the request and confirmed response labels.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct OpenAiUsageContext {
-    /// Effective tier, preferring server confirmation over requested defaults.
+    /// Effective tier, preferring server confirmation over requested defaults. A tier in the usage
+    /// object overrides it.
     #[serde(default)]
     pub service_tier: Option<String>,
-    /// Provider cache retention label.
+    /// Provider cache retention label. [`normalize_usage`] derives a cache TTL only from `24h`.
     #[serde(default)]
     pub prompt_cache_retention: Option<String>,
     /// Effective provider model identifier.

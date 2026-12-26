@@ -605,7 +605,8 @@ fn stream_decode_failed(message: &str) -> bcode_model::ProviderError {
 /// Split a streaming buffer into complete SSE lines, leaving any partial trailing line in place.
 ///
 /// Handles both `\n` and `\r\n` terminators and trims each yielded line, so a caller can feed
-/// arbitrarily fragmented network chunks without reimplementing framing.
+/// arbitrarily fragmented network chunks without reimplementing framing. A UTF-8 character split
+/// between chunks must be reassembled before it is appended to `buffer`.
 pub fn drain_complete_stream_lines(buffer: &mut String) -> Vec<String> {
     let mut lines = Vec::new();
     while let Some(position) = buffer.find('\n') {

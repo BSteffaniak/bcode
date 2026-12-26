@@ -8,6 +8,9 @@ use bcode_model::{TokenUsage, UsageCaptureSpec, UsageDecoder};
 use bcode_session_models::OriginalUsage;
 
 /// Serving differences that affect normalization, explicitly selected by the provider.
+///
+/// Except under [`Self::Bedrock`], a requested `service_tier` counts only when it is `default` or
+/// `standard`; the server must report any other.
 #[derive(Debug, Clone, Copy)]
 pub enum ResponsesUsageDialect {
     /// Native `OpenAI` API or Codex Responses.

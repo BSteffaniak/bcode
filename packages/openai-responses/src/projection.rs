@@ -260,7 +260,8 @@ pub fn append_missing_responses_tool_outputs(
 ///
 /// Duplicated tool calls and orphaned tool results are downgraded to plain messages rather than
 /// emitted as structured items, because providers reject malformed call/output pairings. Any
-/// pending call is closed with a placeholder output before an unrelated item is appended.
+/// pending call is closed with a placeholder output before an unrelated item is appended. After the
+/// last item, close the rest with [`append_missing_responses_tool_outputs`].
 pub fn push_sanitized_responses_input_item(
     input: &mut Vec<ResponsesInputItem>,
     seen_tool_call_ids: &mut BTreeSet<String>,
@@ -386,7 +387,8 @@ fn model_message_to_responses_input_with_cache_boundaries(
 /// Project a message slice into sanitized Responses input items.
 ///
 /// `start` skips already-transmitted history when the caller reuses server-side conversation
-/// state; pass `0` to project the full history.
+/// state; pass `0` to project the full history. A tool result whose call lies before `start` becomes
+/// a plain user message, not a `function_call_output`.
 #[must_use]
 pub fn model_messages_to_responses_input(
     messages: &[bcode_model::ModelMessage],
