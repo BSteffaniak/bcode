@@ -223,11 +223,10 @@ impl contract::v1::AgentProfile for DefaultAgentsPlugin {
 
 /// Decode a client-supplied effective config into the raw `[agent]` layer and typed tool selection.
 ///
-/// The raw [`Value`] is retained deliberately: `AgentConfig` and `PermissionConfig`
-/// declare `#[serde(default)]` without `skip_serializing_if`, so a typed round-trip
-/// materializes empty rule tables and default `external_directory` actions. Layering
-/// those synthesized entries would clobber the built-in defaults beneath them, so the
-/// raw table is composed instead, exactly as [`load_config`] composes `bcode.toml`.
+/// The raw [`Value`] is retained deliberately: a typed round-trip materializes empty rule
+/// tables, which merge without effect, and default `external_directory` actions, which
+/// override the layer beneath. The raw table is composed instead, exactly as
+/// [`load_config`] composes `bcode.toml`.
 fn effective_config_layers(contents: Option<&str>) -> Option<(Value, bcode_config::ToolsConfig)> {
     let contents = contents?;
     let typed = bcode_config::decode_effective_config(contents).ok()?;
@@ -812,9 +811,9 @@ fn load_config() -> (AgentPermissionConfig, PolicySource) {
 /// Compose agent policy from the built-in defaults, a declarative `[agent]` layer, and
 /// the runtime permissions state layer.
 ///
-/// Precedence matches `docs/permissions.md`: built-in defaults (including the
-/// plugin-owned manifest `build_tools`) sit beneath declarative config, which sits
-/// beneath the runtime permissions state.
+/// Built-in defaults (including the plugin-owned manifest `build_tools`) sit beneath
+/// declarative config, which sits beneath the runtime permissions state. Layers merge key
+/// by key, so configuring an agent keeps the defaults it does not override.
 fn compose_agent_policy(
     declarative: &Value,
     state: Option<&Value>,
