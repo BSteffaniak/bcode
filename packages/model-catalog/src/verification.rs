@@ -174,6 +174,8 @@ pub enum VerificationStatus {
 
 /// Run verification with the selected verifier transport.
 ///
+/// `Ok` does not mean that the models work: failed models appear only in the output and report.
+///
 /// # Errors
 ///
 /// Returns an error when options are invalid, the verifier cannot be set up (for example,

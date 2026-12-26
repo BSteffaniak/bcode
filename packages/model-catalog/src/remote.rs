@@ -271,8 +271,8 @@ impl RemoteCatalogClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if remote overlays are disabled, or if neither the endpoint nor the
-    /// cache supplies usable metadata.
+    /// Returns an error if remote overlays are disabled, or if no usable cache exists and the
+    /// catalog cannot be fetched or written to the cache.
     pub async fn fetch_catalog(&self) -> Result<CatalogDocument> {
         if self.options.disabled {
             return Err(unavailable("remote model catalog is disabled"));
@@ -352,8 +352,8 @@ impl RemoteCatalogClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if remote overlays are disabled, the provider ID is invalid, or no
-    /// usable remote response or cache entry is available.
+    /// Returns an error if remote overlays are disabled, the provider ID is invalid, or no usable
+    /// cache exists and the snapshot cannot be fetched or written to the cache.
     pub async fn fetch_live_snapshot(&self, provider_id: &str) -> Result<LiveCatalogSnapshot> {
         if self.options.disabled {
             return Err(unavailable("remote model catalog is disabled"));
