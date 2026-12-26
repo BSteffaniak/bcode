@@ -498,7 +498,7 @@ def main():
                         ],
                     },
                 })
-            elif prompt_text in ("TRIGGER_SUBAGENT", "TRIGGER_SUBAGENT_WITHDRAW"):
+            elif prompt_text in ("TRIGGER_SUBAGENT", "TRIGGER_SUBAGENT_BY_TITLE", "TRIGGER_SUBAGENT_WITHDRAW"):
                 tool = {
                     "toolCallId": "call_launch",
                     "name": "invoke_subagent",
@@ -506,6 +506,9 @@ def main():
                     "kind": "other",
                     "title": "Run invoke_subagent",
                 }
+                if prompt_text == "TRIGGER_SUBAGENT_BY_TITLE":
+                    del tool["name"]
+                    tool["title"] = "Invoke Subagent"
                 send({
                     "jsonrpc": "2.0",
                     "method": "session/update",
