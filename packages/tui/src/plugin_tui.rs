@@ -494,6 +494,7 @@ pub struct RoutedTuiVisual {
     pub rows: Vec<bmux_tui::prelude::Line>,
     pub header: bcode_plugin_sdk::tui::PluginTuiTranscriptHeader,
     pub anchors: Vec<bcode_plugin_sdk::tui_visual::TuiVisualAnchor>,
+    /// Selectable source text, each with the index of its row in `rows`.
     pub selection: Vec<(usize, bcode_plugin_sdk::tui::PluginTuiSelectionRow)>,
     /// Bounded one-line producer summary.
     pub summary: Option<String>,

@@ -314,7 +314,6 @@ impl TranscriptV2Host {
             .and_then(|shared| shared.2.clone())
     }
 
-    /// Whether the active theme is dark (pages lay out with `prefers-color-scheme: dark`).
     /// The base stylesheet's palette for agent pages in the render theme.
     pub(super) fn page_palette(&self, dark: bool) -> bcode_page::style::PagePalette {
         super::pages::page_palette(self.render.theme.as_deref(), dark)

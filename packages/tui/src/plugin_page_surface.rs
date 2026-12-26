@@ -12,9 +12,9 @@
 //!   focus come from the same retained snapshot.
 //! * **Input.** `esc` and keys the page has no use for reach the surface (so it can close);
 //!   `tab` / `shift+tab` move the page focus; other keys, clicks and paste go to the page.
-//! * **Time.** A page with a pending timer or animation frame is ticked when the host polls
-//!   or paints the surface, no more often than live pages in the transcript, and asks for a
-//!   redraw while it has one.
+//! * **Time.** A page with a pending timer or animation frame is ticked when the host paints
+//!   the surface, no more often than live pages in the transcript, and asks for a redraw
+//!   while it has one.
 //! * **Activations.** Links and script navigation follow the page link policy (web links
 //!   only); a `bcode.send` call or a submitted form made by the user's input goes to the
 //!   surface ([`PluginTuiSurface::page_message`]), which decides what it means. Activations

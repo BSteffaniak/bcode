@@ -201,6 +201,10 @@ impl SessionSearchEffect {
     /// The prior task is aborted locally. Provider deadlines and cancellation remain enforced by
     /// the application/plugin boundary; stale completions are also rejected by generation.
     /// Returns the new generation. A failed request sends no completion.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime.
     pub fn replace(
         &mut self,
         client: bcode_client::BcodeClient,

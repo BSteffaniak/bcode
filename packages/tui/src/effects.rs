@@ -3010,7 +3010,6 @@ impl TuiEffectQueue {
             .collect()
     }
 
-    /// Return whether a plugin surface-open effect is queued for the given plugin and kind.
     /// Return the projection request queued for one open session.
     #[cfg(test)]
     pub fn open_session_request(&self, session_id: SessionId) -> Option<&ProjectionWindowRequest> {

@@ -4709,8 +4709,6 @@ impl BmuxApp {
         }
     }
 
-    /// Apply bounded authoritative submission lifecycle hydration.
-    /// Remove only the optimistic item covered by a managed delivery receipt.
     /// Bind input policy before the first managed composer submission.
     pub fn set_managed_execution(&mut self, session_id: SessionId) {
         self.managed_composer.execution = ManagedExecutionPolicy {
@@ -6000,7 +5998,7 @@ fn context_window_percentage(input_tokens: u64, context_window: u64) -> u32 {
     u32::try_from(numerator / denominator).unwrap_or(u32::MAX)
 }
 
-/// The model a native executor reported in the newest usage of a committed page.
+/// Whether the resident transcript window retains the event.
 const fn event_affects_transcript_rows(event: &SessionEvent) -> bool {
     match &event.kind {
         // Shared SessionView projects these as inert canonical transcript content. Include them

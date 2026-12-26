@@ -13,7 +13,6 @@ use super::{TuiError, current_time_ms, onboarding, onboarding_render};
 
 /// Runtime-owned onboarding messages.
 pub enum OnboardingMessage {
-    /// Terminal input backend failure.
     /// Poll background authentication progress without blocking input.
     AuthProgress,
     LaunchValidated {

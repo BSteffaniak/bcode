@@ -1,7 +1,7 @@
 //! Discovery for the model switcher: reports each source as soon as it is known.
 //!
-//! Sources are announced as loading first, so the switcher can show their headings while
-//! their models are checked. A source that fails is reported with a user-facing reason; other
+//! Native tools and providers are announced as loading first, so the switcher can show their
+//! headings while their models are checked. A source that fails is reported with a user-facing reason; other
 //! sources are unaffected. Browsing never registers an installation, even if signed in.
 
 use super::inventory::{

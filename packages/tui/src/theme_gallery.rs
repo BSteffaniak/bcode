@@ -13,8 +13,8 @@
 //!
 //! * every selectable bundled theme (palettes, combos and root themes) is
 //!   rendered alone in its dark variant;
-//! * every bundled profile is rendered over [`PROFILE_BASES`] (the configured
-//!   default theme and the `bcode` house theme);
+//! * every bundled profile is rendered over the default theme and
+//!   [`PROFILE_BASES`] (the `bcode` house theme);
 //! * renders with identical text are printed once and list every combination
 //!   that produces them, because colors do not survive an ANSI-free render and
 //!   most palettes share their structure;

@@ -198,7 +198,7 @@ impl HostData {
         ));
     }
 
-    /// Begin restoring the saved session; the selection waits for the replacement window.
+    /// The position saved for `session`; its selection waits for the replacement window.
     pub fn saved_position(&self, session: SessionId) -> Option<ReadingPosition> {
         self.saved_positions
             .iter()

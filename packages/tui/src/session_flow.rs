@@ -571,7 +571,6 @@ pub fn auth_security_status(config: &bcode_config::BcodeConfig) -> Option<String
         })
         .map(|diagnostic| format!("⚠ {} Run `bcode auth status`.", diagnostic.message))
 }
-/// Reset the active chat to an unpersisted draft session.
 /// A managed root owns exactly one canonical session and has no model application access.
 /// Navigation elsewhere ends the managed root and lets the outer journey open the target
 /// through its own route (managed reattach or ordinary chat). Returns whether it intercepted.

@@ -98,8 +98,8 @@ impl BypassLaunchState {
 }
 
 /// Bring the app up to date with the attached session's mode when the attached session
-/// changed: step it into bypass when this launch started with `--yolo` and never did so for
-/// it, else read it.
+/// changed: step it into bypass when this launch started with `--yolo` and the user did not
+/// step it out, else read it.
 pub fn reconcile(
     state: &mut BypassLaunchState,
     chat: &mut ActiveChat,

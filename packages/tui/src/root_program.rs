@@ -999,9 +999,6 @@ impl BcodeRuntimeModel {
         })
     }
 
-    /// Open a page outside the terminal: through the page plugin's localhost origin when
-    /// `[page] browser = "server"` and the plugin serves it, else as an exported file. The
-    /// outcome reports through the status row.
     /// Deliver a message a page sent (`bcode.send`, a submitted form) to the attached session
     /// as a user message, through the same submission path as typed messages; the composer
     /// draft is untouched.
@@ -7262,10 +7259,6 @@ mod tests {
 
     // Keep the failure/recovery matrix and its ordered wire assertions in one scenario.
 
-    /// E1 under V2: the shell plugin's live alternate-screen replay is presented by the V2
-    /// engine, its rows are published as visual targets from the presented frame, a
-    /// right-button press focuses the visual, the focused visual's keys (`shell.terminal.*`)
-    /// reach the adapter, which scrolls its screen, and Escape releases it.
     /// A root model showing one running `shell.run` request whose terminal has shown `output`,
     /// through the bundled shell plugin.
     fn shell_terminal_model(output: &str) -> super::BcodeRuntimeModel {
