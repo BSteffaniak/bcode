@@ -58,6 +58,8 @@ pub static SITE: LazyLock<DocsSite> = LazyLock::new(|| {
 
 /// Initialize the application builder with default configuration.
 ///
+/// [`VIEWPORT`] is not applied; pass it to the builder separately.
+///
 /// # Panics
 ///
 /// Panics if the bundled docs-site static asset route cannot be registered.
