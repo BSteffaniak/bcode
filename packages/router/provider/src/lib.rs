@@ -73,6 +73,11 @@ enum AuthHeader {
 }
 
 /// Client used to forward requests to upstream providers.
+///
+/// Forwarding to or introspecting an `OpenAI` Codex provider refreshes an
+/// expiring access token and writes the new credentials to the sshenv vault.
+/// Concurrent refreshes are not coordinated, so one can fail with
+/// [`ProviderError::Auth`].
 #[derive(Debug, Clone)]
 pub struct ProviderClient {
     http: reqwest::Client,
@@ -143,6 +148,17 @@ impl ProviderClient {
     /// A non-success upstream status is returned as a [`ProviderResponse`], not
     /// as an error.
     ///
+    /// Do not set `stream` on the request. If it is set, Anthropic content comes
+    /// back empty and an OpenAI-compatible body is the raw event text.
+    ///
+    /// Anthropic and `OpenAI` Codex requests are rebuilt, ignoring some input
+    /// without an error. Both ignore `tool_choice` and `response_format`.
+    /// Anthropic also drops `tools`, `tool_calls`, messages with roles other
+    /// than `system`, `user` and `assistant`, and, when thinking is enabled,
+    /// `temperature`. Its `max_tokens` defaults to 1024 and is raised to fit the
+    /// thinking budget of `reasoning_effort`. Codex ignores `max_tokens` and
+    /// non-text content.
+    ///
     /// # Errors
     ///
     /// Returns an error when the selected provider is missing, lacks required
@@ -184,6 +200,11 @@ impl ProviderClient {
     /// are passed through unchanged. Successful Anthropic and `OpenAI` Codex
     /// streams are converted to OpenAI-style server-sent events. Each Anthropic
     /// chunk is converted on its own, so an event split across chunks is lost.
+    /// Converted Anthropic streams have no `finish_reason`, and `OpenAI` Codex
+    /// streams report `stop` even after tool calls.
+    ///
+    /// Input is ignored as in [`Self::chat_completions`]. For Anthropic, set
+    /// `stream` on the request, or the response content is lost.
     ///
     /// The configured timeout limits only the wait for the initial response,
     /// except for Anthropic, where it also limits reading the stream. A
@@ -936,7 +957,9 @@ pub struct ProviderResponse {
     pub status: u16,
     /// Response body, or a JSON string holding the raw text if it is not JSON.
     /// Successful Anthropic and `OpenAI` Codex responses are converted to the
-    /// `OpenAI` chat completion shape.
+    /// `OpenAI` chat completion shape, except that Anthropic's `finish_reason`
+    /// values are not translated. Codex responses report zero `usage` and never
+    /// a `length` finish reason.
     pub body: Value,
 }
 
@@ -978,9 +1001,10 @@ pub enum ProviderError {
         provider_id: String,
         message: String,
     },
-    /// No initial response arrived in time in
-    /// [`ProviderClient::chat_completions_response`]. Other timeouts are
-    /// reported as [`ProviderError::Http`].
+    /// No initial response arrived in time from an OpenAI-compatible or
+    /// `OpenAI` Codex provider in
+    /// [`ProviderClient::chat_completions_response`]. Other timeouts, including
+    /// Anthropic ones, are reported as [`ProviderError::Http`].
     #[error("upstream HTTP request timed out after {timeout_ms} ms")]
     Timeout { timeout_ms: u64 },
     #[error("upstream HTTP request failed: {0}")]
