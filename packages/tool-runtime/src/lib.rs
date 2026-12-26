@@ -110,8 +110,8 @@ pub struct ProcessExecutionRequest {
     pub cwd: Option<std::path::PathBuf>,
     /// Limit on how long the spawned process may run; time spent queued does not count.
     ///
-    /// It does not limit output collection after the process exits on its own, which a descendant
-    /// holding an output pipe open can delay.
+    /// It does not limit output collection after the process exits on its own or is cancelled, which
+    /// a descendant holding an output pipe open can delay.
     pub timeout: Option<Duration>,
     /// Maximum bytes retained in the result for each of stdout and stderr. Streamed
     /// [`ProcessOutputEvent`]s are not limited by it.
@@ -293,6 +293,10 @@ impl Drop for ExecutionAccounting<'_> {
 }
 
 /// Cancellation handle for a managed tool execution.
+///
+/// Use each handle for only one run. Cancellation is permanent, and runs sharing a handle share its
+/// ID, so after one finishes, [`ToolExecutionRuntime::cancel`] can return `false` while another is
+/// still running.
 #[derive(Debug, Clone)]
 pub struct ToolExecutionCancelHandle {
     id: ToolExecutionId,
@@ -330,6 +334,11 @@ pub enum ToolRuntimeError {
 }
 
 /// Managed runtime for process-backed tool executions.
+///
+/// On Unix, timeout and cancellation send `SIGTERM` to the child's process group, followed by
+/// `SIGKILL` only if the child itself is still running 500 ms later. Dropping the future of a run
+/// kills only the child. Descendants can therefore survive. On Windows, any descendants still running
+/// when a run ends or is dropped are killed.
 #[derive(Debug, Clone)]
 pub struct ToolExecutionRuntime {
     next_id: Arc<AtomicU64>,
