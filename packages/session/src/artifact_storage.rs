@@ -121,6 +121,31 @@ pub fn read_artifact_range(
     Ok((total, bytes))
 }
 
+/// Open the logical content of one stored artifact, raw or in a compressed container.
+///
+/// Returns `None` for a directory that is not an artifact container. The caller must have confined
+/// `path` and must retain session ownership while reading.
+///
+/// # Errors
+///
+/// * `path` cannot be inspected or opened.
+/// * `path` is neither a regular file nor a directory.
+/// * A compressed container is damaged or unsupported.
+pub fn open_stored_artifact(path: &Path) -> io::Result<Option<ArtifactReader<File>>> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        let names = fs::read_dir(path)?
+            .take(2)
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        if names != [PAYLOAD] {
+            return Ok(None);
+        }
+    }
+    let path = path.canonicalize()?;
+    let (file, encoding) = open_content(&path, path.parent().ok_or_else(invalid)?)?;
+    ArtifactReader::new(file, encoding).map(Some)
+}
+
 /// Result of explicit offline artifact maintenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactStorageOutcome {
@@ -955,6 +980,44 @@ fn exchange(parent: &File, parent_path: &Path, left: &Path, right: &Path) -> io:
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_artifacts_open_alike_raw_and_compressed() {
+        let root = tempfile::tempdir().expect("root");
+        let content = vec![42; 600_000];
+        let raw = root.path().join("raw");
+        fs::write(&raw, &content).expect("raw");
+        let container = root.path().join("container");
+        fs::create_dir(&container).expect("container");
+        crate::artifact_compression::encode_artifact(
+            &mut content.as_slice(),
+            &mut File::create(container.join(PAYLOAD)).expect("payload"),
+            content.len() as u64,
+            ArtifactCompression::Light,
+            || Ok(()),
+        )
+        .expect("encode");
+        for path in [&raw, &container] {
+            let mut read = Vec::new();
+            open_stored_artifact(path)
+                .expect("open")
+                .expect("artifact")
+                .read_to_end(&mut read)
+                .expect("read");
+            assert_eq!(read, content);
+        }
+        assert!(
+            open_stored_artifact(root.path())
+                .expect("directory")
+                .is_none()
+        );
+        fs::write(container.join(PAYLOAD), b"damaged").expect("damage");
+        let error = open_stored_artifact(&container).err().expect("damaged");
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+        ));
+    }
 
     #[cfg(unix)]
     #[test]
