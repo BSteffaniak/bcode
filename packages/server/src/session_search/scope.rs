@@ -29,9 +29,9 @@ pub(super) const TAIL_READ_PATIENCE: Duration = Duration::from_millis(500);
 /// How long a session that could not be read is left alone, so that it does not take the place of
 /// sessions that can be.
 const UNREADABLE_PAUSE: Duration = Duration::from_mins(1);
-/// The same for a session that another process has open. It can be closed at any moment, and
-/// another try costs next to nothing.
-const LOCKED_PAUSE: Duration = Duration::from_secs(5);
+/// The same for a session that says little about the next try: another process has it open and can
+/// close it at any moment, or the read had less time than [`TAIL_READ_PATIENCE`].
+const SHORT_PAUSE: Duration = Duration::from_secs(5);
 
 /// The last sequence of each session that this process has looked up.
 #[derive(Debug, Default)]
@@ -138,14 +138,23 @@ pub(super) async fn read_tail_briefly(
             tails.remember(session_id, stamp, tail).await;
             return BriefTail::Read(tail);
         }
-        Ok(Err(SessionError::Db(error))) if error.is_lock_error() => {
-            (BriefTail::Busy, LOCKED_PAUSE)
-        }
+        Ok(Err(SessionError::Db(error))) if error.is_lock_error() => (BriefTail::Busy, SHORT_PAUSE),
         Ok(Err(_)) => (BriefTail::Unreadable, UNREADABLE_PAUSE),
-        Err(_) => (BriefTail::Busy, UNREADABLE_PAUSE),
+        Err(_) => (BriefTail::Busy, pause_after_timeout(patience)),
     };
     tails.mark_unreadable(session_id, pause).await;
     outcome
+}
+
+/// How long to leave a session alone that could not be read within `patience`.
+///
+/// A search with a short deadline must not hide the session from later ones for long.
+fn pause_after_timeout(patience: Duration) -> Duration {
+    if patience < TAIL_READ_PATIENCE {
+        SHORT_PAUSE
+    } else {
+        UNREADABLE_PAUSE
+    }
 }
 
 /// The sessions that a request asks for, as the canonical catalog knows them.
@@ -343,4 +352,16 @@ fn summary_in_scope(summary: &SessionSummary, filters: &SessionSearchFilters) ->
                 .import
                 .as_ref()
                 .is_some_and(|import| filters.sources.contains(&import.source_id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_that_had_little_time_does_not_hide_the_session_for_long() {
+        let little = TAIL_READ_PATIENCE.saturating_sub(Duration::from_millis(1));
+        assert_eq!(pause_after_timeout(little), SHORT_PAUSE);
+        assert_eq!(pause_after_timeout(TAIL_READ_PATIENCE), UNREADABLE_PAUSE);
+    }
 }

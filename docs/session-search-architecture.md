@@ -246,7 +246,8 @@ another daemon is noticed, and so is one that was never ingested because a daemo
 was exhausted. One step reads at most 32 tails, of the most recently changed sessions first, and all
 of this shares one deadline. A read does not wait for a session that another daemon has open, because
 that daemon keeps the database locked, and a slow read gives up after half a second or a quarter of the
-deadline. Such a session is left alone for a few seconds when it is locked, and otherwise for a minute.
+deadline. Such a session is left alone for a few seconds when it is locked or the read had less than half a
+second, and otherwise for a minute.
 The step reports the sessions it did not check as `not_verified`; the next search reads on. A session
 that stays open in another daemon stays `not_verified` until it is closed there. A session that another daemon creates after this daemon loaded its catalog is not in scope
 until the catalog is loaded again.
