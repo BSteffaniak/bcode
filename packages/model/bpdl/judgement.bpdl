@@ -219,10 +219,9 @@ interface judgement-verification {
 }
 
 /// The host's application service for bounded, non-conversational judgement
-/// from authorized plugins: advisory and failure-optional. The host serves it
-/// over the tool-invocation bridge (route and interface both
-/// `judgement-application/v1`), where it crosses as JSON; it is not a provider
-/// interface and is never routed to providers directly.
+/// from authorized plugins: advisory and failure-optional. The host answers it
+/// to the plugin invocations it admits to it; it is not a provider interface and
+/// is never routed to providers directly.
 @capability(JUDGEMENT_APPLICATION)
 @interface-version(1)
 interface judgement-application {

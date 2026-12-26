@@ -2,7 +2,9 @@
 use super::*;
 use bcode_hello_plugin::contract::{self, client};
 use bcode_plugin_sdk::definition::invocation_services::{Artifact, Exchange, HostAnswer};
-use bcode_plugin_sdk::{InvocationHost, SensitiveCredential, ServiceCancellation};
+use bcode_plugin_sdk::{
+    InvocationHost, NestedCall, SensitiveCredential, ServiceCancellation, ServiceOutcome,
+};
 use bcode_tool::{ToolArtifactWriteResolution, ToolExchangeResolution};
 use bmux_plugin_sdk::TypedServiceEndpoint;
 use std::sync::Mutex;
@@ -525,7 +527,167 @@ fn assert_live_invocations_do_not_share_a_host(plugin: &LoadedPlugin) {
     assert_eq!(first.exchanges().len(), 1);
 }
 
+/// A host with one typed service, `echo`, which answers as `answer` says.
+struct Echo {
+    answer: Box<dyn Fn(String) -> HostAnswer<ServiceOutcome> + Send + Sync>,
+    asked: AtomicUsize,
+}
+
+impl Echo {
+    fn new(answer: impl Fn(String) -> HostAnswer<ServiceOutcome> + Send + Sync + 'static) -> Self {
+        Self {
+            answer: Box::new(answer),
+            asked: AtomicUsize::new(0),
+        }
+    }
+
+    /// Answers with `prefix` before the message.
+    fn prefixing(prefix: &'static str) -> Self {
+        Self::new(move |message| {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                ServiceOutcome::answer::<client::EchoEndpoint>(&format!("{prefix}{message}"))
+            })
+        })
+    }
+}
+
+impl InvocationHost for Echo {
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let request = call.read::<client::EchoEndpoint>().expect("an echo");
+        (self.answer)(request.message)
+    }
+}
+
+fn call_service_of(
+    plugin: &LoadedPlugin,
+    host: &Arc<Echo>,
+    message: String,
+    cancellation: &ServiceCancellation,
+) -> serde_json::Value {
+    call_hosted::<client::CallTypedServiceEndpoint>(
+        plugin,
+        &client::CallTypedServiceRequest { message, times: 1 },
+        Arc::clone(host) as Arc<dyn InvocationHost>,
+        cancellation,
+    )
+}
+
+/// A typed service answers with its response, its refusal or that there is none, within the
+/// bounds of a call.
+fn assert_typed_services_are_checked_and_bounded(plugin: &LoadedPlugin) {
+    let live = ServiceCancellation::default();
+    let ask = |host: Echo, message: String| {
+        let host = Arc::new(host);
+        let answer = call_service_of(plugin, &host, message, &live);
+        (answer, host.asked.load(Ordering::SeqCst))
+    };
+    let (answer, asked) = ask(Echo::prefixing("host "), "hello".to_owned());
+    assert_eq!(
+        (answer, asked),
+        (serde_json::json!({"answer": "host hello"}), 1)
+    );
+    for (outcome, error) in [
+        (
+            ServiceOutcome::failed("no_echo", "it is quiet"),
+            "it is quiet (no_echo)",
+        ),
+        (
+            ServiceOutcome::Unsupported,
+            "the host does not offer this service",
+        ),
+        (ServiceOutcome::Cancelled, "the call was cancelled"),
+        (
+            ServiceOutcome::Responded {
+                response: vec![0; 1024 * 1024],
+            },
+            "the answer has 1048576 bytes, more than 1047552 (response_too_large)",
+        ),
+    ] {
+        let host = Echo::new(move |_| Box::pin(std::future::ready(outcome.clone())));
+        assert_eq!(
+            ask(host, "hello".to_owned()),
+            (serde_json::json!({"error": error}), 1)
+        );
+    }
+    // Another operation's or a broken response is no answer.
+    let broken = Echo::new(|_| {
+        Box::pin(std::future::ready(ServiceOutcome::Responded {
+            response: b"broken".to_vec(),
+        }))
+    });
+    assert!(ask(broken, "hello".to_owned()).0["error"].is_string());
+    // A request above the bound does not reach the host.
+    let host = Arc::new(Echo::prefixing(""));
+    let answer = call_hosted::<client::CallTypedServiceEndpoint>(
+        plugin,
+        &client::CallTypedServiceRequest {
+            message: "x".repeat(1024),
+            times: 1024,
+        },
+        Arc::clone(&host) as Arc<dyn InvocationHost>,
+        &live,
+    );
+    assert!(answer["error"].is_string());
+    assert_eq!(host.asked.load(Ordering::SeqCst), 0);
+    // An invocation nobody hosts has no typed services.
+    let answer = call_with::<client::CallTypedServiceEndpoint>(
+        plugin,
+        &plugin.config,
+        &client::CallTypedServiceRequest {
+            message: "hello".to_owned(),
+            times: 1,
+        },
+        None,
+        &live,
+    );
+    assert_eq!(
+        answer,
+        serde_json::json!({"error": "the host does not offer this service"})
+    );
+}
+
+/// Two live invocations each reach their own service, and cancelling one ends its work alone.
+fn assert_a_cancelled_service_call_ends_alone(plugin: &LoadedPlugin) {
+    let (asked, was_asked) = std::sync::mpsc::channel();
+    let (held, released) = oneshot::channel::<()>();
+    let held = Mutex::new(Some(held));
+    let waiting = Arc::new(Echo::new(move |_| {
+        let held = held.lock().expect("held").take().expect("one call");
+        asked.send(()).expect("the test waits");
+        Box::pin(async move {
+            let _held = held;
+            std::future::pending().await
+        })
+    }));
+    let cancellation = ServiceCancellation::default();
+    let live = ServiceCancellation::default();
+    let answer = std::thread::scope(|scope| {
+        let call =
+            scope.spawn(|| call_service_of(plugin, &waiting, "waits".to_owned(), &cancellation));
+        was_asked.recv_timeout(PROMPT).expect("the host is asked");
+        let other = Arc::new(Echo::prefixing("other "));
+        assert_eq!(
+            call_service_of(plugin, &other, "hello".to_owned(), &live),
+            serde_json::json!({"answer": "other hello"})
+        );
+        cancellation.cancel();
+        call.join().expect("the call returns")
+    });
+    assert_eq!(
+        answer,
+        serde_json::json!({"error": "the call was cancelled"})
+    );
+    assert!(
+        released.blocking_recv().is_err(),
+        "the host's work ends with the call"
+    );
+}
+
 fn assert_invocation_services(plugin: &LoadedPlugin) {
+    assert_typed_services_are_checked_and_bounded(plugin);
+    assert_a_cancelled_service_call_ends_alone(plugin);
     assert_artifacts_are_joined_and_bounded(plugin);
     assert_an_invocation_without_a_host_is_told_so(plugin);
     assert_cancellation_ends_an_exchange(plugin);

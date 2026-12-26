@@ -235,6 +235,24 @@ impl contract::v1::ExampleHello for HelloPlugin {
             .await
     }
 
+    async fn call_typed_service(
+        &self,
+        cx: &Call,
+        message: String,
+        times: u32,
+    ) -> author::Result<serde_json::Value> {
+        let context = service_context(cx, &contract::OP_CALL_TYPED_SERVICE)?;
+        let message = message.repeat(usize::try_from(times).map_err(host_failed)?);
+        let answered = context
+            .host
+            .invoke::<contract::client::EchoEndpoint>(&contract::client::EchoRequest { message })
+            .await;
+        Ok(match answered {
+            Ok(answer) => serde_json::json!({ "answer": answer }),
+            Err(error) => serde_json::json!({ "error": error.to_string() }),
+        })
+    }
+
     async fn store_artifact(&self, cx: &Call, byte_len: u64) -> author::Result<serde_json::Value> {
         let context = service_context(cx, &contract::OP_STORE_ARTIFACT)?;
         let length = usize::try_from(byte_len).map_err(host_failed)?;

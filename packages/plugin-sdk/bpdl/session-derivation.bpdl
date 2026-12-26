@@ -2,9 +2,8 @@
 /// bounded prompt candidates, retry-safe derivation of a destination session from a
 /// source prefix, and status and cancellation of a derivation operation. Producers
 /// (such as fork and clone commands) own the product workflow; the host owns
-/// identities, validation, persistence and publication. It is served over the
-/// tool-invocation bridge, where it crosses as JSON, and only within a command's
-/// canonical session context.
+/// identities, validation, persistence and publication. It is served only within a
+/// command's canonical session context.
 plugin bcode.session_derivation version 1;
 
 capability SESSION_DERIVATION = bcode.session_derivation.application;

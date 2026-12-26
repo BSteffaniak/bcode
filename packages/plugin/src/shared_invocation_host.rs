@@ -3,7 +3,10 @@ use bcode_plugin_sdk::definition::invocation_services::{
     self, Artifact, ConfiguredCredentials, ConfiguredName, Exchange, HostAnswer, InvocationServices,
 };
 use bcode_plugin_sdk::definition::{ProductInvocationSettings, invocation_host};
-use bcode_plugin_sdk::{PluginCredentialError, PluginCredentialSelection, SensitiveCredential};
+use bcode_plugin_sdk::{
+    NestedCall, PluginCredentialError, PluginCredentialSelection, SensitiveCredential,
+    ServiceOutcome,
+};
 use bcode_tool::{
     ToolArtifactWriteResolution, ToolExchangeResolution, ToolInvocationInputResolution,
 };
@@ -140,6 +143,10 @@ impl bcode_plugin_sdk::InvocationHost for AuthorizedHost {
 
     fn exchange(&self, exchange: Exchange) -> HostAnswer<ToolExchangeResolution> {
         self.host().exchange(exchange)
+    }
+
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        self.host().call_service(call)
     }
 
     fn credential(

@@ -33,6 +33,10 @@ interface example-hello {
     /// Call one nested service of the host and answer its response.
     command call-nested-service() -> json;
 
+    /// Call `echo` with `message`, said `times` times, as a typed service of the host. Answers
+    /// its response as `answer`, or as `error` why there is none.
+    command call-typed-service(message: string, times: u32) -> json;
+
     /// Store an artifact of `byte_len` zero bytes with the host and answer the outcome.
     command store-artifact(byte_len: u64) -> json;
 

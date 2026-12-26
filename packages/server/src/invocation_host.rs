@@ -1,4 +1,4 @@
-//! The artifacts, input and exchanges of a plugin tool's invocation.
+//! The artifacts, input, exchanges and services of a plugin tool's invocation.
 //!
 //! The plugin's calls reach [`ToolHost`]; the loop that drives the tool answers them with
 //! [`serve`], where the session, the turn and the invocation's identity are known.
@@ -6,8 +6,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bcode_plugin_sdk::InvocationHost;
 use bcode_plugin_sdk::definition::invocation_services::{Artifact, Exchange, HostAnswer};
+use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceOutcome};
 use bcode_tool::{
     ToolArtifactWriteResolution, ToolExchangeResolution, ToolInvocationInput,
     ToolInvocationInputResolution,
@@ -15,6 +15,7 @@ use bcode_tool::{
 use futures::StreamExt as _;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+use super::nested_services::{self, Asked, Caller, ServiceHost};
 use super::{
     InvocationExchangeBroker as _, InvocationInputRouter as _, ServerExchangeBroker,
     ServerInputRouter, ServerState, SessionId, TurnCancelState, write_plugin_artifact,
@@ -28,6 +29,7 @@ pub enum HostCall {
         oneshot::Sender<ToolInvocationInputResolution>,
     ),
     Exchange(Exchange, oneshot::Sender<ToolExchangeResolution>),
+    Service(Asked),
 }
 
 /// Hands the plugin's host calls to the loop that drives the tool. A call that loop no longer
@@ -76,6 +78,10 @@ impl InvocationHost for ToolHost {
             |answer| HostCall::Exchange(exchange, answer),
             ToolExchangeResolution::Cancelled,
         )
+    }
+
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        ServiceHost::ask(call, |asked| drop(self.0.send(HostCall::Service(asked))))
     }
 }
 
@@ -138,6 +144,12 @@ async fn answer(invocation: ToolInvocation<'_>, call: HostCall) {
                 .await;
             let _ = answer.send(resolution);
         }
+        HostCall::Service(asked) => {
+            nested_services::answer_judgement(Caller::Tool, asked, |input| {
+                judge(invocation, input)
+            })
+            .await;
+        }
         // An input nobody waits for any more stays for the next wait.
         HostCall::Input(timeout, mut answer) => {
             let router = ServerInputRouter::new(&tool.id, inputs, cancel_state);
@@ -156,6 +168,48 @@ async fn answer(invocation: ToolInvocation<'_>, call: HostCall) {
             let _ = answer.send(received);
         }
     }
+}
+
+/// Judge within the scope the turn authenticated for its tools.
+async fn judge(
+    invocation: ToolInvocation<'_>,
+    input: bcode_model::judgement::OptionalRequest,
+) -> ServiceOutcome {
+    let ToolInvocation {
+        state,
+        session_id,
+        cancel_state,
+        ..
+    } = invocation;
+    let operation = cancel_state
+        .judgement_observation
+        .lock()
+        .ok()
+        .and_then(|observation| observation.as_ref()?.invocation_scope())
+        .and_then(|scope| {
+            super::plugin_operations::scoped_optional_operation(state, &scope, input.feature)
+        });
+    let config = state.session_config(session_id).await;
+    let judged = super::plugin_operations::judge_correlated_optional(
+        state,
+        &config,
+        input,
+        operation.as_ref(),
+    );
+    let response = tokio::select! {
+        biased;
+        () = cancel_state.cancelled() => return ServiceOutcome::Cancelled,
+        response = judged => response,
+    };
+    // Judging does not tell whether the tool applies the advice, so the operation stays
+    // pending unless its producer acknowledges that.
+    if let Some(operation) = operation {
+        operation.finish(
+            bcode_model::judgement::ApplicationDisposition::Unavailable,
+            None,
+        );
+    }
+    nested_services::judged(response)
 }
 
 #[cfg(test)]

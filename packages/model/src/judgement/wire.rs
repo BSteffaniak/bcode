@@ -1,12 +1,10 @@
 //! Conversions between the optional-judgement domain types and `judgement-application/v1`'s
-//! generated wire types, and the bridge payloads that carry them.
+//! generated wire types.
 //!
 //! The host and its callers keep the domain types: the feature and evaluator selection are
 //! stored in configuration, and operation observations (with their decision projections) are
 //! retained in turn observations and eval capture artifacts. The contract carries the
-//! generated types, and each side converts at the boundary. The host serves the contract over
-//! the tool-invocation bridge, so a request crosses as the JSON of the generated client's
-//! request frame and a response as the JSON of the generated response. Reading a wire value
+//! generated types, and each side converts at the boundary. Reading a wire value
 //! back is fallible: a decision projection outside its version or bounds, or a count beyond
 //! the platform's `usize`, is refused with a [`WireError`].
 
@@ -18,11 +16,9 @@ use super::{
     OptionalOperationOutcome, OptionalRequest, OptionalResponse, OptionalRoute, SetupSelection,
 };
 
-/// A wire value the domain cannot represent, or a payload that is not the contract's.
+/// A wire value the domain cannot represent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireError {
-    /// The payload is not the operation's request or response, or could not be encoded.
-    Payload(String),
     /// A decision projection of an unsupported version or outside its bounds.
     DecisionProjection(&'static str),
     /// A count the platform's `usize` cannot hold.
@@ -32,7 +28,6 @@ pub enum WireError {
 impl std::fmt::Display for WireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Payload(error) => write!(f, "invalid optional judgement payload: {error}"),
             Self::DecisionProjection(error) => write!(f, "invalid decision projection: {error}"),
             Self::Count => f.write_str("count exceeds the platform's range"),
         }
@@ -40,65 +35,6 @@ impl std::fmt::Display for WireError {
 }
 
 impl std::error::Error for WireError {}
-
-/// Whether a bridge call names `judgement-application/v1`'s `optional-judge`, on its own route.
-#[must_use]
-pub fn is_optional_judge(route_id: Option<&str>, interface_id: &str, operation: &str) -> bool {
-    route_id == Some(wire::INTERFACE_ID_STR)
-        && interface_id == wire::INTERFACE_ID_STR
-        && operation == wire::OP_OPTIONAL_JUDGE.as_str()
-}
-
-/// The bridge payload of an `optional-judge` call: the generated request frame's JSON.
-///
-/// # Errors
-///
-/// Returns a [`WireError::Payload`] when the request cannot be encoded.
-pub fn optional_judge_payload(request: OptionalRequest) -> Result<serde_json::Value, WireError> {
-    serde_json::to_value(wire::client::OptionalJudgeRequest {
-        request: request.into(),
-    })
-    .map_err(|error| WireError::Payload(error.to_string()))
-}
-
-/// Read an `optional-judge` call's bridge payload.
-///
-/// # Errors
-///
-/// Returns a [`WireError::Payload`] when the payload is not the request frame.
-pub fn read_optional_judge_payload(
-    payload: serde_json::Value,
-) -> Result<OptionalRequest, WireError> {
-    let wire::client::OptionalJudgeRequest { request } =
-        serde_json::from_value(payload).map_err(|error| WireError::Payload(error.to_string()))?;
-    Ok(request.into())
-}
-
-/// The bridge payload of an `optional-judge` answer: the generated response's JSON.
-///
-/// # Errors
-///
-/// Returns a [`WireError::Payload`] when the response cannot be encoded.
-pub fn optional_response_payload(
-    response: OptionalResponse,
-) -> Result<serde_json::Value, WireError> {
-    serde_json::to_value(wire::OptionalResponse::from(response))
-        .map_err(|error| WireError::Payload(error.to_string()))
-}
-
-/// Read an `optional-judge` answer's bridge payload.
-///
-/// # Errors
-///
-/// Returns a [`WireError`] when the payload is not the response, or its observation is
-/// outside the domain's bounds.
-pub fn read_optional_response_payload(
-    payload: serde_json::Value,
-) -> Result<OptionalResponse, WireError> {
-    let response: wire::OptionalResponse =
-        serde_json::from_value(payload).map_err(|error| WireError::Payload(error.to_string()))?;
-    response.try_into()
-}
 
 fn count(value: u64) -> Result<usize, WireError> {
     usize::try_from(value).map_err(|_| WireError::Count)
@@ -460,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn requests_and_responses_cross_the_bridge_unchanged() {
+    fn requests_and_responses_cross_the_contract_unchanged() {
         let request = OptionalRequest {
             feature: Feature::ToolResultTriage,
             selection: Some(SetupSelection {
@@ -475,16 +411,16 @@ mod tests {
                 questions: BTreeMap::new(),
             },
         };
-        let payload = optional_judge_payload(request.clone()).unwrap();
-        assert_eq!(payload["request"]["feature"], "tool_result_triage");
-        assert_eq!(read_optional_judge_payload(payload).unwrap(), request);
+        let crossing = wire::OptionalRequest::from(request.clone());
+        assert_eq!(crossing.feature, wire::Feature::ToolResultTriage);
+        assert_eq!(OptionalRequest::from(crossing), request);
 
         let response = OptionalResponse {
             response: None,
             observation: Some(observation()),
         };
-        let payload = optional_response_payload(response.clone()).unwrap();
-        assert_eq!(read_optional_response_payload(payload).unwrap(), response);
+        let crossing = wire::OptionalResponse::from(response.clone());
+        assert_eq!(OptionalResponse::try_from(crossing), Ok(response));
     }
 
     /// Turn observations and eval captures store the domain observation's JSON; it reads
@@ -496,7 +432,8 @@ mod tests {
             observation: Some(observation()),
         })
         .unwrap();
-        let read = read_optional_response_payload(stored).unwrap();
+        let read: wire::OptionalResponse = serde_json::from_value(stored).unwrap();
+        let read = OptionalResponse::try_from(read).unwrap();
         assert_eq!(read.observation, Some(observation()));
     }
 
@@ -506,9 +443,14 @@ mod tests {
             response: None,
             observation: Some(observation()),
         };
-        let mut payload = optional_response_payload(response.clone()).unwrap();
-        payload["observation"]["decision"]["schema_version"] = 2.into();
-        assert!(read_optional_response_payload(payload).is_err());
+        let mut crossing = wire::OptionalResponse::from(response.clone());
+        crossing
+            .observation
+            .as_mut()
+            .and_then(|observation| observation.decision.as_mut())
+            .unwrap()
+            .schema_version = 2;
+        assert!(OptionalResponse::try_from(crossing).is_err());
         if let Some(DecisionProjection { answers, .. }) = response
             .observation
             .as_mut()
@@ -516,7 +458,7 @@ mod tests {
         {
             answers.as_mut().unwrap()[0].probabilities = Some(vec![1.5]);
         }
-        let payload = optional_response_payload(response).unwrap();
-        assert!(read_optional_response_payload(payload).is_err());
+        let crossing = wire::OptionalResponse::from(response);
+        assert!(OptionalResponse::try_from(crossing).is_err());
     }
 }

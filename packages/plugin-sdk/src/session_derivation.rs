@@ -1,9 +1,8 @@
 //! The host's generic session-derivation application.
 //!
 //! The contract (`session-derivation/v1`, [`contract`]) is declared in
-//! `bpdl/session-derivation.bpdl`. The host serves it over the invocation bridge, within a
-//! command's canonical session context, so a call carries the JSON of the generated request
-//! frame (`bcode_model::host_operation::bridge_call`) and the answer the JSON of the generated response.
+//! `bpdl/session-derivation.bpdl`. The host answers it to an admitted command, within the
+//! command's canonical session context, through [`InvocationHostPort::invoke`](crate::InvocationHostPort::invoke).
 //!
 //! The host persists derivation requests and operation snapshots in its derivation receipts,
 //! so those keep their domain types in `bcode_session_models`; [`wire`] converts them to and

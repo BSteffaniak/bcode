@@ -12,6 +12,7 @@ pub mod host_session_models;
 pub mod invocation_host;
 pub mod invocation_services;
 mod manifest;
+pub mod nested_service;
 pub mod resources;
 pub use activation_resources::{ActivationResource, ActivationResources};
 #[cfg(feature = "tui")]

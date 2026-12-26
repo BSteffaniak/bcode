@@ -2,19 +2,20 @@ use crate::test_model_provider::{TurnEvents, TurnFixture, bundled};
 use bcode_fake_provider_plugin::FakeProviderPlugin;
 use bcode_model::ProviderTurnEvent;
 use bcode_model::contract::v1::ModelProvider as _;
+use bcode_model::judgement::application_contract::client::{
+    OptionalJudgeEndpoint, OptionalJudgeRequest,
+};
 use bcode_model::judgement::{
     Answer, Feature, OptionalOperationOutcome, OptionalRequest, OptionalResponse, OptionalRoute,
     Question, Request, State,
 };
 use bcode_model::{ModelTurnRequest, RunTurnResponse};
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation};
+use bcode_plugin_sdk::{NestedCall, NestedServiceError, ServiceOutcome};
 use bcode_session_models::{SessionEventKind, SessionId};
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use bmux_plugin_sdk::author::{self, Call};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
 
 const PROVIDER: &str = "bcode.fake-provider";
 const PROVIDER_MANIFEST: &str = "id='bcode.fake-provider'\nname='Session judgement fixture'\nversion='0.0.1'\n[[services]]\ninterface_id='model-provider/v1'\nname='Fixture model provider'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
@@ -25,6 +26,8 @@ const PROVIDER_REJECTION: &str = "<provider rejection>";
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SCRIPT: Mutex<String> = Mutex::new(String::new());
 static CALLS: AtomicUsize = AtomicUsize::new(0);
+/// Why the host refused the typed service the fixture asks for during a turn.
+static REFUSAL: Mutex<Option<NestedServiceError>> = Mutex::new(None);
 static PROMPT_OK: AtomicBool = AtomicBool::new(false);
 
 /// Delegates discovery to the fake provider; auxiliary turns emit the scripted answer text.
@@ -46,6 +49,20 @@ impl TurnFixture for FixtureProvider {
             return fake.run_turn(cx, request, events, cancellation).await;
         }
         CALLS.fetch_add(1, Ordering::SeqCst);
+        let host = bcode_plugin_sdk::definition::product_service_context(
+            cx,
+            PROVIDER,
+            "model-provider/v1",
+            "run-turn",
+            bcode_plugin_sdk::ServiceEventEmitter::default(),
+        )?
+        .host;
+        let judged = host
+            .invoke::<OptionalJudgeEndpoint>(&OptionalJudgeRequest {
+                request: self::request(OptionalRoute::Judgement, Feature::Recommendations).into(),
+            })
+            .await;
+        *REFUSAL.lock().unwrap() = judged.err();
         let system = request.system_prompt.clone().unwrap_or_default();
         let user = serde_json::to_string(&request.messages).unwrap();
         PROMPT_OK.store(
@@ -172,45 +189,38 @@ fn request(route: OptionalRoute, feature: Feature) -> OptionalRequest {
     }
 }
 
-/// Send one optional-judge call through the settled-turn review bridge.
-async fn review_bridge_judge(fixture: &Fixture, input: &OptionalRequest) -> OptionalResponse {
-    let judgement = bcode_model::judgement::application_contract::INTERFACE_ID_STR;
-    let call = ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
-        invocation_id: "review".into(),
-        request_id: "judge-1".into(),
-        route_id: Some(judgement.into()),
-        interface_id: judgement.into(),
-        operation: bcode_model::judgement::application_contract::OP_OPTIONAL_JUDGE
-            .as_str()
-            .into(),
-        payload: bcode_model::judgement::optional_judge_payload(input.clone()).unwrap(),
-    });
+/// Call `E` as the review of the fixture's session does.
+async fn call_from_review<E: bcode_plugin_sdk::TypedServiceEndpoint>(
+    fixture: &Fixture,
+    request: &E::Request,
+) -> ServiceOutcome {
     let config = fixture.state.session_config(fixture.session_id).await;
-    let deadline = tokio::time::sleep(Duration::from_secs(60));
-    tokio::pin!(deadline);
-    let (cancellation, interrupt, preempt) = (
-        ServiceCancellation::default(),
-        ServiceCancellation::default(),
-        ServiceCancellation::default(),
-    );
-    let resolution = Box::pin(crate::settled_turn_observers::answer_judgement_call(
+    let call = NestedCall::new::<E>(request).unwrap();
+    let mut asked = None;
+    let answer = crate::nested_services::ServiceHost::ask(call, |ask| asked = Some(ask));
+    let answering = crate::settled_turn_observers::answer_review(
         &fixture.state,
         &config,
         fixture.session_id,
-        call,
-        &cancellation,
-        &mut deadline,
-        [&interrupt, &preempt],
-    ))
-    .await
-    .expect("review not interrupted")
-    .expect("judgement capability offered");
-    let ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded { payload }) =
-        resolution
-    else {
-        panic!("judgement call did not respond: {resolution:?}");
+        asked.expect("asked"),
+    );
+    Box::pin(async { tokio::join!(answer, answering).0 }).await
+}
+
+/// Ask for an optional judgement as the review of the fixture's session does.
+async fn review_judge(fixture: &Fixture, input: &OptionalRequest) -> OptionalResponse {
+    let request = OptionalJudgeRequest {
+        request: input.clone().into(),
     };
-    bcode_model::judgement::read_optional_response_payload(payload).unwrap()
+    let ServiceOutcome::Responded { response } =
+        call_from_review::<OptionalJudgeEndpoint>(fixture, &request).await
+    else {
+        panic!("the judgement call did not respond");
+    };
+    bcode_plugin_sdk::decode_endpoint_response_payload::<OptionalJudgeEndpoint>(&response)
+        .unwrap()
+        .try_into()
+        .unwrap()
 }
 
 async fn assert_no_conversational_history(fixture: &Fixture) {
@@ -233,13 +243,13 @@ async fn assert_no_conversational_history(fixture: &Fixture) {
 }
 
 #[tokio::test]
-async fn review_bridge_session_model_route_returns_validated_answers() {
+async fn review_session_model_route_returns_validated_answers() {
     let guard = TEST_LOCK.lock().await;
     let fixture = fixture(
         r#"{"finished":{"probability":0.2},"next":{"selected":"continue","confidence":0.85},"progress":{"value":1}}"#,
     )
     .await;
-    let result = review_bridge_judge(
+    let result = review_judge(
         &fixture,
         &request(OptionalRoute::SessionModel, Feature::ProgressMonitoring),
     )
@@ -285,6 +295,34 @@ async fn review_bridge_session_model_route_returns_validated_answers() {
 }
 
 #[tokio::test]
+async fn provider_turns_and_reviews_reach_no_service_of_a_command() {
+    use bcode_plugin_sdk::session_derivation::contract::{self, client};
+    let guard = TEST_LOCK.lock().await;
+    REFUSAL.lock().unwrap().take();
+    let fixture = fixture("no answer").await;
+    let input = request(OptionalRoute::SessionModel, Feature::ProgressMonitoring);
+    review_judge(&fixture, &input).await;
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    // A turn of a model provider may not judge.
+    assert_eq!(
+        REFUSAL.lock().unwrap().take(),
+        Some(NestedServiceError::Unsupported)
+    );
+    // A review may, but reads no session, not even its own.
+    let snapshot = client::SnapshotRequest {
+        request: contract::SnapshotRequest {
+            session_id: fixture.session_id.into(),
+        },
+    };
+    assert_eq!(
+        call_from_review::<client::SnapshotEndpoint>(&fixture, &snapshot).await,
+        ServiceOutcome::Unsupported
+    );
+    drop(fixture);
+    drop(guard);
+}
+
+#[tokio::test]
 async fn malformed_or_invalid_session_model_answers_fail_closed() {
     let guard = TEST_LOCK.lock().await;
     for script in [
@@ -299,7 +337,7 @@ async fn malformed_or_invalid_session_model_answers_fail_closed() {
         r#"{"finished":{"probability":0.5},"next":{"selected":"stop","confidence":0.5}}"#,
     ] {
         let fixture = fixture(script).await;
-        let result = review_bridge_judge(
+        let result = review_judge(
             &fixture,
             &request(OptionalRoute::SessionModel, Feature::ProgressMonitoring),
         )
@@ -330,7 +368,7 @@ async fn session_model_failures_explain_why_no_advice_was_given() {
         ),
     ] {
         let fixture = fixture(script).await;
-        let result = review_bridge_judge(
+        let result = review_judge(
             &fixture,
             &request(OptionalRoute::SessionModel, Feature::ProgressMonitoring),
         )
@@ -354,7 +392,7 @@ async fn disabled_feature_makes_no_session_model_call() {
     let guard = TEST_LOCK.lock().await;
     let mut fixture = fixture(r#"{"finished":{"probability":0.2}}"#).await;
     fixture.state.startup_config.judgement.progress_monitoring = bcode_config::JudgementMode::Off;
-    let result = review_bridge_judge(
+    let result = review_judge(
         &fixture,
         &request(OptionalRoute::SessionModel, Feature::ProgressMonitoring),
     )

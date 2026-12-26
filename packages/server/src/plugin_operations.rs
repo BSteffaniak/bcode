@@ -464,6 +464,7 @@ async fn invoke_prepared_service(
         super::command_invocation_session(&interface_id, &operation, &payload);
     let command_owner = command_callback_owner(&plugin_id, &interface_id, &operation, &payload);
     let (bridge, bridge_requests) = super::server_plugin_bridge();
+    let (bridge, service_calls) = super::nested_services::serving(bridge);
     let invocation = async {
         let call = state.plugins.invoke_service_with_bridge_scoped(
             &plugin_id,
@@ -495,7 +496,7 @@ async fn invoke_prepared_service(
         drive_service_bridge_owned(
             state,
             authorized_session_id,
-            bridge_requests,
+            (bridge_requests, service_calls),
             invocation,
             owner_for_driver,
             command_owner,
@@ -532,10 +533,11 @@ async fn drive_service_bridge<T>(
     bridge_requests: mpsc::UnboundedReceiver<super::ServerPluginBridgeCall>,
     invocation: impl std::future::Future<Output = T>,
 ) -> T {
+    let (_, service_calls) = super::nested_services::services_only();
     drive_service_bridge_owned(
         state,
         authorized_session_id,
-        bridge_requests,
+        (bridge_requests, service_calls),
         invocation,
         None,
         None,
@@ -569,7 +571,10 @@ async fn granted_credential(
 async fn drive_service_bridge_owned<T>(
     state: &ServerState,
     authorized_session_id: Option<bcode_session_models::SessionId>,
-    mut bridge_requests: mpsc::UnboundedReceiver<super::ServerPluginBridgeCall>,
+    (mut bridge_requests, service_calls): (
+        mpsc::UnboundedReceiver<super::ServerPluginBridgeCall>,
+        super::nested_services::Calls,
+    ),
     invocation: impl std::future::Future<Output = T>,
     model_owner: Option<(String, String)>,
     command_owner: Option<(String, String, String)>,
@@ -578,18 +583,32 @@ async fn drive_service_bridge_owned<T>(
         host: state.model_host.clone(),
         owner: model_owner.clone(),
     };
+    let is_command = command_owner.is_some();
+    let mut answering = super::nested_services::Answering::new(service_calls, |asked| {
+        if is_command {
+            Box::pin(super::nested_services::answer_command(
+                state,
+                authorized_session_id,
+                asked,
+            )) as futures::future::BoxFuture<'_, ()>
+        } else {
+            Box::pin(super::nested_services::answer_service(state, asked))
+        }
+    });
+    let mut bridge_open = true;
     tokio::pin!(invocation);
     loop {
         tokio::select! {
             result = &mut invocation => {
+                answering.finish().await;
                 if let Some((caller, id)) = &model_owner { state.model_host.cancel_owner(caller, id).await; }
                 break result;
             },
-            bridge_call = bridge_requests.recv() => {
+            () = answering.run() => {}
+            bridge_call = bridge_requests.recv(), if bridge_open => {
                 let Some(bridge_call) = bridge_call else {
-                    let result = invocation.await;
-                    if let Some((caller, id)) = &model_owner { state.model_host.cancel_owner(caller, id).await; }
-                    return result;
+                    bridge_open = false;
+                    continue;
                 };
                 let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) =
                     &bridge_call.request;
@@ -608,29 +627,6 @@ async fn drive_service_bridge_owned<T>(
                         == bcode_provider_auth_models::grants_contract::INTERFACE_ID_STR
                 {
                     let result = granted_credential(state, model_owner.as_ref(), request).await;
-                    Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(result))
-                } else if bcode_model::judgement::is_optional_judge(
-                        request.route_id.as_deref(),
-                        &request.interface_id,
-                        &request.operation,
-                    )
-                {
-                    let cancel = super::TurnCancelState::default();
-                    let result = tokio::select! {
-                        biased;
-                        () = async {
-                            while !bridge_call.cancellation.is_cancelled() {
-                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                            }
-                        } => bcode_tool::ToolInvocationServiceResolution::Cancelled,
-                        result = super::optional_judgement_payload_resolution(
-                            state,
-                            &state.startup_config,
-                            request.payload.clone(),
-                            &cancel,
-                            None,
-                        ) => result,
-                    };
                     Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(result))
                 } else if request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
                 {
@@ -788,83 +784,119 @@ mod tests {
         assert_eq!(value, 42);
     }
 
+    /// What `call` is answered in an invocation driven as `command` or as a plain service.
+    async fn answer_to(
+        state: &crate::ServerState,
+        command: Option<bcode_session_models::SessionId>,
+        call: bcode_plugin_sdk::NestedCall,
+    ) -> bcode_plugin_sdk::ServiceOutcome {
+        use bcode_plugin_sdk::InvocationHost as _;
+        let (_bridge, requests) = crate::server_plugin_bridge();
+        let (sender, calls) = tokio::sync::mpsc::unbounded_channel();
+        let host = crate::nested_services::ServiceHost::new(sender);
+        Box::pin(super::drive_service_bridge_owned(
+            state,
+            command,
+            (requests, calls),
+            host.call_service(call),
+            None,
+            command.map(|_| ("test.plugin".into(), "command:1".into(), "test".into())),
+        ))
+        .await
+    }
+
     #[tokio::test]
-    async fn public_service_bridge_routes_only_optional_application_requests() {
+    async fn services_judge_and_commands_reach_only_their_own_session() {
         use bcode_model::judgement;
-        let mut state = crate::tests::test_server_state(bcode_session::SessionManager::default());
-        state.startup_config.judgement.mode = bcode_config::judgement::JudgementMode::Off;
-        for (operation, cancelled) in [
-            (
-                judgement::application_contract::OP_OPTIONAL_JUDGE.as_str(),
-                false,
-            ),
-            (
-                judgement::application_contract::OP_OPTIONAL_JUDGE.as_str(),
-                true,
-            ),
-            ("judge", false),
-        ] {
-            let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
-            let (response, received) = std::sync::mpsc::sync_channel(1);
-            let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
-            if cancelled {
-                cancellation.cancel();
-            }
-            sender.send(crate::ServerPluginBridgeCall {
-                request: bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(
-                    bcode_tool::ToolInvocationServiceRequest {
-                        invocation_id: "optional-test".into(),
-                        request_id: "optional-test-request".into(),
-                        route_id: Some(judgement::application_contract::INTERFACE_ID_STR.into()),
-                        interface_id: judgement::application_contract::INTERFACE_ID_STR.into(),
-                        operation: operation.into(),
-                        payload: serde_json::json!({"request": {"feature":"recommendations",
-                            "request":{"model_id":"jev-1.13.0","state":{"kind":"text","value":"bounded"},
-                                "questions":{"q":{"kind":"yes_no","instructions":"Relevant?"}}}}}),
-                    }),
-                cancellation,
-                response,
-            }).unwrap();
-            drop(sender);
-            let (complete, result) = tokio::sync::oneshot::channel::<()>();
-            let driver = super::drive_service_bridge(&state, None, requests, result);
-            tokio::pin!(driver);
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(std::future::Future::poll(driver.as_mut(), &mut context).is_pending());
-            let answer = received.try_recv().unwrap().unwrap();
-            if cancelled {
-                assert!(matches!(
-                    answer,
-                    bcode_plugin_sdk::ServiceBridgeResponse::Service(
-                        bcode_tool::ToolInvocationServiceResolution::Cancelled
-                    )
-                ));
-            } else if operation == "judge" {
-                assert!(matches!(
-                    answer,
-                    bcode_plugin_sdk::ServiceBridgeResponse::Service(
-                        bcode_tool::ToolInvocationServiceResolution::Unsupported
-                    )
-                ));
-            } else {
-                let bcode_plugin_sdk::ServiceBridgeResponse::Service(
-                    bcode_tool::ToolInvocationServiceResolution::Responded { payload },
-                ) = answer
-                else {
-                    panic!("optional response expected");
-                };
-                let response = judgement::read_optional_response_payload(payload).unwrap();
-                let observation = response.observation.unwrap();
-                assert_eq!(
-                    observation.outcome,
-                    judgement::OptionalOperationOutcome::Disabled
-                );
-                assert_eq!(observation.inference_invocations, 0);
-            }
-            complete.send(()).unwrap();
-            driver.await.unwrap();
+        use bcode_plugin_sdk::session_derivation::contract::{self, client};
+        use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
+        use judgement::application_contract::client::{
+            OptionalJudgeEndpoint, OptionalJudgeRequest,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let session = sessions
+                .create_session(None, root.path().to_path_buf())
+                .await;
+            ids.push(session.unwrap().id);
         }
+        let mut state = crate::tests::test_server_state(sessions);
+        state.startup_config.judgement.mode = bcode_config::judgement::JudgementMode::Off;
+        let judge = NestedCall::new::<OptionalJudgeEndpoint>(&OptionalJudgeRequest {
+            request: judgement::OptionalRequest {
+                feature: judgement::Feature::Recommendations,
+                selection: None,
+                route: judgement::OptionalRoute::Judgement,
+                request: judgement::Request {
+                    model_id: "jev-1.13.0".into(),
+                    state: judgement::State::Text("bounded".into()),
+                    questions: std::collections::BTreeMap::from([(
+                        "q".into(),
+                        judgement::Question::YesNo {
+                            instructions: "Relevant?".into(),
+                        },
+                    )]),
+                },
+            }
+            .into(),
+        })
+        .unwrap();
+        let snapshot = |session_id: bcode_session_models::SessionId| {
+            NestedCall::new::<client::SnapshotEndpoint>(&client::SnapshotRequest {
+                request: contract::SnapshotRequest {
+                    session_id: session_id.into(),
+                },
+            })
+            .unwrap()
+        };
+
+        let ServiceOutcome::Responded { response } = answer_to(&state, None, judge.clone()).await
+        else {
+            panic!("a service may judge");
+        };
+        let response: judgement::OptionalResponse =
+            bcode_plugin_sdk::decode_endpoint_response_payload::<OptionalJudgeEndpoint>(&response)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let observation = response.observation.unwrap();
+        assert_eq!(
+            observation.outcome,
+            judgement::OptionalOperationOutcome::Disabled
+        );
+        assert_eq!(observation.inference_invocations, 0);
+        // Another operation of the judgement service and a broken request are refused.
+        let mut other = judge.clone();
+        other.operation = "judge".into();
+        assert_eq!(
+            answer_to(&state, None, other).await,
+            ServiceOutcome::Unsupported
+        );
+        let mut broken = judge.clone();
+        broken.request = b"broken".to_vec();
+        assert_refused(answer_to(&state, None, broken).await, "invalid_request");
+
+        let unsupported = ServiceOutcome::Unsupported;
+        assert_eq!(answer_to(&state, None, snapshot(ids[0])).await, unsupported);
+        assert_eq!(answer_to(&state, Some(ids[0]), judge).await, unsupported);
+        assert!(matches!(
+            answer_to(&state, Some(ids[0]), snapshot(ids[0])).await,
+            ServiceOutcome::Responded { .. }
+        ));
+        assert_refused(
+            answer_to(&state, Some(ids[0]), snapshot(ids[1])).await,
+            "session_scope_mismatch",
+        );
         drop(state);
+    }
+
+    fn assert_refused(outcome: bcode_plugin_sdk::ServiceOutcome, expected: &str) {
+        let bcode_plugin_sdk::ServiceOutcome::Failed { code, .. } = outcome else {
+            panic!("a refusal was expected, got {outcome:?}");
+        };
+        assert_eq!(code, expected);
     }
 
     #[tokio::test]

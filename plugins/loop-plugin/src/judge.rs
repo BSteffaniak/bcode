@@ -11,9 +11,9 @@
 use std::collections::BTreeMap;
 
 use bcode_model::judgement::{
-    self, Answer, Feature, OptionalRequest, OptionalResponse, Question, SetupSelection, State,
+    self, Answer, Feature, OptionalRequest, Question, SetupSelection, State,
 };
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::InvocationHostPort;
 use bcode_workflow_models::contract::{
     CONTRACT_VERSION, StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
 };
@@ -221,9 +221,13 @@ pub enum ModelJudgement {
 }
 
 /// Asks a judgement model whether a claimed completion holds.
-pub trait Judgement {
+pub trait Judgement: Sync {
     /// Ask about `input`.
-    fn judge(&self, input: &JudgeInput, policy: &JudgementPolicy) -> ModelJudgement;
+    fn judge(
+        &self,
+        input: &JudgeInput,
+        policy: &JudgementPolicy,
+    ) -> impl Future<Output = ModelJudgement> + Send;
 }
 
 /// Why the judge failed the step.
@@ -267,10 +271,10 @@ fn replan(feedback: &mut Feedback) -> bool {
 
 /// Whether a claimed completion stands: it needs bounded evidence, no open checkpoint and,
 /// when the run asks for one, a judgement model's confirmation.
-fn confirm_completion(
+async fn confirm_completion(
     input: &JudgeInput,
     checkpoints: &[Checkpoint],
-    judgement: &dyn Judgement,
+    judgement: &impl Judgement,
     feedback: &mut Option<Feedback>,
     notes: &mut Vec<String>,
 ) -> Result<(bool, Option<JudgementRecord>), JudgeFailure> {
@@ -301,7 +305,7 @@ fn confirm_completion(
         .threshold_percent
         .unwrap_or(DEFAULT_THRESHOLD_PERCENT)
         .clamp(1, 100);
-    match judgement.judge(input, policy) {
+    match judgement.judge(input, policy).await {
         ModelJudgement::Probability(probability) => {
             let record = JudgementRecord {
                 probability,
@@ -352,7 +356,10 @@ const DISAGREEMENT: &str = "Resolve the completion-evidence disagreement: the ev
 ///
 /// * [`JudgeFailure`] `judgement_unavailable` when the judgement model cannot answer and the
 ///   policy says to fail.
-pub fn judge(input: &JudgeInput, judgement: &dyn Judgement) -> Result<JudgeOutput, JudgeFailure> {
+pub async fn judge(
+    input: &JudgeInput,
+    judgement: &impl Judgement,
+) -> Result<JudgeOutput, JudgeFailure> {
     let verdict = &input.verdict;
     let mut notes = Vec::new();
     let mut feedback = verdict.feedback.clone();
@@ -381,7 +388,7 @@ pub fn judge(input: &JudgeInput, judgement: &dyn Judgement) -> Result<JudgeOutpu
     }
 
     let (condition_met, record) =
-        confirm_completion(input, &checkpoints, judgement, &mut feedback, &mut notes)?;
+        confirm_completion(input, &checkpoints, judgement, &mut feedback, &mut notes).await?;
 
     let max_iterations = input
         .max_iterations
@@ -428,13 +435,10 @@ pub fn judge(input: &JudgeInput, judgement: &dyn Judgement) -> Result<JudgeOutpu
 }
 
 /// A judgement model reached through the host's judgement application service.
-struct HostJudgement<'a> {
-    bridge: &'a ServiceBridge,
-    invocation_id: String,
-}
+struct HostJudgement<'a>(&'a InvocationHostPort);
 
 impl Judgement for HostJudgement<'_> {
-    fn judge(&self, input: &JudgeInput, policy: &JudgementPolicy) -> ModelJudgement {
+    async fn judge(&self, input: &JudgeInput, policy: &JudgementPolicy) -> ModelJudgement {
         let selection = match (&policy.provider_plugin_id, &policy.model_id) {
             (Some(provider), Some(model)) => Some(SetupSelection {
                 provider_plugin_id: provider.clone(),
@@ -473,28 +477,7 @@ impl Judgement for HostJudgement<'_> {
         if judgement::validate_request(&request.request).is_err() {
             return ModelJudgement::Unavailable;
         }
-        let Ok(payload) = judgement::optional_judge_payload(request) else {
-            return ModelJudgement::Unavailable;
-        };
-        let resolution = self.bridge.request(&ServiceBridgeRequest::InvokeService(
-            bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: self.invocation_id.clone(),
-                request_id: "loop-judge".into(),
-                route_id: Some(judgement::application_contract::INTERFACE_ID_STR.into()),
-                interface_id: judgement::application_contract::INTERFACE_ID_STR.into(),
-                operation: judgement::application_contract::OP_OPTIONAL_JUDGE
-                    .as_str()
-                    .into(),
-                payload,
-            },
-        ));
-        let Ok(ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Responded { payload },
-        )) = resolution
-        else {
-            return ModelJudgement::Unavailable;
-        };
-        let Ok(response) = serde_json::from_value::<OptionalResponse>(payload) else {
+        let Some(response) = crate::optional_judgement(self.0, request).await else {
             return ModelJudgement::Unavailable;
         };
         match response
@@ -563,9 +546,9 @@ fn failed(class: FailureClass, code: &str, message: impl Into<String>) -> StepRu
     }
 }
 
-/// Run one phase of a `loop.judge` task, reaching a judgement model through `bridge`.
+/// Run one phase of a `loop.judge` task, reaching a judgement model through `host`.
 #[must_use]
-pub fn run(request: &StepRunRequest, bridge: &ServiceBridge) -> StepRunResponse {
+pub async fn run(request: &StepRunRequest, host: &InvocationHostPort) -> StepRunResponse {
     if request.kind != format!("{NAMESPACE}.{OP}") {
         return failed(
             FailureClass::Terminal,
@@ -583,11 +566,7 @@ pub fn run(request: &StepRunRequest, bridge: &ServiceBridge) -> StepRunResponse 
             );
         }
     };
-    let host = HostJudgement {
-        bridge,
-        invocation_id: request.idempotency_key.clone(),
-    };
-    match judge(&input, &host) {
+    match judge(&input, &HostJudgement(host)).await {
         Ok(output) => StepRunResponse::Completed {
             output: serde_json::to_value(output).unwrap_or(Value::Null),
         },

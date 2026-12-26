@@ -22,15 +22,11 @@ pub use crate::judgement_bpdl::judgement_verification::{
 };
 
 /// The host's application contract, `judgement-application/v1`: advisory, failure-optional
-/// judgement for authorized plugins, served over the tool-invocation bridge. The domain types
+/// judgement for the plugin invocations the host admits to it. The domain types
 /// below convert to and from its generated types at the boundary ([`wire`]).
 pub use crate::judgement_bpdl::judgement_application as application_contract;
 
 pub mod wire;
-pub use wire::{
-    is_optional_judge, optional_judge_payload, optional_response_payload,
-    read_optional_judge_payload, read_optional_response_payload,
-};
 
 /// Enhancement whose opt-out applies before any discovery or provider call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -18,7 +18,12 @@
 
 use bcode_command::contract::v1::Commands;
 use bcode_command::{CommandList, InvokeCommandRequest, InvokeCommandResponse};
+use bcode_model::judgement::application_contract::client::{
+    OptionalJudgeEndpoint, OptionalJudgeRequest,
+};
+use bcode_model::judgement::{OptionalRequest, OptionalResponse};
 use bcode_model_provider_runtime::{ProviderRuntimeError, RetainedRuntime};
+use bcode_plugin_sdk::InvocationHostPort;
 use bcode_plugin_sdk::activation;
 use bcode_plugin_sdk::loop_advisory::progress_contract::{self, v1::ProgressMonitoring};
 use bcode_plugin_sdk::loop_advisory::triage_contract::{self, v1::ToolResultTriage};
@@ -38,37 +43,45 @@ pub mod runs;
 /// Typed advisory progress service for ordinary sessions.
 pub mod session_progress;
 pub mod templates;
+#[cfg(test)]
+mod test_host;
 /// Typed loop-owned settled-result advisory service.
 pub mod tool_result_triage;
 
 /// The loop plugin. Its calls share no state, so they run concurrently.
 #[derive(Default)]
 pub struct LoopPlugin {
-    /// Calls wait here for the host and the workflow service, not on the host's executor.
+    /// Commands wait here for the workflow service, not on the host's executor.
     runtime: RetainedRuntime,
 }
 
-impl LoopPlugin {
-    /// Run `work`, which waits for the host's answers, with the call's product context.
-    async fn answer<T: Send + 'static>(
-        &self,
-        cx: &Call,
-        interface: &str,
-        operation: OperationId,
-        work: impl FnOnce(&NativeServiceContext) -> T + Send + 'static,
-    ) -> author::Result<T> {
-        let context = bcode_plugin_sdk::definition::product_service_context(
-            cx,
-            commands::PLUGIN_ID,
-            interface,
-            operation.as_str(),
-            ServiceEventEmitter::default(),
-        )?;
-        self.runtime
-            .run_blocking(move || work(&context))
-            .await
-            .map_err(unavailable)
-    }
+/// The product context of one call.
+fn call_context(
+    cx: &Call,
+    interface: &str,
+    operation: &OperationId,
+) -> author::Result<NativeServiceContext> {
+    bcode_plugin_sdk::definition::product_service_context(
+        cx,
+        commands::PLUGIN_ID,
+        interface,
+        operation.as_str(),
+        ServiceEventEmitter::default(),
+    )
+}
+
+/// Ask the host for an optional judgement; `None` when it gives no usable answer.
+async fn optional_judgement(
+    host: &InvocationHostPort,
+    request: OptionalRequest,
+) -> Option<OptionalResponse> {
+    host.invoke::<OptionalJudgeEndpoint>(&OptionalJudgeRequest {
+        request: request.into(),
+    })
+    .await
+    .ok()?
+    .try_into()
+    .ok()
 }
 
 fn unavailable(_: ProviderRuntimeError) -> author::Error {
@@ -131,13 +144,12 @@ impl ProgressMonitoring for LoopPlugin {
         cx: &Call,
         request: progress_contract::ProgressRequest,
     ) -> author::Result<progress_contract::ProgressResponse> {
-        self.answer(
+        let context = call_context(
             cx,
             progress_contract::INTERFACE_ID_STR,
-            progress_contract::OP_OBSERVE,
-            move |context| session_progress::respond(context, &request),
-        )
-        .await?
+            &progress_contract::OP_OBSERVE,
+        )?;
+        session_progress::respond(&context, &request).await
     }
 }
 
@@ -147,13 +159,12 @@ impl ToolResultTriage for LoopPlugin {
         cx: &Call,
         request: triage_contract::TriageRequest,
     ) -> author::Result<triage_contract::TriageResponse> {
-        self.answer(
+        let context = call_context(
             cx,
             triage_contract::INTERFACE_ID_STR,
-            triage_contract::OP_TRIAGE,
-            move |context| tool_result_triage::respond(context, &request),
-        )
-        .await?
+            &triage_contract::OP_TRIAGE,
+        )?;
+        tool_result_triage::respond(&context, &request).await
     }
 }
 
@@ -175,10 +186,8 @@ impl step::v1::WorkflowStep for LoopPlugin {
     }
 
     async fn run(&self, cx: &Call, request: StepRunRequest) -> author::Result<StepRunResponse> {
-        self.answer(cx, step::INTERFACE_ID_STR, step::OP_RUN, move |context| {
-            judge::run(&request, &context.bridge)
-        })
-        .await
+        let context = call_context(cx, step::INTERFACE_ID_STR, &step::OP_RUN)?;
+        Ok(judge::run(&request, &context.host).await)
     }
 
     /// `loop.judge` starts nothing a later call could abort.

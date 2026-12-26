@@ -11,11 +11,14 @@ use bcode_plugin_sdk::workspace_access::{
     WorkspaceAccessGrant, WorkspaceResourceGrant, contract as workspace_access, grant_payload,
     read_call,
 };
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation};
+use bcode_plugin_sdk::{
+    ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation, ServiceOutcome,
+};
 use bcode_session_models::{ClientId, SessionId};
 use bcode_tool::ToolInvocationServiceResolution;
 
 use super::ServerState;
+use super::nested_services;
 use super::plugin_operations::{PluginServiceOperationResult, PublicPluginError};
 
 #[derive(Debug, Default)]
@@ -775,9 +778,7 @@ fn command_application_request_allowed(
             || (request.interface_id != bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
                 && bound_identity(&request.invocation_id, bound_id))
     }) && request.route_id.is_none()
-        && (request.interface_id
-            == bcode_plugin_sdk::session_derivation::contract::INTERFACE_ID_STR
-            || request.interface_id == bcode_plugin_sdk::milestones::contract::INTERFACE_ID_STR
+        && (request.interface_id == bcode_plugin_sdk::milestones::contract::INTERFACE_ID_STR
             || request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR)
 }
 
@@ -817,6 +818,19 @@ fn route<'a>(
                 .map(|_| (plugin.to_owned(), bound.id.clone())),
         };
         let (bridge, mut requests) = super::server_plugin_bridge();
+        let (bridge, service_calls) = nested_services::serving(bridge);
+        // Only the admitted top-level command has a session. Nested providers and composers
+        // cannot inherit it.
+        let is_command = command_id.is_some();
+        let mut answering = nested_services::Answering::new(service_calls, |asked| {
+            Box::pin(async move {
+                if is_command {
+                    nested_services::answer_command(state, bound.session, asked).await;
+                } else {
+                    asked.answer(async { ServiceOutcome::Unsupported }).await;
+                }
+            }) as futures::future::BoxFuture<'_, ()>
+        });
         let invocation = state.plugins.invoke_service_with_bridge_scoped(
             plugin,
             interface,
@@ -828,7 +842,11 @@ fn route<'a>(
         tokio::pin!(invocation);
         loop {
             tokio::select! {
-                result = &mut invocation => return result.map_err(|error| super::plugin_operations::normalize_error(&error)),
+                result = &mut invocation => {
+                    answering.finish().await;
+                    return result.map_err(|error| super::plugin_operations::normalize_error(&error));
+                }
+                () = answering.run() => {}
                 Some(call) = requests.recv() => {
                     let result = match call.request {
                         ServiceBridgeRequest::InvokeService(mut request)
@@ -1704,7 +1722,7 @@ library = "libtest_command_context.dylib"
                 },
             )
         };
-        let interface = bcode_plugin_sdk::session_derivation::contract::INTERFACE_ID_STR;
+        let interface = bcode_plugin_sdk::milestones::contract::INTERFACE_ID_STR;
         assert!(allowed(0, "bound-invocation", None, interface));
         assert!(allowed(0, "registered.command", None, interface));
         assert!(allowed(0, "", None, interface));

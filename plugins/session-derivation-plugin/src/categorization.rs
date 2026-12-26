@@ -8,15 +8,17 @@
 
 mod intent;
 
-use bcode_model::judgement::{
-    self, Answer, Feature, OptionalRequest, OptionalResponse, Question, Request, State,
+use bcode_model::judgement::application_contract::client::{
+    OptionalJudgeEndpoint, OptionalJudgeRequest,
 };
+use bcode_model::judgement::{
+    Answer, Feature, OptionalRequest, OptionalResponse, Question, Request, State,
+};
+use bcode_plugin_sdk::InvocationHostPort;
 use bcode_plugin_sdk::categorization::contract::{
     Categorization, CategorizeRequest, CategorizeResponse, RankRequest, RankResponse, client,
 };
-use bcode_plugin_sdk::{NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_session_models::{MAX_CATEGORIZATION_REQUEST_BYTES, MAX_CATEGORIZATION_SOURCE_BYTES};
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use bmux_plugin_sdk::author;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -331,12 +333,12 @@ pub(crate) fn rank_bounded(request: RankRequest) -> author::Result<RankResponse>
 }
 
 /// Ask the host's judgement for advisory labels; anything it cannot answer yields none.
-pub(crate) fn categorize(
-    context: &NativeServiceContext,
+pub(crate) async fn categorize(
+    host: &InvocationHostPort,
     request: CategorizeRequest,
 ) -> CategorizeResponse {
     let call = client::CategorizeRequest { request };
-    let result = (|| {
+    let result = async {
         if !within::<client::CategorizeEndpoint>(&call, MAX_CATEGORIZATION_REQUEST_BYTES) {
             return None;
         }
@@ -346,38 +348,15 @@ pub(crate) fn categorize(
         }
         let optional = optional_request(&newest_request_facts(&request.newest_request))?;
         let query = optional.request.clone();
-        let response = context
-            .bridge
-            .request(&ServiceBridgeRequest::InvokeService(
-                ToolInvocationServiceRequest {
-                    invocation_id: format!(
-                        "categorize-{}-{}",
-                        request.session_id, request.source_sequence
-                    ),
-                    request_id: format!(
-                        "categorize-{}-{}",
-                        request.session_id, request.source_sequence
-                    ),
-                    route_id: Some(judgement::application_contract::INTERFACE_ID_STR.to_owned()),
-                    interface_id: judgement::application_contract::INTERFACE_ID_STR.to_owned(),
-                    operation: judgement::application_contract::OP_OPTIONAL_JUDGE
-                        .as_str()
-                        .to_owned(),
-                    payload: judgement::optional_judge_payload(optional).ok()?,
-                },
-            ))
+        let response = host
+            .invoke::<OptionalJudgeEndpoint>(&OptionalJudgeRequest {
+                request: optional.into(),
+            })
+            .await
             .ok()?;
-        let ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded { payload }) =
-            response
-        else {
-            return None;
-        };
-        Some(apply_optional(
-            request,
-            &query,
-            judgement::read_optional_response_payload(payload).ok()?,
-        ))
-    })();
+        Some(apply_optional(request, &query, response.try_into().ok()?))
+    }
+    .await;
     result.unwrap_or(CategorizeResponse {
         categorization: None,
         observation: None,
@@ -387,6 +366,9 @@ pub(crate) fn categorize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_model::judgement;
+    use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
+    use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceOutcome};
     use bcode_session_models::SessionId;
     fn card(task: Option<&str>, domain: &str) -> RankCandidate {
         RankCandidate {
@@ -446,24 +428,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ranking_needs_no_host_and_refuses_oversized_requests() {
+    #[tokio::test]
+    async fn ranking_needs_no_host_and_refuses_oversized_requests() {
         use bcode_plugin_sdk::categorization::contract::v1::SessionCategorization as _;
-        let plugin = crate::SessionDerivationPlugin::default();
-        let ranked = |request| {
-            futures::executor::block_on(
-                plugin.rank(&bmux_plugin_sdk::author::Call::detached(), request),
-            )
-        };
+        let call = bmux_plugin_sdk::author::Call::detached();
+        let ranked = |request| crate::SessionDerivationPlugin.rank(&call, request);
         let mut request = RankRequest {
             version: 1,
             task: Some("documentation".into()),
             domain: Some("tooling".into()),
             candidates: vec![card(None, "other"), card(Some("documentation"), "tooling")],
         };
-        assert_eq!(ranked(request.clone()).unwrap(), rank(&request).unwrap());
+        assert_eq!(
+            ranked(request.clone()).await.unwrap(),
+            rank(&request).unwrap()
+        );
         request.task = Some("x".repeat(65_536));
-        let refused = ranked(request).unwrap_err();
+        let refused = ranked(request).await.unwrap_err();
         assert_eq!(refused.service_code(), Some("invalid_request"));
         assert!(!refused.to_string().contains("xxx"));
     }
@@ -503,38 +484,24 @@ mod tests {
         assert!(rank(&request).is_err());
     }
 
-    struct OptionalCallbackData {
-        response: Vec<u8>,
-        captured: std::sync::Mutex<Vec<Vec<u8>>>,
+    /// Answers one judgement and keeps what it was asked.
+    struct JudgeHost {
+        response: judgement::application_contract::OptionalResponse,
+        asked: std::sync::Mutex<Vec<OptionalRequest>>,
     }
 
-    extern "C" fn optional_callback(
-        input_ptr: *const u8,
-        input_len: usize,
-        output_ptr: *mut u8,
-        output_capacity: usize,
-        output_len: *mut usize,
-        user_data: *mut std::ffi::c_void,
-    ) -> i32 {
-        let data = unsafe { &*user_data.cast::<OptionalCallbackData>() };
-        if data.response.len() > output_capacity {
-            return -1;
+    impl InvocationHost for JudgeHost {
+        fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+            let request = call.read::<OptionalJudgeEndpoint>().expect("a judgement");
+            self.asked.lock().unwrap().push(request.request.into());
+            Box::pin(std::future::ready(ServiceOutcome::answer::<
+                OptionalJudgeEndpoint,
+            >(&self.response)))
         }
-        let Ok(mut captured) = data.captured.lock() else {
-            return -1;
-        };
-        let bytes = unsafe { std::slice::from_raw_parts(input_ptr, input_len) };
-        captured.push(bytes.to_vec());
-        drop(captured);
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.response.as_ptr(), output_ptr, data.response.len());
-            *output_len = data.response.len();
-        }
-        0
     }
 
-    #[test]
-    fn service_decode_preserves_transient_observation_and_legacy_unknown() {
+    #[tokio::test]
+    async fn service_decode_preserves_transient_observation_and_legacy_unknown() {
         let observation = judgement::OptionalOperationObservation {
             outcome: judgement::OptionalOperationOutcome::TimedOut,
             verification_invocations: 1,
@@ -560,47 +527,23 @@ mod tests {
             let expected = serde_json::from_value::<OptionalResponse>(payload.clone())
                 .unwrap()
                 .observation;
-            let callback = OptionalCallbackData {
-                response: serde_json::to_vec(&ServiceBridgeResponse::Service(
-                    ToolInvocationServiceResolution::Responded { payload },
-                ))
-                .unwrap(),
-                captured: std::sync::Mutex::new(Vec::new()),
-            };
+            let host = std::sync::Arc::new(JudgeHost {
+                response: serde_json::from_value(payload).unwrap(),
+                asked: std::sync::Mutex::default(),
+            });
             let request = CategorizeRequest {
                 session_id: SessionId::new().into(),
                 source_sequence: 7,
                 newest_request: "fix backend private-token-marker".into(),
             };
-            let context = NativeServiceContext {
-                plugin_id: "bcode.session-derivation".into(),
-                request: bcode_plugin_sdk::ServiceRequest {
-                    interface_id: "session-categorization/v1".into(),
-                    operation: "categorize".into(),
-                    payload: Vec::new(),
-                },
-                config: bcode_plugin_sdk::PluginConfigContext::default(),
-                events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-                cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-                bridge: bcode_plugin_sdk::ServiceBridge::new(
-                    Some(optional_callback),
-                    std::ptr::from_ref(&callback).cast_mut().cast(),
-                    bcode_plugin_sdk::ServiceCancellation::default(),
-                ),
-                host: bcode_plugin_sdk::InvocationHostPort::default(),
-                transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-            };
-            let decoded = categorize(&context, request);
-            drop(context);
-            let captured = callback.captured.into_inner().unwrap();
-            assert_eq!(captured.len(), 1);
-            let ServiceBridgeRequest::InvokeService(invocation) =
-                serde_json::from_slice(&captured[0]).unwrap();
-            assert_eq!(
-                invocation.operation,
-                judgement::application_contract::OP_OPTIONAL_JUDGE.as_str()
+            let port = InvocationHostPort::serving(
+                std::sync::Arc::clone(&host) as std::sync::Arc<dyn InvocationHost>,
+                bcode_plugin_sdk::ServiceCancellation::default(),
             );
-            let optional = judgement::read_optional_judge_payload(invocation.payload).unwrap();
+            let decoded = categorize(&port, request).await;
+            let mut asked = std::mem::take(&mut *host.asked.lock().unwrap());
+            assert_eq!(asked.len(), 1);
+            let optional = asked.remove(0);
             assert_eq!(optional.feature, Feature::SessionCategorization);
             assert_eq!(
                 optional.request.state,

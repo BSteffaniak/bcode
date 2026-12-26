@@ -15,8 +15,9 @@ use zeroize::Zeroize as _;
 
 use super::invocation_host::{
     CAPABILITY, artifact_contract, credential_contract, exchange_contract, input_contract,
-    response_frame,
+    nested_contract, response_frame,
 };
+use super::nested_service::{NestedCall, ServiceOutcome};
 use crate::{
     PluginCredentialError, PluginCredentialSelection, SensitiveCredential, ServiceCancellation,
 };
@@ -50,6 +51,9 @@ const ARTIFACT_PART_BYTES: usize = 640 * 1024;
 
 /// Most configured credentials one read names.
 const MAX_CONFIGURED_NAMES: usize = 32;
+
+/// What the frame around a nested service's answer may take of the bound of a call.
+const OUTCOME_FRAME_BYTES: usize = 1024;
 
 /// A host's pending answer.
 pub type HostAnswer<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -101,6 +105,12 @@ pub trait InvocationHost: Send + Sync {
     ) -> HostAnswer<Result<ConfiguredCredentials, PluginCredentialError>> {
         drop(names);
         Box::pin(std::future::ready(Err(PluginCredentialError::Unavailable)))
+    }
+
+    /// Call a service the host offers beside its own.
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        drop(call);
+        Box::pin(std::future::ready(ServiceOutcome::Unsupported))
     }
 }
 
@@ -231,6 +241,7 @@ pub fn serves(interface: &str) -> bool {
         credential_contract::INTERFACE_ID_STR,
         exchange_contract::INTERFACE_ID_STR,
         input_contract::INTERFACE_ID_STR,
+        nested_contract::INTERFACE_ID_STR,
     ]
     .contains(&interface)
 }
@@ -296,6 +307,21 @@ impl InvocationServices {
                 ))
             }
             credential_contract::INTERFACE_ID_STR => self.credentials(&request).await,
+            nested_contract::INTERFACE_ID_STR => {
+                operation(&nested_contract::OP_CALL)?;
+                let call = crate::decode_endpoint_request_payload::<
+                    nested_contract::client::CallEndpoint,
+                >(&request.payload)?;
+                let outcome = self
+                    .host
+                    .call_service(NestedCall {
+                        interface_id: call.interface_id,
+                        operation: call.operation,
+                        request: call.request,
+                    })
+                    .await;
+                response_frame(&bounded(outcome))
+            }
             _ => Err(refused_call("unknown invocation host service")),
         }
     }
@@ -374,6 +400,23 @@ impl InvocationServices {
         }
         Err(refused_call("unknown invocation host operation"))
     }
+}
+
+/// `outcome` when it fits one call. The service may have had effects either way.
+fn bounded(outcome: ServiceOutcome) -> ServiceOutcome {
+    const MOST: usize = crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES - OUTCOME_FRAME_BYTES;
+    let size = match &outcome {
+        ServiceOutcome::Responded { response } => response.len(),
+        ServiceOutcome::Failed { code, message } => code.len() + message.len(),
+        ServiceOutcome::Cancelled | ServiceOutcome::Unsupported => 0,
+    };
+    if size > MOST {
+        return ServiceOutcome::failed(
+            "response_too_large",
+            format!("the answer has {size} bytes, more than {MOST}"),
+        );
+    }
+    outcome
 }
 
 enum Joined {
@@ -625,7 +668,7 @@ impl InvocationHostPort {
     }
 
     /// Call the host; `None` when the invocation was cancelled.
-    async fn call<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    pub(super) async fn call<E: bmux_plugin_sdk::TypedServiceEndpoint>(
         &self,
         interface: &str,
         operation: &str,

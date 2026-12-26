@@ -1,4 +1,5 @@
 //! Bounded, registry-discovered settled-turn observation. Applicability belongs to plugins.
+use super::nested_services::{self, Answering, Asked, Caller};
 use super::{
     CancellationHandle, RuntimeCommandContext, RuntimeWorkKind, RuntimeWorkSpec, RuntimeWorkStatus,
     ServerState, WorkId, finish_registered_runtime_work, process_cancel_turn_command,
@@ -13,9 +14,8 @@ use bcode_plugin_sdk::settled_turn::{
 
 /// The observer interface, `settled-turn-observer/v1`.
 const INTERFACE_ID: &str = contract::INTERFACE_ID_STR;
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation};
+use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceCancellation, ServiceOutcome};
 use bcode_session_models::{ClientId, ModelTurnOutcome, SessionEvent, SessionEventKind, SessionId};
-use bcode_tool::ToolInvocationServiceResolution;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -562,7 +562,7 @@ fn summarize_context(
     })
 }
 
-/// Invoke the observer's review with a bridge that offers only optional judgement.
+/// Invoke the observer's review, which may call only optional judgement.
 /// `Ok(None)` means cancellation, preemption or the deadline ended the review.
 async fn invoke_review(
     state: &ServerState,
@@ -575,7 +575,10 @@ async fn invoke_review(
     let config = state.session_config(session_id).await;
     let payload = bcode_plugin_sdk::settled_turn::review_payload(request)
         .map_err(|_| "settled review request encoding failed")?;
-    let (bridge, mut calls) = super::server_plugin_bridge();
+    let (bridge, calls) = super::nested_services::services_only();
+    let mut answering = Answering::new(calls, |asked| {
+        Box::pin(answer_review(state, &config, session_id, asked))
+    });
     let mut invocation = state
         .plugins
         .invoke_service_with_events_and_bridge_scoped(
@@ -591,30 +594,21 @@ async fn invoke_review(
     let interrupted = || cancellation.is_cancelled() || preempt.is_cancelled();
     let deadline = tokio::time::sleep(REVIEW_DEADLINE);
     tokio::pin!(deadline);
-    let mut bridge_open = true;
     loop {
         if interrupted() {
             invocation.cancel.cancel();
+            answering.stop(JUDGEMENT_SETTLE_TIMEOUT).await;
             return Ok(None);
         }
         tokio::select! {
             biased;
-            () = &mut deadline => { invocation.cancel.cancel(); return Ok(None); }
-            () = tokio::time::sleep(Duration::from_millis(50)) => {}
-            call = calls.recv(), if bridge_open => {
-                let Some(call) = call else {
-                    bridge_open = false;
-                    continue;
-                };
-                let Some(response) = answer_judgement_call(
-                    state, &config, session_id, call.request, &call.cancellation, &mut deadline,
-                    [cancellation, preempt],
-                ).await else {
-                    invocation.cancel.cancel();
-                    return Ok(None);
-                };
-                let _ = call.response.send(response);
+            () = &mut deadline => {
+                invocation.cancel.cancel();
+                answering.stop(JUDGEMENT_SETTLE_TIMEOUT).await;
+                return Ok(None);
             }
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            () = answering.run() => {}
             event = invocation.next_event() => {
                 match event.map_err(|_| "settled review failed")? {
                     StreamingServiceInvocationEvent::Event(_) => {}
@@ -638,88 +632,46 @@ async fn invoke_review(
     }
 }
 
-/// Answer one review bridge call; only optional judgement is offered. `None` means the review
-/// deadline passed or the review was interrupted while judging.
+/// Answer a review's typed call; only optional judgement is offered.
 ///
-/// The review is bound to `session_id` by the host-created dispatch, so this route alone can
-/// serve [`OptionalRoute::SessionModel`](bcode_model::judgement::OptionalRoute::SessionModel)
-/// with that session's own model. Interruption, the deadline or bridge-call cancellation
-/// cancels in-flight judgement provider work and lets it settle briefly before returning.
-pub async fn answer_judgement_call(
+/// The review is bound to `session_id` by the host-created dispatch, so it alone can use
+/// [`OptionalRoute::SessionModel`](bcode_model::judgement::OptionalRoute::SessionModel), with
+/// that session's own model. That route's provider work is cancelled and awaited when nobody
+/// waits for the answer any more; other judgement ends with its future.
+pub async fn answer_review(
     state: &ServerState,
     config: &bcode_config::BcodeConfig,
     session_id: SessionId,
-    request: ServiceBridgeRequest,
-    cancellation: &ServiceCancellation,
-    deadline: &mut std::pin::Pin<&mut tokio::time::Sleep>,
-    interrupts: [&ServiceCancellation; 2],
-) -> Option<Result<ServiceBridgeResponse, String>> {
-    let interrupted = || interrupts.iter().any(|signal| signal.is_cancelled());
-    let ServiceBridgeRequest::InvokeService(request) = request;
-    if !bcode_model::judgement::is_optional_judge(
-        request.route_id.as_deref(),
-        &request.interface_id,
-        &request.operation,
-    ) {
-        return Some(Err("review capability is unavailable".into()));
+    asked: Asked,
+) {
+    if let Ok(input) = nested_services::judgement_request(Caller::Review, &asked.call)
+        && input.route == bcode_model::judgement::OptionalRoute::SessionModel
+    {
+        return asked
+            .complete(|_, cancellation| {
+                Box::pin(async move {
+                    let judged = super::judgement_session_model::judge(
+                        state,
+                        config,
+                        session_id,
+                        input,
+                        cancellation.clone(),
+                    )
+                    .await;
+                    if cancellation.is_cancelled() {
+                        return ServiceOutcome::Cancelled;
+                    }
+                    nested_services::judged(judged)
+                })
+            })
+            .await;
     }
-    if cancellation.is_cancelled() {
-        return Some(Ok(ServiceBridgeResponse::Service(
-            ToolInvocationServiceResolution::Cancelled,
-        )));
-    }
-    let Ok(input) = bcode_model::judgement::read_optional_judge_payload(request.payload) else {
-        return Some(Ok(ServiceBridgeResponse::Service(
-            ToolInvocationServiceResolution::Unsupported,
-        )));
-    };
-    let judge_cancellation = ServiceCancellation::default();
-    let session_route = input.route == bcode_model::judgement::OptionalRoute::SessionModel;
-    // Erase the nested inference future type so the session runtime future stays provably Send.
-    let mut judged: std::pin::Pin<
-        Box<dyn std::future::Future<Output = bcode_model::judgement::OptionalResponse> + Send + '_>,
-    > = if session_route {
-        Box::pin(super::judgement_session_model::judge(
-            state,
-            config,
-            session_id,
-            input,
-            judge_cancellation.clone(),
-        ))
-    } else {
-        Box::pin(super::plugin_operations::judge_correlated_optional(
-            state, config, input, None,
-        ))
-    };
-    let stopped = loop {
-        tokio::select! {
-            biased;
-            () = &mut *deadline => break None,
-            result = &mut judged => {
-                return Some(Ok(ServiceBridgeResponse::Service(
-                    bcode_model::judgement::optional_response_payload(result)
-                        .map_or(ToolInvocationServiceResolution::Unsupported, |payload| {
-                            ToolInvocationServiceResolution::Responded { payload }
-                        }),
-                )));
-            }
-            () = tokio::time::sleep(Duration::from_millis(50)) => {
-                if interrupted() {
-                    break None;
-                }
-                if cancellation.is_cancelled() {
-                    break Some(ToolInvocationServiceResolution::Cancelled);
-                }
-            }
-        }
-    };
-    // Propagate cancellation into session-model provider work and let it settle instead of
-    // dropping it. Dropping the dedicated-provider future cancels its transient work.
-    judge_cancellation.cancel();
-    if session_route {
-        let _ = tokio::time::timeout(JUDGEMENT_SETTLE_TIMEOUT, &mut judged).await;
-    }
-    stopped.map(|resolution| Ok(ServiceBridgeResponse::Service(resolution)))
+    nested_services::answer_judgement(Caller::Review, asked, |input| async move {
+        nested_services::judged(
+            super::plugin_operations::judge_correlated_optional(state, config, input, None).await,
+        )
+    })
+    .await;
 }
 
 /// The accepted execution recipe of the turn `trigger` started, when it has a replayable one.

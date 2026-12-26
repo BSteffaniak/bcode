@@ -34,6 +34,36 @@ interface invocation-host {
     command invoke-service(request: json) -> host-outcome;
 }
 
+/// Typed services the host offers the admitted invocation beside its own, such as model
+/// turns or workspace access. Which ones depends on what the host admitted the invocation
+/// for. Answered on the asynchronous route only.
+@capability(PRODUCT)
+@interface-version(1)
+interface nested-services {
+    /// How a call ended. It has no `@tag`: bytes in an internally tagged variant do not decode.
+    variant service-outcome {
+        /// The service answered.
+        responded {
+            /// The operation's checked response.
+            response: bytes,
+        },
+        /// The invocation or turn was cancelled.
+        cancelled,
+        /// The host has no such service for this invocation.
+        unsupported,
+        /// The service refused or failed.
+        failed {
+            /// Stable reason.
+            code: string,
+            /// Diagnostic.
+            message: string,
+        },
+    }
+
+    /// Call `operation` of the service `interface_id` with its checked `request`.
+    command call(interface_id: string, operation: string, request: bytes) -> service-outcome;
+}
+
 /// The admitted invocation's settings, answered from the host's memory. They carry no
 /// secret: a secret reference stays a reference, and credentials are read through
 /// `invocation-credential`.

@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use bcode_loop_plugin::continuation::{CLARIFICATION_SIGNAL, answer_value, continuation};
 use bcode_loop_plugin::{judge, templates};
 use bcode_plugin_sdk::{
-    ServiceBridge, ServiceResponse, decode_endpoint_request_payload, endpoint_response,
+    InvocationHostPort, ServiceResponse, decode_endpoint_request_payload, endpoint_response,
 };
 use bcode_workflow::catalog::{DiscoveryRequest, discover};
 use bcode_workflow::models::contract::{step, template};
@@ -67,10 +67,14 @@ fn serve(interface_id: &str, operation: &str, payload: &[u8]) -> ServiceResponse
     }
     if operation == step::OP_RUN.as_str() {
         let call = decode_endpoint_request_payload::<RunEndpoint>(payload).expect("a run request");
-        return endpoint_response::<RunEndpoint>(&judge::run(
-            &call.request,
-            &ServiceBridge::default(),
-        ));
+        let host = InvocationHostPort::default();
+        let run = judge::run(&call.request, &host);
+        // Without a host the step waits for nothing.
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let std::task::Poll::Ready(response) = std::pin::pin!(run).poll(&mut context) else {
+            panic!("the judge waited without a host");
+        };
+        return endpoint_response::<RunEndpoint>(&response);
     }
     endpoint_response::<DescribeSteps>(&judge::description())
 }

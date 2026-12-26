@@ -13,20 +13,16 @@ use bcode_command::{
     CommandSessionRequirement, CommandSurface, InvokeCommandRequest, InvokeCommandResponse,
     SessionOpenFocus, SlashCommandContribution,
 };
-use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::activation::{self, ActivationContributions};
 use bcode_plugin_sdk::categorization::contract as categories;
 use bcode_plugin_sdk::session_derivation::contract::{self as derivation, client};
 use bcode_plugin_sdk::{
-    NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse, ServiceEventEmitter,
-    TypedServiceEndpoint,
+    InvocationHostPort, NestedServiceError, ServiceEventEmitter, TypedServiceEndpoint,
 };
 use bcode_session_models::{SESSION_DERIVATION_CONTRACT_VERSION, SessionDerivationOperationId};
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::time::Duration;
 
 const PLUGIN_ID: &str = "bcode.session-derivation";
 const FORK_COMMAND_ID: &str = "session-derivation.fork";
@@ -37,42 +33,15 @@ const MAX_LISTED_PROMPTS: u32 = 50;
 /// Snapshots one read may take while the source session keeps changing.
 const SNAPSHOT_ATTEMPTS: u32 = 5;
 
-/// Fork, clone and copy-id commands, and session categorization.
+/// Fork, clone and copy-id commands, and session categorization. Its calls share no state.
 #[derive(Default)]
-pub struct SessionDerivationPlugin {
-    runtime: RetainedRuntime,
-}
-
-impl SessionDerivationPlugin {
-    /// Run `work`, which waits for the host's answers, on the plugin's own runtime, so that the
-    /// host's executor stays free to produce them.
-    async fn run<T: Send + 'static>(
-        &self,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> author::Result<T> {
-        let unavailable =
-            |_| author::Error::service("unavailable", "session derivation runtime unavailable");
-        self.runtime
-            .get()
-            .map_err(unavailable)?
-            .execute(async move { work() })
-            .await
-            .map_err(unavailable)
-    }
-}
+pub struct SessionDerivationPlugin;
 
 impl Plugin for SessionDerivationPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn Commands>()
             .provide::<dyn categories::v1::SessionCategorization>()
             .extend::<activation::point::Point>();
-    }
-
-    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
-        self.runtime
-            .release(Duration::from_secs(5))
-            .await
-            .map_err(|error| author::Error::failed(error.to_string()))
     }
 }
 
@@ -105,7 +74,7 @@ impl Commands for SessionDerivationPlugin {
             bcode_command::contract::OP_INVOKE.as_str(),
             ServiceEventEmitter::default(),
         )?;
-        self.run(move || invoke_command(&context, request)).await?
+        invoke_command(&context.host, request).await
     }
 }
 
@@ -122,8 +91,7 @@ impl categories::v1::SessionCategorization for SessionDerivationPlugin {
             categories::OP_CATEGORIZE.as_str(),
             ServiceEventEmitter::default(),
         )?;
-        self.run(move || categorization::categorize(&context, request))
-            .await
+        Ok(categorization::categorize(&context.host, request).await)
     }
 
     fn rank(
@@ -185,8 +153,8 @@ fn command(id: &str, slash_name: &str, title: &str, description: &str) -> Comman
 }
 
 #[allow(clippy::too_many_lines)]
-fn invoke_command(
-    context: &NativeServiceContext,
+async fn invoke_command(
+    host: &InvocationHostPort,
     request: InvokeCommandRequest,
 ) -> author::Result<InvokeCommandResponse> {
     let Some(command_context) = request.context else {
@@ -208,7 +176,7 @@ fn invoke_command(
     let (operation_kind, source_policy, snapshot, cutoff_sequence, selected) =
         match request.command_id.as_str() {
             CLONE_COMMAND_ID => {
-                let snapshot = source_snapshot(context, &request.command_id, session_id)?;
+                let snapshot = source_snapshot(host, session_id).await?;
                 let latest = snapshot.latest_sequence;
                 (
                     "clone",
@@ -223,15 +191,10 @@ fn invoke_command(
                     .get("sequence")
                     .and_then(|value| value.parse::<u64>().ok())
                 else {
-                    return prompt_selection_fallback(
-                        context,
-                        &request.command_id,
-                        session_id,
-                        args.get("name").map(String::as_str),
-                    );
+                    let name = args.get("name").map(String::as_str);
+                    return prompt_selection_fallback(host, session_id, name).await;
                 };
-                let (snapshot, prompt) =
-                    selected_prompt(context, &request.command_id, session_id, sequence)?;
+                let (snapshot, prompt) = selected_prompt(host, session_id, sequence).await?;
                 // The copied prefix never changes, so a turn that keeps running in the source
                 // does not get in the way.
                 (
@@ -273,10 +236,11 @@ fn invoke_command(
         },
     };
     let outcome = match call_derivation_service::<client::DeriveEndpoint>(
-        context,
-        &request.command_id,
+        host,
         &client::DeriveRequest { request: derive },
-    ) {
+    )
+    .await
+    {
         Ok(outcome) => outcome,
         Err(error) => return Err(author::Error::service("derivation_failed", error)),
     };
@@ -304,40 +268,38 @@ fn invoke_command(
 }
 
 /// Capture the source session as it is now.
-fn source_snapshot(
-    context: &NativeServiceContext,
-    invocation_id: &str,
+async fn source_snapshot(
+    host: &InvocationHostPort,
     session_id: bcode_session_models::SessionId,
 ) -> author::Result<derivation::SourceSnapshot> {
     call_derivation_service::<client::SnapshotEndpoint>(
-        context,
-        invocation_id,
+        host,
         &client::SnapshotRequest {
             request: derivation::SnapshotRequest {
                 session_id: session_id.into(),
             },
         },
     )
+    .await
     .map_err(|error| author::Error::service("snapshot_failed", error))
 }
 
 /// Read from a snapshot, capturing a new one when the source moved on in between, as it does
 /// while a turn runs.
-fn read_pinned<T>(
-    context: &NativeServiceContext,
-    invocation_id: &str,
+async fn read_pinned<T>(
+    host: &InvocationHostPort,
     session_id: bcode_session_models::SessionId,
     failure: &'static str,
-    read: impl Fn(&derivation::SourceSnapshot) -> Result<T, String>,
+    read: impl AsyncFn(&derivation::SourceSnapshot) -> Result<T, String>,
 ) -> author::Result<(derivation::SourceSnapshot, T)> {
     let mut attempt = 1;
     loop {
-        let snapshot = source_snapshot(context, invocation_id, session_id)?;
-        match read(&snapshot) {
+        let snapshot = source_snapshot(host, session_id).await?;
+        match read(&snapshot).await {
             Ok(value) => return Ok((snapshot, value)),
             Err(error) => {
                 let moved = attempt < SNAPSHOT_ATTEMPTS
-                    && source_snapshot(context, invocation_id, session_id)?.generation
+                    && source_snapshot(host, session_id).await?.generation
                         != snapshot.generation;
                 if !moved {
                     return Err(author::Error::service(failure, error));
@@ -349,21 +311,18 @@ fn read_pinned<T>(
 }
 
 /// The complete selected prompt and the cutoff right before it.
-fn selected_prompt(
-    context: &NativeServiceContext,
-    invocation_id: &str,
+async fn selected_prompt(
+    host: &InvocationHostPort,
     session_id: bcode_session_models::SessionId,
     sequence: u64,
 ) -> author::Result<(derivation::SourceSnapshot, derivation::PromptPosition)> {
     read_pinned(
-        context,
-        invocation_id,
+        host,
         session_id,
         "prompt_failed",
-        |snapshot| {
+        async |snapshot| {
             call_derivation_service::<client::PromptPositionEndpoint>(
-                context,
-                invocation_id,
+                host,
                 &client::PromptPositionRequest {
                     request: derivation::PromptRequest {
                         session_id: session_id.into(),
@@ -372,25 +331,24 @@ fn selected_prompt(
                     },
                 },
             )
+            .await
         },
     )
+    .await
 }
 
-fn prompt_selection_fallback(
-    context: &NativeServiceContext,
-    invocation_id: &str,
+async fn prompt_selection_fallback(
+    host: &InvocationHostPort,
     session_id: bcode_session_models::SessionId,
     name: Option<&str>,
 ) -> author::Result<InvokeCommandResponse> {
     let (_, page) = read_pinned(
-        context,
-        invocation_id,
+        host,
         session_id,
         "prompts_failed",
-        |snapshot| {
+        async |snapshot| {
             call_derivation_service::<client::PromptsEndpoint>(
-                context,
-                invocation_id,
+                host,
                 &client::PromptsRequest {
                     request: derivation::PromptsRequest {
                         session_id: session_id.into(),
@@ -400,8 +358,10 @@ fn prompt_selection_fallback(
                     },
                 },
             )
+            .await
         },
-    )?;
+    )
+    .await?;
     if page.candidates.is_empty() {
         return Err(author::Error::service(
             "no_prompts",
@@ -440,41 +400,20 @@ fn prompt_selection_fallback(
     })
 }
 
-/// Call one `session-derivation/v1` operation over the command's invocation bridge.
-fn call_derivation_service<E: TypedServiceEndpoint>(
-    context: &NativeServiceContext,
-    invocation_id: &str,
+/// Call one `session-derivation/v1` operation of the command's host.
+async fn call_derivation_service<E: TypedServiceEndpoint>(
+    host: &InvocationHostPort,
     request: &E::Request,
 ) -> Result<E::Response, String> {
-    let (operation, payload) = bcode_model::host_operation::bridge_call::<E>(request)
-        .map_err(|error| error.to_string())?;
-    let response = context
-        .bridge
-        .request(&ServiceBridgeRequest::InvokeService(
-            ToolInvocationServiceRequest {
-                invocation_id: invocation_id.to_owned(),
-                request_id: format!("{invocation_id}-session-derivation"),
-                route_id: None,
-                interface_id: derivation::INTERFACE_ID_STR.to_owned(),
-                operation,
-                payload,
-            },
-        ))
-        .map_err(|error| error.to_string())?;
-    match response {
-        ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded { payload }) => {
-            serde_json::from_value(payload).map_err(|error| error.to_string())
-        }
-        ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
-            message, ..
-        }) => Err(message),
-        ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Cancelled) => {
-            Err("session derivation cancelled".to_owned())
-        }
-        ServiceBridgeResponse::Service(_) => {
-            Err("session derivation service unavailable".to_owned())
-        }
-    }
+    host.invoke::<E>(request)
+        .await
+        .map_err(|error| match error {
+            NestedServiceError::Failed { message, .. } | NestedServiceError::Host(message) => {
+                message
+            }
+            NestedServiceError::Cancelled => "session derivation cancelled".to_owned(),
+            NestedServiceError::Unsupported => "session derivation service unavailable".to_owned(),
+        })
 }
 
 fn copy_session_id_response(session_id: bcode_session_models::SessionId) -> InvokeCommandResponse {
@@ -602,17 +541,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn copy_session_id_uses_canonical_context_without_service_access() {
-        let context: NativeServiceContext = serde_json::from_value(serde_json::json!({
-            "plugin_id": PLUGIN_ID,
-            "request": {
-                "interface_id": bcode_command::contract::INTERFACE_ID_STR,
-                "operation": bcode_command::contract::OP_INVOKE.as_str(),
-                "payload": []
-            }
-        }))
-        .expect("context without a service bridge");
+    #[tokio::test]
+    async fn copy_session_id_uses_canonical_context_without_service_access() {
+        let host = InvocationHostPort::default();
         let session_id = "12345678-1234-5678-9abc-123456789abc"
             .parse::<bcode_session_models::SessionId>()
             .expect("session ID");
@@ -624,7 +555,9 @@ mod tests {
                 &std::env::temp_dir(),
             )),
         };
-        let response = invoke_command(&context, request.clone()).expect("copy response");
+        let response = invoke_command(&host, request.clone())
+            .await
+            .expect("copy response");
         assert!(response.success);
         assert_eq!(
             response.effects,
@@ -639,9 +572,9 @@ mod tests {
             ]
         );
         request.context.as_mut().expect("context").session_id = None;
-        assert!(invoke_command(&context, request.clone()).is_err());
+        assert!(invoke_command(&host, request.clone()).await.is_err());
         request.context = None;
-        assert!(invoke_command(&context, request).is_err());
+        assert!(invoke_command(&host, request).await.is_err());
     }
 
     #[test]
@@ -665,47 +598,5 @@ mod tests {
         assert_eq!(parsed.get("sequence").map(String::as_str), Some("42"));
         assert_eq!(parse_arguments("name= spaced")["name"], "spaced");
         assert!(parse_arguments("name=").is_empty());
-    }
-
-    #[test]
-    fn a_failed_runtime_start_is_reported_and_retried() {
-        use bcode_model_provider_runtime::{ProviderRuntime, ProviderRuntimeError};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static FAILED: AtomicBool = AtomicBool::new(false);
-        let plugin = SessionDerivationPlugin {
-            runtime: RetainedRuntime::starting_with(|| {
-                if FAILED.swap(true, Ordering::SeqCst) {
-                    ProviderRuntime::new()
-                } else {
-                    Err(ProviderRuntimeError::StartupDropped)
-                }
-            }),
-        };
-        let failed = futures::executor::block_on(plugin.run(|| ())).unwrap_err();
-        assert_eq!(failed.service_code(), Some("unavailable"));
-        futures::executor::block_on(plugin.run(|| ())).unwrap();
-    }
-
-    #[test]
-    fn work_an_abandoned_call_left_running_ends_before_deactivation_does() {
-        use futures::FutureExt as _;
-        let plugin = SessionDerivationPlugin::default();
-        let (started, running) = std::sync::mpsc::channel();
-        let (finish, finished) = std::sync::mpsc::channel::<()>();
-        let (ended, end) = std::sync::mpsc::channel();
-        let mut call = Box::pin(plugin.run(move || {
-            started.send(()).unwrap();
-            let _ = finished.recv();
-            ended.send(()).unwrap();
-        }));
-        assert!((&mut call).now_or_never().is_none());
-        running.recv().unwrap();
-        // The caller stops waiting while the work still waits for its host.
-        drop(call);
-        finish.send(()).unwrap();
-        futures::executor::block_on(plugin.runtime.release(Duration::from_secs(5))).unwrap();
-        end.try_recv().expect("deactivation waited for the work");
-        let refused = futures::executor::block_on(plugin.run(|| ())).unwrap_err();
-        assert_eq!(refused.service_code(), Some("unavailable"));
     }
 }

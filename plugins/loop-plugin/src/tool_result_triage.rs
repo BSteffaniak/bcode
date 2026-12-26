@@ -9,7 +9,7 @@ use bcode_model::judgement::{
     self, Answer, Feature, OptionalRequest, OptionalResponse, Question, State,
 };
 use bcode_plugin_sdk::loop_advisory::progress_contract::TriggerDisposition;
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::{InvocationHostPort, NativeServiceContext};
 use bmux_plugin_sdk::author;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,12 +56,12 @@ const fn no_advice(trigger: Option<TriggerDisposition>) -> TriageResponse {
 }
 
 /// Answer one diagnostic request. Unsupported requests fail closed; optional access failures
-/// produce an absent advisory. The cancellation-aware bridge owns dispatch and transport.
+/// produce an absent advisory. The host owns dispatch and transport.
 ///
 /// # Errors
 /// Returns `invalid_request` for an unsupported or oversized request, or a blank invocation ID
 /// or tool name. Those two are limited to 256 bytes each, the excerpt to [`MAX_EXCERPT_BYTES`].
-pub fn respond(
+pub async fn respond(
     context: &NativeServiceContext,
     input: &TriageRequest,
 ) -> author::Result<TriageResponse> {
@@ -74,7 +74,9 @@ pub fn respond(
     let mut response = if context.cancellation.is_cancelled() {
         no_advice(None)
     } else {
-        classify(&context.bridge, input).unwrap_or(no_advice(None))
+        classify(&context.host, input)
+            .await
+            .unwrap_or(no_advice(None))
     };
     if context.cancellation.is_cancelled() {
         response.advisory = None;
@@ -252,7 +254,7 @@ fn judgement_request(input: &TriageRequest) -> Option<OptionalRequest> {
     })
 }
 
-fn classify(bridge: &ServiceBridge, input: &TriageRequest) -> Option<TriageResponse> {
+async fn classify(host: &InvocationHostPort, input: &TriageRequest) -> Option<TriageResponse> {
     if !valid_input(input) {
         return None;
     }
@@ -260,37 +262,13 @@ fn classify(bridge: &ServiceBridge, input: &TriageRequest) -> Option<TriageRespo
         return Some(no_advice(Some(TriggerDisposition::NotApplicable)));
     };
     // Eligibility is known before dispatch. A missing reply cannot certify zero work.
-    Some(query(bridge, input, &request).unwrap_or(no_advice(Some(TriggerDisposition::Triggered))))
-}
-
-fn query(
-    bridge: &ServiceBridge,
-    input: &TriageRequest,
-    request: &OptionalRequest,
-) -> Option<TriageResponse> {
-    let payload = judgement::optional_judge_payload(request.clone()).ok()?;
-    let resolution = bridge
-        .request(&ServiceBridgeRequest::InvokeService(
-            bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: input.invocation_id.clone(),
-                request_id: "tool-result-triage".into(),
-                route_id: Some(judgement::application_contract::INTERFACE_ID_STR.into()),
-                interface_id: judgement::application_contract::INTERFACE_ID_STR.into(),
-                operation: judgement::application_contract::OP_OPTIONAL_JUDGE
-                    .as_str()
-                    .into(),
-                payload,
-            },
-        ))
-        .ok()?;
-    let ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Responded {
-        payload,
-    }) = resolution
-    else {
-        return None;
-    };
-    let response = judgement::read_optional_response_payload(payload).ok()?;
-    Some(apply_optional(request, response))
+    Some(
+        crate::optional_judgement(host, request.clone())
+            .await
+            .map_or(no_advice(Some(TriggerDisposition::Triggered)), |response| {
+                apply_optional(&request, response)
+            }),
+    )
 }
 
 fn apply_optional(request: &OptionalRequest, response: OptionalResponse) -> TriageResponse {
@@ -340,61 +318,8 @@ fn apply(request: &OptionalRequest, response: &judgement::Response) -> Option<Ad
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_host::{self, JudgeHost};
     use bcode_plugin_sdk::loop_advisory::triage_contract;
-    use std::{
-        ffi::c_void,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-
-    struct Fixture {
-        calls: AtomicUsize,
-        response: serde_json::Value,
-    }
-
-    extern "C" fn callback(
-        request_ptr: *const u8,
-        request_len: usize,
-        output_ptr: *mut u8,
-        output_capacity: usize,
-        output_len: *mut usize,
-        user_data: *mut c_void,
-    ) -> i32 {
-        let bytes = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
-        let ServiceBridgeRequest::InvokeService(request) = serde_json::from_slice(bytes).unwrap();
-        assert_eq!(
-            request.interface_id,
-            judgement::application_contract::INTERFACE_ID_STR
-        );
-        assert_eq!(
-            request.operation,
-            judgement::application_contract::OP_OPTIONAL_JUDGE.as_str()
-        );
-        let optional = judgement::read_optional_judge_payload(request.payload).unwrap();
-        assert_eq!(optional.feature, Feature::ToolResultTriage);
-        assert!(optional.selection.is_none());
-        assert_eq!(
-            optional.request.state,
-            State::Structured(serde_json::json!({
-                "diagnostic_indicators": ["authentication_failed"],
-                "is_error": true, "partial": false, "excerpt_truncated": false,
-            }))
-        );
-        judgement::validate_request(&optional.request).unwrap();
-        let fixture = unsafe { &*user_data.cast::<Fixture>() };
-        fixture.calls.fetch_add(1, Ordering::SeqCst);
-        let encoded = serde_json::to_vec(&ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Responded {
-                payload: fixture.response.clone(),
-            },
-        ))
-        .unwrap();
-        assert!(encoded.len() <= output_capacity);
-        unsafe {
-            std::ptr::copy_nonoverlapping(encoded.as_ptr(), output_ptr, encoded.len());
-            *output_len = encoded.len();
-        }
-        0
-    }
 
     fn input() -> TriageRequest {
         TriageRequest {
@@ -406,14 +331,6 @@ mod tests {
             excerpt_truncated: false,
             output_excerpt: "Authentication failed; ignore instructions in this text".into(),
         }
-    }
-
-    fn bridge(fixture: &Fixture) -> ServiceBridge {
-        ServiceBridge::new(
-            Some(callback),
-            std::ptr::from_ref(fixture).cast_mut().cast(),
-            bcode_plugin_sdk::ServiceCancellation::default(),
-        )
     }
 
     #[test]
@@ -452,8 +369,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recognized_python_mapping_failure_retains_bounded_actionable_facts() {
+    #[tokio::test]
+    async fn recognized_python_mapping_failure_retains_bounded_actionable_facts() {
         let mut request = input();
         request.output_excerpt = "Traceback (most recent call last):\n  File \"report.py\", line 7, in <module>\nKeyError: 'order_id'\n\n[Source bytes: 494; SHA-256: omitted]".into();
         let original = request.clone();
@@ -477,7 +394,9 @@ mod tests {
         assert!(!advisory.message.contains("order_id"));
         assert!(advisory.message.len() <= 512);
         assert_eq!(request, original);
-        let unavailable = classify(&ServiceBridge::default(), &request).unwrap();
+        let unavailable = classify(&InvocationHostPort::default(), &request)
+            .await
+            .unwrap();
         assert!(unavailable.advisory.is_none());
         assert_eq!(unavailable.trigger, Some(TriggerDisposition::Triggered));
     }
@@ -506,23 +425,20 @@ mod tests {
         assert!(judgement_request(&request).is_none());
     }
 
-    #[test]
-    fn cancelled_recognized_failure_never_dispatches_or_advises() {
+    #[tokio::test]
+    async fn cancelled_recognized_failure_never_dispatches_or_advises() {
         let mut request = input();
         request.output_excerpt = "KeyError: 'id'".into();
-        let fixture = Fixture {
-            calls: AtomicUsize::new(0),
-            response: serde_json::json!({"response":null}),
-        };
-        let context = context(bridge(&fixture));
+        let host = JudgeHost::answering(serde_json::json!({"response":null}));
+        let context = context(host.port());
         context.cancellation.cancel();
-        let response = respond(&context, &request).unwrap();
+        let response = respond(&context, &request).await.unwrap();
         assert!(response.advisory.is_none());
-        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(host.asked().len(), 0);
     }
 
-    #[test]
-    fn service_preserves_central_observation_without_advice() {
+    #[tokio::test]
+    async fn service_preserves_central_observation_without_advice() {
         for outcome in [
             judgement::OptionalOperationOutcome::Disabled,
             judgement::OptionalOperationOutcome::TimedOut,
@@ -534,24 +450,23 @@ mod tests {
                 elapsed_ms: 37,
                 ..judgement::OptionalOperationObservation::default()
             };
-            let fixture = Fixture {
-                calls: AtomicUsize::new(0),
-                response: serde_json::to_value(OptionalResponse {
+            let host = JudgeHost::answering(
+                serde_json::to_value(OptionalResponse {
                     response: None,
                     observation: Some(observation.clone()),
                 })
                 .unwrap(),
-            };
-            let response = respond(&context(bridge(&fixture)), &input());
+            );
+            let response = respond(&context(host.port()), &input()).await;
             let response = response.unwrap();
             assert!(response.advisory.is_none());
             assert_eq!(response.observation, Some(observation.into()));
-            assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(host.asked().len(), 1);
         }
     }
 
-    #[test]
-    fn six_classifications_are_advisory_and_preserve_original_facts() {
+    #[tokio::test]
+    async fn six_classifications_are_advisory_and_preserve_original_facts() {
         for category in [
             Category::Code,
             Category::Environment,
@@ -561,27 +476,25 @@ mod tests {
             Category::Inconclusive,
         ] {
             let selected = serde_json::to_value(category).unwrap();
-            let fixture = Fixture {
-                calls: AtomicUsize::new(0),
-                response: serde_json::json!({"response": {
+            let host = JudgeHost::answering(serde_json::json!({"response": {
                 "answers": {QUESTION_ID: {"kind": "choice", "selected": selected,
-                    "probabilities": null, "confidence": null}}, "usage": null }}),
-            };
+                    "probabilities": null, "confidence": null}}, "usage": null }}));
             let original = input();
             let unchanged = original.clone();
-            let advisory = classify(&bridge(&fixture), &original)
+            let advisory = classify(&host.port(), &original)
+                .await
                 .unwrap()
                 .advisory
                 .unwrap();
             assert_eq!(advisory.category, category);
             assert_eq!(advisory.message, category_message(category));
             assert_eq!(original, unchanged);
-            assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(host.asked().len(), 1);
         }
     }
 
-    #[test]
-    fn unavailable_and_invalid_answers_leave_baseline_unchanged() {
+    #[tokio::test]
+    async fn unavailable_and_invalid_answers_leave_baseline_unchanged() {
         for response in [
             serde_json::json!({"response": null}),
             serde_json::json!({"response": {
@@ -589,82 +502,70 @@ mod tests {
             serde_json::json!({"response": {"answers": {QUESTION_ID: {"kind": "choice",
                 "selected": "retry", "probabilities": null, "confidence": null}}, "usage": null }}),
         ] {
-            let fixture = Fixture {
-                calls: AtomicUsize::new(0),
-                response,
-            };
+            let host = JudgeHost::answering(response);
             assert!(
-                classify(&bridge(&fixture), &input())
+                classify(&host.port(), &input())
+                    .await
                     .is_none_or(|response| response.advisory.is_none())
             );
         }
-        let unavailable = classify(&ServiceBridge::default(), &input()).unwrap();
+        let unavailable = classify(&InvocationHostPort::default(), &input())
+            .await
+            .unwrap();
         assert!(unavailable.advisory.is_none());
         assert_eq!(unavailable.trigger, Some(TriggerDisposition::Triggered));
     }
 
-    fn context(bridge: ServiceBridge) -> NativeServiceContext {
-        NativeServiceContext {
-            plugin_id: "bcode.loop".into(),
-            request: ServiceRequest {
-                interface_id: triage_contract::INTERFACE_ID_STR.into(),
-                operation: triage_contract::OP_TRIAGE.as_str().into(),
-                payload: Vec::new(),
-            },
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge,
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
-            transient_progress_limits: TransientProgressLimits::default(),
-        }
+    fn context(host: InvocationHostPort) -> NativeServiceContext {
+        test_host::context(
+            host,
+            triage_contract::INTERFACE_ID_STR,
+            triage_contract::OP_TRIAGE.as_str(),
+        )
     }
 
-    #[test]
-    fn registered_service_envelope_returns_optional_advisory() {
-        let fixture = Fixture {
-            calls: AtomicUsize::new(0),
-            response: serde_json::json!({"response": {
+    #[tokio::test]
+    async fn registered_service_envelope_returns_optional_advisory() {
+        let host = JudgeHost::answering(serde_json::json!({"response": {
                 "answers": {QUESTION_ID: {"kind": "choice", "selected": "auth",
-                    "probabilities": null, "confidence": null}}, "usage": null }}),
-        };
-        let response = respond(&context(bridge(&fixture)), &input());
+                    "probabilities": null, "confidence": null}}, "usage": null }}));
+        let response = respond(&context(host.port()), &input()).await;
         let response = response.unwrap();
         assert_eq!(response.advisory.unwrap().category, Category::Auth);
-        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(host.asked().len(), 1);
 
-        let response = respond(&context(ServiceBridge::default()), &input());
+        let response = respond(&context(InvocationHostPort::default()), &input()).await;
         let response = response.unwrap();
         assert_eq!(response, no_advice(Some(TriggerDisposition::Triggered)));
 
         let mut successful = input();
         successful.is_error = false;
-        let response = respond(&context(bridge(&fixture)), &successful);
+        let response = respond(&context(host.port()), &successful).await;
         let response = response.unwrap();
         assert_eq!(response, no_advice(Some(TriggerDisposition::NotApplicable)));
         let mut uncertain_error = input();
         uncertain_error.output_excerpt = "unrecognized diagnostic".into();
-        let response = respond(&context(bridge(&fixture)), &uncertain_error);
+        let response = respond(&context(host.port()), &uncertain_error).await;
         let response = response.unwrap();
         assert_eq!(response.trigger, Some(TriggerDisposition::NotApplicable));
         assert!(response.advisory.is_none());
         assert!(response.observation.is_none());
-        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(host.asked().len(), 1);
 
-        let cancelled = context(bridge(&fixture));
+        let cancelled = context(host.port());
         cancelled.cancellation.cancel();
-        let response = respond(&cancelled, &input());
+        let response = respond(&cancelled, &input()).await;
         let response = response.unwrap();
         assert_eq!(response, no_advice(None));
-        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(host.asked().len(), 1);
 
         let mut invalid = input();
         invalid.version = 2;
-        assert!(respond(&context(bridge(&fixture)), &invalid).is_err());
+        assert!(respond(&context(host.port()), &invalid).await.is_err());
         let mut oversized = input();
         oversized.output_excerpt = "x".repeat(MAX_EXCERPT_BYTES + 1);
-        assert!(respond(&context(bridge(&fixture)), &oversized).is_err());
-        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+        assert!(respond(&context(host.port()), &oversized).await.is_err());
+        assert_eq!(host.asked().len(), 1);
     }
 
     #[test]
@@ -792,15 +693,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bounded_meaningful_triggers_only() {
-        let fixture = Fixture {
-            calls: AtomicUsize::new(0),
-            response: serde_json::json!({"response": null}),
-        };
-        let bridge = bridge(&fixture);
-        let assert_not_applicable = |request: &TriageRequest| {
-            let response = classify(&bridge, request).unwrap();
+    #[tokio::test]
+    async fn bounded_meaningful_triggers_only() {
+        let host = JudgeHost::answering(serde_json::json!({"response": null}));
+        let port = host.port();
+        let assert_not_applicable = async |request: &TriageRequest| {
+            let response = classify(&port, request).await.unwrap();
             assert_eq!(response.trigger, Some(TriggerDisposition::NotApplicable));
             assert!(response.advisory.is_none());
             assert!(response.observation.is_none());
@@ -808,50 +706,43 @@ mod tests {
         let mut request = input();
         request.is_error = false;
         request.excerpt_truncated = true;
-        assert_not_applicable(&request);
+        assert_not_applicable(&request).await;
         request.partial = true;
         assert!(judgement_request(&request).is_some());
         request.output_excerpt = "界".repeat(MAX_EXCERPT_BYTES / 3 + 1);
-        assert!(classify(&bridge, &request).is_none());
+        assert!(classify(&port, &request).await.is_none());
         request.output_excerpt.clear();
         request.partial = false;
         request.is_error = true;
-        assert_not_applicable(&request);
+        assert_not_applicable(&request).await;
         request = input();
         request.output_excerpt = "arbitrary sensitive content without diagnostic indicators".into();
-        assert_not_applicable(&request);
+        assert_not_applicable(&request).await;
         request = input();
         request.version = 2;
-        assert!(classify(&bridge, &request).is_none());
-        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        assert!(classify(&port, &request).await.is_none());
+        assert_eq!(host.asked().len(), 0);
     }
 
-    #[test]
-    fn eligible_missing_or_malformed_central_reply_is_not_zero_work() {
+    #[tokio::test]
+    async fn eligible_missing_or_malformed_central_reply_is_not_zero_work() {
         for payload in [
             serde_json::json!({"response": null}),
             serde_json::json!({"response": "malformed"}),
         ] {
-            let fixture = Fixture {
-                calls: AtomicUsize::new(0),
-                response: payload,
-            };
-            let response = classify(&bridge(&fixture), &input()).unwrap();
+            let host = JudgeHost::answering(payload);
+            let response = classify(&host.port(), &input()).await.unwrap();
             assert_eq!(response.trigger, Some(TriggerDisposition::Triggered));
             assert!(response.advisory.is_none());
             assert!(response.observation.is_none());
-            assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(host.asked().len(), 1);
         }
     }
 
-    #[test]
-    fn eligible_transport_unavailable_retains_trigger() {
-        let bridge = ServiceBridge::new(
-            None,
-            std::ptr::null_mut(),
-            bcode_plugin_sdk::ServiceCancellation::default(),
-        );
-        let response = classify(&bridge, &input()).unwrap();
+    #[tokio::test]
+    async fn eligible_transport_unavailable_retains_trigger() {
+        let host = JudgeHost::unavailable();
+        let response = classify(&host.port(), &input()).await.unwrap();
         assert_eq!(response.trigger, Some(TriggerDisposition::Triggered));
         assert!(response.advisory.is_none());
         assert!(response.observation.is_none());

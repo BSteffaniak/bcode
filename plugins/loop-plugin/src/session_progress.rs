@@ -6,7 +6,7 @@
 use bcode_model::judgement::{
     self, Answer, Feature, OptionalRequest, OptionalResponse, Question, State,
 };
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::{InvocationHostPort, NativeServiceContext};
 use bmux_plugin_sdk::author;
 use std::collections::BTreeMap;
 
@@ -148,60 +148,23 @@ fn apply(input: &ProgressRequest, response: &judgement::Response) -> Option<Prog
     })
 }
 
-fn observe(
-    bridge: &ServiceBridge,
-    identity: &str,
-    input: &ProgressRequest,
-) -> Option<ProgressResponse> {
+async fn observe(host: &InvocationHostPort, input: &ProgressRequest) -> Option<ProgressResponse> {
     if !valid(input) {
         return None;
     }
+    let without_advice = |trigger| ProgressResponse {
+        version: 1,
+        advice: None,
+        observation: None,
+        trigger: Some(trigger),
+    };
     let Some(request) = prepare(input) else {
-        return Some(ProgressResponse {
-            version: 1,
-            advice: None,
-            observation: None,
-            trigger: Some(TriggerDisposition::NotApplicable),
-        });
+        return Some(without_advice(TriggerDisposition::NotApplicable));
     };
-    Some(
-        query(bridge, identity, input, &request).unwrap_or(ProgressResponse {
-            version: 1,
-            advice: None,
-            observation: None,
-            trigger: Some(TriggerDisposition::Triggered),
-        }),
-    )
-}
-
-fn query(
-    bridge: &ServiceBridge,
-    identity: &str,
-    input: &ProgressRequest,
-    request: &OptionalRequest,
-) -> Option<ProgressResponse> {
-    let payload = judgement::optional_judge_payload(request.clone()).ok()?;
-    let ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Responded {
-        payload,
-    }) = bridge
-        .request(&ServiceBridgeRequest::InvokeService(
-            bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: identity.into(),
-                request_id: "session-progress".into(),
-                route_id: Some(judgement::application_contract::INTERFACE_ID_STR.into()),
-                interface_id: judgement::application_contract::INTERFACE_ID_STR.into(),
-                operation: judgement::application_contract::OP_OPTIONAL_JUDGE
-                    .as_str()
-                    .into(),
-                payload,
-            },
-        ))
-        .ok()?
-    else {
-        return None;
-    };
-    let response = judgement::read_optional_response_payload(payload).ok()?;
-    Some(apply_optional(input, response))
+    Some(crate::optional_judgement(host, request).await.map_or_else(
+        || without_advice(TriggerDisposition::Triggered),
+        |response| apply_optional(input, response),
+    ))
 }
 
 fn apply_optional(input: &ProgressRequest, response: OptionalResponse) -> ProgressResponse {
@@ -224,7 +187,7 @@ fn apply_optional(input: &ProgressRequest, response: OptionalResponse) -> Progre
 /// zero sequence, or one whose observations are not in increasing sequence order. Besides
 /// [`MAX_INPUT_BYTES`] and [`MAX_OBSERVATIONS`], text is limited in bytes: 4096 for the
 /// objective, 1024 for a summary, 256 for the session ID and an action, 128 for a key.
-pub fn respond(
+pub async fn respond(
     context: &NativeServiceContext,
     input: &ProgressRequest,
 ) -> author::Result<ProgressResponse> {
@@ -237,8 +200,7 @@ pub fn respond(
     let mut response = if context.cancellation.is_cancelled() {
         None
     } else {
-        let ProgressScope::Session { id } = &input.scope;
-        observe(&context.bridge, id, input)
+        observe(&context.host, input).await
     }
     .unwrap_or(ProgressResponse {
         version: 1,
@@ -271,6 +233,7 @@ fn probabilities(response: &judgement::Response) -> Option<BTreeMap<&str, f64>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_host::{self, JudgeHost};
     use bcode_plugin_sdk::loop_advisory::progress_contract;
 
     fn input(scope: ProgressScope) -> ProgressRequest {
@@ -514,14 +477,9 @@ mod tests {
         assert_eq!(response.trigger, Some(TriggerDisposition::Triggered));
     }
 
-    #[test]
-    fn valid_no_work_windows_report_not_applicable_without_dispatch() {
-        let mut calls = 0_u32;
-        let bridge = ServiceBridge::new(
-            Some(unavailable_callback),
-            (&raw mut calls).cast(),
-            bcode_plugin_sdk::ServiceCancellation::default(),
-        );
+    #[tokio::test]
+    async fn valid_no_work_windows_report_not_applicable_without_dispatch() {
+        let host = JudgeHost::unavailable();
         let mut request = input(ProgressScope::Session {
             id: "session".into(),
         });
@@ -531,124 +489,63 @@ mod tests {
         for count in [1, 2, 3] {
             let mut window = request.clone();
             window.observations.truncate(count);
-            let response = observe(&bridge, "session", &window).unwrap();
+            let response = observe(&host.port(), &window).await.unwrap();
             assert_eq!(response.trigger, Some(TriggerDisposition::NotApplicable));
             assert!(response.advice.is_none());
             assert!(response.observation.is_none());
         }
-        assert_eq!(calls, 0);
+        assert_eq!(host.asked().len(), 0);
         request.version = 2;
-        assert!(observe(&bridge, "session", &request).is_none());
+        assert!(observe(&host.port(), &request).await.is_none());
     }
 
-    #[test]
-    fn qualified_work_with_unavailable_transport_is_not_zero_work() {
+    #[tokio::test]
+    async fn qualified_work_with_unavailable_transport_is_not_zero_work() {
         let request = input(ProgressScope::Session {
             id: "session".into(),
         });
         assert!(prepare(&request).is_some());
-        let mut calls = 0_u32;
-        let bridge = ServiceBridge::new(
-            Some(unavailable_callback),
-            (&raw mut calls).cast(),
-            bcode_plugin_sdk::ServiceCancellation::default(),
-        );
-        let response = observe(&bridge, "session", &request).unwrap();
-        assert_eq!(calls, 1);
+        let host = JudgeHost::unavailable();
+        let response = observe(&host.port(), &request).await.unwrap();
+        assert_eq!(host.asked().len(), 1);
         assert_eq!(response.trigger, Some(TriggerDisposition::Triggered));
         assert!(response.advice.is_none());
         assert!(response.observation.is_none());
     }
 
-    extern "C" fn unavailable_callback(
-        _input_ptr: *const u8,
-        _input_len: usize,
-        _output_ptr: *mut u8,
-        _output_capacity: usize,
-        _output_len: *mut usize,
-        user_data: *mut std::ffi::c_void,
-    ) -> i32 {
-        unsafe {
-            *user_data.cast::<u32>() += 1;
-        }
-        -1
-    }
-
-    extern "C" fn progress_callback(
-        input_ptr: *const u8,
-        input_len: usize,
-        output_ptr: *mut u8,
-        output_capacity: usize,
-        output_len: *mut usize,
-        user_data: *mut std::ffi::c_void,
-    ) -> i32 {
-        let bytes = unsafe { std::slice::from_raw_parts(input_ptr, input_len) };
-        let ServiceBridgeRequest::InvokeService(request) = serde_json::from_slice(bytes).unwrap();
-        assert_eq!(
-            request.interface_id,
-            judgement::application_contract::INTERFACE_ID_STR
-        );
-        assert_eq!(
-            request.operation,
-            judgement::application_contract::OP_OPTIONAL_JUDGE.as_str()
-        );
-        let optional = judgement::read_optional_judge_payload(request.payload).unwrap();
-        assert_eq!(optional.feature, Feature::ProgressMonitoring);
-        assert!(optional.selection.is_none());
-        let mode = unsafe { *user_data.cast::<u8>() };
-        let optional = OptionalResponse {
-            observation: Some(judgement::OptionalOperationObservation {
-                outcome: if mode == 1 {
-                    judgement::OptionalOperationOutcome::Advice
-                } else {
-                    judgement::OptionalOperationOutcome::TimedOut
-                },
-                verification_invocations: 1,
-                elapsed_ms: 37,
-                ..judgement::OptionalOperationObservation::default()
-            }),
-            response: (mode == 1).then(|| answers(0.1, 0.95, 0.1)),
-        };
-        let response = ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Responded {
-                payload: judgement::optional_response_payload(optional).unwrap(),
-            },
-        );
-        let encoded = serde_json::to_vec(&response).unwrap();
-        assert!(encoded.len() <= output_capacity);
-        unsafe {
-            std::ptr::copy_nonoverlapping(encoded.as_ptr(), output_ptr, encoded.len());
-            *output_len = encoded.len();
-        }
-        0
-    }
-    #[test]
-    fn service_routes_central_optional_access_and_returns_transient_advice() {
-        for mut mode in [0_u8, 1] {
+    #[tokio::test]
+    async fn service_routes_central_optional_access_and_returns_transient_advice() {
+        for mode in [0_u8, 1] {
             {
-                let scope = ProgressScope::Session {
+                let input = input(ProgressScope::Session {
                     id: "session".into(),
-                };
-                let input = input(scope);
-                let context = NativeServiceContext {
-                    plugin_id: crate::commands::PLUGIN_ID.into(),
-                    request: ServiceRequest {
-                        interface_id: progress_contract::INTERFACE_ID_STR.into(),
-                        operation: progress_contract::OP_OBSERVE.as_str().into(),
-                        payload: Vec::new(),
-                    },
-                    config: bcode_plugin_sdk::PluginConfigContext::default(),
-                    events: ServiceEventEmitter::default(),
-                    cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-                    bridge: ServiceBridge::new(
-                        Some(progress_callback),
-                        (&raw mut mode).cast(),
-                        bcode_plugin_sdk::ServiceCancellation::default(),
-                    ),
-                    host: bcode_plugin_sdk::InvocationHostPort::default(),
-                    transient_progress_limits: TransientProgressLimits::default(),
-                };
-                let response = respond(&context, &input).unwrap();
+                });
+                let host = JudgeHost::answering(
+                    serde_json::to_value(OptionalResponse {
+                        observation: Some(judgement::OptionalOperationObservation {
+                            outcome: if mode == 1 {
+                                judgement::OptionalOperationOutcome::Advice
+                            } else {
+                                judgement::OptionalOperationOutcome::TimedOut
+                            },
+                            verification_invocations: 1,
+                            elapsed_ms: 37,
+                            ..judgement::OptionalOperationObservation::default()
+                        }),
+                        response: (mode == 1).then(|| answers(0.1, 0.95, 0.1)),
+                    })
+                    .unwrap(),
+                );
+                let context = test_host::context(
+                    host.port(),
+                    progress_contract::INTERFACE_ID_STR,
+                    progress_contract::OP_OBSERVE.as_str(),
+                );
+                let response = respond(&context, &input).await.unwrap();
+                let asked = host.asked();
+                assert_eq!(asked.len(), 1);
+                assert_eq!(asked[0].feature, Feature::ProgressMonitoring);
+                assert!(asked[0].selection.is_none());
                 assert_eq!(response.version, 1);
                 assert_eq!(response.trigger, Some(TriggerDisposition::Triggered));
                 assert_eq!(response.advice.is_some(), mode == 1);
@@ -675,12 +572,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unavailable_or_invalid_answers_keep_baseline() {
+    #[tokio::test]
+    async fn unavailable_or_invalid_answers_keep_baseline() {
         let input = input(ProgressScope::Session {
             id: "session".into(),
         });
-        let unavailable = observe(&ServiceBridge::default(), "request", &input).unwrap();
+        let unavailable = observe(&InvocationHostPort::default(), &input)
+            .await
+            .unwrap();
         assert_eq!(unavailable.trigger, Some(TriggerDisposition::Triggered));
         assert!(unavailable.advice.is_none());
         assert!(unavailable.observation.is_none());

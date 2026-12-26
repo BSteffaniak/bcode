@@ -48,10 +48,12 @@ arrived through.
 | `invocation-artifacts/v1` | `context.host.write_artifact` | asynchronously; at most 6 MiB, sent in pieces |
 | `invocation-input/v1` | `context.host.receive_input` | asynchronously |
 | `invocation-exchange/v1` | `context.host.exchange` | asynchronously |
-| `invocation-host/v1` | `context.bridge` | blocking; nested host services only |
+| `nested-services/v1` | `context.host.invoke::<Endpoint>` | asynchronously, by the services the host admits this kind of invocation to |
+| `invocation-host/v1` | `context.bridge` | blocking; nested host services that have no typed route yet |
 
 A host implements `InvocationHost`; an operation it leaves out has the answer of a host
-without that service (no artifact store, closed input, no compatible consumer). Awaiting an
+without that service (no artifact store, closed input, no compatible consumer, no nested
+service). Awaiting an
 answer never blocks the thread that polls the plugin. Cancellation ends a wait with the
 outcome `cancelled`; whether an artifact was stored or a question shown by then is not known.
 A cancelled credential read instead fails with `PluginCredentialError::Unavailable`, as a refused

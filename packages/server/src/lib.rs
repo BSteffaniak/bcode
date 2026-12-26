@@ -64,6 +64,7 @@ mod context_compaction_request_budget;
 mod context_lineage;
 mod context_recovery;
 mod delegated_prompts;
+mod derivation_service;
 mod durable_interaction;
 mod image_input;
 mod import_search_application;
@@ -82,6 +83,7 @@ mod model_ignores;
 mod model_request_target;
 #[cfg(test)]
 mod native_delegation_tests;
+mod nested_services;
 mod page_resources;
 mod permission_mode;
 #[cfg(all(test, unix))]
@@ -270,7 +272,7 @@ use bcode_plugin::{
 use bcode_plugin_sdk::path::{display, display_from_current_dir};
 use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_session::{
-    AppendToolCallRequestedInput, CatalogLoadStatus, SessionError, SessionManager,
+    AppendToolCallRequestedInput, CatalogLoadStatus, SessionManager,
     lease::SessionLeaseOwnerContext,
 };
 use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
@@ -30943,7 +30945,19 @@ async fn invoke_optional_feature_raw(
     if payload.len() > bcode_model::judgement::MAX_REQUEST_BYTES || cancel_state.is_cancelled() {
         return None;
     }
-    let (bridge, mut calls) = server_plugin_bridge();
+    let (bridge, calls) = nested_services::services_only();
+    let mut answering = nested_services::Answering::new(calls, |asked| {
+        Box::pin(nested_services::answer_judgement(
+            nested_services::Caller::Advisory,
+            asked,
+            move |input| async move {
+                nested_services::judged(
+                    plugin_operations::judge_correlated_optional(state, config, input, observation)
+                        .await,
+                )
+            },
+        ))
+    });
     let mut invocation = state
         .plugins
         .invoke_service_with_events_and_bridge_scoped(
@@ -30956,7 +30970,6 @@ async fn invoke_optional_feature_raw(
         )
         .await
         .ok()?;
-    let mut bridge_open = true;
     let deadline = tokio::time::sleep(Duration::from_secs(45));
     tokio::pin!(deadline);
     loop {
@@ -30964,31 +30977,7 @@ async fn invoke_optional_feature_raw(
             biased;
             () = cancel_state.cancelled() => { invocation.cancel.cancel(); return None; }
             () = &mut deadline => { invocation.cancel.cancel(); return None; }
-            call = calls.recv(), if bridge_open => {
-                let Some(call) = call else {
-                    bridge_open = false;
-                    continue;
-                };
-                let response = match call.request {
-                    ServiceBridgeRequest::InvokeService(request)
-                        if bcode_model::judgement::is_optional_judge(request.route_id.as_deref(), &request.interface_id, &request.operation) => {
-                        let resolution = if call.cancellation.is_cancelled() {
-                            ToolInvocationServiceResolution::Cancelled
-                        } else if let Ok(input) = bcode_model::judgement::read_optional_judge_payload(request.payload) {
-                            let result = tokio::select! {
-                                biased;
-                                () = cancel_state.cancelled() => { invocation.cancel.cancel(); return None; }
-                                () = &mut deadline => { invocation.cancel.cancel(); return None; }
-                                result = plugin_operations::judge_correlated_optional(state, config, input, observation) => result,
-                            };
-                            bcode_model::judgement::optional_response_payload(result).map_or(ToolInvocationServiceResolution::Unsupported, |payload| ToolInvocationServiceResolution::Responded { payload })
-                        } else { ToolInvocationServiceResolution::Unsupported };
-                        Ok(ServiceBridgeResponse::Service(resolution))
-                    }
-                    ServiceBridgeRequest::InvokeService(_) => Err("advisory service capability is unavailable".into()),
-                };
-                let _ = call.response.send(response);
-            }
+            () = answering.run() => {}
             event = invocation.next_event() => {
                 match event.ok()? {
                     StreamingServiceInvocationEvent::Event(_) => {}
@@ -32777,44 +32766,6 @@ fn server_model_provider_bridge_with_custody(
     .with_refresh_settlement()
 }
 
-async fn optional_judgement_payload_resolution(
-    state: &ServerState,
-    config: &bcode_config::BcodeConfig,
-    payload: serde_json::Value,
-    cancellation: &TurnCancelState,
-    scope: Option<&PluginInvocationScope>,
-) -> ToolInvocationServiceResolution {
-    let Ok(input) = bcode_model::judgement::read_optional_judge_payload(payload) else {
-        return ToolInvocationServiceResolution::Failed {
-            code: "invalid_request".into(),
-            message: "invalid optional judgement request".into(),
-        };
-    };
-    let operation = scope.and_then(|scope| {
-        plugin_operations::scoped_optional_operation(state, scope, input.feature)
-    });
-    let response = tokio::select! {
-        biased;
-        () = cancellation.cancelled() => return ToolInvocationServiceResolution::Cancelled,
-        response = plugin_operations::judge_correlated_optional(state, config, input, operation.as_ref()) => response,
-    };
-    // The native central surface does not certify downstream application. Its operation
-    // remains pending unless a producer-owned application acknowledgment is available.
-    if let Some(operation) = operation {
-        operation.finish(
-            bcode_model::judgement::ApplicationDisposition::Unavailable,
-            None,
-        );
-    }
-    bcode_model::judgement::optional_response_payload(response).map_or_else(
-        |_| ToolInvocationServiceResolution::Failed {
-            code: "invalid_result".into(),
-            message: "optional judgement result cannot be encoded".into(),
-        },
-        |payload| ToolInvocationServiceResolution::Responded { payload },
-    )
-}
-
 fn managed_callback_route_refusal(route_id: &str) -> Option<ToolInvocationServiceResolution> {
     (route_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
         || route_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR)
@@ -33117,26 +33068,6 @@ impl InvocationServiceRouter for ServerServiceRouter<'_> {
             };
             if let Some(refusal) = managed_callback_route_refusal(route_id) {
                 return refusal;
-            }
-            if bcode_model::judgement::is_optional_judge(
-                Some(route_id),
-                &request.interface_id,
-                &request.operation,
-            ) {
-                let authenticated_scope = self
-                    .cancel_state
-                    .judgement_observation
-                    .lock()
-                    .ok()
-                    .and_then(|observation| observation.as_ref()?.invocation_scope());
-                return optional_judgement_payload_resolution(
-                    self.state,
-                    &self.state.session_config(self.session_id).await,
-                    request.payload,
-                    self.cancel_state,
-                    authenticated_scope.as_ref(),
-                )
-                .await;
             }
             let Some(route) = invocation_service_routes(self.state, self.session_id)
                 .await
@@ -37587,208 +37518,9 @@ async fn resolve_session_plugin_application_request(
             Err(error) => return Err(error),
         }));
     }
-    let sessions = &state.sessions;
-    if request.interface_id != bcode_plugin_sdk::session_derivation::contract::INTERFACE_ID_STR {
-        return Ok(ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Unsupported,
-        ));
-    }
-    let Some(authorized_session_id) = authorized_session_id else {
-        return Ok(ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Failed {
-                code: "session_context_required".to_owned(),
-                message: "session derivation requires canonical command session context".to_owned(),
-            },
-        ));
-    };
-    let call = match DerivationCall::decode(&request.operation, request.payload) {
-        Ok(call) => call,
-        Err(message) => {
-            return Ok(ServiceBridgeResponse::Service(
-                bcode_tool::ToolInvocationServiceResolution::Failed {
-                    code: "invalid_session_derivation_request".to_owned(),
-                    message,
-                },
-            ));
-        }
-    };
-    if !call.targets_session(authorized_session_id) {
-        return Ok(ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Failed {
-                code: "session_scope_mismatch".to_owned(),
-                message: "session derivation request does not match authorized command session"
-                    .to_owned(),
-            },
-        ));
-    }
-    if cancellation.is_cancelled() {
-        return Ok(ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Cancelled,
-        ));
-    }
     Ok(ServiceBridgeResponse::Service(
-        dispatch_session_derivation_bridge(sessions, call, cancellation).await,
+        ToolInvocationServiceResolution::Unsupported,
     ))
-}
-
-/// One decoded `session-derivation/v1` bridge call.
-enum DerivationCall {
-    Snapshot(bcode_plugin_sdk::session_derivation::contract::SnapshotRequest),
-    Prompts(bcode_plugin_sdk::session_derivation::contract::PromptsRequest),
-    Prompt(bcode_plugin_sdk::session_derivation::contract::PromptRequest),
-    PromptPosition(bcode_plugin_sdk::session_derivation::contract::PromptRequest),
-    Derive(Box<bcode_plugin_sdk::session_derivation::contract::DeriveRequest>),
-    Status(bcode_plugin_sdk::session_derivation::contract::OperationRequest),
-    Cancel(bcode_plugin_sdk::session_derivation::contract::OperationRequest),
-}
-
-impl DerivationCall {
-    /// Read a bridge call of `operation` carrying its generated request frame's JSON.
-    fn decode(operation: &str, payload: serde_json::Value) -> Result<Self, String> {
-        use bcode_plugin_sdk::session_derivation::contract::{self, client};
-        fn frame<T: serde::de::DeserializeOwned>(payload: serde_json::Value) -> Result<T, String> {
-            serde_json::from_value(payload).map_err(|error| error.to_string())
-        }
-        Ok(if operation == contract::OP_SNAPSHOT.as_str() {
-            Self::Snapshot(frame::<client::SnapshotRequest>(payload)?.request)
-        } else if operation == contract::OP_PROMPTS.as_str() {
-            Self::Prompts(frame::<client::PromptsRequest>(payload)?.request)
-        } else if operation == contract::OP_PROMPT.as_str() {
-            Self::Prompt(frame::<client::PromptRequest>(payload)?.request)
-        } else if operation == contract::OP_PROMPT_POSITION.as_str() {
-            Self::PromptPosition(frame::<client::PromptPositionRequest>(payload)?.request)
-        } else if operation == contract::OP_DERIVE.as_str() {
-            Self::Derive(Box::new(frame::<client::DeriveRequest>(payload)?.request))
-        } else if operation == contract::OP_STATUS.as_str() {
-            Self::Status(frame::<client::StatusRequest>(payload)?.request)
-        } else if operation == contract::OP_CANCEL.as_str() {
-            Self::Cancel(frame::<client::CancelRequest>(payload)?.request)
-        } else {
-            return Err(format!(
-                "unsupported session derivation operation {operation}"
-            ));
-        })
-    }
-
-    /// Whether the call stays within the command's session; operations are addressed by
-    /// their unguessable identity.
-    fn targets_session(&self, session_id: SessionId) -> bool {
-        let target = match self {
-            Self::Snapshot(request) => request.session_id,
-            Self::Prompts(request) => request.session_id,
-            Self::Prompt(request) | Self::PromptPosition(request) => request.session_id,
-            Self::Derive(request) => request.source.session_id,
-            Self::Status(_) | Self::Cancel(_) => return true,
-        };
-        SessionId::from(target) == session_id
-    }
-}
-
-async fn dispatch_session_derivation_bridge(
-    sessions: &SessionManager,
-    call: DerivationCall,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
-) -> bcode_tool::ToolInvocationServiceResolution {
-    use bcode_plugin_sdk::session_derivation::{contract, wire};
-    fn encode<T: serde::Serialize>(
-        response: Result<T, SessionError>,
-    ) -> Result<serde_json::Value, String> {
-        serde_json::to_value(response.map_err(|error| error.to_string())?)
-            .map_err(|error| error.to_string())
-    }
-    let result = match call {
-        DerivationCall::Snapshot(request) => sessions
-            .session_derivation_snapshot(SessionId::from(request.session_id))
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|snapshot| {
-                contract::SourceSnapshot::try_from(snapshot).map_err(|error| error.to_string())
-            })
-            .and_then(|snapshot| encode(Ok::<_, SessionError>(snapshot))),
-        DerivationCall::Prompts(request) => {
-            let (session_id, query) = wire::prompt_query(&request);
-            encode(
-                sessions
-                    .session_derivation_prompt_candidates(session_id, query)
-                    .await
-                    .map(contract::PromptPage::from),
-            )
-        }
-        DerivationCall::Prompt(request) => encode(
-            sessions
-                .session_derivation_prompt(
-                    SessionId::from(request.session_id),
-                    request.generation,
-                    request.sequence,
-                )
-                .await,
-        ),
-        DerivationCall::PromptPosition(request) => encode(
-            sessions
-                .session_derivation_prompt_position(
-                    SessionId::from(request.session_id),
-                    request.generation,
-                    request.sequence,
-                )
-                .await
-                .map(contract::PromptPosition::from),
-        ),
-        DerivationCall::Derive(request) => encode(
-            derive_with_invocation_cancellation(sessions, (*request).into(), cancellation)
-                .await
-                .map(contract::TerminalOutcome::from),
-        ),
-        DerivationCall::Status(request) => encode(
-            sessions
-                .session_derivation_status(bcode_session_models::SessionDerivationOperationId(
-                    request.operation_id.into(),
-                ))
-                .await
-                .map(contract::OperationSnapshot::from),
-        ),
-        DerivationCall::Cancel(request) => encode(Ok(sessions
-            .cancel_session_derivation(bcode_session_models::SessionDerivationOperationId(
-                request.operation_id.into(),
-            ))
-            .await)),
-    };
-    match result {
-        Ok(payload) => bcode_tool::ToolInvocationServiceResolution::Responded { payload },
-        Err(message) => bcode_tool::ToolInvocationServiceResolution::Failed {
-            code: "session_derivation_failed".to_owned(),
-            message,
-        },
-    }
-}
-
-async fn derive_with_invocation_cancellation(
-    sessions: &SessionManager,
-    request: bcode_session_models::SessionDerivationRequest,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
-) -> Result<bcode_session_models::SessionDerivationTerminalOutcome, SessionError> {
-    let operation_id = request.operation_id;
-    let derive: Pin<
-        Box<
-            dyn Future<
-                    Output = Result<
-                        bcode_session_models::SessionDerivationTerminalOutcome,
-                        SessionError,
-                    >,
-                > + Send
-                + '_,
-        >,
-    > = Box::pin(sessions.derive_session(request));
-    tokio::pin!(derive);
-    loop {
-        tokio::select! {
-            result = &mut derive => return result,
-            () = tokio::time::sleep(Duration::from_millis(10)) => {
-                if cancellation.is_cancelled() {
-                    let _accepted = sessions.cancel_session_derivation(operation_id).await;
-                }
-            }
-        }
-    }
 }
 
 fn plugin_event_metric_labels(topic: &str) -> MetricLabels {

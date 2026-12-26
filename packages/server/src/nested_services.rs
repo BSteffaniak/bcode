@@ -1,0 +1,292 @@
+//! The typed services a plugin's invocation may call beside its own.
+//!
+//! What a plugin may call depends on what the host admitted its invocation for, never on what
+//! the call says: a call names no invocation, plugin or route. [`Caller::admit`] is the one
+//! list of what each kind of invocation reaches, and everything else is
+//! [`ServiceOutcome::Unsupported`]. A served call still passes its service's own checks.
+//!
+//! Model provider turns, embedded agents and harness transports have no such services: their
+//! hosts answer no [`InvocationHost::call_service`].
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bcode_model::judgement::{self, application_contract};
+use bcode_plugin::PluginInvocationBridge;
+use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
+use bcode_plugin_sdk::session_derivation::contract as derivation;
+use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceCancellation, ServiceOutcome};
+use bcode_session_models::SessionId;
+use futures::StreamExt as _;
+use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
+use tokio::sync::{mpsc, oneshot};
+
+/// What the host admitted an invocation for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// A tool call of a turn.
+    Tool,
+    /// A command the host bound to a client and its session.
+    Command,
+    /// A service or composer call, also one that another plugin made.
+    Service,
+    /// The review of a settled turn.
+    Review,
+    /// An advisory feature of a turn.
+    Advisory,
+}
+
+/// A service the host offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Service {
+    /// `judgement-application/v1`'s `optional-judge`.
+    Judgement,
+    /// `session-derivation/v1`, for the invocation's own session.
+    SessionDerivation,
+}
+
+impl Service {
+    fn named(call: &NestedCall) -> Option<Self> {
+        match call.interface_id.as_str() {
+            application_contract::INTERFACE_ID_STR
+                if call.names::<application_contract::client::OptionalJudgeEndpoint>() =>
+            {
+                Some(Self::Judgement)
+            }
+            // The service refuses operations it does not have.
+            derivation::INTERFACE_ID_STR => Some(Self::SessionDerivation),
+            _ => None,
+        }
+    }
+}
+
+impl Caller {
+    /// The service `call` names, when this kind of invocation may call it.
+    pub fn admit(self, call: &NestedCall) -> Option<Service> {
+        let offered: &[Service] = match self {
+            Self::Tool | Self::Service | Self::Review | Self::Advisory => &[Service::Judgement],
+            Self::Command => &[Service::SessionDerivation],
+        };
+        Service::named(call).filter(|service| offered.contains(service))
+    }
+}
+
+/// One call, and where its answer goes.
+pub struct Asked {
+    pub call: NestedCall,
+    answer: oneshot::Sender<ServiceOutcome>,
+    /// Cancelled when the host stops answering this invocation.
+    stopped: ServiceCancellation,
+}
+
+impl Asked {
+    /// Answer with `outcome`; its work ends when nobody waits for it any more.
+    pub async fn answer(mut self, outcome: impl Future<Output = ServiceOutcome> + Send) {
+        let outcome = tokio::select! {
+            biased;
+            () = Self::abandoned(&mut self.answer, &self.stopped) => return,
+            outcome = outcome => outcome,
+        };
+        let _ = self.answer.send(outcome);
+    }
+
+    /// Answer with the outcome of `work`, which is completed also when nobody waits for it any
+    /// more: its cancellation tells it then.
+    pub async fn complete<F>(mut self, work: impl FnOnce(NestedCall, ServiceCancellation) -> F)
+    where
+        F: Future<Output = ServiceOutcome> + Send,
+    {
+        let cancellation = ServiceCancellation::default();
+        let work = work(self.call, cancellation.clone());
+        tokio::pin!(work);
+        let outcome = tokio::select! {
+            biased;
+            outcome = &mut work => outcome,
+            () = Self::abandoned(&mut self.answer, &self.stopped) => {
+                cancellation.cancel();
+                work.await
+            }
+        };
+        let _ = self.answer.send(outcome);
+    }
+
+    async fn abandoned(
+        answer: &mut oneshot::Sender<ServiceOutcome>,
+        stopped: &ServiceCancellation,
+    ) {
+        tokio::select! {
+            () = answer.closed() => {}
+            () = stopped.cancelled() => {}
+        }
+    }
+}
+
+/// Hands an invocation's calls to the loop that drives it. A call that loop no longer answers
+/// is cancelled.
+pub struct ServiceHost(mpsc::UnboundedSender<Asked>);
+
+impl ServiceHost {
+    pub const fn new(calls: mpsc::UnboundedSender<Asked>) -> Self {
+        Self(calls)
+    }
+
+    /// Give `send` one call to answer; dropping it cancels the call.
+    pub fn ask(call: NestedCall, send: impl FnOnce(Asked)) -> HostAnswer<ServiceOutcome> {
+        let (answer, answered) = oneshot::channel();
+        send(Asked {
+            call,
+            answer,
+            stopped: ServiceCancellation::default(),
+        });
+        Box::pin(async move { answered.await.unwrap_or(ServiceOutcome::Cancelled) })
+    }
+}
+
+impl InvocationHost for ServiceHost {
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        // A closed loop drops the call and with it the answer's sender.
+        Self::ask(call, |asked| drop(self.0.send(asked)))
+    }
+}
+
+/// The calls one invocation makes, received by the loop that drives it.
+pub type Calls = mpsc::UnboundedReceiver<Asked>;
+
+/// `bridge`, whose invocation's calls arrive at the returned receiver.
+pub fn serving(bridge: PluginInvocationBridge) -> (PluginInvocationBridge, Calls) {
+    let (sender, calls) = mpsc::unbounded_channel();
+    (bridge.with_host(Arc::new(ServiceHost::new(sender))), calls)
+}
+
+/// A bridge that offers an invocation nothing but typed services.
+pub fn services_only() -> (PluginInvocationBridge, Calls) {
+    serving(PluginInvocationBridge::new(|_, _| {
+        Err("this invocation has no other host services".to_owned())
+    }))
+}
+
+/// The calls of one invocation being answered, each on its own.
+pub struct Answering<'a, A> {
+    calls: Calls,
+    answer: A,
+    open: FuturesUnordered<BoxFuture<'a, ()>>,
+    stop: ServiceCancellation,
+}
+
+impl<'a, A: Fn(Asked) -> BoxFuture<'a, ()>> Answering<'a, A> {
+    pub fn new(calls: Calls, answer: A) -> Self {
+        Self {
+            calls,
+            answer,
+            open: FuturesUnordered::new(),
+            stop: ServiceCancellation::default(),
+        }
+    }
+
+    /// Answer calls for as long as this is polled. Dropping the future loses nothing.
+    pub async fn run(&mut self) {
+        loop {
+            tokio::select! {
+                biased;
+                Some(mut asked) = self.calls.recv() => {
+                    asked.stopped = self.stop.clone();
+                    self.open.push((self.answer)(asked));
+                }
+                Some(()) = self.open.next() => {}
+                else => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Take no more calls, tell the open ones to stop and wait for those that complete their
+    /// work, at most for `limit`.
+    pub async fn stop(mut self, limit: Duration) {
+        self.calls.close();
+        self.stop.cancel();
+        let _ = tokio::time::timeout(limit, self.settled()).await;
+    }
+
+    /// Take no more calls and complete the work of the open ones, which nobody waits for.
+    pub async fn finish(mut self) {
+        self.calls.close();
+        self.stop.cancel();
+        self.settled().await;
+    }
+
+    async fn settled(&mut self) {
+        while self.open.next().await.is_some() {}
+    }
+}
+
+/// The optional judgement `caller` asks for with `call`, or the answer that refuses it.
+pub fn judgement_request(
+    caller: Caller,
+    call: &NestedCall,
+) -> Result<judgement::OptionalRequest, ServiceOutcome> {
+    if caller.admit(call) != Some(Service::Judgement) {
+        return Err(ServiceOutcome::Unsupported);
+    }
+    call.read::<application_contract::client::OptionalJudgeEndpoint>()
+        .map(|call| call.request.into())
+        .ok_or_else(|| {
+            ServiceOutcome::failed("invalid_request", "invalid optional judgement request")
+        })
+}
+
+/// Answer a call of `caller`, which may only ask for an optional judgement, with what `judge`
+/// answers.
+pub async fn answer_judgement<F: Future<Output = ServiceOutcome> + Send>(
+    caller: Caller,
+    asked: Asked,
+    judge: impl FnOnce(judgement::OptionalRequest) -> F,
+) {
+    match judgement_request(caller, &asked.call) {
+        Ok(input) => asked.answer(Box::pin(judge(input))).await,
+        Err(refusal) => asked.answer(std::future::ready(refusal)).await,
+    }
+}
+
+/// The answer carrying `response`.
+pub fn judged(response: judgement::OptionalResponse) -> ServiceOutcome {
+    ServiceOutcome::answer::<application_contract::client::OptionalJudgeEndpoint>(&response.into())
+}
+
+/// Answer the typed calls of a service invocation, which carries no turn or session.
+pub async fn answer_service(state: &super::ServerState, asked: Asked) {
+    answer_judgement(Caller::Service, asked, |input| async move {
+        let config = &state.startup_config;
+        judged(
+            super::plugin_operations::judge_correlated_optional(state, config, input, None).await,
+        )
+    })
+    .await;
+}
+
+/// Answer the typed calls of an admitted command, bound to `session`.
+pub async fn answer_command(state: &super::ServerState, session: Option<SessionId>, asked: Asked) {
+    match Caller::Command.admit(&asked.call) {
+        Some(Service::SessionDerivation) => {
+            asked
+                .complete(|call, cancellation| async move {
+                    super::derivation_service::answer(
+                        &state.sessions,
+                        session,
+                        &call,
+                        &cancellation,
+                    )
+                    .await
+                })
+                .await;
+        }
+        _ => {
+            asked
+                .answer(std::future::ready(ServiceOutcome::Unsupported))
+                .await
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "nested_services_tests.rs"]
+mod tests;

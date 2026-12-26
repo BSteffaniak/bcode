@@ -1,5 +1,5 @@
 //! The artifacts, input and exchanges of an embedded plugin tool, answered by the
-//! capabilities of its runtime scope.
+//! capabilities of its runtime scope. It has no nested services.
 
 use std::future::Future;
 use std::time::Duration;
@@ -104,5 +104,30 @@ impl InvocationHost for ScopeHost {
                 message: unresolved(error),
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcode_agent_runtime::{TurnGeneration, TurnScope};
+    use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
+
+    #[tokio::test]
+    async fn an_embedded_tool_has_no_nested_services() {
+        let turn = TurnScope::without_events("turn", TurnGeneration::new(0));
+        let scope = InvocationScope::new(turn, "call");
+        let host = ScopeHost::new(scope, Handle::current());
+        for (interface_id, operation) in [
+            ("judgement-application/v1", "optional-judge"),
+            ("session-derivation/v1", "snapshot"),
+        ] {
+            let call = NestedCall {
+                interface_id: interface_id.to_owned(),
+                operation: operation.to_owned(),
+                request: Vec::new(),
+            };
+            assert_eq!(host.call_service(call).await, ServiceOutcome::Unsupported);
+        }
     }
 }

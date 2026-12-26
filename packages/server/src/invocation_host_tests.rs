@@ -157,3 +157,51 @@ async fn a_host_whose_loop_ended_cancels_its_calls() {
         ToolExchangeResolution::Cancelled
     );
 }
+
+#[tokio::test]
+async fn a_tool_reaches_no_service_of_a_command() {
+    use bcode_plugin_sdk::session_derivation::contract::{self, client};
+    let fixture = Fixture::new();
+    let snapshot = NestedCall::new::<client::SnapshotEndpoint>(&client::SnapshotRequest {
+        request: contract::SnapshotRequest {
+            session_id: SessionId::new().into(),
+        },
+    })
+    .expect("request encodes");
+    let outcome = fixture
+        .serving(async |host| host.call_service(snapshot).await)
+        .await;
+    assert_eq!(outcome, ServiceOutcome::Unsupported);
+    drop(fixture);
+}
+
+#[tokio::test]
+async fn a_cancelled_turn_ends_a_tools_judgement() {
+    use bcode_model::judgement::{self, application_contract::client};
+    let fixture = Fixture::new();
+    let judge = || {
+        NestedCall::new::<client::OptionalJudgeEndpoint>(&client::OptionalJudgeRequest {
+            request: judgement::OptionalRequest {
+                feature: judgement::Feature::Recommendations,
+                selection: None,
+                route: judgement::OptionalRoute::Judgement,
+                request: judgement::Request {
+                    model_id: "auto".to_owned(),
+                    state: judgement::State::Text("bounded".to_owned()),
+                    questions: std::collections::BTreeMap::new(),
+                },
+            }
+            .into(),
+        })
+        .expect("request encodes")
+    };
+    fixture
+        .serving(async |host| {
+            let judged = host.call_service(judge()).await;
+            assert!(matches!(judged, ServiceOutcome::Responded { .. }));
+            fixture.cancel_state.cancel().await;
+            assert_eq!(host.call_service(judge()).await, ServiceOutcome::Cancelled);
+        })
+        .await;
+    drop(fixture);
+}
