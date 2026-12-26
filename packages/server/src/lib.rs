@@ -41,6 +41,7 @@ mod outcome_ledger;
 mod outcome_ledger_tests;
 #[cfg(test)]
 mod test_model_provider;
+mod usage_limits;
 #[cfg(test)]
 use bcode_plugin_config::{
     redact_plugin_config_value, resolve_invocation_secrets,
@@ -141,6 +142,7 @@ mod xray_tools;
 mod xray_turn;
 pub use embedded_application::EmbeddedApplication;
 pub use session_observation::{SessionObservation, SessionObservationDelivery};
+pub use usage_limits::{Continued, SessionContinuer};
 #[cfg(all(test, unix))]
 mod client_profiles_tests;
 mod client_tools;
@@ -439,6 +441,8 @@ pub struct ServerState {
     background_jobs: background_jobs::BackgroundJobs,
     /// Daemon memory of the delegation work queue dispatcher (see [`delegation_queue`]).
     delegation_queues: delegation_queue::Queues,
+    /// Sessions that wait for a usage limit of their sign-in (see [`usage_limits`]).
+    usage_limits: Arc<usage_limits::UsageLimits>,
     /// Free-space readings for delegation resource budgets (see [`disk_space`]).
     disk_space: disk_space::DiskSpace,
     /// Per-session serialization of outcome ledger changes (see [`outcome_ledger`]).
@@ -2006,6 +2010,7 @@ impl ServerState {
             background_interactions: background_interactions::BackgroundInteractions::default(),
             background_jobs: background_jobs::BackgroundJobs::default(),
             delegation_queues: delegation_queue::Queues::default(),
+            usage_limits: Arc::default(),
             disk_space: disk_space::DiskSpace::default(),
             outcome_ledgers: outcome_ledger::Ledgers::default(),
             observed_child_outcomes: child_outcome_notifications::ObservedOutcomes::default(),
@@ -2883,6 +2888,13 @@ impl ServerState {
         if queued_delegations > 0 {
             return Some(format!(
                 "daemon has {queued_delegations} session(s) with queued delegation work it can dispatch; refusing idle-only stop"
+            ));
+        }
+        // Nobody else would go on with them after the reset.
+        let limited = self.usage_limits.pending();
+        if limited > 0 {
+            return Some(format!(
+                "daemon has {limited} session(s) that go on after their usage limit; refusing idle-only stop"
             ));
         }
         let active_runtime_work = self.runtime_work.active_count().await;
@@ -4107,11 +4119,14 @@ async fn apply_invariant_selector_result(
 /// Returns configuration, plugin loading, initialization, binding, client handling, or
 /// shutdown failures.
 pub async fn run(endpoint: IpcEndpoint) -> Result<(), ServerError> {
-    run_with_static_bundled(endpoint, &[]).await
+    run_with_static_bundled(endpoint, &[], None).await
 }
 
 /// Run the local Bcode server with caller-provided static bundled plugins until it is stopped or
 /// shuts down when idle.
+///
+/// Sessions that reached a usage limit go on through `continuer` after the reset; without one,
+/// the user does that.
 ///
 /// # Errors
 ///
@@ -4121,6 +4136,7 @@ pub async fn run(endpoint: IpcEndpoint) -> Result<(), ServerError> {
 pub async fn run_with_static_bundled(
     endpoint: IpcEndpoint,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
+    continuer: Option<Arc<dyn SessionContinuer>>,
 ) -> Result<(), ServerError> {
     use tracing::Instrument as _;
 
@@ -4140,7 +4156,7 @@ pub async fn run_with_static_bundled(
         startup_correlation = correlation.as_deref().unwrap_or("standalone"),
         daemon_pid = std::process::id()
     );
-    run_with_static_bundled_inner(endpoint, static_plugins, true)
+    run_with_static_bundled_inner(endpoint, static_plugins, true, continuer)
         .instrument(span)
         .await
 }
@@ -4158,7 +4174,7 @@ pub async fn run_embedded_with_static_bundled(
     endpoint: IpcEndpoint,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
 ) -> Result<(), ServerError> {
-    run_with_static_bundled_inner(endpoint, static_plugins, false).await
+    run_with_static_bundled_inner(endpoint, static_plugins, false, None).await
 }
 
 /// Run an embedded server with caller-resolved configuration and static plugins.
@@ -4246,6 +4262,7 @@ pub async fn run_in_process(
     }
     let host = ServerHost {
         termination_signals: false,
+        continuer: None,
         runtime_context: Some(format_in_process_runtime_context(
             &options.host_name,
             options.bcode_cli.as_deref(),
@@ -4270,6 +4287,7 @@ async fn run_with_static_bundled_inner(
     endpoint: IpcEndpoint,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     publish_daemon_record: bool,
+    continuer: Option<Arc<dyn SessionContinuer>>,
 ) -> Result<(), ServerError> {
     let startup_started_at = Instant::now();
     let (config, authority) = load_startup_config(startup_started_at)?;
@@ -4285,7 +4303,7 @@ async fn run_with_static_bundled_inner(
         config,
         authority,
         startup_started_at,
-        host,
+        ServerHost { continuer, ..host },
         bcode_agent_runtime::CancellationToken::new(),
     ))
     .await
@@ -4590,6 +4608,8 @@ struct ServerHost {
     /// What agents are told about the Bcode runtime; `None` pins and describes the
     /// current executable as the canonical Bcode.
     runtime_context: Option<String>,
+    /// How sessions go on by themselves after a usage limit; `None` leaves that to the user.
+    continuer: Option<Arc<dyn SessionContinuer>>,
 }
 
 impl ServerHost {
@@ -4598,6 +4618,7 @@ impl ServerHost {
         Self {
             termination_signals: true,
             runtime_context: None,
+            continuer: None,
         }
     }
 
@@ -4615,6 +4636,7 @@ impl ServerHost {
                 None,
                 state_root,
             )),
+            continuer: None,
         }
     }
 }
@@ -4897,6 +4919,12 @@ async fn run_with_services(
     state
         .handles_termination_signals
         .store(host.termination_signals, Ordering::SeqCst);
+    state.usage_limits.configure(
+        state.sessions.session_store_root(),
+        config.harness.continue_after_limit && host.continuer.is_some(),
+        host.continuer.is_some(),
+    );
+    usage_limits::start(&state, host.continuer);
     construction_phase.finish();
     Box::pin(run_constructed_server_inner(
         state,

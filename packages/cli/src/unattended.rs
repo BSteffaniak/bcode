@@ -303,7 +303,7 @@ async fn start_session(options: StartOptions) -> Result<SessionId, NotGiven> {
             })
             .await?;
         }
-        hand_over(session_id, &directory, &text)
+        hand_over(session_id, &directory, &text, None)
             .await
             .map_err(|failure| without_the_message(session_id, &failure))?;
         Ok(session_id)
@@ -663,7 +663,7 @@ async fn go_to_session(session_id: SessionId) -> Result<PathBuf, CliError> {
 /// Give a message to the agent of a harness session, whether it is still running or not.
 pub async fn send(session_id: SessionId, text: &str, json: bool) -> Result<(), CliError> {
     let directory = go_to_session(session_id).await?;
-    let queued = hand_over(session_id, &directory, text)
+    let queued = hand_over(session_id, &directory, text, None)
         .await
         .map_err(|failure| failure.error)?;
     if json {
@@ -692,8 +692,11 @@ pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, Cl
             commands.withdraw_queued_input(input.submission_id).await?;
         }
     }
+    let waited = commands
+        .end_limit_wait(managed::ManagedLimitAction::Cancel)
+        .await?;
     if !is_working(&commands).await? {
-        return Ok(false);
+        return Ok(waited);
     }
     let generation = commands.binding().await?.target.generation();
     let response = commands
@@ -704,6 +707,106 @@ pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, Cl
             Err(failed(format!("the agent did not stop ({response:?})")))
         }
         _ => Ok(true),
+    }
+}
+
+/// The sessions that wait until a usage limit is reset.
+pub async fn limits(json: bool) -> Result<(), CliError> {
+    let waits = BcodeClient::default_endpoint()
+        .managed_limit_waits(None)
+        .await?;
+    if json {
+        let sessions = waits
+            .iter()
+            .map(|wait| {
+                // In the order in which the machines plugin reads them.
+                serde_json::json!({
+                    "continues_at_ms": wait.continues_at_ms,
+                    "gave_up": wait.gave_up,
+                    "limit": wait.window,
+                    "resets_at_ms": wait.resets_at_ms,
+                    "session_id": wait.session_id,
+                })
+            })
+            .collect::<Vec<_>>();
+        println!("{}", serde_json::json!({ "sessions": sessions }));
+        return Ok(());
+    }
+    if waits.is_empty() {
+        println!("No session waits for a usage limit.");
+    }
+    for wait in waits {
+        println!("{}  {}", wait.session_id, limit_wait_words(&wait));
+    }
+    Ok(())
+}
+
+/// What a wait for a usage limit is waiting for, in the local time.
+fn limit_wait_words(wait: &managed::ManagedLimitWait) -> String {
+    let local = |at: u64| {
+        i64::try_from(at)
+            .ok()
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map_or_else(
+                || "an unknown time".to_owned(),
+                |at| {
+                    at.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                },
+            )
+    };
+    let resets = wait.resets_at_ms.map_or_else(
+        || "the time of the reset is not known".to_owned(),
+        |at| format!("resets at {}", local(at)),
+    );
+    if wait.gave_up {
+        return "the agent could not be reached; send a message or use `bcode session go-on`"
+            .to_owned();
+    }
+    wait.continues_at_ms.map_or_else(
+        || format!("{resets}; does not go on by itself"),
+        |at| format!("{resets}; goes on at {}", local(at)),
+    )
+}
+
+/// Go on with a session that waits for a usage limit, without waiting for the reset.
+pub async fn go_on(session_id: SessionId) -> Result<(), CliError> {
+    let waited = BcodeClient::default_endpoint()
+        .end_managed_limit_wait(session_id, managed::ManagedLimitAction::GoOn)
+        .await?;
+    if !waited {
+        return Err(failed(format!(
+            "session {session_id} does not wait to go on by itself after a usage limit. Send it a \
+             message instead"
+        )));
+    }
+    println!("The session goes on now.");
+    Ok(())
+}
+
+/// Lets sessions of the daemon go on after a usage limit, through [`attend`].
+pub struct Continuer;
+
+impl bcode_server::SessionContinuer for Continuer {
+    fn go_on(
+        &self,
+        session: SessionId,
+        directory: PathBuf,
+        text: &'static str,
+        submission_id: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bcode_server::Continued> + Send>> {
+        use bcode_server::Continued;
+        Box::pin(async move {
+            match hand_over(session, &directory, text, Some(&submission_id)).await {
+                Ok(_) => Continued::Delivered,
+                Err(NotGiven {
+                    error,
+                    perhaps: true,
+                }) => Continued::Uncertain(error.to_string()),
+                Err(NotGiven { error, .. }) => Continued::Failed(error.to_string()),
+            }
+        })
     }
 }
 
@@ -721,13 +824,19 @@ enum Delivery {
 
 /// Leave a message and the agent that it is for to a process of its own, and wait only until the
 /// agent has the message. Returns whether the message is queued behind other work.
-async fn hand_over(session_id: SessionId, directory: &Path, text: &str) -> Result<bool, NotGiven> {
+async fn hand_over(
+    session_id: SessionId,
+    directory: &Path,
+    text: &str,
+    submission_id: Option<&str>,
+) -> Result<bool, NotGiven> {
     let mut command =
         tokio::process::Command::new(std::env::current_exe().map_err(CliError::from)?);
     command
         .args(selected_state_and_settings(std::env::args_os())?)
         .args(["session", "attend"])
         .arg(session_id.to_string())
+        .args(submission_id.map(|id| format!("--submission-id={id}")))
         .current_dir(directory)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -782,10 +891,10 @@ fn selected_state_and_settings(
 
 /// Give the message on standard input to the agent of a harness session, say on standard output
 /// whether it arrived, and stay attached until the agent has nothing left to do.
-pub async fn attend(session_id: SessionId) -> Result<(), CliError> {
+pub async fn attend(session_id: SessionId, submission_id: Option<String>) -> Result<(), CliError> {
     let mut text = String::new();
     tokio::io::stdin().read_to_string(&mut text).await?;
-    let (delivery, attached) = match deliver(session_id, text).await {
+    let (delivery, attached) = match deliver(session_id, text, submission_id).await {
         Ok((queued, attached)) => (Delivery::Delivered { queued }, Some(attached)),
         Err(NotGiven {
             error,
@@ -868,10 +977,14 @@ async fn attach_or_resume(session_id: SessionId) -> Result<Attached, CliError> {
     }
 }
 
-async fn deliver(session_id: SessionId, text: String) -> Result<(bool, Attached), NotGiven> {
+async fn deliver(
+    session_id: SessionId,
+    text: String,
+    submission_id: Option<String>,
+) -> Result<(bool, Attached), NotGiven> {
     let (connection, commands) = patiently(PATIENCE, || attach_or_resume(session_id)).await?;
     let identities = (
-        uuid::Uuid::new_v4().to_string(),
+        submission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         uuid::Uuid::new_v4().to_string(),
     );
     let request = patiently(PATIENCE, || async {

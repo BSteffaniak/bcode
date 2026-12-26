@@ -3783,10 +3783,25 @@ enum SessionCommand {
     /// `bcode tui ID`, send it more with `bcode send ID`, and see whether it works or waits
     /// for an answer with `bcode session activity ID`.
     Start(unattended::StartOptions),
+    /// List the sessions that wait until a usage limit of their sign-in is reset.
+    ///
+    /// They go on by themselves then. `bcode session go-on ID` or a message goes on earlier, and
+    /// `bcode cancel ID` ends the wait.
+    Limits {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Go on now with a session that waits until a usage limit is reset.
+    GoOn {
+        session_id: SessionId,
+    },
     /// Give a harness agent the message on standard input and stay attached while it works.
     #[command(hide = true)]
     Attend {
         session_id: SessionId,
+        /// The identity of the message, when whoever gives it needs to know it.
+        #[arg(long)]
+        submission_id: Option<String>,
     },
     Create {
         name: Option<String>,
@@ -6535,7 +6550,12 @@ fn dispatch_non_ranking_session_command(
             Ok(())
         }),
         SessionCommand::Start(options) => Box::pin(unattended::start(options)),
-        SessionCommand::Attend { session_id } => Box::pin(unattended::attend(session_id)),
+        SessionCommand::Limits { json } => Box::pin(unattended::limits(json)),
+        SessionCommand::GoOn { session_id } => Box::pin(unattended::go_on(session_id)),
+        SessionCommand::Attend {
+            session_id,
+            submission_id,
+        } => Box::pin(unattended::attend(session_id, submission_id)),
         SessionCommand::Create {
             name,
             cwd,
@@ -13980,8 +14000,12 @@ async fn ensure_server_running() -> Result<(), CliError> {
 fn run_server_foreground()
 -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CliError>> + Send>> {
     Box::pin(async {
-        bcode_server::run_with_static_bundled(default_endpoint(), &static_bundled_plugins())
-            .await?;
+        bcode_server::run_with_static_bundled(
+            default_endpoint(),
+            &static_bundled_plugins(),
+            Some(std::sync::Arc::new(unattended::Continuer)),
+        )
+        .await?;
         Ok(())
     })
 }

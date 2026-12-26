@@ -2,17 +2,28 @@
 use crate::actor::harness::{HarnessAction as A, HarnessResult as R};
 use crate::{SessionError, SessionManager, SessionOwnershipGuard, SessionOwnershipKind};
 use bcode_harness_models::{
-    HARNESS_SCHEMA_VERSION, HarnessCapabilities, HarnessFailure, HarnessInstance,
-    HarnessInteraction, HarnessObservationPage, HarnessReceipt, HarnessRequest,
+    HARNESS_SCHEMA_VERSION, HarnessCapabilities, HarnessDeliveryState, HarnessFailure,
+    HarnessInstance, HarnessInteraction, HarnessObservationPage, HarnessReceipt, HarnessRequest,
     HarnessServiceResponse, HarnessServiceResponseKind, MAX_HARNESS_ID_BYTES,
     MAX_HARNESS_OBSERVATIONS,
 };
 use bcode_session_models::external_harness::{
     ExternalHarnessClaim, ExternalHarnessOperationRecord, ExternalHarnessOwner,
-    ExternalHarnessRequest, ExternalHarnessResponse, ExternalHarnessState,
+    ExternalHarnessRequest, ExternalHarnessRequestKind, ExternalHarnessResponse,
+    ExternalHarnessResponseKind, ExternalHarnessState,
 };
 fn mismatch() -> SessionError {
     SessionError::EventSerialization("invalid canonical harness result".into())
+}
+/// Whether the native agent certainly did not get what was submitted.
+fn refused(response: &ExternalHarnessResponseKind) -> bool {
+    match response {
+        ExternalHarnessResponseKind::Failure(failure) => *failure != HarnessFailure::Uncertain,
+        ExternalHarnessResponseKind::Receipt(receipt) => {
+            receipt.state == HarnessDeliveryState::Rejected
+        }
+        _ => false,
+    }
 }
 impl SessionManager {
     /// Retain a physically reaped native transport under its exact current owner.
@@ -455,6 +466,83 @@ impl SessionManager {
         let db = crate::db::SessionDb::open_existing_turso_in_root(session_id, &root).await?;
         Ok(db.external_harness_snapshot().await?)
     }
+    /// The sequence of the last event in a session's history, without acquiring ownership.
+    /// # Errors
+    /// Returns `NotFound` for an absent session, and incompatible or damaged storage.
+    pub async fn external_harness_position(
+        &self,
+        session_id: bcode_session_models::SessionId,
+    ) -> Result<u64, SessionError> {
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let db = self.existing_db(session_id).await?;
+        db.last_event_sequence().await?.ok_or_else(mismatch)
+    }
+
+    /// The submission IDs that were claimed for delivery to the native agent after the event
+    /// `after`, oldest first, by whichever daemon. Those that it certainly did not get are left
+    /// out. Acquires no ownership.
+    /// # Errors
+    /// Returns `NotFound` for an absent session, and incompatible or damaged storage.
+    pub async fn external_harness_submissions_after(
+        &self,
+        session_id: bcode_session_models::SessionId,
+        after: u64,
+    ) -> Result<Vec<String>, SessionError> {
+        const PAGE: usize = 256;
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let db = self.existing_db(session_id).await?;
+        let last = db.last_event_sequence().await?.unwrap_or(0);
+        // With the request that delivers it.
+        let mut submissions = Vec::new();
+        let mut next = after.saturating_add(1);
+        while next <= last {
+            let events = db.events_range(next, last, PAGE).await?;
+            let Some(end) = events.last() else {
+                break;
+            };
+            next = end.sequence.saturating_add(1);
+            for event in events {
+                let bcode_session_models::SessionEventKind::ExternalHarnessOperation { operation } =
+                    event.kind
+                else {
+                    continue;
+                };
+                match operation.record {
+                    ExternalHarnessOperationRecord::DeliveryClaimed { request } => {
+                        if let ExternalHarnessRequestKind::Submit { submission, .. } = request.kind
+                        {
+                            submissions.push((request.request_id, submission.submission_id));
+                        }
+                    }
+                    ExternalHarnessOperationRecord::DeliveryCompleted { request, response }
+                        if refused(&response.kind) =>
+                    {
+                        submissions.retain(|(request_id, _)| *request_id != request.request_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(submissions
+            .into_iter()
+            .map(|(_, submission)| submission)
+            .collect())
+    }
+
+    async fn existing_db(
+        &self,
+        session_id: bcode_session_models::SessionId,
+    ) -> Result<crate::db::SessionDb, SessionError> {
+        let store = self.store.as_ref().ok_or_else(mismatch)?;
+        let root = store.root_path();
+        if !crate::db::session_db_path(&root, session_id).exists() {
+            return Err(SessionError::NotFound(session_id));
+        }
+        Ok(crate::db::SessionDb::open_existing_turso_in_root(session_id, &root).await?)
+    }
+
     /// Bounded offline normalized native history. Cursor is canonical, never a native poll cursor.
     /// # Errors
     /// Rejects malformed cursors, excessive pages and stale/missing projections; never repairs.

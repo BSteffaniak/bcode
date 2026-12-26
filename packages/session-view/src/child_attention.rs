@@ -17,7 +17,7 @@ pub fn attention_rank(activity: &SessionActivity) -> u8 {
             SessionActivityState::PermissionWait | SessionActivityState::InputWait => 0,
             SessionActivityState::Failed | SessionActivityState::Interrupted => 1,
             SessionActivityState::Running | SessionActivityState::Queued => 2,
-            SessionActivityState::Unknown => 3,
+            SessionActivityState::Unknown | SessionActivityState::LimitWait => 3,
             SessionActivityState::Settled | SessionActivityState::Idle => 4,
         })
         .min()
