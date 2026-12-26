@@ -3204,6 +3204,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
  "toml 1.2.2+spec-1.1.0",

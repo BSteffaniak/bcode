@@ -73,7 +73,8 @@ Run from the repository root with `cargo run -p bcode_model_catalog -- <command>
 * `build --output DIR [--source DIR] [--live DIR] [--format pretty-json|json]` writes
   `catalog.json`, `providers.json`, `providers/<id>.json` and `search-index.json`. `--live` merges
   live snapshot JSON files and also writes them under `live/`.
-* `status` prints the bundled and remote catalog revisions. Unless remote use is disabled, it may
+* `status` prints the bundled and remote catalog revisions. A revision is a hash of the names and
+  contents of the provider files, so equal sources have equal revisions. Unless remote use is disabled, it may
   fetch and cache the remote catalog.
 * `verify [--provider openai|bedrock]` sends a small completion request, which may be billed, to
   each candidate model (default provider `openai`). Narrow the run with `--id-pattern`,

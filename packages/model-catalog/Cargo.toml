@@ -1,6 +1,5 @@
 [package]
 authors     = { workspace = true }
-build       = "build.rs"
 categories  = ["command-line-utilities", "data-structures"]
 description = "Bcode model catalog loader and static artifact builder"
 edition     = { workspace = true }
@@ -26,6 +25,7 @@ clap                       = { workspace = true, features = ["derive", "std"] }
 reqwest                    = { workspace = true, features = ["json", "rustls-tls"] }
 serde                      = { workspace = true, features = ["derive"] }
 serde_json                 = { workspace = true, features = ["std"] }
+sha2                       = { workspace = true }
 tempfile                   = { workspace = true }
 tokio                      = { workspace = true, features = ["rt"] }
 toml                       = { workspace = true, features = ["parse", "serde", "std"] }

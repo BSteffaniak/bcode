@@ -26,7 +26,6 @@ worker, map `/api/v1/catalog` to `/v1/catalog.json`.
 
 Use a fresh output tree for each export: `catalog` refuses an existing `v1`
 rather than mixing in stale files. Publish only after successful exit; discard
-partial output on failure. For byte-identical exports keep sources, build
-revision (`BCODE_BUILD_GIT_REVISION` at compile time, at least 8 hex digits or it is ignored,
-or Git HEAD) and
-`BCODE_MODEL_CATALOG_GENERATED_AT` (defaults to `1970-01-01T00:00:00Z`) fixed.
+partial output on failure. For byte-identical exports keep the sources and
+`BCODE_MODEL_CATALOG_GENERATED_AT` (defaults to `1970-01-01T00:00:00Z`) fixed. The catalog revision is a
+hash of the provider files, so it needs no Git and changes only with them.

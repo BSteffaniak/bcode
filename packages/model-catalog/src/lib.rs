@@ -21,7 +21,7 @@ use bcode_model_catalog_models::{
     ModelCatalogEntry, ModelDeployment, ModelSupportTarget, ProviderCatalog,
 };
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1787,7 +1787,8 @@ pub enum OutputFormat {
 ///
 /// Returns an error when embedded provider TOML parsing or validation fails.
 pub fn load_embedded_catalog() -> Result<CatalogDocument> {
-    let mut catalog = CatalogDocument::empty(catalog_revision(), generated_at());
+    let revision = catalog_revision(&EMBEDDED_PROVIDER_CATALOGS.iter().copied().collect());
+    let mut catalog = CatalogDocument::empty(revision, generated_at());
 
     for (name, contents) in EMBEDDED_PROVIDER_CATALOGS {
         let provider = parse_provider_catalog(contents, name)?;
@@ -1841,7 +1842,7 @@ fn overlay_cached_live(document: &mut CatalogDocument, client: &RemoteCatalogCli
 /// or catalog validation fails.
 pub fn load_catalog(source_dir: &Path) -> Result<CatalogDocument> {
     let providers_dir = source_dir.join("providers");
-    let mut catalog = CatalogDocument::empty(catalog_revision(), generated_at());
+    let mut sources = BTreeMap::new();
 
     for entry in fs::read_dir(&providers_dir)? {
         let entry = entry?;
@@ -1849,9 +1850,20 @@ pub fn load_catalog(source_dir: &Path) -> Result<CatalogDocument> {
         if path.extension().and_then(|value| value.to_str()) != Some("toml") {
             continue;
         }
-        let contents = fs::read_to_string(&path)?;
-        let source = path.display().to_string();
-        let provider = parse_provider_catalog(&contents, &source)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        sources.insert(name, fs::read_to_string(&path)?);
+    }
+
+    let revision = catalog_revision(
+        &sources
+            .iter()
+            .map(|(name, contents)| (name.as_str(), contents.as_str()))
+            .collect(),
+    );
+    let mut catalog = CatalogDocument::empty(revision, generated_at());
+    for (name, contents) in &sources {
+        let source = providers_dir.join(name).display().to_string();
+        let provider = parse_provider_catalog(contents, &source)?;
         insert_provider_catalog(&mut catalog, provider, &source)?;
     }
 
@@ -2467,8 +2479,26 @@ fn write_json<T: serde::Serialize>(path: &Path, value: &T, format: OutputFormat)
     Ok(())
 }
 
-fn catalog_revision() -> String {
-    option_env!("GIT_HASH").unwrap_or("unknown").to_string()
+/// Derive a revision from the contents of the provider files, by name.
+///
+/// Equal sources have equal revisions, whether they are embedded or read from a directory.
+fn catalog_revision(sources: &BTreeMap<&str, &str>) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hash = Sha256::new();
+    for part in sources
+        .iter()
+        .flat_map(|(name, contents)| [*name, *contents])
+    {
+        // The length keeps the boundary between the parts.
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    let digest = hash.finalize();
+    digest[..8].iter().fold(String::new(), |mut text, byte| {
+        use std::fmt::Write as _;
+        write!(&mut text, "{byte:02x}").expect("String write");
+        text
+    })
 }
 
 fn generated_at() -> String {
@@ -4567,6 +4597,30 @@ status = "stable"
             reasoning.control,
             Some(bcode_model::ReasoningControl::Budget)
         );
+    }
+
+    #[test]
+    fn the_revision_follows_the_provider_files() {
+        let revision =
+            |sources: &[(&str, &str)]| catalog_revision(&sources.iter().copied().collect());
+        let original = revision(&[("a.toml", "one"), ("b.toml", "two")]);
+        assert_eq!(
+            revision(&[("b.toml", "two"), ("a.toml", "one")]),
+            original,
+            "the order of the files does not count"
+        );
+        for changed in [
+            &[("a.toml", "one"), ("b.toml", "three")][..],
+            &[("a.toml", "one"), ("c.toml", "two")],
+            &[("a.toml", "two"), ("b.toml", "one")],
+            &[("a.toml", "one")],
+            &[("a.toml", "on"), ("eb.toml", "two")],
+        ] {
+            assert_ne!(revision(changed), original);
+        }
+        let embedded = load_embedded_catalog().expect("embedded catalog should load");
+        let checkout = load_catalog(Path::new(CHECKOUT_SOURCE_DIR)).expect("sources should load");
+        assert_eq!(embedded.catalog_revision, checkout.catalog_revision);
     }
 
     #[test]
