@@ -100,6 +100,9 @@ export interface Document<T = Json> {
   set(value: T): void;
 }
 
+/** A join's member: a handle, or a plain value. A promise is neither: await it first. */
+export type Member<T> = Handle<T> | (T extends PromiseLike<unknown> ? never : T);
+
 export interface Wf {
   /** The script's input. */
   readonly input: Json;
@@ -111,24 +114,36 @@ export interface Wf {
   step<T = Json>(kind: string, input?: Json, options?: StepOptions): Handle<T>;
   /** A child run of another definition. */
   call<T = Json>(workflow: string, input?: Json, options?: CallOptions): Handle<T>;
+  /**
+   * With an async mapper the result is a promise, not a handle: await it, and do not pass it to
+   * `all`, `allSettled` or `any`. Calls after an `await` in the mapper need a `key`.
+   */
+  map<I, T = Json>(
+    items: Iterable<I>,
+    mapper: (item: I, index: number) => Promise<T>,
+    options?: { key?: string },
+  ): Promise<T[]>;
   /** Call `mapper` for each item, each in its own key scope, and join the results like `all`. */
   map<I, T = Json>(
     items: Iterable<I>,
-    mapper: (item: I, index: number) => Handle<T> | T,
+    mapper: (item: I, index: number) => Member<T>,
     options?: { key?: string },
   ): Handle<T[]>;
   /** A durable `map` task over a definition body; expressions see `item` and `index`. */
   map<T = Json>(items: Iterable<Json>, spec: MapSpec): Handle<T>;
-  /** Wait for a typed signal, delivered to the child's step key. */
+  /**
+   * Wait for a typed signal, delivered to the child's step key. The name must not contain `/`,
+   * which separates it from the key when a signal is delivered.
+   */
   wait<T = Json>(signal: string, options?: WaitOptions): Handle<T>;
   /** Sleep for milliseconds, or until epoch milliseconds. */
   sleep(duration: number | { until: number }, options?: ChildOptions): Handle<null>;
   /** Every value in order; the first failure aborts the rest and is thrown. */
-  all<T = Json>(handles: Iterable<Handle<T> | T>): Handle<T[]>;
+  all<T = Json>(handles: Iterable<Member<T>>): Handle<T[]>;
   /** Every outcome in order, once all have settled. */
-  allSettled<T = Json>(handles: Iterable<Handle<T> | T>): Handle<Settled<T>[]>;
+  allSettled<T = Json>(handles: Iterable<Member<T>>): Handle<Settled<T>[]>;
   /** The first value; the rest are aborted. Throws once every member has failed. */
-  any<T = Json>(handles: Iterable<Handle<T> | T>): Handle<T>;
+  any<T = Json>(handles: Iterable<Member<T>>): Handle<T>;
   /**
    * The engine clock in epoch milliseconds, the same on every rerun. Recorded by position, or
    * under `key`; in concurrently running branches pass `key`, as for other calls.
