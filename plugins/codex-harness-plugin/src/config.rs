@@ -33,7 +33,8 @@ impl InstanceConfig {
     ///
     /// # Errors
     /// Rejects relative paths, an empty version, a different executable or namespace, a
-    /// non-Codex auth provider, or custody other than native/vault managed.
+    /// non-Codex auth provider, a credential namespace that differs from the configuration
+    /// namespace, or custody other than native/vault managed.
     pub fn validate_for(&self, instance: &HarnessInstance) -> Result<(), CodexError> {
         let paths_valid = Path::new(&self.executable).is_absolute()
             && Path::new(&self.codex_home).is_absolute()
@@ -77,7 +78,8 @@ impl Config {
             .map_or(Ok(()), |selected| selected.validate_for(instance))
     }
 
-    /// Absolute working directory for inspection and login, never the plugin process cwd.
+    /// Working directory for inspection and login: the configured one, else the instance's
+    /// configuration namespace; never the plugin process cwd. Not checked to be absolute here.
     #[must_use]
     pub fn auth_working_directory<'a>(&'a self, instance: &'a HarnessInstance) -> &'a str {
         self.auth_working_directory

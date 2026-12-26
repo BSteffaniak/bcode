@@ -18,18 +18,26 @@ const MAX_EVENT_BYTES: usize = 4 * MAX_FRAME;
 /// Sanitized native failure; never contains raw process output or input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CodexError {
+    /// The launch selection, plugin or native configuration, or credentials are not acceptable.
     #[error("invalid Codex executable or configuration namespace")]
     Configuration,
+    /// The native process could not be started or reached, or local transport state is unusable.
     #[error("Codex transport unavailable; reconcile before retrying a mutation")]
     Disconnected,
+    /// The outcome or current native state cannot be established, for example after a timeout,
+    /// a closed transport or an observation gap.
     #[error("Codex acknowledgment uncertain; mutation must not be replayed")]
     Uncertain,
+    /// The native app-server answered a request with an error.
     #[error("Codex rejected the request")]
     Rejected,
+    /// A size, count or range limit was violated.
     #[error("Codex protocol bounds exceeded")]
     Bounds,
+    /// Native output did not have the expected shape.
     #[error("Codex protocol response incompatible")]
     Protocol,
+    /// The request does not match the retained owner, generation, identity or flow.
     #[error("stale Codex session generation or native identity")]
     Stale,
     #[error("operation unsupported by this Codex backend")]
@@ -47,10 +55,11 @@ pub struct Launch {
     pub working_directory: PathBuf,
     /// Require verified ephemeral storage for scoped vault credentials.
     pub ephemeral_credentials: bool,
-    /// Acknowledgment deadline in 1..=120 seconds.
+    /// Acknowledgment deadline; nonzero and at most 120 seconds.
     pub timeout: Duration,
     /// Bcode's instructions for this process, sent as `developerInstructions` when its
     /// thread is started or resumed. Per process: a resumed thread must be given them again.
+    /// Not sent for [`crate::session::CodexSession::open_ephemeral`] threads.
     pub developer_instructions: Option<String>,
 }
 impl Launch {

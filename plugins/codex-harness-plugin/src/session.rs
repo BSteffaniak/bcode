@@ -92,7 +92,10 @@ impl CodexSession {
     /// Native thread creation is a mutation: an uncertain result must not be retried.
     ///
     /// # Errors
-    /// Rejects malformed binding, unsupported protocol, or transport failure.
+    /// Rejects malformed binding, unsupported protocol, or transport failure. Also rejects an
+    /// unacceptable launch (including one requiring ephemeral credentials for a new thread,
+    /// which needs [`Self::open_with_key`]), native delegation or remote control that cannot be
+    /// verified disabled, native rejection, and an unexpected native thread identity or state.
     pub fn open(
         launch: &Launch,
         binding: HarnessSessionBinding,
@@ -105,6 +108,9 @@ impl CodexSession {
     ///
     /// # Errors
     /// Fails closed unless effective native credential storage is ephemeral before key delivery.
+    /// A delivered key also requires the `openai` model provider without overrides, and a new
+    /// thread requires a key exactly when the launch requires ephemeral credentials. Otherwise
+    /// fails as [`Self::open`] does.
     pub fn open_with_key(
         launch: &Launch,
         binding: HarnessSessionBinding,
@@ -117,7 +123,8 @@ impl CodexSession {
     /// Open with an explicit host-admitted parent-assistance grant. No grant means no bridge.
     ///
     /// # Errors
-    /// Rejects grants not correlated with this exact session and generation.
+    /// Rejects invalid grants and grants not correlated with this exact session and generation.
+    /// Otherwise fails as [`Self::open_with_key`] does.
     pub fn open_admitted(
         launch: &Launch,
         binding: HarnessSessionBinding,
@@ -201,6 +208,7 @@ impl CodexSession {
     /// # Errors
     /// Rejects non-ChatGPT readiness, custom providers, configured MCP servers, unsupported
     /// native restrictions, malformed binding or transport failure. Never falls back to keys.
+    /// A launch that requires ephemeral credentials is rejected.
     pub fn open_ephemeral(
         launch: &Launch,
         binding: HarnessSessionBinding,
@@ -521,6 +529,9 @@ impl CodexSession {
 
     /// Bind the session's ephemeral managed-tool queue to a host-issued scope matching
     /// this session and generation.
+    ///
+    /// Returns false for a mismatched or invalid scope, a different scope than the one already
+    /// bound, or an observation gap or closed transport.
     pub fn bind_tool_queue(&mut self, scope: ManagedToolQueueScope) -> bool {
         if self.observation_gap
             || scope.session_id != self.binding.session_id
@@ -536,6 +547,9 @@ impl CodexSession {
     }
 
     /// Drain queued managed-tool requests for the exact bound scope.
+    ///
+    /// Returns `None` if the scope is not the bound one, or after an observation gap or
+    /// transport closure.
     pub fn drain_tool_queue(
         &mut self,
         scope: &ManagedToolQueueScope,
@@ -553,6 +567,9 @@ impl CodexSession {
 
     /// Consume one host completion for the exact bound scope and deliver any final
     /// JSON-RPC `item/tool/call` reply back to the live `app-server` transport without blocking.
+    ///
+    /// Returns `None` if the queue refuses the completion. A failure to send the reply is not
+    /// reported.
     pub fn complete_tool_queue(
         &mut self,
         scope: &ManagedToolQueueScope,
@@ -567,6 +584,8 @@ impl CodexSession {
 
     /// Revoke the exact bound managed-tool scope and reply with failure to any pending
     /// `item/tool/call` requests without blocking.
+    ///
+    /// Returns false if the scope is not the bound one.
     pub fn revoke_tool_queue(&mut self, scope: &ManagedToolQueueScope) -> bool {
         let Some(replies) = self.tool_queue.revoke(scope) else {
             return false;
@@ -577,12 +596,17 @@ impl CodexSession {
         true
     }
 
-    /// Deliver once; an uncertain delivery fences subsequent submissions until host reconciliation.
+    /// Deliver once; an uncertain delivery fences subsequent submissions for the rest of this
+    /// session. Native rejection and uncertain delivery are reported in the receipt's state,
+    /// and an exact retry of the last submission returns its recorded receipt.
     ///
     /// Host must admit each older identity exactly once; this adapter is not a durable dedup store.
     ///
     /// # Errors
-    /// Rejects stale ownership, invalid submission or unsupported next mutation after uncertainty.
+    /// Rejects stale ownership, a reused identity with different content, an invalid submission,
+    /// a `NextTurn` that is not yet admissible, a submission while the previous acceptance is
+    /// unobserved, and any new submission after uncertainty, an observation gap or transport
+    /// closure. Also fails if the native acceptance cannot be recorded.
     pub fn submit(&mut self, submission: &HarnessSubmission) -> Result<HarnessReceipt, CodexError> {
         submission.validate().map_err(|_| CodexError::Bounds)?;
         self.binding
@@ -753,7 +777,8 @@ impl CodexSession {
     /// expected-turn fence across a concurrent native turn transition.
     ///
     /// # Errors
-    /// Rejects stale generations, empty turns, or native/transport failure.
+    /// Rejects stale generations, empty or oversized turn identities, a turn other than the
+    /// active one, an observation gap, or native/transport failure.
     pub fn interrupt(&mut self, generation: u64, turn_id: &str) -> Result<(), CodexError> {
         self.binding
             .validate_owner(&self.binding.session_id, generation)
@@ -796,9 +821,9 @@ impl CodexSession {
     /// Apply a native setting for subsequent turns through `thread/settings/update`.
     ///
     /// Model changes pass the native model key unchanged. Permission modes map to native
-    /// approval/sandbox/collaboration settings: `Default` restores the opening approval
-    /// policy (`untrusted`) and sandbox, `AcceptEdits` selects `on-request` approval with a
-    /// workspace-write sandbox, and `Plan` selects native plan collaboration mode.
+    /// approval/sandbox/collaboration settings: `Default` selects `untrusted` approval and
+    /// restores the opening sandbox, `AcceptEdits` selects `on-request` approval with a
+    /// workspace-write sandbox, and `Plan` is `Default` with native plan collaboration mode.
     /// Acknowledgment is not proof of native effect; an uncertain call is never replayed.
     ///
     /// # Errors
@@ -879,7 +904,8 @@ impl CodexSession {
     /// Interrupt only the currently observed native turn; never guess a turn after reconnection.
     ///
     /// # Errors
-    /// Returns uncertain if no exact active turn is retained.
+    /// Returns uncertain if no exact active turn is retained. Otherwise fails as
+    /// [`Self::interrupt`] does.
     pub fn interrupt_active(&mut self, generation: u64) -> Result<(), CodexError> {
         let turn = self.active_turn.clone().ok_or(CodexError::Uncertain)?;
         self.interrupt(generation, &turn)
@@ -888,7 +914,8 @@ impl CodexSession {
     /// Metadata-only reconciliation. Never hydrate full native history or resend an uncertain turn.
     ///
     /// # Errors
-    /// Returns protocol/transport errors; absence of a live turn never proves no prior effects.
+    /// Returns protocol/transport errors, native rejection, or stale if native answers for a
+    /// different thread; absence of a live turn never proves no prior effects.
     pub fn reconcile(&mut self) -> Result<HarnessExecutionStatus, CodexError> {
         let value = self.server.call(
             "thread/read",
@@ -914,7 +941,9 @@ impl CodexSession {
     /// Bounded native turn evidence. Terminal outcome does not prove background quiescence.
     ///
     /// # Errors
-    /// Returns malformed protocol, callback overflow, or invalid normalized observations.
+    /// Returns malformed protocol, callback overflow, or invalid normalized observations. Also
+    /// rejects a zero or oversized `limit`, and is uncertain while retention is not ready for
+    /// another page.
     pub fn observe(
         &mut self,
         limit: usize,
@@ -957,7 +986,8 @@ impl CodexSession {
         self.observe_native_events(limit)
     }
 
-    /// Whether this session is currently connected.
+    /// Whether the last recorded status is connected. This does not probe the transport, and is
+    /// false until native evidence or [`Self::reconcile`] has established a connection.
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.status.connectivity == HarnessConnectivity::Connected

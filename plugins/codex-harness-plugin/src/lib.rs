@@ -482,7 +482,8 @@ impl CodexHarness {
         self.closed.store(true, Ordering::SeqCst);
     }
 
-    /// End every native session and login, and wait until their processes are reaped.
+    /// End every native session and login, and wait a bounded time for their processes to be
+    /// reaped.
     ///
     /// An operation still running finishes first, so whatever it started is ended too.
     pub fn release(&self) {

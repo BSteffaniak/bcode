@@ -53,7 +53,8 @@ pub fn tool_error(message: &str) -> Value {
 }
 
 /// Build the Codex `thread/start` `dynamicTools` array combining optional parent assistance
-/// with every valid non-reserved bridged tool advertisement.
+/// with the valid non-reserved bridged tool advertisements that `name_map` covers, under the
+/// wire names it assigns. At most [`MAX_BRIDGED_TOOL_ADVERTISEMENTS`] are considered.
 #[must_use]
 pub fn dynamic_tool_declarations(
     assistance_enabled: bool,
@@ -253,6 +254,7 @@ impl Queue {
     ///
     /// * A correlated `Prepared` outcome queues `Invoke` and returns `Ok(None)`.
     /// * A correlated `Recorded` outcome returns `Ok(Some((native_rpc_id, result_json)))`.
+    /// * A `Failed` outcome returns a failed Codex tool result carrying its message.
     /// * Any `Denied`, `Rejected`, `Uncertain`, or mismatched outcome returns a failed
     ///   Codex tool result without queueing execution.
     ///

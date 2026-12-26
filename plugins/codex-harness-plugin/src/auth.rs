@@ -104,7 +104,9 @@ impl CodexAuth {
     /// Begin supported native browser/device login. Sensitive URL/code is returned only as an auth effect.
     ///
     /// # Errors
-    /// Rejects wrong custody, unsupported methods, duplicate flows or native failure.
+    /// Rejects wrong custody, unsupported methods, duplicate flows or native failure. Also
+    /// fails while another flow is unfinished, or if the native login reply is malformed or
+    /// out of bounds.
     pub fn begin(&mut self, flow_id: &str, method: &str) -> Result<HarnessAuthStep, CodexError> {
         if self.binding.custody != AuthCustodyMode::NativeManaged {
             return Err(CodexError::Unsupported);
@@ -170,7 +172,9 @@ impl CodexAuth {
     /// Poll readiness only; native browser/device completion is owned by Codex.
     ///
     /// # Errors
-    /// Unknown/restarted flows are rejected, never recreated.
+    /// Unknown/restarted flows are rejected, never recreated. A flow whose start was never
+    /// acknowledged, or whose completion may be lost to an event gap or closed transport, is
+    /// uncertain.
     pub fn poll(&mut self, flow_id: &str) -> Result<HarnessAuthStep, CodexError> {
         let flow = self.flows.get(flow_id).ok_or(CodexError::Stale)?;
         if let Some(status) = &flow.terminal {
@@ -237,6 +241,8 @@ impl CodexAuth {
     ///
     /// # Errors
     /// Missing native acknowledgment identity is uncertain, not a cancellable fabricated flow.
+    /// Also rejects unknown flows, and fails if the cancel call fails or returns an
+    /// unrecognized status.
     pub fn cancel(&mut self, flow_id: &str) -> Result<HarnessAuthStep, CodexError> {
         let flow = self.flows.get(flow_id).ok_or(CodexError::Stale)?;
         if let Some(status) = &flow.terminal {
@@ -286,6 +292,7 @@ impl CodexAuth {
     ///
     /// # Errors
     /// Rejects native/external custody, unverified ephemeral storage and invalid key bounds.
+    /// Also fails if the native login or the following status read fails.
     pub fn vault_key(&mut self, key: &str) -> Result<ManagedAuthStatus, CodexError> {
         if self.binding.custody != AuthCustodyMode::VaultManaged
             || !self.ephemeral_verified
