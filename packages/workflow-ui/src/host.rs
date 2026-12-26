@@ -5,7 +5,8 @@
 //! sessions, the requests a blocked agent step waits on (and deciding its permissions through
 //! their owner), opening the inbox, saving edited definitions, the theme and keymap, the
 //! clipboard, URLs, spawning work and redraw requests. `bcode_workflow_ui_client::ServiceHost`
-//! implements it over the daemon's workflow service.
+//! implements it over the daemon's workflow service; the `/workflows` plugin surface wraps that one
+//! in its own.
 //!
 //! # Feeds
 //!

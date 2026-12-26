@@ -1020,7 +1020,7 @@ pub type PluginSecretResolver = Arc<
 pub struct ResolvedPluginConfig {
     /// Unredacted configuration, which the `Debug` output includes.
     pub config: serde_json::Value,
-    /// Form of `config` safe to show in diagnostics.
+    /// Form of `config` for diagnostics, with credential-looking values redacted.
     pub redacted_config: serde_json::Value,
     /// Disposable plugin-owned state directory.
     pub state_root: Option<PathBuf>,

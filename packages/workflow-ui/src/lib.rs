@@ -7,8 +7,9 @@
 //!
 //! [`WorkflowUi`] renders into a given paint context and handles terminal events; it never
 //! owns the terminal. Its only bridge to bcode is [`WorkflowUiHost`], which
-//! `bcode_workflow_ui_client::ServiceHost` implements over the daemon's workflow service.
-//! [`run`] is a standalone loop around it.
+//! `bcode_workflow_ui_client::ServiceHost` implements over the daemon's workflow service. The
+//! `/workflows` plugin surface wraps that one in its own. [`run`] is a standalone loop around the
+//! component.
 //!
 //! # Areas
 //!
