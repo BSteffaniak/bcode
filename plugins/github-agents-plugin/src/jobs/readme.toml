@@ -12,7 +12,8 @@ wrong, remove what no longer exists, and add what someone needs to use it and ca
 
 Before you keep a change, name to yourself what a reader of the old text would do wrong or could not do.
 If there is nothing, undo it. A summary that is true need not list every case, and details that no user
-notices do not belong there.
+notices do not belong there. Documentation must not make a defect of the code look intended: report the
+defect instead.
 
 Leave alone what is correct. Do not rephrase, reorder or restyle it, and do not add badges, lists of
 features or praise. A README that is right needs no change, which is a good and common result, but only

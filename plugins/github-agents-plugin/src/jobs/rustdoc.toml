@@ -13,8 +13,8 @@ these reasons:
 
 * It is wrong: the code does something else, or what it names is gone or has another name.
 * It contradicts other documentation of the package.
-* It leaves out what a caller would get wrong without it, such as a limit, a side effect, a unit, what
-  `None` or an empty value means, or input that is ignored without an error.
+* Ordinary use, as the name, the signature and the present text suggest it, loses data, panics, hangs,
+  exposes something or silently gives a wrong result, and nothing says so.
 * Something that other packages can use has no documentation, and its name and type do not explain it.
 * A public function that returns `Result` has no `# Errors`, one that can panic in use has no
   `# Panics`, or an unsafe one has no `# Safety`.
@@ -24,11 +24,15 @@ nothing, undo it. In particular these are no reasons:
 
 * A summary that is true but does not list every case. `# Errors` names the kinds of failure that a
   caller can tell apart or prevent, not each step that can fail.
+* One more limit, special case or side effect that is true but harms nobody who does not know it. There
+  is always another one, and each makes the rest harder to find.
 * Rare details of the implementation that no caller notices or should rely on.
+* A defect of the code. Documentation must not make it look intended. Leave the text and report the
+  defect instead.
 * Wording, order, length or style that could be better.
 
-Most packages were reviewed before. Finding nothing to change is a good and common result, but only
-after you checked: a wrong claim that you overlook is as bad as a needless change.
+Most packages were reviewed before, so expect few changes and often none. That is a good result, but
+only after you checked: a wrong claim that you overlook is as bad as a needless change.
 
 Begin each with a paragraph of one short sentence, and say more in further ones. Put the names of code
 in backticks, or in links where they resolve.
