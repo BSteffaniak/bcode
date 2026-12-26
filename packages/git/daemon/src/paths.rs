@@ -60,18 +60,43 @@ pub fn short_socket_dir() -> PathBuf {
     PathBuf::from("/tmp").join(format!("bcode-git-{}", owner()))
 }
 
-/// The current user's id, as the owner of the home directory.
+/// The id of the user this process acts as, who owns the files it creates.
 #[cfg(unix)]
 pub(crate) fn owner() -> u32 {
-    use std::os::unix::fs::MetadataExt as _;
-    std::env::var_os("HOME")
-        .and_then(|home| std::fs::metadata(home).ok())
-        .map_or(0, |metadata| metadata.uid())
+    rustix::process::geteuid().as_raw()
 }
 
 #[cfg(not(unix))]
 const fn owner() -> u32 {
     0
+}
+
+/// Whether the socket file at `socket` is left over: there is one, and nothing listens on it.
+///
+/// Only a refused connection proves that. Any other failure to connect may come from a daemon
+/// that lives.
+///
+/// # Errors
+/// * [`std::io::Error`] when connecting fails in a way that proves nothing.
+#[cfg(unix)]
+pub(crate) fn stale(socket: &Path) -> std::io::Result<bool> {
+    // macOS also refuses while a listener's queue is full, so one refusal is not enough.
+    const TRIES: u32 = 3;
+    for attempt in 1..=TRIES {
+        match std::os::unix::net::UnixStream::connect(socket) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ConnectionRefused
+                    // A file that is no socket.
+                    || error.raw_os_error() == Some(rustix::io::Errno::NOTSOCK.raw_os_error()) => {}
+            Err(error) => return Err(error),
+        }
+        if attempt < TRIES {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    Ok(true)
 }
 
 /// Create the socket's directory when missing and make sure only the current user can use
@@ -118,6 +143,27 @@ fn identity() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user is known without `HOME`, which services and cron jobs may lack. Runs itself
+    /// again without it.
+    #[cfg(unix)]
+    #[test]
+    fn the_user_is_known_without_a_home() {
+        use std::os::unix::fs::MetadataExt as _;
+        if std::env::var_os("HOME").is_some() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "paths::tests::the_user_is_known_without_a_home"])
+                .env_remove("HOME")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+        }
+        let state = tempfile::tempdir().unwrap();
+        assert_eq!(owner(), std::fs::metadata(state.path()).unwrap().uid());
+        private_directory(&state.path().join("daemon/test.sock")).unwrap();
+    }
 
     #[test]
     fn sockets_stay_short_enough_to_bind() {

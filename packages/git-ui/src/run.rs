@@ -142,10 +142,10 @@ pub fn daemon_launch(prefix: &[&str]) -> Option<bcode_git_daemon::Launch> {
 /// Stop every shared daemon of `state_dir` (else the default state directory), of every build.
 ///
 /// Each is asked to exit, and terminated by signal when it does not (an older or stuck
-/// daemon). One that does not answer the greeting, or refuses it, is not signalled: only its
-/// socket is removed. Clients keep running and serve themselves. Returns one line per socket
-/// found, and whether none failed; a removed socket is no failure. Without a state directory,
-/// returns one line saying so, and `false`.
+/// daemon). A socket nothing listens on is removed, which is no failure. What listens but does
+/// not answer the greeting, or refuses it, is neither signalled nor loses its socket: stopping
+/// it fails. Clients keep running and serve themselves. Returns one line per socket found, and
+/// whether none failed. Without a state directory, returns one line saying so, and `false`.
 #[must_use]
 pub fn stop_daemons(state_dir: Option<PathBuf>) -> (Vec<String>, bool) {
     #[cfg(unix)]

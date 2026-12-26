@@ -333,3 +333,75 @@ fn sockets_nobody_answers_on_are_removed() {
     // Nothing left to stop.
     assert!(bcode_git_daemon::control::stop_all(state.path()).is_empty());
 }
+
+/// Whether `server` finishes within ten seconds.
+fn finishes(server: &Server) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !server.finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.finished()
+}
+
+#[test]
+fn a_daemon_whose_socket_file_is_gone_still_stops() {
+    // Asked by a client that was connected before.
+    let state = tempfile::tempdir().unwrap();
+    let server = Server::spawn(ServeOptions::new(socket(&state))).unwrap();
+    let stream = UnixStream::connect(socket(&state)).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    protocol::write(
+        &mut writer,
+        &ClientMessage::Hello {
+            protocol: protocol::PROTOCOL,
+        },
+    )
+    .unwrap();
+    assert!(protocol::read::<ServerMessage>(&mut reader).is_ok());
+    std::fs::remove_file(socket(&state)).unwrap();
+    protocol::write(&mut writer, &ClientMessage::Stop).unwrap();
+    // Not joined when it fails: that would wait for good.
+    if !finishes(&server) {
+        std::mem::forget(server);
+        panic!("the daemon asked to stop did not");
+    }
+
+    // Idle.
+    let options = ServeOptions {
+        idle: Duration::from_millis(200),
+        ..ServeOptions::new(socket(&state))
+    };
+    let server = Server::spawn(options).unwrap();
+    std::fs::remove_file(socket(&state)).unwrap();
+    if !finishes(&server) {
+        std::mem::forget(server);
+        panic!("the idle daemon did not stop");
+    }
+}
+
+#[test]
+fn a_living_daemon_that_does_not_welcome_us_keeps_its_socket() {
+    use bcode_git_daemon::control::Outcome;
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(socket(&state).parent().unwrap()).unwrap();
+    // A daemon of another protocol.
+    let listener = std::os::unix::net::UnixListener::bind(socket(&state)).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut writer = stream.try_clone().unwrap();
+            let _ = protocol::read::<ClientMessage>(&mut BufReader::new(stream));
+            let _ = protocol::write(
+                &mut writer,
+                &ServerMessage::Refused {
+                    reason: "another protocol".into(),
+                },
+            );
+        }
+    });
+    let stopped = bcode_git_daemon::control::stop_all(state.path());
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0].0.pid, None);
+    assert!(matches!(stopped[0].1, Outcome::Failed(_)), "{stopped:?}");
+    assert!(UnixStream::connect(socket(&state)).is_ok());
+}

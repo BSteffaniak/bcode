@@ -113,6 +113,8 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    /// Shut down to wake the listener, which waits for the other end as well.
+    waker: UnixStream,
     socket: PathBuf,
     /// Inode of the socket file this daemon created, to remove only that one.
     inode: u64,
@@ -127,13 +129,13 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stop accepting: wake the listener with a connection of our own.
+    /// Stop accepting. Works without the socket file, which anybody may have removed.
     fn stop(&self, state: &mut State) {
         state.stopping = true;
         for connection in state.connections.values() {
             let _ = connection.shutdown(std::net::Shutdown::Both);
         }
-        let _ = UnixStream::connect(&self.socket);
+        let _ = self.waker.shutdown(std::net::Shutdown::Both);
         self.changed.notify_all();
     }
 }
@@ -142,13 +144,15 @@ impl Shared {
 /// the socket.
 ///
 /// # Errors
-/// * [`std::io::Error`] when the socket cannot be created.
+/// * [`std::io::Error`] when the socket cannot be created, or something may still listen on
+///   it that does not answer.
 ///
 /// # Panics
 /// * When the thread that watches for idleness cannot be started.
 pub fn serve(options: &ServeOptions) -> std::io::Result<()> {
     if let Some((listener, inode)) = bind(&options.socket)? {
-        run(listener, options, &shared(options, inode));
+        let (shared, wake) = shared(options, inode)?;
+        run(listener, &wake, options, &shared);
     }
     Ok(())
 }
@@ -170,12 +174,12 @@ impl Server {
         let (listener, inode) = bind(&options.socket)?.ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::AddrInUse, "a daemon already listens")
         })?;
-        let shared = shared(&options, inode);
+        let (shared, wake) = shared(&options, inode)?;
         let thread = {
             let shared = shared.clone();
             std::thread::Builder::new()
                 .name("bcode-git-daemon".into())
-                .spawn(move || run(listener, &options, &shared))?
+                .spawn(move || run(listener, &wake, &options, &shared))?
         };
         Ok(Self {
             shared,
@@ -223,18 +227,50 @@ impl Drop for Server {
     }
 }
 
-fn shared(options: &ServeOptions, inode: u64) -> Arc<Shared> {
-    Arc::new(Shared {
+/// What the daemon's threads share, and the end of [`Shared::waker`] the listener waits for.
+fn shared(options: &ServeOptions, inode: u64) -> std::io::Result<(Arc<Shared>, UnixStream)> {
+    let (waker, wake) = UnixStream::pair()?;
+    let shared = Arc::new(Shared {
         state: Mutex::new(State {
             idle_since: Some(options.clock.now()),
             ..State::default()
         }),
         changed: Condvar::new(),
+        waker,
         socket: options.socket.clone(),
         inode,
         linger: options.linger,
         clock: options.clock.clone(),
-    })
+    });
+    Ok((shared, wake))
+}
+
+/// The next client; `None` once `wake` was shut down, or when waiting fails.
+fn accept(listener: &UnixListener, wake: &UnixStream) -> Option<UnixStream> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    loop {
+        let mut waiting = [
+            PollFd::new(listener, PollFlags::IN),
+            PollFd::new(wake, PollFlags::IN),
+        ];
+        match poll(&mut waiting, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return None,
+        }
+        if !waiting[1].revents().is_empty() {
+            return None;
+        }
+        match listener.accept() {
+            // Some systems hand on that the listener does not block.
+            Ok((stream, _)) if stream.set_nonblocking(false).is_ok() => return Some(stream),
+            // The client left again already.
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            // Out of file descriptors, say: the client still waits, so do not spin.
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
 }
 
 /// Listen on `socket`, replacing a stale one: the listener and the socket file's inode;
@@ -244,31 +280,27 @@ fn bind(socket: &Path) -> std::io::Result<Option<(UnixListener, u64)>> {
     if UnixStream::connect(socket).is_ok() {
         return Ok(None);
     }
-    match std::fs::remove_file(socket) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    if crate::paths::stale(socket)? {
+        std::fs::remove_file(socket)?;
     }
     let listener = UnixListener::bind(socket)?;
+    listener.set_nonblocking(true)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(socket)?);
     Ok(Some((listener, inode)))
 }
 
-fn run(listener: UnixListener, options: &ServeOptions, shared: &Arc<Shared>) {
+fn run(listener: UnixListener, wake: &UnixStream, options: &ServeOptions, shared: &Arc<Shared>) {
     let keeper = {
         let shared = shared.clone();
         let options = options.clone();
         std::thread::spawn(move || keep(&shared, &options))
     };
-    for stream in listener.incoming() {
+    while let Some(stream) = accept(&listener, wake) {
         let mut state = shared.lock();
         if state.stopping {
             break;
         }
-        let Ok(stream) = stream else {
-            continue;
-        };
         let Ok(registered) = stream.try_clone() else {
             continue;
         };
