@@ -52,6 +52,8 @@ pub const INITIAL_HISTORY_EVENT_LIMIT: usize = 500;
 const WATCH_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// `HyperChad` application state shared by route and action handlers.
+///
+/// The access token given to a constructor is put into URLs unencoded, so it must be URL-safe.
 #[derive(Clone)]
 pub struct HyperChadAppState {
     browser_api: Arc<tokio::sync::Mutex<browser_api::BrowserApiState>>,
@@ -536,7 +538,7 @@ impl HyperChadAppState {
         }
     }
 
-    /// Install a bounded presentation policy exported by the native TUI adapter.
+    /// Install a presentation policy (at most 1 MiB) exported by the native TUI adapter.
     ///
     /// Without an installed policy, as in standalone hosts, browser defaults stay in effect.
     /// # Errors
@@ -687,6 +689,8 @@ impl HyperChadAppState {
     /// Clones share this policy so an actual bound listener origin can be installed before
     /// publishing its launch URL. Missing Origin remains usable by token-authenticated clients.
     /// Request Host and Forwarded headers never establish origin authority.
+    /// A request with an unlisted Origin is rejected, even the listener's own; none is listed by
+    /// default.
     ///
     /// # Errors
     ///
@@ -3181,6 +3185,8 @@ fn error_page(message: &str) -> hyperchad::template::Containers {
 }
 
 /// Build the application router for the current snapshot and session list.
+///
+/// It serves these fixed values at `/` and `/session` without checking a token or `Origin`.
 #[must_use]
 pub fn router(snapshot: SessionViewSnapshot, sessions: Vec<SessionSummary>) -> Router {
     let snapshot = Arc::new(snapshot);

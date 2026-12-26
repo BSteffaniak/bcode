@@ -97,6 +97,9 @@ pub static VIEWPORT: LazyLock<String> =
     LazyLock::new(|| "width=device-width, initial-scale=1".to_string());
 
 /// Build the guarded local browser launch URL for an HTML/Actix backend.
+///
+/// `access_token` is inserted unencoded. `initial_session_id` only sets the live event scope;
+/// it does not select the session shown at `/`.
 #[must_use]
 pub fn build_launch_url(
     address: std::net::SocketAddr,
@@ -144,6 +147,8 @@ fn with_browser_runtime(builder: AppBuilder) -> AppBuilder {
 }
 
 /// Initialize the HTML/Actix application builder with a static initial snapshot.
+///
+/// Its [`router`] checks no access token.
 #[must_use]
 pub fn init_with_snapshot(
     snapshot: SessionViewSnapshot,
@@ -197,7 +202,8 @@ pub fn build_app_with_runtime(
 }
 
 /// Apply explicit trusted cross-origin read grants before starting the server.
-/// Same-origin hosting requires no grants; application authorization is unchanged.
+/// Same-origin hosting requires no grants; application authorization is unchanged, so
+/// cross-origin callers must also be listed in [`HyperChadAppState::with_browser_origins`].
 ///
 /// # Errors
 /// Rejects malformed origins rather than granting wildcard CORS access.
