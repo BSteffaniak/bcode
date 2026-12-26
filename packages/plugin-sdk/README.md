@@ -24,7 +24,9 @@ bcode_plugin_sdk::declared_plugin!(
 `examples/hello-plugin` is a complete example. The macro emits `PLUGIN_MANIFEST` and
 `plugin_definition()`, whose identity, version and service contracts come from the manifest,
 and the library entry symbol when the packager builds the crate. The definition is inert:
-each host creates its own instances from it.
+each host creates its own instances from it. To be packaged as a dynamic library, the plugin
+crate also declares the `dynamic-backend` and `dynamic-frontend` features; see
+[dynamic plugin packaging](../../docs/dynamic-plugin-packaging.md).
 
 The manifest's `concurrency` decides how calls are admitted, for bundled and dynamic plugins
 alike.
@@ -102,6 +104,9 @@ bcode_plugin_sdk::declared_plugin!(
 );
 ```
 
+`with_frontend` and the `tui` module need this crate's `tui` feature, which is off by
+default.
+
 `BcodePluginService::cli_registration()` and `frontend_registry()` return these
 only from the `Frontend` component, under capability `bcode.product`, kind `Command`,
 interface `bcode.product-plugin/v1`. A frontend component never runs backend activation or
@@ -166,8 +171,8 @@ and painting/resource operations as well. Owner drop alone never authorizes unlo
 B4 uses `cli_descriptor`, `classify_cli`, `invoke_cli` on the same registry (or the
 selected native CLI registration). These paths do not depend on SDK TLS.
 
-The SDK implements these ports/contracts, not B2's host-side execution adapter or
-B3's embedded surface frontend proxies. Those remain explicit integration requirements;
+The SDK defines these ports/contracts. B2's host-side execution adapter is in
+`packages/plugin` and B3's embedded surface frontend proxies are in `packages/tui`;
 merely supplying an empty adapter is not rich frontend support.
 
 ## Frontend wire compatibility
@@ -220,8 +225,9 @@ meaning; version 5 peers are not accepted.
 `definition::host_session_models` owns the `product-host-session/v1` routing models and
 closed diagnostic codes. `definition::host_session` owns the same typed author
 client for static/native use. This is not another executor/ledger or ABI:
-`ProductHostSessionPort` must be bound by B4 to the actual retained session owner;
-a future native adapter uses M1's separate generic retained async host port.
+`ProductHostSessionPort` must be bound to the actual retained session owner
+(`packages/plugin` does this); the native adapter uses M1's separate generic retained
+async host port.
 Invocation-local `host_services` cannot be used as a deferred session transport.
 
 `ProductExtensionPort::product_host_session()` defaults to Unsupported;
@@ -245,10 +251,9 @@ Pending. Release requires actual joined producers/callbacks and acknowledged
 outcomes. Observer/client drop does not cancel, join, acknowledge or authorize
 unload; unresolved cleanup remains with the retained runtime owner. The approved
 exact schema does not yet name a cancel request, so no cancel operation is invented
-here. B4/M1 must finalize that separately. Session creation/injection, the generic
-retained native port and end-to-end deferred TUI integration remain unsupported
-until those owners bind the real capability. No source-stage schema test proves
-reservation/execution/cleanup behavior of that missing integration.
+here. B4/M1 must finalize that separately. `packages/plugin` creates and injects
+sessions and serves the generic retained native port. No source-stage schema test proves
+reservation/execution/cleanup behavior of end-to-end deferred TUI integration.
 
 `definition::host_session::retained` now adapts the actual generic M1 retained
 port. `ProductAuthorContext::capture(scope, &call)` opens while the invocation is
@@ -294,12 +299,11 @@ or transport Close fences new BeginJob/Start while observations, join and ack st
 available. Identity records/code ownership stay retained through unknown outcomes;
 there is no Drop close/cancel/ack/release claim.
 
-Known remaining upstream gap: ambiguous generic `begin` can retain the original
-request ID/reservation but cannot recover a lost operation handle. Proposed M1-owned
-`recover(request_id, reservation)` is an owner-local non-mutating lookup returning
-Publishing/Found/Absent/Acknowledged through a separately negotiated table tail.
-It must never dispatch or reinterpret absence as permission to replay. No such
-cross-owner API is implemented here; this path remains explicit uncertainty.
+After an ambiguous generic `begin`, the adapter looks up the original operation with
+the same transport ID, request and reservation; it never begins again or treats absence
+as permission to replay. Lookup needs the recovery-V2 port
+(`ProductAuthorContext::capture_recovery_v2` or `capture_native_v2`). If lookup is
+unsupported or finds nothing, the outcome remains explicit uncertainty.
 
 `ProductComponentExtension::invoke_scoped` supplies the exact host creation scope
 to opt-in author extensions; existing synchronous extension behavior remains the
@@ -312,9 +316,8 @@ resolver, pointer encoding, or expired-invocation fallback is installed.
 Runtime reservation authority remains B4's existing ledger, including conflicting
 IDs, producer/image pins, wakeups and cleanup after observers disappear. The new
 adapter tests use fake generic dispatch and do not prove real native callback
-lifetime/denial/parity. Parent integration must wire B3 capture plus executor timer,
-B4 routing and M3 actual activation owner; ambiguous begin without an operation ID
-remains explicit uncertainty, never a request to replay effects.
+lifetime/denial/parity. B3 capture plus executor timer has no caller outside this crate
+yet; an unrecovered ambiguous begin is never a request to replay effects.
 
 ## Boundary and migration limits
 
