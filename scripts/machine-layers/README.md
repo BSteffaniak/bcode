@@ -23,7 +23,7 @@ exclude = [".cargo/credentials*", "share/doc", "target/.rustc_info.json"]
 needs = ["rust"]
 repository = "https://github.com/BSteffaniak/bcode"
 script = "~/bcode/scripts/machine-layers/bcode.sh"
-keeps = [".local/bin/bcode"]
+keeps = [".local/bin/bcode", ".local/state/machine-base-bcode"]
 later = ["bcode/target"]                 # Cargo waits for it
 
 [plugins.config."bcode.machines".layers.bmux]
