@@ -388,6 +388,8 @@ impl BridgeClient {
 
     /// A bounded transcript page ending before `before_sequence` (the newest when `None`).
     ///
+    /// `max_items` is clamped to between 1 and [`models::MAX_VIEW_ITEMS`].
+    ///
     /// # Errors
     ///
     /// Returns the bridge's rejection or a transport error.
@@ -412,6 +414,7 @@ impl BridgeClient {
 
     /// Observe a session; snapshots arrive as [`BridgeEvent::Observation`] with the returned id.
     /// After a [`BridgeEvent::ObservationEnded`], observe again for a fresh snapshot.
+    /// `max_items` is clamped to between 1 and [`models::MAX_VIEW_ITEMS`].
     ///
     /// # Errors
     ///
@@ -435,6 +438,9 @@ impl BridgeClient {
     }
 
     /// Stop an observation.
+    ///
+    /// Stopping a running one also sends [`BridgeEvent::ObservationEnded`], with reason
+    /// `stopped`.
     ///
     /// # Errors
     ///
@@ -634,7 +640,7 @@ impl BridgeClient {
     ///
     /// # Errors
     ///
-    /// Returns a transport error.
+    /// Returns the bridge's rejection or a transport error.
     pub async fn list_agents(&self) -> Result<Vec<AgentInfo>, BridgeClientError> {
         match self.request(BridgeRequest::ListAgents).await? {
             BridgeResponse::Agents { agents } => Ok(agents),
@@ -646,7 +652,7 @@ impl BridgeClient {
     ///
     /// # Errors
     ///
-    /// Returns a transport error.
+    /// Returns the bridge's rejection or a transport error.
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>, BridgeClientError> {
         match self.request(BridgeRequest::ListModels).await? {
             BridgeResponse::Models { models } => Ok(models),
@@ -673,7 +679,8 @@ impl BridgeClient {
 
     /// Import one JSON conversation kept with the in-process SDK; returns the session and what
     /// the import could not carry over. Importing identical content again returns the same
-    /// session. `path` and `working_directory` must be absolute.
+    /// session. `path` and `working_directory` must be absolute; the latter is used only for
+    /// history without its own.
     ///
     /// # Errors
     ///
@@ -702,7 +709,8 @@ impl BridgeClient {
     /// session (bridge protocol 2).
     ///
     /// With `claim`, the intake session is claimed for this application's registered tools
-    /// first, so the intake agent can call them. The item and its triage request are saved
+    /// first, so the intake agent can call them; a failed claim, as when none are registered,
+    /// is not reported and triage goes ahead without them. The item and its triage request are saved
     /// together: when triage cannot start now and is not blocked, the daemon keeps delivering
     /// it, even after this application closes. The response's item and `triage_error` say where
     /// triage stands.
@@ -965,6 +973,9 @@ impl BridgeClient {
 
     /// Close the bridge's stdin, which ends the bridge and drops this application's tool
     /// registrations, and wait for a spawned bridge process to exit.
+    ///
+    /// Keep receiving from [`BridgeEvents`] meanwhile, or drop it: unread events can keep the
+    /// process from exiting.
     pub async fn close(&self) {
         let writer = self.shared.writer.lock().await.take();
         if let Some(mut writer) = writer {
