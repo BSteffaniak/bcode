@@ -1989,6 +1989,34 @@ fn question_snapshot_renders_multiple_checkbox_and_exclusive_custom_semantics() 
 }
 
 #[test]
+fn filesystem_search_adapter_shows_files_and_counts() {
+    let render = |metadata| {
+        let artifact = ToolArtifactView::from(ToolArtifact {
+            artifact_id: "search".to_owned(),
+            producer_plugin_id: "bcode.filesystem".to_owned(),
+            schema: "bcode.filesystem.grep".to_owned(),
+            schema_version: 1,
+            tool_call_id: Some("call-search".to_owned()),
+            title: Some("Text matches".to_owned()),
+            metadata,
+            refs: Vec::new(),
+        });
+        format!(
+            "{:?}",
+            render_tool_result(&ToolResultView::Artifact { artifact })
+        )
+    };
+    let files = render(serde_json::json!({"files": ["/tmp/found.rs"], "partial": false}));
+    assert!(files.contains("Files with matches (1)"));
+    assert!(files.contains("/tmp/found.rs"));
+    let counts = render(serde_json::json!({
+        "counts": [{"path": "/tmp/found.rs", "count": 4_321}], "total": 4_321, "partial": false
+    }));
+    assert!(counts.contains("Match counts (1)"));
+    assert!(counts.contains("4321"));
+}
+
+#[test]
 fn filesystem_query_adapters_cover_empty_structured_metadata_and_bounded_snippets() {
     let result = |schema: &str, title: &str, metadata| {
         render_tool_result(&ToolResultView::Artifact {
