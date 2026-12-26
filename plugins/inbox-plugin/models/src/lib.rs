@@ -20,7 +20,8 @@
 //! The plugin serves `inbox/v1` ([`contract`], declared in `bpdl/inbox.bpdl`) with one
 //! operation, `summary`: a [`SummaryRequest`] answered with an [`InboxSummary`] (counts by kind
 //! and the first few items in inbox order). It is meant for cheap indicators such as a status
-//! line. Errors carry one of the codes in [`error`].
+//! line. When the operation fails, the error carries one of the codes in [`error`]; a request
+//! outside the contract is refused before that, with `invalid_request`.
 //!
 //! # Compatibility
 //!
@@ -162,7 +163,10 @@ pub enum AttentionSource {
         tool_name: String,
         /// The agent profile of the request.
         agent_id: String,
-        /// Whether the permission owner can remember a decision for this request.
+        /// Whether [`AttentionAction::ApproveAndRemember`] applies.
+        ///
+        /// When `false`, the permission owner may still offer the scoped choices of
+        /// [`remember_options`](bcode_session_models::PermissionSummary::remember_options).
         can_remember: bool,
     },
     /// A pending tool exchange (a question or form).
@@ -188,7 +192,7 @@ pub enum AttentionSource {
         key: String,
         /// What the gate asks for.
         gate: GateKind,
-        /// JSON schema of the value, for [`GateKind::Input`].
+        /// JSON schema of the value, when the gate declares one, whatever its [`GateKind`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema: Option<Value>,
     },
