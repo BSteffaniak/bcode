@@ -7831,7 +7831,8 @@ pub fn set_tui_theme_selection(name: &str) -> Result<PathBuf, ConfigError> {
     })
 }
 
-/// Load the globally selected interactive TUI profile.
+/// Load the globally selected interactive TUI profile
+/// ([`bcode_tui_theme_models::NO_PROFILE`] for the explicit choice of none).
 ///
 /// # Errors
 ///
@@ -7851,23 +7852,28 @@ pub fn load_tui_profile_selection_from(path: &Path) -> Result<Option<String>, Co
 
 /// Persist (or clear, with `None`) the interactive TUI profile in user state.
 ///
+/// [`bcode_tui_theme_models::NO_PROFILE`] saves the explicit choice of no profile, which replaces
+/// a configured one; a cleared choice lets the configured profile apply again.
+///
 /// # Errors
 ///
-/// Returns an error when the name is empty or the state cannot be read or written.
+/// Returns an error when the name is blank or the state cannot be read or written.
 pub fn set_tui_profile_selection(name: Option<&str>) -> Result<PathBuf, ConfigError> {
     set_tui_profile_selection_at(&default_tui_state_path(), name)
 }
 
-/// Persist (or clear) the interactive TUI profile at a specific state path.
+/// Persist (or clear) the interactive TUI profile at a specific state path
+/// ([`set_tui_profile_selection`]).
 ///
 /// # Errors
 ///
-/// Returns an error when the name is empty or the state cannot be read or written.
+/// Returns an error when the name is blank or the state cannot be read or written.
 pub fn set_tui_profile_selection_at(
     path: &Path,
     name: Option<&str>,
 ) -> Result<PathBuf, ConfigError> {
-    if name.is_some_and(|name| name.trim().is_empty()) {
+    if name.is_some_and(|name| name != bcode_tui_theme_models::NO_PROFILE && name.trim().is_empty())
+    {
         return Err(ConfigError::Composition {
             message: "profile name must not be empty".to_owned(),
         });
@@ -14060,6 +14066,14 @@ mod presentation_rule_state_tests {
                 .len(),
             1
         );
+        set_tui_profile_selection_at(&path, Some(bcode_tui_theme_models::NO_PROFILE))
+            .expect("no profile");
+        assert_eq!(
+            load_tui_profile_selection_from(&path).expect("profile"),
+            Some(String::new()),
+            "choosing no profile is kept apart from choosing nothing"
+        );
+        assert!(set_tui_profile_selection_at(&path, Some(" ")).is_err());
         set_tui_profile_selection_at(&path, None).expect("clear profile");
         assert_eq!(
             load_tui_profile_selection_from(&path).expect("profile"),

@@ -20,6 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub use bcode_tui_theme_models::NO_PROFILE;
 use bmux_tui::capabilities::TerminalBackground;
 use serde::Deserialize;
 
@@ -157,7 +158,8 @@ impl ThemePreferences {
 pub struct SavedAppearance {
     /// Saved palette or theme id.
     pub theme: Option<String>,
-    /// Saved profile id.
+    /// Saved profile id; [`NO_PROFILE`] presents the theme without a profile, and `None` keeps
+    /// the configured one.
     pub profile: Option<String>,
 }
 
@@ -196,8 +198,8 @@ impl std::fmt::Display for AppearanceNotice {
 ///
 /// The saved palette replaces the configured one when it resolves in `catalog` with the
 /// configured overlays and `variant`; then the saved profile replaces the configured one when
-/// the catalog defines it as a profile. A saved choice that cannot apply keeps the configured
-/// value and is reported.
+/// the catalog defines it as a profile, and a saved [`NO_PROFILE`] removes the configured one. A
+/// saved choice that cannot apply keeps the configured value and is reported.
 #[must_use]
 pub fn apply_saved_appearance(
     configured: &ThemePreferences,
@@ -221,11 +223,9 @@ pub fn apply_saved_appearance(
             });
         }
     }
-    if let Some(profile) = saved
-        .profile
-        .as_deref()
-        .filter(|profile| !profile.is_empty())
-    {
+    if saved.profile.as_deref() == Some(NO_PROFILE) {
+        effective.profile = None;
+    } else if let Some(profile) = saved.profile.as_deref() {
         let known = catalog
             .definition(profile)
             .is_some_and(|definition| definition.kind() == ThemeKind::Profile);

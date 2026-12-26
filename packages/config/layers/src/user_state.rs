@@ -119,7 +119,8 @@ pub fn default_tui_state_path_with_environment(environment: &impl ConfigEnvironm
 pub struct SavedTuiAppearance {
     /// Saved palette or theme id, which replaces the configured `[tui.theme] name`.
     pub theme: Option<String>,
-    /// Saved profile id, which replaces the configured `[tui.theme] profile`.
+    /// Saved profile id, which replaces the configured `[tui.theme] profile`; an empty id is the
+    /// explicit choice of no profile.
     pub profile: Option<String>,
 }
 

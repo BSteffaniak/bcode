@@ -198,6 +198,127 @@ async fn apply_persists_only_the_changed_axis() {
 }
 
 #[tokio::test]
+async fn the_theme_default_row_replaces_a_configured_profile_after_a_restart() {
+    let mut configured = test_chat().app.tui_config().clone();
+    configured.theme.profile = Some("zen".to_owned());
+    for palette in [None, Some("bcode-light")] {
+        let mut chat = test_chat();
+        let mut loop_state = test_loop_state();
+        chat.app.apply_tui_config(configured.clone());
+        loop_state.open_appearance_picker(&mut chat, AppearanceAxis::Profile);
+        if let Some(palette) = palette {
+            choose(&mut loop_state, &mut chat, AppearanceAxis::Palette, palette);
+        }
+        let picker = loop_state.appearance_picker.as_mut().expect("picker open");
+        let outcome = picker.select_row(AppearanceAxis::Profile, 0);
+        loop_state.apply_appearance_picker_outcome(&mut chat, outcome);
+        assert_eq!(chat.app.tui_config().theme.profile, None, "previewed");
+
+        // The narrowest and an ordinary terminal both draw the picker on this row.
+        for area in [Rect::new(0, 0, 130, 44), Rect::new(0, 0, 1, 1)] {
+            let theme = super::super::render::TuiTheme::for_app(&chat.app);
+            let picker = loop_state.appearance_picker.as_ref().expect("picker open");
+            let _ = super::super::appearance_picker_render::appearance_picker_layout(
+                picker, area, &theme,
+            );
+        }
+        key(&mut loop_state, &mut chat, KeyCode::Enter);
+        let saved = if palette.is_some() {
+            loop_state
+                .pending_profile_persist
+                .take()
+                .expect("follows the palette")
+                .profile
+        } else {
+            queued_persistence(&mut chat).1.remove(0)
+        };
+        assert_eq!(
+            saved.as_deref(),
+            Some(bcode_tui_theme::appearance::NO_PROFILE)
+        );
+
+        let mut restarted = test_chat();
+        restarted.app.apply_tui_config(configured.clone());
+        assert_eq!(
+            restarted.app.tui_config().theme.profile.as_deref(),
+            Some("zen")
+        );
+        apply_saved_appearance(
+            &mut restarted,
+            Ok(None),
+            Ok(saved),
+            Ok(std::collections::BTreeMap::new()),
+        );
+        assert_eq!(restarted.app.tui_config().theme.profile, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_reset_shows_at_once_and_the_configured_profile_returns_on_reload() {
+    let mut chat = test_chat();
+    let mut loop_state = test_loop_state();
+    let mut settings = TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
+    let mut draft = DraftAutosave::new(std::path::PathBuf::from("."), String::new());
+    let mut apply = |chat: &mut ActiveChat, loop_state: &mut ChatLoopState, result| {
+        apply_effect_result_with_frontend(
+            &mut settings,
+            chat,
+            &mut draft,
+            loop_state,
+            result,
+            None,
+        );
+    };
+    let loaded =
+        |config: Result<bcode_config::BcodeConfig, String>| TuiEffectResult::ConfigLoaded {
+            config: Box::new(config),
+            theme_selection: Ok(None),
+            profile_selection: Ok(None),
+            streaming_presentation: Ok(None),
+            contrast_overrides: Ok(std::collections::BTreeMap::new()),
+        };
+    let profile = |chat: &ActiveChat| chat.app.tui_config().theme.profile.clone();
+
+    assert!(chat.app.apply_profile(Some("zen")));
+    apply(
+        &mut chat,
+        &mut loop_state,
+        TuiEffectResult::ProfileSelectionPersisted {
+            name: None,
+            result: Err("read-only".to_owned()),
+        },
+    );
+    assert_eq!(profile(&chat).as_deref(), Some("zen"), "nothing was reset");
+
+    apply(
+        &mut chat,
+        &mut loop_state,
+        TuiEffectResult::ProfileSelectionPersisted {
+            name: None,
+            result: Ok(std::path::PathBuf::from("tui.toml")),
+        },
+    );
+    assert_eq!(profile(&chat), None);
+    let (effects, _) = chat.pending_effects.drain_runtime();
+    assert!(
+        effects
+            .iter()
+            .any(|scheduled| matches!(scheduled.effect, TuiEffect::LoadConfig)),
+        "the configuration is read again"
+    );
+
+    apply(&mut chat, &mut loop_state, loaded(Err("broken".to_owned())));
+    assert_eq!(profile(&chat), None, "the reset profile stays gone");
+
+    let mut config = bcode_config::BcodeConfig::default();
+    config.tui.theme.profile = Some("zen".to_owned());
+    // Loading the plugin presentation blocks on its own runtime.
+    tokio::task::block_in_place(|| apply(&mut chat, &mut loop_state, loaded(Ok(config))));
+    assert_eq!(profile(&chat).as_deref(), Some("zen"), "the configured one");
+    drop(chat);
+}
+
+#[tokio::test]
 async fn unlisted_configured_selections_are_never_saved_unless_chosen() {
     let mut chat = test_chat();
     let mut loop_state = test_loop_state();

@@ -2418,6 +2418,7 @@ mod saved_appearance_tests {
             (Some("catppuccin-mocha"), Some("structured")),
             (Some("no-such-theme"), Some("structured")),
             (Some("catppuccin-mocha"), Some("nord")),
+            (Some("catppuccin-mocha"), Some(appearance::NO_PROFILE)),
             (None, None),
         ] {
             let chat = start_with(

@@ -26,6 +26,10 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// Profile id saved in user state for the explicit choice of no profile, so the theme's own
+/// chrome also replaces a configured profile.
+pub const NO_PROFILE: &str = "";
+
 /// Smallest accepted contrast factor.
 pub const CONTRAST_FACTOR_MIN: f64 = 0.5;
 /// Largest accepted contrast factor.
