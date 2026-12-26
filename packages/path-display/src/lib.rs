@@ -62,6 +62,9 @@ pub fn display(path: impl AsRef<Path>, working_directory: impl AsRef<Path>) -> D
 ///
 /// Relative paths remain relative and absolute paths remain absolute. Both are normalized
 /// lexically without filesystem access.
+///
+/// Unlike [`display`], a path that normalizes to nothing, such as `.`, is displayed as an empty
+/// string.
 #[must_use]
 pub fn display_without_base(path: impl AsRef<Path>) -> DisplayPath {
     DisplayPath(normalize(path.as_ref()))
@@ -112,9 +115,9 @@ pub struct PathDisplayLimits {
     pub scalar_capacity_bytes: usize,
     /// Collection slots (zero for this implementation).
     pub collection_entries: usize,
-    /// Owned path/string nodes, including the result envelope.
+    /// Owned path/string nodes, including the result envelope; [`display_bounded`] needs 6.
     pub value_nodes: usize,
-    /// Maximum owned structure depth.
+    /// Maximum owned structure depth; [`display_bounded`] needs 2.
     pub depth: usize,
 }
 
