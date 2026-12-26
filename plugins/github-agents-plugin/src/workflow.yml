@@ -28,6 +28,10 @@ jobs:
     uses: BSteffaniak/bcode/.github/workflows/agents.yml@master
     with:
       job: JOB
+      # Built once and used again until it changes. A release can be named instead, or `latest`.
+      bcode: master
+      # Shell commands that install what the job's checks need on Ubuntu, if they need anything.
+      # setup: sudo apt-get update -q && sudo apt-get install -y -q libasound2-dev
       packages: ${{ inputs.packages }}
       all: ${{ inputs.all }}
       guidance: ${{ inputs.guidance }}

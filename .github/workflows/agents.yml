@@ -38,7 +38,9 @@ on:
         type: number
         default: 4
       bcode:
-        description: Release of Bcode to use, or `source` to build the checkout, which has to be Bcode's
+        description: >-
+          Bcode to use: `latest` or the tag of a release, or a branch, tag or full commit of
+          BSteffaniak/bcode that is built, or `source` to build the checkout, which has to be Bcode's
         type: string
         default: latest
       setup:
@@ -58,28 +60,47 @@ permissions:
 
 env:
   CLAUDE_CODE_VERSION: 2.1.355
+  # A runner has little room, and nobody debugs what is built here.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   bcode:
     name: Get Bcode
     runs-on: ubuntu-24.04
     steps:
+      - name: Choose
+        id: choose
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.bcode }}
+        run: |
+          build=true
+          if [ "$VERSION" = latest ]; then
+            build=false
+          elif [ "$VERSION" != source ]; then
+            released=$(gh release view "$VERSION" --repo BSteffaniak/bcode --json assets \
+              --jq 'any(.assets[]; .name | endswith("-x86_64-unknown-linux-gnu.tar.gz"))' 2>/dev/null || true)
+            [ "$released" != true ] || build=false
+          fi
+          echo "build=$build" >>"$GITHUB_OUTPUT"
+      # This job has no files of the caller, unless the caller is Bcode itself.
       - uses: actions/checkout@v7
-        if: inputs.bcode == 'source'
+        if: steps.choose.outputs.build == 'true'
         with:
+          repository: ${{ inputs.bcode == 'source' && github.repository || 'BSteffaniak/bcode' }}
+          ref: ${{ inputs.bcode != 'source' && inputs.bcode || '' }}
           persist-credentials: false
       # What the build depends on, so that another commit alone does not cause one.
       - name: List the source
-        if: inputs.bcode == 'source'
+        if: steps.choose.outputs.build == 'true'
         run: |
           mkdir "$RUNNER_TEMP/source"
           git ls-files --stage -- Cargo.lock Cargo.toml rust-toolchain.toml .cargo packages plugins >"$RUNNER_TEMP/source/files"
       - name: Build
-        if: inputs.bcode == 'source'
+        if: steps.choose.outputs.build == 'true'
         uses: BSteffaniak/cache-artifact@master
-        env:
-          CARGO_INCREMENTAL: 0
-          CARGO_PROFILE_DEV_DEBUG: 0
         with:
           directory: ${{ runner.temp }}/source
           command: |
@@ -94,7 +115,7 @@ jobs:
           make-executable: true
           verify-command: --version
       - name: Download
-        if: inputs.bcode != 'source'
+        if: steps.choose.outputs.build != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.bcode }}

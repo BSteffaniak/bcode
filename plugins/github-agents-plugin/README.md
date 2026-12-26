@@ -39,6 +39,7 @@ jobs:
     uses: BSteffaniak/bcode/.github/workflows/agents.yml@master
     with:
       job: rustdoc
+      bcode: master
       packages: ${{ inputs.packages }}
       all: ${{ inputs.all }}
     secrets:
@@ -55,6 +56,13 @@ Allow workflows to open pull requests in the repository's settings, under Action
 `github-token` that may. Without either, the changes are on a branch and the run links to it. GitHub
 starts no other workflows for a pull request that its own token opened; with a `github-token` of
 another account or app it does.
+
+### Which Bcode it uses
+
+`bcode: master` builds Bcode from that branch; another branch, a tag or a full commit works too. The
+first run takes some minutes longer for it. Later ones of the same repository use that build again until
+Bcode's source changes. `init` writes this, because the latest release does not have this plugin yet.
+Once one has it, `latest` or the tag of a release saves the build.
 
 ## What a run does
 
@@ -79,7 +87,7 @@ packages are left for the next run.
 | `guidance` | what the agents should observe besides, for this run |
 | `model` | Claude model |
 | `runners`, `per-runner`, `at-once` | 10 runners at most, 8 packages for each, 4 agents at once |
-| `bcode` | release of Bcode to use, `latest` unless set; it has to have this plugin |
+| `bcode` | Bcode to use: `latest`, which is the default, a release, or a branch, tag or full commit |
 | `setup` | shell commands that install what the check of the whole repository needs |
 
 ## Your own jobs
