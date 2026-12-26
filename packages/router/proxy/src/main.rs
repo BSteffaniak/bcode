@@ -3,13 +3,16 @@
 //! Accepts `/v1/*` requests from clients (pi, opencode, etc.) and forwards to any
 //! LLM backend (brouter, `OpenAI`, etc.) while adding trace IDs and structured logging.
 //!
-//! It listens on all interfaces (`0.0.0.0`) without authentication. Only `GET`, `POST`, `PUT`,
+//! It has no authentication: whoever reaches its port uses the accounts of the backend. So it
+//! listens on the loopback address unless configured otherwise. Only `GET`, `POST`, `PUT`,
 //! `PATCH` and `DELETE` are forwarded; other methods get status 405.
 //!
 //! The backend gets a `Host` header with its own name. If it fails, the client gets status 502 or
 //! 504 with an OpenAI-style error body; a streamed response that already began is broken off.
 //!
 //! Configuration via environment variables:
+//! - `PROXY_HOST` - IP address to listen on (default: `127.0.0.1`; `serve` only, `--host`
+//!   overrides). One that does not parse is an error.
 //! - `PROXY_PORT` - Port to listen on (default: 8581; `serve` only, `--port` overrides)
 //! - `PROXY_BACKEND` - Backend URL to forward to (default: `http://127.0.0.1:8582`;
 //!   `serve` only, `--backend` overrides)
@@ -30,7 +33,7 @@ use clap::{Parser, Subcommand};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use http_body_util::LengthLimitError;
 use std::error::Error;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -40,6 +43,9 @@ use tokio::sync::oneshot;
 use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 use uuid::Uuid;
+
+/// Default address if not specified via `PROXY_HOST`: only this machine reaches it.
+const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// Default port if not specified via `PROXY_PORT`
 const DEFAULT_PORT: u16 = 8581;
@@ -74,6 +80,11 @@ struct Cli {
 enum ProxyCommand {
     /// Starts only the forwarding proxy.
     Serve {
+        /// IP address for the proxy to listen on, instead of `PROXY_HOST` or 127.0.0.1.
+        ///
+        /// The proxy has no authentication: whoever reaches it uses your accounts.
+        #[arg(long)]
+        host: Option<IpAddr>,
         /// Port for the proxy to listen on.
         #[arg(long, short = 'p')]
         port: Option<u16>,
@@ -94,6 +105,11 @@ enum ProxyCommand {
         /// Port for the brouter backend to listen on.
         #[arg(long, default_value_t = DEFAULT_BACKEND_PORT)]
         backend_port: u16,
+        /// IP address for the proxy to listen on.
+        ///
+        /// The proxy has no authentication: whoever reaches it uses your accounts.
+        #[arg(long, default_value_t = DEFAULT_HOST)]
+        proxy_host: IpAddr,
         /// Port for the proxy to listen on.
         #[arg(long, default_value_t = DEFAULT_PORT)]
         proxy_port: u16,
@@ -105,6 +121,7 @@ enum ProxyCommand {
 
 #[derive(Debug, Clone)]
 struct ProxyOptions {
+    host: IpAddr,
     port: u16,
     backend_url: String,
     max_request_body_bytes: Option<usize>,
@@ -112,31 +129,44 @@ struct ProxyOptions {
 }
 
 impl ProxyOptions {
-    fn from_env() -> Self {
-        let port = std::env::var("PROXY_PORT")
-            .unwrap_or_else(|_| DEFAULT_PORT.to_string())
-            .parse()
-            .unwrap_or(DEFAULT_PORT);
-        let backend_url =
-            std::env::var("PROXY_BACKEND").unwrap_or_else(|_| DEFAULT_BACKEND.to_string());
-        let max_request_body_bytes = proxy_max_request_body_bytes();
-        Self {
+    /// The options of `serve`: arguments before environment variables before defaults.
+    fn for_serve(
+        host: Option<IpAddr>,
+        port: Option<u16>,
+        backend_url: Option<String>,
+    ) -> anyhow::Result<Self> {
+        let host = match host {
+            Some(host) => host,
+            None => proxy_host()?,
+        };
+        let port = port.unwrap_or_else(|| {
+            std::env::var("PROXY_PORT")
+                .ok()
+                .and_then(|port| port.parse().ok())
+                .unwrap_or(DEFAULT_PORT)
+        });
+        let backend_url = backend_url
+            .or_else(|| std::env::var("PROXY_BACKEND").ok())
+            .unwrap_or_else(|| DEFAULT_BACKEND.to_string());
+        Ok(Self {
+            host,
             port,
             backend_url,
-            max_request_body_bytes,
+            max_request_body_bytes: proxy_max_request_body_bytes(),
             backend_timeout: proxy_backend_timeout(),
-        }
+        })
     }
+}
 
-    fn with_overrides(port: Option<u16>, backend_url: Option<String>) -> Self {
-        let mut options = Self::from_env();
-        if let Some(port) = port {
-            options.port = port;
-        }
-        if let Some(backend_url) = backend_url {
-            options.backend_url = backend_url;
-        }
-        options
+/// The address of `PROXY_HOST`. A wrong one is an error, not the default: the proxy would not be
+/// where the user expects it.
+fn proxy_host() -> anyhow::Result<IpAddr> {
+    match std::env::var("PROXY_HOST") {
+        Ok(host) => host
+            .parse()
+            .map_err(|_| anyhow::anyhow!("PROXY_HOST must be an IP address, not {host:?}")),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_HOST),
+        Err(error) => Err(anyhow::anyhow!("PROXY_HOST: {error}")),
     }
 }
 
@@ -401,22 +431,23 @@ async fn run_proxy(
     options: ProxyOptions,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let port = options.port;
+    let addr = SocketAddr::new(options.host, options.port);
     let state = ProxyState::new(options);
 
     info!(
-        port = port,
+        addr = %addr,
         backend = %state.backend_url,
         "starting brouter-proxy"
     );
 
     let app = proxy_app(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-
-    info!(addr = %addr, "brouter-proxy listening");
-
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let addr = listener.local_addr()?;
+    info!(addr = %addr, "brouter-proxy listening");
+    if !addr.ip().is_loopback() {
+        warn!(addr = %addr, "other machines may reach the proxy; whoever does uses your accounts");
+    }
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await?;
@@ -426,7 +457,7 @@ async fn run_proxy(
 async fn run_up(
     config: Option<PathBuf>,
     backend_port: u16,
-    proxy_port: u16,
+    proxy_addr: SocketAddr,
     no_build: bool,
 ) -> anyhow::Result<()> {
     // The backend would refuse it too, but only after the build.
@@ -446,7 +477,8 @@ async fn run_up(
     let backend_task = tokio::spawn(async move { backend.wait().await });
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let proxy_options = ProxyOptions {
-        port: proxy_port,
+        host: proxy_addr.ip(),
+        port: proxy_addr.port(),
         backend_url: format!("http://127.0.0.1:{backend_port}"),
         max_request_body_bytes: proxy_max_request_body_bytes(),
         backend_timeout: proxy_backend_timeout(),
@@ -454,7 +486,7 @@ async fn run_up(
 
     info!(
         backend_port = backend_port,
-        proxy_port = proxy_port,
+        proxy_addr = %proxy_addr,
         "brouter backend and proxy are starting"
     );
 
@@ -559,11 +591,16 @@ async fn main() -> anyhow::Result<()> {
     init_tracing();
     let cli = Cli::parse();
     match cli.command.unwrap_or(ProxyCommand::Serve {
+        host: None,
         port: None,
         backend: None,
     }) {
-        ProxyCommand::Serve { port, backend } => {
-            let options = ProxyOptions::with_overrides(port, backend);
+        ProxyCommand::Serve {
+            host,
+            port,
+            backend,
+        } => {
+            let options = ProxyOptions::for_serve(host, port, backend)?;
             run_proxy(options, async {
                 if let Err(error) = tokio::signal::ctrl_c().await {
                     warn!(%error, "failed to wait for shutdown signal");
@@ -574,9 +611,13 @@ async fn main() -> anyhow::Result<()> {
         ProxyCommand::Up {
             config,
             backend_port,
+            proxy_host,
             proxy_port,
             no_build,
-        } => run_up(config, backend_port, proxy_port, no_build).await,
+        } => {
+            let proxy_addr = SocketAddr::new(proxy_host, proxy_port);
+            run_up(config, backend_port, proxy_addr, no_build).await
+        }
     }
 }
 
@@ -596,6 +637,7 @@ mod tests {
 
     async fn proxy_to(backend_url: String) -> String {
         let state = ProxyState::new(ProxyOptions {
+            host: DEFAULT_HOST,
             port: 0,
             backend_url,
             max_request_body_bytes: Some(1_000),
@@ -712,6 +754,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_body_over_the_limit_is_too_large() {
         let state = ProxyState::new(ProxyOptions {
+            host: DEFAULT_HOST,
             port: 0,
             backend_url: "http://127.0.0.1:9".to_string(),
             max_request_body_bytes: Some(10),

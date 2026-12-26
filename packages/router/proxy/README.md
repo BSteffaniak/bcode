@@ -49,6 +49,7 @@ brouter-proxy serve --backend http://127.0.0.1:8582 --port 8581
 
 | Variable        | Default                 | Description               |
 | --------------- | ----------------------- | ------------------------- |
+| `PROXY_HOST`    | `127.0.0.1`             | IP address to listen on   |
 | `PROXY_PORT`    | `8581`                  | Port to listen on         |
 | `PROXY_BACKEND` | `http://127.0.0.1:8582` | Backend URL to forward to |
 | `PROXY_MAX_REQUEST_BODY_BYTES` | `67108864` | Request body limit; `0` disables it |
@@ -78,9 +79,15 @@ Response logs include `request_id`, `status`, `streaming`, and `context_headers`
 ## Configuration
 
 Running `brouter-proxy` without a command is the same as `brouter-proxy serve`.
-`up` ignores `PROXY_PORT` and `PROXY_BACKEND`; use `--proxy-port` and `--backend-port`.
+`up` ignores `PROXY_HOST`, `PROXY_PORT` and `PROXY_BACKEND`; use `--proxy-host`, `--proxy-port` and
+`--backend-port`.
 
-The proxy listens on all interfaces (`0.0.0.0`) and adds no authentication of its own.
+The proxy adds no authentication of its own: whoever reaches its port uses the accounts of the
+backend. It therefore listens on `127.0.0.1`, where only this machine reaches it. To listen
+elsewhere, for example in a container whose port is published, give an IP address: `serve --host
+0.0.0.0`, `PROXY_HOST=0.0.0.0` or `up --proxy-host 0.0.0.0`. Do that only where a firewall or the
+published port keeps others out; the proxy logs a warning.
+
 Only `/v1/*` paths are forwarded, so set the backend URL without `/v1` and the client
 base URL to `http://127.0.0.1:8581/v1`.
 

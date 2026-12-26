@@ -38,3 +38,53 @@ fn up_refuses_a_missing_config_before_it_builds() {
     let built = up(&["--config", "Cargo.toml"], "typo.toml");
     assert!(!built.contains("toml"), "{built}");
 }
+
+/// Starts `serve` on a free port and returns the address it logs.
+fn listening_address(arguments: &[&str], variable: Option<&str>) -> std::net::SocketAddr {
+    use std::io::BufRead as _;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_brouter-proxy"));
+    command
+        .env_clear()
+        .env("NO_COLOR", "1")
+        .args(["serve", "--port", "0"])
+        .args(arguments)
+        .stdout(std::process::Stdio::piped());
+    if let Some(host) = variable {
+        command.env("PROXY_HOST", host);
+    }
+    let mut proxy = command.spawn().expect("brouter-proxy should run");
+    let output = std::io::BufReader::new(proxy.stdout.take().expect("output"));
+    let address = output
+        .lines()
+        .map_while(Result::ok)
+        .find(|line| line.contains("brouter-proxy listening"))
+        .and_then(|line| line.rsplit_once("addr=")?.1.trim().parse().ok());
+    proxy.kill().expect("brouter-proxy should stop");
+    proxy.wait().expect("brouter-proxy should stop");
+    address.expect("the proxy should log its address")
+}
+
+#[test]
+fn serve_listens_on_loopback_unless_configured() {
+    for (arguments, variable, host) in [
+        (&[][..], None, "127.0.0.1"),
+        (&[], Some("0.0.0.0"), "0.0.0.0"),
+        (&["--host", "0.0.0.0"], None, "0.0.0.0"),
+        (&["--host", "127.0.0.1"], Some("0.0.0.0"), "127.0.0.1"),
+    ] {
+        let address = listening_address(arguments, variable);
+        assert_eq!(address.ip().to_string(), host, "{arguments:?} {variable:?}");
+    }
+}
+
+#[test]
+fn an_address_that_does_not_parse_is_an_error() {
+    let output = Command::new(env!("CARGO_BIN_EXE_brouter-proxy"))
+        .env_clear()
+        .env("PROXY_HOST", "localhost")
+        .output()
+        .expect("brouter-proxy should run");
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("PROXY_HOST"), "{error}");
+}
