@@ -117,6 +117,33 @@ fn checkout_never_restores_a_file() {
 }
 
 #[test]
+fn a_branch_that_shares_its_name_with_a_tag_stays_a_branch() {
+    let repo = TempRepo::init();
+    repo.commit("f", "1\n", "one");
+    repo.git(&["tag", "x"]);
+    repo.git(&["checkout", "--quiet", "-b", "x"]);
+    let tip = repo.commit("f", "2\n", "two");
+    assert_eq!(repo.head(), on("x"));
+    repo.git(&["checkout", "--quiet", "main"]);
+    let find = || {
+        let branches = repo.repo.branches().unwrap();
+        branches.into_iter().find(|branch| branch.oid == tip)
+    };
+    let branch = find().unwrap();
+    assert_eq!(branch.name, "x");
+    // As a revision, the name alone means the tag.
+    assert_eq!(repo.repo.rev_parse(&branch.revision).unwrap(), tip);
+    repo.repo.checkout(&branch.name).unwrap();
+    assert_eq!(repo.head(), on("x"));
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.repo.merge(&branch.revision, false, false).unwrap();
+    assert_eq!(repo.repo.rev_parse("HEAD").unwrap(), tip);
+    assert!(repo.repo.merged_branches().unwrap().contains("x"));
+    repo.repo.delete_branch(&branch.name, false).unwrap();
+    assert_eq!(find().unwrap().name, "main");
+}
+
+#[test]
 fn checkout_follows_a_branch_only_a_remote_has() {
     let remote = TempRepo::init();
     remote.commit("a", "1\n", "first");

@@ -622,6 +622,7 @@ mod tests {
     fn heads_are_the_upstream_branch_or_the_local_name() {
         let mut branch = Branch {
             name: "local-name".into(),
+            revision: "local-name".into(),
             oid: String::new(),
             is_head: false,
             upstream: Some("origin/feature/x".into()),

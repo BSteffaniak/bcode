@@ -541,6 +541,7 @@ mod tests {
     ) -> Branch {
         Branch {
             name: name.into(),
+            revision: name.into(),
             oid: String::new(),
             is_head: head,
             upstream: upstream.then(|| format!("origin/{name}")),

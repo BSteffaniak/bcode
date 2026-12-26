@@ -1099,7 +1099,7 @@ impl App {
                 revision: self.snapshot.submodules[index].oid.clone(),
             },
             (View::Branches, Some(Row::Branch(index))) => {
-                log_like(self.snapshot.branches[index].name.clone())
+                log_like(self.snapshot.branches[index].revision.clone())
             }
             (View::Remotes, Some(Row::Remote(index))) => {
                 let remote = &self.snapshot.remotes[index];

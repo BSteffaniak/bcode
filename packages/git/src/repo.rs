@@ -278,15 +278,18 @@ impl Repository {
     /// # Errors
     /// * [`GitError`] when git fails.
     pub fn head(&self) -> Result<HeadState, GitError> {
-        let symbolic = self.runner.run(&GitInvocation::read([
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "HEAD",
-        ]));
+        let symbolic = self
+            .runner
+            .run(&GitInvocation::read(["symbolic-ref", "--quiet", "HEAD"]));
         match symbolic {
             Ok(output) => {
-                let name = output.stdout_lossy().trim().to_owned();
+                let reference = output.stdout_lossy();
+                let reference = reference.trim();
+                // Not `--short`, which gives `heads/x` when there is a tag `x`.
+                let name = reference
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(reference)
+                    .to_owned();
                 let born = self
                     .runner
                     .run(&GitInvocation::read([
@@ -842,7 +845,7 @@ impl Repository {
             "for-each-ref",
             "--merged",
             &base,
-            "--format=%(refname:short)",
+            "--format=%(refname:lstrip=2)",
             "refs/heads",
         ]) {
             Ok(output) => output,

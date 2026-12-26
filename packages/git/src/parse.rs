@@ -166,7 +166,7 @@ pub fn parse_log(output: &str) -> Result<Vec<Commit>, GitError> {
 }
 
 /// `for-each-ref` format matching [`parse_branches`].
-pub const BRANCH_FORMAT: &str = "--format=%(HEAD)%1f%(refname:short)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:remotename)%1f%(upstream:remoteref)%1f%(upstream:track,nobracket)%1f%(committerdate:unix)%1f%(worktreepath)%1f%(contents:subject)%00";
+pub const BRANCH_FORMAT: &str = "--format=%(HEAD)%1f%(refname:lstrip=2)%1f%(refname:short)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:remotename)%1f%(upstream:remoteref)%1f%(upstream:track,nobracket)%1f%(committerdate:unix)%1f%(worktreepath)%1f%(contents:subject)%00";
 
 /// Parse branches produced with [`BRANCH_FORMAT`].
 ///
@@ -178,10 +178,11 @@ pub fn parse_branches(
 ) -> Result<Vec<Branch>, GitError> {
     records(output)
         .map(|record| {
-            let fields: Vec<&str> = record.splitn(10, FIELD).collect();
+            let fields: Vec<&str> = record.splitn(11, FIELD).collect();
             let [
                 head,
                 name,
+                revision,
                 oid,
                 upstream,
                 remote,
@@ -200,6 +201,7 @@ pub fn parse_branches(
                 .filter(|path| !same_path(path, current_worktree));
             Ok(Branch {
                 name: name.to_owned(),
+                revision: revision.to_owned(),
                 oid: oid.to_owned(),
                 is_head: head == "*",
                 upstream: (!upstream.is_empty()).then(|| upstream.to_owned()),

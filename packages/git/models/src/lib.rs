@@ -537,8 +537,11 @@ impl Commit {
 /// A local branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Branch {
-    /// Short name.
+    /// Name below `refs/heads/`, for operations on branches. As a revision it can mean a tag of
+    /// the same name; use [`Self::revision`] there.
     pub name: String,
+    /// Shortest revision that means this branch: its name, or `heads/<name>` next to a tag.
+    pub revision: String,
     /// Tip commit.
     pub oid: String,
     /// Whether this branch is checked out in the current worktree.

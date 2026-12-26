@@ -653,6 +653,7 @@ mod tests {
     fn snapshot() -> Snapshot {
         let branch = |name: &str, upstream: Option<(&str, &str)>| Branch {
             name: name.into(),
+            revision: name.into(),
             oid: String::new(),
             is_head: name == "main",
             upstream: upstream.map(|(remote, name)| format!("{remote}/{name}")),

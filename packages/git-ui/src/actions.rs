@@ -615,7 +615,7 @@ impl App {
                 Update::redraw().maybe(command)
             }),
             Action::BranchCopyName => self
-                .selected_ref()
+                .selected_name()
                 .map_or_else(Update::none, |name| self.run_ops(vec![Op::Copy(name)])),
 
             // ----- remotes -----
@@ -1301,9 +1301,18 @@ impl App {
         Update::redraw()
     }
 
-    fn selected_ref(&self) -> Option<String> {
+    /// The name of the selected branch, else [`Self::selected_ref`].
+    fn selected_name(&self) -> Option<String> {
         match self.selected(self.current_view())? {
             Row::Branch(index) => Some(self.snapshot.branches[index].name.clone()),
+            _ => self.selected_ref(),
+        }
+    }
+
+    /// The selected row as a revision.
+    fn selected_ref(&self) -> Option<String> {
+        match self.selected(self.current_view())? {
+            Row::Branch(index) => Some(self.snapshot.branches[index].revision.clone()),
             Row::RemoteBranch(index) => Some(self.snapshot.remote_branches[index].full_name()),
             Row::Tag(index) => Some(self.snapshot.tags[index].name.clone()),
             Row::Commit(index) => Some(self.snapshot.commits[index].oid.clone()),
@@ -1980,7 +1989,7 @@ impl App {
                 }
             }
             _ => {
-                if let Some(name) = self.selected_ref() {
+                if let Some(name) = self.selected_name() {
                     items.push(MenuItem::new(
                         'n',
                         format!("Name: {name}"),
