@@ -184,6 +184,9 @@ git_ref = "refs/heads/main"
 subject = "repo:owner/repository:ref:refs/heads/main"
 ```
 
+The [example gateway configuration](../../deploy/auth-broker/broker.toml.example) also shows the
+model and auth profiles this needs.
+
 Launch using the selected executable/config/state root:
 
 ```text
@@ -315,5 +318,4 @@ algorithm rejection before key fetch, lease capacity/expiry/JWT shortening, host
 cursor gaps and terminal page draining. Direct host integration tests load the real bundled fake
 provider and exercise normalized tool continuation, cancel/finish acknowledgement, invocation loss,
 expiry, shutdown and failed-start reservation retention. These offline tests do not establish real
-provider or GitHub deployment acceptance. Coordinator owns formatting/build/test runs and integrated
-provider/HTTP verification.
+provider or GitHub deployment acceptance.
