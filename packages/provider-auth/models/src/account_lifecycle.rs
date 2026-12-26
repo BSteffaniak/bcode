@@ -12,6 +12,7 @@ pub enum AccountLifecycleAction {
     /// Delete owned local credentials, retaining profiles and membership.
     Logout,
     /// Also forget owned runtime metadata and operational state, never configuration.
+    /// [`Only`](crate::AccountRoute::Only) routes to the account remain.
     Remove,
 }
 

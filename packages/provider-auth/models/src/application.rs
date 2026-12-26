@@ -112,7 +112,7 @@ pub enum AccountLifecycleCredentials {
 /// Host-retained, caller-bound reviewed plan. Execution never accepts a rewritten preview.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AccountLifecyclePlan {
-    /// Opaque single-use daemon plan identity.
+    /// Opaque single-use daemon plan identity; the plan expires after five minutes.
     pub plan_id: String,
     /// Shared operation's secret-free local effects.
     pub local: crate::account_lifecycle::AccountLifecyclePreview,

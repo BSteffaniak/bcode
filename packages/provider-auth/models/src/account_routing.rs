@@ -23,7 +23,8 @@ pub enum AccountRoute {
     Prefer {
         /// First account to attempt.
         account: AccountId,
-        /// Explicit alternatives; empty means no fallback.
+        /// Explicit alternatives; empty means no fallback. At most 32, with no repeats of each
+        /// other or `account`.
         alternatives: Vec<AccountId>,
     },
 }
@@ -78,7 +79,8 @@ pub struct SetAccountPauseRequest {
 pub struct RenameAccountRequest {
     /// Account to change.
     pub account: AccountId,
-    /// Friendly label; `None` restores the configured profile name.
+    /// Friendly label; `None` restores the configured profile name. A label must be non-blank,
+    /// at most 128 bytes, and free of control characters.
     pub label: Option<String>,
 }
 

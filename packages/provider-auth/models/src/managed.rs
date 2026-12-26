@@ -24,6 +24,9 @@ pub use bpdl::managed_auth::{
 
 impl AuthNamespace {
     /// Validate bounds, without resolving paths or inferring namespace equivalence.
+    ///
+    /// Both fields must be non-empty without control characters; `plugin_id` is limited to 256
+    /// bytes and `credential_namespace` to 4096.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         bounded(&self.plugin_id, 256) && bounded(&self.credential_namespace, 4096)
@@ -55,6 +58,10 @@ impl SensitiveAuthInteraction {
     }
 
     /// Validate payload bounds before presentation. URLs are not opened automatically.
+    ///
+    /// A browser URL must start with `https://`, `http://localhost:` or `http://127.0.0.1:`.
+    /// Values must be non-empty without control characters, and at most 256 bytes for the
+    /// request ID, 8192 for the URL and 1024 for the user code.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         bounded(self.request_id(), 256)
@@ -85,8 +92,8 @@ impl Drop for SensitiveAuthInteraction {
 impl AuthSensitiveInput {
     /// Create bounded secret input; invalid input is cleared on drop.
     /// # Errors
-    /// Returns [`InvalidSensitiveInput`] for empty or oversized identifiers or values, or those
-    /// containing control characters.
+    /// Returns [`InvalidSensitiveInput`] for an empty identifier or value, an identifier over
+    /// 256 bytes, a value over 16384 bytes, or control characters in either.
     pub fn new(request_id: String, value: String) -> Result<Self, InvalidSensitiveInput> {
         let input = Self { request_id, value };
         if !input.is_valid() {
