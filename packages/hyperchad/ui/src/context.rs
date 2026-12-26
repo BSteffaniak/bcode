@@ -30,6 +30,15 @@ pub enum PresentationAction {
     ResolveInteraction,
 }
 
+/// Position of a history window: next to one source event, on its older or newer side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryPosition {
+    /// Whether the window ends before the anchor rather than beginning after it.
+    pub older: bool,
+    /// Sequence of the source event next to the window.
+    pub anchor_sequence: u64,
+}
+
 /// Supplies opaque application destinations for portable presentation components.
 ///
 /// Components select destinations by semantic operation and treat them as opaque strings. A
@@ -51,6 +60,23 @@ pub trait PresentationContext {
         artifact_id: &str,
         reference_key: &str,
     ) -> Option<String>;
+
+    /// Resolve the request with which an open page keeps its session watched and catches up.
+    ///
+    /// Renderers whose host sees its viewers leave return `None`.
+    fn liveness_target(&self, _session_id: SessionId, _seen_revision: u64) -> Option<String> {
+        None
+    }
+
+    /// Resolve the request that refreshes the history window that a page shows.
+    fn history_refresh_target(
+        &self,
+        _session_id: SessionId,
+        _position: HistoryPosition,
+        _seen_revision: u64,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// Unguarded canonical application routes for static rendering and renderer-neutral tests.

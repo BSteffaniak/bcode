@@ -1,13 +1,15 @@
 //! HTML/Actix presentation routing context.
 
 use crate::RenderSubscriptionScope;
-use bcode_hyperchad_ui::context::{PresentationAction, PresentationContext};
+use bcode_hyperchad_ui::context::{HistoryPosition, PresentationAction, PresentationContext};
 use bcode_session_models::SessionId;
 
 /// Selected-backend capability context for guarded browser routes and event scopes.
 #[derive(Clone)]
 pub struct HtmlActixPresentationContext {
     access_token: std::sync::Arc<str>,
+    /// Whether the page names an event scope, and so receives updates as they happen.
+    streaming: bool,
 }
 
 impl std::fmt::Debug for HtmlActixPresentationContext {
@@ -15,6 +17,7 @@ impl std::fmt::Debug for HtmlActixPresentationContext {
         formatter
             .debug_struct("HtmlActixPresentationContext")
             .field("access_token", &"[REDACTED]")
+            .field("streaming", &self.streaming)
             .finish()
     }
 }
@@ -22,7 +25,17 @@ impl std::fmt::Debug for HtmlActixPresentationContext {
 impl HtmlActixPresentationContext {
     #[must_use]
     pub const fn new(access_token: std::sync::Arc<str>) -> Self {
-        Self { access_token }
+        Self {
+            access_token,
+            streaming: true,
+        }
+    }
+
+    /// Render for a page whose URL names no event scope, which has to ask for updates.
+    #[must_use]
+    pub const fn with_streaming(mut self, streaming: bool) -> Self {
+        self.streaming = streaming;
+        self
     }
 
     /// Construct the opaque renderer scope for one session.
@@ -81,5 +94,25 @@ impl PresentationContext for HtmlActixPresentationContext {
             .append_pair("reference_key", reference_key)
             .finish();
         Some(format!("/artifacts/{session_id}?{query}"))
+    }
+
+    fn liveness_target(&self, session_id: SessionId, seen_revision: u64) -> Option<String> {
+        Some(format!(
+            "/live/session/{session_id}?token={}&seen={seen_revision}&streaming={}",
+            self.access_token, self.streaming
+        ))
+    }
+
+    fn history_refresh_target(
+        &self,
+        session_id: SessionId,
+        position: HistoryPosition,
+        seen_revision: u64,
+    ) -> Option<String> {
+        let direction = if position.older { "older" } else { "newer" };
+        Some(format!(
+            "/live/history/{session_id}?token={}&direction={direction}&anchor_sequence={}&seen={seen_revision}",
+            self.access_token, position.anchor_sequence
+        ))
     }
 }

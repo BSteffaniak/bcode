@@ -1,7 +1,7 @@
 //! Top-level Bcode `HyperChad` application shell.
 
 use super::theme::{color, radius, space, surface, typeface};
-use crate::context::PresentationContext;
+use crate::context::{HistoryPosition, PresentationContext};
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_session_models::SessionSummary;
 use bcode_session_view_models::SessionViewSnapshot;
@@ -18,9 +18,13 @@ use super::components::{
     status_notice,
 };
 use super::composer::composer;
+pub use super::composer::composer_identity;
 use super::interactions::interaction_request;
 use super::navigation::session_navigation;
 use super::permissions::permission_request;
+use super::regions::{
+    ACTION_NOTICE_ID, PageRegion, history_refresh, liveness_region, transcript_region,
+};
 use super::transcript::transcript_section;
 
 const fn connection_notice(
@@ -90,40 +94,168 @@ pub fn home(
     context: &impl PresentationContext,
 ) -> Containers {
     let application = home_content(snapshot, sessions, context);
+    // Only a page that a host rendered for this session asks for more (`liveness_target`).
+    let liveness = snapshot.session_id.map_or_else(Vec::new, |session_id| {
+        liveness_region(session_id, 0, 1, context)
+    });
     let shell = container! {
         div #bcode-web-shell padding=(if_responsive("narrow").then::<i32>(space::MD).or_else(space::XL)) background=(surface::APP) color=(color::TEXT) font-family=(typeface::UI) {
-            (application)
+            (Moved::new(application))
+            (Moved::new(liveness))
         }
     };
     debug_assert_eq!(shell.len(), 1);
     shell
 }
 
-/// Render the stable, targeted application fragment used by live browser updates.
+/// Render the application content of a page: every live region, and the composer.
 ///
-/// Its forms target `#bcode-web-shell`, an element that this fragment lacks and [`home`] adds.
+/// Live updates replace single regions of it (see [`live_regions`]).
 #[must_use]
 pub fn home_content(
     snapshot: &SessionViewSnapshot,
     sessions: &[SessionSummary],
     context: &impl PresentationContext,
 ) -> Containers {
-    let title = snapshot
-        .title
-        .as_deref()
-        .or_else(|| {
-            snapshot
-                .session_summary
-                .as_ref()
-                .and_then(SessionSummary::title)
-        })
-        .unwrap_or("No session attached");
-    let (status, status_detail, status_tone) = connection_notice(&snapshot.connection_status);
-    let catalog_status = catalog_notice(&snapshot.catalog_status);
-    let unrepresented_invocations = unrepresented_active_invocations(snapshot);
-    let unrepresented_work = unrepresented_runtime_work(snapshot);
+    let session_id = snapshot.session_id;
+    application_content(
+        container! {
+            (Moved::new(lifecycle_region(snapshot)))
+            (Moved::new(application_header(snapshot)))
+        },
+        container! {
+            (Moved::new(notices_region(snapshot)))
+            (Moved::new(action_notice(None)))
+        },
+        navigation(snapshot, sessions, context),
+        container! {
+            (Moved::new(overview_region(snapshot, context)))
+            (Moved::new(transcript_live_region(snapshot, context)))
+            (Moved::new(requests_region(snapshot, context)))
+            (Moved::new(PageRegion::ResumeConfirmation.wrap(session_id, Vec::new())))
+            (Moved::new(composer_region(snapshot, context)))
+        },
+    )
+}
 
-    let header = container! {
+/// Render the regions that a live update of a session replaces.
+///
+/// Every container has an identity. None holds the composer, whose text belongs to its user.
+#[must_use]
+pub fn live_regions(
+    snapshot: &SessionViewSnapshot,
+    sessions: &[SessionSummary],
+    context: &impl PresentationContext,
+) -> Containers {
+    let mut regions = lifecycle_region(snapshot);
+    regions.extend(status_regions(snapshot));
+    regions.extend(navigation(snapshot, sessions, context));
+    regions.extend(overview_region(snapshot, context));
+    regions.extend(transcript_live_region(snapshot, context));
+    regions.extend(requests_region(snapshot, context));
+    regions
+}
+
+/// Render the regions that show the state of the connection.
+#[must_use]
+pub fn status_regions(snapshot: &SessionViewSnapshot) -> Containers {
+    let mut regions = application_header(snapshot);
+    regions.extend(notices_region(snapshot));
+    regions
+}
+
+/// Render the outcome of an action that failed, or its empty region.
+#[must_use]
+pub fn action_notice(message: Option<&str>) -> Containers {
+    container! {
+        div id=(ACTION_NOTICE_ID) {
+            @if let Some(message) = message {
+                (status_notice("Action failed", Some(message), StatusTone::Error))
+            }
+        }
+    }
+}
+
+/// Render the composer with the draft of `snapshot`.
+#[must_use]
+pub fn composer_region(
+    snapshot: &SessionViewSnapshot,
+    context: &impl PresentationContext,
+) -> Containers {
+    PageRegion::Composer.wrap(
+        snapshot.session_id,
+        composer_panel(&composer(snapshot, context)),
+    )
+}
+
+/// Render the transcript of `snapshot`, as the window at `position` when it is not the newest.
+///
+/// Only the page that asked for a window shows it. The page itself asks to refresh it, naming the
+/// revision of the session that it was rendered at.
+#[must_use]
+pub fn history_window(
+    snapshot: &SessionViewSnapshot,
+    position: HistoryPosition,
+    seen_revision: u64,
+    delay_seconds: u32,
+    context: &impl PresentationContext,
+) -> Containers {
+    let mut transcript = transcript_section(snapshot, context);
+    if let Some(session_id) = snapshot.session_id
+        && snapshot.transcript.has_newer_history
+    {
+        transcript.extend(history_refresh(
+            session_id,
+            position,
+            seen_revision,
+            delay_seconds,
+            context,
+        ));
+    }
+    transcript_region(snapshot).wrap(snapshot.session_id, transcript)
+}
+
+fn transcript_live_region(
+    snapshot: &SessionViewSnapshot,
+    context: &impl PresentationContext,
+) -> Containers {
+    transcript_region(snapshot).wrap(snapshot.session_id, transcript_section(snapshot, context))
+}
+
+fn navigation(
+    snapshot: &SessionViewSnapshot,
+    sessions: &[SessionSummary],
+    context: &impl PresentationContext,
+) -> Containers {
+    session_navigation(
+        sessions,
+        snapshot.session_id,
+        &snapshot.catalog_status,
+        context,
+    )
+}
+
+fn lifecycle_region(snapshot: &SessionViewSnapshot) -> Containers {
+    let lifecycle = &snapshot.execution_lifecycle;
+    PageRegion::Lifecycle.wrap(
+        snapshot.session_id,
+        container! {
+            @if lifecycle.session_id.is_some() {
+                section {
+                    h3 { (lifecycle.summary()) }
+                    details {
+                        summary { "Native tasks and automatic continuations" }
+                        div white-space="preserve-wrap" { (lifecycle.details()) }
+                    }
+                }
+            }
+        },
+    )
+}
+
+fn application_header(snapshot: &SessionViewSnapshot) -> Containers {
+    let (status, _, status_tone) = connection_notice(&snapshot.connection_status);
+    container! {
         header #application-header direction=(if_responsive("narrow").then::<LayoutDirection>(LayoutDirection::Column).or_else(LayoutDirection::Row)) justify-content=space-between align-items=(if_responsive("narrow").then::<AlignItems>(AlignItems::Start).or_else(AlignItems::Center)) gap=((space::MD)) margin-bottom=((space::XL)) {
             div {
                 h1 color=(color::SUCCESS) font-size=(typeface::TITLE) margin-bottom=((space::XS)) { "bcode web" }
@@ -131,8 +263,13 @@ pub fn home_content(
             }
             (status_badge(status, status_tone))
         }
-    };
-    let notices = container! {
+    }
+}
+
+fn notices_region(snapshot: &SessionViewSnapshot) -> Containers {
+    let (status, status_detail, status_tone) = connection_notice(&snapshot.connection_status);
+    let catalog_status = catalog_notice(&snapshot.catalog_status);
+    let content = container! {
         @if status_detail.is_some() {
             (status_notice(status, status_detail, status_tone))
         }
@@ -155,7 +292,26 @@ pub fn home_content(
             ))
         }
     };
-    let body = container! {
+    PageRegion::Notices.wrap(snapshot.session_id, content)
+}
+
+fn overview_region(
+    snapshot: &SessionViewSnapshot,
+    context: &impl PresentationContext,
+) -> Containers {
+    let title = snapshot
+        .title
+        .as_deref()
+        .or_else(|| {
+            snapshot
+                .session_summary
+                .as_ref()
+                .and_then(SessionSummary::title)
+        })
+        .unwrap_or("No session attached");
+    let unrepresented_invocations = unrepresented_active_invocations(snapshot);
+    let unrepresented_work = unrepresented_runtime_work(snapshot);
+    let panels = container! {
         section background=(surface::PANEL) border=((1, surface::BORDER)) border-radius=((radius::PANEL)) padding=((space::LG)) margin-bottom=((space::S18)) {
             div justify-content=space-between gap=((space::MD)) align-items=start {
                 div {
@@ -179,7 +335,15 @@ pub fn home_content(
         @if !unrepresented_work.is_empty() { (runtime_work_section(&unrepresented_work)) }
         (runtime_state_section(snapshot))
         (queue_recovery_panel(snapshot, context))
-        (Moved::new(transcript_section(snapshot, context)))
+    };
+    PageRegion::Overview.wrap(snapshot.session_id, panels)
+}
+
+fn requests_region(
+    snapshot: &SessionViewSnapshot,
+    context: &impl PresentationContext,
+) -> Containers {
+    let panels = container! {
         @if !snapshot.interactions.is_empty() {
             (section_panel("interactions", &container! {
                 @for interaction in &snapshot.interactions {
@@ -194,19 +358,8 @@ pub fn home_content(
                 }
             }, true))
         }
-        (composer_panel(&composer(snapshot, context)))
     };
-    application_content(
-        header,
-        notices,
-        session_navigation(
-            sessions,
-            snapshot.session_id,
-            &snapshot.catalog_status,
-            context,
-        ),
-        body,
-    )
+    PageRegion::Requests.wrap(snapshot.session_id, panels)
 }
 
 fn queue_recovery_panel(

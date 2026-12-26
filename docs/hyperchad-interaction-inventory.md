@@ -12,16 +12,17 @@ Canonical `hx-*` and `fx-*` declarations are both valid HyperChad APIs. Choose t
 
 | Workflow | HyperChad declaration | Host handling | Authoritative effect/update | Classification |
 | --- | --- | --- | --- | --- |
-| Initial application load | `Router::with_route("/")` | Authorize request, load bounded session state | Render a complete `Containers` tree | Route/render |
+| Initial application load | `Router::with_route("/")` | Authorize request, load bounded session state | Navigate to the latest session, or render a page to start one | Navigation/route |
 | Select session | Canonical HyperChad `anchor href` navigation | `RoutePath::LiteralPrefix("/session/")` | Attach/hydrate selected session and render | Navigation/route |
-| Older/newer history | `form` with `hx-post`, `hx-target`, `hx-swap` | Parse `HistoryWindowForm` and load a source-anchored projection window | Render authoritative snapshot | Form/route/render |
-| Update composer draft | `textarea` with `hx-post` and `hx-trigger="change"` | Parse `UpdateDraftForm` | `SessionViewAction::UpdateDraft`, then render authoritative state | Control change/form/route |
-| Submit message | `form` with `hx-post`, `hx-target`, `hx-swap` | Parse `PromptForm` | `SessionViewAction::SubmitMessage`, then daemon event/render | Form/route/domain action |
+| Older/newer history | `form` with `hx-post`, `hx-target`, `hx-swap` | Parse `HistoryWindowForm` and load a source-anchored projection window | Replace the transcript of that page; the page itself asks to refresh the window | Form/route/render |
+| Update composer draft | `textarea` with `hx-post` and `hx-trigger="change"` | Parse `UpdateDraftForm` | `SessionViewAction::UpdateDraft`, then render the notice, never the composer | Control change/form/route |
+| Submit message | `form` with `hx-post`, `hx-target`, `hx-swap` | Parse `PromptForm` | `SessionViewAction::SubmitMessage`, then an empty composer; a failure leaves the composer alone | Form/route/domain action |
 | Cancel turn | `form` with `hx-post`, `hx-target`, `hx-swap` | Parse `CancelTurnForm` | `SessionViewAction::CancelTurn`, then render | Form/route/domain action |
 | Resolve one permission | `form` with `hx-post`, `hx-target`, `hx-swap` | Parse `PermissionForm` | `SessionViewAction::ResolvePermission`, then render | Form/route/domain action |
 | Resolve permission batch | `form` with `hx-post`, `hx-target`, `hx-swap` | Parse `PermissionBatchForm` | Resolve the authoritative pending batch, then render | Form/route/domain action |
 | Interactive tool input | `form` controls with `hx-post`, `hx-target`, `hx-swap` | Parse `InteractionForm`, map to `InteractionInput` | Local plugin controller plus daemon interaction resolution, then render | Form/route/interaction action |
-| Live daemon updates | None in presentation | Session watcher applies events and reconnect/resync rules | Generic `Renderer::render_scoped` with a complete HyperChad view | Authoritative renderer update |
+| Live daemon updates | None in presentation | Session watcher applies events and reconnect/resync rules | Generic `Renderer::render_scoped` with the page regions that show the session | Authoritative renderer update |
+| Page still open | Element with `hx-get` and `hx-trigger="load delay:Ns"` | Keep the session watched for a lease, answer with what the page has not seen | Render the changed regions and the next request | Route/render |
 | Local disclosure | Native HyperChad `details`/`summary` elements | No Bcode host effect | Renderer-owned disclosure state | Declarative presentation |
 | Responsive layout | HyperChad container style/layout attributes | No Bcode host effect | Selected renderer lays out the view | Declarative presentation |
 
@@ -32,7 +33,8 @@ Canonical `hx-*` and `fx-*` declarations are both valid HyperChad APIs. Choose t
 - Current local disclosures use semantic `details` rather than Bcode-authored event code.
 - No current Bcode workflow requires replacing canonical `hx-*` declarations with `fx-*` solely for portability.
 - `fx-*` should be introduced when a named application action or declarative local effect is clearer than a route/form operation, not as a blanket migration.
-- Full scoped snapshots remain the correctness baseline. HyperChad fragments should be introduced only after stable component identities and measurements exist.
+- Full scoped snapshots remain the correctness baseline. Each update renders one snapshot as `PageRegion` fragments, whose identities name the session. The composer is never part of an update: only its user and a successful send change it.
+- Nothing about a single viewer is kept in the host. A page carries its history position and the revision it has seen in its own requests.
 
 ## Demonstrated Framework Question
 
