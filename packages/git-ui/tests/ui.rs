@@ -637,8 +637,9 @@ fn resolves_a_merge_conflict_and_continues() {
     harness.keys(&["enter", "shift+m", "m"]);
     let screen = harness.screen(140, 40);
     assert!(screen.contains("MERGING"), "{screen}");
-    // Take theirs for the conflicted file, then continue from the merge menu.
-    harness.keys(&["2", "ctrl+t", "m", "c"]);
+    // Close the popup with git's message, take theirs for the conflicted file, then continue
+    // from the merge menu.
+    harness.keys(&["escape", "2", "ctrl+t", "m", "c"]);
     assert_eq!(
         std::fs::read_to_string(harness.path().join("f")).unwrap(),
         "feature\n"
