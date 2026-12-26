@@ -51,9 +51,8 @@ impl Default for Config {
 ///
 /// # Errors
 /// Rejects invalid composer requests, local grammar mismatches, queries over
-/// 1024 bytes, unknown scopes or actions, queries starting with a `.` component
-/// (such as `./src`) and attempts to navigate outside the workspace. No
-/// workspace root is accepted.
+/// 1024 bytes, unknown scopes or actions and attempts to navigate outside the
+/// workspace. No workspace root is accepted.
 pub fn prepare(
     request: &ComposerSearchRequest,
     config: &Config,
