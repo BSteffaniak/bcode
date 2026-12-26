@@ -489,6 +489,7 @@ impl SessionSearch for TantivySessionSearchPlugin {
     /// page: `NewestFirst` by descending sequence, the others by session, then sequence.
     ///
     /// `Terms` text is parsed as Tantivy query syntax, where words are alternatives by default.
+    /// `Prefix` currently finds only whole words, not longer words that start with the text.
     /// `Regex` has to match a whole indexed word, which is lowercase. The `inspection_categories`
     /// filter and `deadline_ms` do not restrict the search. The `roles` filter matches only a
     /// record whose `role` attribute is spelled like `User`.
