@@ -390,8 +390,7 @@ fn prepare_simple(
     )
 }
 
-/// The tools offered under the declared instances plus the agents registered through Setup, as
-/// the host's views see them.
+/// The tools offered under the declared instances plus the agents registered through Setup.
 pub fn list(context: &NativeServiceContext) -> ToolList {
     let config = crate::configuration::with_local_instances(context);
     ToolList::with_runtime_stable_discovery(definitions(&config), |_| {
