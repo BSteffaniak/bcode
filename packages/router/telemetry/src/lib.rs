@@ -27,6 +27,8 @@ pub enum TelemetryError {
 }
 
 /// Telemetry store used by the local service.
+///
+/// Clones share the same underlying storage.
 #[derive(Debug, Clone)]
 pub struct TelemetryStore {
     backend: TelemetryBackend,
@@ -48,6 +50,10 @@ impl TelemetryStore {
     }
 
     /// Creates a `SQLite` telemetry store using `switchy_database`.
+    ///
+    /// An existing database at `path` is reused. Missing tables are created,
+    /// and an attempt is made to add newer columns to an older `usage_events`
+    /// table; failures to add them are ignored.
     ///
     /// # Errors
     ///
@@ -144,7 +150,8 @@ impl TelemetryStore {
     /// # Errors
     ///
     /// Returns an error when the backing telemetry database cannot persist the
-    /// event.
+    /// event. This includes a `SQLite` store that already holds the same
+    /// `event_id`; the in-memory store accepts duplicates.
     pub async fn record_routing_event(&self, event: &RoutingEvent) -> Result<(), TelemetryError> {
         match &self.backend {
             TelemetryBackend::Memory(memory) => {
