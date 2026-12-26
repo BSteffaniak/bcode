@@ -498,6 +498,9 @@ fn initialize_tui_with_presentation(
     } else {
         chat.app.set_status("New draft".to_owned());
     }
+    // Last, because opening a session replaces the app that holds the message. If the open fails,
+    // the root model shows it again.
+    settings.announce_binding_issues(&mut chat);
     InitializedTui {
         client,
         settings,
@@ -1186,6 +1189,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
         ));
         session_flow::complete_switch_session(&mut chat, session_id, Ok((attached, task)));
         chat.app.set_managed_execution(session_id);
+        settings.announce_binding_issues(&mut chat);
         // Input held for this conversation (also across restarts) shows as queued rows.
         chat.start_effect(TuiEffect::LoadManagedQueue);
         // Agent selection maps a read-only agent to the native plan mode, which needs the
@@ -2206,6 +2210,98 @@ mod saved_appearance_tests {
             &mut chat,
         );
         chat
+    }
+
+    /// A start that opens `session_id` with a key bound to the unknown action `app.exti`.
+    fn start_with_mistyped_binding(
+        session_id: bcode_session_models::SessionId,
+    ) -> super::InitializedTui {
+        let mut config = bcode_config::BcodeConfig::default();
+        config
+            .tui
+            .keybindings
+            .chat
+            .insert("ctrl+q".into(), "app.exti".into());
+        super::initialize_tui_with_presentation(
+            bmux_tui::geometry::Rect::new(0, 0, 80, 24),
+            Some(session_id),
+            &[],
+            super::super::TuiLaunchOptions::default(),
+            super::PreparedPresentation {
+                config: Ok(config),
+                streaming_override: Ok(None),
+                presentation: Ok(std::sync::Arc::new(
+                    super::super::plugin_tui::tests::presentation_with_registry(
+                        bcode_plugin_sdk::tui::PluginTuiRegistry::default(),
+                    )
+                    .0,
+                )),
+                structure_rules: Ok(Vec::new()),
+                appearance: SavedAppearance {
+                    sidebar: None,
+                    theme: Ok(None),
+                    profile: Ok(None),
+                    contrast: Ok(std::collections::BTreeMap::new()),
+                },
+            },
+        )
+    }
+
+    fn binding_notices(chat: &session_flow::ActiveChat) -> Vec<String> {
+        chat.app
+            .ephemeral_notices()
+            .map(|notice| notice.text().to_owned())
+            .filter(|text| text.contains("\"app.exti\""))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn startup_names_a_mistyped_key_binding_once() {
+        let mut started = start_with_mistyped_binding(bcode_session_models::SessionId::new());
+        // The same configuration again, as a reload applies it.
+        started.settings.announce_binding_issues(&mut started.chat);
+        let notices = binding_notices(&started.chat);
+        drop(started);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("did you mean \"app.exit\"?"));
+    }
+
+    #[tokio::test]
+    async fn the_message_about_key_bindings_survives_a_failed_or_replaced_open() {
+        use bmux_tui_runtime::{Program as _, RuntimeEvent};
+        for replaced in [false, true] {
+            let first = bcode_session_models::SessionId::new();
+            let mut model = super::build_root_model(start_with_mistyped_binding(first), None);
+            let mut opening = first;
+            if replaced {
+                opening = bcode_session_models::SessionId::new();
+                session_flow::start_switch_session(
+                    &mut model.chat,
+                    opening,
+                    session_flow::initial_transcript_window_request(bmux_tui::geometry::Rect::new(
+                        0, 0, 80, 24,
+                    )),
+                );
+            }
+            session_flow::complete_switch_session(
+                &mut model.chat,
+                opening,
+                Err(super::TuiError::SessionUnavailable {
+                    session_id: opening,
+                    reason: "gone".to_owned(),
+                }),
+            );
+            for _ in 0..2 {
+                model
+                    .update(RuntimeEvent::Terminal(bmux_tui::event::Event::Tick))
+                    .unwrap();
+            }
+            let notices = binding_notices(&model.chat);
+            let status = model.chat.app.status().to_owned();
+            drop(model);
+            assert!(status.contains("session open failed"), "{status}");
+            assert_eq!(notices.len(), 1, "replaced: {replaced}, {notices:?}");
+        }
     }
 
     #[tokio::test]

@@ -4157,7 +4157,7 @@ pub struct TuiKeyBindingConfig {
     #[serde(default)]
     pub skill_picker: BTreeMap<String, String>,
     /// Contributor-defined scopes, each containing key-to-action overrides.
-    /// Empty action IDs disable a binding. Unknown action IDs remain pending until registration.
+    /// Empty action IDs disable a binding. The TUI reports unknown action IDs when it starts.
     #[serde(default)]
     pub scopes: BTreeMap<String, BTreeMap<String, String>>,
     /// Legacy `[tui.keybindings]` action-to-keys entries, accepted but currently not applied.
@@ -4188,7 +4188,8 @@ impl TuiKeyBindingConfig {
     }
 
     /// Combine scopes while normalizing action aliases through the action owner's resolver.
-    /// Empty action IDs remain explicit unbinds; unknown identities should be returned unchanged.
+    /// Empty action IDs, `none` and `unbind` become explicit unbinds (empty); unknown identities
+    /// should be returned unchanged.
     #[must_use]
     pub fn scoped_overrides_with(
         &self,
@@ -4208,7 +4209,9 @@ impl TuiKeyBindingConfig {
         }
         for bindings in scopes.values_mut() {
             for action in bindings.values_mut() {
-                if !action.is_empty() {
+                if matches!(action.as_str(), "" | "none" | "unbind") {
+                    action.clear();
+                } else {
                     *action = canonicalize(action);
                 }
             }

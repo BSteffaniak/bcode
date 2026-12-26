@@ -29,6 +29,18 @@ Run these from the slash prompt or command palette. They take no arguments:
 * `/vox-cancel` discards the current operation.
 * `/vox-status` reports an error if the runtime has failed.
 
+In the chat, keys can run the same commands. None has a default key; bind them in
+`bcode.toml` by command ID (`vox.start`, `vox.stop`, `vox.toggle`, `vox.cancel`,
+`vox.status`):
+
+```toml
+[tui.keybindings.chat]
+"ctrl+r" = "vox.toggle"
+"ctrl+x" = "vox.cancel"
+```
+
+While you type into a running command, it receives these keys instead.
+
 The first start or toggle begins loading the runtime and can report
 `Vox is busy`; run it again once loading has finished. If loading fails, or you
 cancel during it, restart the TUI before trying again. Recording also ends at
@@ -44,8 +56,7 @@ composer and is not submitted.
   command IDs `vox.start`, `vox.stop`, `vox.toggle`, `vox.cancel`, `vox.status`
   through `register_frontend_command`; all share one lazy runtime handle.
 * Generic keymap declarations use the same IDs in the existing `chat` scope.
-  All defaults are deliberately unbound. The TUI does not currently dispatch
-  these actions from the keyboard, so binding a key to one has no effect.
+  All defaults are deliberately unbound; see [Usage](#usage) for binding a key.
 * Invoke `PluginFrontendCommand::invoke()` only from explicit local user actions.
   Initialization reserves local ownership and starts model/adapters on the Vox
   worker on the first Start/Toggle; recognition and capture stay on that worker.

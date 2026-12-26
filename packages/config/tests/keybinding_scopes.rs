@@ -35,3 +35,17 @@ fn contributor_scopes_and_compatibility_sections_share_one_override_map() {
     assert_eq!(scopes["viewer"]["y"], "plugin.unknown");
     assert_eq!(config.scoped_overrides()["chat"]["ctrl+x"], "legacy.exit");
 }
+
+#[test]
+fn every_word_for_no_action_unbinds_a_key() {
+    let config = TuiKeyBindingConfig {
+        chat: ["", "none", "unbind"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, word)| (format!("f{index}"), word.to_owned()))
+            .collect(),
+        ..TuiKeyBindingConfig::default()
+    };
+    let scopes = config.scoped_overrides_with(|id| panic!("{id:?} is no action"));
+    assert!(scopes["chat"].values().all(String::is_empty));
+}

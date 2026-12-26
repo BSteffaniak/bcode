@@ -1186,6 +1186,37 @@ impl PluginTuiPresentation {
         Ok(registry.actions().cloned().collect())
     }
 
+    /// The enabled plugin that declares keymap action `id` in `scope`.
+    #[must_use]
+    pub fn keymap_action_owner(&self, scope: &str, id: &str) -> Option<String> {
+        let declares = |action: &bcode_plugin_sdk::tui::keymap::KeymapAction| {
+            action.scope == scope && action.id == id
+        };
+        self.frontend_plugin_ids()
+            .into_iter()
+            .find(|plugin| {
+                self.backend.has_plugin(plugin)
+                    && self.registry(plugin).is_some_and(|contributor| {
+                        contributor.keymap_actions().iter().any(declares)
+                    })
+            })
+            .or_else(|| {
+                let mut after: Option<(String, String, String)> = None;
+                loop {
+                    let page = self.backend.keymap_actions_page(
+                        after.as_ref().map(|(owner, scope, id)| {
+                            (owner.as_str(), scope.as_str(), id.as_str())
+                        }),
+                        100,
+                    );
+                    if let Some(owned) = page.actions.iter().find(|owned| declares(&owned.action)) {
+                        return Some(owned.plugin_id.clone());
+                    }
+                    after = Some(page.next?);
+                }
+            })
+    }
+
     /// Send local input to a targeted visual; never to its running invocation.
     pub fn content_event(&self, identity: &str, event: &bmux_tui::event::Event) -> bool {
         let Some((plugin, identity)) = identity.split_once(':') else {
@@ -2532,7 +2563,7 @@ pub(crate) async fn open_plugin_tui_surface_from(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use bcode_plugin_sdk::tui::{PluginTuiAction, PluginTuiHost};
     use bcode_plugin_sdk::tui_visual::contract as visual;
@@ -2841,6 +2872,25 @@ library = "libdynamic_visual_test.dylib"
             &[],
         )
         .expect("fixture definition")
+    }
+
+    /// A presentation of one enabled plugin whose frontend is `registry`, and the plugin's ID.
+    ///
+    /// # Panics
+    /// Panics if the fixture plugin cannot be loaded.
+    #[must_use]
+    pub fn presentation_with_registry(
+        registry: PluginTuiRegistry,
+    ) -> (PluginTuiPresentation, String) {
+        let host = shared_dynamic_visual_test_host();
+        let plugin_id = host.loaded_plugins()[0].manifest().id.clone();
+        let presentation = PluginTuiPresentation::with_runtime_config_and_registries(
+            host.into(),
+            bcode_config::TuiVisualAdapterConfig::default(),
+            BTreeMap::from([(plugin_id.clone(), Arc::new(registry))]),
+        )
+        .unwrap();
+        (presentation, plugin_id)
     }
 
     fn shared_dynamic_visual_test_host() -> PluginHost {

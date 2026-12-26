@@ -2276,6 +2276,12 @@ impl BcodeRuntimeModel {
     // fallback dispatcher; focused-input composition lives outside this handler.
     #[allow(clippy::let_and_return, clippy::too_many_lines)]
     fn handle_basic_terminal_event(&mut self, event: Event) -> super::invalidation::UiInvalidation {
+        if let Event::Key(stroke) = event
+            && let Some(scope) = self.capturing_scope()
+            && self.run_contributed_key(scope, stroke)
+        {
+            return super::invalidation::UiInvalidation::Structural;
+        }
         if self.loop_state.foreground() == Some(super::foreground::Foreground::ChildFollowUp) {
             self.handle_child_follow_up(&event);
             return super::invalidation::UiInvalidation::Structural;
@@ -2819,6 +2825,12 @@ impl BcodeRuntimeModel {
                     return damage;
                 }
                 if !self.loop_state.modal_foreground()
+                    && self.focused_visual.is_some()
+                    && self.run_contributed_key("visual", stroke)
+                {
+                    return super::invalidation::UiInvalidation::Structural;
+                }
+                if !self.loop_state.modal_foreground()
                     && let Some(identity) = &self.focused_visual
                 {
                     if self.settings.keymap().action("visual", stroke) == Some("tui.control.cancel")
@@ -2921,6 +2933,9 @@ impl BcodeRuntimeModel {
                     return super::invalidation::UiInvalidation::Structural;
                 }
                 if self.loop_state.has_slash_palette() {
+                    if self.run_contributed_key("slash_palette", stroke) {
+                        return super::invalidation::UiInvalidation::Structural;
+                    }
                     match self.loop_state.handle_slash_palette_key(
                         &mut self.chat,
                         stroke,
@@ -2939,8 +2954,19 @@ impl BcodeRuntimeModel {
                 if self.loop_state.modal_foreground() {
                     return super::invalidation::UiInvalidation::None;
                 }
+                if self.transcript_focus_active()
+                    && !self.transcript_host.page_focused()
+                    && self
+                        .run_contributed_key(super::transcript_v2_host::focus::FOCUS_SCOPE, stroke)
+                {
+                    return super::invalidation::UiInvalidation::Structural;
+                }
                 if let Some(damage) = self.route_transcript_input(&Event::Key(stroke)) {
                     return damage;
+                }
+                // Focused content declined the key, so it belongs to the chat.
+                if self.run_contributed_key(super::keymap::BmuxScope::Chat.id(), stroke) {
+                    return super::invalidation::UiInvalidation::Structural;
                 }
                 if self
                     .settings
@@ -3565,6 +3591,44 @@ impl BcodeRuntimeModel {
             },
             session: bcode_command::CommandSessionRequirement::Optional,
         });
+    }
+
+    /// The scope of a dialog or the monitor, which keeps every key from the chat behind it.
+    fn capturing_scope(&self) -> Option<&'static str> {
+        if self.loop_state.modal_foreground() {
+            self.loop_state.modal_scope()
+        } else {
+            (self.chat.app.child_panel_focused() && !self.chat.app.monitor_searching())
+                .then_some("monitor")
+        }
+    }
+
+    /// Run the plugin command that a key is bound to in `scope`, exactly as the command palette
+    /// does: a plugin's keymap action in a host scope has the ID of its command. Returns whether
+    /// the key was one. Ask only once narrower scopes and focused content declined the key.
+    fn run_contributed_key(&mut self, scope: &str, stroke: bmux_keyboard::KeyStroke) -> bool {
+        let Some(action) = self.settings.keymap().contributed_action(scope, stroke) else {
+            return false;
+        };
+        let Some(plugin_id) = self
+            .chat
+            .app
+            .plugin_presentation()
+            .and_then(|presentation| presentation.keymap_action_owner(scope, action))
+        else {
+            return false;
+        };
+        let command_id = action.to_owned();
+        self.chat.app.composer_submit.dismiss();
+        self.chat.app.clear_pending_key_activation();
+        self.apply_root_command_action(super::chat_loop::CommandDispatchRequest {
+            action: bcode_command::CommandAction::Plugin {
+                plugin_id,
+                command_id,
+            },
+            session: bcode_command::CommandSessionRequirement::Optional,
+        });
+        true
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4685,6 +4749,16 @@ impl BcodeRuntimeModel {
     /// focus to the composer before shell routing, so the composer receives it.
     fn release_transcript_focus_for(&mut self, event: &Event) {
         if self.loop_state.modal_foreground() {
+            return;
+        }
+        // A plugin's key of this scope acts here and keeps the focus.
+        if let Event::Key(stroke) = event
+            && self
+                .settings
+                .keymap()
+                .contributed_action(super::transcript_v2_host::focus::FOCUS_SCOPE, *stroke)
+                .is_some()
+        {
             return;
         }
         let _released = self
@@ -5928,6 +6002,11 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             );
         }
         self.invalidation = self.invalidation.merge(damage);
+        if self.settings.settle_binding_issues(&mut self.chat) {
+            self.invalidation = self
+                .invalidation
+                .merge(super::invalidation::UiInvalidation::Structural);
+        }
         let transcript_invalidation = self.flush_transcript();
         self.invalidation = self.invalidation.merge(transcript_invalidation);
         let route_invalidation = self.synchronize_screen();
@@ -7261,8 +7340,20 @@ mod tests {
     /// A root model showing one running `shell.run` request whose terminal has shown `output`,
     /// through the bundled shell plugin.
     fn shell_terminal_model(output: &str) -> super::BcodeRuntimeModel {
-        let session_id = bcode_session_models::SessionId::new();
-        let mut model = root_test_model_with_history(session_id, &[]);
+        shell_terminal_model_with(
+            root_test_model_with_history(bcode_session_models::SessionId::new(), &[]),
+            output,
+            bcode_shell_plugin::shell_tui_registry(),
+        )
+    }
+
+    /// [`shell_terminal_model`] on `model`, with `registry` as the shell plugin's frontend.
+    fn shell_terminal_model_with(
+        mut model: super::BcodeRuntimeModel,
+        output: &str,
+        registry: bcode_plugin_sdk::tui::PluginTuiRegistry,
+    ) -> super::BcodeRuntimeModel {
+        let session_id = model.chat.attached_session_id().expect("attached session");
         let bundled = [bcode_plugin::StaticBundledPlugin::from_definition(
             include_str!("../../../plugins/shell-plugin/bcode-plugin.toml"),
             bcode_shell_plugin::plugin_definition,
@@ -7272,9 +7363,22 @@ mod tests {
             &bcode_plugin::PluginSelection::all_enabled(),
         )
         .unwrap();
-        model.chat.app.set_plugin_host(std::sync::Arc::new(
-            crate::plugin_tui::fixture::load_static(&selected).unwrap(),
-        ));
+        let presentation =
+            super::super::plugin_tui::PluginTuiPresentation::with_runtime_config_and_registries(
+                crate::plugin_tui::fixture::load_static(&selected)
+                    .unwrap()
+                    .into(),
+                bcode_config::TuiVisualAdapterConfig::default(),
+                BTreeMap::from([("bcode.shell".to_owned(), std::sync::Arc::new(registry))]),
+            )
+            .unwrap();
+        model
+            .settings
+            .integrate_keymap_contributors(presentation.keymap_actions());
+        model
+            .chat
+            .app
+            .set_plugin_presentation(std::sync::Arc::new(presentation));
         model
             .chat
             .app
@@ -7420,6 +7524,79 @@ mod tests {
         key(&mut model, "escape");
         assert_eq!(model.focused_visual, None, "Escape releases the command");
         drop(model);
+    }
+
+    /// Keys that chat gives to a plugin reach a command that is being typed into, as they do for
+    /// the host's own chat keys, and run the plugin's command once nothing focused takes them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_is_typed_into_keeps_keys_bound_to_a_plugin_action() {
+        use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use bmux_tui::geometry::{Point, Rect};
+        use bmux_tui_runtime::{Presenter, Program, RuntimeEvent, TimerId};
+        let mut config = bcode_config::TuiConfig::default();
+        for key in ["ctrl+r", "ctrl+x"] {
+            config
+                .keybindings
+                .chat
+                .insert(key.into(), "talk.toggle".into());
+        }
+        let mut registry = bcode_shell_plugin::shell_tui_registry();
+        let command = register_dictation(&mut registry, &["chat"]);
+        let mut model = {
+            let mut model = root_test_model_with_tui_config(&config);
+            *model.chat = root_test_chat_with_history(bcode_session_models::SessionId::new(), &[]);
+            shell_terminal_model_with(model, "name? ", registry)
+        };
+        let mut daemon = super::super::chat_loop::typed_input_tests::typed_input_daemon(2);
+        model.loop_state = Box::new(super::super::chat_loop::ChatLoopState::new(
+            &daemon.client,
+            &daemon.client,
+            false,
+        ));
+        let mut bytes = Vec::new();
+        let mut terminal = bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 60, 40));
+        for _ in 0..2 {
+            Program::update(
+                &mut model,
+                RuntimeEvent::Timer(TimerId::new("bcode.transcript_v2")),
+            )
+            .unwrap();
+            model.presentation_damage = bmux_tui::damage::Damage::Full;
+            let report = super::bcode_runtime_presenter(&mut terminal)
+                .present(&mut model)
+                .unwrap();
+            let _ = model.presentation_committed(report);
+        }
+        let target = model
+            .committed_visual_targets
+            .iter()
+            .find(|(_, identity)| identity.contains(":terminal:"))
+            .expect("visible shell terminal target")
+            .0;
+        Program::update(
+            &mut model,
+            RuntimeEvent::Terminal(Event::Mouse(MouseEvent::new(
+                MouseEventKind::Down(MouseButton::Right),
+                Point::new(target.x, target.y),
+            ))),
+        )
+        .unwrap();
+        for key in ["i", "ctrl+r", "ctrl+x"] {
+            press(&mut model, key);
+        }
+        assert_eq!(command.runs(), 0, "the running command is typed into");
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(10), &mut daemon.received)
+                .await
+                .expect("typed input arrives")
+                .expect("daemon task");
+        assert_eq!(received, ["\u{12}", "\u{18}"]);
+        for key in ["ctrl+]", "ctrl+r"] {
+            press(&mut model, key);
+        }
+        drop(model);
+        assert_eq!(command.runs(), 1);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -12819,6 +12996,178 @@ X"
             owner: None,
             settlement: None,
         }
+    }
+
+    /// Counts its runs and hands out one text for each, as dictation does.
+    #[derive(Default)]
+    struct DictationCommand {
+        runs: std::sync::atomic::AtomicUsize,
+        text: std::sync::Mutex<Option<String>>,
+    }
+
+    impl DictationCommand {
+        fn runs(&self) -> usize {
+            self.runs.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl bcode_plugin_sdk::tui::PluginFrontendCommand for DictationCommand {
+        fn invoke(&self) -> Result<(), String> {
+            let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            *self.text.lock().unwrap() = Some(format!("spoken {run}"));
+            Ok(())
+        }
+        fn drain_text(&self) -> Result<Option<String>, String> {
+            Ok(self.text.lock().unwrap().take())
+        }
+    }
+
+    /// Declare `talk.toggle`, without a default key, in each of `scopes`.
+    fn register_dictation(
+        registry: &mut bcode_plugin_sdk::tui::PluginTuiRegistry,
+        scopes: &[&str],
+    ) -> std::sync::Arc<DictationCommand> {
+        let command = std::sync::Arc::new(DictationCommand::default());
+        registry.register_frontend_command(
+            "talk.toggle",
+            std::sync::Arc::<DictationCommand>::clone(&command),
+        );
+        for scope in scopes {
+            registry.register_keymap_action(bcode_plugin_sdk::tui::keymap::KeymapAction {
+                id: "talk.toggle".into(),
+                scope: (*scope).into(),
+                description: "Talk: toggle".into(),
+                defaults: Vec::new(),
+            });
+        }
+        command
+    }
+
+    /// A chat with a plugin that declares `talk.toggle` in each scope that runs plugin commands;
+    /// the user binds it to `ctrl+r` in `scopes`.
+    fn dictation_model(
+        scopes: &[&str],
+    ) -> (super::BcodeRuntimeModel, std::sync::Arc<DictationCommand>) {
+        let mut registry = bcode_plugin_sdk::tui::PluginTuiRegistry::default();
+        let command =
+            register_dictation(&mut registry, &super::super::keymap::PLUGIN_COMMAND_SCOPES);
+        let mut config = bcode_config::TuiConfig::default();
+        for scope in scopes {
+            config.keybindings.scopes.insert(
+                (*scope).into(),
+                BTreeMap::from([("ctrl+r".into(), "talk.toggle".into())]),
+            );
+        }
+        let (presentation, _) =
+            super::super::plugin_tui::tests::presentation_with_registry(registry);
+        let mut model = root_test_model_with_tui_config(&config);
+        model
+            .settings
+            .integrate_keymap_contributors(presentation.keymap_actions());
+        assert_eq!(model.settings.keymap().binding_issues(), [""; 0]);
+        *model.chat = root_test_chat_with_history(bcode_session_models::SessionId::new(), &[]);
+        model
+            .chat
+            .app
+            .set_plugin_presentation(std::sync::Arc::new(presentation));
+        (model, command)
+    }
+
+    fn press(model: &mut super::BcodeRuntimeModel, key: &str) {
+        use bmux_tui_runtime::Program as _;
+        model
+            .update(bmux_tui_runtime::RuntimeEvent::Terminal(
+                bmux_tui::event::Event::Key(bmux_keyboard::parse_key_stroke(key).unwrap()),
+            ))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_key_bound_to_a_plugin_action_runs_its_command_in_its_scope() {
+        for scope in [
+            "chat",
+            "command_palette",
+            "monitor",
+            "permission",
+            "session_picker",
+            "skill_picker",
+            "slash_palette",
+            "transcript_focus",
+        ] {
+            let (mut model, command) = dictation_model(&[scope]);
+            match scope {
+                "command_palette" => model.loop_state.open_command_palette(&mut model.chat),
+                "monitor" => {
+                    model.chat.app.toggle_child_panel();
+                    assert!(model.chat.app.child_panel_focused());
+                }
+                "slash_palette" => {
+                    press(&mut model, "/");
+                    assert!(model.loop_state.has_slash_palette());
+                }
+                "transcript_focus" => {
+                    *model.transcript_host =
+                        super::super::transcript_v2_host::test_fixtures::attached_to(
+                            model.chat.attached_session_id().unwrap(),
+                            3,
+                            std::time::Instant::now(),
+                        );
+                    press(&mut model, "alt+u");
+                    assert!(model.transcript_focus_active());
+                }
+                "permission" => {
+                    model.loop_state.permission_dialog =
+                        Some(super::super::permission_dialog::PermissionDialogState::new(
+                            sample_batch_permission(),
+                        ));
+                }
+                "session_picker" => model.loop_state.open_session_picker(&mut model.chat),
+                "skill_picker" => model.loop_state.open_skill_picker_for_test(),
+                _ => {}
+            }
+            press(&mut model, "ctrl+r");
+            assert_eq!(command.runs(), 1, "{scope}");
+            press(&mut model, "ctrl+r");
+            assert_eq!(command.runs(), 2, "{scope} keeps the focus");
+            press(&mut model, "ctrl+t");
+            assert_eq!(command.runs(), 2, "{scope}: another key");
+        }
+    }
+
+    #[tokio::test]
+    async fn dictated_text_reaches_the_composer_and_help_shows_the_key() {
+        let (mut model, command) = dictation_model(&["chat"]);
+        press(&mut model, "h");
+        press(&mut model, "ctrl+r");
+        model.handle_basic_terminal_event(bmux_tui::event::Event::Tick);
+        let text = model.chat.app.composer().text().to_owned();
+        let help = model.settings.keymap().help_markdown();
+        drop(model);
+        assert_eq!(command.runs(), 1);
+        assert_eq!(text, "hspoken 1");
+        assert!(
+            help.contains("* **chat** — Talk: toggle: ctrl+r (`talk.toggle`)"),
+            "{help}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plugin_key_of_the_chat_does_not_act_behind_a_dialog_or_in_a_managed_conversation() {
+        let (mut model, command) = dictation_model(&["chat"]);
+        model.loop_state.open_command_palette(&mut model.chat);
+        press(&mut model, "ctrl+r");
+        assert_eq!(command.runs(), 0);
+
+        let (mut model, command) = dictation_model(&["chat"]);
+        model
+            .chat
+            .app
+            .set_managed_execution(bcode_session_models::SessionId::new());
+        press(&mut model, "ctrl+r");
+        let status = model.chat.app.status().to_owned();
+        drop(model);
+        assert_eq!(command.runs(), 0);
+        assert!(status.contains("disabled in this managed conversation"));
     }
 
     #[tokio::test]

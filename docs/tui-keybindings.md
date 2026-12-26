@@ -28,9 +28,30 @@ not a process-wide singleton or a prerequisite for non-terminal operation.
 Binding an action replaces all its default keys within that scope. An empty action
 ID unbinds a key. Configuration for unregistered actions is retained for subsequent
 registration but cannot dispatch; `unresolved_actions()` exposes these references.
-Malformed strokes and conflicting registrations return errors rather than silently
-falling back. The TUI help command lists registered actions and their effective
+In the registry, malformed strokes and conflicting registrations return errors rather
+than silently falling back. The TUI leaves out the configured bindings that cannot work
+and [names them when it starts](#bindings-without-effect). Its help command lists registered actions and their effective
 bindings, including unbound actions.
+
+A plugin surface handles the actions of its own scopes. An action that a plugin declares in
+one of these scopes of the host runs the plugin's command with the same ID, as the command
+palette does:
+
+* `chat`, `transcript_focus`, `monitor`, `slash_palette`, and `visual` for a focused tool display;
+* `permission`, `session_picker`, `session_rename`, `session_delete`, `session_search`,
+  `skill_picker`, `model_switcher`, `auth_pool_picker`, `appearance_picker`, `command_palette`,
+  `timeline`, `thinking_dialog`, `streaming_configurator`, `child_follow_up`,
+  `working_directory` and `worktree_create`, while that dialog is open.
+
+A narrower scope and focused content come first: a chat key goes to a running command that you
+type into, and not to the plugin. Other scopes of the host, such as those of the setup, run no
+plugin commands. For example, the [Vox plugin](../plugins/vox-plugin/README.md) declares its
+dictation commands in `chat` without default keys:
+
+```toml
+[tui.keybindings.chat]
+"ctrl+r" = "vox.toggle"
+```
 
 Generic terminal controls receive BMUX adapter events only after a registered
 semantic action resolves; unresolved keys never fall back to component defaults.
@@ -62,6 +83,23 @@ appears in effective action discovery.
 
 Bcode's terminal keybindings are scoped and configurable in `bcode.toml`. Each table maps a key to an action ID. Set a key to `""`, `"none"`, or `"unbind"` to remove its default binding.
 
+### Bindings without effect
+
+When the TUI starts, one message in the transcript names each configured binding that
+cannot work. The TUI leaves such a binding out, so default keys and typed text stay as they are
+without it. A binding cannot work if:
+
+* its action is unknown, in which case the message suggests the nearest name in that scope;
+  the actions of a disabled plugin are unknown too;
+* its action belongs to another scope, or is a plugin's in a host scope that runs no plugin
+  commands;
+* its key is malformed, or repeats or shadows another configured key of the scope;
+* it is a key sequence in a scope of the host, whose screens take single keys;
+* it uses the former `"app.exit" = ["ctrl+q"]` form.
+
+Other programs, such as `bcode git`, read their own scopes from the same configuration, so an
+unknown scope is only named if it looks like a mistake.
+
 Key names use `modifier+key`, with `ctrl`, `alt`, and `shift` modifiers. Examples include `ctrl+d`, `alt+left`, `pageUp`, `escape`, and `enter`.
 
 ## Composer submission button
@@ -91,7 +129,7 @@ Common defaults:
 | `Esc` | Interrupt active work |
 | `Ctrl+D` | Exit |
 | `Ctrl+C` | Clear |
-| `Ctrl+F` | Open search/command flow |
+| `Ctrl+P` | Open the command palette |
 | `Page Up` / `Page Down` | Scroll the transcript |
 | `Home` / `End` | Move to the start/end of the composer input |
 | `Ctrl+Home` / `Ctrl+End` | Load the session start / latest content directly |
@@ -147,7 +185,7 @@ Example overrides:
 "shift+enter" = "tui.input.newLine"
 "escape" = "app.interrupt"
 "ctrl+d" = "app.exit"
-"ctrl+f" = "app.search"
+"ctrl+p" = "app.command_palette"
 "ctrl+i" = "tui.interaction.focusActive"
 "pageUp" = "transcript.pageUp"
 "pageDown" = "transcript.pageDown"
@@ -173,8 +211,6 @@ Permission prompts are modal: permission actions apply only while the dialog is 
 [tui.keybindings.permission]
 "y" = "app.permission.approve"
 "n" = "app.permission.deny"
-"a" = "app.permission.alwaysAllow"
-"d" = "app.permission.alwaysDeny"
 "left" = "tui.select.previous"
 "right" = "tui.select.next"
 "enter" = "tui.select.confirm"
@@ -249,7 +285,7 @@ While editing the filter, `Enter` returns to the list rather than opening a sess
 
 ## Command palette and slash commands
 
-`Ctrl+F` opens the command palette in the normal chat scope. Type to filter and press `Enter` to run a command. Plugins can contribute commands and complete TUI surfaces to the same palette.
+`Ctrl+P` opens the command palette in the normal chat scope. Type to filter and press `Enter` to run a command. Plugins can contribute commands and complete TUI surfaces to the same palette.
 
 `/monitor` opens or refocuses the [quick switcher](#conversation-workspace).
 Global session search (`tui.session.search`) has no default shortcut;

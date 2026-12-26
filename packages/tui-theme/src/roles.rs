@@ -1319,7 +1319,9 @@ pub fn suggestion(key: &str) -> Option<&'static str> {
         .map(|(_, key)| key)
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
+/// Number of inserted, removed or replaced characters between two names.
+#[must_use]
+pub fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut previous: Vec<usize> = (0..=b.len()).collect();
     for (i, left) in a.chars().enumerate() {

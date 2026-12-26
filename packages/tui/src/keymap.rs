@@ -1,10 +1,38 @@
 //! TUI keymap adapter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use bcode_config::TuiConfig;
 use bmux_keyboard::{KeyStroke, parse_key_stroke};
+
+mod issues;
+
+/// Scopes of the host in which a key can run a plugin's command. A plugin action that is declared
+/// in another host scope is never run and is reported when it is bound.
+pub const PLUGIN_COMMAND_SCOPES: [&str; 21] = [
+    "appearance_picker",
+    "auth_pool_picker",
+    "chat",
+    "child_follow_up",
+    "command_palette",
+    "model_switcher",
+    "monitor",
+    "permission",
+    "session_delete",
+    "session_picker",
+    "session_rename",
+    "session_search",
+    "skill_picker",
+    "slash_palette",
+    "streaming_configurator",
+    "thinking_dialog",
+    "timeline",
+    "transcript_focus",
+    "visual",
+    "working_directory",
+    "worktree_create",
+];
 
 /// Key handling scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -421,6 +449,43 @@ fn register_tool_disclosure_actions(
         })?;
     }
     Ok(())
+}
+
+/// The configured overrides by scope, with action aliases and former scopes resolved.
+fn configured_overrides(config: &TuiConfig) -> issues::Overrides {
+    fold_legacy_picker_scopes(config.keybindings.scoped_overrides_with(|id| {
+        BmuxAction::from_id(id).map_or_else(|| id.to_owned(), |action| action.id().into())
+    }))
+}
+
+/// How the keys of the host's own actions trigger: as their defaults say, but at once if the
+/// action has a configured key.
+fn activations(
+    overrides: &issues::Overrides,
+) -> BTreeMap<(BmuxScope, BmuxAction), BmuxKeyActivation> {
+    let mut activations = BTreeMap::new();
+    for (scope, bindings) in default_bindings() {
+        for binding in bindings {
+            activations.insert((scope, binding.action), binding.activation);
+        }
+    }
+    for scope in [
+        BmuxScope::Chat,
+        BmuxScope::Permission,
+        BmuxScope::SessionPicker,
+        BmuxScope::SkillPicker,
+    ] {
+        for id in overrides
+            .get(scope.id())
+            .into_iter()
+            .flat_map(BTreeMap::values)
+        {
+            if let Some(action) = BmuxAction::from_id(id) {
+                activations.insert((scope, action), BmuxKeyActivation::Immediate);
+            }
+        }
+    }
+    activations
 }
 
 fn control_defaults<'a>(scope: &str, id: &str, defaults: Vec<&'a str>) -> Option<Vec<&'a str>> {
@@ -1088,6 +1153,15 @@ fn register_onboarding_actions(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BmuxKeyMap {
     error: Option<String>,
+    /// What the user configured, without the bindings in `rejected`. `None` for a registry
+    /// that was adapted as it is.
+    configured: Option<std::sync::Arc<issues::Overrides>>,
+    /// Lines for configured bindings that the registry refuses.
+    rejected: std::sync::Arc<Vec<String>>,
+    /// Lines for configured bindings that were left out because nothing here can act on them.
+    unusable: std::sync::Arc<Vec<String>>,
+    /// `(scope, action ID)` of the host's own actions; every other one is a contributor's.
+    host_actions: std::sync::Arc<BTreeSet<(String, String)>>,
     /// Shared so per-frame and per-event consumers hold the registry without copying it.
     registry: std::sync::Arc<bcode_plugin_sdk::tui::keymap::KeymapRegistry>,
     activations: BTreeMap<(BmuxScope, BmuxAction), BmuxKeyActivation>,
@@ -1096,44 +1170,62 @@ pub struct BmuxKeyMap {
 impl BmuxKeyMap {
     /// Adapt an already effective registry for host rendering.
     #[must_use]
-    pub const fn from_registry(
+    pub fn from_registry(
         registry: std::sync::Arc<bcode_plugin_sdk::tui::keymap::KeymapRegistry>,
     ) -> Self {
         Self {
             registry,
             error: None,
+            configured: None,
+            rejected: std::sync::Arc::default(),
+            unusable: std::sync::Arc::default(),
+            host_actions: std::sync::Arc::default(),
             activations: BTreeMap::new(),
         }
     }
 
-    /// Build a keymap from TUI config.
+    /// Build a keymap from TUI config. Bindings that cannot work are left out, so every other
+    /// key keeps working; [`Self::binding_issues`] names them.
     #[must_use]
     pub fn from_config(config: &TuiConfig) -> Self {
-        Self::try_from_config(config).unwrap_or_else(|error| Self {
-            registry: std::sync::Arc::default(),
-            activations: BTreeMap::new(),
-            error: Some(error.to_string()),
-        })
+        let (overrides, mut rejected) = issues::applicable_overrides(configured_overrides(config));
+        rejected.extend(issues::unused_legacy_entries(
+            &config.keybindings.legacy_actions,
+        ));
+        let rejected = std::sync::Arc::new(rejected);
+        match Self::compile(overrides) {
+            Ok(keymap) => Self { rejected, ..keymap },
+            Err(error) => Self {
+                error: Some(error.to_string()),
+                configured: None,
+                rejected,
+                unusable: std::sync::Arc::default(),
+                host_actions: std::sync::Arc::default(),
+                registry: std::sync::Arc::default(),
+                activations: BTreeMap::new(),
+            },
+        }
     }
 
-    /// Compile contributor defaults and configuration without silently ignoring invalid keys.
+    /// Compile contributor defaults and configuration, refusing invalid keys.
     ///
     /// # Errors
     /// Returns invalid key configuration or conflicting action registration.
     pub fn try_from_config(
         config: &TuiConfig,
     ) -> Result<Self, bcode_plugin_sdk::tui::keymap::KeymapError> {
+        Self::compile(configured_overrides(config))
+    }
+
+    fn compile(
+        overrides: issues::Overrides,
+    ) -> Result<Self, bcode_plugin_sdk::tui::keymap::KeymapError> {
         use bcode_plugin_sdk::tui::keymap::{KeymapAction, KeymapRegistry};
         let mut registry = KeymapRegistry::default();
-        let mut activations = BTreeMap::new();
         for (scope, bindings) in default_bindings() {
             let mut actions: BTreeMap<BmuxAction, Vec<String>> = BTreeMap::new();
             for binding in bindings {
-                actions
-                    .entry(binding.action)
-                    .or_default()
-                    .push(binding.key.clone());
-                activations.insert((scope, binding.action), binding.activation);
+                actions.entry(binding.action).or_default().push(binding.key);
             }
             for (action, defaults) in actions {
                 registry.register(KeymapAction {
@@ -1144,39 +1236,61 @@ impl BmuxKeyMap {
                 })?;
             }
         }
-        let overrides = fold_legacy_picker_scopes(config.keybindings.scoped_overrides_with(|id| {
-            BmuxAction::from_id(id).map_or_else(|| id.to_owned(), |action| action.id().into())
-        }));
-        for (scope, entries) in &overrides {
-            for id in entries.values() {
-                if let Some(action) = BmuxAction::from_id(id) {
-                    for builtin_scope in [
-                        BmuxScope::Chat,
-                        BmuxScope::Permission,
-                        BmuxScope::SessionPicker,
-                        BmuxScope::SkillPicker,
-                    ] {
-                        if builtin_scope.id() == scope {
-                            activations
-                                .insert((builtin_scope, action), BmuxKeyActivation::Immediate);
-                        }
-                    }
-                }
-            }
+        // Chat actions without default keys: registered, so that they can be bound.
+        for action in [
+            BmuxAction::TranscriptClearSelection,
+            BmuxAction::DiffViewerLayoutCycle,
+        ] {
+            registry.register(KeymapAction {
+                id: action.id().into(),
+                scope: BmuxScope::Chat.id().into(),
+                description: action.description().into(),
+                defaults: Vec::new(),
+            })?;
         }
-        registry.register(KeymapAction {
-            id: BmuxAction::TranscriptClearSelection.id().into(),
-            scope: "chat".into(),
-            description: BmuxAction::TranscriptClearSelection.description().into(),
-            defaults: Vec::new(),
-        })?;
         register_host_actions(&mut registry)?;
-        registry.configure(overrides)?;
-        Ok(Self {
+        let host_actions = registry
+            .actions()
+            .map(|action| (action.scope.clone(), action.id.clone()))
+            .collect();
+        let mut keymap = Self {
             error: None,
-            registry: std::sync::Arc::new(registry),
-            activations,
-        })
+            configured: Some(std::sync::Arc::new(overrides)),
+            rejected: std::sync::Arc::default(),
+            unusable: std::sync::Arc::default(),
+            host_actions: std::sync::Arc::new(host_actions),
+            registry: std::sync::Arc::default(),
+            activations: BTreeMap::new(),
+        };
+        keymap.settle(registry, Vec::new())?;
+        Ok(keymap)
+    }
+
+    /// Adopt `registry` with `actions` added, and apply the configured bindings that work with
+    /// them. The others are left out as if they were not configured, so they take no key from a
+    /// default or from typed text. On an error, nothing changes.
+    fn settle(
+        &mut self,
+        mut registry: bcode_plugin_sdk::tui::keymap::KeymapRegistry,
+        actions: Vec<bcode_plugin_sdk::tui::keymap::KeymapAction>,
+    ) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
+        let Some(configured) = self.configured.clone() else {
+            registry.register_all(actions)?;
+            self.registry = std::sync::Arc::new(registry);
+            return Ok(());
+        };
+        // Everything first: a configured key can resolve a conflict between two defaults.
+        registry.configure((*configured).clone())?;
+        registry.register_all(actions)?;
+        let (usable, unusable) =
+            issues::usable_overrides(&registry, &self.host_actions, &configured);
+        self.activations = activations(&usable);
+        if usable != *configured {
+            registry.configure(usable)?;
+        }
+        self.unusable = std::sync::Arc::new(unusable);
+        self.registry = std::sync::Arc::new(registry);
+        Ok(())
     }
 
     /// Configuration failures disable action dispatch rather than reverting to defaults.
@@ -1189,6 +1303,20 @@ impl BmuxKeyMap {
     #[must_use]
     pub fn action(&self, scope: &str, stroke: KeyStroke) -> Option<&str> {
         self.registry.action_for_key(scope, stroke)
+    }
+
+    /// Resolve a key of one of the [`PLUGIN_COMMAND_SCOPES`] that is bound to a plugin's action
+    /// rather than one of the host.
+    #[must_use]
+    pub fn contributed_action(&self, scope: &str, stroke: KeyStroke) -> Option<&str> {
+        if !PLUGIN_COMMAND_SCOPES.contains(&scope) {
+            return None;
+        }
+        let action = self.action(scope, stroke)?;
+        (!self
+            .host_actions
+            .contains(&(scope.to_owned(), action.to_owned())))
+        .then_some(action)
     }
 
     /// Effective shortcut presentation; explicitly identifies unbound actions.
@@ -1225,7 +1353,8 @@ impl BmuxKeyMap {
         std::sync::Arc::make_mut(&mut self.registry).register(action)
     }
 
-    /// Atomically integrate enabled contributors; failures disable dispatch.
+    /// Atomically integrate enabled contributors; failures disable dispatch. Configured bindings
+    /// are applied anew, because contributors can bring the actions they name.
     pub fn integrate_contributors(
         &mut self,
         actions: Result<
@@ -1236,15 +1365,11 @@ impl BmuxKeyMap {
         if self.error.is_some() {
             return;
         }
-        let mut candidate = (*self.registry).clone();
-        let result = actions.and_then(|actions| candidate.register_all(actions));
-        match result {
-            Ok(()) => self.registry = std::sync::Arc::new(candidate),
-            Err(error) => {
-                self.registry = std::sync::Arc::default();
-                self.activations.clear();
-                self.error = Some(error.to_string());
-            }
+        let registry = (*self.registry).clone();
+        if let Err(error) = actions.and_then(|actions| self.settle(registry, actions)) {
+            self.registry = std::sync::Arc::default();
+            self.activations.clear();
+            self.error = Some(error.to_string());
         }
     }
 
@@ -1762,16 +1887,9 @@ mod tests {
             keymap.action("appearance_picker", parse_key_stroke("ctrl+p").unwrap()),
             Some("tui.control.up")
         );
-        assert!(matches!(
-            keymap.registry().resolve_sequence(
-                "appearance_picker",
-                &[
-                    parse_key_stroke("g").unwrap(),
-                    parse_key_stroke("g").unwrap()
-                ]
-            ),
-            bcode_plugin_sdk::tui::keymap::SequenceMatch::Complete("tui.control.submit")
-        ));
+        let merged = &super::configured_overrides(&config)["appearance_picker"];
+        assert_eq!(merged["g g"], "tui.control.submit");
+        assert!(!merged.contains_key("g"));
     }
 
     #[test]
@@ -1915,19 +2033,28 @@ mod tests {
     }
 
     #[test]
-    fn invalid_configuration_fails_closed() {
+    fn an_invalid_key_is_reported_and_leaves_the_others_working() {
         let mut config = TuiConfig::default();
-        config
-            .keybindings
-            .chat
-            .insert("not-a-key".into(), "app.exit".into());
+        config.keybindings.chat.extend([
+            ("not-a-key".into(), "app.exit".into()),
+            ("ctrl+q".into(), "app.command_palette".into()),
+        ]);
         assert!(BmuxKeyMap::try_from_config(&config).is_err());
         let keymap = BmuxKeyMap::from_config(&config);
-        assert!(keymap.error().is_some());
-        assert_eq!(
-            keymap.action_for_key(BmuxScope::Chat, KeyStroke::simple(KeyCode::Enter)),
-            None
-        );
+        assert_eq!(keymap.error(), None);
+        for (key, action) in [
+            ("enter", "tui.input.submitSteering"),
+            ("ctrl+q", "app.command_palette"),
+            ("ctrl+d", "app.exit"),
+        ] {
+            assert_eq!(
+                keymap.action("chat", parse_key_stroke(key).unwrap()),
+                Some(action)
+            );
+        }
+        let issues = keymap.binding_issues();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].contains("not-a-key") && issues[0].contains("app.exit"));
     }
 
     #[test]

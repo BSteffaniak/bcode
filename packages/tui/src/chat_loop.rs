@@ -2031,6 +2031,11 @@ impl ChatLoopState {
         Some(action)
     }
 
+    #[cfg(test)]
+    pub fn open_skill_picker_for_test(&mut self) {
+        self.skill_picker = Some(super::skill_picker::SkillPickerApp::new(Vec::new()));
+    }
+
     pub const fn has_working_directory_dialog(&self) -> bool {
         self.working_directory_dialog.is_some()
     }
@@ -2590,6 +2595,35 @@ impl ChatLoopState {
         ]
         .into_iter()
         .find_map(|(active, foreground)| active.then_some(foreground))
+    }
+
+    /// The key scope of the host's modal foreground; `None` without one, or if its keys belong
+    /// to a plugin surface or a review.
+    pub(crate) fn modal_scope(&self) -> Option<&'static str> {
+        use super::foreground::Foreground;
+        use super::session_picker::SessionPickerMode;
+        Some(match self.foreground()? {
+            Foreground::Plugin | Foreground::Slash => return None,
+            Foreground::Sessions => match self.session_picker.as_ref()?.mode() {
+                SessionPickerMode::Filter => "session_picker",
+                SessionPickerMode::Rename => "session_rename",
+                SessionPickerMode::DeleteConfirm => "session_delete",
+                SessionPickerMode::TranscriptSearch => "session_search",
+            },
+            Foreground::AuthPool => "auth_pool_picker",
+            Foreground::Model => super::model_switcher::KEYMAP_SCOPE,
+            Foreground::Skill => "skill_picker",
+            Foreground::ChildFollowUp => "child_follow_up",
+            Foreground::WorkingDirectory => "working_directory",
+            Foreground::Worktree => "worktree_create",
+            Foreground::Permission if self.workspace_review.is_some() => return None,
+            Foreground::Permission => "permission",
+            Foreground::Streaming => "streaming_configurator",
+            Foreground::Timeline => "timeline",
+            Foreground::Thinking => "thinking_dialog",
+            Foreground::Appearance => super::appearance_picker::APPEARANCE_PICKER_SCOPE,
+            Foreground::Commands => "command_palette",
+        })
     }
 
     pub(crate) fn modal_foreground(&self) -> bool {
@@ -3397,6 +3431,11 @@ mod daemon_connection_monitor_tests {
 
 pub struct TuiRuntimeSettings {
     keymap: BmuxKeyMap,
+    /// The last shown message about key bindings, so a reload repeats none.
+    announced_binding_issues: Option<String>,
+    /// That message went into the view of a session that is still opening, which is discarded if
+    /// the open fails or another one replaces it.
+    binding_issues_unsettled: bool,
     mouse_scroll_rows: usize,
     selection_autoscroll: bool,
     selection: bcode_config::TuiSelectionConfig,
@@ -3418,6 +3457,8 @@ impl TuiRuntimeSettings {
         let tui_config = TuiConfig::default();
         Self {
             keymap: BmuxKeyMap::from_config(&tui_config),
+            announced_binding_issues: None,
+            binding_issues_unsettled: false,
             mouse_scroll_rows: tui_config.mouse.effective_scroll_rows(),
             selection_autoscroll: tui_config.mouse.selection_autoscroll,
             selection: tui_config.selection,
@@ -3468,6 +3509,41 @@ impl TuiRuntimeSettings {
         >,
     ) {
         self.keymap.integrate_contributors(actions);
+    }
+
+    /// Show one message that names the configured key bindings without effect, if there are any
+    /// and the last message was not the same. Call it once contributors are integrated.
+    pub fn announce_binding_issues(&mut self, chat: &mut ActiveChat) {
+        let message = self.keymap.binding_issues_message();
+        if message != self.announced_binding_issues {
+            if let Some(message) = &message {
+                chat.app.push_ephemeral_system_plain(message.clone());
+            }
+            self.binding_issues_unsettled =
+                message.is_some() && chat.opening_session_id().is_some();
+            self.announced_binding_issues = message;
+        }
+    }
+
+    /// Once no session is opening any more, show the message again if its view was discarded.
+    /// Returns whether it did.
+    pub fn settle_binding_issues(&mut self, chat: &mut ActiveChat) -> bool {
+        if !self.binding_issues_unsettled || chat.opening_session_id().is_some() {
+            return false;
+        }
+        self.binding_issues_unsettled = false;
+        let Some(message) = &self.announced_binding_issues else {
+            return false;
+        };
+        if chat
+            .app
+            .ephemeral_notices()
+            .any(|notice| notice.text() == message)
+        {
+            return false;
+        }
+        chat.app.push_ephemeral_system_plain(message.clone());
+        true
     }
 
     pub fn apply_tui_config(&mut self, tui_config: &TuiConfig) {
@@ -4653,6 +4729,7 @@ pub fn apply_config_result(
             }
             chat.app
                 .set_effective_keymap(settings.keymap.shared_registry());
+            settings.announce_binding_issues(chat);
             if let Err(error) = chat.app.apply_plugin_presentation_config(&config) {
                 chat.app.set_status(format!(
                     "plugin presentation configuration unavailable: {error}"
