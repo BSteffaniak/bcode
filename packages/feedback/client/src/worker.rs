@@ -60,8 +60,9 @@ impl WorkerOptions {
 
 /// Run passes until `stop` resolves.
 ///
-/// The first pass delivers every queued item at once, even those waiting out a retry delay:
-/// a dispatcher starts with its daemon, and the outage that delayed them may be over.
+/// The first pass to reach the daemon does not wait out retry delays, though it delivers only
+/// as many items as one pass takes: a dispatcher starts with its daemon, and the outage that
+/// delayed them may be over.
 pub async fn run(
     client: BcodeClient,
     options: WorkerOptions,

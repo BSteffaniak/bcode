@@ -6,8 +6,9 @@
 //! carries everything recorded about the items, and note the session on each item, as the
 //! agent, so `feedback show` and `feedback history` lead to it. The agent records its outcome
 //! with the `feedback.*` tools, or `bcode feedback note --as-agent` and `bcode feedback
-//! resolve` outside Bcode: a note, then `agent_resolved`, which puts the item in the person's
-//! verification inbox.
+//! resolve` outside Bcode. A fix is recorded as a note, then `agent_resolved`, which puts the
+//! item in the person's verification inbox; an investigation records a note and leaves the
+//! status unchanged.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -55,7 +56,7 @@ impl WorkMode {
 pub struct WorkItem {
     /// The item, with its history.
     pub item: FeedbackItem,
-    /// Each outgoing link, with the target when it could be read.
+    /// The first eight outgoing links, each with its target when it could be read.
     pub related: Vec<(FeedbackLink, Option<FeedbackItem>)>,
 }
 

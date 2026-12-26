@@ -42,7 +42,7 @@ const MAX_QUOTE_BYTES: usize = 2 * 1024;
 pub struct IntakeReceipt {
     /// The intake session.
     pub session_id: SessionId,
-    /// The turn triaging the item.
+    /// The turn triaging an item or deciding a batch of reports.
     pub turn_id: TurnId,
     /// Sequence of the accepted user message.
     pub accepted_event_sequence: u64,
@@ -54,7 +54,11 @@ pub struct IntakeReceipt {
 /// their candidate and use the winner.
 ///
 /// # Errors
-/// [`FeedbackClientError::Intake`] when the session cannot be checked, created, or claimed.
+/// * [`FeedbackClientError::IntakeIncompatible`] when this Bcode cannot write the stored
+///   session.
+/// * [`FeedbackClientError::IntakeOwnedElsewhere`] when another daemon owns it.
+/// * [`FeedbackClientError::Intake`] when the session cannot be checked, created, or claimed.
+/// * [`call`]'s errors when the stored session cannot be read or claimed in the store.
 pub async fn ensure_intake_session(client: &BcodeClient) -> Result<SessionId, FeedbackClientError> {
     let current: IntakeSession = call::<endpoints::IntakeSessionEndpoint>(client, &()).await?;
     if let Some(id) = &current.session_id {
@@ -94,7 +98,8 @@ pub async fn ensure_intake_session(client: &BcodeClient) -> Result<SessionId, Fe
 /// exactly one fresh session wins and the others use it.
 ///
 /// # Errors
-/// [`FeedbackClientError::Intake`] when the fresh session cannot be created or claimed.
+/// [`FeedbackClientError::Intake`] when the fresh session cannot be created or claimed, or
+/// [`call`]'s errors from the claim.
 pub async fn replace_intake_session(
     client: &BcodeClient,
     stale: &str,
@@ -161,7 +166,11 @@ async fn claim_new_intake_session(
 /// generation. Submission is idempotent per item; see [`submit_generation`].
 ///
 /// # Errors
-/// See [`submit_generation`].
+/// The failures of [`submit_generation`], as:
+///
+/// * [`FeedbackClientError::Invalid`] for [`SubmitFailure::Invalid`].
+/// * [`FeedbackClientError::IntakeOwnedElsewhere`] for [`SubmitFailure::OwnedElsewhere`].
+/// * [`FeedbackClientError::Intake`] for the others.
 pub async fn submit_to_intake(
     client: &BcodeClient,
     session_id: SessionId,
@@ -207,10 +216,12 @@ pub enum SubmitFailure {
 /// # Errors
 /// * [`SubmitFailure::Invalid`] when `app_instructions` is empty or longer than
 ///   [`bcode_feedback_models::MAX_APP_INSTRUCTIONS_BYTES`].
-/// * [`SubmitFailure::Transient`] when the daemon cannot be reached or the session is
-///   unavailable.
+/// * [`SubmitFailure::Transient`] when the daemon cannot be reached, the session is
+///   unavailable, or submitting fails in another way not listed here.
 /// * [`SubmitFailure::Refused`] when the session's execution policy rejects the turn or the
 ///   generation's turn was cancelled before it started.
+/// * [`SubmitFailure::Unwritable`] when this Bcode cannot write the session.
+/// * [`SubmitFailure::OwnedElsewhere`] when another daemon owns the session.
 pub async fn submit_generation(
     client: &BcodeClient,
     session_id: SessionId,
@@ -274,7 +285,8 @@ pub async fn submit_generation(
 /// submitted, so its outcome cannot be missed.
 ///
 /// # Errors
-/// [`FeedbackClientError::Intake`] when observation fails or times out; the turn keeps running.
+/// [`FeedbackClientError::Intake`] when observation fails or times out; the turn is not
+/// cancelled.
 pub async fn wait_for_reply(
     client: &BcodeClient,
     watcher: &mut bcode_client::SessionWatcher,

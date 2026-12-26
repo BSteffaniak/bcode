@@ -1,8 +1,8 @@
 //! Delivering durable triage requests to the intake session.
 //!
 //! A submitting client records the item and its request together
-//! ([`record_for_triage`]), then tries to deliver it at once ([`deliver`]). Whatever that
-//! attempt cannot finish stays queued in the store, and the daemon's dispatcher
+//! ([`record_for_triage`]), then tries to deliver it at once ([`deliver`]). A request that
+//! attempt leaves to be retried stays queued in the store, and the daemon's dispatcher
 //! ([`crate::worker`]) delivers it later, with backoff, across restarts and after the
 //! submitting application is gone.
 
@@ -63,10 +63,10 @@ pub async fn record_for_triage(
     call::<endpoints::RecordForTriageEndpoint>(client, request).await
 }
 
-/// Queue an untriaged item for triage, again or for the first time.
+/// Queue an item for triage, for the first time or again, even if it was already triaged.
 ///
 /// # Errors
-/// [`call`]'s errors, including `forbidden` for an item that is already triaged.
+/// [`call`]'s errors, including `not_found`.
 pub async fn request_triage(
     client: &BcodeClient,
     id: FeedbackId,
@@ -82,8 +82,9 @@ pub async fn request_triage(
 /// as it stands.
 ///
 /// # Errors
-/// [`call`]'s errors when the feedback store cannot be reached. Delivery failures are not
-/// errors: they are recorded and reported in [`Delivery::failure`].
+/// [`call`]'s errors when the feedback store cannot be reached or rejects a call, such as with
+/// `not_found`. Delivery failures are not errors: they are recorded and reported in
+/// [`Delivery::failure`].
 pub async fn deliver(
     client: &BcodeClient,
     id: FeedbackId,
@@ -344,7 +345,7 @@ fn owned_elsewhere_failure(lease: &TriageLease, session_id: &str, reason: &str) 
     }
 }
 
-/// A dispatcher name unique to this process and call site.
+/// A dispatcher name starting with `kind`, distinct for each call in this process.
 #[must_use]
 pub fn holder(kind: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};

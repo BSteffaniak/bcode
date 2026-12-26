@@ -4,14 +4,15 @@
 
 //! Feedback over a Bcode daemon client: typed `feedback/v1` calls and intake turns.
 //!
-//! Every call acts for the person. The intake session is the single long-lived session that
+//! Calls act for the person, except those for agents and detectors, such as [`agent_note`],
+//! [`resolve`] and [`report`]. The intake session is the single long-lived session that
 //! triages new items as follow-up turns, so it keeps what it learns across unrelated items.
 //!
 //! Submitting clients record an item together with its triage request
 //! ([`record_for_triage`]) and try to deliver it at once ([`deliver`]); the daemon's
 //! dispatcher ([`worker`]) delivers whatever is still queued, with backoff and across
-//! restarts. [`ensure_intake_session`], [`submit_generation`] and [`wait_for_reply`] are the
-//! parts of one delivery.
+//! restarts. [`ensure_intake_session`] and [`submit_generation`] are parts of one delivery;
+//! [`wait_for_reply`] waits for the delivered turn's reply.
 //!
 //! [`create_work_session`] and [`submit_work`] start an agent session that investigates or fixes items and records its
 //! outcome back on them.
@@ -53,7 +54,8 @@ pub use work::{
 /// Failure of a feedback call.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FeedbackClientError {
-    /// The daemon or its feedback service could not be reached.
+    /// The daemon or its feedback service could not be reached, or answered with something
+    /// undecodable.
     #[error("feedback service unavailable: {0}")]
     Unavailable(String),
     /// The feedback service rejected the call; `code` is stable (`not_found`, `forbidden`,
@@ -133,7 +135,7 @@ pub async fn get(
     call::<endpoints::GetEndpoint>(client, request).await
 }
 
-/// List matching items, newest first.
+/// List matching items in the query's order, newest first by default.
 ///
 /// # Errors
 /// [`call`]'s errors.
@@ -228,9 +230,9 @@ pub async fn agent_note(
 /// it waits for the person to verify it.
 ///
 /// # Errors
-/// [`FeedbackClientError::Invalid`] for an empty note or malformed references, or [`call`]'s
-/// errors, including `forbidden` when configuration withholds agent resolution or a person
-/// already verified or dismissed the item.
+/// [`FeedbackClientError::Invalid`] for an empty or oversized note or malformed references, or
+/// [`call`]'s errors, including `forbidden` when configuration withholds agent resolution, a
+/// person already verified or dismissed the item, or it was merged into another.
 pub async fn resolve(
     client: &BcodeClient,
     request: &ResolveFeedbackRequest,
@@ -245,7 +247,8 @@ pub async fn resolve(
 ///
 /// # Errors
 /// [`FeedbackClientError::Invalid`] for an empty or oversized answer, or [`call`]'s errors,
-/// including `forbidden` when there is no such unanswered question.
+/// including `forbidden` when there is no such unanswered question, or there are several and
+/// none was chosen.
 pub async fn answer(
     client: &BcodeClient,
     request: &AnswerFeedbackRequest,
@@ -256,10 +259,11 @@ pub async fn answer(
     call::<endpoints::AnswerEndpoint>(client, request).await
 }
 
-/// Set fields and facets as the person.
+/// Set or clear fields, and set or remove facets, as the person.
 ///
 /// # Errors
-/// [`FeedbackClientError::Invalid`] for out-of-bounds values, or [`call`]'s errors.
+/// [`FeedbackClientError::Invalid`] for out-of-bounds values, or [`call`]'s errors, including
+/// `forbidden` for a request that asks for no change.
 pub async fn update(
     client: &BcodeClient,
     request: &UpdateFeedbackRequest,
@@ -287,6 +291,7 @@ pub async fn detach(
 /// * [`FeedbackClientError::Unavailable`] when the daemon or service cannot be reached or
 ///   answers with something undecodable.
 /// * [`FeedbackClientError::Service`] when the service rejects the call.
+/// * [`FeedbackClientError::Invalid`] when the request cannot be encoded.
 pub async fn call<E: Operation>(
     client: &BcodeClient,
     asked: &E::Asked,

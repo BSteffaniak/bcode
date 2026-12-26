@@ -65,9 +65,11 @@ pub async fn settle_reports(
 
 /// Lease and deliver the next batch of reports awaiting the intake agent.
 ///
+/// Returns the admitted turn, or `None` when no batch was leased or its delivery failed.
+///
 /// # Errors
 /// [`call`]'s errors when the store cannot be reached. Delivery failures are recorded on the
-/// reports, to be retried or filed as new items.
+/// reports, to be retried or filed as new items (audits are dropped instead of filed).
 pub async fn deliver_reports(
     client: &BcodeClient,
     holder: &str,
@@ -368,6 +370,8 @@ async fn turn_tokens(client: &BcodeClient, session_id: &str, turn_id: &str) -> O
 }
 
 /// Tell reporting sessions what became of their reports, with a quiet one-line note each.
+///
+/// Returns how many notices were posted or given up on because they can never be shown.
 ///
 /// # Errors
 /// [`call`]'s errors.
