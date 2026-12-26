@@ -20,7 +20,8 @@
 //! | 3 | usage or validation error (bad arguments, unparsable input, an invalid definition, a rejected request) |
 //! | 4 | infrastructure error (the host failed, or its feed closed) |
 //!
-//! Other commands exit 0 on success and 3 or 4 on failure by the same rules.
+//! Other commands exit 0 on success and 3 or 4 on failure by the same rules. A named-event
+//! `signal` exits 0 even when a binding rejects the event.
 //!
 //! A request refused through a feed rather than by a call exits 4, not 3: with the
 //! daemon-client host, `inspect` or `watch` of an unknown run does. `bcode workflows` has its
@@ -110,8 +111,9 @@ pub trait WorkflowCliHost: WorkflowUiHost {
     /// # Errors
     ///
     /// * The future fails with a [`HostError`] when the host has no trigger ingress (as in the
-    ///   default implementation), no binding matches `target`, a matching binding accepts no
-    ///   external events, or the event cannot be admitted.
+    ///   default implementation), no binding matches `target`, none that matches accepts
+    ///   external events, or admitting the event fails. A binding that rejects the event is
+    ///   not an error: its outcome is [`TriggerEventOutcome::Rejected`].
     fn emit_signal(
         &self,
         target: String,
