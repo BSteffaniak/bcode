@@ -10,8 +10,8 @@
 //! (from `[auth]` profiles, runtime auth bindings such as `bcode auth login exa`,
 //! or explicit `env`/`sshenv` references) when a service is invoked. The
 //! daemon and embedded SDK hosts both use [`resolve_plugin_configs`] or its
-//! overlay variant, [`resolve_plugin_configs_with_overlays`], so a plugin
-//! behaves the same wherever it runs.
+//! overlay variant, [`resolve_plugin_configs_with_overlays`], so a plugin's
+//! settings and credentials resolve the same wherever it runs.
 //!
 //! Every host that loads plugins also grants them explicit activation authority
 //! from one owned shared runtime scope through [`load_plugin_host`],
@@ -29,8 +29,8 @@ use std::path::{Path, PathBuf};
 /// Each gets its `bcode.toml` section with secret references kept as
 /// references, a redacted copy for diagnostics, a state directory under
 /// `state_base`, and a resolver that supplies the credentials the plugin owns
-/// at invocation time. This is what the daemon gives plugins; embedded hosts
-/// use it so plugins behave the same in both.
+/// at invocation time. `durable_state_root` is left unset: a host whose plugins
+/// persist state must set it, as the daemon does, or they cannot.
 ///
 /// Static manifests that do not parse are skipped, and if discovery fails only
 /// the static plugins are configured. A static manifest takes precedence over a
