@@ -7,7 +7,8 @@ use crate::{AttachError, AutoPreference, RuntimeMode};
 /// The installed Bcode an application names explicitly, most specific first.
 ///
 /// `BCODE_BIN` sits between the two: a flag outranks it, and it outranks configuration.
-/// Each is a file path: a bare name is not searched for on `PATH`.
+/// Each is a file path: a bare name is not searched for on `PATH`. A relative one counts from the
+/// application's current directory, wherever the bridge runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NamedExecutable {
     /// From the application's command line, such as `--bcode`.
@@ -22,7 +23,7 @@ pub struct NamedExecutable {
 pub enum Selection {
     /// Start this installed Bcode's bridge.
     Installed {
-        /// The executable.
+        /// The executable, as an absolute path.
         executable: PathBuf,
         /// Why, for the application to show.
         reason: String,
@@ -49,11 +50,18 @@ pub fn resolve(
     let bcode_bin = std::env::var_os(bcode_session_bridge::BCODE_BIN_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
+    // Checked and started as the same absolute paths: starting a relative one would search `PATH`
+    // for a bare name, or look from the bridge's directory.
+    let bcode_bin = bcode_bin.map(absolute);
+    let named = NamedExecutable {
+        flag: named.flag.clone().map(absolute),
+        configured: named.configured.clone().map(absolute),
+    };
     choose(
         &Inputs {
             mode,
             preference,
-            named,
+            named: &named,
             bcode_bin: bcode_bin.as_deref(),
             on_path: on_path().as_deref(),
             embedded_available,
@@ -167,17 +175,26 @@ fn with_reason(selection: Selection, reason: &str) -> Selection {
     }
 }
 
+/// `path` from the current directory. An empty path, or a relative one without a current
+/// directory, stays as it is and is then refused.
+fn absolute(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
 fn on_path() -> Option<PathBuf> {
     let name = if cfg!(windows) { "bcode.exe" } else { "bcode" };
     std::env::var_os("PATH")
         .iter()
         .flat_map(std::env::split_paths)
-        .map(|directory| directory.join(name))
+        .map(|directory| absolute(directory.join(name)))
         .find(|candidate| is_executable_file(candidate))
 }
 
-/// Whether `path` is an executable file.
+/// Whether `path` is absolute and an executable file.
 pub fn is_executable_file(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };

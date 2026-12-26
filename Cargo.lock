@@ -4048,6 +4048,7 @@ version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_session_bridge",
  "serde",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
