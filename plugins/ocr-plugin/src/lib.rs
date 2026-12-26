@@ -4,8 +4,12 @@
 
 //! OCR plugin providing the `ocr.extract` and `ocr.status` tools, backed by Tesseract.
 
+mod download;
 #[cfg(feature = "tui")]
 mod ocr_tui;
+
+#[cfg(test)]
+mod extraction_tests;
 
 use bcode_model_provider_runtime::{ProviderRuntime, RetainedRuntime};
 use bcode_plugin_sdk::path::display;
@@ -16,14 +20,13 @@ use bcode_tool::{
     ToolResultContent,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 const DEFAULT_ENGINE: &str = "tesseract";
@@ -31,6 +34,7 @@ const DEFAULT_LANGUAGE: &str = "eng";
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BYTES: usize = 100 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
 const USER_AGENT: &str = concat!("Bcode/", env!("CARGO_PKG_VERSION"));
 const OCR_PLUGIN_ID: &str = "bcode.ocr";
 const OCR_REQUEST_SCHEMA: &str = "bcode.ocr.request";
@@ -310,7 +314,7 @@ impl OcrPlugin {
         ));
         match invocation.name.as_str() {
             "ocr.extract" => {
-                self.invoke_extract(invocation, context.events.clone())
+                self.invoke_extract(invocation, context.events.clone(), &context.cancellation)
                     .await
             }
             "ocr.status" => invoke_status(&invocation.tool_call_id),
@@ -328,6 +332,7 @@ impl OcrPlugin {
         &self,
         invocation: &ToolInvocationRequest,
         events: ServiceEventEmitter,
+        cancellation: &bcode_plugin_sdk::ServiceCancellation,
     ) -> ToolInvocationResponse {
         let mut request =
             match serde_json::from_value::<ExtractRequest>(invocation.arguments.clone()) {
@@ -351,16 +356,17 @@ impl OcrPlugin {
         };
         let progress = ProgressReporter::new(events, invocation.tool_call_id.clone());
         progress.emit("OCR extraction started");
-        match runtime
-            .execute(extract_async(
-                request,
-                descriptor
-                    .workspace_root
-                    .unwrap_or_else(|| PathBuf::from(".")),
-                Some(progress),
-            ))
-            .await
-        {
+        let extraction = runtime.execute(extract_async(
+            request,
+            descriptor
+                .workspace_root
+                .unwrap_or_else(|| PathBuf::from(".")),
+            Some(progress),
+        ));
+        let Some(outcome) = until_cancelled(cancellation, extraction).await else {
+            return tool_error("OCR tool cancelled".to_owned());
+        };
+        match outcome {
             Ok(Ok(response)) => ocr_tool_response(&response, &invocation.tool_call_id),
             Ok(Err(error)) => tool_error(error.to_string()),
             Err(error) => tool_error(error.to_string()),
@@ -368,10 +374,31 @@ impl OcrPlugin {
     }
 }
 
+/// Await `work`, or drop it and return `None` once the call is cancelled.
+///
+/// Dropping work of the provider runtime aborts it, which ends its child processes.
+async fn until_cancelled<T>(
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let waiter = cancellation.link_shared().waiter();
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        if waiter.poll_cancelled(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
 /// Arguments of the `ocr.extract` tool.
 ///
-/// Exactly one of `path` and `url` must be nonempty. `timeout_ms` does not limit recognition by the
-/// bundled `tesseract` engine, and `tesseract-cli` ignores `options.tesseract_version`.
+/// Exactly one of `path` and `url` must be nonempty. `max_bytes` limits only the returned text and
+/// `max_download_bytes` only the downloaded image, which is refused rather than cut when larger;
+/// the latter defaults to 100 MiB, the most it can be. `timeout_ms` limits the download and
+/// `tesseract-cli` separately. It does not limit recognition by the in-process `tesseract` engine,
+/// and `tesseract-cli` ignores `options.tesseract_version`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ExtractRequest {
     #[serde(default)]
@@ -386,6 +413,8 @@ pub struct ExtractRequest {
     options: Option<OcrOptions>,
     #[serde(default)]
     max_bytes: Option<usize>,
+    #[serde(default)]
+    max_download_bytes: Option<u64>,
     #[serde(default)]
     timeout_ms: Option<u64>,
 }
@@ -486,14 +515,20 @@ enum OcrError {
     CommandFailed { status: String, stderr: String },
     #[error("download failed: {0}")]
     Download(String),
+    #[error("download failed: the server answered with HTTP status {0}")]
+    HttpStatus(reqwest::StatusCode),
+    #[error("download timed out after {0} ms")]
+    DownloadTimeout(u64),
+    #[error("image is larger than the download limit of {0} bytes")]
+    DownloadTooLarge(u64),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[cfg(feature = "_bundled-tesseract-runtime")]
+    #[cfg(feature = "_tesseract-engine")]
     #[error("image decoding failed: {0}")]
     Image(#[from] image::ImageError),
-    #[cfg(feature = "_bundled-tesseract-runtime")]
-    #[error("bundled tesseract failed: {0}")]
-    BundledTesseract(String),
+    #[cfg(feature = "_tesseract-engine")]
+    #[error("in-process tesseract failed: {0}")]
+    Engine(String),
 }
 
 /// Extract text from a local image path without model participation.
@@ -518,6 +553,7 @@ pub fn extract_path(path: &Path) -> Result<ExtractResponse, String> {
                 engine: None,
                 options: None,
                 max_bytes: None,
+                max_download_bytes: None,
                 timeout_ms: None,
             },
             std::env::current_dir().map_err(|error| error.to_string())?,
@@ -545,7 +581,7 @@ async fn extract_async(
         .language
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_LANGUAGE.to_string());
-    let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).max(1);
     let max_bytes = request
         .max_bytes
         .unwrap_or(DEFAULT_MAX_BYTES)
@@ -558,7 +594,14 @@ async fn extract_async(
             if let Some(progress) = &progress {
                 progress.emit(format!("OCR download started: {url}"));
             }
-            let path = download_source(url, directory.path(), timeout_ms).await?;
+            let limits = download::Limits {
+                max_bytes: request
+                    .max_download_bytes
+                    .unwrap_or(MAX_DOWNLOAD_BYTES)
+                    .clamp(1, MAX_DOWNLOAD_BYTES),
+                timeout_ms,
+            };
+            let path = download::download(url, directory.path(), limits).await?;
             scratch = Some(directory);
             path
         }
@@ -656,11 +699,11 @@ fn validate_options(options: Option<&OcrOptions>) -> Result<(), OcrError> {
 }
 
 fn default_engine_name() -> String {
-    #[cfg(feature = "_bundled-tesseract-runtime")]
+    #[cfg(feature = "_tesseract-engine")]
     {
         "tesseract".to_string()
     }
-    #[cfg(not(feature = "_bundled-tesseract-runtime"))]
+    #[cfg(not(feature = "_tesseract-engine"))]
     {
         "tesseract-cli".to_string()
     }
@@ -668,7 +711,7 @@ fn default_engine_name() -> String {
 
 fn is_supported_engine(engine: &str) -> bool {
     matches!(engine, "tesseract-cli")
-        || cfg!(feature = "_bundled-tesseract-runtime") && engine == "tesseract"
+        || cfg!(feature = "_tesseract-engine") && engine == "tesseract"
 }
 
 async fn run_ocr_engine(
@@ -679,20 +722,34 @@ async fn run_ocr_engine(
     timeout_ms: u64,
 ) -> Result<String, OcrError> {
     match engine {
-        "tesseract-cli" => run_tesseract_cli(path, language, options, timeout_ms).await,
-        #[cfg(feature = "_bundled-tesseract-runtime")]
-        "tesseract" => run_bundled_tesseract(path, language, options),
+        "tesseract-cli" => {
+            let program = OsStr::new(DEFAULT_ENGINE);
+            run_tesseract_cli(program, path, language, options, timeout_ms).await
+        }
+        #[cfg(feature = "_tesseract-engine")]
+        "tesseract" => {
+            // Recognition cannot be interrupted, so it runs beside the runtime's own tasks.
+            let (path, language, options) =
+                (path.to_owned(), language.to_owned(), options.cloned());
+            tokio::task::spawn_blocking(move || {
+                run_linked_tesseract(&path, &language, options.as_ref())
+            })
+            .await
+            .unwrap_or_else(|error| Err(OcrError::Engine(error.to_string())))
+        }
         _ => Err(OcrError::UnsupportedEngine(engine.to_string())),
     }
 }
 
+/// Run `program` as `tesseract`. It is killed at the time limit and when the future is dropped.
 async fn run_tesseract_cli(
+    program: &OsStr,
     path: &Path,
     language: &str,
     options: Option<&OcrOptions>,
     timeout_ms: u64,
 ) -> Result<String, OcrError> {
-    let mut command = Command::new(DEFAULT_ENGINE);
+    let mut command = Command::new(program);
     command
         .arg(path)
         .arg("stdout")
@@ -700,7 +757,8 @@ async fn run_tesseract_cli(
         .arg(language)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     if let Some(options) = options {
         if let Some(psm) = options.psm {
             command.arg("--psm").arg(psm.to_string());
@@ -731,30 +789,25 @@ async fn run_tesseract_cli(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-#[cfg(feature = "_bundled-tesseract-runtime")]
-fn run_bundled_tesseract(
+#[cfg(feature = "_tesseract-engine")]
+fn run_linked_tesseract(
     path: &Path,
     language: &str,
     options: Option<&OcrOptions>,
 ) -> Result<String, OcrError> {
-    let image = image::open(path)?.to_rgba8();
+    // By content: a downloaded file has no name to go by.
+    let image = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .decode()?
+        .to_rgba8();
     let (width, height) = image.dimensions();
     let bytes_per_pixel = 4_i32;
-    let width =
-        i32::try_from(width).map_err(|error| OcrError::BundledTesseract(error.to_string()))?;
-    let height =
-        i32::try_from(height).map_err(|error| OcrError::BundledTesseract(error.to_string()))?;
+    let width = i32::try_from(width).map_err(|error| OcrError::Engine(error.to_string()))?;
+    let height = i32::try_from(height).map_err(|error| OcrError::Engine(error.to_string()))?;
     let bytes_per_line = width.saturating_mul(bytes_per_pixel);
-    let runtime = options
-        .and_then(|options| options.tesseract_version.as_deref())
-        .map_or_else(
-            bcode_tesseract_ocr::TesseractRuntime::load_default,
-            bcode_tesseract_ocr::TesseractRuntime::load_version,
-        )
-        .map_err(|error| OcrError::BundledTesseract(error.to_string()))?;
-    let engine = runtime
-        .create_engine()
-        .map_err(|error| OcrError::BundledTesseract(error.to_string()))?;
+    let engine =
+        create_linked_engine(options.and_then(|options| options.tesseract_version.as_deref()))
+            .map_err(|error| OcrError::Engine(error.to_string()))?;
     let engine_mode = options
         .and_then(|options| options.oem)
         .map(|oem| bcode_tesseract_ocr::EngineMode::from_raw(i32::from(oem)));
@@ -764,7 +817,7 @@ fn run_bundled_tesseract(
             language: language.to_string(),
             engine_mode,
         })
-        .map_err(|error| OcrError::BundledTesseract(error.to_string()))?;
+        .map_err(|error| OcrError::Engine(error.to_string()))?;
 
     let mut recognition_options = bcode_tesseract_ocr::RecognitionOptions::default();
     if let Some(options) = options {
@@ -773,8 +826,8 @@ fn run_bundled_tesseract(
             .map(|psm| bcode_tesseract_ocr::PageSegMode::from_raw(i32::from(psm)));
         for config in &options.config {
             let Some((name, value)) = config.split_once('=') else {
-                return Err(OcrError::BundledTesseract(format!(
-                    "bundled tesseract config must use name=value syntax: {config}"
+                return Err(OcrError::Engine(format!(
+                    "tesseract config must use name=value syntax: {config}"
                 )));
             };
             recognition_options
@@ -794,47 +847,27 @@ fn run_bundled_tesseract(
             },
             &recognition_options,
         )
-        .map_err(|error| OcrError::BundledTesseract(error.to_string()))
+        .map_err(|error| OcrError::Engine(error.to_string()))
 }
 
-async fn download_source(
-    url: &str,
-    artifact_root: &Path,
-    timeout_ms: u64,
-) -> Result<PathBuf, OcrError> {
-    let client = Client::builder()
-        .timeout(Duration::from_millis(timeout_ms))
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|error| OcrError::Download(error.to_string()))?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| OcrError::Download(error.to_string()))?
-        .error_for_status()
-        .map_err(|error| OcrError::Download(error.to_string()))?;
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| OcrError::Download(error.to_string()))?;
-    let path = artifact_root.join(stable_name(url));
-    let mut file = tokio::fs::File::create(&path).await?;
-    file.write_all(&bytes).await?;
-    Ok(path)
+/// An engine of the requested bundled version, else of the default one, or of the system library
+/// in a build that bundles none.
+#[cfg(feature = "_tesseract-engine")]
+fn create_linked_engine(
+    version: Option<&str>,
+) -> bcode_tesseract_ocr::Result<bcode_tesseract_ocr::TesseractEngine> {
+    use bcode_tesseract_ocr::{TesseractEngine, TesseractRuntime};
+
+    match version {
+        Some(version) => TesseractRuntime::load_version(version)?.create_engine(),
+        None if bundles_tesseract() => TesseractRuntime::load_default()?.create_engine(),
+        None => TesseractEngine::new(),
+    }
 }
 
-fn stable_name(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect()
+#[cfg(feature = "_tesseract-engine")]
+fn bundles_tesseract() -> bool {
+    !bcode_tesseract_ocr::available_bundled_versions().is_empty()
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
@@ -869,8 +902,9 @@ fn extract_tool_definition() -> ToolDefinition {
                 "language": { "type": "string", "description": "OCR language code. Defaults to eng." },
                 "engine": { "type": "string", "description": "Optional OCR engine. Defaults to the plugin's configured engine." },
                 "options": { "type": "object", "description": "Advanced OCR engine options. Supported keys depend on the selected engine." },
-                "max_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_BYTES },
-                "timeout_ms": { "type": "integer", "minimum": 1 }
+                "max_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_BYTES, "description": "Most bytes of recognized text to return. Longer text is cut and marked truncated." },
+                "max_download_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_DOWNLOAD_BYTES, "description": "Largest image to download. A larger one is refused." },
+                "timeout_ms": { "type": "integer", "minimum": 1, "description": "Time limit of the download, and of the tesseract-cli engine. Defaults to 30000." }
             }
         }),
     }
@@ -914,17 +948,22 @@ fn status_response() -> StatusResponse {
     }
 }
 
-#[cfg(feature = "_bundled-tesseract-runtime")]
+#[cfg(feature = "_tesseract-engine")]
 fn ocr_engine_statuses() -> Vec<EngineStatus> {
-    vec![bundled_tesseract_status(), tesseract_cli_status()]
+    let linked = if bundles_tesseract() {
+        bundled_tesseract_status()
+    } else {
+        system_tesseract_status()
+    };
+    vec![linked, tesseract_cli_status()]
 }
 
-#[cfg(not(feature = "_bundled-tesseract-runtime"))]
+#[cfg(not(feature = "_tesseract-engine"))]
 fn ocr_engine_statuses() -> Vec<EngineStatus> {
     vec![tesseract_cli_status()]
 }
 
-#[cfg(feature = "_bundled-tesseract-runtime")]
+#[cfg(feature = "_tesseract-engine")]
 fn bundled_tesseract_status() -> EngineStatus {
     let runtime = bcode_tesseract_ocr::TesseractRuntime::load_default();
     let version = match &runtime {
@@ -953,6 +992,30 @@ fn bundled_tesseract_status() -> EngineStatus {
             .collect(),
         default_bundled_version: Some(bcode_tesseract_ocr::bundled_default_version()),
         latest_bundled_version: Some(bcode_tesseract_ocr::bundled_latest_version()),
+    }
+}
+
+/// Status of the linked system library, usable when it finds the default language.
+#[cfg(feature = "_tesseract-engine")]
+fn system_tesseract_status() -> EngineStatus {
+    let engine = create_linked_engine(None).and_then(|engine| {
+        engine.init(&bcode_tesseract_ocr::InitOptions {
+            datapath: None,
+            language: DEFAULT_LANGUAGE.to_string(),
+            engine_mode: None,
+        })
+    });
+    EngineStatus {
+        name: "tesseract".to_string(),
+        available: engine.is_ok(),
+        version: Some(engine.map_or_else(
+            |error| format!("system library unavailable: {error}"),
+            |()| bcode_tesseract_ocr::TesseractEngine::version(),
+        )),
+        quality: "system".to_string(),
+        available_bundled_versions: Vec::new(),
+        default_bundled_version: None,
+        latest_bundled_version: None,
     }
 }
 
@@ -1325,6 +1388,7 @@ mod tests {
             engine: None,
             options: None,
             max_bytes: None,
+            max_download_bytes: None,
             timeout_ms: None,
         };
         let descriptor = OcrPreparationDescriptor {
@@ -1349,6 +1413,7 @@ mod tests {
             engine: None,
             options: None,
             max_bytes: None,
+            max_download_bytes: None,
             timeout_ms: None,
         };
 
@@ -1428,6 +1493,7 @@ mod tests {
                 engine: None,
                 options: None,
                 max_bytes: None,
+                max_download_bytes: None,
                 timeout_ms: None,
             })
             .is_err()
@@ -1440,6 +1506,7 @@ mod tests {
                 engine: None,
                 options: None,
                 max_bytes: None,
+                max_download_bytes: None,
                 timeout_ms: None,
             })
             .is_err()
@@ -1455,6 +1522,7 @@ mod tests {
             engine: None,
             options: None,
             max_bytes: None,
+            max_download_bytes: None,
             timeout_ms: None,
         })
         .expect("path source");
@@ -1499,14 +1567,6 @@ mod tests {
             serde_json::from_value(json!({ "psm": 14 })).expect("options deserialize");
         let error = validate_options(Some(&options)).expect_err("invalid psm");
         assert!(matches!(error, OcrError::InvalidOption { name: "psm", .. }));
-    }
-
-    #[test]
-    fn stable_names_are_path_safe() {
-        assert_eq!(
-            stable_name("https://example.com/a file.png"),
-            "https___example.com_a_file.png"
-        );
     }
 
     #[test]

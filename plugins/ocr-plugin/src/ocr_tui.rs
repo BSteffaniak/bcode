@@ -54,7 +54,13 @@ fn request_rows(
         text(arguments, "path").map(|path| context.display_path(path).to_string()),
         style,
     );
-    for key in ["url", "language", "engine", "max_bytes"] {
+    for key in [
+        "url",
+        "language",
+        "engine",
+        "max_bytes",
+        "max_download_bytes",
+    ] {
         push_kv(&mut rows, key, value(arguments, key), style);
     }
     rows
