@@ -1010,6 +1010,7 @@ pub type PluginSecretResolver = Arc<
 /// Resolved per-plugin host configuration.
 #[derive(Clone)]
 pub struct ResolvedPluginConfig {
+    /// Unredacted configuration, which the `Debug` output includes.
     pub config: serde_json::Value,
     /// Form of `config` safe to show in diagnostics.
     pub redacted_config: serde_json::Value,
@@ -1380,7 +1381,7 @@ impl LoadedPlugin {
     /// Return resource authority for the actual selected frontend activation.
     ///
     /// # Errors
-    /// Returns an error for backend selection, closure or unsupported native authority.
+    /// Returns an error for a backend selection or an inactive activation.
     pub fn frontend_activation_scope(
         &self,
     ) -> Result<bmux_plugin_runtime::ActivationScope, PluginLoadError> {
@@ -2761,6 +2762,9 @@ pub struct PluginInvocationBridge {
 
 impl PluginInvocationBridge {
     /// Attach a host-admitted resolver to this invocation, not to plugin configuration.
+    ///
+    /// The invocation then carries no configuration secrets, even for a plugin with
+    /// [`PluginCredentialDelivery::Configuration`], which cannot read through the resolver either.
     #[must_use]
     pub fn with_credentials(mut self, resolver: SensitiveCredentialResolver) -> Self {
         self.credentials = Some(resolver);
@@ -4297,6 +4301,11 @@ impl PluginRuntimeHost {
     /// # Errors
     ///
     /// Returns an error when selection, loading, activation, or presentation validation fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a loaded plugin declares exclusive concurrency and this is called outside a
+    /// Tokio runtime.
     pub fn load_discovered_with_static_bundled_and_config(
         selection: &PluginSelection,
         discovered_plugins: Vec<RegisteredPlugin>,
@@ -5366,6 +5375,12 @@ impl PluginRuntimeHost {
 }
 
 impl From<PluginHost> for PluginRuntimeHost {
+    /// Start the runtime executors of the loaded plugins.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a loaded plugin declares exclusive concurrency and this is called outside a
+    /// Tokio runtime.
     fn from(mut host: PluginHost) -> Self {
         let loaded = std::mem::take(&mut host.loaded);
         // Cleanup-only executors retain callback ownership without entering discovery.
@@ -6406,7 +6421,8 @@ impl PluginHost {
     ///
     /// # Errors
     ///
-    /// Returns the first event encoding or handler error.
+    /// Returns the first event encoding or handler error; the remaining subscribers do not receive
+    /// the event.
     pub fn publish_event(
         &self,
         topic: impl Into<String>,

@@ -49,7 +49,8 @@ pub struct SharedActivationContext {
     pub native: bmux_plugin_sdk::NativeLifecycleContext,
     /// Live activation host/registration bridge, retained through cleanup.
     pub services: bmux_plugin_sdk::definition::PluginHostServices,
-    /// Invocation-bound host dispatcher used by the shared native runtime.
+    /// Identity of the selected dispatcher, checked against later selections.
+    /// No invocation calls it.
     pub dispatch: Arc<dyn bmux_plugin_sdk::HostServiceDispatch>,
     /// Explicit selected concurrency policy.
     pub concurrency: bmux_plugin_runtime::PluginConcurrencyConfig,
@@ -147,7 +148,8 @@ impl SharedActivationContext {
         }
     }
 
-    /// Enumerate unresolved selected-owner sessions after author observer loss.
+    /// Enumerate selected-owner sessions after author observer loss.
+    /// Released sessions stay listed until [`Self::forget_released_product_host`].
     /// Recovery remains available after activation closure. Limit is capped at 100.
     ///
     /// # Errors
@@ -904,6 +906,7 @@ impl ProductHostSession {
     }
 
     /// Join every retained child and session admission without releasing outcomes.
+    /// Closes the session and requests cancellation as [`ProductHostJob::join`] does.
     /// Dropping this observer retains all ownership for a later retry.
     ///
     /// # Errors
