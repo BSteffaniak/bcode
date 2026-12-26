@@ -31,8 +31,8 @@ pub const DISPATCH_TOOL: &str = "harness.dispatch";
 /// Finished tasks listed, most recent first; open tasks are always listed.
 const LISTED_FINISHED_TASKS: usize = 16;
 
-/// One `harness.enqueue` task: the `harness.delegate` options of a Bcode child plus queue
-/// fields.
+/// One `harness.enqueue` task: the `harness.delegate` options of a Bcode child, except
+/// `cancel_with_turn`, plus queue fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnqueueTaskInput {
