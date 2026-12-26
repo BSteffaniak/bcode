@@ -34,10 +34,22 @@ pub struct ImportApplicationFailure {
 /// Import access through the existing source routing and canonical import owners.
 pub trait ImportApplication: Sync {
     /// Discover source metadata without importing history.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the host is shutting down or cannot be reached, a provider cannot list its
+    /// sources, source ownership is invalid or ambiguous, or the response exceeds its limit.
     fn import_sources(
         &self,
     ) -> impl Future<Output = Result<crate::ListImportSourcesResponse, ImportApplicationFailure>> + Send;
-    /// Read one source-owned bounded discovery page.
+    /// Discover importable sessions from the requested source, or from every enabled source
+    /// when the request names none. The result is size-limited and not paginated.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the cases listed for [`Self::import_sources`], and when the requested source ID
+    /// is malformed, unknown or disabled, a provider's discovery fails or returns a source it
+    /// does not own, or the combined result exceeds its limit.
     fn discover_importable_sessions(
         &self,
         request: crate::DiscoverImportableSessionsRequest,
@@ -45,11 +57,23 @@ pub trait ImportApplication: Sync {
         Output = Result<crate::DiscoverImportableSessionsResponse, ImportApplicationFailure>,
     > + Send;
     /// Read source-owned import material without making it canonical implicitly.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the cases listed for [`Self::import_sources`], and when a request field is
+    /// empty, the source is unknown or disabled, or its provider cannot load the session.
     fn load_importable_session(
         &self,
         request: crate::LoadImportableSessionRequest,
     ) -> impl Future<Output = Result<crate::ImportableSession, ImportApplicationFailure>> + Send;
     /// Explicitly import through canonical identity, collision and ownership checks.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the host is shutting down or cannot be reached, the working directory is not
+    /// absolute, import is disabled, the source or session cannot be found, or loading or
+    /// creating the session fails. It can also fail after the session was imported, if that
+    /// session cannot be read at the selected location or is active for an incompatible client.
     fn import_session(
         &self,
         request: ApplicationImportRequest,
