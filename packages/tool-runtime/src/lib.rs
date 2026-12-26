@@ -87,7 +87,8 @@ async fn process_capture_scope<F: std::future::Future>(
     }
 }
 
-/// Unique managed tool execution identifier.
+/// Managed tool execution identifier, issued sequentially by each [`ToolExecutionRuntime`] and
+/// therefore not unique across separately created runtimes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ToolExecutionId(u64);
 
@@ -102,10 +103,18 @@ impl ToolExecutionId {
 /// Managed process execution request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessExecutionRequest {
+    /// Program to spawn directly, without an implicit shell; must not be blank.
     pub program: String,
     pub args: Vec<String>,
+    /// Working directory of the child; `None` uses the parent's.
     pub cwd: Option<std::path::PathBuf>,
+    /// Limit on how long the spawned process may run; time spent queued does not count.
+    ///
+    /// It does not limit output collection after the process exits on its own, which a descendant
+    /// holding an output pipe open can delay.
     pub timeout: Option<Duration>,
+    /// Maximum bytes retained in the result for each of stdout and stderr. Streamed
+    /// [`ProcessOutputEvent`]s are not limited by it.
     pub max_output_bytes: usize,
     /// Whether to inherit the parent process environment.
     pub inherit_environment: bool,
@@ -118,7 +127,11 @@ pub struct ProcessExecutionRequest {
 /// Captured process output stream bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessCapturedOutput {
+    /// Leading bytes of the stream, up to [`ProcessExecutionRequest::max_output_bytes`]. Empty if
+    /// the execution timed out.
     pub bytes: Vec<u8>,
+    /// Whether bytes beyond the limit were dropped. `false` if the execution timed out, even
+    /// though any output is omitted.
     pub truncated: bool,
 }
 
@@ -138,8 +151,13 @@ pub enum ProcessTermination {
 pub struct ProcessExecutionResult {
     pub id: ToolExecutionId,
     pub termination: ProcessTermination,
+    /// Whether the process was terminated because its timeout elapsed. Captured output is then
+    /// omitted from this result.
     pub timed_out: bool,
+    /// Whether the process was terminated because cancellation was requested while it ran.
     pub cancelled: bool,
+    /// Milliseconds from just before spawning until output collection finished, excluding time
+    /// spent queued.
     pub duration_ms: u64,
     pub stdout: ProcessCapturedOutput,
     pub stderr: ProcessCapturedOutput,
@@ -150,6 +168,8 @@ pub struct ProcessExecutionResult {
 pub struct ProcessOutputEvent {
     pub id: ToolExecutionId,
     pub stream: ProcessOutputStream,
+    /// Position of this chunk within its stream, starting at 1; stdout and stderr are numbered
+    /// independently.
     pub sequence: u64,
     pub bytes: Vec<u8>,
 }
@@ -165,9 +185,15 @@ pub enum ProcessOutputStream {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolRuntimeStatus {
     pub running: usize,
+    /// Executions waiting for a concurrency slot.
     pub queued: usize,
+    /// Executions that returned a result without being cancelled, including timeouts and
+    /// unsuccessful exits.
     pub completed: u64,
+    /// Executions that ended in an error other than cancellation. Rejected invalid requests are
+    /// not counted.
     pub failed: u64,
+    /// Executions cancelled while queued or running, or whose future was dropped before finishing.
     pub cancelled: u64,
 }
 
@@ -291,10 +317,14 @@ impl ToolExecutionCancelHandle {
 pub enum ToolRuntimeError {
     #[error("invalid process request: {0}")]
     InvalidRequest(String),
+    /// Spawning, waiting for, terminating, or reading output from the process failed.
     #[error("process IO error: {0}")]
     Io(#[from] std::io::Error),
+    /// An output reader task failed, for example because the output callback panicked.
     #[error("process task join error: {0}")]
     Join(#[from] tokio::task::JoinError),
+    /// The execution was cancelled before its process was spawned. Cancelling a running process
+    /// instead yields a result with [`ProcessExecutionResult::cancelled`] set.
     #[error("process execution was cancelled")]
     Cancelled,
 }
@@ -310,6 +340,12 @@ pub struct ToolExecutionRuntime {
 
 impl ToolExecutionRuntime {
     /// Create a runtime with a maximum number of concurrently running executions.
+    ///
+    /// A limit of zero is raised to one.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `max_concurrent` exceeds [`Semaphore::MAX_PERMITS`].
     #[must_use]
     pub fn new(max_concurrent: usize) -> Self {
         let max_concurrent = max_concurrent.max(1);
@@ -356,7 +392,10 @@ impl ToolExecutionRuntime {
 
     /// Cancel a queued or currently running execution by ID and return a ready result.
     ///
-    /// Cancellation is signalled immediately when this method is called.
+    /// Cancellation is signalled immediately when this method is called. The result is `false` if
+    /// no execution with this ID is queued or running, such as when a reserved handle has not been
+    /// used yet. A `true` result does not guarantee that the process is terminated by the request,
+    /// since it may already have exited.
     #[must_use = "await the result to determine whether the execution was registered"]
     pub fn cancel(&self, id: ToolExecutionId) -> impl std::future::Future<Output = bool> {
         let cancel = {
@@ -379,7 +418,12 @@ impl ToolExecutionRuntime {
     ///
     /// # Errors
     ///
-    /// Returns an error when process spawning, output collection, or task joining fails.
+    /// Returns an error when the program is blank, the execution is cancelled before spawning, or
+    /// process spawning, waiting, termination, output collection, or task joining fails.
+    ///
+    /// # Panics
+    ///
+    /// May panic if awaited outside a Tokio runtime with its I/O and time drivers enabled.
     pub async fn run_process(
         &self,
         request: ProcessExecutionRequest,
@@ -391,7 +435,12 @@ impl ToolExecutionRuntime {
     ///
     /// # Errors
     ///
-    /// Returns an error when process spawning, output collection, or task joining fails.
+    /// Returns an error when the program is blank, the execution is cancelled before spawning, or
+    /// process spawning, waiting, termination, output collection, or task joining fails.
+    ///
+    /// # Panics
+    ///
+    /// May panic if awaited outside a Tokio runtime with its I/O and time drivers enabled.
     pub async fn run_process_cancellable(
         &self,
         request: ProcessExecutionRequest,
@@ -403,9 +452,17 @@ impl ToolExecutionRuntime {
 
     /// Run a process and emit output events as chunks are read.
     ///
+    /// Calls to `on_output` are serialized across stdout and stderr, so a slow callback delays
+    /// reading of both.
+    ///
     /// # Errors
     ///
-    /// Returns an error when process spawning, output collection, or task joining fails.
+    /// Returns an error when the program is blank, the execution is cancelled before spawning, or
+    /// process spawning, waiting, termination, output collection, or task joining fails.
+    ///
+    /// # Panics
+    ///
+    /// May panic if awaited outside a Tokio runtime with its I/O and time drivers enabled.
     pub async fn run_process_streaming(
         &self,
         request: ProcessExecutionRequest,
@@ -494,6 +551,7 @@ impl ToolExecutionRuntime {
 }
 
 impl Default for ToolExecutionRuntime {
+    /// Create a runtime that runs at most four executions concurrently.
     fn default() -> Self {
         Self::new(4)
     }
