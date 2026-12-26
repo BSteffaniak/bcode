@@ -363,11 +363,11 @@ and `member`, which choose how a series of commits or a stack is grouped for tha
 | `code_review.guide.export` | read | Renders a guide version as markdown with numbered citations. |
 | `code_review.guide_status` | read | Checks a pages guide: its pages, links and coverage. |
 | `code_review.guide_preferences` | guide | Reads or changes the user's standing guide preferences (`guide.learn_preferences = false` refuses saving). |
-| `code_review.list_threads` | read | The review's local threads (location, kind, severity, resolved, comments), pending suggestions, and a page of its pull requests' threads (`origin = "pull_request"`: pull request, authors, the first and latest comments, resolved, outdated, where each was written and where the review shows it). `include_resolved`, `path` (the file a thread was written on or is shown on, matched whole), `offset`, `limit` (50, at most 100); the page has `total`, `next_offset`, and how many resolved threads it left out. |
+| `code_review.list_threads` | read | The review's local threads (`location` now, `made_at` when it was made elsewhere, `outdated` with the `original` lines when its code changed, `place_unknown` when that could not be read, kind, severity, resolved, comments), pending suggestions, and a page of its pull requests' threads (`origin = "pull_request"`: pull request, authors, the first and latest comments, resolved, outdated, where each was written and where the review shows it). `include_resolved`, `path` (the file a thread was written on or is shown on, matched whole), `offset`, `limit` (50, at most 100); the page has `total`, `next_offset`, and how many resolved threads it left out. |
 | `code_review.get_thread` | read | One thread in full by `thread_id`: a local thread, or a pull request thread with its comments in order, links, and the diff hunk it was written on. |
 | `code_review.pull_request` | read, web | The pull request behind the review (by its pull request sources, else its branch): title, state, branches, review decision, CI checks, via the GitHub CLI with the user's credentials. |
 | `code_review.navigate` | read | Moves the reviewer's view to a file or line. |
-| `code_review.add_comment` | write | Drafts a comment on lines (`path`, `line`, `end_line`, `side`), a file, or the review, with an optional kind and severity. |
+| `code_review.add_comment` | write | Drafts a comment on lines (`path`, `line`, `end_line`, `side`), a file, or the review, with an optional kind and severity. The content of an uncommitted file it is on is kept as a Git object, so the comment can follow its code. |
 | `code_review.reply` | write | Replies in one of the review's local threads. |
 | `code_review.resolve_thread` | write | Resolves or reopens one of the review's local threads. |
 | `code_review.mark_viewed` | write | Marks many files viewed or not viewed at their current content in one call, selected by `paths`, a `glob`, `layers` (pull request numbers or source ids), `all`, or `unchanged_since_look` (files whose change is the same as when you last looked at their layer, or completed a pass); selectors narrow each other. Answers with the files changed, those already in that state and named paths not in the review. |
@@ -519,6 +519,26 @@ untracked, ignoring ignored files) from the data layer's file search, listed ins
 under the editor. `up`/`down` (or `ctrl+p`/`ctrl+n`) move, `tab` or `enter` accepts, `esc` closes
 the suggestions, and a click accepts one. Accepting replaces the `@word` under the cursor with
 `@<path>` as one undoable edit; while suggestions are open, `enter` never submits the comment.
+
+### Comments and changed files
+
+A comment belongs to the lines it was made on. When the file changes, the review looks for those
+lines and shows the comment at them: its card then says *moved from L12*. This works through
+several versions, rebases, renames and reverts, and for removed lines too. Only when the lines
+themselves changed, or when it is not clear where they are (for example several equal lines), is
+the comment *outdated*: it is shown on its file with the lines as they were. The threads panel
+(`shift+t`) shows current places, marks outdated comments, and has an *outdated* filter. A comment
+whose file or old version could not be read just now says *place unknown*; it is not outdated by
+that, and nothing is published until its place is known or it is resolved.
+
+Publishing uses the current place. An outdated comment goes into the review's summary with its
+old lines; when a GitHub review would get too long, old lines are left out and the preview says so.
+The stored place is where the comment was made and does not change. Comments that an
+earlier version of Bcode made do not always record enough to be followed: one on uncommitted
+changes stays at its line numbers while such lines exist, and one over both sides of a diff is
+outdated once the file changes.
+
+See [`code-review-v2-architecture.md`](code-review-v2-architecture.md), 5.3, for the rules.
 
 ### Viewed files
 
