@@ -2639,18 +2639,20 @@ impl SessionManager {
         session_id: SessionId,
     ) -> Result<SessionSummary, SessionError> {
         let handle = self.session_handle(session_id).await?;
+        // Once the session is out of the map and until its files are gone, a load would bring
+        // back a half-deleted session. Loads wait here instead, and then find nothing.
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
         let session = handle.summary().await?;
         if handle.client_count() != 0 {
             return Err(SessionError::ConnectedClients(session_id));
         }
-        {
-            let mut inner = self.inner.lock().await;
-            inner
-                .sessions
-                .remove(&session_id)
-                .ok_or(SessionError::NotFound(session_id))?;
-            inner.load_gates.remove(&session_id);
-        }
+        self.inner
+            .lock()
+            .await
+            .sessions
+            .remove(&session_id)
+            .ok_or(SessionError::NotFound(session_id))?;
         handle.shutdown().await?;
         if let Some(store) = &self.store {
             store
@@ -2665,6 +2667,7 @@ impl SessionManager {
                 }
             }
         }
+        self.inner.lock().await.load_gates.remove(&session_id);
         let _ = self.activity_tx.send(session_id);
         if let Some(parent) = session.parent_id {
             let _ = self.activity_tx.send(parent);
@@ -10779,6 +10782,44 @@ mod tests {
             restored.list_sessions(&test_working_directory()).await,
             [] as [bcode_session_models::SessionSummary; 0]
         );
+
+        std::fs::remove_dir_all(root).expect("temp dir should clean up");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_load_during_deletion_does_not_bring_the_session_back() {
+        let root = unique_temp_dir();
+        let manager = SessionManager::persistent(&root).expect("manager should initialize");
+        for _ in 0..20 {
+            let session = manager
+                .create_session(Some("Delete me".to_string()), test_working_directory())
+                .await
+                .expect("session should be created");
+            let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let loads = tokio::spawn({
+                let manager = manager.clone();
+                let deleted = std::sync::Arc::clone(&deleted);
+                async move {
+                    while !deleted.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = manager.session_summary(session.id).await;
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+
+            manager
+                .delete_session(session.id)
+                .await
+                .expect("session should delete");
+            deleted.store(true, std::sync::atomic::Ordering::Release);
+            loads.await.expect("loads should finish");
+
+            assert!(matches!(
+                manager.session_summary(session.id).await,
+                Err(SessionError::NotFound(id)) if id == session.id
+            ));
+        }
+        drop(manager);
 
         std::fs::remove_dir_all(root).expect("temp dir should clean up");
     }
