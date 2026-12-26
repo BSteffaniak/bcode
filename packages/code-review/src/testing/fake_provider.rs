@@ -38,6 +38,7 @@ pub struct FakeProvider {
     unlisted: Vec<u64>,
     closed: Mutex<Vec<u64>>,
     calls: Mutex<Vec<String>>,
+    loses_answers: std::sync::atomic::AtomicBool,
     conversation: Option<Mutex<FakeConversation>>,
 }
 
@@ -313,6 +314,13 @@ impl FakeProvider {
             .clone()
     }
 
+    /// From now on, make the changes to conversations that are asked for, but fail as if the
+    /// answers were lost.
+    pub fn lose_answers(&self) {
+        self.loses_answers
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Answer a conversation operation, `None` when `operation` is not one.
     fn converse(
         &self,
@@ -340,8 +348,23 @@ impl FakeProvider {
             .into_iter()
             .map(|pull| (pull.number, pull.head_oid))
             .collect();
-        let mut state = conversation.lock().expect("conversation lock");
-        Some(Ok(state.answer(operation, payload, &heads)))
+        let answer = conversation
+            .lock()
+            .expect("conversation lock")
+            .answer(operation, payload, &heads);
+        let changes = operation != contract::OP_PULLS_ACTIVITY.as_str()
+            && operation != contract::OP_REVIEW_PREVIEW.as_str();
+        if changes
+            && self
+                .loses_answers
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Some(Err(ProviderCallError {
+                code: bcode_code_review_models::REVIEW_SOURCE_ERROR_OUTCOME_UNKNOWN.to_owned(),
+                message: "the result is unknown".to_owned(),
+            }));
+        }
+        Some(Ok(answer))
     }
 
     /// A provider for the fixture at `repo`.
@@ -354,6 +377,7 @@ impl FakeProvider {
             unlisted: Vec::new(),
             closed: Mutex::default(),
             calls: Mutex::default(),
+            loses_answers: false.into(),
             conversation: None,
         }
     }

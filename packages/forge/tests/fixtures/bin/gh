@@ -1,0 +1,19 @@
+#!/bin/sh
+# A stand-in for `gh` in tests. It never uses the network.
+#
+# It is signed in to nothing. The n-th `gh api` call in a directory is recorded in `calls/<n>`
+# (`args` and `input`) and prints `answers/<n>.out`, or fails with `answers/<n>.err`.
+if [ "$1" != api ]; then
+    echo "You are not logged into any GitHub hosts. To log in, run: gh auth login" >&2
+    exit 1
+fi
+mkdir -p calls
+n=1
+while ! mkdir "calls/$n" 2>/dev/null; do n=$((n + 1)); done
+printf '%s\n' "$@" >"calls/$n/args"
+cat >"calls/$n/input"
+if [ -f "answers/$n.out" ]; then cat "answers/$n.out"; fi
+if [ -f "answers/$n.err" ]; then
+    cat "answers/$n.err" >&2
+    exit 1
+fi

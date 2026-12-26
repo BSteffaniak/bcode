@@ -328,6 +328,35 @@ fn a_reply_sent_now_reaches_the_thread() {
 }
 
 #[test]
+fn a_reply_that_may_have_been_posted_is_not_held_to_be_sent_again() {
+    let fixture = fixture();
+    let backend = backend(&fixture, everything());
+    let (mut scenario, _) = open_pull(&backend, &fixture);
+    let provider = backend.provider().expect("provider");
+    provider.lose_answers();
+    click(&mut scenario, "Reply");
+    scenario.paste("Because the spec says so.");
+    let screen = scenario.frame();
+    let row = screen.find("Add to review").expect("composer").y;
+    let x = screen.column_of(row, " Reply ").expect("reply button");
+    scenario.click(x + 1, row);
+    let screen = settled(&mut scenario);
+    let thread = &provider.activity(PULL).expect("activity").threads[0];
+    let posted = |body: &str| thread.comments.iter().filter(|c| c.body == body).count();
+    assert_eq!(posted("Because the spec says so."), 1);
+    assert!(
+        screen.contains("The reply may have been posted"),
+        "{}",
+        screen.text()
+    );
+    assert!(
+        !screen.contains("held for your review"),
+        "{}",
+        screen.text()
+    );
+}
+
+#[test]
 fn a_provider_that_only_reads_shows_the_conversation_without_actions() {
     let fixture = fixture();
     let read_only = ConversationCapabilities {

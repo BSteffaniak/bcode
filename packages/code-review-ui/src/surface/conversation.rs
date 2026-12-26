@@ -667,15 +667,26 @@ impl ReviewSurface {
                     self.notes.set_remote_resolved(thread, !resolved);
                     self.sync_notes();
                 }
+                let unknown = code == bcode_code_review_models::REVIEW_SOURCE_ERROR_OUTCOME_UNKNOWN;
                 let what = match change {
+                    Change::Reply { .. } if unknown => "The reply may have been posted",
+                    Change::Comment { .. } if unknown => "The comment may have been posted",
                     Change::Reply { .. } => "Could not reply",
                     Change::Comment { .. } => "Could not comment",
                     Change::Resolve { resolved: true, .. } => "Could not resolve the thread",
                     Change::Resolve { .. } => "Could not reopen the thread",
                 };
-                let body = conv::error_text(&code, &message);
-                // A failed reply keeps its text: it is held for the review, to send again.
-                if let (Change::Reply { body: text, .. }, Some(thread)) = (change, thread)
+                let mut body = conv::error_text(&code, &message);
+                // A failed reply keeps its text: it is held for the review, to send again. One
+                // that may have been posted is not, or the next review could post it twice; its
+                // text is shown instead.
+                if unknown {
+                    if let Change::Reply { body: text, .. } | Change::Comment { body: text } =
+                        change
+                    {
+                        body = format!("{body}\n\n{text}");
+                    }
+                } else if let (Change::Reply { body: text, .. }, Some(thread)) = (change, thread)
                     && self.reply_remote(thread, text.clone(), false).is_ok()
                 {
                     self.sync_notes();

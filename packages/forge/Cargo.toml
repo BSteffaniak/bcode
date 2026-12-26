@@ -21,6 +21,9 @@ tokio = { workspace = true, features = [
     "time",
 ], optional = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [features]
 default          = []
 fail-on-warnings = []

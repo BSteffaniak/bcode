@@ -284,6 +284,9 @@ pub enum ForgeError {
     Forbidden(String),
     /// The forge could not be reached, failed on its side, or is rate limiting.
     Unavailable(String),
+    /// A change was sent, but whether the forge made it is not known (for example because the
+    /// answer was lost). Sending it again could make it twice.
+    OutcomeUnknown(String),
 }
 
 impl ForgeError {
@@ -297,6 +300,7 @@ impl ForgeError {
             Self::Failed(_) => Self::Failed(message),
             Self::Forbidden(_) => Self::Forbidden(message),
             Self::Unavailable(_) => Self::Unavailable(message),
+            Self::OutcomeUnknown(_) => Self::OutcomeUnknown(message),
         }
     }
 }
@@ -308,7 +312,8 @@ impl std::fmt::Display for ForgeError {
             Self::Unauthenticated(message)
             | Self::Failed(message)
             | Self::Forbidden(message)
-            | Self::Unavailable(message) => formatter.write_str(message),
+            | Self::Unavailable(message)
+            | Self::OutcomeUnknown(message) => formatter.write_str(message),
         }
     }
 }
@@ -365,6 +370,30 @@ mod tests {
             parsed("git@ghe.example.com:team/tool.git"),
             Some(("ghe.example.com".into(), "team".into(), "tool".into()))
         );
+    }
+
+    #[test]
+    fn nested_groups_are_kept_whole_or_refused() {
+        for url in [
+            "https://gitlab.com/group/sub/deep/tool.git",
+            "https://gitlab.com/group/sub/deep/tool/",
+            "ssh://git@gitlab.com:22/group/sub/deep/tool.git",
+            "git@gitlab.com:group/sub/deep/tool.git",
+        ] {
+            assert_eq!(
+                parsed(url),
+                Some(("gitlab.com".into(), "group/sub/deep".into(), "tool".into())),
+                "{url}"
+            );
+        }
+        // Addresses of pages, and hosts that have no nested groups.
+        for url in [
+            "https://github.com/octo/hello/tree/main",
+            "git@github.com:octo/sub/hello.git",
+            "https://gitlab.com/group/sub/tool/-/tree/main",
+        ] {
+            assert_eq!(parsed(url), None, "{url}");
+        }
     }
 
     #[test]

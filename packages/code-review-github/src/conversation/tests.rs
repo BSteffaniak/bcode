@@ -563,3 +563,184 @@ fn diff_hunks_keep_their_end_within_bounds() {
     assert!(kept.starts_with("… 6 earlier lines"));
     assert!(kept.ends_with(&format!("+9 {}", "x".repeat(1_000))));
 }
+
+/// Run the calling test, `name`, again in a process that finds the stand-in for `gh` and no
+/// token: every request goes to the stand-in, none to GitHub. Returns whether this is that
+/// process.
+fn with_stand_in_gh(name: &str) -> bool {
+    const MARK: &str = "BCODE_TEST_STAND_IN_GH";
+    if std::env::var_os(MARK).is_some() {
+        return true;
+    }
+    let bin = concat!(env!("CARGO_MANIFEST_DIR"), "/../forge/tests/fixtures/bin");
+    let path = std::env::var("PATH").unwrap_or_default();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            &format!("conversation::tests::{name}"),
+            "--exact",
+            "--nocapture",
+        ])
+        .env(MARK, "1")
+        .env("PATH", format!("{bin}:{path}"))
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+/// Run `change` on a pull request where the stand-in for `gh` prints or fails with `answers`; the
+/// outcome, and how many requests were sent.
+fn with_answers<T>(
+    answers: &[Result<Value, &str>],
+    change: impl FnOnce(PullLocator) -> Result<T, ReviewSourceError>,
+) -> (Result<T, ReviewSourceError>, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("answers")).unwrap();
+    for (index, answer) in answers.iter().enumerate() {
+        let (kind, text) = match answer {
+            Ok(value) => ("out", value.to_string()),
+            Err(error) => ("err", (*error).to_owned()),
+        };
+        let file = dir.path().join(format!("answers/{}.{kind}", index + 1));
+        std::fs::write(file, text).unwrap();
+    }
+    let outcome = change(PullLocator {
+        repo_path: dir.path().display().to_string(),
+        repository: Some("octo/hello".to_owned()),
+        number: 7,
+    });
+    let calls = std::fs::read_dir(dir.path().join("calls")).map_or(0, Iterator::count);
+    (outcome, calls)
+}
+
+/// Submit a review with one held reply, [`with_answers`].
+fn submit_with_reply(
+    answers: &[Result<Value, &str>],
+) -> (Result<ReviewSubmitResponse, ReviewSourceError>, usize) {
+    with_answers(answers, |pull| {
+        super::submit_review(&ReviewSubmitRequest {
+            pull,
+            replies: vec![HeldReply {
+                thread_id: "T1".to_owned(),
+                body: "Because.".to_owned(),
+            }],
+            ..submit_request(None, false)
+        })
+    })
+}
+
+#[test]
+fn a_change_github_did_not_return_has_an_unknown_result() {
+    if !with_stand_in_gh("a_change_github_did_not_return_has_an_unknown_result") {
+        return;
+    }
+    let pull = || {
+        Ok(json!({ "data": { "repository": { "pullRequest":
+            { "id": "PR7", "headRefOid": "abc" } } } }))
+    };
+    let unknown = |error: Option<ReviewSourceError>| {
+        assert!(
+            matches!(error, Some(ReviewSourceError::OutcomeUnknown(_))),
+            "{error:?}"
+        );
+    };
+    let (outcome, calls) = with_answers(
+        &[Ok(
+            json!({ "data": { "addPullRequestReviewThreadReply": { "comment": null } } }),
+        )],
+        |pull| {
+            reply_to_thread(&ThreadReplyRequest {
+                pull,
+                thread_id: "T1".to_owned(),
+                body: "Because.".to_owned(),
+            })
+        },
+    );
+    unknown(outcome.err());
+    assert_eq!(calls, 1);
+    let (outcome, calls) = with_answers(
+        &[pull(), Ok(json!({ "data": { "addComment": null } }))],
+        |pull| {
+            post_comment(&CommentPostRequest {
+                pull,
+                body: "Hello.".to_owned(),
+            })
+        },
+    );
+    unknown(outcome.err());
+    assert_eq!(calls, 2);
+    let (outcome, calls) = with_answers(
+        &[
+            pull(),
+            Ok(json!({ "data": { "addPullRequestReview": { "pullRequestReview": null } } })),
+        ],
+        |pull| {
+            super::submit_review(&ReviewSubmitRequest {
+                pull,
+                ..submit_request(None, false)
+            })
+        },
+    );
+    unknown(outcome.err());
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn a_lost_answer_never_sends_a_review_twice() {
+    const LOST: Result<Value, &str> = Err("Post \"https://api.github.com/graphql\": EOF");
+
+    if !with_stand_in_gh("a_lost_answer_never_sends_a_review_twice") {
+        return;
+    }
+    let pull = || {
+        Ok(json!({ "data": { "repository": { "pullRequest":
+            { "id": "PR7", "headRefOid": "abc" } } } }))
+    };
+    let review = |field: &str| {
+        Ok(json!({ "data": { field: { "pullRequestReview": { "id": "R1", "url": "u" } } } }))
+    };
+    let reply = || {
+        Ok(json!({ "data": { "addPullRequestReviewThreadReply": { "comment": { "id": "C1" } } } }))
+    };
+
+    let (outcome, calls) = submit_with_reply(&[pull(), LOST]);
+    assert!(
+        matches!(outcome, Err(ReviewSourceError::OutcomeUnknown(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(calls, 2);
+
+    // Deleting the unfinished review settles it: nothing was published.
+    let (outcome, calls) = submit_with_reply(&[
+        pull(),
+        review("addPullRequestReview"),
+        LOST,
+        review("deletePullRequestReview"),
+    ]);
+    assert!(
+        matches!(outcome, Err(ReviewSourceError::Unavailable(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(calls, 4);
+
+    // The review was submitted after all, so it cannot be deleted, and nobody knows.
+    let (outcome, calls) = submit_with_reply(&[
+        pull(),
+        review("addPullRequestReview"),
+        reply(),
+        LOST,
+        Err("gh: Can not delete a non-pending pull request review"),
+    ]);
+    assert!(
+        matches!(outcome, Err(ReviewSourceError::OutcomeUnknown(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(calls, 5);
+}

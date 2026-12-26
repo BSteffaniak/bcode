@@ -15,6 +15,9 @@ pub const REVIEW_SOURCE_ERROR_NOT_PERMITTED: &str = "not_permitted";
 pub const REVIEW_SOURCE_ERROR_STALE: &str = "stale";
 /// Error code: the forge could not be reached or is rate limiting.
 pub const REVIEW_SOURCE_ERROR_UNAVAILABLE: &str = "unavailable";
+/// Error code: a change was sent to the forge, but whether it was made is not known (for example
+/// because the answer was lost). Sending it again could make it twice.
+pub const REVIEW_SOURCE_ERROR_OUTCOME_UNKNOWN: &str = "outcome_unknown";
 
 impl VerdictSupport {
     /// Whether `verdict` is accepted.

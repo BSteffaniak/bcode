@@ -540,10 +540,17 @@ const COMMENT_FIELDS: &str =
 const ISSUE_COMMENT_FIELDS: &str =
     "id body createdAt updatedAt url author { __typename login url }";
 
+/// GitHub answered a change without an error, but left out `what` it made: it may exist.
+fn not_returned(what: &str) -> ReviewSourceError {
+    ReviewSourceError::OutcomeUnknown(format!(
+        "the result is unknown: GitHub reported no error, but did not return the {what}. It was \
+         not sent again; look at the pull request before you do"
+    ))
+}
+
 /// A comment the viewer just posted.
 fn posted(node: &Value) -> Result<CommentPostedResponse, ReviewSourceError> {
-    let mut comment = parse_comment(node, None)
-        .ok_or_else(|| ReviewSourceError::Failed("GitHub did not return the comment".into()))?;
+    let mut comment = parse_comment(node, None).ok_or_else(|| not_returned("comment"))?;
     comment.author.is_viewer = true;
     Ok(CommentPostedResponse { comment })
 }
@@ -928,7 +935,8 @@ pub fn submit_review(
         add_review(&repository, &request.pull, &input).map_err(stale)?
     } else {
         // Replies join a pending review, which is then submitted; a failure on the way deletes
-        // it so no half-made review is left behind.
+        // it so no half-made review is left behind. GitHub deletes only reviews that were not
+        // submitted, so a deletion that works also settles a step whose result was lost.
         let pending = add_review(&repository, &request.pull, &input).map_err(stale)?;
         let finished = add_replies(&repository, &request.pull, &pending.0, &request.replies)
             .and_then(|()| {
@@ -941,8 +949,15 @@ pub fn submit_review(
                 )
             });
         if let Err(error) = finished {
-            let _ = delete_pending(&repository, &request.pull, &pending.0);
-            return Err(error);
+            let deleted = delete_pending(&repository, &request.pull, &pending.0);
+            return Err(match (error, deleted) {
+                (ReviewSourceError::OutcomeUnknown(_), Ok(())) => ReviewSourceError::Unavailable(
+                    "an answer from GitHub was lost, so the unfinished review was deleted; \
+                     nothing was published, and it can be sent again"
+                        .to_owned(),
+                ),
+                (error, _) => error,
+            });
         }
         pending
     };
@@ -985,8 +1000,7 @@ fn add_review(
         json!({ "input": input }),
     )?;
     let review = &value["data"]["addPullRequestReview"]["pullRequestReview"];
-    let id = text(&review["id"])
-        .ok_or_else(|| ReviewSourceError::Failed("GitHub did not return the review".into()))?;
+    let id = text(&review["id"]).ok_or_else(|| not_returned("review"))?;
     Ok((id, text(&review["url"])))
 }
 

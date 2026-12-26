@@ -31,9 +31,15 @@ use serde_json::json;
 
 /// The public GitHub host.
 pub const GITHUB_HOST: &str = "github.com";
+/// GitHub's command-line client.
+const GH: &str = "gh";
 /// How long one HTTPS request may take.
 #[cfg(feature = "http")]
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// How long connecting may take. Shorter than [`TIMEOUT`], so that a host that does not answer
+/// fails as not connected (nothing was sent) rather than as a request without an answer.
+#[cfg(feature = "http")]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pauses before retrying a read GitHub answered as transiently failed (timed out, rate limited,
 /// unavailable): one retry per entry.
 const READ_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(1500)];
@@ -386,6 +392,63 @@ enum Variable<'a> {
     Number(u64),
 }
 
+/// Why a request brought no answer to use, and what GitHub can have done with it.
+#[derive(Debug)]
+struct SendFailure {
+    error: ForgeError,
+    delivery: Delivery,
+}
+
+/// What GitHub can have done with a request that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    /// It provably did not reach GitHub.
+    NotSent,
+    /// GitHub answered that it did not run it.
+    Refused,
+    /// It may have run.
+    Unknown,
+}
+
+impl SendFailure {
+    const fn new(delivery: Delivery, error: ForgeError) -> Self {
+        Self { error, delivery }
+    }
+
+    /// Whether the request (a `mutation` or a query) that failed this way over HTTPS may be sent
+    /// again through `gh`, and could fare better there.
+    const fn may_go_through_gh(&self, mutation: bool) -> bool {
+        match self.error {
+            ForgeError::Unauthenticated(_) => {
+                !mutation || !matches!(self.delivery, Delivery::Unknown)
+            }
+            ForgeError::Unavailable(_) => !mutation || matches!(self.delivery, Delivery::NotSent),
+            _ => false,
+        }
+    }
+}
+
+impl From<SendFailure> for ForgeError {
+    fn from(failure: SendFailure) -> Self {
+        failure.error
+    }
+}
+
+/// Whether running GraphQL document `query` twice could change something twice: whether it is
+/// anything but a plain query.
+fn may_change(query: &str) -> bool {
+    let query = query.trim_start();
+    !(query.starts_with('{') || query.starts_with("query"))
+}
+
+/// The error of a change whose outcome is not known, because of `cause`.
+fn outcome_unknown(cause: &str) -> ForgeError {
+    ForgeError::OutcomeUnknown(format!(
+        "the result is unknown: GitHub may have made this change, but no answer says so \
+         ({cause}). It was not sent again; look at the pull request before you do"
+    ))
+}
+
 /// A credential and where it came from (for display; never the value).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Token {
@@ -424,8 +487,16 @@ pub fn resolve_token(host: &str, token_env: Option<&str>, cwd: &Path) -> Result<
         host,
         token_env,
         |name| std::env::var(name).ok(),
-        || gh(&["auth", "token", "--hostname", host], cwd).ok(),
+        || gh_token(Path::new(GH), host, cwd),
     )
+}
+
+/// The token `program` (`gh`) is signed in to `host` with.
+fn gh_token(program: &Path, host: &str, cwd: &Path) -> Option<String> {
+    run_gh(program, &["auth", "token", "--hostname", host], cwd)
+        .ok()
+        .filter(|output| output.success)
+        .map(|output| output.stdout)
 }
 
 fn resolve_token_with(
@@ -475,6 +546,11 @@ pub struct GitHub {
     hosts: Vec<String>,
     token_env: Option<String>,
     cwd: PathBuf,
+    /// The `gh` to run; tests put another program here.
+    gh: PathBuf,
+    /// Where tests send HTTP requests instead of GitHub.
+    #[cfg(all(test, feature = "http"))]
+    endpoint: Option<String>,
     #[cfg(feature = "http")]
     sessions: Arc<Mutex<BTreeMap<String, Arc<HttpSession>>>>,
 }
@@ -490,8 +566,7 @@ struct HttpSession {
 
 #[cfg(feature = "http")]
 impl HttpSession {
-    fn new(host: &str, token_env: Option<&str>, cwd: &Path) -> Result<Self, ForgeError> {
-        let token = resolve_token(host, token_env, cwd)?;
+    fn new(token: Token) -> Result<Self, ForgeError> {
         // Requests from several threads share the session; a multi-threaded runtime drives their
         // connections while each caller blocks on its own request.
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -501,6 +576,7 @@ impl HttpSession {
             .map_err(|error| ForgeError::Failed(format!("could not start HTTP client: {error}")))?;
         let client = reqwest::Client::builder()
             .timeout(TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
             .user_agent(concat!("bcode/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| ForgeError::Failed(error.to_string()))?;
@@ -511,7 +587,7 @@ impl HttpSession {
         })
     }
 
-    fn post(&self, endpoint: &str, body: &Value) -> Result<Value, ForgeError> {
+    fn post(&self, endpoint: &str, body: &Value) -> Result<Value, SendFailure> {
         self.runtime.block_on(async {
             let response = self
                 .client
@@ -520,31 +596,66 @@ impl HttpSession {
                 .json(body)
                 .send()
                 .await
-                .map_err(|error| ForgeError::Unavailable(format!("{endpoint}: {error}")))?;
+                .map_err(|error| {
+                    let delivery = if error.is_connect() || error.is_builder() {
+                        Delivery::NotSent
+                    } else {
+                        Delivery::Unknown
+                    };
+                    let message = format!("{endpoint}: {}", with_causes(&error));
+                    SendFailure::new(delivery, ForgeError::Unavailable(message))
+                })?;
             let status = response.status();
-            let value: Value = response.json().await.map_err(|error| {
-                if status.is_server_error() {
-                    ForgeError::Unavailable(format!("{endpoint} answered {status}"))
-                } else {
-                    ForgeError::Failed(format!("{endpoint}: {error}"))
-                }
-            })?;
-            match status.as_u16() {
-                200 => Ok(value),
-                401 => Err(ForgeError::Unauthenticated(format!(
-                    "GitHub rejected the token from {}",
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                let message = format!(
+                    "GitHub rejected the token from {} (sign in with `gh auth login`, or set a \
+                     valid token)",
                     self.token.source
-                ))),
-                code => {
-                    let message = format!(
-                        "{endpoint} answered {code}: {}",
-                        value["message"].as_str().unwrap_or("no details")
-                    );
-                    Err(http_error(code, message))
-                }
+                );
+                return Err(SendFailure::new(
+                    Delivery::Refused,
+                    ForgeError::Unauthenticated(message),
+                ));
             }
+            // GitHub answers what it refuses with a client error; any other answer than 200 can
+            // come from something in between, after GitHub got the request.
+            let delivery = if status.is_client_error() {
+                Delivery::Refused
+            } else {
+                Delivery::Unknown
+            };
+            let answer = response.bytes().await.map_err(|error| {
+                let message = format!("{endpoint} answered {status}: {}", with_causes(&error));
+                SendFailure::new(delivery, ForgeError::Unavailable(message))
+            })?;
+            let value = serde_json::from_slice::<Value>(&answer);
+            if status == reqwest::StatusCode::OK {
+                return value.map_err(|error| {
+                    let message = format!("{endpoint}: unexpected answer: {error}");
+                    SendFailure::new(delivery, ForgeError::Failed(message))
+                });
+            }
+            let value = value.unwrap_or_default();
+            let code = status.as_u16();
+            let message = format!(
+                "{endpoint} answered {code}: {}",
+                value["message"].as_str().unwrap_or("no details")
+            );
+            Err(SendFailure::new(delivery, http_error(code, message)))
         })
     }
+}
+
+/// `error` and what caused it: an HTTP client's error alone does not say what went wrong.
+#[cfg(feature = "http")]
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        message = format!("{message}: {error}");
+        cause = error.source();
+    }
+    message
 }
 
 /// The error of an HTTP answer with `code` (other than 200 and 401).
@@ -567,6 +678,9 @@ impl GitHub {
             hosts: vec![GITHUB_HOST.to_owned()],
             token_env: None,
             cwd: cwd.into(),
+            gh: GH.into(),
+            #[cfg(all(test, feature = "http"))]
+            endpoint: None,
             #[cfg(feature = "http")]
             sessions: Arc::default(),
         }
@@ -607,9 +721,9 @@ impl GitHub {
     /// # Errors
     /// * [`ForgeError::UnsupportedHost`] when [`PullRequestSource::serves`] is false.
     /// * [`ForgeError::Unauthenticated`] when the HTTPS transport finds no token or GitHub
-    ///   rejects it (through `gh` alone, this is [`ForgeError::Failed`]).
+    ///   rejects it (or `gh` is not signed in).
     /// * [`ForgeError::Forbidden`] when GitHub refuses the request.
-    /// * [`ForgeError::Unavailable`] when GitHub cannot be reached over HTTPS, fails on its side,
+    /// * [`ForgeError::Unavailable`] when GitHub cannot be reached, fails on its side,
     ///   or is rate limiting.
     /// * [`ForgeError::Failed`] for other failures.
     ///
@@ -794,11 +908,7 @@ impl GitHub {
                 Ok(value) => Ok((value, Transport::Http)),
                 Err(http) => match self.cli(repository, query, &all) {
                     Ok(value) => Ok((value, Transport::Cli)),
-                    // Report why the preferred way failed, and that the fallback did too.
-                    Err(cli) => {
-                        let message = format!("{http}; gh: {cli}");
-                        Err(http.with_message(message))
-                    }
+                    Err(cli) => Err(both_failed(http.error, &cli.error)),
                 },
             },
         }
@@ -811,10 +921,8 @@ impl GitHub {
         _repository: &RepositoryRef,
         _query: &str,
         _variables: &[(&str, Variable<'_>)],
-    ) -> Result<Value, ForgeError> {
-        Err(ForgeError::Failed(
-            "the HTTPS transport is not built into this binary (use `gh`)".into(),
-        ))
+    ) -> Result<Value, SendFailure> {
+        Err(no_http())
     }
 
     #[cfg(feature = "http")]
@@ -823,7 +931,7 @@ impl GitHub {
         repository: &RepositoryRef,
         query: &str,
         variables: &[(&str, Variable<'_>)],
-    ) -> Result<Value, ForgeError> {
+    ) -> Result<Value, SendFailure> {
         let variables: serde_json::Map<String, Value> = variables
             .iter()
             .map(|(name, value)| {
@@ -840,26 +948,37 @@ impl GitHub {
 
     /// Post a GraphQL request `body` (`{query, variables}`) to `host` over HTTPS.
     #[cfg(feature = "http")]
-    fn http_body(&self, host: &str, body: &Value) -> Result<Value, ForgeError> {
+    fn http_body(&self, host: &str, body: &Value) -> Result<Value, SendFailure> {
         let endpoint = if host == GITHUB_HOST {
             "https://api.github.com/graphql".to_owned()
         } else {
             format!("https://{host}/api/graphql")
         };
+        #[cfg(test)]
+        let endpoint = self.endpoint.clone().unwrap_or(endpoint);
         // The lock covers finding the session only; requests run concurrently on it.
         let session = {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             match sessions.entry(host.to_owned()) {
                 Entry::Occupied(entry) => Arc::clone(entry.get()),
-                Entry::Vacant(entry) => Arc::clone(entry.insert(Arc::new(HttpSession::new(
-                    host,
-                    self.token_env.as_deref(),
-                    &self.cwd,
-                )?))),
+                Entry::Vacant(entry) => {
+                    let session = resolve_token_with(
+                        host,
+                        self.token_env.as_deref(),
+                        |name| std::env::var(name).ok(),
+                        || gh_token(&self.gh, host, &self.cwd),
+                    )
+                    .and_then(HttpSession::new)
+                    .map_err(|error| SendFailure::new(Delivery::NotSent, error))?;
+                    Arc::clone(entry.insert(Arc::new(session)))
+                }
             }
         };
         let result = session.post(&endpoint, body);
-        if matches!(result, Err(ForgeError::Unauthenticated(_))) {
+        if result
+            .as_ref()
+            .is_err_and(|failure| matches!(failure.error, ForgeError::Unauthenticated(_)))
+        {
             // A rejected token is resolved again next time (it may have been refreshed), unless
             // another request already replaced the session.
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -875,39 +994,38 @@ impl GitHub {
 
     #[cfg(not(feature = "http"))]
     #[allow(clippy::unused_self)] // the same shape as the HTTPS transport
-    fn http_body(&self, _host: &str, _body: &Value) -> Result<Value, ForgeError> {
-        Err(ForgeError::Failed(
-            "the HTTPS transport is not built into this binary (use `gh`)".into(),
-        ))
+    fn http_body(&self, _host: &str, _body: &Value) -> Result<Value, SendFailure> {
+        Err(no_http())
     }
 
     /// Send a GraphQL request `body` (`{query, variables}`) to `host` through `gh`, the body on
     /// standard input (so variables can be any JSON).
-    fn cli_body(&self, host: &str, body: &Value) -> Result<Value, ForgeError> {
-        let output = run_gh_with_input(
+    fn cli_body(&self, host: &str, body: &Value) -> Result<Value, SendFailure> {
+        gh_answer(run_gh_with_input(
+            &self.gh,
             &["api", "graphql", "--hostname", host, "--input", "-"],
             &self.cwd,
             &body.to_string(),
-        )?;
-        match serde_json::from_str::<Value>(&output.stdout) {
-            Ok(value) if value.get("data").is_some_and(|data| !data.is_null()) => Ok(value),
-            Ok(_) | Err(_) if !output.success => Err(gh_failure(output.stderr)),
-            Ok(value) => Ok(value),
-            Err(error) => Err(ForgeError::Failed(format!("unexpected gh output: {error}"))),
-        }
+        )?)
     }
 
     /// Run any GraphQL request (a query or a mutation) on `host` with JSON `variables`, through
     /// the configured transport. The response is returned as GitHub sent it; a response that
     /// reports errors is left for the caller to interpret ([`check_response`]), except that
-    /// through `gh` one without data is an error. With [`Transport::Auto`] and the `http`
-    /// feature, `gh` is tried only when HTTPS fails as unauthenticated or unavailable (which
-    /// includes timeouts, server errors and rate limiting), so a mutation that GitHub applied
-    /// before such a failure runs again.
+    /// through `gh` one without data is an error, and that a mutation's fails when it leaves open
+    /// whether the mutation was applied.
+    ///
+    /// With [`Transport::Auto`] and the `http` feature, `gh` is tried when HTTPS fails as
+    /// unauthenticated or unavailable (which includes timeouts, server errors and rate limiting).
+    /// A mutation is sent through `gh` only when GitHub provably did not run it: there was no
+    /// token or no connection, or GitHub rejected the token (`gh` may be signed in with another).
     ///
     /// # Errors
     /// * [`ForgeError::UnsupportedHost`] for a host this client does not serve.
-    /// * The transport's failure (unauthenticated, forbidden, unavailable, failed).
+    /// * [`ForgeError::OutcomeUnknown`] when a mutation may have reached GitHub and no answer
+    ///   says whether it was applied. Do not send it again without looking.
+    /// * The transport's failure (unauthenticated, forbidden, unavailable, failed). A mutation
+    ///   that fails this way was not applied.
     ///
     /// # Panics
     /// As [`Self::open_pull_requests`].
@@ -915,23 +1033,34 @@ impl GitHub {
         if !self.hosts.iter().any(|served| served == host) {
             return Err(ForgeError::UnsupportedHost(host.to_owned()));
         }
+        let mutation = may_change(query);
         let body = json_body(query, variables);
-        match self.transport {
+        let answer = match self.transport {
             Transport::Http => self.http_body(host, &body),
             Transport::Cli => self.cli_body(host, &body),
             Transport::Auto if !cfg!(feature = "http") => self.cli_body(host, &body),
             Transport::Auto => match self.http_body(host, &body) {
-                Ok(value) => Ok(value),
-                // Only a request that never reached GitHub is retried through `gh`: a mutation
-                // GitHub answered must not run twice.
-                Err(http @ (ForgeError::Unauthenticated(_) | ForgeError::Unavailable(_))) => {
+                Err(http) if http.may_go_through_gh(mutation) => {
                     self.cli_body(host, &body).map_err(|cli| {
-                        let message = format!("{http}; gh: {cli}");
-                        http.with_message(message)
+                        SendFailure::new(cli.delivery, both_failed(http.error, &cli.error))
                     })
                 }
-                Err(other) => Err(other),
+                answer => answer,
             },
+        };
+        match answer {
+            Ok(value) if mutation && (gave_up(&value) || applied_with_errors(&value)) => {
+                Err(outcome_unknown(
+                    &check_response(&value)
+                        .err()
+                        .map_or_else(String::new, |error| error.to_string()),
+                ))
+            }
+            Ok(value) => Ok(value),
+            Err(failure) if mutation && failure.delivery == Delivery::Unknown => {
+                Err(outcome_unknown(&failure.error.to_string()))
+            }
+            Err(failure) => Err(failure.error),
         }
     }
 
@@ -973,7 +1102,7 @@ impl GitHub {
         repository: &RepositoryRef,
         query: &str,
         variables: &[(&str, Variable<'_>)],
-    ) -> Result<Value, ForgeError> {
+    ) -> Result<Value, SendFailure> {
         let mut args = vec![
             "api".to_owned(),
             "graphql".to_owned(),
@@ -993,16 +1122,23 @@ impl GitHub {
             }
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let output = run_gh(&args, &self.cwd)?;
-        // `gh` exits with an error when GitHub reports one, but still prints the response, whose
-        // errors the parsers interpret (a missing pull request is not a failure).
-        match serde_json::from_str::<Value>(&output.stdout) {
-            Ok(value) if value.get("data").is_some_and(|data| !data.is_null()) => Ok(value),
-            Ok(_) | Err(_) if !output.success => Err(gh_failure(output.stderr)),
-            Ok(value) => Ok(value),
-            Err(error) => Err(ForgeError::Failed(format!("unexpected gh output: {error}"))),
-        }
+        gh_answer(run_gh(&self.gh, &args, &self.cwd)?)
     }
+}
+
+/// The failure of the HTTPS transport in a build without it.
+#[cfg(not(feature = "http"))]
+fn no_http() -> SendFailure {
+    SendFailure::new(
+        Delivery::NotSent,
+        ForgeError::Failed("the HTTPS transport is not built into this binary (use `gh`)".into()),
+    )
+}
+
+/// Why the preferred way failed, and that the fallback did too.
+fn both_failed(http: ForgeError, cli: &ForgeError) -> ForgeError {
+    let message = format!("{http}; gh: {cli}");
+    http.with_message(message)
 }
 
 impl PullRequestSource for GitHub {
@@ -1027,67 +1163,138 @@ struct GhOutput {
     stderr: String,
 }
 
-/// Run `gh` in `cwd`.
-fn run_gh(args: &[&str], cwd: &Path) -> Result<GhOutput, ForgeError> {
-    let output = Command::new("gh")
-        .args(args)
-        .current_dir(cwd)
-        .env("GH_PROMPT_DISABLED", "1")
+/// Run `program` (`gh`) in `cwd`.
+fn run_gh(program: &Path, args: &[&str], cwd: &Path) -> Result<GhOutput, SendFailure> {
+    let output = gh_command(program, args, cwd)
         .output()
-        .map_err(|error| ForgeError::Failed(format!("gh is not available: {error}")))?;
-    Ok(GhOutput {
-        success: output.status.success(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-    })
+        .map_err(|error| gh_missing(&error))?;
+    Ok(output.into())
 }
 
-/// Run `gh` in `cwd` with `input` on its standard input.
-fn run_gh_with_input(args: &[&str], cwd: &Path, input: &str) -> Result<GhOutput, ForgeError> {
+/// Run `program` (`gh`) in `cwd` with `input` on its standard input.
+fn run_gh_with_input(
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+    input: &str,
+) -> Result<GhOutput, SendFailure> {
     use std::io::Write as _;
-    let mut child = Command::new("gh")
-        .args(args)
-        .current_dir(cwd)
-        .env("GH_PROMPT_DISABLED", "1")
+    let mut child = gh_command(program, args, cwd)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|error| ForgeError::Failed(format!("gh is not available: {error}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(input.as_bytes())
-            .map_err(|error| ForgeError::Failed(format!("could not write to gh: {error}")))?;
-    }
-    let output = child
+        .map_err(|error| gh_missing(&error))?;
+    // `gh` stops without reading its input when it is not signed in: what it printed then says
+    // more than the failed write.
+    let written = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut stdin| stdin.write_all(input.as_bytes()));
+    let unknown = |message| SendFailure::new(Delivery::Unknown, ForgeError::Failed(message));
+    let output: GhOutput = child
         .wait_with_output()
-        .map_err(|error| ForgeError::Failed(format!("gh did not finish: {error}")))?;
-    Ok(GhOutput {
-        success: output.status.success(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-    })
-}
-
-/// Run `gh` in `cwd`, returning its standard output.
-fn gh(args: &[&str], cwd: &Path) -> Result<String, ForgeError> {
-    let output = run_gh(args, cwd)?;
-    if output.success {
-        Ok(output.stdout)
-    } else {
-        Err(ForgeError::Failed(output.stderr))
+        .map_err(|error| unknown(format!("gh did not finish: {error}")))?
+        .into();
+    match written {
+        Err(error) if output.success || output.stderr.is_empty() => {
+            Err(unknown(format!("could not write to gh: {error}")))
+        }
+        _ => Ok(output),
     }
 }
 
-/// The error of a failed `gh` call, from what it printed.
-fn gh_failure(stderr: String) -> ForgeError {
+fn gh_command(program: &Path, args: &[&str], cwd: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("GH_PROMPT_DISABLED", "1");
+    command
+}
+
+fn gh_missing(error: &std::io::Error) -> SendFailure {
+    SendFailure::new(
+        Delivery::NotSent,
+        ForgeError::Failed(format!("gh is not available: {error}")),
+    )
+}
+
+impl From<std::process::Output> for GhOutput {
+    fn from(output: std::process::Output) -> Self {
+        Self {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        }
+    }
+}
+
+/// The response `gh api graphql` printed.
+///
+/// `gh` exits with an error when GitHub reports one, but still prints the response, whose errors
+/// the parsers interpret (a missing pull request is not a failure).
+fn gh_answer(output: GhOutput) -> Result<Value, SendFailure> {
+    match serde_json::from_str::<Value>(&output.stdout) {
+        Ok(value) if output.success || !value["data"].is_null() => Ok(value),
+        Ok(value) if response_errors(&value).is_some() => {
+            let delivery = if gave_up(&value) {
+                Delivery::Unknown
+            } else {
+                Delivery::Refused
+            };
+            Err(SendFailure::new(delivery, gh_failure(output.stderr).error))
+        }
+        Err(error) if output.success => Err(SendFailure::new(
+            Delivery::Unknown,
+            ForgeError::Failed(format!("unexpected gh output: {error}")),
+        )),
+        Ok(_) | Err(_) => Err(gh_failure(output.stderr)),
+    }
+}
+
+/// The failure of a `gh` call, from what it printed: GitHub's answers end in `(HTTP <code>)`, and
+/// connection failures are Go's (`Post "https://…": dial tcp …: connection refused`), except a
+/// failed name lookup (`error connecting to <host>`).
+fn gh_failure(stderr: String) -> SendFailure {
     let lower = stderr.to_ascii_lowercase();
-    if lower.contains("rate limit") || lower.contains("timeout") || lower.contains("http 5") {
-        ForgeError::Unavailable(stderr)
-    } else if lower.contains("http 403") || lower.contains("forbidden") {
-        ForgeError::Forbidden(stderr)
+    let says = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    let refused_or_unknown = if says(&["(http 4"]) {
+        Delivery::Refused
     } else {
-        ForgeError::Failed(stderr)
+        Delivery::Unknown
+    };
+    if says(&["http 401", "bad credentials", "gh auth login"]) {
+        SendFailure::new(Delivery::Refused, ForgeError::Unauthenticated(stderr))
+    } else if says(&["rate limit", "http 5"]) {
+        SendFailure::new(refused_or_unknown, ForgeError::Unavailable(stderr))
+    } else if says(&["http 403", "forbidden"]) {
+        SendFailure::new(refused_or_unknown, ForgeError::Forbidden(stderr))
+    } else if says(&[
+        "error connecting to",
+        ": dial tcp",
+        ": proxyconnect tcp",
+        "tls handshake timeout",
+        "tls: failed to verify certificate",
+    ]) {
+        SendFailure::new(Delivery::NotSent, ForgeError::Unavailable(stderr))
+    } else if says(&[
+        "timeout",
+        "timed out",
+        "deadline exceeded",
+        "connection reset",
+        "connection refused",
+        "connection lost",
+        "broken pipe",
+        "network is unreachable",
+        "no route to host",
+        "no such host",
+        ": eof",
+        "unexpected eof",
+    ]) {
+        SendFailure::new(refused_or_unknown, ForgeError::Unavailable(stderr))
+    } else {
+        SendFailure::new(refused_or_unknown, ForgeError::Failed(stderr))
     }
 }
 
@@ -1128,16 +1335,46 @@ pub fn transient_response(value: &Value) -> bool {
 
 /// Whether one GraphQL error is transient (see [`transient_response`]).
 fn transient_error(error: &Value) -> bool {
-    let kind = error["type"].as_str().unwrap_or_default();
+    rate_limited(error) || gave_up_on(error)
+}
+
+/// Whether one GraphQL error says that the request was not run because of a rate limit.
+fn rate_limited(error: &Value) -> bool {
+    error["type"].as_str() == Some("RATE_LIMITED")
+        || error["message"]
+            .as_str()
+            .is_some_and(|message| message.to_ascii_lowercase().contains("rate limit"))
+}
+
+/// Whether one GraphQL error says that GitHub stopped while it ran the request.
+fn gave_up_on(error: &Value) -> bool {
     let message = error["message"]
         .as_str()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    matches!(kind, "RATE_LIMITED" | "SERVICE_UNAVAILABLE")
+    error["type"].as_str() == Some("SERVICE_UNAVAILABLE")
         || message.contains("timeout")
         || message.contains("timed out")
         || message.contains("something went wrong while executing your query")
-        || message.contains("rate limit")
+}
+
+/// Whether GitHub reports errors next to a mutation's result: it was applied, and only reading
+/// its result failed.
+fn applied_with_errors(value: &Value) -> bool {
+    response_errors(value).is_some()
+        && value["data"]
+            .as_object()
+            .is_some_and(|data| data.values().any(|result| !result.is_null()))
+}
+
+/// Whether GitHub answered that it stopped while it ran the request, so that a mutation may have
+/// been applied.
+fn gave_up(value: &Value) -> bool {
+    response_errors(value).is_some_and(|errors| {
+        errors
+            .iter()
+            .any(|error| gave_up_on(error) && !rate_limited(error))
+    })
 }
 
 /// The errors of a GraphQL response, when it reports any.
@@ -1361,6 +1598,9 @@ fn parse_pull_request(node: &Value, viewer: Option<&str>) -> Option<PullRequest>
         }),
     })
 }
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod tests {

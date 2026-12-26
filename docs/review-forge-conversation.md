@@ -95,6 +95,8 @@ advertised by a capability:
   * not permitted;
   * stale (the pull request moved since the read);
   * unavailable;
+  * outcome unknown (a change was sent, but its answer was lost). It is never sent again by
+    itself, since it may have been made;
   * failed.
 
   The UI rolls back an optimistic change and says which of these it was.
@@ -303,7 +305,9 @@ Implemented end to end (not yet committed).
   * Batched GraphQL activity reads.
   * Mutations for replies, resolving, comments and reviews. Held replies go through a pending
     review, which is deleted if a step fails.
-  * The `stale`, `not_permitted` and `unavailable` error mapping.
+  * The `stale`, `not_permitted`, `unavailable` and `outcome_unknown` error mapping. A mutation
+    falls back from HTTPS to `gh` only when GitHub provably did not run it: it did not reach
+    GitHub, or GitHub rejected the token.
   * A conditional watch. Its fingerprint covers update time, head, decision, state, threads'
     resolution and comment counts, and the checks rollup. One rate-limit point per 50 pull
     requests per check, every 30 seconds by default, backing off while GitHub is unavailable.

@@ -87,6 +87,9 @@ pub enum ReviewSourceError {
     /// GitHub could not be reached, failed on its side, or is rate limiting.
     #[error("{0}")]
     Unavailable(String),
+    /// A change was sent, but whether GitHub made it is not known.
+    #[error("{0}")]
+    OutcomeUnknown(String),
     /// The pull request moved since it was read.
     #[error("{0}")]
     Stale(String),
@@ -107,6 +110,9 @@ impl ReviewSourceError {
             Self::Cancelled => bcode_code_review_models::REVIEW_SOURCE_ERROR_CANCELLED,
             Self::Forbidden(_) => REVIEW_SOURCE_ERROR_NOT_PERMITTED,
             Self::Unavailable(_) => REVIEW_SOURCE_ERROR_UNAVAILABLE,
+            Self::OutcomeUnknown(_) => {
+                bcode_code_review_models::REVIEW_SOURCE_ERROR_OUTCOME_UNKNOWN
+            }
             Self::Stale(_) => REVIEW_SOURCE_ERROR_STALE,
         }
     }
@@ -120,6 +126,7 @@ impl From<ForgeError> for ReviewSourceError {
             ForgeError::Failed(message) => Self::Failed(message),
             ForgeError::Forbidden(message) => Self::Forbidden(message),
             ForgeError::Unavailable(message) => Self::Unavailable(message),
+            ForgeError::OutcomeUnknown(message) => Self::OutcomeUnknown(message),
         }
     }
 }
