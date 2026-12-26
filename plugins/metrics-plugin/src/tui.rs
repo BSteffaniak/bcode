@@ -8,6 +8,12 @@ use bcode_plugin_sdk::tui::{
 use std::path::PathBuf;
 
 /// Metrics dashboard surface kind.
+///
+/// The surface reads the open options `metrics_path`, `query` and `session_id`; see
+/// [`dashboard_query_from_options`](crate::metrics_dashboard::dashboard_query_from_options) for
+/// the last two. A relative `metrics_path` is resolved against the request's `repo_path`, unless it
+/// starts with `.local`. Without `metrics_path`, the surface reads
+/// `$HOME/.local/state/bcode/metrics/events.jsonl`.
 pub const METRICS_DASHBOARD_SURFACE_KIND: &str = "metrics-dashboard";
 
 /// Register metrics TUI surfaces and their keymap actions.

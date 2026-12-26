@@ -1,4 +1,4 @@
-//! Statically bundled metrics CLI contribution.
+//! Metrics CLI contribution.
 
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_plugin_sdk::{
@@ -20,15 +20,25 @@ struct MetricsCli {
     #[arg(long)]
     json: bool,
     /// Print the daemon's in-memory metrics report as JSON.
+    ///
+    /// Takes precedence over --json.
     #[arg(long)]
     report: bool,
     /// Print an analysis of the daemon's in-memory metrics report as JSON.
+    ///
+    /// Takes precedence over --report and --json.
     #[arg(long)]
     analyze: bool,
     /// Write the daemon's in-memory metrics report to this file as JSON.
+    ///
+    /// Takes precedence over --analyze, --report and --json.
     #[arg(long)]
     html: Option<PathBuf>,
     /// Metrics event log path for the dashboard. Defaults to Bcode's persisted metrics store.
+    ///
+    /// A path with an extension stands for its parent directory. A relative path is resolved
+    /// against --repo, unless it starts with .local. Ignored with --json, --report, --analyze or
+    /// --html.
     #[arg(long)]
     path: Option<PathBuf>,
     /// Repository path used for plugin surface context.
