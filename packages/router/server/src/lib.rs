@@ -158,6 +158,9 @@ struct AttemptTelemetry {
 
 /// Starts the brouter HTTP server.
 ///
+/// `server.host` must be an IP address, in brackets if IPv6; host names such as
+/// `localhost` are not resolved.
+///
 /// # Errors
 ///
 /// Returns an error when the configuration is invalid, the bind address cannot
@@ -168,7 +171,8 @@ struct AttemptTelemetry {
 ///
 /// # Panics
 ///
-/// Panics if the HTTP client used to reach providers cannot be initialized.
+/// Panics if the HTTP client used to reach providers cannot be initialized, or
+/// if run outside a Tokio runtime with I/O enabled.
 pub async fn serve(config: BrouterConfig) -> Result<(), ServerError> {
     brouter_config::validate_config(&config)?;
     let bind_address = config.server.bind_address();
