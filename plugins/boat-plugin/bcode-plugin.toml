@@ -8,6 +8,12 @@ description  = "Remote machines on boat.dev"
 interface_id = "machine-provider/v1"
 name         = "boat.dev Machines"
 
+[[services]]
+class        = "service"
+description  = "What is left to use on boat.dev"
+interface_id = "machine-allowances/v1"
+name         = "boat.dev Allowance"
+
 [concurrency]
 max  = 8
 type = "limited"

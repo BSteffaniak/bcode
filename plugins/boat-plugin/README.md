@@ -11,3 +11,5 @@ Bcode daemon if it was started without `boat` on its `PATH`.
   slower than on a finished one; Bcode waits for the disk.
 * Sizes are boat's: `small`, `default`, `large`, `xlarge`.
 * A stopped machine's disk is kept for boat's retention period, 14 days at the time of writing.
+* `bcode machine status` shows the hours of the usual size that the plan still pays for and how long they
+  last at the present rate, counting every running sandbox of the account.

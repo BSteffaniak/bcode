@@ -7,8 +7,9 @@
 mod boat;
 
 use bcode_machine_models::{
-    Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
-    MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, contract,
+    Machine, MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
+    MachineDeleted, MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest,
+    allowances, contract,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::future::{Future, ready};
@@ -22,6 +23,7 @@ pub struct BoatPlugin {
 impl Plugin for BoatPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::MachineProvider>();
+        d.provide::<dyn allowances::v1::MachineAllowances>();
     }
 }
 
@@ -108,6 +110,15 @@ impl contract::v1::MachineProvider for BoatPlugin {
     }
 }
 
+impl allowances::v1::MachineAllowances for BoatPlugin {
+    fn allowance(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<MachineAllowance>> + Send {
+        ready(answer(self.boat.allowance()))
+    }
+}
+
 fn answer<T>(result: Result<T, boat::Failure>) -> author::Result<T> {
     result.map_err(|failure| author::Error::service(failure.code, failure.message))
 }
@@ -115,8 +126,14 @@ fn answer<T>(result: Result<T, boat::Failure>) -> author::Result<T> {
 bcode_plugin_sdk::declared_plugin!(
     BoatPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
-    provides = [(
-        contract::SERVICE_DESCRIPTOR,
-        bcode_machine_models::bpdl::SERVICE_PACKAGES
-    )],
+    provides = [
+        (
+            contract::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            allowances::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+    ],
 );
