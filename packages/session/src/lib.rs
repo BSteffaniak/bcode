@@ -108,6 +108,7 @@ pub mod storage_upgrade;
 pub mod storage_usage;
 mod store;
 mod store_executor;
+mod store_stamp;
 mod submission;
 mod subscription;
 mod tools;
@@ -160,6 +161,7 @@ use std::sync::{
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub use store::{SessionDiscoveryCandidate, SessionStore, SessionStoreError};
 use store_executor::SessionStoreExecutor;
+pub use store_stamp::SessionStoreStamp;
 use thiserror::Error;
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::spawn_blocking;
@@ -2950,6 +2952,43 @@ impl SessionManager {
         }
         let db = db::SessionDb::open_existing_turso_in_root(session_id, &store.root_path()).await?;
         Ok(db.history_page(query).await?)
+    }
+
+    /// Return a bounded canonical history page without waiting for another process.
+    ///
+    /// Reads like [`Self::session_history_page`], but tries only once to open the session
+    /// database. Use it for best-effort reads that must not wait while another daemon has the
+    /// session open.
+    ///
+    /// # Errors
+    ///
+    /// * [`SessionError::NotFound`] when the session does not exist.
+    /// * [`SessionError::Db`] when the database cannot be opened or read. Its
+    ///   [`is_lock_error`](db::SessionDbError::is_lock_error) tells that another process has it
+    ///   open.
+    pub async fn try_session_history_page(
+        &self,
+        session_id: SessionId,
+        query: SessionHistoryQuery,
+    ) -> Result<SessionHistoryPage, SessionError> {
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let cached_handle = self.inner.lock().await.sessions.get(&session_id).cloned();
+        if let Some(handle) = cached_handle {
+            return handle.try_history_page(query).await;
+        }
+        let Some(store) = &self.store else {
+            return Err(SessionError::NotFound(session_id));
+        };
+        if !db::session_db_path(&store.root_path(), session_id).exists() {
+            return Err(SessionError::NotFound(session_id));
+        }
+        db_connection::without_open_retries(async {
+            let db =
+                db::SessionDb::open_existing_turso_in_root(session_id, &store.root_path()).await?;
+            Ok(db.history_page(query).await?)
+        })
+        .await
     }
 
     /// Return a bounded canonical history window around one event sequence.

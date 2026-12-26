@@ -17,10 +17,10 @@ use crate::{
     ProviderSearchOutcome, PurgeSessionSearchRequest, RebuildSessionSearchRequest,
     RebuildSessionSearchResponse, RemoveSessionSearchRequest, SearchCanonicalGeneration,
     SearchContentKind, SearchCursor, SearchExecutionKind, SearchFeature, SearchField,
-    SearchMessageRole, SearchProviderState, SessionSearchCapabilities, SessionSearchCoverage,
-    SessionSearchFilters, SessionSearchHit, SessionSearchLocator, SessionSearchQuery,
-    SessionSearchRecord, SessionSearchRequest, SessionSearchResponse, SessionSearchSort,
-    SessionSearchStatus, TextMatchMode,
+    SearchMessageRole, SearchOmission, SearchOmissionReason, SearchProgress, SearchProviderState,
+    SessionSearchCapabilities, SessionSearchCoverage, SessionSearchFilters, SessionSearchHit,
+    SessionSearchLocator, SessionSearchQuery, SessionSearchRecord, SessionSearchRequest,
+    SessionSearchResponse, SessionSearchSort, SessionSearchStatus, TextMatchMode,
 };
 
 /// A wire value the domain cannot represent.
@@ -196,6 +196,21 @@ same_cases!(
         Unsupported,
         Stale,
         Degraded,
+    ]
+);
+same_cases!(
+    SearchOmissionReason,
+    wire::SearchOmissionReason,
+    [
+        NotIndexed,
+        BehindHistory,
+        OutdatedIndex,
+        TruncatedText,
+        UnreadableIndex,
+        UnknownSessions,
+        NotVerified,
+        IndexChanged,
+        RebuildRequired,
     ]
 );
 same_cases!(
@@ -420,6 +435,44 @@ impl From<SessionSearchResponse> for wire::SessionSearchResponse {
             searched_content: listed(response.searched_content),
             excluded_content: listed(response.excluded_content),
             message: response.message,
+            progress: response.progress.map(Into::into),
+            omissions: listed(response.omissions),
+        }
+    }
+}
+
+impl From<SearchProgress> for wire::SearchProgress {
+    fn from(progress: SearchProgress) -> Self {
+        Self {
+            searched_parts: progress.searched_parts,
+            total_parts: progress.total_parts,
+        }
+    }
+}
+
+impl From<wire::SearchProgress> for SearchProgress {
+    fn from(progress: wire::SearchProgress) -> Self {
+        Self {
+            searched_parts: progress.searched_parts,
+            total_parts: progress.total_parts,
+        }
+    }
+}
+
+impl From<SearchOmission> for wire::SearchOmission {
+    fn from(omission: SearchOmission) -> Self {
+        Self {
+            reason: omission.reason.into(),
+            count: omission.count,
+        }
+    }
+}
+
+impl From<wire::SearchOmission> for SearchOmission {
+    fn from(omission: wire::SearchOmission) -> Self {
+        Self {
+            reason: omission.reason.into(),
+            count: omission.count,
         }
     }
 }
@@ -436,6 +489,8 @@ impl From<wire::SessionSearchResponse> for SessionSearchResponse {
             searched_content: collected(response.searched_content),
             excluded_content: collected(response.excluded_content),
             message: response.message,
+            progress: response.progress.map(Into::into),
+            omissions: collected(response.omissions),
         }
     }
 }

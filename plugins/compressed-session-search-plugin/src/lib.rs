@@ -10,6 +10,10 @@
 //! Purge and rebuild delete the whole `storage_root` directory. This includes files the provider did
 //! not write.
 
+mod cursor;
+#[cfg(feature = "testing")]
+pub mod testing;
+
 use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::{ServiceCancellation, prelude::*};
 use bcode_session_models::SessionId;
@@ -19,13 +23,15 @@ use bcode_session_search::{
     BatchDeliveryClassification, CURRENT_NORMALIZATION_VERSION, CURRENT_SEARCH_POLICY_VERSION,
     CURRENT_SEARCH_RECORD_VERSION, ProviderSearchOutcome, PurgeSessionSearchRequest,
     RebuildSessionSearchRequest, RebuildSessionSearchResponse, RemoveSessionSearchRequest,
-    SearchContentKind, SearchExecutionKind, SearchFeature, SearchField, SearchProviderState,
-    SessionSearchCapabilities, SessionSearchCoverage, SessionSearchHit, SessionSearchQuery,
-    SessionSearchRecord, SessionSearchRequest, SessionSearchResponse, SessionSearchSort,
-    SessionSearchStatus, TextMatchMode, classify_batch_delivery, contract,
+    SearchContentKind, SearchExecutionKind, SearchFeature, SearchField, SearchOmission,
+    SearchOmissionReason, SearchProgress, SearchProviderState, SessionSearchCapabilities,
+    SessionSearchCoverage, SessionSearchHit, SessionSearchQuery, SessionSearchRecord,
+    SessionSearchRequest, SessionSearchResponse, SessionSearchSort, SessionSearchStatus,
+    TextMatchMode, classify_batch_delivery, contract,
 };
 use bmux_plugin_sdk::OperationId;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use cursor::{NextRecord, ScanPosition, sorts_by_session};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -43,6 +49,7 @@ const DEFAULT_SESSION_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_CHUNK_RECORDS: usize = 64;
+/// Chunks that one step reads at most. The step then returns a cursor for the next one.
 const MAX_SCAN_CHUNKS: usize = 128;
 const MAX_HITS: usize = 200;
 const MAX_PREVIEW_BYTES: usize = 4 * 1024;
@@ -113,6 +120,9 @@ impl ProviderConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Manifest {
     format_version: u16,
+    /// Identity of this index, which cursors name. Empty in manifests of earlier releases.
+    #[serde(default)]
+    index_id: String,
     record_schema_version: u16,
     normalization_version: u16,
     policy_version: u16,
@@ -130,6 +140,7 @@ impl Manifest {
     fn empty(config: &ProviderConfig) -> Self {
         Self {
             format_version: FORMAT_VERSION,
+            index_id: new_index_id(),
             record_schema_version: CURRENT_SEARCH_RECORD_VERSION,
             normalization_version: CURRENT_NORMALIZATION_VERSION,
             policy_version: CURRENT_SEARCH_POLICY_VERSION,
@@ -205,12 +216,43 @@ struct ProviderState {
     chunks_by_content: BTreeMap<(SearchContentKind, Option<SessionId>), BTreeSet<usize>>,
 }
 
+/// The chunks that one step may read, and where it starts.
 #[derive(Clone)]
 struct ScanSnapshot {
     root: PathBuf,
-    chunks: Vec<ChunkMetadata>,
-    incomplete: bool,
+    index_id: String,
+    position: ScanPosition,
+    /// The next chunks in reading order: at most one step, and the first chunk after it.
+    chunks: Vec<ScanChunk>,
+    /// All chunks that are left to read, including those beyond this step.
+    remaining_chunks: u64,
+    /// Whether a session in scope has events that its records do not cover yet.
+    behind: bool,
     cache: Arc<Mutex<ChunkCache>>,
+}
+
+/// One chunk to read, with the bounds of the pass that reads it.
+#[derive(Clone)]
+struct ScanChunk {
+    floor: u64,
+    high: u64,
+    metadata: ChunkMetadata,
+}
+
+impl ScanSnapshot {
+    /// The position in front of record `record` of `chunk`.
+    const fn position_at(&self, chunk: &ScanChunk, record: usize) -> ScanPosition {
+        ScanPosition {
+            floor: chunk.floor,
+            high: chunk.high,
+            next: Some(NextRecord {
+                session_id: chunk.metadata.session_id,
+                chunk_id: chunk.metadata.id,
+                record,
+            }),
+            counts: self.position.counts,
+        }
+    }
 }
 
 impl ProviderState {
@@ -227,57 +269,87 @@ impl ProviderState {
         }
     }
 
-    fn scan_snapshot_for(&self, request: &SessionSearchRequest) -> ScanSnapshot {
-        let mut candidates = BTreeSet::new();
-        for kind in [
-            SearchContentKind::Milestone,
-            SearchContentKind::ShellOutput,
-            SearchContentKind::ToolOutput,
-        ] {
-            if !request.filters.content_kinds.is_empty()
-                && !request.filters.content_kinds.contains(&kind)
-            {
-                continue;
-            }
+    /// Select what the next step of `request` reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns `invalid_cursor` when the request's cursor does not fit the search or the index.
+    fn scan_snapshot_for(
+        &self,
+        request: &SessionSearchRequest,
+    ) -> Result<ScanSnapshot, ProviderError> {
+        let next_chunk_id = self.manifest.next_chunk_id;
+        let position = request.cursor.as_ref().map_or_else(
+            || Ok(ScanPosition::start(next_chunk_id)),
+            |cursor| {
+                ScanPosition::from_cursor(cursor, &self.manifest.index_id, next_chunk_id, request)
+            },
+        )?;
+        let mut candidates = BTreeSet::<usize>::new();
+        for kind in requested_content(&request.filters.content_kinds, &self.manifest.content_kinds)
+        {
             if request.filters.session_ids.is_empty() {
-                if let Some(indices) = self.chunks_by_content.get(&(kind, None)) {
-                    candidates.extend(indices.iter().take(MAX_SCAN_CHUNKS + 1).copied());
-                }
+                candidates.extend(
+                    self.chunks_by_content
+                        .get(&(kind, None))
+                        .into_iter()
+                        .flatten(),
+                );
             } else {
                 for session_id in &request.filters.session_ids {
-                    if let Some(indices) = self.chunks_by_content.get(&(kind, Some(*session_id))) {
-                        candidates.extend(indices.iter().take(MAX_SCAN_CHUNKS + 1).copied());
-                    }
+                    let chunks = self.chunks_by_content.get(&(kind, Some(*session_id)));
+                    candidates.extend(chunks.into_iter().flatten());
                 }
             }
         }
-        let incomplete = candidates.len() > MAX_SCAN_CHUNKS;
-        ScanSnapshot {
-            root: self.root.clone(),
-            chunks: candidates
-                .into_iter()
-                .take(MAX_SCAN_CHUNKS)
-                .map(|index| self.manifest.chunks[index].clone())
-                .collect(),
-            incomplete,
-            cache: Arc::clone(&self.cache),
-        }
-    }
-
-    #[cfg(test)]
-    fn scan_snapshot(&self) -> ScanSnapshot {
-        ScanSnapshot {
-            root: self.root.clone(),
-            chunks: self
-                .manifest
-                .chunks
+        // The current pass first, then the chunks that were added since it began.
+        let added = ScanPosition {
+            floor: position.high,
+            ..ScanPosition::start(next_chunk_id)
+        };
+        let mut chunks = Vec::new();
+        let mut remaining_chunks = 0;
+        for pass in [&position, &added] {
+            let mut selected = candidates
                 .iter()
-                .take(MAX_SCAN_CHUNKS)
-                .cloned()
-                .collect(),
-            incomplete: self.manifest.chunks.len() > MAX_SCAN_CHUNKS,
-            cache: Arc::clone(&self.cache),
+                .map(|index| &self.manifest.chunks[*index])
+                .filter(|chunk: &&ChunkMetadata| {
+                    pass.reads(request.sort, chunk.session_id, chunk.id)
+                })
+                .collect::<Vec<_>>();
+            if sorts_by_session(request.sort) {
+                selected.sort_unstable_by_key(|chunk| (chunk.session_id, chunk.id));
+            } else {
+                selected.sort_unstable_by_key(|chunk| std::cmp::Reverse(chunk.id));
+            }
+            remaining_chunks += selected.len() as u64;
+            chunks.extend(
+                selected
+                    .into_iter()
+                    .take(MAX_SCAN_CHUNKS + 1 - chunks.len())
+                    .map(|metadata| ScanChunk {
+                        floor: pass.floor,
+                        high: pass.high,
+                        metadata: metadata.clone(),
+                    }),
+            );
         }
+        let behind = self.manifest.sessions.iter().any(|(session_id, session)| {
+            (request.filters.session_ids.is_empty()
+                || request.filters.session_ids.contains(session_id))
+                && session
+                    .canonical_tail_sequence
+                    .is_some_and(|tail| tail > session.indexed_through_sequence)
+        });
+        Ok(ScanSnapshot {
+            root: self.root.clone(),
+            index_id: self.manifest.index_id.clone(),
+            position,
+            chunks,
+            remaining_chunks,
+            behind,
+            cache: Arc::clone(&self.cache),
+        })
     }
 }
 
@@ -692,12 +764,6 @@ impl CompressedSearch {
         if let Err(error) = request.validate() {
             return Err(author::Error::service("invalid_request", error.to_string()));
         }
-        if request.cursor.is_some() {
-            return Err(author::Error::service(
-                "unsupported_cursor",
-                "scan cursors are not implemented",
-            ));
-        }
         if !matches!(
             request.sort,
             SessionSearchSort::ProviderRelevance | SessionSearchSort::SessionThenSequence
@@ -714,6 +780,14 @@ impl CompressedSearch {
             ));
         }
         let matcher = CompiledQuery::compile(&request.query)?;
+        let started = Instant::now();
+        let lifecycle = self
+            .lifecycle
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = self.with_state(config, |state| state.scan_snapshot_for(request))?;
+        drop(lifecycle);
+        let content = requested_content(&request.filters.content_kinds, &config.allowed_content());
         let _permit = match self
             .scans
             .acquire(cancellation, request.deadline_ms.map(Duration::from_millis))
@@ -727,39 +801,34 @@ impl CompressedSearch {
                     }
                     _ => "scan capacity unavailable",
                 };
-                return Ok(search_response(
-                    Vec::new(),
+                return Ok(ScanStep::new(&snapshot).stopped(
+                    request,
+                    &content,
                     outcome,
-                    false,
-                    false,
-                    Some(message),
+                    &snapshot.position,
+                    message,
                 ));
             }
         };
-        let lifecycle = self
-            .lifecycle
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let snapshot = self.with_state(config, |state| Ok(state.scan_snapshot_for(request)))?;
-        drop(lifecycle);
-        match scan(&snapshot, request, &matcher, cancellation) {
-            Ok(mut response) => {
-                response.searched_content = if request.filters.content_kinds.is_empty() {
-                    config.allowed_content()
-                } else {
-                    request
-                        .filters
-                        .content_kinds
-                        .intersection(&config.allowed_content())
-                        .copied()
-                        .collect()
-                }
-                .into_iter()
-                .collect();
-                Ok(response)
-            }
-            Err(error) => Err(error.into()),
-        }
+        Ok(scan(
+            &snapshot,
+            request,
+            &content,
+            &matcher,
+            cancellation,
+            started,
+            |chunk| {
+                // A session that was removed during the scan takes its chunks along. That is no damage.
+                self.with_state(config, |state| {
+                    Ok(state
+                        .manifest
+                        .chunks
+                        .iter()
+                        .any(|indexed| indexed.id == chunk.id))
+                })
+                .unwrap_or(true)
+            },
+        ))
     }
 
     fn remove_session(
@@ -930,15 +999,36 @@ fn large_content_kinds() -> BTreeSet<SearchContentKind> {
     ])
 }
 
+fn new_index_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// The part of `requested` that the index holds; everything it holds when nothing is named.
+fn requested_content(
+    requested: &BTreeSet<SearchContentKind>,
+    indexed: &BTreeSet<SearchContentKind>,
+) -> BTreeSet<SearchContentKind> {
+    if requested.is_empty() {
+        indexed.clone()
+    } else {
+        requested.intersection(indexed).copied().collect()
+    }
+}
+
 fn open_state(root: &Path, config: &ProviderConfig) -> Result<ProviderState, ProviderError> {
     validate_root(root)?;
     fs::create_dir_all(root.join("chunks")).map_err(|error| ProviderError::io(&error))?;
     let manifest_path = root.join("manifest.json");
     let manifest = if manifest_path.exists() {
         let bytes = fs::read(&manifest_path).map_err(|error| ProviderError::io(&error))?;
-        let manifest: Manifest = serde_json::from_slice(&bytes)
+        let mut manifest: Manifest = serde_json::from_slice(&bytes)
             .map_err(|error| ProviderError::new("corrupt_index", error.to_string()))?;
         manifest.validate(config)?;
+        if manifest.index_id.is_empty() {
+            // An index of an earlier release only lacks its identity. No chunk is read for it.
+            manifest.index_id = new_index_id();
+            publish_manifest(root, &manifest)?;
+        }
         manifest
     } else {
         let manifest = Manifest::empty(config);
@@ -1196,101 +1286,196 @@ fn write_chunk(
     })
 }
 
+/// What one step has found so far.
+struct ScanStep<'a> {
+    snapshot: &'a ScanSnapshot,
+    position: ScanPosition,
+    hits: Vec<SessionSearchHit>,
+    read_content: BTreeSet<SearchContentKind>,
+    read_chunks: usize,
+}
+
+impl<'a> ScanStep<'a> {
+    fn new(snapshot: &'a ScanSnapshot) -> Self {
+        Self {
+            snapshot,
+            position: snapshot.position.clone(),
+            hits: Vec::new(),
+            read_content: BTreeSet::new(),
+            read_chunks: 0,
+        }
+    }
+
+    /// End the step in front of `next`, where the returned cursor goes on.
+    fn stopped(
+        self,
+        request: &SessionSearchRequest,
+        content: &BTreeSet<SearchContentKind>,
+        outcome: ProviderSearchOutcome,
+        next: &ScanPosition,
+        message: &str,
+    ) -> SessionSearchResponse {
+        let next = ScanPosition {
+            floor: next.floor,
+            high: next.high,
+            next: next.next,
+            counts: self.position.counts,
+        };
+        let cursor = next.cursor(&self.snapshot.index_id, request);
+        let searched = self.read_content.intersection(content).copied().collect();
+        let response = self.response(content, outcome, searched);
+        SessionSearchResponse {
+            hits: self.hits,
+            next_cursor: Some(cursor),
+            query_complete: false,
+            coverage_complete: false,
+            message: Some(message.to_owned()),
+            ..response
+        }
+    }
+
+    /// End the scan: no chunk is left.
+    fn finished(self, content: &BTreeSet<SearchContentKind>) -> SessionSearchResponse {
+        let response = self.response(content, ProviderSearchOutcome::Complete, content.clone());
+        SessionSearchResponse {
+            coverage_complete: response.omissions.is_empty() && !self.snapshot.behind,
+            hits: self.hits,
+            ..response
+        }
+    }
+
+    fn response(
+        &self,
+        content: &BTreeSet<SearchContentKind>,
+        outcome: ProviderSearchOutcome,
+        searched: BTreeSet<SearchContentKind>,
+    ) -> SessionSearchResponse {
+        let counts = self.position.counts;
+        let omissions = [
+            (
+                SearchOmissionReason::TruncatedText,
+                counts.truncated_records,
+            ),
+            (
+                SearchOmissionReason::UnreadableIndex,
+                counts.unreadable_chunks,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(reason, count)| SearchOmission { reason, count })
+        .collect();
+        SessionSearchResponse {
+            provider_id: PLUGIN_ID.to_owned(),
+            outcome,
+            hits: Vec::new(),
+            next_cursor: None,
+            query_complete: true,
+            coverage_complete: true,
+            excluded_content: content.difference(&searched).copied().collect(),
+            searched_content: searched.into_iter().collect(),
+            message: None,
+            progress: Some(SearchProgress {
+                searched_parts: counts.searched_chunks,
+                total_parts: self
+                    .snapshot
+                    .position
+                    .counts
+                    .searched_chunks
+                    .saturating_add(self.snapshot.remaining_chunks),
+            }),
+            omissions,
+        }
+    }
+}
+
+/// Read at most [`MAX_SCAN_CHUNKS`] chunks from where the request's cursor points.
+///
+/// A step that stops early for any reason returns a cursor in front of the first unread record.
+/// Unless it is cancelled or had no time at all, it reads at least one chunk, so repeated steps
+/// always come to the end. `still_indexed` tells whether a chunk that cannot be read should be there.
 fn scan(
-    state: &ScanSnapshot,
+    snapshot: &ScanSnapshot,
     request: &SessionSearchRequest,
+    content: &BTreeSet<SearchContentKind>,
     matcher: &CompiledQuery,
     cancellation: &ServiceCancellation,
-) -> Result<SessionSearchResponse, ProviderError> {
-    let started = Instant::now();
+    started: Instant,
+    still_indexed: impl Fn(&ChunkMetadata) -> bool,
+) -> SessionSearchResponse {
     let deadline = request.deadline_ms.map(Duration::from_millis);
-    let mut hits = Vec::new();
-    let mut scanned = 0;
-    let mut incomplete = state.incomplete;
-    if deadline.is_some_and(|duration| duration.is_zero()) {
-        return Ok(search_response(
-            hits,
-            ProviderSearchOutcome::TimedOut,
-            false,
-            false,
-            Some("scan deadline reached"),
-        ));
-    }
-    for chunk in &state.chunks {
-        if scanned >= MAX_SCAN_CHUNKS {
-            incomplete = true;
-            break;
+    let limit = request.limit.min(MAX_HITS);
+    let mut step = ScanStep::new(snapshot);
+    for chunk in &snapshot.chunks {
+        let resumed_record = snapshot
+            .position
+            .next
+            .filter(|next| next.chunk_id == chunk.metadata.id)
+            .map_or(0, |next| next.record);
+        let interruption = if cancellation.is_cancelled() {
+            Some((ProviderSearchOutcome::Cancelled, "scan cancelled"))
+        } else if deadline.is_some_and(|deadline| {
+            started.elapsed() >= deadline && (step.read_chunks > 0 || deadline.is_zero())
+        }) {
+            Some((ProviderSearchOutcome::TimedOut, "scan deadline reached"))
+        } else if step.hits.len() >= limit {
+            Some((ProviderSearchOutcome::Partial, "hit limit reached"))
+        } else if step.read_chunks >= MAX_SCAN_CHUNKS {
+            Some((ProviderSearchOutcome::Partial, "scan chunk limit reached"))
+        } else {
+            None
+        };
+        if let Some((outcome, message)) = interruption {
+            let next = snapshot.position_at(chunk, resumed_record);
+            return step.stopped(request, content, outcome, &next, message);
         }
-        if cancellation.is_cancelled() {
-            return Ok(search_response(
-                hits,
-                ProviderSearchOutcome::Cancelled,
-                false,
-                false,
-                Some("scan cancelled"),
-            ));
-        }
-        if deadline.is_some_and(|deadline| started.elapsed() >= deadline) {
-            return Ok(search_response(
-                hits,
-                ProviderSearchOutcome::TimedOut,
-                false,
-                false,
-                Some("scan deadline reached"),
-            ));
-        }
-        if !chunk_selected(chunk, request) {
+        step.read_chunks += 1;
+        let Ok(records) = load_chunk(snapshot, &chunk.metadata) else {
+            step.position.counts.searched_chunks += 1;
+            if still_indexed(&chunk.metadata) {
+                step.position.counts.unreadable_chunks += 1;
+            }
             continue;
-        }
-        scanned += 1;
-        let records = load_chunk(state, chunk)?;
-        for record in records.iter() {
-            if cancellation.is_cancelled() {
-                return Ok(search_response(
-                    hits,
-                    ProviderSearchOutcome::Cancelled,
-                    false,
-                    false,
-                    Some("scan cancelled"),
-                ));
+        };
+        for (index, record) in records.iter().enumerate().skip(resumed_record) {
+            let interruption = if cancellation.is_cancelled() {
+                Some((ProviderSearchOutcome::Cancelled, "scan cancelled"))
+            } else if step.hits.len() >= limit {
+                Some((ProviderSearchOutcome::Partial, "hit limit reached"))
+            } else {
+                None
+            };
+            if let Some((outcome, message)) = interruption {
+                let next = snapshot.position_at(chunk, index);
+                return step.stopped(request, content, outcome, &next, message);
             }
-            if record_selected(record, request) && matcher.matches(record) {
-                let text = record.text.as_deref().unwrap_or_default();
-                let (preview, truncated) = bounded_preview(text);
-                hits.push(SessionSearchHit {
-                    locator: record.locator.clone(),
-                    content_kind: record.content_kind,
-                    matched_field: record.field.unwrap_or(SearchField::Text),
-                    provider_id: PLUGIN_ID.to_owned(),
-                    provider_rank: u32::try_from(hits.len() + 1).unwrap_or(u32::MAX),
-                    provider_score: None,
-                    preview: Some(preview),
-                    preview_truncated: truncated,
-                });
-                if hits.len() >= request.limit.min(MAX_HITS) {
-                    return Ok(search_response(
-                        hits,
-                        ProviderSearchOutcome::Complete,
-                        true,
-                        !incomplete,
-                        None,
-                    ));
-                }
+            step.read_content.insert(record.content_kind);
+            if !record_selected(record, request) {
+                continue;
+            }
+            step.position.counts.truncated_records += u64::from(record.truncated);
+            if matcher.matches(record) {
+                let hit = hit(record, step.hits.len() + 1);
+                step.hits.push(hit);
             }
         }
+        step.position.counts.searched_chunks += 1;
     }
-    let outcome = if incomplete {
-        ProviderSearchOutcome::Partial
-    } else {
-        ProviderSearchOutcome::Complete
-    };
-    Ok(search_response(
-        hits,
-        outcome,
-        true,
-        !incomplete,
-        incomplete.then_some("scan chunk limit reached"),
-    ))
+    step.finished(content)
+}
+
+fn hit(record: &SessionSearchRecord, rank: usize) -> SessionSearchHit {
+    let (preview, truncated) = bounded_preview(record.text.as_deref().unwrap_or_default());
+    SessionSearchHit {
+        locator: record.locator.clone(),
+        content_kind: record.content_kind,
+        matched_field: record.field.unwrap_or(SearchField::Text),
+        provider_id: PLUGIN_ID.to_owned(),
+        provider_rank: u32::try_from(rank).unwrap_or(u32::MAX),
+        provider_score: None,
+        preview: Some(preview),
+        preview_truncated: truncated,
+    }
 }
 
 fn load_chunk(
@@ -1462,16 +1647,6 @@ impl CompiledQuery {
     }
 }
 
-fn chunk_selected(chunk: &ChunkMetadata, request: &SessionSearchRequest) -> bool {
-    (request.filters.session_ids.is_empty()
-        || request.filters.session_ids.contains(&chunk.session_id))
-        && (request.filters.content_kinds.is_empty()
-            || !request
-                .filters
-                .content_kinds
-                .is_disjoint(&chunk.content_kinds))
-}
-
 fn record_selected(record: &SessionSearchRecord, request: &SessionSearchRequest) -> bool {
     let filters = &request.filters;
     (filters.session_ids.is_empty() || filters.session_ids.contains(&record.locator.session_id))
@@ -1499,26 +1674,6 @@ fn record_selected(record: &SessionSearchRecord, request: &SessionSearchRequest)
 
 fn string_filter(filters: &BTreeSet<String>, value: Option<&String>) -> bool {
     filters.is_empty() || value.is_some_and(|value| filters.contains(value))
-}
-
-fn search_response(
-    hits: Vec<SessionSearchHit>,
-    outcome: ProviderSearchOutcome,
-    query_complete: bool,
-    coverage_complete: bool,
-    message: Option<&str>,
-) -> SessionSearchResponse {
-    SessionSearchResponse {
-        provider_id: PLUGIN_ID.to_owned(),
-        outcome,
-        hits,
-        next_cursor: None,
-        query_complete,
-        coverage_complete,
-        searched_content: large_content_kinds().into_iter().collect(),
-        excluded_content: Vec::new(),
-        message: message.map(str::to_owned),
-    }
 }
 
 fn bounded_preview(text: &str) -> (String, bool) {
@@ -1635,6 +1790,389 @@ mod tests {
         SearchCanonicalGeneration, SessionSearchFilters, SessionSearchLocator,
     };
 
+    /// One step of `request` on an open index.
+    fn step(
+        state: &ProviderState,
+        request: &SessionSearchRequest,
+        cancellation: &ServiceCancellation,
+    ) -> Result<SessionSearchResponse, ProviderError> {
+        step_noticing_damage(state, request, cancellation, || {})
+    }
+
+    fn step_noticing_damage(
+        state: &ProviderState,
+        request: &SessionSearchRequest,
+        cancellation: &ServiceCancellation,
+        on_damage: impl Fn(),
+    ) -> Result<SessionSearchResponse, ProviderError> {
+        Ok(scan(
+            &state.scan_snapshot_for(request)?,
+            request,
+            &requested_content(
+                &request.filters.content_kinds,
+                &state.manifest.content_kinds,
+            ),
+            &CompiledQuery::compile(&request.query)?,
+            cancellation,
+            Instant::now(),
+            |_| {
+                on_damage();
+                true
+            },
+        ))
+    }
+
+    /// Every step of `request` from its cursor on, with a bound on their number.
+    fn steps(state: &ProviderState, request: &SessionSearchRequest) -> Vec<SessionSearchResponse> {
+        let mut request = request.clone();
+        let mut responses = Vec::new();
+        while responses.len() < 64 {
+            let response = step(state, &request, &ServiceCancellation::default()).expect("step");
+            request.cursor.clone_from(&response.next_cursor);
+            responses.push(response);
+            if request.cursor.is_none() {
+                return responses;
+            }
+        }
+        panic!("the search does not come to an end");
+    }
+
+    fn sequences(responses: &[SessionSearchResponse]) -> Vec<u64> {
+        responses
+            .iter()
+            .flat_map(|response| response.hits.iter().map(|hit| hit.locator.sequence))
+            .collect()
+    }
+
+    /// Records that fill one chunk each. The first one, the oldest, has `text` in it.
+    fn chunk_records(session: SessionId, count: usize, text: &str) -> Vec<SessionSearchRecord> {
+        let filler = "x".repeat(MAX_CHUNK_BYTES / 2);
+        (1..=count as u64)
+            .map(|sequence| {
+                let text = if sequence == 1 { text } else { "" };
+                record(session, sequence, &format!("{text} {filler}"))
+            })
+            .collect()
+    }
+
+    fn index(
+        directory: &Path,
+        records: &BTreeMap<SessionId, Vec<SessionSearchRecord>>,
+    ) -> (ProviderState, ProviderConfig) {
+        let config = ProviderConfig {
+            session_quota_bytes: 256 * 1024 * 1024,
+            ..config(directory)
+        };
+        let mut state = open_state(directory, &config).expect("open");
+        for (session, records) in records {
+            let request = ApplySearchRecordsRequest {
+                batch_id: format!("batch-{session}"),
+                ..batch(*session, records.clone())
+            };
+            apply_batch(
+                &mut state,
+                &config,
+                &request,
+                &ServiceCancellation::default(),
+            )
+            .expect("index");
+        }
+        (state, config)
+    }
+
+    #[test]
+    fn a_history_larger_than_one_step_is_read_to_its_oldest_chunk() {
+        let directory = tempfile::tempdir().expect("storage");
+        let session = SessionId::new();
+        let count = MAX_SCAN_CHUNKS * 2 + 10;
+        let records = chunk_records(session, count, "needle");
+        let (state, _) = index(directory.path(), &BTreeMap::from([(session, records)]));
+        assert_eq!(state.manifest.chunks.len(), count);
+
+        for sort in [
+            SessionSearchSort::ProviderRelevance,
+            SessionSearchSort::SessionThenSequence,
+        ] {
+            let request = SessionSearchRequest {
+                sort,
+                ..query("needle", TextMatchMode::Terms)
+            };
+            let responses = steps(&state, &request);
+            assert_eq!(responses.len(), 3);
+            assert_eq!(sequences(&responses), [1]);
+            for (index, response) in responses.iter().enumerate() {
+                let last = index == 2;
+                assert_eq!(
+                    response.progress,
+                    Some(SearchProgress {
+                        searched_parts: ((index + 1) * MAX_SCAN_CHUNKS).min(count) as u64,
+                        total_parts: count as u64,
+                    })
+                );
+                assert_eq!(response.query_complete, last);
+                assert_eq!(response.coverage_complete, last);
+                assert_eq!(
+                    response.outcome,
+                    if last {
+                        ProviderSearchOutcome::Complete
+                    } else {
+                        ProviderSearchOutcome::Partial
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_step_goes_on_where_it_stopped() {
+        let directory = tempfile::tempdir().expect("storage");
+        let session = SessionId::new();
+        let records = chunk_records(session, 6, "needle");
+        let (state, _) = index(directory.path(), &BTreeMap::from([(session, records)]));
+        // The third chunk to be read is damaged, and the search is cancelled at that moment.
+        let damaged = &state.manifest.chunks[3];
+        fs::write(
+            directory.path().join("chunks").join(&damaged.file_name),
+            b"damaged",
+        )
+        .expect("damage chunk");
+        let mut request = query("needle", TextMatchMode::Terms);
+        let cancellation = ServiceCancellation::default();
+        let cancelled =
+            step_noticing_damage(&state, &request, &cancellation, || cancellation.cancel())
+                .expect("cancelled step");
+        assert_eq!(cancelled.outcome, ProviderSearchOutcome::Cancelled);
+        assert!(!cancelled.query_complete);
+        assert_eq!(cancelled.hits, []);
+        assert_eq!(
+            cancelled.progress.map(|progress| progress.searched_parts),
+            Some(3)
+        );
+
+        request.cursor = cancelled.next_cursor;
+        let response = step(&state, &request, &ServiceCancellation::default()).expect("go on");
+        assert_eq!(sequences(std::slice::from_ref(&response)), [1]);
+        assert_eq!(
+            response.progress,
+            Some(SearchProgress {
+                searched_parts: 6,
+                total_parts: 6,
+            })
+        );
+        assert!(response.query_complete);
+        assert!(!response.coverage_complete);
+        assert_eq!(
+            response.omissions,
+            [SearchOmission {
+                reason: SearchOmissionReason::UnreadableIndex,
+                count: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn records_that_are_indexed_between_two_steps_are_found_too() {
+        let directory = tempfile::tempdir().expect("storage");
+        let session = SessionId::new();
+        let count = MAX_SCAN_CHUNKS + 2;
+        let records = chunk_records(session, count, "needle");
+        let text_bytes = records.iter().map(|record| record.normalized_bytes).sum();
+        let (mut state, config) = index(directory.path(), &BTreeMap::from([(session, records)]));
+        let mut request = query("needle", TextMatchMode::Terms);
+        let first = step(&state, &request, &ServiceCancellation::default()).expect("first step");
+        assert_eq!(first.hits, []);
+
+        let sequence = count as u64 + 1;
+        let appended = ApplySearchRecordsRequest {
+            batch_id: "appended".to_owned(),
+            expected_previous_sequence: Some(count as u64),
+            expected_previous_session_text_bytes: text_bytes,
+            ..batch(session, vec![record(session, sequence, "another needle")])
+        };
+        apply_batch(
+            &mut state,
+            &config,
+            &appended,
+            &ServiceCancellation::default(),
+        )
+        .expect("append");
+
+        request.cursor = first.next_cursor;
+        let rest = steps(&state, &request);
+        assert_eq!(sequences(&rest), [1, sequence]);
+        let last = rest.last().expect("last step");
+        assert!(last.coverage_complete);
+        assert_eq!(
+            last.progress.map(|progress| progress.total_parts),
+            Some(sequence)
+        );
+    }
+
+    #[test]
+    fn a_session_that_is_removed_between_two_steps_does_not_disturb_the_others() {
+        let directory = tempfile::tempdir().expect("storage");
+        let config = config(directory.path());
+        let provider = CompressedSearch::default();
+        let [older, removed, newer] = [(); 3].map(|()| SessionId::new());
+        for (index, session) in [older, removed, newer].into_iter().enumerate() {
+            let request = ApplySearchRecordsRequest {
+                batch_id: format!("batch-{index}"),
+                ..batch(session, vec![record(session, 1, "needle")])
+            };
+            provider
+                .apply_batch(&config, &request, &ServiceCancellation::default())
+                .expect("index");
+        }
+        let mut request = query("needle", TextMatchMode::Terms);
+        request.limit = 1;
+        let mut found = Vec::new();
+        loop {
+            let response = provider
+                .search(&config, &request, &ServiceCancellation::default())
+                .expect("search");
+            found.extend(response.hits.iter().map(|hit| hit.locator.session_id));
+            request.cursor = response.next_cursor;
+            if request.cursor.is_none() {
+                assert!(response.coverage_complete);
+                break;
+            }
+            let removal = RemoveSessionSearchRequest {
+                session_id: removed,
+                expected_generation_fingerprint: None,
+            };
+            provider.remove_session(&config, &removal).expect("remove");
+        }
+        assert_eq!(found, [newer, older]);
+    }
+
+    #[test]
+    fn the_hit_limit_ends_a_step_and_not_the_search() {
+        let directory = tempfile::tempdir().expect("storage");
+        let session = SessionId::new();
+        let records = (1..=5)
+            .map(|sequence| record(session, sequence, "needle"))
+            .collect();
+        let (state, _) = index(directory.path(), &BTreeMap::from([(session, records)]));
+        let mut request = query("needle", TextMatchMode::Terms);
+        request.limit = 2;
+        let responses = steps(&state, &request);
+        assert_eq!(sequences(&responses), [1, 2, 3, 4, 5]);
+        assert_eq!(responses[0].outcome, ProviderSearchOutcome::Partial);
+        assert!(!responses[0].query_complete);
+        assert!(responses.last().expect("last").query_complete);
+    }
+
+    #[test]
+    fn a_step_reports_only_the_content_that_it_read() {
+        let directory = tempfile::tempdir().expect("storage");
+        let session = SessionId::new();
+        let mut records = chunk_records(session, 2, "");
+        records[0].content_kind = SearchContentKind::ToolOutput;
+        records[0].truncated = true;
+        let (state, _) = index(directory.path(), &BTreeMap::from([(session, records)]));
+        let mut request = query("xx", TextMatchMode::Terms);
+        request.limit = 1;
+        let responses = steps(&state, &request);
+        assert_eq!(
+            responses[0].searched_content,
+            [SearchContentKind::ShellOutput]
+        );
+        assert_eq!(
+            responses[0].excluded_content,
+            [SearchContentKind::ToolOutput]
+        );
+        assert_eq!(responses[0].omissions, []);
+        let last = responses.last().expect("last step");
+        assert_eq!(last.excluded_content, []);
+        assert_eq!(last.searched_content.len(), 2);
+        assert_eq!(
+            last.omissions[0].reason,
+            SearchOmissionReason::TruncatedText
+        );
+        assert!(!last.coverage_complete);
+
+        let mut out_of_time = request;
+        out_of_time.deadline_ms = Some(0);
+        let nothing = step(&state, &out_of_time, &ServiceCancellation::default()).expect("step");
+        assert_eq!(nothing.outcome, ProviderSearchOutcome::TimedOut);
+        assert_eq!(nothing.searched_content, []);
+        assert!(nothing.next_cursor.is_some());
+
+        // The least time still reads one chunk, so that every search comes to its end.
+        let mut short = query("absent", TextMatchMode::Terms);
+        short.deadline_ms = Some(1);
+        assert!(steps(&state, &short).last().expect("end").query_complete);
+    }
+
+    #[test]
+    fn a_cursor_is_refused_for_another_search_and_for_a_rebuilt_index() {
+        let refused = |state: &ProviderState, request: &SessionSearchRequest| {
+            step(state, request, &ServiceCancellation::default())
+                .expect_err("refused cursor")
+                .code
+        };
+        let directory = tempfile::tempdir().expect("storage");
+        let session = SessionId::new();
+        let records = BTreeMap::from([(session, chunk_records(session, 2, "needle"))]);
+        let (state, config) = index(directory.path(), &records);
+        let mut request = query("xx", TextMatchMode::Terms);
+        request.limit = 1;
+        let response = step(&state, &request, &ServiceCancellation::default()).expect("first step");
+        request.cursor = response.next_cursor;
+
+        let mut other_step_size = request.clone();
+        other_step_size.limit = 5;
+        other_step_size.deadline_ms = None;
+        step(&state, &other_step_size, &ServiceCancellation::default()).expect("same search");
+        let other_query = SessionSearchRequest {
+            cursor: request.cursor.clone(),
+            ..query("other", TextMatchMode::Terms)
+        };
+        assert_eq!(refused(&state, &other_query), "invalid_cursor");
+        for value in ["", "v1", "v2:a:0:1:-:-:0:0:0:0", "v1:a:0:1:-:-:0:0:0:0"] {
+            let mut damaged = request.clone();
+            damaged.cursor.as_mut().expect("cursor").value = value.to_owned();
+            assert_eq!(refused(&state, &damaged), "invalid_cursor", "{value}");
+        }
+        fs::remove_dir_all(directory.path()).expect("remove index");
+        let rebuilt = open_state(directory.path(), &config).expect("rebuild");
+        assert_eq!(refused(&rebuilt, &request), "invalid_cursor");
+    }
+
+    #[test]
+    fn an_index_of_an_earlier_release_gets_its_identity_without_reading_chunks() {
+        let directory = tempfile::tempdir().expect("storage");
+        let session = SessionId::new();
+        let records = BTreeMap::from([(session, chunk_records(session, 3, "needle"))]);
+        let (_, config) = index(directory.path(), &records);
+        let path = directory.path().join("manifest.json");
+        let read = || {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&path).expect("manifest"))
+                .expect("decode manifest")
+        };
+        let mut earlier = read();
+        earlier
+            .as_object_mut()
+            .expect("manifest object")
+            .remove("index_id");
+        fs::write(&path, serde_json::to_vec(&earlier).expect("encode")).expect("write");
+        // Opening cannot read a chunk, because there is none.
+        fs::remove_dir_all(directory.path().join("chunks")).expect("remove chunks");
+
+        let opened = open_state(directory.path(), &config).expect("open earlier index");
+        assert_ne!(opened.manifest.index_id, "");
+        assert_eq!(opened.manifest.chunks.len(), 3);
+        let mut upgraded = read();
+        assert_eq!(upgraded["index_id"], opened.manifest.index_id.as_str());
+        upgraded
+            .as_object_mut()
+            .expect("manifest object")
+            .remove("index_id");
+        assert_eq!(upgraded, earlier);
+        let reopened = open_state(directory.path(), &config).expect("reopen");
+        assert_eq!(reopened.manifest.index_id, opened.manifest.index_id);
+    }
+
     #[test]
     fn milestone_policy_is_independent_and_preserves_retained_manifest() {
         let enabled = ProviderConfig::default();
@@ -1709,14 +2247,8 @@ mod tests {
         );
         let mut request = query("Durable", TextMatchMode::Terms);
         request.filters.content_kinds = BTreeSet::from([SearchContentKind::Milestone]);
-        let matcher = CompiledQuery::compile(&request.query).expect("compile metadata query");
-        let response = scan(
-            &state.scan_snapshot(),
-            &request,
-            &matcher,
-            &ServiceCancellation::default(),
-        )
-        .expect("search metadata");
+        let response =
+            step(&state, &request, &ServiceCancellation::default()).expect("search metadata");
         assert_eq!(response.hits.len(), 2);
         for (hit, locator) in response.hits.iter().zip(expected) {
             assert_eq!(hit.locator, locator);
@@ -1756,32 +2288,27 @@ mod tests {
         state.index_chunks(0);
         let mut request = query("needle", TextMatchMode::Terms);
         request.filters.content_kinds = BTreeSet::from([SearchContentKind::Milestone]);
-        let snapshot = state.scan_snapshot_for(&request);
-        assert_eq!(snapshot.chunks.len(), 1);
-        assert!(!snapshot.incomplete);
-        let matcher = CompiledQuery::compile(&request.query).expect("query");
-        let response = scan(
-            &snapshot,
-            &request,
-            &matcher,
-            &ServiceCancellation::default(),
-        )
-        .expect("metadata search");
+        state.manifest.next_chunk_id = 10_001;
+        let selected = |state: &ProviderState, request: &SessionSearchRequest| {
+            let snapshot = state.scan_snapshot_for(request).expect("snapshot");
+            (snapshot.chunks.len(), snapshot.remaining_chunks)
+        };
+        assert_eq!(selected(&state, &request), (1, 1));
+        let response =
+            step(&state, &request, &ServiceCancellation::default()).expect("metadata search");
         assert_eq!(response.hits.len(), 1);
         assert_eq!(response.hits[0].locator.sequence, 7);
         request.filters.session_ids = BTreeSet::from([SessionId::new()]);
-        assert!(state.scan_snapshot_for(&request).chunks.is_empty());
+        assert_eq!(selected(&state, &request), (0, 0));
         request.filters.session_ids = BTreeSet::from([session_id]);
-        assert_eq!(state.scan_snapshot_for(&request).chunks.len(), 1);
+        assert_eq!(selected(&state, &request), (1, 1));
         request.filters.session_ids.clear();
         request.filters.content_kinds = large_content_kinds();
-        let bounded = state.scan_snapshot_for(&request);
-        assert_eq!(bounded.chunks.len(), MAX_SCAN_CHUNKS);
-        assert!(bounded.incomplete);
+        assert_eq!(selected(&state, &request), (MAX_SCAN_CHUNKS + 1, 10_000));
         let reopened = open_state(directory.path(), &config)
             .expect("reopen reconstructs derived category index");
         request.filters.content_kinds = BTreeSet::from([SearchContentKind::Milestone]);
-        assert_eq!(reopened.scan_snapshot_for(&request).chunks.len(), 1);
+        assert_eq!(selected(&reopened, &request), (1, 1));
     }
 
     fn config(root: &Path) -> ProviderConfig {
@@ -1910,12 +2437,9 @@ mod tests {
         let plugin = CompressedSearch::default();
         let response = plugin
             .with_state(&config, |state| {
-                scan(
-                    &state.scan_snapshot(),
+                step(
+                    state,
                     &query("database locked", TextMatchMode::Phrase),
-                    &CompiledQuery::compile(
-                        &query("database locked", TextMatchMode::Phrase).query,
-                    )?,
                     &ServiceCancellation::default(),
                 )
             })
@@ -1954,12 +2478,22 @@ mod tests {
         )
         .expect("corrupt");
         let error = plugin
-            .with_state(&config, |state| load_chunk(&state.scan_snapshot(), &chunk))
+            .with_state(&config, |state| {
+                load_chunk(
+                    &state.scan_snapshot_for(&query("x", TextMatchMode::Terms))?,
+                    &chunk,
+                )
+            })
             .expect_err("corrupt");
         assert_eq!(error.code, "corrupt_index");
         fs::remove_file(directory.path().join("chunks").join(&chunk.file_name)).expect("remove");
         let error = plugin
-            .with_state(&config, |state| load_chunk(&state.scan_snapshot(), &chunk))
+            .with_state(&config, |state| {
+                load_chunk(
+                    &state.scan_snapshot_for(&query("x", TextMatchMode::Terms))?,
+                    &chunk,
+                )
+            })
             .expect_err("missing");
         assert_eq!(error.code, "corrupt_index");
         let mut ratio = chunk;
@@ -1968,7 +2502,12 @@ mod tests {
         fs::write(directory.path().join("chunks").join(&ratio.file_name), [0]).expect("ratio");
         ratio.compressed_sha256 = digest(&[0]);
         let error = plugin
-            .with_state(&config, |state| load_chunk(&state.scan_snapshot(), &ratio))
+            .with_state(&config, |state| {
+                load_chunk(
+                    &state.scan_snapshot_for(&query("x", TextMatchMode::Terms))?,
+                    &ratio,
+                )
+            })
             .expect_err("ratio");
         assert_eq!(error.code, "corrupt_index");
     }
@@ -2037,12 +2576,7 @@ mod tests {
         timed.deadline_ms = Some(0);
         let response = plugin
             .with_state(&config, |state| {
-                scan(
-                    &state.scan_snapshot(),
-                    &timed,
-                    &CompiledQuery::compile(&timed.query)?,
-                    &ServiceCancellation::default(),
-                )
+                step(state, &timed, &ServiceCancellation::default())
             })
             .expect("timeout");
         assert_eq!(response.outcome, ProviderSearchOutcome::TimedOut);
@@ -2181,20 +2715,13 @@ mod tests {
             })
             .expect("apply");
         let ingestion = started.elapsed();
-        let matcher =
-            CompiledQuery::compile(&query("searchable-token", TextMatchMode::Terms).query)
-                .expect("matcher");
+        let request = query("searchable-token", TextMatchMode::Terms);
         let mut durations = Vec::new();
         for _ in 0..100 {
             let started = Instant::now();
             let response = plugin
                 .with_state(&config, |state| {
-                    scan(
-                        &state.scan_snapshot(),
-                        &query("searchable-token", TextMatchMode::Terms),
-                        &matcher,
-                        &ServiceCancellation::default(),
-                    )
+                    step(state, &request, &ServiceCancellation::default())
                 })
                 .expect("scan");
             assert_eq!(response.hits.len(), 20);
@@ -2203,24 +2730,20 @@ mod tests {
         durations.sort_unstable();
         let mut cold_durations = Vec::new();
         for _ in 0..20 {
-            let snapshot = plugin
+            plugin
                 .with_state(&config, |state| {
                     state
                         .cache
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clear();
-                    Ok(state.scan_snapshot())
+                    Ok(())
                 })
-                .expect("cold snapshot");
+                .expect("clear cache");
             let started = Instant::now();
-            let response = scan(
-                &snapshot,
-                &query("searchable-token", TextMatchMode::Terms),
-                &matcher,
-                &ServiceCancellation::default(),
-            )
-            .expect("cold scan");
+            let response = plugin
+                .search(&config, &request, &ServiceCancellation::default())
+                .expect("cold scan");
             assert_eq!(response.hits.len(), 20);
             cold_durations.push(started.elapsed().as_micros());
         }
@@ -2228,21 +2751,10 @@ mod tests {
         let parallel_started = Instant::now();
         std::thread::scope(|scope| {
             for _ in 0..2 {
-                let snapshot = plugin
-                    .with_state(&config, |state| Ok(state.scan_snapshot()))
-                    .expect("parallel snapshot");
-                scope.spawn(move || {
-                    let matcher = CompiledQuery::compile(
-                        &query("searchable-token", TextMatchMode::Terms).query,
-                    )
-                    .expect("parallel matcher");
-                    let response = scan(
-                        &snapshot,
-                        &query("searchable-token", TextMatchMode::Terms),
-                        &matcher,
-                        &ServiceCancellation::default(),
-                    )
-                    .expect("parallel scan");
+                scope.spawn(|| {
+                    let response = plugin
+                        .search(&config, &request, &ServiceCancellation::default())
+                        .expect("parallel scan");
                     assert_eq!(response.hits.len(), 20);
                 });
             }

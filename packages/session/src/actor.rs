@@ -1285,8 +1285,25 @@ impl SessionHandle {
         &self,
         query: SessionHistoryQuery,
     ) -> Result<SessionHistoryPage, SessionError> {
-        self.send(|reply| SessionCommand::HistoryPage { query, reply })
-            .await?
+        self.send(|reply| SessionCommand::HistoryPage {
+            query,
+            fail_fast: false,
+            reply,
+        })
+        .await?
+    }
+
+    /// Read a history page, or fail at once when another process has the database open.
+    pub(crate) async fn try_history_page(
+        &self,
+        query: SessionHistoryQuery,
+    ) -> Result<SessionHistoryPage, SessionError> {
+        self.send(|reply| SessionCommand::HistoryPage {
+            query,
+            fail_fast: true,
+            reply,
+        })
+        .await?
     }
 
     pub async fn history_around(
@@ -1986,6 +2003,8 @@ enum SessionCommand {
     },
     HistoryPage {
         query: SessionHistoryQuery,
+        /// The task-local scope of the caller does not reach the actor, so the command carries it.
+        fail_fast: bool,
         reply: oneshot::Sender<Result<SessionHistoryPage, SessionError>>,
     },
     HistoryAround {
@@ -3090,8 +3109,17 @@ impl SessionActor {
                 let _ = reply.send(result);
                 false
             }),
-            SessionCommand::HistoryPage { query, reply } => Box::pin(async move {
-                let _ = reply.send(self.history_page(query).await);
+            SessionCommand::HistoryPage {
+                query,
+                fail_fast,
+                reply,
+            } => Box::pin(async move {
+                let result = if fail_fast {
+                    crate::db_connection::without_open_retries(self.history_page(query)).await
+                } else {
+                    self.history_page(query).await
+                };
+                let _ = reply.send(result);
                 false
             }),
             SessionCommand::HistoryAround { query, reply } => Box::pin(async move {

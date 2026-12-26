@@ -9,6 +9,7 @@
 //! pagination token. Providers never receive canonical storage paths or raw session event payloads.
 
 pub mod application;
+pub mod continuation;
 pub mod projection;
 pub mod wire;
 
@@ -156,8 +157,53 @@ pub enum SearchContentKind {
 }
 
 impl SearchContentKind {
-    const fn is_large_output(self) -> bool {
+    /// Every content category.
+    pub const ALL: [Self; 16] = [
+        Self::SessionTitle,
+        Self::Milestone,
+        Self::UserMessage,
+        Self::AssistantMessage,
+        Self::AssistantReasoning,
+        Self::SystemMessage,
+        Self::ShellCommand,
+        Self::ShellOutput,
+        Self::ToolArguments,
+        Self::ToolOutput,
+        Self::ToolError,
+        Self::Permission,
+        Self::RuntimeDiagnostic,
+        Self::Compaction,
+        Self::TraceMetadata,
+        Self::ArtifactMetadata,
+    ];
+
+    /// Whether this is command or tool output, which only a deep search reads.
+    #[must_use]
+    pub const fn is_large_output(self) -> bool {
         matches!(self, Self::ShellOutput | Self::ToolOutput)
+    }
+
+    /// Name of the category for people, in the plural.
+    #[must_use]
+    pub const fn plain_name(self) -> &'static str {
+        match self {
+            Self::SessionTitle => "session titles",
+            Self::Milestone => "milestones",
+            Self::UserMessage => "user messages",
+            Self::AssistantMessage => "assistant messages",
+            Self::AssistantReasoning => "assistant reasoning",
+            Self::SystemMessage => "system messages",
+            Self::ShellCommand => "shell commands",
+            Self::ShellOutput => "shell output",
+            Self::ToolArguments => "tool arguments",
+            Self::ToolOutput => "tool output",
+            Self::ToolError => "tool errors",
+            Self::Permission => "permission requests",
+            Self::RuntimeDiagnostic => "runtime messages",
+            Self::Compaction => "compaction summaries",
+            Self::TraceMetadata => "trace summaries",
+            Self::ArtifactMetadata => "artifact names",
+        }
     }
 }
 
@@ -827,6 +873,12 @@ impl Default for SessionSearchPlanPolicy {
 }
 
 impl SessionSearchPlanPolicy {
+    /// Whether the policy lets a search read command and tool output.
+    #[must_use]
+    pub const fn is_deep(&self) -> bool {
+        matches!(self.execution_class, SessionSearchExecutionClass::Deep)
+    }
+
     /// Validate plan-level execution and deadline bounds.
     ///
     /// # Errors
@@ -996,7 +1048,13 @@ pub fn plan_session_search_with_policy_and_routes(
             per_provider_deadline_ms: policy.per_provider_deadline_ms,
         };
     }
-    discovery = filter_discovery_for_policy(discovery, policy);
+    // Sessions keep growing while a search goes on. That must not cut off its remaining steps: the
+    // answer reports sessions that are behind.
+    let mut step_policy = policy.clone();
+    if request.cursor.is_some() {
+        step_policy.maximum_staleness_sequences = None;
+    }
+    discovery = filter_discovery_for_policy(discovery, &step_policy);
     if let Some(cursor) = &request.cursor {
         let provider = discovery
             .providers
@@ -1004,7 +1062,14 @@ pub fn plan_session_search_with_policy_and_routes(
             .find(|provider| provider.plugin_id == cursor.provider_id)
             .cloned();
         if let Some(provider) = provider
-            && provider_is_eligible(request, &provider, &request.filters.content_kinds)
+            && let content = request
+                .filters
+                .content_kinds
+                .intersection(&provider.capabilities.content_kinds)
+                .copied()
+                .collect::<BTreeSet<_>>()
+            && (request.filters.content_kinds.is_empty() || !content.is_empty())
+            && provider_is_eligible(request, &provider, &content)
         {
             return SessionSearchPlan {
                 providers: vec![provider],
@@ -1162,7 +1227,15 @@ fn plan_session_search_default(
     let mut selected = Vec::new();
     let mut failures = discovery.failures;
     failures.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
-    let mut uncovered = request.filters.content_kinds.clone();
+    // Without a content filter, everything that any provider can search is asked for.
+    let mut uncovered = if request.filters.content_kinds.is_empty() {
+        providers
+            .iter()
+            .flat_map(|provider| provider.capabilities.content_kinds.iter().copied())
+            .collect()
+    } else {
+        request.filters.content_kinds.clone()
+    };
 
     for provider in providers {
         if !matches!(
@@ -1196,12 +1269,6 @@ fn plan_session_search_default(
                 SearchErrorCode::UnsupportedQuery,
                 &error.to_string(),
             ));
-            continue;
-        }
-        if uncovered.is_empty() {
-            if request.filters.content_kinds.is_empty() && selected.is_empty() {
-                selected.push(provider);
-            }
             continue;
         }
         let covered = uncovered
@@ -1338,7 +1405,48 @@ pub enum ProviderSearchOutcome {
     Degraded,
 }
 
+/// How far a search that proceeds in steps has come, counted over all its steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchProgress {
+    pub searched_parts: u64,
+    pub total_parts: u64,
+}
+
+/// Why content in scope was not searched. It also tells what [`SearchOmission::count`] counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchOmissionReason {
+    /// Sessions without any searchable record.
+    NotIndexed,
+    /// Sessions with committed events that are not indexed yet.
+    BehindHistory,
+    /// Sessions indexed by an earlier release that left out some records.
+    OutdatedIndex,
+    /// Texts of which only a part is indexed.
+    TruncatedText,
+    /// Parts of the index that could not be read.
+    UnreadableIndex,
+    /// The list of sessions could not be read in time, so sessions can be missing.
+    UnknownSessions,
+    /// Sessions whose newest events could not be compared with the index in time.
+    NotVerified,
+    /// The index changed between the steps of the search, so a match can have been passed over.
+    IndexChanged,
+    /// Sessions whose index does not fit their history, which only a rebuild repairs.
+    RebuildRequired,
+}
+
+/// Content in scope that a provider could not search, although it was asked to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchOmission {
+    pub reason: SearchOmissionReason,
+    pub count: u64,
+}
+
 /// Bounded terminal provider response.
+///
+/// A provider that stops before the end of its search returns `next_cursor`. The same request with
+/// that cursor goes on where the response stopped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSearchResponse {
     pub provider_id: String,
@@ -1348,12 +1456,20 @@ pub struct SessionSearchResponse {
     pub next_cursor: Option<SearchCursor>,
     pub query_complete: bool,
     pub coverage_complete: bool,
+    /// Content that this step really read; every requested kind once nothing is left to read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub searched_content: Vec<SearchContentKind>,
+    /// Requested content that this step did not read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_content: Vec<SearchContentKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Progress over all steps, when the provider searches in steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<SearchProgress>,
+    /// What the provider itself could not search, over all steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omissions: Vec<SearchOmission>,
 }
 
 /// One provider's terminal contribution to a federated search.
@@ -1368,8 +1484,18 @@ pub struct FederatedProviderReport {
     pub next_cursor: Option<SearchCursor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub searched_content: Vec<SearchContentKind>,
+    /// Requested content that the provider holds and has not read yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_content: Vec<SearchContentKind>,
+    /// Sessions in scope with records in the provider's index, when the host knows them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed_sessions: Option<u64>,
+    /// Progress over all steps, when the provider searches in steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<SearchProgress>,
+    /// What was in scope and could not be searched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omissions: Vec<SearchOmission>,
 }
 
 /// One validated provider contribution awaiting deterministic federation.
@@ -1383,11 +1509,13 @@ pub struct FederatedProviderContribution {
 ///
 /// Contributions are sorted by provider identity, hits by provider-local rank, and duplicate
 /// canonical locators retain the first provider contribution. Provider scores are never compared.
+///
+/// Every hit is kept: the request limit bounds each provider, and a provider's cursor goes on after
+/// the hits it returned, so a hit that is dropped here would never be seen again.
 #[must_use]
 pub fn aggregate_federated_search(
     mut contributions: Vec<FederatedProviderContribution>,
     mut failures: Vec<SessionSearchProviderFailure>,
-    limit: usize,
 ) -> FederatedSessionSearchResponse {
     contributions.sort_by(|left, right| left.report.provider_id.cmp(&right.report.provider_id));
     failures.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
@@ -1397,9 +1525,6 @@ pub fn aggregate_federated_search(
     for mut contribution in contributions {
         contribution.hits.sort_by_key(|hit| hit.provider_rank);
         for hit in contribution.hits {
-            if hits.len() == limit {
-                break;
-            }
             if seen.insert(hit.locator.clone()) {
                 hits.push(hit);
             }
@@ -1408,10 +1533,13 @@ pub fn aggregate_federated_search(
     }
     let query_complete = failures.is_empty()
         && !providers.is_empty()
-        && providers.iter().all(|provider| provider.query_complete);
+        && providers
+            .iter()
+            .all(|provider| provider.query_complete && provider.next_cursor.is_none());
     let coverage_complete = query_complete
         && providers.iter().all(|provider| {
             provider.coverage_complete
+                && provider.omissions.is_empty()
                 && matches!(provider.outcome, ProviderSearchOutcome::Complete)
         });
     FederatedSessionSearchResponse {
@@ -1420,6 +1548,7 @@ pub fn aggregate_federated_search(
         coverage_complete,
         providers,
         failures,
+        excluded_content: Vec::new(),
     }
 }
 
@@ -1452,15 +1581,19 @@ pub struct FederatedSessionSearchResponse {
     /// Deduplicated hits grouped in stable provider-ID/rank order.
     pub hits: Vec<SessionSearchHit>,
     /// True only when there are no failures, at least one provider contributed, and every
-    /// contributor completed its query.
+    /// contributor completed its query without a cursor to go on with.
     pub query_complete: bool,
     /// True only when `query_complete` holds and every contributor reports complete coverage with
-    /// a complete outcome.
+    /// a complete outcome and no omission.
     pub coverage_complete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<FederatedProviderReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<SessionSearchProviderFailure>,
+    /// Content that providers hold and that this search leaves to a deep search. The completeness
+    /// above does not speak for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_content: Vec<SearchContentKind>,
 }
 
 /// Backend-neutral normalized record projected from finalized canonical semantic state.
@@ -1879,9 +2012,8 @@ pub enum SessionSearchBackfillOutcome {
 pub struct SessionSearchBackfillSessionResult {
     pub session_id: SessionId,
     pub outcome: SessionSearchBackfillOutcome,
-    /// Batches applied by this request. When the deadline interrupts ingestion, this is only 1 if
-    /// the provider checkpoint advanced and 0 otherwise. A failed session reports 0, even if batches
-    /// were applied before the failure.
+    /// Batches that this request is known to have applied, also when the session failed or the
+    /// deadline interrupted ingestion after them.
     pub batches_applied: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed_through_sequence: Option<u64>,
@@ -2763,6 +2895,9 @@ mod tests {
                     next_cursor: None,
                     searched_content: vec![SearchContentKind::UserMessage],
                     excluded_content: Vec::new(),
+                    indexed_sessions: None,
+                    progress: None,
+                    omissions: Vec::new(),
                 },
                 hits,
             };
@@ -2779,7 +2914,6 @@ mod tests {
                 SearchErrorCode::DeadlineExceeded,
                 "deadline exceeded",
             )],
-            2,
         );
         assert_eq!(response.providers[0].provider_id, "a-provider");
         assert_eq!(response.hits.len(), 2);

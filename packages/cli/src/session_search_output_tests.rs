@@ -16,8 +16,12 @@ fn response() -> FederatedSessionSearchResponse {
             next_cursor: None,
             searched_content: vec![SearchContentKind::UserMessage],
             excluded_content: vec![SearchContentKind::ToolOutput],
+            omissions: Vec::new(),
+            progress: None,
+            indexed_sessions: None,
         }],
         failures: Vec::new(),
+        excluded_content: Vec::new(),
     }
 }
 

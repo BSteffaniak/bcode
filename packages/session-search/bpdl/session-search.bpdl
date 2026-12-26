@@ -230,6 +230,42 @@ interface session-search {
         @default searched_content: list<search-content-kind>,
         @default excluded_content: list<search-content-kind>,
         message: string?,
+        @default progress: search-progress?,
+        @default omissions: list<search-omission>,
+    }
+
+    /// How far a search that proceeds in steps has come, counted over all its steps.
+    record search-progress {
+        searched_parts: u64,
+        total_parts: u64,
+    }
+
+    /// Content in scope that a provider could not search, although it was asked to.
+    record search-omission {
+        reason: search-omission-reason,
+        count: u64,
+    }
+
+    /// Why content in scope was not searched. It also tells what `search-omission.count` counts.
+    enum search-omission-reason {
+        /// Sessions without any searchable record.
+        not_indexed,
+        /// Sessions with committed events that are not indexed yet.
+        behind_history,
+        /// Sessions indexed by an earlier release that left out some records.
+        outdated_index,
+        /// Texts of which only a part is indexed.
+        truncated_text,
+        /// Parts of the index that could not be read.
+        unreadable_index,
+        /// The list of sessions could not be read in time, so sessions can be missing.
+        unknown_sessions,
+        /// Sessions whose newest events could not be compared with the index in time.
+        not_verified,
+        /// The index changed between the steps of the search, so a match can have been passed over.
+        index_changed,
+        /// Sessions whose index does not fit their history, which only a rebuild repairs.
+        rebuild_required,
     }
 
     /// Opaque provider cursor scoped to one provider and query fingerprint.

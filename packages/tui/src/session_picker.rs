@@ -1472,6 +1472,7 @@ mod tests {
             coverage_complete: true,
             providers: Vec::new(),
             failures: Vec::new(),
+            excluded_content: Vec::new(),
         };
         app.set_search_results(&response, vec![first, second]);
         let row = super::super::picker_mouse::picker_row_from_mouse(mouse(
@@ -1521,6 +1522,7 @@ mod tests {
             coverage_complete: false,
             providers: Vec::new(),
             failures: Vec::new(),
+            excluded_content: Vec::new(),
         };
         app.set_search_results(&response, vec![first.clone(), second]);
 
@@ -1610,6 +1612,7 @@ mod tests {
                         content: Vec::new(),
                     })
                     .collect(),
+                excluded_content: Vec::new(),
             };
 
             app.set_search_results(&response, Vec::new());
@@ -1655,6 +1658,7 @@ mod tests {
             coverage_complete: true,
             providers: Vec::new(),
             failures: Vec::new(),
+            excluded_content: Vec::new(),
         };
         app.set_search_results(&response, vec![hit]);
         assert!(app.status().contains("searchable coverage complete"));

@@ -25,6 +25,7 @@ regex                = { workspace = true, features = ["std", "unicode"] }
 serde                = { workspace = true, features = ["derive", "std"] }
 serde_json           = { workspace = true }
 sha2                 = { workspace = true }
+uuid                 = { workspace = true, features = ["std", "v4"] }
 zstd                 = { workspace = true }
 
 [dev-dependencies]
@@ -37,3 +38,5 @@ default          = []
 dynamic-backend  = []
 dynamic-frontend = []
 fail-on-warnings = []
+# A real index for the tests of the search frontends.
+testing          = []

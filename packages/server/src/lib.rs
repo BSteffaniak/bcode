@@ -3026,19 +3026,45 @@ impl ServerState {
     fn spawn_session_search_ingestion_worker(state: Arc<Self>) -> tokio::task::JoinHandle<()> {
         let mut shutdown = state.subscribe_shutdown();
         tokio::spawn(async move {
+            // An earlier daemon can have ended before it ingested its last commits.
+            state.session_search_dirty.mark_rescan_required().await;
+            // The check for missed commits, and when it goes on.
+            let mut change_check = None::<(session_search::ChangeCheck, tokio::time::Instant)>;
             loop {
                 if state.shutdown_requested.load(Ordering::SeqCst) {
                     break;
                 }
+                let check_due = change_check.as_ref().map(|(_, due)| *due);
                 tokio::select! {
                     biased;
                     _ = shutdown.recv() => break,
                     () = state.session_search_dirty.notified() => {}
+                    () = tokio::time::sleep_until(
+                        check_due.unwrap_or_else(tokio::time::Instant::now),
+                    ), if check_due.is_some() => {}
                 }
                 if state.shutdown_requested.load(Ordering::SeqCst) {
                     break;
                 }
                 session_search::process_dirty_sessions(&state).await;
+                if state.session_search_dirty.take_rescan_required().await {
+                    change_check = Some((
+                        session_search::ChangeCheck::default(),
+                        tokio::time::Instant::now(),
+                    ));
+                }
+                if let Some((mut check, due)) = change_check.take() {
+                    if tokio::time::Instant::now() < due {
+                        change_check = Some((check, due));
+                        continue;
+                    }
+                    let pause = tokio::select! {
+                        biased;
+                        _ = shutdown.recv() => break,
+                        pause = check.advance(&state) => pause,
+                    };
+                    change_check = pause.map(|pause| (check, tokio::time::Instant::now() + pause));
+                }
             }
         })
     }
@@ -47494,7 +47520,7 @@ library = "test"
         ));
     }
 
-    fn test_working_directory() -> PathBuf {
+    pub fn test_working_directory() -> PathBuf {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     }
 

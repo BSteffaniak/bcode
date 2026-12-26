@@ -4632,9 +4632,9 @@ mod tests {
         use bcode_session_search::{
             FederatedProviderReport, FederatedSessionSearchResponse, HydratedSessionSearchHit,
             ProviderSearchOutcome, SearchContentKind, SearchField, SearchHitHydrationOutcome,
-            SessionSearchContentRoute, SessionSearchFilters, SessionSearchHit,
-            SessionSearchLocator, SessionSearchQuery, SessionSearchRequest, SessionSearchRouteMode,
-            SessionSearchSort, TextMatchMode,
+            SearchOmission, SearchOmissionReason, SearchProgress, SessionSearchContentRoute,
+            SessionSearchFilters, SessionSearchHit, SessionSearchLocator, SessionSearchQuery,
+            SessionSearchRequest, SessionSearchRouteMode, SessionSearchSort, TextMatchMode,
         };
         use std::collections::BTreeSet;
 
@@ -4696,8 +4696,18 @@ mod tests {
                     next_cursor: None,
                     searched_content: vec![SearchContentKind::UserMessage],
                     excluded_content: Vec::new(),
+                    indexed_sessions: Some(4),
+                    progress: Some(SearchProgress {
+                        searched_parts: 128,
+                        total_parts: 300,
+                    }),
+                    omissions: vec![SearchOmission {
+                        reason: SearchOmissionReason::NotIndexed,
+                        count: 2,
+                    }],
                 }],
                 failures: Vec::new(),
+                excluded_content: vec![SearchContentKind::ToolOutput],
             },
             hydrated_hits: vec![HydratedSessionSearchHit {
                 hit,
