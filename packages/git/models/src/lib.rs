@@ -395,8 +395,8 @@ pub struct DiffFile {
     pub header: Vec<String>,
     /// Hunks in order.
     ///
-    /// A combined diff (`diff --cc`, as for conflicts) yields no hunks and zero line counts;
-    /// its content lines are in `header`.
+    /// In a combined diff (`diff --cc`, as for conflicts), the first parent is the old side, and
+    /// a line added or removed for any parent is an added or removed line.
     pub hunks: Vec<DiffHunk>,
 }
 

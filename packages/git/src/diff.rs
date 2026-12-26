@@ -9,8 +9,9 @@ use crate::GitError;
 /// Lines are split on `\n` only, so carriage returns in CRLF content are preserved and patches
 /// rebuilt from the result apply byte-for-byte.
 ///
-/// Hunks of combined diffs (`@@@`, as in `diff --cc` output) are not parsed: their lines are
-/// kept in the file's header.
+/// Combined diffs (`diff --cc`, as for a merge conflict) compare a file with several parents and
+/// mark each line once per parent. Their hunks keep the numbers of the first parent as the old
+/// side; a line added or removed for any parent is an added or removed line.
 ///
 /// # Errors
 /// * [`GitError::Parse`] for malformed hunk headers.
@@ -20,13 +21,15 @@ pub fn parse_unified_diff(diff: &str) -> Result<Vec<DiffFile>, GitError> {
     let mut hunk: Option<DiffHunk> = None;
     let mut old_line = 0u32;
     let mut new_line = 0u32;
+    // Marker columns of each line: one per parent.
+    let mut parents = 1;
     let mut lines = diff.split('\n').peekable();
 
     while let Some(line) = lines.next() {
         if line.is_empty() && lines.peek().is_none() {
             break;
         }
-        if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
+        if line.starts_with("diff --git ") || combined_path(line).is_some() {
             finish_hunk(file.as_mut(), hunk.take());
             files.extend(file.take());
             file = Some(file_from_diff_line(line));
@@ -51,9 +54,10 @@ pub fn parse_unified_diff(diff: &str) -> Result<Vec<DiffFile>, GitError> {
             continue;
         }
 
-        if line.starts_with("@@ ") {
+        if line.starts_with("@@") {
             finish_hunk(Some(current), hunk.take());
-            let parsed = parse_hunk_header(line)?;
+            let parsed;
+            (parsed, parents) = parse_any_hunk_header(line)?;
             old_line = parsed.old_start;
             new_line = parsed.new_start;
             hunk = Some(parsed);
@@ -63,35 +67,32 @@ pub fn parse_unified_diff(diff: &str) -> Result<Vec<DiffFile>, GitError> {
         let Some(current_hunk) = hunk.as_mut() else {
             continue;
         };
-        let (kind, content) = match line.as_bytes().first() {
-            Some(b'+') => (DiffLineKind::Added, &line[1..]),
-            Some(b'-') => (DiffLineKind::Removed, &line[1..]),
-            Some(b' ') => (DiffLineKind::Context, &line[1..]),
-            None => (DiffLineKind::Context, ""),
-            _ => {
-                // A non-diff line ends the hunk section; treat as a header line of a new section.
-                finish_hunk(Some(current), hunk.take());
-                apply_header_line(current, line);
-                continue;
-            }
+        let Some((markers, content)) = split_markers(line, parents) else {
+            // A non-diff line ends the hunk section; treat as a header line of a new section.
+            finish_hunk(Some(current), hunk.take());
+            apply_header_line(current, line);
+            continue;
         };
-        let (old, new) = match kind {
-            DiffLineKind::Added => {
-                current.additions = current.additions.saturating_add(1);
-                new_line = new_line.saturating_add(1);
-                (None, Some(new_line - 1))
-            }
-            DiffLineKind::Removed => {
-                current.deletions = current.deletions.saturating_add(1);
-                old_line = old_line.saturating_add(1);
-                (Some(old_line - 1), None)
-            }
-            DiffLineKind::Context => {
-                old_line = old_line.saturating_add(1);
-                new_line = new_line.saturating_add(1);
-                (Some(old_line - 1), Some(new_line - 1))
-            }
+        let kind = if markers.contains('+') {
+            current.additions = current.additions.saturating_add(1);
+            DiffLineKind::Added
+        } else if markers.contains('-') {
+            current.deletions = current.deletions.saturating_add(1);
+            DiffLineKind::Removed
+        } else {
+            DiffLineKind::Context
         };
+        // In a combined diff the first parent may have an added line, or lack a removed one.
+        let in_old = match kind {
+            DiffLineKind::Added => markers.starts_with(' '),
+            DiffLineKind::Removed => markers.starts_with('-'),
+            DiffLineKind::Context => true,
+        };
+        let in_new = kind != DiffLineKind::Removed;
+        let old = (in_old && kind != DiffLineKind::Added).then_some(old_line);
+        let new = in_new.then_some(new_line);
+        old_line = old_line.saturating_add(u32::from(in_old));
+        new_line = new_line.saturating_add(u32::from(in_new));
         current_hunk.lines.push(DiffLine {
             kind,
             old_line: old,
@@ -106,7 +107,30 @@ pub fn parse_unified_diff(diff: &str) -> Result<Vec<DiffFile>, GitError> {
     Ok(files)
 }
 
+/// The path of a combined diff's first line.
+fn combined_path(line: &str) -> Option<&str> {
+    line.strip_prefix("diff --cc ")
+        .or_else(|| line.strip_prefix("diff --combined "))
+}
+
+/// Split a hunk line into its markers, one per parent, and its content. An empty line is an
+/// empty context line whose markers were stripped. `None` for anything else.
+fn split_markers(line: &str, parents: usize) -> Option<(&str, &str)> {
+    if line.is_empty() {
+        return Some(("", ""));
+    }
+    let (markers, content) = line.split_at_checked(parents)?;
+    markers
+        .bytes()
+        .all(|marker| matches!(marker, b' ' | b'+' | b'-'))
+        .then_some((markers, content))
+}
+
 fn apply_header_line(file: &mut DiffFile, line: &str) {
+    if !file.hunks.is_empty() {
+        // Names and modes come before the first hunk; whatever follows one describes nothing.
+        return;
+    }
     file.header.push(line.to_owned());
     if let Some(mode) = line.strip_prefix("new file mode ") {
         file.status = DiffFileStatus::Added;
@@ -152,11 +176,10 @@ fn diff_side_path(path: &str, prefix: &str) -> Option<String> {
 }
 
 fn file_from_diff_line(line: &str) -> DiffFile {
-    let rest = line
-        .strip_prefix("diff --git ")
-        .or_else(|| line.strip_prefix("diff --cc "))
-        .unwrap_or_default();
-    let (old_path, new_path) = split_diff_git_paths(rest);
+    let (old_path, new_path) = combined_path(line).map_or_else(
+        || split_diff_git_paths(line.strip_prefix("diff --git ").unwrap_or_default()),
+        |path| (Some(unquote(path)), Some(unquote(path))),
+    );
     DiffFile {
         old_path,
         new_path,
@@ -297,6 +320,28 @@ pub fn parse_hunk_header(line: &str) -> Result<DiffHunk, GitError> {
     })
 }
 
+/// Parse the header of an ordinary hunk, or of a combined one (`@@@ -a,b -c,d +e,f @@@`: one `@`
+/// more than there are parents, and a range for each). Also returns the number of parents.
+fn parse_any_hunk_header(line: &str) -> Result<(DiffHunk, usize), GitError> {
+    let fence = line.bytes().take_while(|byte| *byte == b'@').count();
+    if fence == 2 {
+        return Ok((parse_hunk_header(line)?, 1));
+    }
+    let invalid = || GitError::Parse(format!("invalid hunk header: {line}"));
+    let (ranges, heading) = line[fence..]
+        .split_once(&line[..fence])
+        .ok_or_else(invalid)?;
+    let ranges: Vec<&str> = ranges.split_whitespace().collect();
+    let [old, .., new] = ranges[..] else {
+        return Err(invalid());
+    };
+    if ranges.len() != fence {
+        return Err(invalid());
+    }
+    let hunk = parse_hunk_header(&format!("@@ {old} {new} @@{heading}"))?;
+    Ok((hunk, fence - 1))
+}
+
 fn parse_range(range: &str, prefix: char) -> Result<(u32, u32), GitError> {
     let range = range
         .strip_prefix(prefix)
@@ -362,6 +407,45 @@ mod tests {
         let (old, new) = split_diff_git_paths("\"a/x y\" \"b/x y\"");
         assert_eq!(old.as_deref(), Some("x y"));
         assert_eq!(new.as_deref(), Some("x y"));
+    }
+
+    #[test]
+    fn content_that_looks_like_a_header_keeps_the_name() {
+        let diff = "diff --git a/f.sql b/f.sql\n--- a/f.sql\n+++ b/f.sql\n@@ -1,2 +1,2 @@\n--- old note\n+++ new note\n x\nstray\n--- stray\n";
+        let file = parse_unified_diff(diff).unwrap().remove(0);
+        assert_eq!(file.path(), "f.sql");
+        assert_eq!(file.old_path.as_deref(), Some("f.sql"));
+        assert_eq!(file.hunks[0].lines[0].content, "-- old note");
+        assert_eq!(file.hunks[0].lines[1].content, "++ new note");
+    }
+
+    #[test]
+    fn parses_the_hunks_of_a_combined_diff() {
+        let diff = "diff --cc my notes.sql\nindex 1,2..0\n--- a/my notes.sql\t\n+++ b/my notes.sql\t\n@@@ -1,4 -1,3 +1,6 @@@ heading\n  same\n++<<<<<<< HEAD\n +ours\n++=======\n+ theirs\n++>>>>>>> x\n--- gone\n- lost\n";
+        let file = parse_unified_diff(diff).unwrap().remove(0);
+        assert_eq!(file.path(), "my notes.sql");
+        assert_eq!((file.additions, file.deletions), (5, 2));
+        let hunk = &file.hunks[0];
+        assert_eq!(hunk.heading.as_deref(), Some("heading"));
+        assert_eq!((hunk.old_count, hunk.new_count), (4, 6));
+        let lines: Vec<_> = hunk
+            .lines
+            .iter()
+            .map(|line| (line.old_line, line.new_line, line.content.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (Some(1), Some(1), "same"),
+                (None, Some(2), "<<<<<<< HEAD"),
+                (None, Some(3), "ours"),
+                (None, Some(4), "======="),
+                (None, Some(5), "theirs"),
+                (None, Some(6), ">>>>>>> x"),
+                (Some(3), None, "- gone"),
+                (Some(4), None, "lost"),
+            ]
+        );
     }
 
     #[test]

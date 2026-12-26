@@ -317,7 +317,8 @@ impl Repository {
             RepoOperation::CherryPicking
         } else if exists("REVERT_HEAD") {
             RepoOperation::Reverting
-        } else if self.paths.common_dir.join("BISECT_LOG").exists() || exists("BISECT_START") {
+        } else if exists("BISECT_LOG") || exists("BISECT_START") {
+            // Each worktree bisects on its own.
             RepoOperation::Bisecting
         } else {
             RepoOperation::None

@@ -490,16 +490,15 @@ pub fn load_main(repo: &Repository, request: MainRequest, cx: &PresentContext) -
         MainRequest::File(entry) => file_sections(repo, entry, cx, &highlighter),
         MainRequest::Commit { oid, path } => {
             let mut rows = commit_header(repo, oid, cx);
-            let files = repo
-                .diff(
+            let files = files_or_error(
+                repo.diff(
                     &DiffTarget::Commit(oid.clone()),
                     &path_filter(path.as_ref()),
                     cx.context,
-                )
-                .unwrap_or_else(|error| {
-                    rows.push(error_row(&error.message(), cx));
-                    Vec::new()
-                });
+                ),
+                &mut rows,
+                cx,
+            );
             let parent = format!("{oid}^");
             vec![files_section(
                 repo,
@@ -531,21 +530,24 @@ pub fn load_main(repo: &Repository, request: MainRequest, cx: &PresentContext) -
             )]
         }
         MainRequest::Range { from, to, path } => {
-            let files = repo
-                .diff(
+            let mut rows = Vec::new();
+            let files = files_or_error(
+                repo.diff(
                     &DiffTarget::Range {
                         from: from.clone(),
                         to: to.clone(),
                     },
                     &path_filter(path.as_ref()),
                     cx.context,
-                )
-                .unwrap_or_default();
+                ),
+                &mut rows,
+                cx,
+            );
             vec![files_section(
                 repo,
                 &format!("{from} → {to}"),
                 files,
-                Vec::new(),
+                rows,
                 |file| side_spec(file, Some(from), Some(to)),
                 cx,
                 &highlighter,
@@ -600,6 +602,18 @@ fn plain(title: &str, rows: Vec<DiffRow>) -> MainSection {
         files: Vec::new(),
         rows,
     }
+}
+
+/// The files of a diff; a failure becomes a row of `rows` rather than an empty diff.
+fn files_or_error(
+    diff: Result<Vec<DiffFile>, bcode_git::GitError>,
+    rows: &mut Vec<DiffRow>,
+    cx: &PresentContext,
+) -> Vec<DiffFile> {
+    diff.unwrap_or_else(|error| {
+        rows.push(error_row(&error.message(), cx));
+        Vec::new()
+    })
 }
 
 fn error_row(message: &str, cx: &PresentContext) -> DiffRow {

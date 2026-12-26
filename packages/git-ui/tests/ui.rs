@@ -3619,3 +3619,25 @@ fn discarding_a_rename_leaves_a_new_file_at_the_old_name() {
     assert_eq!(read(&harness, "old"), "new work\n");
     assert!(!harness.path().join("renamed").exists());
 }
+
+#[test]
+fn a_merge_conflict_shows_both_sides() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "f", "base\n", "base");
+        git(path, &["checkout", "--quiet", "-b", "feature"]);
+        commit(path, "f", "their line\n", "theirs");
+        git(path, &["checkout", "--quiet", "main"]);
+        commit(path, "f", "our line\n", "ours");
+        let merge = Command::new("git")
+            .args(["merge", "--quiet", "feature"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(!merge.status.success());
+    });
+    harness.keys(&["2"]);
+    let screen = harness.screen(140, 40);
+    for text in ["Merge conflict", "our line", "their line", "======="] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+}

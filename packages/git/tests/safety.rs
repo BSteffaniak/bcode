@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use bcode_git::models::{RepoOperation, StatusEntryKind};
 use bcode_git::{CommandLog, ConflictSide, DiffTarget, LogQuery, Repository, StashOptions};
 use tempfile::TempDir;
 
@@ -274,4 +275,66 @@ fn diffs_and_history_show_the_chosen_path_only() {
         };
         assert_eq!(repo.repo.log(&query).unwrap().len(), 2, "{name}");
     }
+}
+
+#[test]
+fn a_merge_conflict_shows_its_hunks() {
+    let repo = TempRepo::init();
+    repo.commit("my notes.sql", "-- base\nsame\n");
+    repo.git(&["checkout", "--quiet", "-b", "side"]);
+    repo.commit("my notes.sql", "-- theirs\nsame\n");
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.commit("my notes.sql", "-- ours\nsame\n");
+    repo.repo.merge("side", false, false).unwrap_err();
+    let status = repo.repo.status().unwrap();
+    assert!(matches!(
+        status.entries[0].kind,
+        StatusEntryKind::Unmerged(_)
+    ));
+    let diff = |paths: &[&str]| repo.repo.diff(&DiffTarget::Unstaged, paths, 3).unwrap();
+    let file = diff(&["my notes.sql"]).remove(0);
+    assert_eq!(file.path(), "my notes.sql");
+    let lines: Vec<&str> = file.hunks[0]
+        .lines
+        .iter()
+        .map(|line| line.content.as_str())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "<<<<<<< HEAD",
+            "-- ours",
+            "=======",
+            "-- theirs",
+            ">>>>>>> side",
+            "same"
+        ]
+    );
+    let all = bcode_git::patch::hunk_selection(&file, 0);
+    repo.repo.stage_lines(&file, &all).unwrap_err();
+
+    // Resolved to neither side, the lines both had are removed: `--- …`, like a file name.
+    repo.write("my notes.sql", "same\n");
+    let file = diff(&[]).remove(0);
+    assert_eq!(file.path(), "my notes.sql");
+    assert_eq!(file.old_path.as_deref(), Some("my notes.sql"));
+}
+
+#[test]
+fn a_worktree_shows_its_own_bisect_only() {
+    let repo = TempRepo::init();
+    let good = repo.commit("a", "");
+    repo.commit("b", "");
+    repo.commit("c", "");
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("linked");
+    repo.repo.add_worktree(&path, "linked", true, None).unwrap();
+    let linked = Repository::discover(&path, CommandLog::default()).unwrap();
+    repo.repo.bisect_start("HEAD", &good).unwrap();
+    assert_eq!(repo.repo.operation(), RepoOperation::Bisecting);
+    assert_eq!(linked.operation(), RepoOperation::None);
+    repo.repo.bisect_reset().unwrap();
+    linked.bisect_start("HEAD", &good).unwrap();
+    assert_eq!(linked.operation(), RepoOperation::Bisecting);
+    assert_eq!(repo.repo.operation(), RepoOperation::None);
 }

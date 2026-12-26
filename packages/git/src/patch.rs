@@ -33,17 +33,13 @@ pub enum PatchDirection {
 /// and git rejects part of a deletion applied forward or of an addition applied in reverse.
 ///
 /// # Errors
-/// * [`GitError::Unsupported`] for binary files.
+/// * [`GitError::Unsupported`] for binary files and combined diffs (merge conflicts).
 pub fn build_patch(
     file: &DiffFile,
     selection: &BTreeSet<DiffLineId>,
     direction: PatchDirection,
 ) -> Result<Option<String>, GitError> {
-    if file.is_binary {
-        return Err(GitError::Unsupported(
-            "binary files cannot be partially staged".into(),
-        ));
-    }
+    require_patchable(file)?;
     let mut body = String::new();
     // Running difference between the new and old side of preceding emitted hunks.
     let mut offset: i64 = 0;
@@ -142,6 +138,21 @@ pub fn build_patch(
     }
     patch.push_str(&body);
     Ok(Some(patch))
+}
+
+fn require_patchable(file: &DiffFile) -> Result<(), GitError> {
+    if file.is_binary {
+        return Err(GitError::Unsupported(
+            "binary files cannot be partially staged".into(),
+        ));
+    }
+    let combined = |line: &String| !line.starts_with("diff --git ");
+    if file.header.first().is_some_and(combined) {
+        return Err(GitError::Unsupported(
+            "merge conflicts cannot be partially staged".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// A `\ No newline` marker is only valid on the final line of each side. When a removed final
