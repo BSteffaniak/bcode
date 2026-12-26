@@ -160,7 +160,7 @@ impl JobFiles {
         self.file(".log")
     }
 
-    /// Remove every file of the job, ignoring files that do not exist.
+    /// Remove every file of the job, ignoring files that do not exist or cannot be removed.
     pub fn remove_all(&self) {
         // The record goes first: a supervisor that still runs sees it gone and stops the job.
         for path in [
