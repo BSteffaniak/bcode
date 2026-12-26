@@ -60,9 +60,9 @@ pub const HEADER_FIELDS: [&str; 13] = [
     "plural", "title", "tools",
 ];
 /// Header fields that apply to non-group units.
-pub const UNIT_HEADER_FIELDS: [&str; 11] = [
+pub const UNIT_HEADER_FIELDS: [&str; 12] = [
     "marker", "bullet", "icon", "label", "tool", "target", "status", "timing", "elapsed", "count",
-    "title",
+    "plural", "title",
 ];
 /// Header fields that apply to group units.
 pub const GROUP_HEADER_FIELDS: [&str; 9] = [
@@ -75,8 +75,8 @@ pub const DEFAULT_UNIT_HEADER: [&str; 5] = ["marker", "label", "tool", "status",
 pub const DEFAULT_GROUP_HEADER: [&str; 5] = ["marker", "count", "tools", "status", "timing"];
 /// Field names that summary templates may substitute.
 ///
-/// The terminal renderer leaves `elapsed`, `count`, and `plural` empty in summaries, and `timing`
-/// too in those of message units.
+/// The terminal renderer leaves `timing`, `elapsed`, `count`, and `plural` empty in summaries of
+/// message units.
 pub const TEMPLATE_FIELDS: [&str; 9] = [
     "tool",
     "target",
@@ -709,8 +709,10 @@ impl ResolvedSection {
 /// terminal renderer draws all of it in the title style on message units.
 ///
 /// The terminal renderer draws only `marker`, `label`, `title`, `tool`, `target`, and `status` on
-/// message units, never draws `count` on non-group units, and draws `bullet`, `plural`, and
-/// `elapsed` on groups only from a `template`.
+/// message units. `count` is the number of members of a group (`5 tool calls`) and of result lines
+/// of a tool unit (`14 lines`); a template substitutes the bare number, and `plural` the `s` for
+/// it. A plugin's structured result has a count only when it states one. In `fields`, `plural` joins
+/// a `tool` or `label` listed just before it, and adds nothing after other or empty fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeaderSpec {
@@ -1200,8 +1202,8 @@ pub struct FactMatcher {
     /// Turn recency.
     #[serde(default, skip_serializing_if = "OneOrMany::is_unset")]
     pub turn: OneOrMany<TurnRecency>,
-    /// Minimum child-session depth (inclusive). The terminal transcript reports every unit at
-    /// depth `0`.
+    /// Minimum child-session depth (inclusive): `0` in a session without a parent, `1` in its
+    /// direct children, and so on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_depth: Option<u16>,
     /// Line-count buckets.

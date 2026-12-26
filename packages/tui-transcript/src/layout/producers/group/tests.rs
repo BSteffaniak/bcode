@@ -304,3 +304,145 @@ fn groups_default_to_runs_of_two() {
     );
     assert!(!fixture.keys().contains(&UnitKey::GroupHeader(id("a"))));
 }
+
+#[test]
+fn header_fields_draw_the_bullet_plural_elapsed_and_display_name() {
+    let mut items = three_reads(ToolInvocationViewStatus::Finished);
+    for item in &mut items[1..] {
+        if let bcode_session_view_models::TranscriptViewItemKind::ToolInvocation { tool } =
+            &mut item.kind
+        {
+            tool.timing.duration_ms = Some(2_000);
+        }
+    }
+    let rules = |fields: &[&str]| {
+        json!([
+            { "match": { "kind": "tool" }, "set": { "group": { "by": "consecutive" } } },
+            { "match": { "kind": "group" },
+              "set": { "disclosure": "collapsed", "display_name": "File",
+                       "header": { "fields": fields } } }
+        ])
+    };
+    let header = UnitKey::GroupHeader(id("a"));
+    for (fields, expected) in [
+        (
+            &["marker", "bullet", "tool", "plural", "elapsed"][..],
+            "▸ ● · Files · 6s",
+        ),
+        (&["bullet", "count", "plural"], "● · 3 tool calls"),
+        (&["plural"], ""),
+    ] {
+        let mut fixture = Fixture::new(config(rules(fields)), items.clone());
+        assert_eq!(
+            fixture.render(&header, 60).rows[0].trim_end(),
+            expected,
+            "{fields:?}"
+        );
+        for width in [0_u16, 1, 2, 4, 9, 60] {
+            assert_geometry_inside(&fixture.render(&header, width), width);
+        }
+        fixture.render.theme = {
+            let mut theme = bcode_tui_theme::definition::ResolvedThemeDefinition::empty("t", "T");
+            theme.chrome.markers.bullet = bcode_tui_theme::chrome::ChromeText::new("⏺");
+            std::sync::Arc::new(theme)
+        };
+        assert_eq!(
+            fixture.render(&header, 60).rows[0].trim_end(),
+            expected.replace('●', "⏺")
+        );
+    }
+}
+
+#[test]
+fn plural_adds_nothing_without_a_noun_before_it() {
+    let reads = three_reads(ToolInvocationViewStatus::Finished);
+    let mut mixed = reads.clone();
+    if let bcode_session_view_models::TranscriptViewItemKind::ToolInvocation { tool } =
+        &mut mixed[2].kind
+    {
+        tool.tool_name = Some("grep".to_owned());
+    }
+    let draw = |header: serde_json::Value,
+                items: &[bcode_session_view_models::TranscriptViewItem]| {
+        let rules = json!([
+            { "match": { "kind": "tool" }, "set": { "group": { "by": "consecutive" } } },
+            { "match": { "kind": "group" },
+              "set": { "disclosure": "collapsed", "header": header } }
+        ]);
+        let fixture = Fixture::new(config(rules), items.to_vec());
+        let header = UnitKey::GroupHeader(id("a"));
+        for width in [0_u16, 1, 2, 4, 9] {
+            assert_geometry_inside(&fixture.render(&header, width), width);
+        }
+        fixture.render(&header, 60).rows[0].trim_end().to_owned()
+    };
+    for (fields, one_tool, several_tools) in [
+        (
+            &["marker", "bullet", "tool", "plural"][..],
+            "▸ ● · reads",
+            "▸ ●",
+        ),
+        (&["status", "tool", "plural"], "ok · reads", "ok"),
+        (&["tool", "status", "plural"], "read · ok", "ok"),
+        (&["tool", "plural", "plural"], "reads", ""),
+    ] {
+        let header = json!({ "fields": fields });
+        assert_eq!(draw(header.clone(), &reads), one_tool, "{fields:?}");
+        assert_eq!(draw(header, &mixed), several_tools, "{fields:?}");
+    }
+    let template = json!({ "template": (["{bullet} {", "tool}{plural}"].concat()) });
+    assert_eq!(draw(template.clone(), &reads), "● reads");
+    assert_eq!(draw(template, &mixed), "●");
+}
+
+#[test]
+fn child_session_depth_selects_min_depth_rules_for_units_and_groups() {
+    let rules = json!([
+        { "match": { "kind": "tool" }, "set": { "group": { "by": "consecutive" } } },
+        { "match": { "kind": "group", "min_depth": 1 },
+          "set": { "header": { "template": "child" } } },
+        { "match": { "kind": "group", "min_depth": 2 },
+          "set": { "header": { "template": "grandchild" } } }
+    ]);
+    for (depth, expected) in [(0, "3 tool calls"), (1, "child"), (2, "grandchild")] {
+        let mut config = config(rules.clone());
+        config.depth = depth;
+        let fixture = Fixture::new(config, three_reads(ToolInvocationViewStatus::Finished));
+        let rendered = fixture.render(&UnitKey::GroupHeader(id("a")), 60);
+        assert!(rendered.rows[0].contains(expected), "{:?}", rendered.rows);
+    }
+}
+
+#[test]
+fn control_characters_in_tool_names_never_reach_group_headers() {
+    let mut items = three_reads(ToolInvocationViewStatus::Finished);
+    for item in &mut items[1..] {
+        if let bcode_session_view_models::TranscriptViewItemKind::ToolInvocation { tool } =
+            &mut item.kind
+        {
+            tool.tool_name = Some("re\u{1b}[2J\nad".to_owned());
+        }
+    }
+    for header in [
+        json!({ "fields": ["tool", "tools"] }),
+        json!({ "template": (["tool", "tools"].map(|field| format!("{{{field}}}")).join(" ")) }),
+    ] {
+        let rules = json!([
+            { "match": { "kind": "tool" }, "set": { "group": { "by": "consecutive" } } },
+            { "match": { "kind": "group" }, "set": { "header": header } }
+        ]);
+        let fixture = Fixture::new(config(rules), items.clone());
+        for width in [0_u16, 1, 2, 9, 60] {
+            let rendered = fixture.render(&UnitKey::GroupHeader(id("a")), width);
+            assert_geometry_inside(&rendered, width);
+            for row in &rendered.rows {
+                assert!(!row.contains(char::is_control), "{width}: {row:?}");
+            }
+            assert!(
+                width < 60 || rendered.rows[0].contains("re [2J ad"),
+                "{:?}",
+                rendered.rows
+            );
+        }
+    }
+}

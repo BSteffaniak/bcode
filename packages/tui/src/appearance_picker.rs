@@ -88,7 +88,7 @@ pub fn axis_for_route(route: &str) -> AppearanceAxis {
 /// combined apply, so the two user-state writes never race.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingProfilePersist {
-    /// Profile to persist (`None` clears it).
+    /// Profile to persist (`NO_PROFILE` for the theme default; `None` clears the choice).
     pub profile: Option<String>,
 }
 

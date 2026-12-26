@@ -11,6 +11,7 @@ use bcode_command::CommandAction;
 use bcode_config::TuiConfig;
 use bcode_ipc::{ComposerDraftScope, Event as BcodeEvent};
 use bcode_session_models::SessionEventKind;
+use bcode_tui_theme::appearance::NO_PROFILE;
 use bmux_keyboard::KeyStroke;
 use bmux_tui::event::Event;
 use bmux_tui::geometry::Rect;
@@ -1210,6 +1211,9 @@ impl ChatLoopState {
                 };
                 let palette_changed = picker.palette_changed();
                 let profile_changed = picker.profile_changed();
+                // The theme default row is saved as a choice of its own, so a configured
+                // profile does not come back.
+                let saved_profile = Some(profile.clone().unwrap_or_else(|| NO_PROFILE.to_owned()));
                 let contrast = picker.contrast().edits().clone();
                 let contrast_changed = !contrast.is_empty();
                 if contrast_changed {
@@ -1228,11 +1232,11 @@ impl ChatLoopState {
                     (true, _) => {
                         // Persist the theme first; the profile follows once
                         // the theme write finished (see the persisted result).
-                        self.pending_profile_persist = profile_changed.then(|| {
+                        self.pending_profile_persist = profile_changed.then_some(
                             super::appearance_picker::PendingProfilePersist {
-                                profile: profile.clone(),
-                            }
-                        });
+                                profile: saved_profile,
+                            },
+                        );
                         chat.replace_effect(TuiEffect::PersistThemeSelection {
                             name: palette.clone(),
                         });
@@ -1244,7 +1248,7 @@ impl ChatLoopState {
                     (false, true) => {
                         chat.app.cancel_theme_preview();
                         chat.replace_effect(TuiEffect::PersistProfileSelection {
-                            name: profile.clone(),
+                            name: saved_profile,
                         });
                         chat.app.set_status(format!(
                             "saving profile {} to user state…",
@@ -3704,6 +3708,9 @@ fn schedule_monitor_refresh(chat: &mut ActiveChat) {
         for effect in chat.app.take_monitor_refresh() {
             chat.replace_effect(effect);
         }
+        if let Some(effect) = chat.app.take_session_depth_request(Instant::now()) {
+            chat.replace_effect(effect);
+        }
     }
 }
 
@@ -3769,6 +3776,13 @@ pub fn apply_effect_result_with_frontend(
             let root = chat.attached_session_id();
             chat.app.finish_workspace_preview(root, &request, result);
         }
+        TuiEffectResult::SessionDepthLoaded { session_id, result } => match result {
+            Ok(depth) => chat.app.apply_session_depth(session_id, depth),
+            Err(error) => {
+                tracing::debug!(%session_id, %error, "could not read the child-session depth");
+                chat.app.session_depth_failed(session_id, Instant::now());
+            }
+        },
         TuiEffectResult::SessionChildrenLoaded {
             parent_id,
             generation,
@@ -3938,20 +3952,26 @@ pub fn apply_effect_result_with_frontend(
                 .set_status(format!("contrast could not be saved: {error}")),
         },
         TuiEffectResult::ProfileSelectionPersisted { name, result } => match result {
-            Ok(path) => chat.app.set_status(name.map_or_else(
-                || {
-                    format!(
-                        "profile cleared from {}",
-                        bcode_plugin_sdk::path::display_from_current_dir(&path)
-                    )
-                },
-                |name| {
-                    format!(
-                        "profile {name} saved to user state at {}",
-                        bcode_plugin_sdk::path::display_from_current_dir(&path)
-                    )
-                },
-            )),
+            Ok(path) => {
+                let path = bcode_plugin_sdk::path::display_from_current_dir(&path);
+                if let Some(name) = name {
+                    let name = if name == NO_PROFILE {
+                        "theme default"
+                    } else {
+                        &name
+                    };
+                    chat.app
+                        .set_status(format!("profile {name} saved to user state at {path}"));
+                } else {
+                    // Gone at once, also when the configuration cannot be loaded; a configured
+                    // profile returns with the reload.
+                    let _ = chat.app.apply_profile(None);
+                    chat.app.set_status(format!(
+                        "saved profile cleared from {path}; reloading configuration…"
+                    ));
+                    chat.replace_effect(TuiEffect::LoadConfig);
+                }
+            }
             Err(error) => chat
                 .app
                 .set_status(format!("profile could not be saved: {error}")),
@@ -5479,7 +5499,6 @@ fn apply_root_slash_command_outcome(
             }
         }
         SlashCommandOutcome::ResetProfile => {
-            chat.app.apply_profile(None);
             chat.replace_effect(TuiEffect::PersistProfileSelection { name: None });
             chat.app.set_status("clearing saved profile…".to_owned());
         }

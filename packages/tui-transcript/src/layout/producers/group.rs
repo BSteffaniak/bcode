@@ -7,11 +7,11 @@
 //! * [`ItemStack`] stacks item contents vertically in one BMUX `Column` and merges their
 //!   geometry, renumbering focus targets and nesting them under the first one (a unit header
 //!   is the parent of its section labels, B12).
-//! * [`GroupHeaderProducer`] renders the policy header fields of a group (`marker`, `count`,
-//!   `tools`, `tool`, `status`, `timing`) on one row that toggles the group. Members render as
-//!   their own units (collapsed groups reveal members in place, summarized groups show member
-//!   header rows, expanded groups show every member), so the header unit is the same at every
-//!   disclosure level except for its marker and spacing.
+//! * [`GroupHeaderProducer`] renders the policy header fields of a group (`marker`, `bullet`,
+//!   `count`, `plural`, `tools`, `tool`, `status`, `timing`, `elapsed`) on one row that toggles
+//!   the group. Members render as their own units (collapsed groups reveal members in place,
+//!   summarized groups show member header rows, expanded groups show every member), so the
+//!   header unit is the same at every disclosure level except for its marker and spacing.
 //! * [`HiddenMarkerProducer`] renders `▸ N hidden` (A16).
 
 use std::collections::BTreeMap;
@@ -471,8 +471,9 @@ pub fn tools_text(tools: &[(String, u64)]) -> String {
         .iter()
         .take(MAX_HEADER_TOOLS)
         .map(|(tool, count)| {
+            let tool = common::sanitize(tool);
             if *count == 1 {
-                tool.clone()
+                tool
             } else {
                 format!("{tool} ×{count}")
             }
@@ -498,7 +499,6 @@ impl UnitProducer for GroupHeaderProducer {
             ));
         };
         let theme = cx.theme;
-        let icons = theme.chrome.icons;
         let presentation = &group.presentation;
         let disclosure = cx.disclosure.disclosure;
         let meta = role_style(theme, "tool.metadata");
@@ -514,88 +514,122 @@ impl UnitProducer for GroupHeaderProducer {
             elapsed_from: None,
         };
         let width = placed_width(presentation.indent, cx.width);
-        let fields: Vec<&str> = presentation.header.as_ref().map_or_else(
-            || DEFAULT_GROUP_HEADER.to_vec(),
-            |header| header.fields.iter().map(String::as_str).collect(),
-        );
         let count = match unit.unit.kind {
             UnitKind::GroupHeader { members, .. } => usize::try_from(members).unwrap_or(0),
             _ => group.members.len(),
         };
-        if let Some(template) = presentation
+        let inputs = GroupHeaderInputs {
+            group,
+            count,
+            disclosure,
+            meta,
+            title,
+            theme,
+        };
+        let line = presentation
             .header
             .as_ref()
             .and_then(|header| header.template.as_deref())
-        {
-            let line = group_template_line(
-                template,
-                GroupTemplate {
-                    group,
-                    count,
-                    disclosure,
-                    meta,
-                    title,
-                    theme,
+            .map_or_else(
+                || {
+                    let width = width.saturating_sub(activity.reserved_cells(width));
+                    group_field_line(inputs, width)
                 },
+                |template| group_template_line(template, inputs),
             );
-            return ProducedItem::boxed(finish_group_header(
-                line, group, activity, width, theme, cx.width,
-            ));
-        }
-        let mut marker = None;
-        let mut segments = Vec::new();
-        for field in fields {
-            match field {
-                "marker" if marker.is_none() && segments.is_empty() => {
-                    marker = Some((common::disclosure_marker(disclosure, icons), meta));
-                }
-                "marker" => segments.push(HeaderSegment::required(
-                    common::disclosure_marker(disclosure, icons),
-                    meta,
-                )),
-                "count" => {
-                    segments.push(HeaderSegment::required(count_text(count), title).truncatable());
-                }
-                "tools" if !group.tools.is_empty() => segments.push(
-                    HeaderSegment::optional(tools_text(&group.tools), title, 3).truncatable(),
-                ),
-                "tool" => {
-                    if let Some(tool) = &group.facts.tool {
-                        segments
-                            .push(HeaderSegment::optional(tool.clone(), title, 3).truncatable());
-                    }
-                }
-                "status" => {
-                    if let Some(status) = group.facts.status {
-                        segments.push(HeaderSegment::optional(status_text(status), meta, 2));
-                    }
-                }
-                "timing" if presentation.part_visible("timing") => {
-                    if let Some(duration) = group.duration_ms {
-                        segments.push(HeaderSegment::optional(
-                            format!("duration {}", common::elapsed_label(duration)),
-                            meta,
-                            1,
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let line = marker_header_line(
-            marker,
-            segments,
-            width.saturating_sub(activity.reserved_cells(width)),
-        );
         ProducedItem::boxed(finish_group_header(
             line, group, activity, width, theme, cx.width,
         ))
     }
 }
 
-/// The inputs a group header template substitutes.
+/// A group header row of `width` cells from the presentation's header fields.
+fn group_field_line(inputs: GroupHeaderInputs<'_>, width: u64) -> Line {
+    let GroupHeaderInputs {
+        group,
+        count,
+        disclosure,
+        meta,
+        title,
+        theme,
+    } = inputs;
+    let icons = theme.chrome.icons;
+    let presentation = &group.presentation;
+    let fields: Vec<&str> = presentation.header.as_ref().map_or_else(
+        || DEFAULT_GROUP_HEADER.to_vec(),
+        |header| header.fields.iter().map(String::as_str).collect(),
+    );
+    let mut marker = None;
+    let mut segments = Vec::new();
+    let mut noun = false;
+    for field in fields {
+        let drawn = segments.len();
+        match field {
+            "marker" if marker.is_none() && segments.is_empty() => {
+                marker = Some((common::disclosure_marker(disclosure, icons), meta));
+            }
+            "marker" => segments.push(HeaderSegment::required(
+                common::disclosure_marker(disclosure, icons),
+                meta,
+            )),
+            "bullet" => segments.push(HeaderSegment::required(
+                super::tool::bullet_glyph(theme),
+                title,
+            )),
+            "count" => {
+                segments.push(HeaderSegment::required(count_text(count), title).truncatable());
+            }
+            "plural" => common::push_plural(&mut segments, noun, count),
+            "tools" if !group.tools.is_empty() => segments
+                .push(HeaderSegment::optional(tools_text(&group.tools), title, 3).truncatable()),
+            "tool" => {
+                if let Some(tool) = group_tool_name(group) {
+                    segments.push(HeaderSegment::optional(tool, title, 3).truncatable());
+                }
+            }
+            "status" => {
+                if let Some(status) = group.facts.status {
+                    segments.push(HeaderSegment::optional(status_text(status), meta, 2));
+                }
+            }
+            "timing" if presentation.part_visible("timing") => {
+                if let Some(duration) = group.duration_ms {
+                    segments.push(HeaderSegment::optional(
+                        format!("duration {}", common::elapsed_label(duration)),
+                        meta,
+                        1,
+                    ));
+                }
+            }
+            "elapsed" if presentation.part_visible("timing") => {
+                if let Some(duration) = group.duration_ms {
+                    segments.push(HeaderSegment::optional(
+                        common::elapsed_label(duration),
+                        meta,
+                        1,
+                    ));
+                }
+            }
+            _ => {}
+        }
+        noun = common::is_noun_field(field) && segments.len() > drawn;
+    }
+    marker_header_line(marker, segments, width)
+}
+
+/// The name of the tool every member shares: its display name, else the tool name.
+fn group_tool_name(group: &GroupStructure) -> Option<String> {
+    group
+        .presentation
+        .display_name
+        .as_ref()
+        .or(group.facts.tool.as_ref())
+        .map(|name| common::sanitize(name))
+}
+
+/// What a group header row is drawn from.
 #[derive(Clone, Copy)]
-struct GroupTemplate<'a> {
+struct GroupHeaderInputs<'a> {
     group: &'a GroupStructure,
     count: usize,
     disclosure: Disclosure,
@@ -607,8 +641,8 @@ struct GroupTemplate<'a> {
 /// A group header row from a template: `{count}` in `tool.count` (or bold metadata), `{plural}`
 /// as `s` unless the group has one member, `{tool}` as the shared tool's display name, and the
 /// other group fields as in field headers.
-fn group_template_line(template: &str, inputs: GroupTemplate<'_>) -> Line {
-    let GroupTemplate {
+fn group_template_line(template: &str, inputs: GroupHeaderInputs<'_>) -> Line {
+    let GroupHeaderInputs {
         group,
         count,
         disclosure,
@@ -621,27 +655,17 @@ fn group_template_line(template: &str, inputs: GroupTemplate<'_>) -> Line {
     let count_style = theme
         .style("tool.count")
         .unwrap_or_else(|| meta.add_modifier(bmux_tui::style::Modifier::BOLD));
-    let bullet = theme
-        .chrome
-        .markers
-        .bullet
-        .as_ref()
-        .map_or(super::tool::DEFAULT_BULLET, |glyph| glyph.as_str())
-        .to_owned();
+    let bullet = super::tool::bullet_glyph(theme);
     let timing_visible = presentation.part_visible("timing");
     common::template_line(template, meta, |name| match name {
         "marker" => Some((
             common::disclosure_marker(disclosure, icons).to_owned(),
             meta,
         )),
-        "bullet" => Some((bullet.clone(), title)),
+        "bullet" => Some((bullet.to_owned(), title)),
         "count" => Some((count.to_string(), count_style)),
-        "plural" => Some(((if count == 1 { "" } else { "s" }).to_owned(), meta)),
-        "tool" => presentation
-            .display_name
-            .clone()
-            .or_else(|| group.facts.tool.clone())
-            .map(|tool| (tool, role_style(theme, "tool.label"))),
+        "plural" => Some((common::plural_suffix(count).to_owned(), meta)),
+        "tool" => group_tool_name(group).map(|tool| (tool, role_style(theme, "tool.label"))),
         "tools" => (!group.tools.is_empty()).then(|| (tools_text(&group.tools), meta)),
         "status" => group
             .facts

@@ -838,3 +838,125 @@ fn settled_requests_read_as_superseded_or_no_longer_needed_not_waiting() {
         assert!(!text.contains("denied"), "{text}");
     }
 }
+
+#[test]
+fn counts_plurals_and_elapsed_reach_headers_and_summaries() {
+    let timed = |output: Option<&str>| {
+        let mut call = invocation("read", ToolInvocationViewStatus::Finished, None, output);
+        call.timing.duration_ms = Some(2_000);
+        tool_item("t", call)
+    };
+    let render = |set: serde_json::Value, output, width| {
+        let rules = json!([{ "match": { "kind": "tool" }, "set": set }]);
+        let rendered = single(config(rules), timed(output)).render_item("t", width);
+        assert_geometry_inside(&rendered, width);
+        trimmed(&rendered)
+    };
+    let fields = json!({ "disclosure": "collapsed",
+        "header": { "fields": ["tool", "count", "plural", "elapsed"] } });
+    let template = json!({ "disclosure": "collapsed",
+        "header": { "template": "{tool} {count} line{plural}" } });
+    let summary = json!({ "disclosure": "summary", "summary": { "source": ["template"],
+        "template": "{count} line{plural} in {elapsed}" } });
+    let two = Some("a\nb\n");
+    assert_eq!(render(fields.clone(), two, 40)[0], "read · 2 lines · 2s");
+    assert_eq!(
+        render(fields.clone(), Some("a"), 40)[0],
+        "read · 1 line · 2s"
+    );
+    assert_eq!(render(fields.clone(), None, 40)[0], "read · 2s");
+    assert_eq!(render(template.clone(), two, 40)[0], "read 2 lines");
+    assert_eq!(render(summary.clone(), two, 40)[1], "  2 lines in 2s");
+    assert_eq!(render(summary.clone(), Some("a"), 40)[1], "  1 line in 2s");
+    for width in WIDTHS {
+        for set in [&fields, &template, &summary] {
+            for row in render(set.clone(), two, width) {
+                assert!(
+                    display_width(&row) <= usize::from(width),
+                    "{width}: {row:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_artifact_counts_the_lines_its_plugin_states_and_not_its_json() {
+    let header = |metadata: serde_json::Value, fields: &[&str], width| {
+        let mut call = invocation(
+            "shell",
+            ToolInvocationViewStatus::Finished,
+            None,
+            Some("{\n  \"output\": \"1\\n2\"\n}"),
+        );
+        call.result = Some(ToolResultView::Artifact {
+            artifact: bcode_session_view_models::ToolArtifactView {
+                artifact: bcode_session_models::ToolArtifact {
+                    artifact_id: "a".to_owned(),
+                    producer_plugin_id: "p".to_owned(),
+                    schema: "s".to_owned(),
+                    schema_version: 1,
+                    tool_call_id: None,
+                    title: None,
+                    metadata,
+                    refs: Vec::new(),
+                },
+                generic_payload: serde_json::Value::Null,
+            },
+        });
+        let rules = json!([{ "match": { "kind": "tool" },
+            "set": { "disclosure": "collapsed", "header": { "fields": fields } } }]);
+        let rendered = single(config(rules), tool_item("t", call)).render_item("t", width);
+        assert_geometry_inside(&rendered, width);
+        trimmed(&rendered).first().cloned().unwrap_or_default()
+    };
+    let known = json!({ "output_lines": 3000 });
+    let fields = ["tool", "count"];
+    assert_eq!(header(known.clone(), &fields, 40), "shell · 3000 lines");
+    for unknown in [json!({}), json!(null), json!({ "output_lines": "3" })] {
+        assert_eq!(header(unknown, &fields, 40), "shell");
+    }
+    let plural = ["tool", "status", "plural"];
+    assert_eq!(header(known.clone(), &plural, 40), "shell · finished");
+    for width in WIDTHS {
+        let _ = header(known.clone(), &fields, width);
+    }
+}
+
+#[test]
+fn control_characters_in_names_never_reach_headers_or_section_labels() {
+    let hostile = |fields: &[&str], template: Option<&str>| {
+        let header = template.map_or_else(
+            || json!({ "fields": fields }),
+            |template| json!({ "template": template }),
+        );
+        json!([{ "match": { "kind": "tool" },
+                 "set": { "disclosure": "expanded", "header": header } }])
+    };
+    let call = invocation(
+        "re\u{1b}[31mad\n\u{85}x",
+        ToolInvocationViewStatus::Finished,
+        Some("{\"ke\\u001b[2Jy\": \"value\"}"),
+        Some("done"),
+    );
+    for (rules, first) in [
+        (hostile(&["label", "tool", "status"], None), "re [31mad   x"),
+        (hostile(&[], Some("{tool} {status}")), "re [31mad   x"),
+    ] {
+        let fixture = single(config(rules), tool_item("t", call.clone()));
+        for width in WIDTHS {
+            let rendered = fixture.render_item("t", width);
+            assert_geometry_inside(&rendered, width);
+            for row in &rendered.rows {
+                assert!(!row.contains(char::is_control), "{width}: {row:?}");
+            }
+        }
+        let rendered = fixture.render_item("t", 60);
+        assert!(rendered.rows[0].contains(first), "{:?}", rendered.rows);
+        assert!(
+            rendered.rows.iter().any(|row| row.contains("ke [2Jy")),
+            "{:?}",
+            rendered.rows
+        );
+    }
+}

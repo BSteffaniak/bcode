@@ -66,7 +66,7 @@ use bmux_tui::composition::TextBlock;
 use bmux_tui::style::Style;
 use bmux_tui::text::{Line, Span, Text, TextWrap};
 
-use super::common::{self, HeaderSegment, SourceText, TextSource};
+use super::common::{self, HeaderSegment, SourceText, TextSource, sanitize};
 use super::group::{
     ActivitySlots, DisclosureRow, ItemStack, marker_header_line, place, placed_width,
     raised_surface, role_style, status_title_role,
@@ -122,6 +122,8 @@ pub struct HeaderData {
     pub started_at_ms: Option<u64>,
     /// Duration of a finished call (`elapsed` field).
     pub duration_ms: Option<u64>,
+    /// Source lines of the call's result (`count` and `plural` fields), when it has one.
+    pub count: Option<usize>,
     /// Producer title replacing the `label`, `tool`, `status` and `title` fields (plugin
     /// transcript-block visuals).
     pub title_override: Option<String>,
@@ -308,18 +310,6 @@ pub struct ToolAnatomy {
 
 // ---- untrusted text ----------------------------------------------------------------------
 
-/// Replace control characters with spaces byte-for-byte, so byte offsets into the original
-/// text stay valid (A15).
-fn sanitize(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| {
-            let replaced = c.is_control();
-            let count = if replaced { c.len_utf8() } else { 1 };
-            std::iter::repeat_n(if replaced { ' ' } else { c }, count)
-        })
-        .collect()
-}
-
 /// The newline-separated source text of consecutive `lines` of `text` (from [`source_lines`]):
 /// the logical text a copy of their block reads (C34).
 fn source_slice<'a>(text: &'a str, lines: &[(usize, &str)]) -> &'a str {
@@ -462,6 +452,27 @@ fn finished_duration(timing: &ToolTimingView) -> Option<u64> {
     timing
         .duration_ms
         .or_else(|| Some(timing.finished_at_ms?.saturating_sub(timing.started_at_ms?)))
+}
+
+/// Lines of a call's result: of its text, or as the plugin states them for an artifact.
+///
+/// The text beside an artifact is what the model reads, often encoded as JSON, so its lines are
+/// not those of the output. Such a result without a stated count, and a JSON result, have none.
+fn result_line_count(tool: &ToolInvocationView) -> Option<usize> {
+    let lines = |text: &str| source_lines(text).len();
+    match &tool.result {
+        Some(ToolResultView::Text { text }) => Some(lines(text)),
+        Some(ToolResultView::Json { .. }) => None,
+        Some(ToolResultView::Artifact { artifact }) => {
+            usize::try_from(artifact.artifact.output_lines()?).ok()
+        }
+        None => tool.result_text.as_deref().map(lines),
+    }
+}
+
+/// Text of the `count` field of a tool header: `14 lines`.
+fn count_text(count: usize) -> String {
+    format!("{count} line{}", common::plural_suffix(count))
 }
 
 /// Static timing phrase: `timed out`, `timeout 10s` while active (or never finished), and
@@ -628,6 +639,7 @@ fn invocation_anatomy(
             timing: timing_text(&tool.timing, active),
             started_at_ms: tool.timing.started_at_ms.filter(|_| active),
             duration_ms: finished_duration(&tool.timing).filter(|_| !active),
+            count: result_line_count(tool),
             ..HeaderData::default()
         },
         summary: None,
@@ -1080,6 +1092,11 @@ pub fn summary_text(anatomy: &ToolAnatomy, presentation: &ResolvedPresentation) 
                         "target" => header.target.clone(),
                         "status" => header.status_text.clone(),
                         "timing" => header.timing.clone(),
+                        "elapsed" => header.duration_ms.map(common::elapsed_label),
+                        "count" => header.count.map(|count| count.to_string()),
+                        "plural" => header
+                            .count
+                            .map(|count| common::plural_suffix(count).to_owned()),
                         "title" => header.title.clone(),
                         "first_line" => first_line(anatomy, presentation),
                         _ => None,
@@ -1145,6 +1162,17 @@ pub const DEFAULT_CONNECTOR: &str = "└";
 
 /// Header bullet glyph when the theme sets none.
 pub const DEFAULT_BULLET: &str = "●";
+
+/// The theme's header bullet glyph.
+#[must_use]
+pub fn bullet_glyph(theme: &ResolvedThemeDefinition) -> &str {
+    theme
+        .chrome
+        .markers
+        .bullet
+        .as_ref()
+        .map_or(DEFAULT_BULLET, |glyph| glyph.as_str())
+}
 
 impl Composer<'_> {
     fn style(&self, role: &str) -> Style {
@@ -1259,7 +1287,9 @@ impl Composer<'_> {
         let mut marker = None;
         let mut segments = Vec::new();
         let mut elapsed = false;
+        let mut noun = false;
         for field in fields {
+            let drawn = segments.len();
             match field {
                 "marker" if marker.is_none() && segments.is_empty() => {
                     marker = Some((common::disclosure_marker(disclosure, icons), meta));
@@ -1281,9 +1311,9 @@ impl Composer<'_> {
                         );
                     } else if let Some(label) = &header.label {
                         segments.push(if header.tool.is_none() {
-                            HeaderSegment::required(label.clone(), label_style).truncatable()
+                            HeaderSegment::required(sanitize(label), label_style).truncatable()
                         } else {
-                            HeaderSegment::optional(label.clone(), label_style, 2)
+                            HeaderSegment::optional(sanitize(label), label_style, 2)
                         });
                     }
                 }
@@ -1307,7 +1337,7 @@ impl Composer<'_> {
                 }
                 "status" => {
                     if let Some(status) = &header.status_text {
-                        segments.push(HeaderSegment::optional(status.clone(), meta, 4));
+                        segments.push(HeaderSegment::optional(sanitize(status), meta, 4));
                     }
                 }
                 "timing" if timing_visible => {
@@ -1322,8 +1352,20 @@ impl Composer<'_> {
                         segments.push(HeaderSegment::optional(text.clone(), meta, 1));
                     }
                 }
+                "count" => {
+                    if let Some(count) = header.count {
+                        segments.push(HeaderSegment::optional(count_text(count), meta, 2));
+                    }
+                }
+                "plural" => {
+                    if let Some(count) = header.count {
+                        common::push_plural(&mut segments, noun, count);
+                    }
+                }
                 _ => {}
             }
+            // A title in place of the label is a phrase, not a noun.
+            noun = common::is_noun_field(field) && !overridden && segments.len() > drawn;
         }
         (marker, segments, elapsed)
     }
@@ -1337,16 +1379,10 @@ impl Composer<'_> {
         HeaderValues {
             tool_name: presentation
                 .display_name
-                .clone()
-                .or_else(|| header.tool.clone()),
-            bullet: self
-                .theme
-                .chrome
-                .markers
-                .bullet
                 .as_ref()
-                .map_or(DEFAULT_BULLET, |glyph| glyph.as_str())
-                .to_owned(),
+                .or(header.tool.as_ref())
+                .map(|name| sanitize(name)),
+            bullet: bullet_glyph(self.theme).to_owned(),
             elapsed_text: header.duration_ms.map(common::elapsed_label),
         }
     }
@@ -1384,15 +1420,25 @@ impl Composer<'_> {
                     .clone()
                     .or_else(|| header.label.clone())
                     .map(|text| (sanitize(&text), label_style)),
-                "tool" => tool_name.clone().map(|text| (sanitize(&text), label_style)),
+                "tool" => tool_name.clone().map(|text| (text, label_style)),
                 "target" => header
                     .target
                     .as_ref()
                     .map(|text| (sanitize(text), self.style("tool.argument"))),
                 "title" => header.title.as_ref().map(|text| (sanitize(text), meta)),
-                "status" => header.status_text.clone().map(|text| (text, meta)),
+                "status" => header
+                    .status_text
+                    .as_ref()
+                    .map(|text| (sanitize(text), meta)),
                 "timing" if timing_visible => header.timing.clone().map(|text| (text, meta)),
                 "elapsed" if timing_visible => elapsed_text.clone().map(|text| (text, meta)),
+                "count" => header.count.map(|count| {
+                    let style = self.theme.style("tool.count").unwrap_or(meta);
+                    (count.to_string(), style)
+                }),
+                "plural" => header
+                    .count
+                    .map(|count| (common::plural_suffix(count).to_owned(), meta)),
                 _ => None,
             }
         };
@@ -1469,7 +1515,7 @@ impl Composer<'_> {
         let marker = common::disclosure_marker(Disclosure::Collapsed, self.theme.chrome.icons);
         let spans = vec![
             common::span(format!("{marker} "), meta),
-            common::span(label, self.style("tool.label")),
+            common::span(sanitize(label), self.style("tool.label")),
             common::span(format!(" · {count} {unit}"), meta),
         ];
         if self.connector.is_some() {
@@ -1499,7 +1545,7 @@ impl Composer<'_> {
                     self.style("tool.metadata"),
                 ));
             }
-            spans.push(common::span(label.clone(), self.style("tool.label")));
+            spans.push(common::span(sanitize(label), self.style("tool.label")));
             let target = first.then(|| self.section_target(&section.name));
             self.label_row(spans, target);
         }
