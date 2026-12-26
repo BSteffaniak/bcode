@@ -936,21 +936,19 @@ impl App {
             Action::StashApply | Action::StashPop | Action::StashDrop => {
                 match self.selected(View::Stash) {
                     Some(Row::Stash(index)) => {
-                        let selector = self.snapshot.stashes[index].selector();
+                        let entry = self.snapshot.stashes[index].clone();
                         match action {
-                            Action::StashApply => self.run_ops(vec![Op::StashApply {
-                                selector,
-                                pop: false,
-                            }]),
-                            Action::StashPop => self.run_ops(vec![Op::StashApply {
-                                selector,
-                                pop: true,
-                            }]),
+                            Action::StashApply => {
+                                self.run_ops(vec![Op::StashApply { entry, pop: false }])
+                            }
+                            Action::StashPop => {
+                                self.run_ops(vec![Op::StashApply { entry, pop: true }])
+                            }
                             _ => self.confirm_if(
                                 self.config.confirm.delete,
                                 "Drop stash",
-                                format!("Drop {selector}?"),
-                                Then::op(Op::StashDrop(selector)),
+                                format!("Drop {} \"{}\"?", entry.selector(), entry.message),
+                                Then::op(Op::StashDrop(entry)),
                             ),
                         }
                     }
@@ -970,19 +968,17 @@ impl App {
             },
             Action::StashBranch => match self.selected(View::Stash) {
                 Some(Row::Stash(index)) => {
-                    let selector = self.snapshot.stashes[index].selector();
-                    self.prompt("Branch name", "", PromptKind::StashBranch(selector))
+                    let entry = self.snapshot.stashes[index].clone();
+                    self.prompt("Branch name", "", PromptKind::StashBranch(entry))
                 }
                 _ => Update::none(),
             },
             Action::StashViewFiles => match self.selected(View::Stash) {
                 Some(Row::Stash(index)) => {
-                    let selector = self.snapshot.stashes[index].selector();
-                    let command = self.load_commit_files(
-                        DiffTarget::Stash(selector.clone()),
-                        selector.clone(),
-                        selector,
-                    );
+                    let entry = &self.snapshot.stashes[index];
+                    let (oid, title) = (entry.oid.clone(), entry.selector());
+                    let command =
+                        self.load_commit_files(DiffTarget::Stash(oid.clone()), oid, title);
                     Update::redraw().maybe(command)
                 }
                 _ => Update::none(),
@@ -2512,10 +2508,7 @@ pub fn submit_prompt(app: &mut App, prompt: Prompt) -> Update<Msg> {
             entry,
             message: value,
         }]),
-        PromptKind::StashBranch(selector) => app.run_ops(vec![Op::StashBranch {
-            name: value,
-            selector,
-        }]),
+        PromptKind::StashBranch(entry) => app.run_ops(vec![Op::StashBranch { name: value, entry }]),
         PromptKind::WorktreeBranch => {
             let create = !app
                 .snapshot
@@ -2599,6 +2592,18 @@ pub fn custom_command(app: &mut App, index: usize, values: Vec<(String, String)>
         );
     }
     let mut text = command.command.clone();
+    let mut stash = None;
+    if text.contains("{stash}")
+        && let Some(Row::Stash(index)) = app.selected(View::Stash)
+    {
+        match app.repo.stash_selector(&app.snapshot.stashes[index]) {
+            Ok(selector) => stash = Some(selector),
+            Err(error) => {
+                app.toast(error.message(), true);
+                return Update::redraw().maybe(app.refresh());
+            }
+        }
+    }
     let mut replace = |placeholder: &str, value: Option<String>| {
         if text.contains(placeholder) {
             text = text.replace(placeholder, &quote(&value.unwrap_or_default()));
@@ -2640,13 +2645,7 @@ pub fn custom_command(app: &mut App, index: usize, values: Vec<(String, String)>
             _ => None,
         },
     );
-    replace(
-        "{stash}",
-        match app.selected(View::Stash) {
-            Some(Row::Stash(index)) => Some(app.snapshot.stashes[index].selector()),
-            _ => None,
-        },
-    );
+    replace("{stash}", stash);
     replace("{current_branch}", app.current_branch());
     replace(
         "{repo}",

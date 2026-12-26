@@ -252,6 +252,8 @@ configurable; see [Layout settings](#layout-settings).
   background fetches show only in the status bar, muted. See `[activity]` below.
 * **Only what you chose**: selected paths are always literal, so discarding `[id].ts` never
   touches `i.ts`.
+* **Stashes** are checked by their commit: an operation stops when the list changed and the chosen
+  entry is no longer in its place. A pop that cannot restore what was staged keeps the stash.
 * **Operations in progress**: merges, rebases, cherry-picks and reverts show a banner; `m` offers
   continue, abort and skip.
 * **Undo/redo** (`z`, `ctrl+z`): a journal of `HEAD` positions for every operation that moves it.

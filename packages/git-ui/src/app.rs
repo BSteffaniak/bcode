@@ -266,7 +266,7 @@ pub struct CommitFiles {
     pub target: DiffTarget,
     /// Title.
     pub title: String,
-    /// Revision (commit id or stash selector).
+    /// Commit id, also of a stash.
     pub revision: String,
     /// Files.
     pub files: Vec<ChangedFile>,
@@ -1127,7 +1127,7 @@ impl App {
                 commit_like(&self.snapshot.reflog[index].oid)
             }
             (View::Stash, Some(Row::Stash(index))) => MainRequest::Stash {
-                selector: self.snapshot.stashes[index].selector(),
+                oid: self.snapshot.stashes[index].oid.clone(),
                 path: None,
             },
             (View::CommitFiles, Some(Row::CommitFile(index))) => {
@@ -1136,8 +1136,8 @@ impl App {
                 };
                 let path = Some(files.files[index].path.clone());
                 match &files.target {
-                    DiffTarget::Stash(selector) => MainRequest::Stash {
-                        selector: selector.clone(),
+                    DiffTarget::Stash(oid) => MainRequest::Stash {
+                        oid: oid.clone(),
                         path,
                     },
                     _ => MainRequest::Commit {
@@ -2055,7 +2055,10 @@ impl App {
         {
             commands.extend(self.load_sub_commits_in(window, sub.revision, sub.title));
         }
+        // A stash saved by its place in the list (as before stashes were saved by commit) may
+        // be another one by now.
         if let Some(files) = files
+            && !matches!(&files.target, SavedTarget::Stash(stash) if stash.starts_with("stash@"))
             && let Some(window) = self.window_named(&files.window)
         {
             let target = match files.target {

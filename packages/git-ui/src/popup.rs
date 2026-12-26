@@ -239,7 +239,7 @@ pub enum PromptKind {
     /// Rename a stash entry.
     RenameStash(StashEntry),
     /// Branch from a stash.
-    StashBranch(String),
+    StashBranch(StashEntry),
     /// Path of a new worktree for a branch.
     WorktreePath {
         /// Branch to check out.

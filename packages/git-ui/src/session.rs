@@ -82,7 +82,7 @@ pub struct SavedCommitFiles {
     pub window: String,
     /// What the files belong to.
     pub target: SavedTarget,
-    /// Revision (commit id or stash selector).
+    /// Commit id, also of a stash.
     pub revision: String,
     /// Title shown.
     pub title: String,
@@ -94,7 +94,7 @@ pub struct SavedCommitFiles {
 pub enum SavedTarget {
     /// A commit.
     Commit(String),
-    /// A stash entry.
+    /// A stash entry, by its commit.
     Stash(String),
     /// Two revisions.
     Range {

@@ -372,12 +372,14 @@ fn stash_tag_reset_and_reflog() {
     assert!(stashes[0].message.contains("wip"));
     let stash_diff = repo
         .repo
-        .diff(&DiffTarget::Stash(stashes[0].selector()), &[], 3)
+        .diff(&DiffTarget::Stash(stashes[0].oid.clone()), &[], 3)
         .unwrap();
     assert!(!stash_diff.is_empty());
     repo.repo.stash_rename(&stashes[0], "renamed").unwrap();
-    assert_eq!(repo.repo.stashes().unwrap()[0].message, "renamed");
-    repo.repo.stash_apply("stash@{0}", true).unwrap();
+    let stashes = repo.repo.stashes().unwrap();
+    assert_eq!(stashes.len(), 1);
+    assert_eq!(stashes[0].message, "renamed");
+    repo.repo.stash_apply(&stashes[0], true).unwrap();
     assert_eq!(repo.read("f"), b"dirty\n");
     assert!(repo.repo.stashes().unwrap().is_empty());
 

@@ -3620,6 +3620,43 @@ fn discarding_a_rename_leaves_a_new_file_at_the_old_name() {
     assert!(!harness.path().join("renamed").exists());
 }
 
+fn stash(path: &Path, content: &str) {
+    std::fs::write(path.join("a"), content).unwrap();
+    git(path, &["stash", "push", "--quiet", "-m", content.trim()]);
+}
+
+#[test]
+fn a_stash_list_changed_elsewhere_stops_the_drop() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "a", "a\n", "init");
+        stash(path, "one\n");
+    });
+    harness.keys(&["5", "d"]);
+    stash(harness.path(), "two\n");
+    harness.keys(&["enter"]);
+    let list = git(harness.path(), &["stash", "list"]);
+    assert_eq!(list.lines().count(), 2, "{list}");
+    let screen = harness.screen(140, 40);
+    assert!(screen.contains("stash list changed"), "{screen}");
+    // The list is current again, so dropping takes the entry shown on top.
+    harness.keys(&["g"]);
+    assert_eq!(read(&harness, "a"), "two\n");
+    let list = git(harness.path(), &["stash", "list"]);
+    assert!(list.contains("one") && !list.contains("two"), "{list}");
+}
+
+#[test]
+fn a_stashed_file_shows_its_diff() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "a", "before\n", "init");
+        stash(path, "after stashing\n");
+    });
+    harness.keys(&["5", "enter"]);
+    let screen = harness.screen(140, 40);
+    assert!(screen.contains("+after stashing"), "{screen}");
+    assert!(screen.contains("-before"), "{screen}");
+}
+
 #[test]
 fn a_merge_conflict_shows_both_sides() {
     let mut harness = Harness::new(|path| {

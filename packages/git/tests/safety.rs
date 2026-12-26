@@ -4,8 +4,10 @@
 use std::path::Path;
 use std::process::Command;
 
-use bcode_git::models::{RepoOperation, StatusEntryKind};
-use bcode_git::{CommandLog, ConflictSide, DiffTarget, LogQuery, Repository, StashOptions};
+use bcode_git::models::{DiffLineKind, RepoOperation, StashEntry, StatusEntryKind};
+use bcode_git::{
+    CommandLog, ConflictSide, DiffTarget, GitError, LogQuery, Repository, StashOptions,
+};
 use tempfile::TempDir;
 
 /// Names git would read as patterns, magic or options, each with the neighbors it would match.
@@ -72,6 +74,22 @@ impl TempRepo {
         self.repo.rev_parse("HEAD").unwrap()
     }
 
+    fn stash(&self, name: &str, content: &str) {
+        self.write(name, content);
+        self.git(&["stash", "push", "--quiet", "-m", content]);
+    }
+
+    fn stash_messages(&self) -> Vec<String> {
+        self.stashes()
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect()
+    }
+
+    fn stashes(&self) -> Vec<StashEntry> {
+        self.repo.stashes().unwrap()
+    }
+
     fn status(&self) -> Vec<(String, String)> {
         let status = self.repo.status().unwrap();
         status
@@ -109,6 +127,13 @@ fn sorted(names: &[&str]) -> Vec<String> {
     let mut names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
     names.sort();
     names
+}
+
+fn assert_refused(result: Result<(), GitError>, reason: &str) {
+    match result {
+        Err(GitError::Unsupported(message)) => assert!(message.contains(reason), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
 }
 
 /// A repository with `name` and `neighbors` committed (as "old") and then changed to "new".
@@ -275,6 +300,150 @@ fn diffs_and_history_show_the_chosen_path_only() {
         };
         assert_eq!(repo.repo.log(&query).unwrap().len(), 2, "{name}");
     }
+}
+
+#[test]
+fn a_stash_is_chosen_by_its_commit() {
+    let repo = TempRepo::init();
+    repo.commit("f", "base");
+    repo.stash("f", "one");
+    repo.stash("f", "two");
+    let seen = repo.stashes();
+    // Someone else stashes: every selector now names the next entry.
+    repo.stash("f", "three");
+    let before = repo.stash_messages();
+    let listed = |entry: &StashEntry| {
+        assert_refused(repo.repo.stash_drop(entry), "list changed");
+        assert_refused(repo.repo.stash_apply(entry, true), "list changed");
+        assert_refused(repo.repo.stash_apply(entry, false), "list changed");
+        assert_refused(repo.repo.stash_rename(entry, "new"), "list changed");
+        assert_refused(repo.repo.stash_branch("b", entry), "list changed");
+    };
+    listed(&seen[0]);
+    listed(&seen[1]);
+    assert_eq!(repo.stash_messages(), before);
+    assert_eq!(repo.read("f"), "base");
+    assert_eq!(repo.repo.branches().unwrap().len(), 1);
+
+    // With the current list each operation takes the entry it was given.
+    repo.repo.stash_drop(&repo.stashes()[1]).unwrap();
+    assert_eq!(repo.stash_messages(), ["On main: three", "On main: one"]);
+    // The entry is gone altogether.
+    repo.repo.stash_drop(&repo.stashes()[1]).unwrap();
+    assert_refused(repo.repo.stash_drop(&seen[1]), "list changed");
+    repo.repo.stash_apply(&repo.stashes()[0], true).unwrap();
+    assert_eq!(repo.read("f"), "three");
+    assert!(repo.stashes().is_empty());
+}
+
+#[test]
+fn renaming_a_stash_keeps_its_content_wherever_it_is() {
+    let repo = TempRepo::init();
+    repo.commit("f", "base");
+    repo.stash("f", "one");
+    repo.stash("f", "two");
+    repo.repo
+        .stash_rename(&repo.stashes()[0], "top # renamed")
+        .unwrap();
+    assert_eq!(repo.stash_messages(), ["top # renamed", "On main: one"]);
+    repo.repo.stash_rename(&repo.stashes()[1], "low").unwrap();
+    assert_eq!(repo.stash_messages(), ["low", "top # renamed"]);
+    repo.repo.stash_rename(&repo.stashes()[0], "low").unwrap();
+    assert_eq!(repo.stash_messages(), ["low", "top # renamed"]);
+    repo.repo.stash_apply(&repo.stashes()[1], true).unwrap();
+    assert_eq!(repo.read("f"), "two");
+}
+
+#[test]
+fn a_stash_becomes_a_branch() {
+    let repo = TempRepo::init();
+    repo.commit("f", "base");
+    repo.stash("f", "one");
+    repo.commit("f", "later");
+    repo.repo
+        .stash_branch("from-stash", &repo.stashes()[0])
+        .unwrap();
+    assert_eq!(repo.read("f"), "one");
+    assert_eq!(repo.repo.head().unwrap().branch(), Some("from-stash"));
+    assert!(repo.stashes().is_empty());
+}
+
+#[test]
+fn a_conflicting_stash_says_so_and_is_kept() {
+    let repo = TempRepo::init();
+    repo.commit("f", "base\n");
+    repo.stash("f", "stashed\n");
+    repo.commit("f", "committed\n");
+    let applied = repo.repo.command_log().len();
+    let error = repo
+        .repo
+        .stash_apply(&repo.stashes()[0], true)
+        .unwrap_err()
+        .message();
+    assert!(error.contains("CONFLICT (content)"), "{error}");
+    assert!(error.contains("kept"), "{error}");
+    assert_eq!(repo.repo.command_log().len(), applied + 1, "one attempt");
+    assert_eq!(repo.with_code("UU"), ["f"]);
+    assert_eq!(repo.stashes().len(), 1);
+}
+
+#[test]
+fn local_changes_in_the_way_of_a_stash_stay() {
+    let repo = TempRepo::init();
+    repo.commit("f", "base\n");
+    repo.stash("f", "stashed\n");
+    repo.write("f", "local\n");
+    let error = repo.repo.stash_apply(&repo.stashes()[0], true).unwrap_err();
+    assert!(error.message().contains("overwritten"), "{error}");
+    assert_eq!(repo.read("f"), "local\n");
+    assert_eq!(repo.stashes().len(), 1);
+}
+
+#[test]
+fn a_stash_whose_staged_state_no_longer_fits_is_applied_but_kept() {
+    let repo = TempRepo::init();
+    let lines = |second: &str, last: &str| format!("1\n{second}\n3\n4\n5\n6\n7\n8\n{last}\n");
+    repo.commit("f", &lines("2", "9"));
+    // Staged and then taken back, so only the index has it.
+    repo.write("f", &lines("staged", "9"));
+    repo.git(&["add", "f"]);
+    repo.write("f", &lines("2", "stashed"));
+    repo.git(&["stash", "push", "--quiet"]);
+    repo.commit("f", &lines("other", "9"));
+
+    assert_refused(
+        repo.repo.stash_apply(&repo.stashes()[0], true),
+        "the stash is kept",
+    );
+    assert_eq!(repo.read("f"), lines("other", "stashed"));
+    assert_eq!(repo.stashes().len(), 1);
+}
+
+#[test]
+fn a_stash_shows_the_diff_of_one_path_untracked_included() {
+    let repo = TempRepo::init();
+    repo.write("[a]", "old\n");
+    repo.write("a", "old\n");
+    repo.commit_all("old");
+    repo.write("[a]", "new\n");
+    repo.write("a", "new\n");
+    repo.write("new*", "untracked\n");
+    repo.git(&["stash", "push", "--quiet", "--include-untracked"]);
+    let target = DiffTarget::Stash(repo.stashes()[0].oid.clone());
+    let content = |path: &str| -> Vec<String> {
+        let files = repo.repo.diff(&target, &[path], 3).unwrap();
+        assert_eq!(files.len(), 1, "{path}");
+        assert_eq!(files[0].path(), path);
+        let lines = files[0].hunks[0].lines.iter();
+        lines
+            .filter(|line| line.kind == DiffLineKind::Added)
+            .map(|line| line.content.clone())
+            .collect()
+    };
+    assert_eq!(content("[a]"), ["new"]);
+    assert_eq!(content("new*"), ["untracked"]);
+    assert_eq!(repo.repo.diff(&target, &[], 3).unwrap().len(), 3);
+    assert_eq!(repo.repo.changed_files(&target).unwrap().len(), 3);
 }
 
 #[test]

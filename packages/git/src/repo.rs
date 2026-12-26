@@ -60,7 +60,7 @@ pub enum DiffTarget {
     Untracked,
     /// A commit against its first parent.
     Commit(String),
-    /// Stash entry against its base.
+    /// Stash entry, by its commit, against its base; untracked files it holds included.
     Stash(String),
     /// Two revisions.
     Range {
@@ -420,11 +420,10 @@ impl Repository {
                 Ok(output) => output,
                 Err(error) => {
                     // No commits yet: compare against the empty tree of this object format.
-                    let Ok(empty) = self.runner.read(["hash-object", "-t", "tree", "/dev/null"])
-                    else {
+                    let Ok(empty) = self.empty_tree() else {
                         return Err(error);
                     };
-                    run(Some(empty.trim())).map_err(|_| error)?
+                    run(Some(&empty)).map_err(|_| error)?
                 }
             },
             CountTarget::Staged | CountTarget::Unstaged => run(None)?,
@@ -493,8 +492,7 @@ impl Repository {
     /// the end of the file instead of their place.
     ///
     /// # Errors
-    /// * [`GitError`] when git fails or output is malformed. `git stash show` takes no paths, so
-    ///   [`DiffTarget::Stash`] fails with any.
+    /// * [`GitError`] when git fails or output is malformed.
     /// * [`GitError::Unsupported`] for [`DiffTarget::Untracked`] without exactly one path.
     pub fn diff(
         &self,
@@ -552,15 +550,7 @@ impl Repository {
                 context_arg.into(),
                 oid.into(),
             ]),
-            DiffTarget::Stash(selector) => args.extend([
-                "stash".into(),
-                "show".into(),
-                "-p".into(),
-                "--no-ext-diff".into(),
-                "--include-untracked".into(),
-                context_arg.into(),
-                selector.into(),
-            ]),
+            DiffTarget::Stash(oid) => return self.stash_diff(oid, paths, context),
             DiffTarget::Range { from, to } => args.extend([
                 "diff".into(),
                 "--no-ext-diff".into(),
@@ -576,6 +566,31 @@ impl Repository {
         }
         let output = self.runner.read(args)?;
         parse_unified_diff(&output)
+    }
+
+    /// Diff of a stash. `git stash show` refuses paths, so the commits it is made of are
+    /// compared instead: the first parent is its base, the third holds untracked files.
+    fn stash_diff(
+        &self,
+        oid: &str,
+        paths: &[&str],
+        context: u32,
+    ) -> Result<Vec<DiffFile>, GitError> {
+        let range =
+            |from: String, to: String| self.diff(&DiffTarget::Range { from, to }, paths, context);
+        let mut files = range(format!("{oid}^1"), oid.to_owned())?;
+        if let Ok(untracked) = self.rev_parse(&format!("{oid}^3")) {
+            files.extend(range(self.empty_tree()?, untracked)?);
+        }
+        Ok(files)
+    }
+
+    /// The empty tree of this repository's object format.
+    fn empty_tree(&self) -> Result<String, GitError> {
+        let output = self
+            .runner
+            .read(["hash-object", "-t", "tree", "/dev/null"])?;
+        Ok(output.trim().to_owned())
     }
 
     /// Paths changed by a commit (against its first parent), a stash, a range, or the staged
@@ -700,10 +715,10 @@ impl Repository {
             Ok(output) => output,
             Err(error) => {
                 // No commits yet: compare against the empty tree of this object format.
-                let Ok(empty) = self.runner.read(["hash-object", "-t", "tree", "/dev/null"]) else {
+                let Ok(empty) = self.empty_tree() else {
                     return Err(error);
                 };
-                against(empty.trim()).map_err(|_| error)?
+                against(&empty).map_err(|_| error)?
             }
         };
         Ok(parse::parse_numstat(&output))
@@ -1957,52 +1972,121 @@ impl Repository {
         self.runner.write(args).map(drop)
     }
 
-    /// Apply a stash, optionally dropping it. If restoring the index too fails, this retries
-    /// without, so staged changes may come back unstaged.
+    /// The selector (`stash@{n}`) of `entry`, once the list is known to still hold its commit
+    /// there. Selectors move whenever the list changes, so they never choose a stash alone.
     ///
     /// # Errors
-    /// * [`GitError`] when the stash conflicts or git fails.
-    pub fn stash_apply(&self, selector: &str, pop: bool) -> Result<(), GitError> {
-        let command = if pop { "pop" } else { "apply" };
-        self.runner
-            .write(["stash", command, "--index", selector])
-            .or_else(|_| {
-                // Retry without restoring the index when it cannot be reinstated.
-                self.runner.write(["stash", command, selector])
-            })
-            .map(drop)
+    /// * [`GitError::Unsupported`] when the list changed since `entry` was read.
+    /// * [`GitError::Io`] when git cannot be run.
+    pub fn stash_selector(&self, entry: &StashEntry) -> Result<String, GitError> {
+        let selector = entry.selector();
+        match self.rev_parse(&selector) {
+            Ok(oid) if oid == entry.oid => Ok(selector),
+            Ok(_) | Err(GitError::Command { .. }) => Err(GitError::Unsupported(format!(
+                "The stash list changed: \"{}\" is no longer {selector}. Look at the list and \
+                 try again",
+                entry.message
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Apply a stash, optionally dropping it once it is applied completely.
+    ///
+    /// When only its staged state no longer fits, the changes are applied unstaged. A stash to
+    /// be dropped is then kept, since it still holds what was staged.
+    ///
+    /// # Errors
+    /// * [`GitError::Unsupported`] when the stash list changed (see [`Self::stash_selector`]),
+    ///   or a stash to be dropped was applied without its staged state.
+    /// * [`GitError`] when the stash conflicts or git fails; the stash is kept.
+    pub fn stash_apply(&self, entry: &StashEntry, pop: bool) -> Result<(), GitError> {
+        self.stash_selector(entry)?;
+        match self.runner.write(["stash", "apply", "--index", &entry.oid]) {
+            Ok(_) if pop => self.stash_drop(entry),
+            Ok(_) => Ok(()),
+            // Git changed nothing yet: it could not stage what the stash had staged.
+            Err(GitError::Command { stderr, .. }) if stderr.contains("Try without --index") => {
+                self.runner
+                    .write(["stash", "apply", &entry.oid])
+                    .map_err(stash_conflict)?;
+                if pop {
+                    return Err(GitError::Unsupported(
+                        "Applied, but what the stash had staged could not be staged again, so \
+                         the stash is kept"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+            Err(error) => Err(stash_conflict(error)),
+        }
     }
 
     /// Drop a stash.
     ///
     /// # Errors
-    /// * [`GitError`] when the entry does not exist or git fails.
-    pub fn stash_drop(&self, selector: &str) -> Result<(), GitError> {
-        self.runner.write(["stash", "drop", selector]).map(drop)
+    /// * [`GitError::Unsupported`] when the stash list changed (see [`Self::stash_selector`]).
+    /// * [`GitError`] when git fails.
+    pub fn stash_drop(&self, entry: &StashEntry) -> Result<(), GitError> {
+        let selector = self.stash_selector(entry)?;
+        self.runner.write(["stash", "drop", &selector]).map(drop)
     }
 
-    /// Rename a stash entry, which moves it to the top of the stash list. The old entry is
-    /// dropped by its index, so `entry` must be current.
+    /// Rename a stash entry, which moves it to the top of the stash list.
+    ///
+    /// It is stored under its new name before the old entry is dropped. Git does not store the
+    /// commit that is already on top again, so the renamed entry is a new commit with the same
+    /// content.
     ///
     /// # Errors
-    /// * [`GitError`] when git fails. The entry is dropped before it is stored again, so a
-    ///   failure to store leaves it out of the list.
+    /// * [`GitError::Unsupported`] when the stash list changed (see [`Self::stash_selector`]).
+    /// * [`GitError`] when git fails. The stash is then listed under its old name, its new one
+    ///   or both.
     pub fn stash_rename(&self, entry: &StashEntry, message: &str) -> Result<(), GitError> {
-        self.stash_drop(&entry.selector())?;
+        self.stash_selector(entry)?;
+        if entry.message == message {
+            return Ok(());
+        }
+        let mut commit = self
+            .runner
+            .run(&GitInvocation::read(["cat-file", "commit", &entry.oid]))?
+            .stdout;
+        let headers = commit
+            .windows(2)
+            .position(|pair| pair == b"\n\n")
+            .ok_or_else(|| GitError::Parse(format!("invalid stash commit {}", entry.oid)))?;
+        commit.truncate(headers + 2);
+        commit.extend_from_slice(message.as_bytes());
+        commit.push(b'\n');
+        let renamed = self
+            .runner
+            .run(
+                &GitInvocation::write(["hash-object", "-t", "commit", "-w", "--stdin"])
+                    .stdin(commit),
+            )?
+            .stdout_lossy();
         let message = format!("--message={message}");
         self.runner
-            .write(["stash", "store", &message, &entry.oid])
-            .map(drop)
+            .write(["stash", "store", &message, renamed.trim()])?;
+        self.stash_drop(&StashEntry {
+            index: entry.index + 1,
+            ..entry.clone()
+        })
     }
 
-    /// Create a branch from a stash entry.
+    /// Create a branch from a stash entry, at the commit it was made on, and drop the entry.
     ///
     /// # Errors
-    /// * [`GitError`] when the branch exists, the stash conflicts, or git fails.
-    pub fn stash_branch(&self, name: &str, selector: &str) -> Result<(), GitError> {
+    /// * [`GitError::Unsupported`] when the stash list changed (see [`Self::stash_selector`]).
+    /// * [`GitError`] when the branch exists, the stash conflicts, or git fails; the stash is
+    ///   kept.
+    pub fn stash_branch(&self, name: &str, entry: &StashEntry) -> Result<(), GitError> {
+        self.stash_selector(entry)?;
         self.runner
-            .write(["stash", "branch", name, selector])
-            .map(drop)
+            .write(["stash", "branch", name, &entry.oid])
+            .map_err(stash_conflict)?;
+        self.stash_drop(entry)
     }
 
     // ----- bisect -----
@@ -2114,6 +2198,27 @@ impl Repository {
         args.push("--");
         args.extend(paths);
         self.runner.write(args).map(drop)
+    }
+}
+
+/// Say what conflicts: git reports a stash's conflicts on standard output, behind a message
+/// that does not mention them.
+fn stash_conflict(error: GitError) -> GitError {
+    match error {
+        GitError::Command {
+            args, code, stdout, ..
+        } if stdout.contains("CONFLICT") => GitError::Command {
+            stderr: stdout
+                .lines()
+                .filter(|line| line.starts_with("CONFLICT"))
+                .chain(["The stash is kept until you drop it."])
+                .collect::<Vec<_>>()
+                .join("\n"),
+            args,
+            code,
+            stdout,
+        },
+        other => other,
     }
 }
 

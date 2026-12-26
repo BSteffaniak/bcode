@@ -397,8 +397,8 @@ pub enum MainRequest {
     },
     /// A stash entry, optionally limited to one path.
     Stash {
-        /// Selector such as `stash@{0}`.
-        selector: String,
+        /// Stash commit; its place in the list may change.
+        oid: String,
         /// Path filter.
         path: Option<String>,
     },
@@ -510,21 +510,24 @@ pub fn load_main(repo: &Repository, request: MainRequest, cx: &PresentContext) -
                 &highlighter,
             )]
         }
-        MainRequest::Stash { selector, path } => {
-            let files = repo
-                .diff(
-                    &DiffTarget::Stash(selector.clone()),
+        MainRequest::Stash { oid, path } => {
+            let mut rows = Vec::new();
+            let files = files_or_error(
+                repo.diff(
+                    &DiffTarget::Stash(oid.clone()),
                     &path_filter(path.as_ref()),
                     cx.context,
-                )
-                .unwrap_or_default();
-            let base = format!("{selector}^1");
+                ),
+                &mut rows,
+                cx,
+            );
+            let base = format!("{oid}^1");
             vec![files_section(
                 repo,
                 "Stash",
                 files,
-                Vec::new(),
-                |file| side_spec(file, Some(&base), Some(selector)),
+                rows,
+                |file| side_spec(file, Some(&base), Some(oid)),
                 cx,
                 &highlighter,
             )]
