@@ -298,7 +298,8 @@ bounded_setting! {
 /// Written as a number from 1 to 21, or `"off"`.
 ///
 /// When set, a color still below the floor after the [`ContrastFactor`] changes lightness by
-/// the minimum needed to reach it; colors already at or above it stay as they are.
+/// the minimum needed to reach it; colors already at or above it stay as they are. A high floor
+/// can be out of reach against a mid-lightness background and is then not met.
 #[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd)]
 pub struct MinimumContrast(Option<f64>);
 
