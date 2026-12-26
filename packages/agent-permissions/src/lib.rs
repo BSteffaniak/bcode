@@ -19,6 +19,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Callback used to resolve `ask` decisions from the shared agent policy model.
+///
+/// It runs synchronously inside the async policy evaluation, so waiting in it blocks the executor
+/// thread.
 pub type PermissionAskCallback = Arc<
     dyn Fn(&RuntimePermissionRequest, &EvaluateToolCallResponse) -> PermissionDecision
         + Send
@@ -65,6 +68,9 @@ impl AgentPermissionPolicy {
     }
 
     /// Configure the workspace used by this domain policy adapter.
+    ///
+    /// The default is `.`, against which no path counts as external, so `external_directory`
+    /// never asks or denies.
     #[must_use]
     pub fn with_working_directory(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = cwd.into();
@@ -140,6 +146,9 @@ impl AgentPermissionPolicy {
 
 /// Convert owner-produced authorization facts into the shared agent-profile policy request.
 ///
+/// The owner's compatibility aliases and capabilities are dropped, so tool rules that name them
+/// do not match.
+///
 /// # Errors
 ///
 /// Returns an error when the tool owner omitted, duplicated, or malformed the standard policy
@@ -171,7 +180,8 @@ pub fn runtime_permission_request_to_profile_request(
 
 /// Evaluate an agent-profile tool-call request against a resolved agent config.
 ///
-/// Path boundaries are checked against the `cwd` argument; `request.cwd` is not read.
+/// Path boundaries are checked against the `cwd` argument; `request.cwd` is not read. If `cwd` is
+/// `.` or empty, no path counts as external.
 #[must_use]
 pub fn evaluate_profile_tool_call(
     config: &AgentConfig,
