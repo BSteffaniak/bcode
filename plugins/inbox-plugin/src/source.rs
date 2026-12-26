@@ -64,12 +64,14 @@ pub trait InboxSource: Send + Sync {
     /// * When the session cannot be read.
     async fn session(&self, session_id: SessionId) -> Result<SessionInfo, String>;
 
-    /// Resolve a permission checkpoint through its owner. Returns whether this call resolved
-    /// it (false when it was no longer pending).
+    /// Resolve a permission checkpoint through its owner.
+    ///
+    /// Returns whether this call resolved it. When false, it may still be pending: the owner
+    /// also answers so when it refuses or cannot record the decision.
     ///
     /// # Errors
     ///
-    /// * When the owner cannot be reached or rejects the request.
+    /// * When the owner cannot be reached or answers with an error.
     async fn resolve_permission(
         &self,
         permission_id: &str,
