@@ -702,7 +702,7 @@ pub struct Localized {
     pub assets: Vec<AssetInput>,
     /// What was fetched.
     pub fetched: Vec<FetchedResource>,
-    /// What was not fetched, and why.
+    /// What was not fetched, and why. The document's unapproved URLs are not listed.
     pub issues: Vec<ResourceIssue>,
 }
 

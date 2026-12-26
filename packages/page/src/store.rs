@@ -76,7 +76,7 @@ pub struct AssetInput {
 pub struct PageDraft {
     /// Page identity.
     pub page_id: PageId,
-    /// Title.
+    /// Title; `None` takes the document's `<title>`, not the previous version's title.
     pub title: Option<String>,
     /// Raw HTML (sanitized on append).
     pub html: String,

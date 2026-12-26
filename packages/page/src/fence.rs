@@ -32,7 +32,7 @@ pub struct PageFence {
 pub struct OpenPageFence {
     /// Byte range from the opening fence to the end of the message.
     pub range: Range<usize>,
-    /// Ordinal of the fence among the message's top-level `page` fences (closed ones first).
+    /// Position of the fence among the message's top-level `page` fences, from 0.
     pub ordinal: usize,
     /// `id=` of the fence, when it is a valid page id.
     pub page_id: Option<PageId>,
