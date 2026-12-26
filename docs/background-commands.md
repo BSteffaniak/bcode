@@ -93,13 +93,50 @@ count toward the limits below.
 | `status` (default) | `state` (`running`, `exited` or `lost`), `exit_code`, `signal`, `runtime_ms`, `log_path`, `log_bytes`, `log_truncated`; for a job with a timeout, `timeout_ms` and `timed_out` |
 | `output` | Status plus `output`: the last `tail_bytes` of the log (default 4 KiB), or `length` bytes from `offset`; at most 64 KiB |
 | `wait` | Waits up to `timeout_ms` (default 30 s, at most 1 h) for the exit, then reports status, `timed_out` (the wait) and the last 4 KiB of output; `job_timed_out` when the job's own timeout ended it. Cancelling the turn ends the wait, not the job |
-| `terminate` | Sends `SIGTERM` to the job's processes, then `SIGKILL` after 2 s (terminates the Job Object on Windows) |
+| `list` | The session's jobs without a `job_id`: running ones first, then the most recently ended, at most 20, each with the facts of `status`, and `more` when others were left out |
+| `leave_running` | Lets the turn end while the job runs |
+| `terminate` | Sends `SIGTERM` to the job's processes, then `SIGKILL` after 2 s to every one that is left (terminates the Job Object on Windows). When processes of an ended job still run, `status` names them in `still_running_pids` |
 
 Output is read from the log with escape sequences and control characters removed; it is
 untrusted command output. Reads need no permission; terminate is a mutating operation.
+A list does not count as having seen an exit, so the exit is still reported.
 
 A handle reports `unknown` when it belongs to another session or its files are gone. A job's
 files stay until its session is deleted.
+
+## Seeing and stopping jobs yourself
+
+You can see, follow and stop the same jobs while the agent goes on. Your reading does not consume
+anything: the agent still gets the exit report and the output it asks for. This works for jobs
+started before a daemon restart, and from any number of clients at once.
+
+* **TUI**: `/jobs`, *Background Jobs* in the command palette, or a click on the status text of a
+  turn that waits for background jobs. The view shows each job's state with its exit code or
+  signal, run time and command, and follows the log of the selected job. `up`/`down` select a job,
+  `pageup`/`pagedown` and the wheel read back, `end` follows again, `s` stops the job after a
+  question, `l` lets the turn end while the job runs on, and `escape` closes the view. The keys are
+  in the scope `jobs` of the [key bindings](tui-keybindings.md). The view keeps at most the last
+  64 KiB of a log; while you read back in a full one, it waits.
+* **CLI**: `bcode jobs list SESSION_ID`, `follow SESSION_ID JOB_ID [--from-start]`,
+  `stop SESSION_ID JOB_ID` and `leave-running SESSION_ID JOB_ID`, each with `--json`. `follow`
+  prints the last 4 KiB (or everything) and goes on until the job ends, also across a daemon
+  restart; interrupting it does not stop the job. With `--json` it prints one object per line:
+  `background_job_output` records and at last `background_job_ended`.
+* **Web**: the session page lists the jobs and stops one after a question. It does not show logs.
+
+When you stop a job, the request is recorded before the job is killed. The exit report then says
+that the user stopped it, and `shell.job` reports `stopped_by: "user"`. If the request cannot be
+recorded, nothing is killed and you get the reason. A stop goes on when the client that asked for it
+disconnects.
+
+A stop succeeds only when all processes of the job are gone, also those that ignore `SIGTERM` or
+outlive the command. Otherwise the job reads `running`, or `stopped by user, 2 processes still run`,
+to you and to the agent, and you can stop it again; `bcode jobs stop` then exits with a non-zero
+code, also with `--json`. On Unix one kind of process cannot be found: one that started a session of
+its own (`setsid`, as daemons do) and whose parent had exited before the stop. It is neither ended
+nor counted.
+
+A list has at most 64 jobs and says when others were left out; one read returns at most 64 KiB.
 
 ## Limits
 
@@ -128,6 +165,7 @@ with the session:
 * `<job>.exit.json`: exit code or signal, whether it timed out, end time and log size, written
   atomically by the supervisor when the command ends;
 * `<job>.seen`: the session saw the end in a tool result;
+* `<job>.stop.json`: a person asked to stop the job, when, and which of its processes were left;
 * `<job>.log`: the output.
 
 Every file is versioned; an unreadable file or one of an unknown version is treated as absent.
@@ -139,7 +177,7 @@ of the session, so they stay unique across restarts.
 
 ## Host contract
 
-The host side is generic; the shell plugin is its only producer today. Both contracts are
+The host side is generic; the shell plugin is its only producer today. The contracts are
 declared in `packages/plugin-sdk/bpdl/background-job.bpdl` (`bcode_plugin_sdk::background_job`).
 
 * `background-job-host/v1` `register` (nested invocation service): the plugin registers a
@@ -149,6 +187,16 @@ declared in `packages/plugin-sdk/bpdl/background-job.bpdl` (`bcode_plugin_sdk::b
   optional notification, or `unknown`; `terminate` kills and forgets a job. Requests carry the
   owning session's artifact directory (`artifact_root`), where the plugin finds a job started by
   an earlier daemon.
+* `background-job-view/v1` (plugin service, optional): `list`, `read` (from an offset, or the end)
+  and `stop` for a person. Reads must not mark an exit as seen, and after a `stop` the exit
+  notification must say that the user did it; a plugin that cannot ensure this stops nothing and
+  answers why (`refused`). `remaining_processes` counts what still runs of a stopped job. Jobs of a plugin without this service are followed
+  and reported, but not listed.
+
+Clients use the portable operations of `BackgroundJobApplication` in `bcode_session_models`. The
+host asks every plugin that serves the view, bounds and cleans the answers, and names plugins that
+do not answer. It adds whether the turn waits for a job, which it alone knows; letting the turn end
+beside a job changes the job's registration and does not involve the plugin.
 
 The host polls `status` every second while a job runs, delivers the notification with the
 idempotency key `job:<job>:exit` under the plugin's producer identity, and stops following on

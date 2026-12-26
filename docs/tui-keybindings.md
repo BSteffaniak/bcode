@@ -40,7 +40,7 @@ palette does:
 * `chat`, `transcript_focus`, `monitor`, `slash_palette`, and `visual` for a focused tool display;
 * `permission`, `session_picker`, `session_rename`, `session_delete`, `session_search`,
   `skill_picker`, `model_switcher`, `auth_pool_picker`, `appearance_picker`, `command_palette`,
-  `timeline`, `thinking_dialog`, `streaming_configurator`, `child_follow_up`,
+  `timeline`, `jobs`, `thinking_dialog`, `streaming_configurator`, `child_follow_up`,
   `working_directory` and `worktree_create`, while that dialog is open.
 
 A narrower scope and focused content come first: a chat key goes to a running command that you
