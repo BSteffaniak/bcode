@@ -511,6 +511,53 @@ fn broker_turn_error_is_normalized_and_still_released() {
 }
 
 #[test]
+fn a_refused_start_can_be_repeated_and_an_uncertain_one_cannot() {
+    let refused = |status| {
+        step(
+            "/v1/turns",
+            status,
+            serde_json::json!({"code":"capacity_exhausted"}),
+            check_start,
+        )
+    };
+    let mock = Mock::new(vec![refused(429), refused(401), refused(503)]);
+    let plugin = AuthBrokerProviderPlugin::default();
+    let start = |broker: &Broker| serve(&plugin, &initial(), broker.clone(), None).0;
+    for _ in 0..2 {
+        assert!(matches!(start(&mock.broker), Err("broker_request_refused")));
+        assert!(plugin.state.lock().expect("state").starts.is_empty());
+    }
+    // The broker may have started the turn before this answer.
+    assert!(matches!(
+        start(&mock.broker),
+        Err("broker_request_rejected")
+    ));
+    assert!(matches!(
+        start(&mock.broker),
+        Err("broker_start_outcome_unverified")
+    ));
+    assert!(futures::executor::block_on(plugin.shutdown()).is_err());
+    mock.finish();
+}
+
+#[test]
+fn a_start_that_never_reached_the_broker_leaves_no_reservation() {
+    // Nothing listens on the port once its listener is gone.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("free port");
+    let broker = Broker {
+        url: Url::parse(&format!("http://{port}/")).expect("test URL"),
+        token: "synthetic-lease".to_owned(),
+        expires_at: now() + 300,
+    };
+    let plugin = AuthBrokerProviderPlugin::default();
+    let (response, _) = serve(&plugin, &initial(), broker, None);
+    assert!(matches!(response, Err("broker_unreachable")));
+    futures::executor::block_on(plugin.shutdown()).expect("nothing was started");
+}
+
+#[test]
 fn malformed_poll_surfaces_unverified_cleanup_and_retains_the_turn_for_deactivation() {
     let mock = Mock::new(vec![
         step(

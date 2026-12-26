@@ -115,8 +115,9 @@ contract integration, not proof of a live coding-agent/provider deployment.
 
 HTTPS origins only; no redirects or URL credentials. Responses are bounded to 1 MiB, and the
 request that starts a turn to 192 KiB, 128 tools and 128 messages including the system prompt; connection timeout is 10 seconds, total exchange timeout 30 seconds, and local turn
-retention is limited to 64. There is no automatic start retry after ambiguous transport
-failure. Poll validates cursor order and accepts only normalized text/tool, usage and terminal events;
+retention is limited to 64. There is no automatic start retry after an ambiguous
+failure (a lost answer, a timeout or a 5xx answer), and the same turn is refused until the lease expires. A start that
+the broker refused (4xx) or that never reached it can be repeated. Poll validates cursor order and accepts only normalized text/tool, usage and terminal events;
 provider-private/error payloads are not surfaced. Cancel/finish target the returned opaque
 turn identity under the same lease. Finish rejection leaves local state, and only plugin deactivation retries it.
 Lease expiry rejects further requests; the broker owns expiry cancellation/reaping.
