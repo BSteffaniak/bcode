@@ -51,6 +51,13 @@ bcode_code_review_provider::review_source_provider!(GitHubReviewPublisherPlugin,
 });
 
 /// `review-publisher/v1`: submits through the provider's `review-submit`.
+///
+/// Pass option values as strings, such as `"123"` or `"false"`. Other JSON types are ignored
+/// without an error, except that `fallback_unmapped_to_summary` also takes a boolean. So a numeric
+/// `pull_request` can publish to another pull request: the bundle's, or else the detected one.
+///
+/// With `fallback_file_comments_to_summary` off, `preview` still succeeds for file or context
+/// comments that make `submit` fail.
 impl review_publisher_contract::v1::ReviewPublisher for GitHubReviewPublisherPlugin {
     fn manifest(
         &self,
@@ -84,6 +91,8 @@ impl review_publisher_contract::v1::ReviewPublisher for GitHubReviewPublisherPlu
 }
 
 /// `review-importer/v1`: reads the provider's `pulls-activity`, read-only.
+///
+/// A `repository` or `pull_request` option that is not a string is ignored without an error.
 impl review_importer_contract::v1::ReviewImporter for GitHubReviewPublisherPlugin {
     fn manifest(
         &self,
