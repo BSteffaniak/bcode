@@ -135,7 +135,7 @@ pub struct AuthRefreshIntent {
 }
 
 impl AuthRefreshIntent {
-    fn validate(&self) -> Result<(), CustodyStorageError> {
+    pub(crate) fn validate(&self) -> Result<(), CustodyStorageError> {
         if self.version != 1
             || self.attempt.len() != 64
             || self.profile_binding.len() != 64
@@ -168,18 +168,24 @@ const OWNER_LOCK: &str = "owner.lock";
 const PENDING: &str = "pending";
 const CUSTODY: &str = "custody";
 const PROVISIONING: &str = "provisioning-v1";
-const REFRESH: &str = "refresh-v1";
+pub const REFRESH: &str = "refresh-v1";
+/// A coordination record being written; it replaces its target only once it is complete.
+const RECORD_DRAFT: &str = "record-draft";
+/// Largest coordination record that is read or written.
+const MAX_RECORD_BYTES: usize = 1024;
 
 /// Longest a reader waits for a short exclusive credential operation to release ownership.
 const READER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-/// Interval between a waiting reader's ownership attempts.
-const READER_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
+/// Interval between a waiting holder's ownership attempts.
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// How a holder shares the custody owner lock.
 #[derive(Clone, Copy)]
 enum OwnerLock {
     /// Mutating ownership: excludes every other holder and fails at once when contended.
     Exclusive,
+    /// Mutating ownership that waits a bounded time for current holders to finish.
+    ExclusiveWithin(std::time::Duration),
     /// Read-only coordination: excludes only exclusive holders, so concurrent readers never
     /// contend. A reader waits a bounded time for a short exclusive operation to finish.
     Shared,
@@ -223,8 +229,17 @@ impl CredentialCustodyStorage {
     /// its ciphertext or changing its storage format. The caller controls the parent.
     /// Durable refresh coordination is acquired only for authorized credential operations.
     /// No vault conversion or credential materialization is performed by this coordinator.
-    /// Errors preserve existing state for explicit maintenance.
-    pub(crate) fn native_coordinator(vault: &Path) -> Result<Self, CustodyStorageError> {
+    ///
+    /// Waits up to `wait` for readers and other credential operations to finish. A coordinator
+    /// whose creation was interrupted before its lock existed is completed.
+    ///
+    /// # Errors
+    /// Returns ownership or I/O errors, preserving existing state for explicit maintenance, and
+    /// [`CustodyStorageError::Busy`] when another holder outlasts the wait.
+    pub(crate) fn native_coordinator(
+        vault: &Path,
+        wait: std::time::Duration,
+    ) -> Result<Self, CustodyStorageError> {
         if !vault.is_absolute()
             || std::fs::symlink_metadata(vault)
                 .map_err(CustodyStorageError::Io)?
@@ -236,21 +251,20 @@ impl CredentialCustodyStorage {
         let mut name = vault.as_os_str().to_os_string();
         name.push(".refresh");
         let path = std::path::PathBuf::from(name);
-        match bcode_confined_fs::create_private_dir(&path) {
-            Ok(()) => {
-                let store = Self::acquire(&path, true)?;
-                store.directory.sync().map_err(CustodyStorageError::Io)?;
-                bcode_confined_fs::sync_directory_path(
-                    path.parent().ok_or(CustodyStorageError::Ownership)?,
-                )
-                .map_err(CustodyStorageError::Io)?;
-                Ok(store)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                Self::acquire(&path, false)
-            }
-            Err(error) => Err(CustodyStorageError::Io(error)),
+        let created = match bcode_confined_fs::create_private_dir(&path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(CustodyStorageError::Io(error)),
+        };
+        let store = Self::acquire_as(&path, Creation::IfMissing, OwnerLock::ExclusiveWithin(wait))?;
+        if created {
+            store.directory.sync().map_err(CustodyStorageError::Io)?;
+            bcode_confined_fs::sync_directory_path(
+                path.parent().ok_or(CustodyStorageError::Ownership)?,
+            )
+            .map_err(CustodyStorageError::Io)?;
         }
+        Ok(store)
     }
 
     /// Acquire read-only coordination for an existing native vault refresh directory.
@@ -276,14 +290,27 @@ impl CredentialCustodyStorage {
         }
         let mut name = vault.as_os_str().to_os_string();
         name.push(".refresh");
-        Self::acquire_as(&std::path::PathBuf::from(name), false, OwnerLock::Shared)
+        Self::acquire_as(
+            &std::path::PathBuf::from(name),
+            Creation::Existing,
+            OwnerLock::Shared,
+        )
     }
 
     fn acquire(path: &Path, create: bool) -> Result<Self, CustodyStorageError> {
-        Self::acquire_as(path, create, OwnerLock::Exclusive)
+        let creation = if create {
+            Creation::New
+        } else {
+            Creation::Existing
+        };
+        Self::acquire_as(path, creation, OwnerLock::Exclusive)
     }
 
-    fn acquire_as(path: &Path, create: bool, mode: OwnerLock) -> Result<Self, CustodyStorageError> {
+    fn acquire_as(
+        path: &Path,
+        creation: Creation,
+        mode: OwnerLock,
+    ) -> Result<Self, CustodyStorageError> {
         if !path.is_absolute() {
             return Err(CustodyStorageError::Ownership);
         }
@@ -298,11 +325,7 @@ impl CredentialCustodyStorage {
                     .read(true)
                     .write(true)
                     .private(true)
-                    .creation(if create {
-                        Creation::New
-                    } else {
-                        Creation::Existing
-                    }),
+                    .creation(creation),
             )
             .map_err(CustodyStorageError::Io)?;
         lock_owner(&lock, mode)?;
@@ -319,6 +342,61 @@ impl CredentialCustodyStorage {
     fn open_entry(&self, name: &str) -> std::io::Result<std::fs::File> {
         self.directory
             .open_file(entry(name), OpenOptions::new().read(true))
+    }
+
+    /// Read one bounded coordination record, or `None` when it definitively does not exist.
+    pub(crate) fn read_record(&self, name: &str) -> Result<Option<Vec<u8>>, CustodyStorageError> {
+        let file = match self.open_entry(name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(CustodyStorageError::Io(error)),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(CustodyStorageError::Io)?;
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(CustodyStorageError::MaintenanceRequired);
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Durably create or replace one coordination record. An interruption leaves either the
+    /// previous state or the complete record, never a partial one.
+    pub(crate) fn write_record(&self, name: &str, bytes: &[u8]) -> Result<(), CustodyStorageError> {
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(CustodyStorageError::MaintenanceRequired);
+        }
+        match self.directory.remove_file(entry(RECORD_DRAFT)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(CustodyStorageError::Io(error));
+            }
+            _ => {}
+        }
+        let mut draft = self.create_entry(RECORD_DRAFT)?;
+        draft
+            .write_all(bytes)
+            .and_then(|()| draft.sync_all())
+            .map_err(CustodyStorageError::Io)?;
+        // Windows cannot rename over a file that is still open without delete sharing.
+        drop(draft);
+        self.directory
+            .rename(
+                entry(RECORD_DRAFT),
+                &self.directory,
+                entry(name),
+                RenameMode::Replace,
+            )
+            .map_err(CustodyStorageError::Io)?;
+        self.directory.sync().map_err(CustodyStorageError::Io)
+    }
+
+    /// Durably remove one existing coordination record.
+    pub(crate) fn remove_record(&self, name: &str) -> Result<(), CustodyStorageError> {
+        self.directory
+            .remove_file(entry(name))
+            .and_then(|()| self.directory.sync())
+            .map_err(CustodyStorageError::Io)
     }
 
     fn create_entry(&self, name: &str) -> Result<std::fs::File, CustodyStorageError> {
@@ -545,26 +623,26 @@ impl AuthCustodyStorage for CredentialCustodyStorage {
 }
 
 fn lock_owner(lock: &std::fs::File, mode: OwnerLock) -> Result<(), CustodyStorageError> {
-    match mode {
-        OwnerLock::Exclusive => lock.try_lock().map_err(|_| CustodyStorageError::Ownership),
-        OwnerLock::Shared => {
-            let deadline = std::time::Instant::now() + READER_LOCK_WAIT;
-            loop {
-                match lock.try_lock_shared() {
-                    Ok(()) => return Ok(()),
-                    Err(std::fs::TryLockError::WouldBlock)
-                        if std::time::Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(READER_LOCK_RETRY);
-                    }
-                    Err(std::fs::TryLockError::WouldBlock) => {
-                        return Err(CustodyStorageError::Busy);
-                    }
-                    Err(std::fs::TryLockError::Error(_)) => {
-                        return Err(CustodyStorageError::Ownership);
-                    }
-                }
+    let wait = match mode {
+        OwnerLock::Exclusive => std::time::Duration::ZERO,
+        OwnerLock::ExclusiveWithin(wait) => wait,
+        OwnerLock::Shared => READER_LOCK_WAIT,
+    };
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let attempt = match mode {
+            OwnerLock::Shared => lock.try_lock_shared(),
+            OwnerLock::Exclusive | OwnerLock::ExclusiveWithin(_) => lock.try_lock(),
+        };
+        match attempt {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(LOCK_RETRY);
             }
+            Err(std::fs::TryLockError::WouldBlock) if !matches!(mode, OwnerLock::Exclusive) => {
+                return Err(CustodyStorageError::Busy);
+            }
+            Err(_) => return Err(CustodyStorageError::Ownership),
         }
     }
 }

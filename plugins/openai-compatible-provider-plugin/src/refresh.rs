@@ -168,6 +168,7 @@ where
         provider_id: "openai".to_owned(),
         profile: profile.to_owned(),
         credentials,
+        staged: None,
     };
     let mut commit = admit_refresh(begin, invocation_id, &mut host)?;
     let (settings, rotated) = cancellable_auth_refresh(cancellation, exchange(settings))

@@ -1,23 +1,73 @@
 //! Durable coordination for refresh of an explicitly selected native sshenv vault.
 //! The vault remains authoritative; the adjacent directory contains only ownership/fence data.
 
-use super::{RefreshOperation, unavailable, validate_refresh_selection};
+use super::{
+    RefreshOperation,
+    fence::{self, FenceOwner},
+    unavailable, validate_refresh_selection,
+};
 use crate::{
     ResolvedAuthProfile,
-    custody_storage::{AuthCustodyStorage as _, AuthRefreshIntent, CredentialCustodyStorage},
+    custody_storage::{CredentialCustodyStorage, CustodyStorageError},
     lifecycle::{AuthVaultLifecycle, AuthVaultLifecycleError},
 };
 use bcode_provider_auth_models::{
     AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, AuthCredentialUpdateResponse, AuthMethodContribution,
-    AuthRefreshBeginResponse,
+    AuthRefreshAttemptResponse, AuthRefreshBeginRequest, AuthRefreshBeginResponse,
+    AuthRefreshCommitRequest,
 };
 use std::path::Path;
+use std::time::Duration;
 use zeroize::Zeroize as _;
 
-pub fn guard(vault: &Path) -> Result<CredentialCustodyStorage, AuthVaultLifecycleError> {
-    let owner = CredentialCustodyStorage::native_coordinator(vault).map_err(|_| unavailable())?;
-    owner.ensure_no_refresh().map_err(|_| unavailable())?;
-    Ok(owner)
+/// Longest a credential change waits for readers and other changes of the vault.
+const WRITE_WAIT: Duration = Duration::from_secs(2);
+/// Longest a completed rotation waits; giving up would lose the only valid refresh credential.
+const COMMIT_WAIT: Duration = Duration::from_secs(10);
+
+fn coordinate(
+    vault: &Path,
+    wait: Duration,
+) -> Result<CredentialCustodyStorage, AuthVaultLifecycleError> {
+    CredentialCustodyStorage::native_coordinator(vault, wait).map_err(|error| match error {
+        CustodyStorageError::Busy => AuthVaultLifecycleError::VaultBusy,
+        _ => unavailable(),
+    })
+}
+
+/// Exclude every other credential operation of the vault, whatever fences exist.
+///
+/// Only a complete sign-in may proceed past its own profile's fence.
+///
+/// # Errors
+/// Returns [`AuthVaultLifecycleError::VaultBusy`] when another operation outlasts the bounded
+/// wait, and [`AuthVaultLifecycleError::RefreshBlocked`] for unverifiable coordination.
+pub fn sign_in_guard(vault: &Path) -> Result<CredentialCustodyStorage, AuthVaultLifecycleError> {
+    coordinate(vault, WRITE_WAIT)
+}
+
+/// Exclude every other credential operation of the vault to change `owner`'s credentials.
+///
+/// Refresh attempts of `owner` that were admitted but not dispatched in time are ended.
+///
+/// # Errors
+/// Fails as [`sign_in_guard`] does, and with [`AuthVaultLifecycleError::RefreshBlocked`] while
+/// an unfinished refresh fences `owner`.
+pub fn guard(
+    vault: &Path,
+    owner: &FenceOwner,
+) -> Result<CredentialCustodyStorage, AuthVaultLifecycleError> {
+    let coordinator = sign_in_guard(vault)?;
+    fence::exclude(&coordinator, owner)?;
+    Ok(coordinator)
+}
+
+/// One refresh operation's ownership-checked profile.
+struct Target<'a> {
+    resolved: &'a ResolvedAuthProfile,
+    lifecycle: AuthVaultLifecycle<'a>,
+    owner: FenceOwner,
+    binding: String,
 }
 
 pub fn resolve(
@@ -31,76 +81,116 @@ pub fn resolve(
         &resolved.owner_plugin_id,
         method,
     )?;
-    let path = lifecycle.vault_path();
-    let storage = CredentialCustodyStorage::native_coordinator(&path).map_err(|_| unavailable())?;
-    let binding = super::super::provisioning_binding(resolved)?;
+    let target = Target {
+        resolved,
+        owner: lifecycle.fence_owner()?,
+        binding: super::super::provisioning_binding(resolved)?,
+        lifecycle,
+    };
     match operation {
-        RefreshOperation::Begin(request) => {
+        RefreshOperation::Begin(request) => target.begin(&request),
+        RefreshOperation::Dispatch(request) => {
             request
                 .validate()
                 .map_err(|_| AuthVaultLifecycleError::InvalidCredential)?;
             validate_refresh_selection(&request.provider_id, &request.profile, resolved)?;
-            super::super::RetainedAuthRequestCustody::validate_refresh_record(
-                &lifecycle,
-                &request.credentials,
-            )?;
-            storage.ensure_no_refresh().map_err(|_| unavailable())?;
-            let mut current = lifecycle.read_uncoordinated()?;
-            let matches = request
-                .credentials
-                .iter()
-                .all(|(id, value)| current.get(id) == value.as_ref());
-            for value in current.values_mut() {
-                value.zeroize();
-            }
-            if !matches {
-                return Err(AuthVaultLifecycleError::RefreshStale);
-            }
-            let entropy = sshenv_vault::crypto::generate_data_key();
-            let intent = AuthRefreshIntent {
-                version: 1,
-                attempt: hex::encode(&entropy[..]),
-                profile_binding: binding,
-            };
-            storage.begin_refresh(&intent).map_err(|_| unavailable())?;
-            serde_json::to_value(AuthRefreshBeginResponse {
-                schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
-                attempt: intent.attempt,
-            })
-            .map_err(|_| unavailable())
+            let storage = coordinate(&target.lifecycle.vault_path(), WRITE_WAIT)?;
+            fence::dispatch(&storage, &target.owner, &target.binding, &request.attempt)?;
+            attempt_response()
         }
-        RefreshOperation::Commit(request) => {
+        RefreshOperation::Abandon(request) => {
             request
                 .validate()
                 .map_err(|_| AuthVaultLifecycleError::InvalidCredential)?;
             validate_refresh_selection(&request.provider_id, &request.profile, resolved)?;
-            super::super::RetainedAuthRequestCustody::validate_refresh_record(
-                &lifecycle,
-                &request.credentials,
-            )?;
-            let intent = storage.refresh_intent().map_err(|_| unavailable())?;
-            if intent.attempt != request.attempt || intent.profile_binding != binding {
-                return Err(AuthVaultLifecycleError::RefreshStale);
-            }
-            let updated_credentials = request.credentials.keys().cloned().collect();
-            lifecycle.update_with(request.credentials, |changes| {
-                lifecycle.persist_storage_updates_uncoordinated(changes)
-            })?;
-            storage.finish_refresh(&intent).map_err(|_| unavailable())?;
-            serde_json::to_value(AuthCredentialUpdateResponse {
-                schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
-                updated_credentials,
-            })
-            .map_err(|_| unavailable())
+            let storage = coordinate(&target.lifecycle.vault_path(), WRITE_WAIT)?;
+            fence::finish(&storage, &target.owner, &target.binding, &request.attempt)?;
+            attempt_response()
         }
+        RefreshOperation::Commit(request) => target.commit(request),
     }
 }
 
-/// Coordinate a credential read with refresh of a vault that has refresh coordination.
+impl Target<'_> {
+    fn begin(
+        &self,
+        request: &AuthRefreshBeginRequest,
+    ) -> Result<serde_json::Value, AuthVaultLifecycleError> {
+        request
+            .validate()
+            .map_err(|_| AuthVaultLifecycleError::InvalidCredential)?;
+        validate_refresh_selection(&request.provider_id, &request.profile, self.resolved)?;
+        super::super::RetainedAuthRequestCustody::validate_refresh_record(
+            &self.lifecycle,
+            &request.credentials,
+        )?;
+        let storage = guard(&self.lifecycle.vault_path(), &self.owner)?;
+        let mut current = self.lifecycle.read_uncoordinated()?;
+        let matches = request
+            .credentials
+            .iter()
+            .all(|(id, value)| current.get(id) == value.as_ref());
+        for value in current.values_mut() {
+            value.zeroize();
+        }
+        if !matches {
+            return Err(AuthVaultLifecycleError::RefreshStale);
+        }
+        let attempt = fence::admit(
+            &storage,
+            &self.owner,
+            self.binding.clone(),
+            request.staged.unwrap_or(false),
+        )?;
+        encode(&AuthRefreshBeginResponse {
+            schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+            attempt,
+        })
+    }
+
+    fn commit(
+        &self,
+        request: AuthRefreshCommitRequest,
+    ) -> Result<serde_json::Value, AuthVaultLifecycleError> {
+        request
+            .validate()
+            .map_err(|_| AuthVaultLifecycleError::InvalidCredential)?;
+        validate_refresh_selection(&request.provider_id, &request.profile, self.resolved)?;
+        super::super::RetainedAuthRequestCustody::validate_refresh_record(
+            &self.lifecycle,
+            &request.credentials,
+        )?;
+        let storage = coordinate(&self.lifecycle.vault_path(), COMMIT_WAIT)?;
+        fence::verify(&storage, &self.owner, &self.binding, &request.attempt)?;
+        let updated_credentials = request.credentials.keys().cloned().collect();
+        self.lifecycle.update_with(request.credentials, |changes| {
+            self.lifecycle
+                .persist_storage_updates_uncoordinated(changes)
+        })?;
+        fence::finish(&storage, &self.owner, &self.binding, &request.attempt)?;
+        encode(&AuthCredentialUpdateResponse {
+            schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+            updated_credentials,
+        })
+    }
+}
+
+fn attempt_response() -> Result<serde_json::Value, AuthVaultLifecycleError> {
+    encode(&AuthRefreshAttemptResponse {
+        schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+    })
+}
+
+fn encode(response: &impl serde::Serialize) -> Result<serde_json::Value, AuthVaultLifecycleError> {
+    serde_json::to_value(response).map_err(|_| unavailable())
+}
+
+/// Coordinate a read of `owner`'s credentials with refresh of a vault that has refresh
+/// coordination.
 ///
 /// Readers share the coordinator with each other, so concurrent reads (parallel model rounds,
 /// delegated children, compaction) never fail on one another; they are excluded only by an
-/// exclusive refresh admission, commit, or deletion, and by an unresolved refresh fence.
+/// exclusive credential change and by an unfinished refresh of `owner` itself.
 ///
 /// # Errors
 /// Returns [`AuthVaultLifecycleError::VaultBusy`] when an exclusive credential operation
@@ -108,6 +198,7 @@ pub fn resolve(
 /// fence or unverifiable coordination.
 pub fn read_guard(
     vault: &Path,
+    owner: &FenceOwner,
 ) -> Result<Option<CredentialCustodyStorage>, AuthVaultLifecycleError> {
     let mut name = vault.as_os_str().to_os_string();
     name.push(".refresh");
@@ -116,12 +207,12 @@ pub fn read_guard(
         _ => {
             let reader =
                 CredentialCustodyStorage::native_reader(vault).map_err(|error| match error {
-                    crate::custody_storage::CustodyStorageError::Busy => {
-                        AuthVaultLifecycleError::VaultBusy
-                    }
+                    CustodyStorageError::Busy => AuthVaultLifecycleError::VaultBusy,
                     _ => unavailable(),
                 })?;
-            reader.ensure_no_refresh().map_err(|_| unavailable())?;
+            if fence::is_fenced(&reader, owner)? {
+                return Err(unavailable());
+            }
             Ok(Some(reader))
         }
     }

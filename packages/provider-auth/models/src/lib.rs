@@ -15,7 +15,10 @@ pub mod external;
 pub mod managed;
 pub mod refresh;
 pub mod startup;
-pub use refresh::{AuthRefreshBeginRequest, AuthRefreshBeginResponse, AuthRefreshCommitRequest};
+pub use refresh::{
+    AuthRefreshAttemptRequest, AuthRefreshAttemptResponse, AuthRefreshBeginRequest,
+    AuthRefreshBeginResponse, AuthRefreshCommitRequest,
+};
 
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};

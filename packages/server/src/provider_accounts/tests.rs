@@ -1149,6 +1149,7 @@ fn begin_refresh(config: &bcode_config::BcodeConfig) -> String {
             provider_id: "opencode-go".into(),
             profile: "go".into(),
             credentials: BTreeMap::from([("api_key".into(), Some("fixture-go-secret".into()))]),
+            staged: None,
         })
         .unwrap(),
     );

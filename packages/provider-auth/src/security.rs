@@ -355,7 +355,8 @@ pub(crate) fn read_auth_vault_profile(
     vault_path: &Path,
     profile: &str,
 ) -> Result<Option<BTreeMap<String, String>>, String> {
-    let _guard = crate::operations::refresh::native::read_guard(vault_path)
+    let owner = crate::operations::refresh::fence::FenceOwner::storage(profile);
+    let _guard = crate::operations::refresh::native::read_guard(vault_path, &owner)
         .map_err(|error| error.to_string())?;
     read_auth_vault_profile_uncoordinated(vault_path, profile)
 }

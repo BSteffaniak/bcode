@@ -147,7 +147,16 @@ A plugin whose manifest declares `credential_delivery = "invocation"` (the defau
 the credential service of the invocation, and only for an invocation the host admitted and attached
 a resolver to. The host refuses that service to every plugin without the declaration.
 
-Refresh persistence and security inspection use the host service `provider-auth/v1`, declared in `packages/provider-auth/models/bpdl/provider-auth.bpdl` and generated into `bcode_provider_auth_models::host_contract` (`update-credentials`, `inspect-security`, `begin-refresh`, `commit-refresh`). A plugin sends the generated request types over its invocation bridge, which carries them as the JSON the JSON bridge reads; credential values are `@secret`, so the generated types never print them. Plugins submit semantic provider/profile IDs and credential replacements; caller ownership, vault location, storage keys, device-seal policy, and mutation are derived and validated by the host. A `None` replacement removes an optional credential atomically with the other updates.
+Refresh persistence and security inspection use the host service `provider-auth/v1`, declared in `packages/provider-auth/models/bpdl/provider-auth.bpdl` and generated into `bcode_provider_auth_models::host_contract` (`update-credentials`, `inspect-security`, `begin-refresh`, `dispatch-refresh`, `abandon-refresh`, `commit-refresh`). A plugin sends the generated request types over its invocation bridge, which carries them as the JSON the JSON bridge reads; credential values are `@secret`, so the generated types never print them. Plugins submit semantic provider/profile IDs and credential replacements; caller ownership, vault location, storage keys, device-seal policy, and mutation are derived and validated by the host. A `None` replacement removes an optional credential atomically with the other updates.
+
+A refresh that rotates its credential uses four steps, because a rotated credential that is lost leaves the saved one unusable:
+
+1. `begin-refresh` compares the plugin's snapshot with the vault and fences the auth profile. Other profiles in the vault are not affected. Set `staged` to announce step 2; without it the host treats the credential as sent at once.
+2. `dispatch-refresh` records that the credential is about to leave the process. Call it when the connection is established and send the credential only after it succeeds. An admission that was never dispatched expires after a few seconds. The next change of the credentials then ends it, so a late dispatch is refused.
+3. `commit-refresh` saves the complete rotation and ends the fence. Use the new credentials only after it succeeds.
+4. `abandon-refresh` replaces step 3 when the credential may be used again: nothing was sent, or the provider clearly refused, as with status 429. The next request can then refresh again. A provider may also abandon after a completed server error and try again later, if a used-up credential is then refused and leads to a new sign-in.
+
+After any other failure, such as a lost answer or a crash after step 2, leave the fence in place. It blocks the credentials of that profile until the user signs in to it again. A complete sign-in, which gives at least every required field, replaces these credentials and ends the fence, and the old attempt can no longer commit.
 
 Native plugins are trusted in-process code and are not sandboxed. These contracts prevent accidental custody and cross-plugin access through supported APIs; they do not provide adversarial isolation from arbitrary native code.
 

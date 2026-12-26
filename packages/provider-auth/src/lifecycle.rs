@@ -2,6 +2,7 @@
 
 mod exact;
 
+use crate::operations::refresh::{fence, native};
 use crate::{AuthProfileResolutionError, ResolvedAuthProfile};
 use bcode_provider_auth_models::AuthMethodContribution;
 use sshenv_vault::app::{AppVaultError, zeroize_vault_values};
@@ -44,8 +45,11 @@ pub enum AuthVaultLifecycleError {
     /// The selected custody cannot coordinate durable remote refresh.
     #[error("durable refresh coordination unavailable")]
     RefreshUnsupported,
-    /// An unresolved exchange or uncertain publication requires explicit re-enrollment.
-    #[error("credential refresh outcome unresolved; re-enroll the owned profile")]
+    /// A refresh of this profile is running or its outcome is unknown. A complete new sign-in
+    /// to the profile resolves an unknown outcome.
+    #[error(
+        "a credential refresh of this auth profile is still running or did not finish; retry, and sign in to the profile again if it persists"
+    )]
     RefreshBlocked,
     /// Invocation credentials changed before admission; no remote exchange was admitted.
     #[error("credential refresh snapshot changed; reload before retrying")]
@@ -83,6 +87,17 @@ pub enum AuthVaultLifecycleError {
     WriteFailed(String),
     #[error("auth device-seal requirement is not satisfied")]
     DeviceSealRequired(Vec<crate::security::AuthSecurityDiagnostic>),
+}
+
+/// How a change of owned credentials treats existing credentials and an unfinished refresh.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileWrite {
+    /// Change individual credentials; an unfinished refresh blocks it.
+    Update,
+    /// Create a storage profile that must not exist yet.
+    Create,
+    /// Replace every credential with a complete new sign-in.
+    SignIn,
 }
 
 /// Host-owned lifecycle service for one already-resolved provider profile and method.
@@ -192,8 +207,11 @@ impl<'a> AuthVaultLifecycle<'a> {
                 }],
             });
         }
-        let profile = crate::security::read_auth_vault_profile(&vault, self.storage_profile())
-            .map_err(AuthVaultLifecycleError::ProfileUnavailable)?;
+        let guard = native::read_guard(&vault, &self.fence_owner()?)?;
+        let profile =
+            crate::security::read_auth_vault_profile_uncoordinated(&vault, self.storage_profile())
+                .map_err(AuthVaultLifecycleError::ProfileUnavailable)?;
+        drop(guard);
         let Some(values) = profile else {
             return Ok(AuthVaultProfileStatus {
                 profile_exists: false,
@@ -239,7 +257,7 @@ impl<'a> AuthVaultLifecycle<'a> {
     /// refresh coordination blocks the read. Damaged state never causes reset, mutation, or
     /// fallback.
     pub fn read(&self) -> Result<BTreeMap<String, String>, AuthVaultLifecycleError> {
-        let _guard = crate::operations::refresh::native::read_guard(&self.vault_path())?;
+        let _guard = native::read_guard(&self.vault_path(), &self.fence_owner()?)?;
         self.read_uncoordinated()
     }
 
@@ -760,6 +778,7 @@ impl<'a> AuthVaultLifecycle<'a> {
             .get(&credential)
             .ok_or(AuthVaultLifecycleError::InvalidCredential)?;
         let (store, recipient) = self.open_or_initialize_store()?;
+        let _guard = native::guard(&self.vault_path(), &self.fence_owner()?)?;
         store
             .insert_secret_if_absent(self.storage_profile(), key, Zeroizing::new(value))
             .map_err(|_| {
@@ -775,8 +794,13 @@ impl<'a> AuthVaultLifecycle<'a> {
     ///
     /// The device-seal check runs after the values are written.
     ///
+    /// Values for every required field of a secret-field method are a complete sign-in: as with
+    /// [`Self::replace_owned`] they end an unfinished refresh. Omitted optional credentials keep
+    /// their saved values.
+    ///
     /// # Errors
-    /// Returns an error for undeclared credentials, damaged vault state, or write/security failure.
+    /// Returns an error for undeclared credentials, damaged vault state, blocking refresh
+    /// coordination, or write/security failure.
     pub fn upsert(
         &self,
         credentials: BTreeMap<String, String>,
@@ -790,7 +814,18 @@ impl<'a> AuthVaultLifecycle<'a> {
                 });
             }
         }
+        // Which credentials complete an interactive sign-in is known to its provider alone.
+        let signs_in = matches!(self.method, AuthMethodContribution::SecretFields { .. })
+            && self.completes_sign_in(&credentials);
         let (store, recipient_key) = self.open_or_initialize_store()?;
+        let owner = self.fence_owner()?;
+        // Hold it through the device-seal check, which may rewrite the vault as well.
+        let coordinator = native::sign_in_guard(&self.vault_path())?;
+        if signs_in {
+            fence::is_fenced(&coordinator, &owner)?;
+        } else {
+            fence::exclude(&coordinator, &owner)?;
+        }
         let mut values = match store.get_profile(self.storage_profile()) {
             Ok(Some(values)) => values,
             Ok(None) => BTreeMap::new(),
@@ -807,6 +842,9 @@ impl<'a> AuthVaultLifecycle<'a> {
         store
             .replace_profile(self.storage_profile(), values)
             .map_err(|error| AuthVaultLifecycleError::WriteFailed(error.to_string()))?;
+        if signs_in {
+            fence::clear(&coordinator, &owner)?;
+        }
         self.reconcile_device_seal(Some(&recipient_key))
     }
 
@@ -821,7 +859,7 @@ impl<'a> AuthVaultLifecycle<'a> {
         credentials: BTreeMap<String, Option<String>>,
     ) -> Result<Vec<crate::security::AuthSecurityDiagnostic>, AuthVaultLifecycleError> {
         self.update_with(credentials, |changes| {
-            self.persist_storage_updates(changes, false)
+            self.persist_storage_updates(changes, ProfileWrite::Update)
         })
     }
 
@@ -864,15 +902,27 @@ impl<'a> AuthVaultLifecycle<'a> {
     fn persist_storage_updates(
         &self,
         changes: BTreeMap<String, Option<String>>,
-        create_only: bool,
+        write: ProfileWrite,
     ) -> Result<Vec<crate::security::AuthSecurityDiagnostic>, AuthVaultLifecycleError> {
-        let _guard = {
-            if !self.vault_path().exists() {
-                self.open_or_initialize_store()?;
-            }
-            crate::operations::refresh::native::guard(&self.vault_path())?
-        };
-        self.write_profile(changes, create_only)
+        let vault = self.vault_path();
+        if !vault.exists() {
+            self.open_or_initialize_store()?;
+        }
+        let owner = self.fence_owner()?;
+        let coordinator = native::sign_in_guard(&vault)?;
+        if write == ProfileWrite::Update {
+            fence::exclude(&coordinator, &owner)?;
+        } else {
+            // Even a sign-in fails before it changes anything if a newer build's fence exists.
+            fence::is_fenced(&coordinator, &owner)?;
+        }
+        let diagnostics = self.write_profile(changes, write == ProfileWrite::Create)?;
+        if write != ProfileWrite::Update {
+            // The credential of an unfinished refresh is gone, so its outcome no longer matters.
+            // Without its fence the attempt can no longer commit over the new credentials.
+            fence::clear(&coordinator, &owner)?;
+        }
+        Ok(diagnostics)
     }
 
     pub(crate) fn create_account(
@@ -884,7 +934,7 @@ impl<'a> AuthVaultLifecycle<'a> {
                 .into_iter()
                 .map(|(id, value)| (id, Some(value)))
                 .collect(),
-            |changes| self.persist_storage_updates(changes, true),
+            |changes| self.persist_storage_updates(changes, ProfileWrite::Create),
         )
         .map(|_| ())
     }
@@ -989,6 +1039,9 @@ impl<'a> AuthVaultLifecycle<'a> {
     /// Declared credentials omitted from `credentials` are removed, preventing stale optional
     /// tokens from surviving re-authentication.
     ///
+    /// Complete credentials also end an unfinished refresh of this profile: they replace the
+    /// credential whose state was unknown, and the old attempt can no longer be committed.
+    ///
     /// # Errors
     ///
     /// Returns an error before mutation for undeclared credentials, damaged vault/profile state,
@@ -1006,14 +1059,32 @@ impl<'a> AuthVaultLifecycle<'a> {
                 });
             }
         }
+        let write = if self.completes_sign_in(&credentials) {
+            ProfileWrite::SignIn
+        } else {
+            ProfileWrite::Update
+        };
         let mut credentials = credentials;
         self.persist_storage_updates(
             storage_keys
                 .into_iter()
                 .map(|(credential, key)| (key, credentials.remove(&credential)))
                 .collect(),
-            false,
+            write,
         )
+    }
+
+    /// Whether `credentials` can stand alone as the result of a sign-in.
+    fn completes_sign_in(&self, credentials: &BTreeMap<String, String>) -> bool {
+        !credentials.is_empty()
+            && credentials.values().all(|value| !value.trim().is_empty())
+            && match self.method {
+                AuthMethodContribution::SecretFields { fields, .. } => fields
+                    .iter()
+                    .all(|field| field.optional || credentials.contains_key(&field.credential_id)),
+                // The sign-in flow already verified what its provider returned.
+                AuthMethodContribution::Interactive { .. } => true,
+            }
     }
 
     /// Delete only credentials declared by the selected provider method.
@@ -1031,12 +1102,12 @@ impl<'a> AuthVaultLifecycle<'a> {
             AuthVaultLifecycleError::ProfileUnavailable("credential storage unavailable".into())
         })? {
             // A missing vault does not authorize bypassing an existing ambiguous refresh fence.
-            let _guard = crate::operations::refresh::native::read_guard(&vault)?;
+            let _guard = native::read_guard(&vault, &self.fence_owner()?)?;
             return Ok(());
         }
         // Unlike read_guard, establish coordination even for a vault that has never refreshed.
         // Hold it through publication so a concurrent begin/commit cannot restore deleted tokens.
-        let _guard = crate::operations::refresh::native::guard(&vault)?;
+        let _guard = native::guard(&vault, &self.fence_owner()?)?;
         let store = crate::security::auth_vault_store(&vault);
         let Some(mut values) = store
             .get_profile(self.storage_profile())
@@ -1093,6 +1164,10 @@ impl<'a> AuthVaultLifecycle<'a> {
             });
         }
         Ok(keys)
+    }
+
+    pub(crate) fn fence_owner(&self) -> Result<fence::FenceOwner, AuthVaultLifecycleError> {
+        fence::FenceOwner::resolved(self.resolved, self.storage_profile())
     }
 
     fn storage_profile(&self) -> &str {
@@ -1307,6 +1382,7 @@ mod tests {
                     provider_id: "exa".into(),
                     profile: profile.profile_name.clone(),
                     credentials: BTreeMap::from([("api_key".into(), Some("old".into()))]),
+                    staged: None,
                 }),
             )
             .unwrap(),
@@ -1337,16 +1413,16 @@ mod tests {
             AuthVaultLifecycle::new(&profile, "exa", "bcode.web-search", &registration).unwrap();
 
         // Another dispatch is reading the same account's credentials right now.
-        let in_flight = native::read_guard(&path).unwrap();
+        let in_flight = native::read_guard(&path, &lifecycle.fence_owner().unwrap()).unwrap();
         assert!(in_flight.is_some(), "a refreshed vault coordinates reads");
         let auth = lifecycle
             .materialize_exact()
             .expect("a concurrent read must not make the credentials unavailable");
         assert_eq!(auth.credentials["api_key"].value, "rotated");
         // Reads still exclude refresh admission while they are in flight.
-        assert!(native::guard(&path).is_err());
+        assert!(native::guard(&path, &lifecycle.fence_owner().unwrap()).is_err());
         drop(in_flight);
-        assert!(native::guard(&path).is_ok());
+        assert!(native::guard(&path, &lifecycle.fence_owner().unwrap()).is_ok());
 
         // Many parallel dispatches (delegated children, compaction) all materialize.
         std::thread::scope(|scope| {
@@ -1367,7 +1443,7 @@ mod tests {
         let (path, profile, registration) = refreshed_vault(root.path());
         let lifecycle =
             AuthVaultLifecycle::new(&profile, "exa", "bcode.web-search", &registration).unwrap();
-        let exclusive = native::guard(&path).unwrap();
+        let exclusive = native::guard(&path, &lifecycle.fence_owner().unwrap()).unwrap();
         std::thread::scope(|scope| {
             let reader = scope.spawn(|| lifecycle.read());
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1409,6 +1485,7 @@ mod tests {
                 ("api_key".into(), Some("old".into())),
                 ("refresh_token".into(), Some("old-refresh".into())),
             ]),
+            staged: None,
         };
         let admitted: AuthRefreshBeginResponse = serde_json::from_value(
             native::resolve(
@@ -1491,6 +1568,7 @@ mod tests {
                 ("api_key".into(), Some("old".into())),
                 ("refresh_token".into(), Some("old-refresh".into())),
             ]),
+            staged: None,
         };
         let mut foreign_selection = begin.clone();
         foreign_selection.profile = "other-profile".into();
@@ -1574,6 +1652,7 @@ mod tests {
                 ("api_key".into(), Some("old".into())),
                 ("refresh_token".into(), Some("old-refresh".into())),
             ]),
+            staged: None,
         };
         let unresolved = retained.begin_refresh(&profile, next.clone()).unwrap();
         drop(retained);

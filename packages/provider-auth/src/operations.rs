@@ -46,6 +46,39 @@ pub trait AuthCredentialCustody: Send + Sync {
         Err(crate::lifecycle::AuthVaultLifecycleError::RefreshUnsupported)
     }
 
+    /// Record that the matching admitted attempt is about to send its credential.
+    ///
+    /// Custody that admits refreshes must implement this together with
+    /// [`Self::begin_refresh`]: a provider sends nothing until it succeeds.
+    ///
+    /// # Errors
+    /// Stale identities and uncertain publication fail closed.
+    fn dispatch_refresh(
+        &self,
+        _resolved: &ResolvedAuthProfile,
+        _request: bcode_provider_auth_models::AuthRefreshAttemptRequest,
+    ) -> Result<
+        bcode_provider_auth_models::AuthRefreshAttemptResponse,
+        crate::lifecycle::AuthVaultLifecycleError,
+    > {
+        Err(crate::lifecycle::AuthVaultLifecycleError::RefreshUnsupported)
+    }
+
+    /// End the matching attempt, which provably did not rotate the credential.
+    ///
+    /// # Errors
+    /// Stale identities and uncertain publication fail closed, preserving the fence.
+    fn abandon_refresh(
+        &self,
+        _resolved: &ResolvedAuthProfile,
+        _request: bcode_provider_auth_models::AuthRefreshAttemptRequest,
+    ) -> Result<
+        bcode_provider_auth_models::AuthRefreshAttemptResponse,
+        crate::lifecycle::AuthVaultLifecycleError,
+    > {
+        Err(crate::lifecycle::AuthVaultLifecycleError::RefreshUnsupported)
+    }
+
     /// Commit the complete record for the matching admitted attempt.
     ///
     /// # Errors
@@ -406,6 +439,28 @@ impl AuthCredentialCustody for RetainedAuthRequestCustody {
         self.begin_owned_refresh(resolved, &request)
     }
 
+    fn dispatch_refresh(
+        &self,
+        resolved: &ResolvedAuthProfile,
+        request: bcode_provider_auth_models::AuthRefreshAttemptRequest,
+    ) -> Result<
+        bcode_provider_auth_models::AuthRefreshAttemptResponse,
+        crate::lifecycle::AuthVaultLifecycleError,
+    > {
+        self.dispatch_owned_refresh(resolved, &request)
+    }
+
+    fn abandon_refresh(
+        &self,
+        resolved: &ResolvedAuthProfile,
+        request: bcode_provider_auth_models::AuthRefreshAttemptRequest,
+    ) -> Result<
+        bcode_provider_auth_models::AuthRefreshAttemptResponse,
+        crate::lifecycle::AuthVaultLifecycleError,
+    > {
+        self.abandon_owned_refresh(resolved, &request)
+    }
+
     fn commit_refresh(
         &self,
         resolved: &ResolvedAuthProfile,
@@ -592,8 +647,7 @@ pub fn resolve_credential_update_service_request_with_custody<'registry>(
     use bcode_tool::ToolInvocationServiceResolution as Resolution;
 
     if request.interface_id == host_contract::INTERFACE_ID_STR
-        && (request.operation == host_contract::OP_BEGIN_REFRESH.as_str()
-            || request.operation == host_contract::OP_COMMIT_REFRESH.as_str())
+        && refresh::is_refresh_operation(&request.operation)
     {
         return resolve_refresh_service_request_with_custody(
             config,

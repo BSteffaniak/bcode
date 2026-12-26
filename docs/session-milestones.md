@@ -71,9 +71,11 @@ polling startup error payload; older consumers can still read the service code a
 Native sshenv refresh uses the ordinary host auth boundary with registry-verified ownership.
 An adjacent private `<vault>.refresh` directory retains an exclusive coordinator and versioned
 refresh intent; the existing encrypted vault remains authoritative and is not copied or converted.
-The intent fences credential reads and mutations during rotation and survives daemon interruption.
-Only a complete, matching commit clears it after durable publication. Unresolved or incompatible
-intents fail closed and are preserved for explicit maintenance; remote rotation is never replayed.
+The intent fences credential reads and mutations of its own auth profile during rotation and survives
+daemon interruption. It ends with a complete, matching commit after durable publication, when its
+provider abandons an attempt that may be repeated, or with a complete new sign-in to the profile. An
+attempt that was not dispatched in time expires. Every other unresolved intent fails closed until that
+sign-in, and one of a newer build is preserved. The host never replays a remote rotation itself.
 Both streaming and polling auxiliary startup supply the host credential bridge.
 
 Accepted milestones record normalized provider/model provenance and source truncation. Evaluation

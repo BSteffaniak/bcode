@@ -3,7 +3,8 @@
 use crate::{AuthContractError, AuthCredentialUpdateRequest};
 
 pub use crate::provider_auth_bpdl::provider_auth::{
-    AuthRefreshBeginRequest, AuthRefreshBeginResponse, AuthRefreshCommitRequest,
+    AuthRefreshAttemptRequest, AuthRefreshAttemptResponse, AuthRefreshBeginRequest,
+    AuthRefreshBeginResponse, AuthRefreshCommitRequest,
 };
 
 impl AuthRefreshBeginRequest {
@@ -23,6 +24,23 @@ impl AuthRefreshBeginRequest {
     }
 }
 
+impl AuthRefreshAttemptRequest {
+    /// Validate bounded input before host ownership checks.
+    ///
+    /// # Errors
+    /// Rejects unsupported versions and invalid provider, profile or attempt identities.
+    pub fn validate(&self) -> Result<(), AuthContractError> {
+        super::validate_schema(
+            "auth refresh attempt",
+            self.schema_version,
+            crate::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+        )?;
+        super::validate_id("provider_id", &self.provider_id)?;
+        super::validate_id("profile", &self.profile)?;
+        super::validate_id("refresh_attempt", &self.attempt)
+    }
+}
+
 impl AuthRefreshCommitRequest {
     /// Validate bounded input before host ownership checks.
     ///
@@ -35,6 +53,7 @@ impl AuthRefreshCommitRequest {
             provider_id: self.provider_id.clone(),
             profile: self.profile.clone(),
             credentials: self.credentials.clone(),
+            staged: None,
         }
         .validate()
     }
@@ -53,6 +72,7 @@ mod tests {
             provider_id: "test".into(),
             profile: "test".into(),
             credentials: BTreeMap::from([("token".into(), Some("secret-value".into()))]),
+            staged: None,
         };
         assert!(begin.validate().is_ok());
         assert!(!format!("{begin:?}").contains("secret-value"));

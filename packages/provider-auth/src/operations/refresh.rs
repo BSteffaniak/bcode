@@ -10,12 +10,14 @@ use crate::{
     lifecycle::AuthVaultLifecycleError,
 };
 use bcode_provider_auth_models::{
-    AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, AuthCredentialUpdateResponse, AuthRefreshBeginRequest,
-    AuthRefreshBeginResponse, AuthRefreshCommitRequest, host_contract,
+    AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, AuthCredentialUpdateResponse, AuthRefreshAttemptRequest,
+    AuthRefreshAttemptResponse, AuthRefreshBeginRequest, AuthRefreshBeginResponse,
+    AuthRefreshCommitRequest, host_contract,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize as _;
 
+pub mod fence;
 pub mod native;
 
 const fn unavailable() -> AuthVaultLifecycleError {
@@ -38,6 +40,8 @@ fn validate_refresh_selection(
 
 pub enum RefreshOperation {
     Begin(AuthRefreshBeginRequest),
+    Dispatch(AuthRefreshAttemptRequest),
+    Abandon(AuthRefreshAttemptRequest),
     Commit(AuthRefreshCommitRequest),
 }
 
@@ -131,6 +135,60 @@ impl RetainedAuthRequestCustody {
             schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
             attempt: intent.attempt,
         })
+    }
+
+    /// Confirm that `request` names the active attempt. This custody has no staged admission:
+    /// its fence already counts as dispatched, so nothing more is recorded.
+    pub(super) fn dispatch_owned_refresh(
+        &self,
+        resolved: &ResolvedAuthProfile,
+        request: &AuthRefreshAttemptRequest,
+    ) -> Result<AuthRefreshAttemptResponse, AuthVaultLifecycleError> {
+        self.validate_attempt(resolved, request)?;
+        let active = self.active_refresh.lock().map_err(|_| unavailable())?;
+        if active.as_deref() != Some(request.attempt.as_str()) {
+            return Err(AuthVaultLifecycleError::RefreshStale);
+        }
+        drop(active);
+        Ok(AuthRefreshAttemptResponse {
+            schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+        })
+    }
+
+    pub(super) fn abandon_owned_refresh(
+        &self,
+        resolved: &ResolvedAuthProfile,
+        request: &AuthRefreshAttemptRequest,
+    ) -> Result<AuthRefreshAttemptResponse, AuthVaultLifecycleError> {
+        self.validate_attempt(resolved, request)?;
+        let storage = self.storage.lock().map_err(|_| unavailable())?;
+        let mut active = self.active_refresh.lock().map_err(|_| unavailable())?;
+        if active.as_deref() != Some(request.attempt.as_str()) {
+            return Err(AuthVaultLifecycleError::RefreshStale);
+        }
+        let intent = storage.refresh_intent().map_err(|_| unavailable())?;
+        if intent.attempt != request.attempt {
+            return Err(AuthVaultLifecycleError::RefreshStale);
+        }
+        storage.finish_refresh(&intent).map_err(|_| unavailable())?;
+        *active = None;
+        drop(active);
+        drop(storage);
+        Ok(AuthRefreshAttemptResponse {
+            schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+        })
+    }
+
+    fn validate_attempt(
+        &self,
+        resolved: &ResolvedAuthProfile,
+        request: &AuthRefreshAttemptRequest,
+    ) -> Result<(), AuthVaultLifecycleError> {
+        request
+            .validate()
+            .map_err(|_| AuthVaultLifecycleError::InvalidCredential)?;
+        validate_refresh_selection(&request.provider_id, &request.profile, resolved)?;
+        self.refresh_lifecycle(resolved).map(|_| ())
     }
 
     pub(super) fn commit_owned_refresh(
@@ -275,27 +333,12 @@ pub fn resolve_refresh_service_request_with_custody<'registry>(
     custody: Option<&dyn AuthCredentialCustody>,
 ) -> bcode_tool::ToolInvocationServiceResolution {
     use bcode_tool::ToolInvocationServiceResolution as Resolution;
-    let begin = request.operation == host_contract::OP_BEGIN_REFRESH.as_str();
     if request.interface_id != host_contract::INTERFACE_ID_STR
-        || !(begin || request.operation == host_contract::OP_COMMIT_REFRESH.as_str())
+        || !is_refresh_operation(&request.operation)
     {
         return Resolution::Unsupported;
     }
-    // The invocation bridge carries JSON: the generated request types', as the JSON bridge
-    // reads them.
-    let operation = if begin {
-        serde_json::from_value::<host_contract::client::BeginRefreshRequest>(request.payload)
-            .ok()
-            .map(|call| call.request)
-            .filter(|value| value.validate().is_ok())
-            .map(RefreshOperation::Begin)
-    } else {
-        serde_json::from_value::<host_contract::client::CommitRefreshRequest>(request.payload)
-            .ok()
-            .map(|call| call.request)
-            .filter(|value| value.validate().is_ok())
-            .map(RefreshOperation::Commit)
-    };
+    let operation = decode_operation(&request.operation, request.payload);
     let Some(operation) = operation else {
         return Resolution::Failed {
             code: "invalid_request".into(),
@@ -304,6 +347,9 @@ pub fn resolve_refresh_service_request_with_custody<'registry>(
     };
     let (provider_id, profile) = match &operation {
         RefreshOperation::Begin(value) => (&value.provider_id, &value.profile),
+        RefreshOperation::Dispatch(value) | RefreshOperation::Abandon(value) => {
+            (&value.provider_id, &value.profile)
+        }
         RefreshOperation::Commit(value) => (&value.provider_id, &value.profile),
     };
     let Some(registered) = registered_provider(provider_id) else {
@@ -345,6 +391,12 @@ pub fn resolve_refresh_service_request_with_custody<'registry>(
             RefreshOperation::Begin(value) => custody
                 .begin_refresh(&resolved, value)
                 .and_then(|value| serde_json::to_value(value).map_err(|_| unavailable())),
+            RefreshOperation::Dispatch(value) => custody
+                .dispatch_refresh(&resolved, value)
+                .and_then(|value| serde_json::to_value(value).map_err(|_| unavailable())),
+            RefreshOperation::Abandon(value) => custody
+                .abandon_refresh(&resolved, value)
+                .and_then(|value| serde_json::to_value(value).map_err(|_| unavailable())),
             RefreshOperation::Commit(value) => custody
                 .commit_refresh(&resolved, value)
                 .and_then(|value| serde_json::to_value(value).map_err(|_| unavailable())),
@@ -356,6 +408,49 @@ pub fn resolve_refresh_service_request_with_custody<'registry>(
         Ok(payload) => Resolution::Responded { payload },
         Err(AuthVaultLifecycleError::RefreshUnsupported) => Resolution::Failed { code: "auth_refresh_unavailable".into(), message: "durable refresh coordination is unavailable".into() },
         Err(AuthVaultLifecycleError::RefreshStale) => Resolution::Failed { code: "auth_refresh_stale".into(), message: "credential snapshot changed; reload before retrying".into() },
-        Err(_) => Resolution::Failed { code: "auth_refresh_blocked".into(), message: "credential refresh could not be admitted or committed; reload or re-enroll the owned profile".into() },
+        Err(AuthVaultLifecycleError::VaultBusy) => Resolution::Failed { code: "auth_refresh_busy".into(), message: "the credential vault is busy with another credential operation; retry".into() },
+        Err(_) => Resolution::Failed { code: "auth_refresh_blocked".into(), message: "an earlier credential refresh of this auth profile is still running or did not finish; retry, and sign in to the profile again if it persists".into() },
+    }
+}
+
+/// Whether `operation` belongs to the refresh protocol.
+pub(super) fn is_refresh_operation(operation: &str) -> bool {
+    [
+        host_contract::OP_BEGIN_REFRESH,
+        host_contract::OP_DISPATCH_REFRESH,
+        host_contract::OP_ABANDON_REFRESH,
+        host_contract::OP_COMMIT_REFRESH,
+    ]
+    .iter()
+    .any(|known| known.as_str() == operation)
+}
+
+/// Read one valid refresh call, as the JSON invocation bridge carries it.
+fn decode_operation(operation: &str, payload: serde_json::Value) -> Option<RefreshOperation> {
+    use host_contract::client;
+    if operation == host_contract::OP_BEGIN_REFRESH.as_str() {
+        serde_json::from_value::<client::BeginRefreshRequest>(payload)
+            .ok()
+            .map(|call| call.request)
+            .filter(|value| value.validate().is_ok())
+            .map(RefreshOperation::Begin)
+    } else if operation == host_contract::OP_DISPATCH_REFRESH.as_str() {
+        serde_json::from_value::<client::DispatchRefreshRequest>(payload)
+            .ok()
+            .map(|call| call.request)
+            .filter(|value| value.validate().is_ok())
+            .map(RefreshOperation::Dispatch)
+    } else if operation == host_contract::OP_ABANDON_REFRESH.as_str() {
+        serde_json::from_value::<client::AbandonRefreshRequest>(payload)
+            .ok()
+            .map(|call| call.request)
+            .filter(|value| value.validate().is_ok())
+            .map(RefreshOperation::Abandon)
+    } else {
+        serde_json::from_value::<client::CommitRefreshRequest>(payload)
+            .ok()
+            .map(|call| call.request)
+            .filter(|value| value.validate().is_ok())
+            .map(RefreshOperation::Commit)
     }
 }

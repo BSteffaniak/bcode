@@ -101,6 +101,9 @@ interface provider-auth {
         profile: string,
         /// Complete pre-exchange snapshot, checked against current custody.
         @secret credentials: map<string, string?>,
+        /// Whether the provider calls `dispatch-refresh` before the refresh credential leaves
+        /// the process. Without it the host assumes that the exchange starts at once.
+        staged: bool?,
     }
 
     /// A host-issued refresh identity. It grants no authority outside the bound profile and
@@ -111,6 +114,26 @@ interface provider-auth {
         schema_version: u16,
         /// Single-use refresh identity; never logged.
         @secret attempt: string,
+    }
+
+    /// Names one admitted attempt whose exchange is about to start or has provably not
+    /// rotated the credential.
+    @strict
+    record auth-refresh-attempt-request {
+        /// Credential-update compatibility version.
+        schema_version: u16,
+        /// Semantic provider identity.
+        provider_id: string,
+        /// Host-owned profile selection.
+        profile: string,
+        /// Identity `begin-refresh` returned.
+        @secret attempt: string,
+    }
+
+    /// Acknowledges a durable change to one attempt.
+    record auth-refresh-attempt-response {
+        /// Credential-update compatibility version.
+        schema_version: u16,
     }
 
     /// Complete replacement of the registered credential record for one admitted attempt.
@@ -138,6 +161,16 @@ interface provider-auth {
 
     /// Begin a serialized remote refresh before any external token exchange.
     command begin-refresh(request: auth-refresh-begin-request) -> auth-refresh-begin-response;
+
+    /// Durably record that the refresh credential is about to leave the process. Until this
+    /// succeeds it must not be sent; afterwards an unfinished attempt is ambiguous.
+    command dispatch-refresh(request: auth-refresh-attempt-request)
+        -> auth-refresh-attempt-response;
+
+    /// End an attempt that provably did not rotate the credential, so a later request may
+    /// refresh again. Never call this for an ambiguous outcome.
+    command abandon-refresh(request: auth-refresh-attempt-request)
+        -> auth-refresh-attempt-response;
 
     /// Durably commit a complete rotation before the new credentials are used or probed.
     command commit-refresh(request: auth-refresh-commit-request)
