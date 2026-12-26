@@ -57,7 +57,8 @@ impl SearchRun {
         Self::resume(request, policy, cursors)
     }
 
-    /// Go on with the open cursors of an earlier run of the same request.
+    /// Go on with the open cursors of an earlier run of the same search. `limit` and `deadline_ms`
+    /// may differ from the earlier run.
     ///
     /// Without cursors this starts a new search.
     #[must_use]

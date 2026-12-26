@@ -402,6 +402,9 @@ pub enum SessionSearchSort {
 }
 
 /// Opaque provider cursor scoped to one provider and query fingerprint.
+///
+/// The fingerprint identifies the search. It does not cover `limit` and `deadline_ms`, which may
+/// change between two steps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchCursor {
     pub provider_id: String,
@@ -1445,8 +1448,9 @@ pub struct SearchOmission {
 
 /// Bounded terminal provider response.
 ///
-/// A provider that stops before the end of its search returns `next_cursor`. The same request with
-/// that cursor goes on where the response stopped.
+/// A provider that stops before the end of its search returns `next_cursor`. A request for the
+/// same search with that cursor goes on where the response stopped. Its `limit` and `deadline_ms`
+/// may differ.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSearchResponse {
     pub provider_id: String,

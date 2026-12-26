@@ -500,7 +500,7 @@ impl SessionSearch for TantivySessionSearchPlugin {
     /// Besides the errors common to every operation, listed on `capabilities`, returns:
     ///
     /// * `invalid_request` for a malformed request, or a cursor that is unreadable or comes from
-    ///   a request that differs in more than the cursor, such as in `limit` or `deadline_ms`,
+    ///   another search. `limit` and `deadline_ms` may differ from those of the earlier request,
     /// * `unsupported_query` when the provider's capabilities do not cover the request,
     /// * `cancelled` when the call is cancelled,
     /// * `invalid_configuration` when the storage root is missing or unacceptable, or the query
