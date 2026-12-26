@@ -122,7 +122,7 @@ pub struct ReleasedFixtureSchemaEventPair {
 /// Expected normalization treatment counts for a fixture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleasedFixtureClassificationCounts {
-    /// Explicit semantic conversions.
+    /// Converted events, including those of schemas 51–60 carried over unchanged.
     pub converted: usize,
     /// Recognized inert current history.
     pub retired_known: usize,
@@ -1289,7 +1289,7 @@ pub fn released_fixture_authoritative_record_coverage(
 pub enum ReleasedRecordTreatment {
     /// Rebuild the row from normalized canonical history.
     RebuildFromCanonical,
-    /// Preserve the row exactly across migration.
+    /// Preserve the row across migration; `events` rows are rewritten in the current event format.
     Preserve,
     /// Replace the row with migration-owned current contract/audit state.
     FinalizeCurrent,

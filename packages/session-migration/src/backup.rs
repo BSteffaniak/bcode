@@ -435,6 +435,9 @@ fn required_file_evidence(
 ///
 /// An existing backup that matches the request and still verifies against the source is reused.
 ///
+/// The caller must keep the session from being written meanwhile: a copy of a changing database can
+/// be inconsistent and still verify.
+///
 /// # Errors
 ///
 /// Returns an error if the clock is invalid, manifest serialization fails, the source cannot be
@@ -457,6 +460,8 @@ pub async fn create_retained_migration_backup(
 pub type BackupSpacePreflight = Arc<dyn Fn(u64, bool, &Path) -> std::io::Result<()> + Send + Sync>;
 
 /// Create or reuse a verified backup, telling the preflight check whether copying is required.
+///
+/// As with [`create_retained_migration_backup`], the session must not be written meanwhile.
 ///
 /// # Errors
 /// Returns backup errors or a capacity-preflight failure without beginning migration.
@@ -605,6 +610,8 @@ fn reusable_backup(
 }
 
 /// Create and hash-verify a retained physical migration backup off the async runtime worker.
+///
+/// As with [`create_retained_migration_backup`], the source must not be written meanwhile.
 ///
 /// # Errors
 ///
