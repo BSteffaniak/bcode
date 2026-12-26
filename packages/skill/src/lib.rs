@@ -31,7 +31,7 @@ pub enum SkillPromptCatalogMode {
     Off,
     /// Render skill IDs/names and locations only.
     NamesOnly,
-    /// Render IDs/names, descriptions, locations, sources, and optionally keywords.
+    /// Render IDs/names, descriptions, locations, and optionally sources and keywords.
     Summary,
 }
 
@@ -44,11 +44,12 @@ pub struct SkillPromptCatalogOptions {
     pub mode: SkillPromptCatalogMode,
     /// Optional maximum bytes returned.
     pub max_bytes: Option<usize>,
-    /// Optional maximum description characters per skill.
+    /// Optional maximum description characters per skill; a truncated description also gets a
+    /// trailing `…`.
     pub max_description_chars: Option<usize>,
-    /// Include source labels.
+    /// Include source labels in [`SkillPromptCatalogMode::Summary`] mode.
     pub include_sources: bool,
-    /// Include activation keywords.
+    /// Include activation keywords in [`SkillPromptCatalogMode::Summary`] mode.
     pub include_keywords: bool,
 }
 
@@ -79,7 +80,8 @@ pub enum SkillRegistryError {
 /// Discovery source root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillSourceRoot {
-    /// Root directory containing skill subdirectories or a direct `SKILL.md`.
+    /// Root directory. If it directly contains `SKILL.md`, `skill.md` or `README.md`, it is one
+    /// skill; otherwise its skill subdirectories and `.md` files are scanned.
     pub path: PathBuf,
     /// Source kind for discovered skills.
     pub kind: SkillSourceKind,
@@ -108,6 +110,9 @@ impl SkillSourceRoot {
 }
 
 /// Resolve repository-relative skill roots against one canonical workspace.
+///
+/// Only relative roots of kind [`SkillSourceKind::Repository`] are joined to `workspace`. All others
+/// are returned unchanged, including relative [`SkillSourceKind::Compatibility`] roots.
 #[must_use]
 pub fn anchor_skill_source_roots(
     roots: &[SkillSourceRoot],
@@ -184,11 +189,12 @@ pub fn skill_source_roots_from_config(config: &bcode_config::BcodeConfig) -> Vec
 /// Registry build options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillRegistryOptions {
-    /// Maximum bytes accepted for a `SKILL.md` file.
+    /// Maximum bytes accepted for a skill file.
     pub max_skill_file_bytes: u64,
     /// Optional maximum skill context bytes returned by default.
     pub max_context_bytes: Option<usize>,
-    /// Whether source scanning follows symlinks.
+    /// Whether a source root that is itself a symlink is scanned. Symlinks inside a root are
+    /// followed regardless.
     pub follow_symlinks: bool,
     /// Disabled skill IDs.
     pub disabled_ids: BTreeSet<SkillId>,
@@ -361,8 +367,8 @@ impl SkillRegistry {
     ///
     /// # Errors
     ///
-    /// Returns an error only for unrecoverable registry failures. Per-skill malformed files and
-    /// unreadable source roots are reported as diagnostics and skipped.
+    /// Currently never returns an error. Unreadable source roots and skill files that cannot be
+    /// read or parsed are reported as diagnostics and skipped.
     pub fn discover(
         roots: &[SkillSourceRoot],
         options: SkillRegistryOptions,
@@ -394,7 +400,7 @@ impl SkillRegistry {
         }
     }
 
-    /// Return one skill summary.
+    /// Return one skill summary, even if the skill is disabled.
     #[must_use]
     pub fn summary(&self, skill_id: &SkillId) -> Option<&SkillSummary> {
         self.entries.get(skill_id).map(|entry| &entry.summary)
@@ -404,7 +410,8 @@ impl SkillRegistry {
     ///
     /// # Errors
     ///
-    /// Returns an error when the skill is unknown, disabled, too large, unreadable, or malformed.
+    /// Returns an error when the skill is unknown, disabled, plugin-provided, too large,
+    /// unreadable, or malformed.
     pub fn describe(&self, skill_id: &SkillId) -> Result<SkillManifest, SkillRegistryError> {
         let entry = self.entry(skill_id)?;
         if entry.path.as_os_str().is_empty() {
@@ -421,11 +428,15 @@ impl SkillRegistry {
         )
     }
 
-    /// Load bounded model context for an active skill.
+    /// Load model context for a skill.
+    ///
+    /// The result is truncated to `max_bytes`, or else to
+    /// [`SkillRegistryOptions::max_context_bytes`]; it is unbounded when both are `None`.
     ///
     /// # Errors
     ///
-    /// Returns an error when the skill is unknown, disabled, unreadable, or malformed.
+    /// Returns an error when the skill is unknown, disabled, plugin-provided, too large,
+    /// unreadable, or malformed.
     pub fn context(
         &self,
         skill_id: &SkillId,
@@ -586,6 +597,10 @@ impl SkillRegistry {
     }
 
     /// Insert a plugin-provided skill summary.
+    ///
+    /// It is ignored, with a diagnostic, if an entry with the same ID has an equal or lower
+    /// precedence value. An inserted skill has no file, so [`Self::describe`] and
+    /// [`Self::context`] fail for it.
     pub fn insert_plugin_skill(&mut self, summary: SkillSummary) {
         self.insert_skill(SkillEntry {
             summary,
@@ -638,11 +653,15 @@ fn skill_fallback_id(skill_path: &Path, skill_file: &Path) -> Option<String> {
     }
 }
 
-/// Parse a `SKILL.md` file.
+/// Parse a skill file.
+///
+/// Without an `id` in the frontmatter, the file stem becomes the ID (`SKILL` for `SKILL.md`), not
+/// the directory name that [`SkillRegistry::discover`] would use.
 ///
 /// # Errors
 ///
-/// Returns an error when the file cannot be read, exceeds size limits, or lacks required metadata.
+/// Returns an error when the file cannot be read as UTF-8, exceeds `max_skill_file_bytes`, has
+/// missing or invalid frontmatter, or yields a blank skill ID.
 pub fn parse_skill_file(
     path: &Path,
     source: &SkillSource,
