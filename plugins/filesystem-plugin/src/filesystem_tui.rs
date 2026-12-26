@@ -664,6 +664,9 @@ pub fn find_rows(
         if payload.get("partial").and_then(Value::as_bool) == Some(true) {
             push_kv(&mut rows, "partial", Some("yes"));
         }
+        if let Some(message) = text(payload, "message") {
+            push_kv(&mut rows, "note", Some(message));
+        }
     }
     rows
 }

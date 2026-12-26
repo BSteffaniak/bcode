@@ -19,6 +19,8 @@ mod confined;
 #[cfg(feature = "native")]
 mod coordination;
 #[cfg(feature = "native")]
+mod path_find;
+#[cfg(feature = "native")]
 pub mod path_search;
 #[cfg(feature = "native")]
 mod replacement;

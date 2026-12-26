@@ -2662,6 +2662,7 @@ dependencies = [
  "bmux_tui_components",
  "devicons",
  "gix-config",
+ "globset",
  "hex",
  "ignore",
  "image",

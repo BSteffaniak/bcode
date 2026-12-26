@@ -1,5 +1,10 @@
 # Native path, link, and atomic replacement semantics.
 [[config]]
 os = "ubuntu"
+# The search tests fail, rather than pass unseen, without the external programs.
+[[config.dependencies]]
+command = "sudo apt-get update && sudo apt-get install -y fd-find ripgrep && sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd"
 [[config]]
 os = "windows"
+[[config.dependencies]]
+command = "choco install -y fd ripgrep"

@@ -560,7 +560,7 @@ hyperchad_renderer_html = { version = "0.6.0", default-features = false }
 hyperchad_template = { version = "0.6.0", default-features = false }
 hyperchad_transformer = { version = "0.6.0", default-features = false }
 hyperchad_transformer_models = { version = "0.6.0", default-features = false }
-ignore = { version = "0.4.33", default-features = false }
+ignore = { version = "0.4.35", default-features = false }
 image = { version = "0.25.10", default-features = false, features = [
     "gif",
     "jpeg",

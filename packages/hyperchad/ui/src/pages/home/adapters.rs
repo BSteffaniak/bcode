@@ -1376,7 +1376,7 @@ pub(super) fn render_filesystem_request(
                     div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::XS)) { (key.replace('_', " ")) ": " (value.to_string()) }
                 }
             }
-            @for key in ["recursive", "ignore_case", "from_end"] {
+            @for key in ["recursive", "ignore_case", "include_ignored", "from_end"] {
                 @if let Some(value) = payload.get(key).and_then(serde_json::Value::as_bool) {
                     div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::XS)) { (key.replace('_', " ")) ": " (value.to_string()) }
                 }

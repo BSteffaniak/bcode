@@ -49,10 +49,12 @@
           ++ (with pkgs; [
             llvmPackages.lld
             cmake
+            fd
             markdownlint-cli
             pkg-config
             openssl
             fish
+            ripgrep
           ])
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
             with pkgs;

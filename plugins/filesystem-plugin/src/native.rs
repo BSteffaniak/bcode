@@ -206,7 +206,11 @@ struct ListRequest {
 #[derive(Debug, Serialize)]
 struct ListEntry {
     path: String,
+    /// `file`, `directory`, `other`, or `broken` for an entry such as a dangling symlink.
     kind: String,
+    /// Why the entry is broken or its directory could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -223,6 +227,9 @@ struct ListResponse {
 struct FindRequest {
     path: PathBuf,
     pattern: String,
+    /// Also search ignored entries and the contents of `.git`.
+    #[serde(default)]
+    include_ignored: bool,
     #[serde(default)]
     max_results: Option<usize>,
     #[serde(default)]
@@ -682,7 +689,7 @@ fn exists_tool_definition() -> ToolDefinition {
 fn list_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "filesystem.list".to_string(),
-        description: "List directory entries".to_string(),
+        description: "List directory entries. An entry that cannot be resolved, such as a dangling symlink, has kind `broken` and an `error`. A recursive listing does not enter symlinked directories.".to_string(),
         input_schema: json!({
             "type": "object",
             "required": ["path"],
@@ -699,13 +706,14 @@ fn list_tool_definition() -> ToolDefinition {
 fn find_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "filesystem.find".to_string(),
-        description: "Find paths by simple glob pattern".to_string(),
+        description: "Find paths by glob pattern. A pattern without a slash matches entry names at any depth (`*.rs`, `.gitignore`); a pattern with a slash matches the whole path relative to `path` (`src/*.rs`, `**/src/*.rs`). `*` stays within one path component and `**` spans them; a trailing slash matches directories only. Matching is case-sensitive. Hidden entries are included. Git-ignored entries, entries that an `.ignore` file names, and the contents of `.git` are left out unless `include_ignored` is set. Symlinked directories are not entered. `partial` and `message` tell what was left out.".to_string(),
         input_schema: json!({
             "type": "object",
             "required": ["path", "pattern"],
             "properties": {
                 "path": { "type": "string" },
                 "pattern": { "type": "string" },
+                "include_ignored": { "type": "boolean", "description": "Also search ignored entries, such as build output, and the contents of .git" },
                 "max_results": { "type": "integer", "minimum": 1 },
                 "timeout_ms": { "type": "integer", "minimum": 1 }
             }
@@ -1841,7 +1849,7 @@ fn tool_find(
         .and_then(|request| {
             let mut progress = ProgressReporter::new(events, tool_call_id.to_string());
             progress.emit(format!("find: searching for {}", request.pattern));
-            find_paths_with_cancellation(&request, cancellation.clone(), Some(&mut progress))
+            path_find::find_paths(&request, cancellation, Some(&mut progress))
                 .map_err(serde_json::Error::io)
         });
     json_tool_response_with_artifact(
@@ -2121,9 +2129,23 @@ impl SearchBudget {
         self.check()
     }
 
-    fn elapsed_timeout_ms(&self) -> u64 {
-        u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX)
+    /// Why the search ended early, if it did.
+    fn interruption(&self, kind: &str) -> Option<String> {
+        self.timed_out.then(|| {
+            if self.cancellation.is_cancelled() {
+                cancelled_message(kind)
+            } else {
+                timeout_message(
+                    kind,
+                    u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
+                )
+            }
+        })
     }
+}
+
+fn cancelled_message(kind: &str) -> String {
+    format!("{kind} was cancelled; results are partial")
 }
 
 fn timeout_message(kind: &str, timeout_ms: u64) -> String {
@@ -2135,170 +2157,132 @@ fn list_directory(
     cancellation: bcode_plugin_sdk::ServiceCancellation,
     mut progress: Option<&mut ProgressReporter>,
 ) -> Result<ListResponse, std::io::Error> {
-    let mut budget = SearchBudget::new(request.timeout_ms, cancellation);
-    let max_entries = request.max_entries.unwrap_or(DEFAULT_LIST_MAX_ENTRIES);
-    let mut entries = Vec::new();
-    collect_entries(
-        &request.path,
-        request.recursive,
-        max_entries,
-        &mut budget,
-        &mut entries,
-        progress.as_deref_mut(),
-    )?;
+    let mut listing = Listing {
+        recursive: request.recursive,
+        max_entries: request.max_entries.unwrap_or(DEFAULT_LIST_MAX_ENTRIES),
+        budget: SearchBudget::new(request.timeout_ms, cancellation),
+        entries: Vec::new(),
+        limit_reached: false,
+        failed: 0,
+        linked_directories: 0,
+    };
+    let directory = std::fs::read_dir(&request.path)?;
+    if listing.budget.check() {
+        listing.collect(directory, progress.as_deref_mut());
+    }
     if let Some(progress) = progress {
         progress.emit(format!(
             "list: visited {} entries; retained {}",
-            budget.visited_entries,
-            entries.len()
+            listing.budget.visited_entries,
+            listing.entries.len()
         ));
     }
-    entries.sort_by(|left, right| left.path.cmp(&right.path));
-    let partial = budget.timed_out || entries.len() >= max_entries;
-    Ok(ListResponse {
-        entries,
-        backend: "rust".to_string(),
-        timed_out: budget.timed_out,
-        partial,
-        visited_entries: budget.visited_entries,
-        message: budget
-            .timed_out
-            .then(|| timeout_message("list", budget.elapsed_timeout_ms())),
-    })
+    Ok(listing.finish())
 }
 
-fn collect_entries(
-    path: &Path,
+/// State of one directory listing. Only a failure to open the listed directory itself is an
+/// error; a failure below it is reported next to the entries that could be read.
+struct Listing {
     recursive: bool,
     max_entries: usize,
-    budget: &mut SearchBudget,
-    entries: &mut Vec<ListEntry>,
-    mut progress: Option<&mut ProgressReporter>,
-) -> Result<(), std::io::Error> {
-    if entries.len() >= max_entries || !budget.check() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(path)? {
-        if entries.len() >= max_entries || !budget.visit() {
-            break;
-        }
-        if let Some(progress) = progress.as_deref_mut() {
-            progress.maybe_visited("list", budget.visited_entries);
-        }
-        let entry = entry?;
-        let entry_path = entry.path();
-        let kind = path_kind(&entry_path)?;
-        entries.push(ListEntry {
-            path: entry_path.display().to_string(),
-            kind,
-        });
-        if recursive && entry_path.is_dir() {
-            collect_entries(
-                &entry_path,
-                recursive,
-                max_entries,
-                budget,
-                entries,
-                progress.as_deref_mut(),
-            )?;
-        }
-    }
-    Ok(())
+    budget: SearchBudget,
+    entries: Vec<ListEntry>,
+    limit_reached: bool,
+    failed: usize,
+    linked_directories: usize,
 }
 
-fn find_paths_with_cancellation(
-    request: &FindRequest,
-    cancellation: bcode_plugin_sdk::ServiceCancellation,
-    progress: Option<&mut ProgressReporter>,
-) -> Result<FindResponse, std::io::Error> {
-    let max_results = request.max_results.unwrap_or(DEFAULT_FIND_MAX_RESULTS);
-    if let Some(response) = find_paths_with_fd(request, max_results)? {
-        return Ok(response);
+impl Listing {
+    /// Add the entries of an open directory. Returns the first error met while reading it.
+    fn collect(
+        &mut self,
+        directory: std::fs::ReadDir,
+        mut progress: Option<&mut ProgressReporter>,
+    ) -> Option<String> {
+        let mut first_error = None;
+        for entry in directory {
+            if self.entries.len() >= self.max_entries {
+                self.limit_reached = true;
+                break;
+            }
+            if !self.budget.visit() {
+                break;
+            }
+            if let Some(progress) = progress.as_deref_mut() {
+                progress.maybe_visited("list", self.budget.visited_entries);
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    if first_error.is_none() {
+                        self.failed = self.failed.saturating_add(1);
+                        first_error = Some(error.to_string());
+                    }
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let (kind, error) = match std::fs::metadata(&path) {
+                Ok(metadata) => (metadata_kind(&metadata), None),
+                Err(error) => ("broken".to_string(), Some(error.to_string())),
+            };
+            let index = self.entries.len();
+            let enter = self.recursive && kind == "directory";
+            self.entries.push(ListEntry {
+                path: path.display().to_string(),
+                kind,
+                error,
+            });
+            if !enter {
+                continue;
+            }
+            // Links are not followed: they may lead back up or out of the listed directory.
+            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                self.linked_directories = self.linked_directories.saturating_add(1);
+                continue;
+            }
+            self.entries[index].error = match std::fs::read_dir(&path) {
+                Ok(directory) => self.collect(directory, progress.as_deref_mut()),
+                Err(error) => {
+                    self.failed = self.failed.saturating_add(1);
+                    Some(error.to_string())
+                }
+            };
+        }
+        first_error
     }
-    if let Some(response) = find_paths_with_find(request, max_results)? {
-        return Ok(response);
-    }
-    find_paths_with_rust(request, max_results, cancellation, progress)
-}
 
-fn find_paths_with_rust(
-    request: &FindRequest,
-    max_results: usize,
-    cancellation: bcode_plugin_sdk::ServiceCancellation,
-    mut progress: Option<&mut ProgressReporter>,
-) -> Result<FindResponse, std::io::Error> {
-    let mut budget = SearchBudget::new(request.timeout_ms, cancellation);
-    let mut paths = Vec::new();
-    collect_find_matches(
-        &request.path,
-        &request.path,
-        &request.pattern,
-        max_results,
-        &mut budget,
-        &mut paths,
-        progress.as_deref_mut(),
-    )?;
-    if let Some(progress) = progress {
-        progress.emit(format!(
-            "find: visited {} entries; matched {}",
-            budget.visited_entries,
-            paths.len()
-        ));
-    }
-    paths.sort();
-    let partial = budget.timed_out || paths.len() >= max_results;
-    Ok(FindResponse {
-        paths,
-        backend: "rust".to_string(),
-        timed_out: budget.timed_out,
-        partial,
-        visited_entries: budget.visited_entries,
-        message: budget
-            .timed_out
-            .then(|| timeout_message("find", budget.elapsed_timeout_ms())),
-    })
-}
-
-fn collect_find_matches(
-    root: &Path,
-    path: &Path,
-    pattern: &str,
-    max_results: usize,
-    budget: &mut SearchBudget,
-    paths: &mut Vec<String>,
-    mut progress: Option<&mut ProgressReporter>,
-) -> Result<(), std::io::Error> {
-    if paths.len() >= max_results || !budget.check() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(path)? {
-        if paths.len() >= max_results || !budget.visit() {
-            break;
+    fn finish(mut self) -> ListResponse {
+        self.entries
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        let mut notes = Vec::from_iter(self.budget.interruption("list"));
+        if self.limit_reached {
+            notes.push(format!(
+                "list stopped after reaching limit {}; results are partial",
+                self.max_entries
+            ));
         }
-        if let Some(progress) = progress.as_deref_mut() {
-            progress.maybe_visited("find", budget.visited_entries);
+        if self.failed > 0 {
+            notes.push(format!(
+                "directories that could not be read completely: {}; results are partial",
+                self.failed
+            ));
         }
-        let entry = entry?;
-        let entry_path = entry.path();
-        let relative = entry_path.strip_prefix(root).unwrap_or(&entry_path);
-        let relative = relative.to_string_lossy();
-        let file_name = entry.file_name().to_string_lossy().into_owned();
-        if simple_glob_matches(pattern, &relative) || simple_glob_matches(pattern, &file_name) {
-            paths.push(entry_path.display().to_string());
+        if self.linked_directories > 0 {
+            notes.push(format!(
+                "symlinked directories that were not entered: {}. List one by passing it as path",
+                self.linked_directories
+            ));
         }
-        if entry_path.is_dir() {
-            collect_find_matches(
-                root,
-                &entry_path,
-                pattern,
-                max_results,
-                budget,
-                paths,
-                progress.as_deref_mut(),
-            )?;
+        ListResponse {
+            entries: self.entries,
+            backend: "rust".to_string(),
+            timed_out: self.budget.timed_out,
+            partial: self.budget.timed_out || self.limit_reached || self.failed > 0,
+            visited_entries: self.budget.visited_entries,
+            message: (!notes.is_empty()).then(|| notes.join("\n")),
         }
     }
-    Ok(())
 }
 
 fn grep_files_with_cancellation(
@@ -2344,9 +2328,7 @@ fn grep_files_with_rust(
         timed_out: budget.timed_out,
         partial,
         visited_entries: budget.visited_entries,
-        message: budget
-            .timed_out
-            .then(|| timeout_message("grep", budget.elapsed_timeout_ms())),
+        message: budget.interruption("grep"),
     })
 }
 
@@ -2424,11 +2406,13 @@ fn collect_grep_matches(
     Ok(())
 }
 
-struct ExternalCommandOutput {
-    stdout: String,
-    stderr: String,
+/// The end of an external command and what its output was read into.
+struct ExternalCommandOutput<Stdout = String, Stderr = String> {
+    stdout: Stdout,
+    stderr: Stderr,
     exit_code: Option<i32>,
     timed_out: bool,
+    cancelled: bool,
 }
 
 fn grep_files_with_rg(
@@ -2516,79 +2500,6 @@ fn parse_rg_json_matches(output: &str, max_matches: usize) -> Vec<GrepMatch> {
     matches
 }
 
-fn find_paths_with_fd(
-    request: &FindRequest,
-    max_results: usize,
-) -> Result<Option<FindResponse>, std::io::Error> {
-    if !command_exists("fd") {
-        return Ok(None);
-    }
-    let mut command = Command::new("fd");
-    configure_command_for_timeout(&mut command);
-    command
-        .arg("--color")
-        .arg("never")
-        .arg("--glob")
-        .arg("--max-results")
-        .arg(max_results.to_string())
-        .arg(&request.pattern)
-        .arg(&request.path);
-    let output = run_external_command(command, request.timeout_ms)?;
-    let paths = output
-        .stdout
-        .lines()
-        .take(max_results)
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    let partial = output.timed_out || paths.len() >= max_results;
-    Ok(Some(FindResponse {
-        paths,
-        backend: "fd".to_string(),
-        timed_out: output.timed_out,
-        partial,
-        visited_entries: 0,
-        message: external_message("find", &output, partial, max_results, request.timeout_ms),
-    }))
-}
-
-fn find_paths_with_find(
-    request: &FindRequest,
-    max_results: usize,
-) -> Result<Option<FindResponse>, std::io::Error> {
-    if !command_exists("find") {
-        return Ok(None);
-    }
-    let mut command = Command::new("find");
-    configure_command_for_timeout(&mut command);
-    command
-        .arg(&request.path)
-        .arg("(")
-        .arg("-name")
-        .arg(&request.pattern)
-        .arg("-o")
-        .arg("-path")
-        .arg(&request.pattern)
-        .arg(")")
-        .arg("-print");
-    let output = run_external_command(command, request.timeout_ms)?;
-    let mut paths = output
-        .stdout
-        .lines()
-        .take(max_results)
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    paths.sort();
-    let partial = output.timed_out || paths.len() >= max_results;
-    Ok(Some(FindResponse {
-        paths,
-        backend: "find".to_string(),
-        timed_out: output.timed_out,
-        partial,
-        visited_entries: 0,
-        message: external_message("find", &output, partial, max_results, request.timeout_ms),
-    }))
-}
-
 fn external_message(
     kind: &str,
     output: &ExternalCommandOutput,
@@ -2607,7 +2518,7 @@ fn external_message(
             "{kind} stopped after reaching limit {max_results}; results are partial"
         ));
     }
-    if !output.stderr.trim().is_empty() && !matches!(output.exit_code, Some(0 | 1)) {
+    if !output.stderr.trim().is_empty() {
         return Some(output.stderr.trim().to_string());
     }
     None
@@ -2623,9 +2534,31 @@ fn command_exists(command: &str) -> bool {
 }
 
 fn run_external_command(
-    mut command: Command,
+    command: Command,
     timeout_ms: Option<u64>,
 ) -> Result<ExternalCommandOutput, std::io::Error> {
+    run_external_command_with(
+        command,
+        timeout_ms,
+        &bcode_plugin_sdk::ServiceCancellation::default(),
+        |stdout| read_limited(stdout, MAX_EXTERNAL_OUTPUT_BYTES),
+        |stderr| read_limited(stderr, MAX_EXTERNAL_OUTPUT_BYTES),
+    )
+}
+
+/// Run a command until it exits, its timeout passes, or the call is cancelled, while the two
+/// readers consume its output on their own threads.
+fn run_external_command_with<Stdout, Stderr>(
+    mut command: Command,
+    timeout_ms: Option<u64>,
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    read_stdout: impl FnOnce(std::process::ChildStdout) -> std::io::Result<Stdout> + Send + 'static,
+    read_stderr: impl FnOnce(std::process::ChildStderr) -> std::io::Result<Stderr> + Send + 'static,
+) -> std::io::Result<ExternalCommandOutput<Stdout, Stderr>>
+where
+    Stdout: Send + 'static,
+    Stderr: Send + 'static,
+{
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn()?;
     let stdout = child
@@ -2636,12 +2569,19 @@ fn run_external_command(
         .stderr
         .take()
         .ok_or_else(|| std::io::Error::other("failed to capture stderr"))?;
-    let stdout_reader = std::thread::spawn(move || read_limited(stdout, MAX_EXTERNAL_OUTPUT_BYTES));
-    let stderr_reader = std::thread::spawn(move || read_limited(stderr, MAX_EXTERNAL_OUTPUT_BYTES));
+    let stdout_reader = std::thread::spawn(move || read_stdout(stdout));
+    let stderr_reader = std::thread::spawn(move || read_stderr(stderr));
     let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_SEARCH_TIMEOUT_MS));
     let started = Instant::now();
     let mut timed_out = false;
+    let mut cancelled = false;
+    // Short commands are common, so look often at first.
+    let mut pause = Duration::from_millis(1);
     let status = loop {
+        if cancellation.is_cancelled() {
+            cancelled = true;
+            break terminate_child_after_timeout(&mut child)?;
+        }
         if let Some(status) = child.try_wait()? {
             break status;
         }
@@ -2649,13 +2589,15 @@ fn run_external_command(
             timed_out = true;
             break terminate_child_after_timeout(&mut child)?;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(10));
     };
     Ok(ExternalCommandOutput {
         stdout: join_reader(stdout_reader)?,
         stderr: join_reader(stderr_reader)?,
         exit_code: status.code(),
         timed_out,
+        cancelled,
     })
 }
 
@@ -2755,9 +2697,9 @@ where
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn join_reader(
-    handle: std::thread::JoinHandle<Result<String, std::io::Error>>,
-) -> Result<String, std::io::Error> {
+fn join_reader<T>(
+    handle: std::thread::JoinHandle<Result<T, std::io::Error>>,
+) -> Result<T, std::io::Error> {
     handle
         .join()
         .map_err(|_| std::io::Error::other("output reader thread panicked"))?
@@ -2787,17 +2729,6 @@ fn stat_path(request: &StatRequest) -> Result<StatResponse, std::io::Error> {
         }),
         Err(error) => Err(error),
     }
-}
-
-fn path_kind(path: &Path) -> Result<String, std::io::Error> {
-    let metadata = std::fs::metadata(path)?;
-    Ok(if metadata.is_dir() {
-        "directory".to_string()
-    } else if metadata.is_file() {
-        "file".to_string()
-    } else {
-        "other".to_string()
-    })
 }
 
 fn path_matches_optional_glob(path: &Path, glob: Option<&str>) -> bool {
@@ -4127,33 +4058,6 @@ mod tests {
     }
 
     #[test]
-    fn rust_find_uses_default_result_limit() {
-        let root = temp_dir("find-limit");
-        for index in 0..3 {
-            std::fs::write(root.join(format!("file-{index}.txt")), "x").expect("write file");
-        }
-
-        let response = find_paths_with_rust(
-            &FindRequest {
-                path: root.clone(),
-                pattern: "*.txt".to_string(),
-                max_results: Some(1),
-                timeout_ms: Some(30_000),
-            },
-            1,
-            bcode_plugin_sdk::ServiceCancellation::default(),
-            None,
-        )
-        .expect("find response");
-
-        assert_eq!(response.backend, "rust");
-        assert_eq!(response.paths.len(), 1);
-        assert!(response.partial);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn read_text_supports_offset_and_limit() {
         let root = temp_dir("read-offset-limit");
         let file = root.join("file.txt");
@@ -4326,6 +4230,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn list(path: &Path, recursive: bool, max_entries: Option<usize>) -> ListResponse {
+        list_directory(
+            &ListRequest {
+                path: path.to_path_buf(),
+                recursive,
+                max_entries,
+                timeout_ms: None,
+            },
+            bcode_plugin_sdk::ServiceCancellation::default(),
+            None,
+        )
+        .expect("list")
+    }
+
+    #[test]
+    fn list_reports_only_a_limit_that_left_something_out() {
+        let root = temp_dir("list-limit");
+        std::fs::create_dir(root.join("a")).expect("directory");
+        std::fs::write(root.join("a/b"), "").expect("file");
+        let exact = list(&root, true, Some(2));
+        assert!(!exact.partial);
+        assert_eq!(exact.message, None);
+        let limited = list(&root, true, Some(1));
+        assert_eq!(limited.entries.len(), 1);
+        assert!(limited.partial);
+        assert!(limited.message.expect("message").contains("limit 1"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_keeps_working_around_broken_entries() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let root = temp_dir("list-broken");
+        let closed = root.join("closed");
+        std::fs::create_dir(&closed).expect("directory");
+        std::fs::write(root.join("file"), "").expect("file");
+        symlink("missing", root.join("dangling")).expect("link");
+        symlink("loop", root.join("loop")).expect("link");
+        symlink(".", root.join("self")).expect("link");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode))
+                .expect("set mode");
+        };
+        set_mode(0o000);
+        let flat = list(&root, false, None);
+        let recursive = list(&root, true, None);
+        set_mode(0o755);
+        for response in [&flat, &recursive] {
+            let kinds = response
+                .entries
+                .iter()
+                .map(|entry| entry.kind.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                kinds,
+                ["directory", "broken", "file", "broken", "directory"]
+            );
+            assert!(response.entries[1].error.is_some());
+        }
+        assert!(!flat.partial);
+        assert!(recursive.partial);
+        assert!(recursive.entries[0].error.is_some());
+        let message = recursive.message.expect("message");
+        assert!(message.contains("could not be read completely: 1"));
+        assert!(message.contains("not entered: 1"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn grep_accepts_a_pattern_that_starts_with_a_minus() {
         let root = temp_dir("grep-minus");
@@ -4338,10 +4311,10 @@ mod tests {
             max_matches: Some(10),
             timeout_ms: None,
         };
-        // Absent where ripgrep is not installed.
-        if let Some(response) = grep_files_with_rg(&request, 10).expect("grep") {
-            assert_eq!(response.matches.len(), 1, "{:?}", response.message);
-        }
+        let response = grep_files_with_rg(&request, 10)
+            .expect("grep")
+            .expect("`rg` is not usable, so this backend is untested; install ripgrep");
+        assert_eq!(response.matches.len(), 1, "{:?}", response.message);
         let _ = std::fs::remove_dir_all(root);
     }
 
