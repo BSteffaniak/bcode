@@ -182,6 +182,8 @@ pub const ARTIFACT_ID: &str = env!("BCODE_ARTIFACT_ID");
 static CURRENT_ARTIFACT_ID: std::sync::OnceLock<ArtifactId> = std::sync::OnceLock::new();
 
 /// Exact produced-artifact identity used for daemon routing.
+///
+/// Deserialization does not apply the checks of [`Self::parse`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ArtifactId(String);
@@ -413,9 +415,10 @@ impl Envelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct XrayOriginGrantRequest {
-    /// Exact HTTP(S) Origin, never a wildcard or URL path.
+    /// Exact loopback `http` Origin as the browser sends it, at most 256 bytes; no wildcard,
+    /// URL path, trailing slash or default port.
     pub origin: String,
-    /// Bounded lifetime measured from authorized endpoint creation.
+    /// Nonzero lifetime from endpoint creation, after which the whole endpoint closes.
     pub lifetime_seconds: u64,
 }
 
@@ -740,6 +743,7 @@ pub enum Request {
         scope: bcode_session_models::SessionDiscoveryScope,
         query: bcode_session_models::SessionCatalogQuery,
         cursor: Option<bcode_session_models::SessionCatalogCursor>,
+        /// From 1 through 256.
         limit: usize,
     },
     RenameSession {
@@ -771,6 +775,8 @@ pub enum Request {
     },
     AttachSessionRecent {
         session_id: SessionId,
+        /// Recent transcript items, not events, to return history for; only the latest
+        /// 2,048 events are searched.
         limit: usize,
     },
     SendUserMessage {
@@ -924,10 +930,13 @@ pub enum Request {
     /// Probe a bounded set of models through the active provider configuration.
     /// Explicit consent is required before consuming provider quota.
     CheckModels {
+        /// From 1 through 128 ASCII letters, digits, `_` or `-`.
         check_id: String,
         session_id: Option<SessionId>,
         provider_plugin_id: Option<String>,
+        /// From 1 through 16 models.
         model_ids: Vec<String>,
+        /// From 1 through 60.
         timeout_seconds: u64,
         allow_provider_requests: bool,
     },
@@ -1070,6 +1079,7 @@ pub enum Request {
     WorktreeCreateWait {
         operation_id: String,
         after_revision: u64,
+        /// The daemon caps the wait at 30 seconds.
         timeout_ms: u64,
     },
     RemoveWorktree(WorktreeRemoveRequest),
@@ -1130,6 +1140,7 @@ pub enum Request {
     RuntimeWorkObservations {
         session_id: SessionId,
         after: Option<WorkId>,
+        /// Clamped to 1 through 128.
         limit: usize,
     },
     ListRuntimeWork {
@@ -1137,6 +1148,8 @@ pub enum Request {
     },
     RuntimeWorkHistory {
         session_id: SessionId,
+        /// Latest events to return, clamped to 1 through
+        /// [`bcode_session_models::MAX_SESSION_HISTORY_READ_EVENTS`].
         limit: usize,
     },
     SubscribeRuntimeWork {
@@ -1249,6 +1262,7 @@ pub enum Request {
         reference_key: String,
         #[serde(default)]
         offset: u64,
+        /// From 1 through [`bcode_session_models::MAX_SESSION_ARTIFACT_RANGE_BYTES`].
         length: u32,
     },
     /// Deliver opaque schema-versioned input to an active invocation.
@@ -1378,6 +1392,7 @@ pub enum Request {
     SessionSearchBackfillWait {
         operation_id: String,
         after_revision: u64,
+        /// From 1 through 30,000; the daemon rejects other values.
         timeout_ms: u64,
     },
     /// Request cancellation of an addressable historical backfill operation.
@@ -3317,6 +3332,8 @@ fn encode_envelope_frame(envelope: &Envelope) -> Result<Vec<u8>, CodecError> {
 ///
 /// If the sender fragmented a large logical envelope into continuation frames,
 /// this function reassembles those frames before returning.
+///
+/// Not cancellation safe: dropping the future can lose a partly read envelope.
 ///
 /// # Errors
 ///
