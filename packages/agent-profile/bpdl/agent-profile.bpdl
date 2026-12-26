@@ -297,6 +297,20 @@ interface agent-profile {
         @default would_ask: bool,
     }
 
+    /// Asks which paths found by an authorized read call it may read.
+    record select-readable-paths-request {
+        /// The call as it was authorized, with the paths it named.
+        call: evaluate-tool-call-request,
+        /// Absolute paths the call found.
+        paths: list<string>,
+    }
+
+    /// The answers for one batch of paths.
+    record select-readable-paths-response {
+        /// Whether the call may read each path, in the order asked.
+        readable: list<bool>,
+    }
+
     /// Asks for a read-only declarative command-policy preview; never executes or grants
     /// permission.
     record preview-command-request {
@@ -441,6 +455,12 @@ interface agent-profile {
 
     /// Evaluate a tool call against an agent profile.
     command evaluate-tool-call(request: evaluate-tool-call-request) -> evaluate-tool-call-response;
+
+    /// Select the paths a read call may read of those it found. A path that is denied is not
+    /// readable, nor is one that asks, unless the call was authorized under the same rule for
+    /// a directory above it.
+    command select-readable-paths(request: select-readable-paths-request)
+        -> select-readable-paths-response;
 
     /// Read-only declarative command-policy preview.
     command preview-command(request: preview-command-request) -> preview-command-response;

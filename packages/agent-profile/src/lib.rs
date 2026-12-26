@@ -40,7 +40,8 @@ pub use bpdl::agent_profile::{
     AgentListRequest, AgentPolicyProfileIdentity, PolicyStatusResponse, PreviewCommandMatch,
     PreviewCommandRequest, PreviewCommandResponse, PreviewCommandSubject, PreviewCommandWord,
     PreviewToolApprovalsRequest, PreviewToolApprovalsResponse,
-    ResolveAgentPolicyProfileIdentityRequest, ShellPolicySubjectKind, ToolApprovalLikelihood,
+    ResolveAgentPolicyProfileIdentityRequest, SelectReadablePathsRequest,
+    SelectReadablePathsResponse, ShellPolicySubjectKind, ToolApprovalLikelihood,
     ToolApprovalPreview,
 };
 

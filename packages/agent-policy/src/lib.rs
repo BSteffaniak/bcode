@@ -676,6 +676,79 @@ fn evaluate_filesystem_path(
     result
 }
 
+/// What makes a policy ask before a path is read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum AskCause<'a> {
+    ExternalDirectory,
+    Rule(&'a str),
+}
+
+/// Select the paths that an authorized read call may read of those it found.
+///
+/// `request` is the call as it was authorized: its read operation holds the paths it named.
+/// The answers have the order of `paths`.
+///
+/// * A denied path is not readable, nor is any path when the tool is disabled.
+/// * A path that asks is not readable, unless the call named a directory above it for which the
+///   same rule asked. The call runs only because that question was answered with yes.
+/// * A path is judged both as written and with `.` and `..` folded, so `/a/./b` is no way
+///   around a rule for `/a/b`.
+#[must_use]
+pub fn readable_paths(
+    config: &AgentConfig,
+    request: &EvaluateToolCallRequest,
+    cwd: &Path,
+    paths: &[String],
+) -> Vec<bool> {
+    if tool_enabled(config, request) == Some(false) {
+        return vec![false; paths.len()];
+    }
+    let rules = compile_path_rules(&config.permission.read);
+    // The reasons to ask before a path is read, or `None` when it is denied.
+    let asks = |path: &str, folded: &Path| {
+        let mut causes = BTreeSet::new();
+        if config.permission.external_directory != Action::Allow && is_external_path(path, cwd) {
+            if config.permission.external_directory == Action::Deny {
+                return None;
+            }
+            causes.insert(AskCause::ExternalDirectory);
+        }
+        for path in [path, &folded.to_string_lossy()] {
+            if let Some(rule) = matching_path_rule(&rules, path) {
+                match rule.action {
+                    Action::Allow => {}
+                    Action::Ask => {
+                        causes.insert(AskCause::Rule(&rule.pattern));
+                    }
+                    Action::Deny => return None,
+                }
+            }
+        }
+        Some(causes)
+    };
+    let named = candidate_paths(request)
+        .iter()
+        .map(|path| {
+            let folded = absolutize(cwd, Path::new(path));
+            let causes = asks(path, &folded).unwrap_or_default();
+            (folded, causes)
+        })
+        .collect::<Vec<_>>();
+    paths
+        .iter()
+        .map(|path| {
+            let folded = absolutize(cwd, Path::new(path));
+            asks(path, &folded).is_some_and(|causes| {
+                causes.iter().all(|cause| {
+                    named.iter().any(|(above, answered)| {
+                        folded.starts_with(above) && answered.contains(cause)
+                    })
+                })
+            })
+        })
+        .collect()
+}
+
 const fn decision_priority(decision: AgentDecision) -> u8 {
     match decision {
         AgentDecision::Allow => 0,
@@ -1582,6 +1655,143 @@ pub fn path_rule_specificity(pattern: &str) -> usize {
 mod tests {
     use super::*;
     use bcode_agent_profile::{EvaluateToolCallRequest, ToolPolicyOperation};
+
+    fn readable(
+        read: &[(&str, Action)],
+        external_directory: Action,
+        named: &str,
+        paths: &[&str],
+    ) -> Vec<bool> {
+        let config = AgentConfig {
+            permission: PermissionConfig {
+                read: read
+                    .iter()
+                    .map(|(pattern, action)| ((*pattern).to_owned(), *action))
+                    .collect(),
+                external_directory,
+                ..PermissionConfig::default()
+            },
+            ..AgentConfig::default()
+        };
+        let request = EvaluateToolCallRequest {
+            client_profile: None,
+            claimed: false,
+            session_id: bcode_session_models::SessionId::new(),
+            agent_id: "build".to_owned(),
+            tool_name: "example.search".to_owned(),
+            operation: ToolPolicyOperation::Read {
+                paths: vec![named.to_owned()],
+            },
+            aliases: Vec::new(),
+            requires_permission: false,
+            policy_profile: None,
+            cwd: None,
+            effective_config_toml: None,
+        };
+        let paths = paths
+            .iter()
+            .map(|path| (*path).to_owned())
+            .collect::<Vec<_>>();
+        readable_paths(&config, &request, Path::new("/work"), &paths)
+    }
+
+    #[test]
+    fn a_found_path_is_readable_only_when_its_own_rule_allows_it() {
+        let rules = [
+            ("**", Action::Allow),
+            ("**/.env", Action::Deny),
+            ("**/*.key", Action::Ask),
+            ("/work/secret/**", Action::Deny),
+            ("/work/secret/public.txt", Action::Allow),
+        ];
+        assert_eq!(
+            readable(
+                &rules,
+                Action::Deny,
+                "/work",
+                &[
+                    "/work/a.rs",
+                    "/work/.env",
+                    "/work/a.key",
+                    "/work/secret/a",
+                    "/work/secret/public.txt",
+                    "/other/a.rs",
+                ],
+            ),
+            [true, false, false, false, true, false]
+        );
+        // Another spelling of a path is no way around its rule.
+        assert_eq!(
+            readable(
+                &rules,
+                Action::Deny,
+                "/work/.",
+                &["/work/./secret/a", "/work/src/../secret/a", "/work/./a.rs"],
+            ),
+            [false, false, true]
+        );
+        // The directory itself is not what `secret/**` matches, its files are.
+        assert_eq!(
+            readable(&rules, Action::Deny, "/work/secret", &["/work/secret/a"]),
+            [false]
+        );
+    }
+
+    #[test]
+    fn an_answered_question_covers_what_is_below_the_named_directory() {
+        let rules = [
+            ("**", Action::Ask),
+            ("**/*.key", Action::Ask),
+            ("**/.env", Action::Deny),
+        ];
+        let paths = [
+            "/work/src/a.rs",
+            "/work/src/a.key",
+            "/work/src/.env",
+            "/work/b.rs",
+        ];
+        // The call ran, so `**` was answered with yes for `src`. `*.key` is another question.
+        assert_eq!(
+            readable(&rules, Action::Allow, "/work/src", &paths),
+            [true, false, false, false]
+        );
+        // The same holds for a directory outside the workspace.
+        assert_eq!(
+            readable(
+                &[("**/*.key", Action::Ask)],
+                Action::Ask,
+                "/other/src",
+                &["/other/src/a.rs", "/other/src/a.key", "/other/b.rs"],
+            ),
+            [true, false, false]
+        );
+    }
+
+    #[test]
+    fn a_disabled_tool_reads_nothing() {
+        let config = AgentConfig {
+            tools: BTreeMap::from([("example.search".to_owned(), false)]),
+            ..AgentConfig::default()
+        };
+        let request = EvaluateToolCallRequest {
+            client_profile: None,
+            claimed: false,
+            session_id: bcode_session_models::SessionId::new(),
+            agent_id: "build".to_owned(),
+            tool_name: "example.search".to_owned(),
+            operation: ToolPolicyOperation::Read { paths: Vec::new() },
+            aliases: Vec::new(),
+            requires_permission: false,
+            policy_profile: None,
+            cwd: None,
+            effective_config_toml: None,
+        };
+        let paths = ["/work/a".to_owned()];
+        assert_eq!(
+            readable_paths(&config, &request, Path::new("/work"), &paths),
+            [false]
+        );
+    }
 
     fn ordered_config(layers: Vec<CommandPolicyLayer>) -> AgentConfig {
         AgentConfig {

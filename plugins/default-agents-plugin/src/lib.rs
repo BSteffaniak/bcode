@@ -13,7 +13,8 @@ use bcode_agent_profile::contract;
 use bcode_agent_profile::{
     AgentContextRequest, AgentContextResponse, AgentDecision, AgentInfo, AgentList,
     AgentListRequest, EvaluateToolCallRequest, EvaluateToolCallResponse, PolicyStatusResponse,
-    ResolveAgentPolicyProfileIdentityRequest,
+    ResolveAgentPolicyProfileIdentityRequest, SelectReadablePathsRequest,
+    SelectReadablePathsResponse,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::Deserialize;
@@ -175,6 +176,17 @@ impl contract::v1::AgentProfile for DefaultAgentsPlugin {
         request: contract::EvaluateToolCallRequest,
     ) -> impl Future<Output = author::Result<contract::EvaluateToolCallResponse>> + Send {
         std::future::ready(Ok(evaluate_tool(&request.into()).into()))
+    }
+
+    fn select_readable_paths(
+        &self,
+        _cx: &Call,
+        request: SelectReadablePathsRequest,
+    ) -> impl Future<Output = author::Result<SelectReadablePathsResponse>> + Send {
+        std::future::ready(
+            select_readable_paths(request)
+                .map_err(|message| author::Error::service("policy_unavailable", message)),
+        )
     }
 
     fn preview_command(
@@ -428,18 +440,39 @@ fn apply_tool_selection_for_evaluation(
     }
 }
 
-fn evaluate_tool(request: &EvaluateToolCallRequest) -> EvaluateToolCallResponse {
+/// The policy that judges one tool call.
+struct CallPolicy {
+    agent: AgentConfig,
+    cwd: PathBuf,
+    /// Whether the profile the call is pinned to is still the current one.
+    pinned_profile_is_current: bool,
+}
+
+/// Why no policy can judge a call, and whether its agent never asks.
+struct Unjudged {
+    problem: String,
+    never_asks: bool,
+}
+
+fn never_asks(agent: &AgentConfig) -> bool {
+    agent.permission.refuse_instead_of_asking == Some(true)
+}
+
+fn call_policy(request: &EvaluateToolCallRequest) -> Result<CallPolicy, Unjudged> {
     let (config, tools_config) = policy_and_tools_from_effective_toml(
         request.effective_config_toml.as_deref().map(String::as_str),
     )
     .unwrap_or_else(|| (load_config().0, load_tools_config()));
     let mut agent = agent_config(&config, &request.agent_id);
-    let never_asks = agent.permission.refuse_instead_of_asking == Some(true);
+    let unjudged = |problem: String, agent: &AgentConfig| Unjudged {
+        problem,
+        never_asks: never_asks(agent),
+    };
     let Some(cwd) = request.cwd.as_deref().map(PathBuf::from) else {
-        return unevaluated(
-            "tool policy requires an explicit session working directory",
-            never_asks,
-        );
+        return Err(unjudged(
+            "tool policy requires an explicit session working directory".to_owned(),
+            &agent,
+        ));
     };
     apply_tool_selection_for_evaluation(&mut agent, &tools_config, &request.tool_name);
     if let Some(profile) = &request.client_profile {
@@ -457,30 +490,56 @@ fn evaluate_tool(request: &EvaluateToolCallRequest) -> EvaluateToolCallResponse 
             std::slice::from_ref(&request.tool_name),
         );
     }
-    if let Some(pinned) = &request.policy_profile {
-        let current = match policy_profile_identity(
-            &request.agent_id,
-            request.effective_config_toml.as_deref().map(String::as_str),
-        ) {
-            Ok(current) => current,
-            Err(error) => return unevaluated(&error, never_asks),
-        };
-        if current != *pinned {
-            return EvaluateToolCallResponse {
-                decision: AgentDecision::Deny,
-                reason: Some(
-                    "the pinned authorization profile is no longer available exactly".to_string(),
-                ),
-                shell: None,
-                uncertain: false,
-                resources: Vec::new(),
-                remember_options: Vec::new(),
-                never_asks,
-                would_ask: false,
-            };
+    let pinned_profile_is_current = match &request.policy_profile {
+        Some(pinned) => {
+            let current = policy_profile_identity(
+                &request.agent_id,
+                request.effective_config_toml.as_deref().map(String::as_str),
+            );
+            current.map_err(|error| unjudged(error, &agent))? == *pinned
         }
+        None => true,
+    };
+    Ok(CallPolicy {
+        agent,
+        cwd,
+        pinned_profile_is_current,
+    })
+}
+
+fn evaluate_tool(request: &EvaluateToolCallRequest) -> EvaluateToolCallResponse {
+    let policy = match call_policy(request) {
+        Ok(policy) => policy,
+        Err(unjudged) => return unevaluated(&unjudged.problem, unjudged.never_asks),
+    };
+    if !policy.pinned_profile_is_current {
+        return EvaluateToolCallResponse {
+            decision: AgentDecision::Deny,
+            reason: Some(
+                "the pinned authorization profile is no longer available exactly".to_string(),
+            ),
+            shell: None,
+            uncertain: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
+            never_asks: never_asks(&policy.agent),
+            would_ask: false,
+        };
     }
-    evaluate_profile_tool_call(&agent, request, &cwd)
+    evaluate_profile_tool_call(&policy.agent, request, &policy.cwd)
+}
+
+fn select_readable_paths(
+    request: SelectReadablePathsRequest,
+) -> Result<SelectReadablePathsResponse, String> {
+    let call = request.call.into();
+    let policy = call_policy(&call).map_err(|unjudged| unjudged.problem)?;
+    let readable = if policy.pinned_profile_is_current {
+        bcode_agent_policy::readable_paths(&policy.agent, &call, &policy.cwd, &request.paths)
+    } else {
+        vec![false; request.paths.len()]
+    };
+    Ok(SelectReadablePathsResponse { readable })
 }
 
 /// Bundled tools whose calls this policy decides by a rule category, and the category.

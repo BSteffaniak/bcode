@@ -4617,6 +4617,16 @@ struct SdkToolInvoker {
     session_id: SessionId,
     #[cfg(feature = "embedded-plugins")]
     plugins: Option<bcode_plugin::PluginRuntimeHost>,
+    #[cfg(feature = "embedded-plugins")]
+    read_policy: Option<ReadPolicy>,
+}
+
+/// The policy that judged a plugin tool's call, for the paths the call finds.
+#[cfg(feature = "embedded-plugins")]
+#[derive(Clone)]
+struct ReadPolicy {
+    policy: Arc<dyn PermissionPolicy>,
+    context: RuntimePermissionContext,
 }
 
 impl fmt::Debug for SdkToolInvoker {
@@ -4735,6 +4745,20 @@ impl ToolInvoker for SdkToolInvoker {
                     #[cfg(feature = "embedded-plugins")]
                     {
                         let preparation_descriptor = invocation.preparation.descriptor.clone();
+                        let reads = self.read_policy.clone().map(|policy| {
+                            let call = ToolCall {
+                                id: descriptor.invocation_id.clone(),
+                                name: descriptor.tool_name.clone(),
+                                arguments: descriptor.arguments.clone(),
+                            };
+                            let request = RuntimePermissionRequest {
+                                context: policy.context,
+                                call,
+                                tool: tool.clone(),
+                                facts: invocation.preparation.authorization.clone(),
+                            };
+                            (policy.policy, request)
+                        });
                         execute_plugin_tool(
                             self.plugins.as_ref(),
                             plugin_id,
@@ -4742,6 +4766,7 @@ impl ToolInvoker for SdkToolInvoker {
                             preparation_descriptor,
                             scope,
                             self.session_id,
+                            reads,
                         )
                         .await
                     }
@@ -4805,6 +4830,7 @@ async fn execute_plugin_tool(
     preparation_descriptor: serde_json::Value,
     scope: &InvocationScope,
     session_id: SessionId,
+    reads: Option<JudgedCall>,
 ) -> std::result::Result<ToolInvocationResponse, RuntimeError> {
     let plugins = plugins.ok_or_else(|| RuntimeError::ToolExecution {
         tool_name: descriptor.tool_name.clone(),
@@ -4830,7 +4856,7 @@ async fn execute_plugin_tool(
         tool_name: descriptor.tool_name.clone(),
         message: "embedded plugin bridge requires a native Tokio runtime; no compatible execution host is configured".to_owned(),
     })?;
-    let bridge = scope_bridge(scope, runtime);
+    let bridge = scope_bridge(scope, runtime, reads);
     let mut invocation = plugins
         .invoke_service_with_events_and_bridge_scoped(
             plugin_id,
@@ -4907,17 +4933,42 @@ impl bcode_agent_runtime::InvocationCancellation for PluginInvocationCancellatio
     }
 }
 
+/// A running call and the policy that judged it.
+#[cfg(feature = "embedded-plugins")]
+type JudgedCall = (Arc<dyn PermissionPolicy>, RuntimePermissionRequest);
+
+/// Answer `request` when it asks which of the paths that the call found it may read, by the
+/// policy that judged the call.
+#[cfg(feature = "embedded-plugins")]
+async fn admit_reads(
+    (policy, call): &JudgedCall,
+    request: &bcode_tool::ToolInvocationServiceRequest,
+) -> Option<bcode_tool::ToolInvocationServiceResolution> {
+    if request.invocation_id != call.call.id || request.route_id.is_some() {
+        return None;
+    }
+    let paths = bcode_tool::read_admission_paths(request)?;
+    let readable = policy.readable_paths(call, &paths).await.ok().flatten();
+    Some(bcode_tool::read_admission_resolution(paths.len(), readable))
+}
+
 /// The nested services and the host services of one plugin invocation within `scope`.
 #[cfg(feature = "embedded-plugins")]
 fn scope_bridge(
     scope: &InvocationScope,
     runtime: tokio::runtime::Handle,
+    reads: Option<JudgedCall>,
 ) -> bcode_plugin::PluginInvocationBridge {
     let host = plugin_invocation_host::ScopeHost::new(scope.clone(), runtime.clone());
     let scope = scope.clone();
     bcode_plugin::PluginInvocationBridge::new(move |request, _| {
         let ServiceBridgeRequest::InvokeService(request) = request;
         drive_plugin_bridge_callback(&runtime, async {
+            if let Some(reads) = &reads
+                && let Some(resolution) = admit_reads(reads, &request).await
+            {
+                return Ok(ServiceBridgeResponse::Service(resolution));
+            }
             let resolution = scope.invoke_service(request).await;
             Ok(ServiceBridgeResponse::Service(resolution))
         })
@@ -9929,6 +9980,8 @@ impl Agent {
                 session_id: self.session_id,
                 #[cfg(feature = "embedded-plugins")]
                 plugins: self.plugins.clone(),
+                #[cfg(feature = "embedded-plugins")]
+                read_policy: self.read_policy(),
             })
         });
         let authorization: Arc<dyn ToolAuthorizationCoordinator> =
@@ -9982,6 +10035,19 @@ impl Agent {
         }
     }
 
+    /// The policy that answers which found paths a plugin tool may read. With a custom
+    /// authorization coordinator that policy judges no calls, so the host's service router
+    /// has to answer instead.
+    #[cfg(feature = "embedded-plugins")]
+    fn read_policy(&self) -> Option<ReadPolicy> {
+        self.authorization_coordinator
+            .is_none()
+            .then(|| ReadPolicy {
+                policy: Arc::clone(&self.permission_policy),
+                context: self.permission_context(),
+            })
+    }
+
     /// Create mutable tool-round state using this agent's configured maximum.
     #[must_use]
     pub const fn tool_round_state(&self) -> ToolRoundState {
@@ -10031,6 +10097,8 @@ impl Agent {
             session_id: self.session_id,
             #[cfg(feature = "embedded-plugins")]
             plugins: self.plugins.clone(),
+            #[cfg(feature = "embedded-plugins")]
+            read_policy: self.read_policy(),
         };
         let invoker = self.tool_invoker.as_deref().unwrap_or(&default_invoker);
         let policy_authorization =
@@ -10142,6 +10210,8 @@ impl Agent {
             session_id: self.session_id,
             #[cfg(feature = "embedded-plugins")]
             plugins: self.plugins.clone(),
+            #[cfg(feature = "embedded-plugins")]
+            read_policy: self.read_policy(),
         };
         let invoker = self.tool_invoker.as_deref().unwrap_or(&default_invoker);
         let policy_authorization =
