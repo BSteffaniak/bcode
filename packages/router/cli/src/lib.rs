@@ -1840,7 +1840,7 @@ enum OpenrouterAuthCommand {
         /// SSH public key or public-key file used when initializing a new vault.
         #[arg(long)]
         recipient_key: Option<String>,
-        /// `OpenRouter` API key (leave blank to interactively paste or read from env).
+        /// `OpenRouter` API key (omit to read from env or, if unset, interactively paste).
         #[arg(long)]
         api_key: Option<String>,
     },
@@ -1859,7 +1859,7 @@ enum OpencodeZenAuthCommand {
         /// SSH public key or public-key file used when initializing a new vault.
         #[arg(long)]
         recipient_key: Option<String>,
-        /// `OpenCode` Zen API key (leave blank to interactively paste or read from env).
+        /// `OpenCode` Zen API key (omit to read from env or, if unset, interactively paste).
         #[arg(long)]
         api_key: Option<String>,
     },
@@ -1878,7 +1878,7 @@ enum OpenaicomAuthCommand {
         /// SSH public key or public-key file used when initializing a new vault.
         #[arg(long)]
         recipient_key: Option<String>,
-        /// `OpenAI` API key (leave blank to interactively paste or read from env).
+        /// `OpenAI` API key (omit to read from env or, if unset, interactively paste).
         #[arg(long)]
         api_key: Option<String>,
     },
@@ -1995,7 +1995,9 @@ enum Command {
         /// This is always on, with or without the flag.
         #[arg(long, default_value_t = true)]
         first_message: bool,
-        /// Override the configured routing objective.
+        /// Override the configured default routing objective.
+        ///
+        /// The objective of a matching routing rule still takes precedence.
         ///
         /// Accepts `cheapest`, `fastest`, `strongest`, `local-only`, or `balanced`; an
         /// unrecognized name means `balanced`.
