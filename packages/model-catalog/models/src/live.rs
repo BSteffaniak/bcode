@@ -16,7 +16,7 @@ pub struct LiveCatalogSnapshot {
     pub provider_id: String,
     /// Generation timestamp, encoded as RFC 3339 text.
     pub generated_at: String,
-    /// Optional expiry timestamp, encoded as RFC 3339 text.
+    /// Optional expiry timestamp, encoded as RFC 3339 text. Catalog merging does not enforce it.
     #[serde(default)]
     pub expires_at: Option<String>,
     /// Target identity for the provider surface that produced this snapshot.

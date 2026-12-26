@@ -99,7 +99,7 @@ pub struct ProviderCatalog {
     /// `max_image_input_base64_bytes`, to discovered models that still lack that limit.
     #[serde(default)]
     pub defaults: Option<ModelCatalogDefaults>,
-    /// Descriptive provider error-handling metadata.
+    /// Provider error-handling metadata.
     #[serde(default)]
     pub error_handling: ProviderErrorHandlingMetadata,
     /// Models keyed by provider-native model id.
@@ -107,7 +107,7 @@ pub struct ProviderCatalog {
     pub models: BTreeMap<String, ModelCatalogEntry>,
 }
 
-/// Descriptive provider error-handling metadata.
+/// Provider error-handling metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderErrorHandlingMetadata {
     /// Provider-declared recoverable error patterns.
@@ -116,6 +116,9 @@ pub struct ProviderErrorHandlingMetadata {
 }
 
 /// Provider-declared recoverable error pattern.
+///
+/// All set `scope` and `match` fields must match. A pattern with a blank `id`, no scope field or no
+/// match condition is ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoverableErrorPattern {
     /// Stable pattern identifier.
@@ -417,12 +420,15 @@ pub struct CatalogPricing {
     #[serde(default)]
     pub output_micros: Option<u64>,
     /// Request-input threshold separating short and long context rules.
+    ///
+    /// Informational: cost estimates use each rule's own request-size bounds.
     #[serde(default)]
     pub context_threshold_tokens: Option<u64>,
     /// Stable source revision for this normalized price set.
     #[serde(default)]
     pub revision: Option<String>,
-    /// Conditional pricing rules. Empty means the flat fields above are authoritative.
+    /// Conditional pricing rules. Empty means the flat fields above are authoritative. Otherwise
+    /// each billed usage must match exactly one rule, or there is no cost estimate.
     #[serde(default)]
     pub rules: Vec<CatalogPricingRule>,
 }

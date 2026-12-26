@@ -23,7 +23,7 @@ pub struct EvidenceScope {
     pub account_fingerprint: String,
 }
 
-/// Only capabilities actually exercised by a completed request may be asserted.
+/// Only capabilities a request exercised or the provider definitively rejected may be asserted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceCapability {
@@ -52,6 +52,11 @@ pub enum EvidenceOutcome {
 }
 
 /// One normalized observation. No payload/error/prompt/credential fields exist.
+///
+/// The evidence store of `bcode_model_catalog` rejects empty `capabilities`, an attempt that starts
+/// after its observation, and an expiry that is not after the observation or is more than 30 days
+/// after it. It also requires `model_id` and the target's strings to be 1 to 256 ASCII letters,
+/// digits or `._-:/`, without `://`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSupportEvidence {
@@ -79,7 +84,8 @@ pub struct ModelSupportEvidence {
 pub struct EvidenceDocument {
     /// Must equal `EVIDENCE_SCHEMA_VERSION`.
     pub schema_version: u32,
-    /// Retained observations, including newer superseding observations.
+    /// Retained observations, including newer superseding observations. The evidence store accepts
+    /// at most 4096, in at most 1 MiB of JSON.
     pub observations: Vec<ModelSupportEvidence>,
 }
 
