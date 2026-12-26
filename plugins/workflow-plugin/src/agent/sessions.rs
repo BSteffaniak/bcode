@@ -14,8 +14,8 @@ use bcode_session_models::{
     SessionDerivationOperationId, SessionDerivationRequest, SessionDerivationSourcePolicy,
     SessionDerivationSourceSnapshot, SessionDerivationTerminalOutcome, SessionEventKind,
     SessionHistoryDirection, SessionHistoryQuery, SessionId, SessionOrigin, SessionSpawnRequest,
-    TurnAdmission, TurnAdmissionMetadata, TurnExecutionOptions, TurnOrigin,
-    TurnStructuredOutputRequest,
+    SubmissionTarget, TurnAdmission, TurnAdmissionMetadata, TurnExecutionOptions, TurnId,
+    TurnOrigin, TurnStructuredOutputRequest,
 };
 use bcode_workflow_ui_models::PersonWait;
 use serde_json::Value;
@@ -31,6 +31,14 @@ pub const STRUCTURED_OUTPUT_NAME: &str = "workflow_output";
 
 /// Backward history pages read to find one turn's result.
 const MAX_HISTORY_PAGES: usize = 8;
+
+/// Backward history pages read to find a turn by its key: 8192 events, which only a session
+/// that did very much since the step started can exceed.
+const MAX_LOOKUP_PAGES: usize = 64;
+
+/// How much older than the step an event may be stamped and still be read when a turn is looked
+/// up, in milliseconds, as clocks are set back at times.
+const LOOKUP_MARGIN_MS: u64 = 60_000;
 
 /// Events per history page.
 const HISTORY_PAGE: usize = 128;
@@ -120,8 +128,12 @@ pub struct TurnResult {
     /// How it ended.
     pub outcome: TurnEnd,
     /// All of the turn's response segments joined by blank lines, not only its final reply;
-    /// without segments, its last assistant message. A structured output is parsed from this.
+    /// without segments, its last assistant message.
     pub text: Option<String>,
+    /// The turn's final answer: its last response segment, or its last assistant message when
+    /// it has no segments. A structured output is read from this, as the daemon does when it
+    /// decides whether the answer needs a correction round.
+    pub answer: Option<String>,
 }
 
 /// How a turn ended.
@@ -188,6 +200,21 @@ pub trait AgentSessions: Send + Sync {
         request: &AgentTurnRequest,
     ) -> Result<String, SessionError>;
 
+    /// The turn admitted in `session` with `idempotency_key` at `since` (milliseconds since the
+    /// Unix epoch) or later; `None` when there is none. It admits nothing, so it settles what
+    /// became of an admission whose answer was lost.
+    ///
+    /// # Errors
+    ///
+    /// * [`SessionError`] when the session's history cannot be read, or is too long since then to
+    ///   tell.
+    async fn find_turn(
+        &self,
+        session: &str,
+        idempotency_key: &str,
+        since: u64,
+    ) -> Result<Option<String>, SessionError>;
+
     /// The turn's result once it finished; `None` while it runs.
     ///
     /// # Errors
@@ -206,9 +233,9 @@ pub trait AgentSessions: Send + Sync {
     /// * [`SessionError`] when the session's activity cannot be read.
     async fn activity(&self, session: &str) -> Result<Activity, SessionError>;
 
-    /// Cancel `turn` if it is still running, or whatever runs in `session` when the turn is
-    /// unknown. Only then does `clear_queue` drop the session's queued work too; a session the
-    /// step shares with someone else keeps theirs.
+    /// Cancel `turn` if it still runs or waits to run, or whatever runs in `session` when the
+    /// turn is unknown. Only then does `clear_queue` drop the session's queued work too; a
+    /// session the step shares with someone else keeps theirs.
     ///
     /// # Errors
     ///
@@ -299,21 +326,36 @@ fn parse_session(id: &str) -> Result<SessionId, SessionError> {
         .map_err(|_| SessionError::terminal("invalid_session_id", format!("bad session id {id}")))
 }
 
-fn failure(failure: bcode_session_models::SessionApplicationFailure) -> SessionError {
-    let transient = matches!(
-        failure.code.as_str(),
-        "unavailable"
-            | "daemon_unavailable"
-            | "transport"
-            | "timeout"
-            | "connection_failed"
-            | SESSION_ACTIVE_ELSEWHERE
-    );
+/// Failure codes of a problem that passes, so the identical operation may succeed later.
+const PASSING_FAILURES: [&str; 11] = [
+    "unavailable",
+    "daemon_unavailable",
+    "transport",
+    "timeout",
+    "connection_failed",
+    // The connection failed before the answer arrived; whether the operation happened is
+    // unknown, which repeating it with the same identities settles.
+    "session_transport_unavailable",
+    // The daemon is stopping or restarting.
+    "session_application_stopped",
+    bcode_client::DAEMON_STOPPED_CODE,
+    // Another holder kept the session's or its database's lock for too long.
+    "session_database_locked",
+    // The account the child inherits is in use, such as while its credentials are refreshed.
+    "session_spawn_account_busy",
+    SESSION_ACTIVE_ELSEWHERE,
+];
+
+fn classified(code: String, message: String) -> SessionError {
     SessionError {
-        code: failure.code,
-        message: failure.message,
-        transient,
+        transient: PASSING_FAILURES.contains(&code.as_str()),
+        code,
+        message,
     }
+}
+
+fn failure(failure: bcode_session_models::SessionApplicationFailure) -> SessionError {
+    classified(failure.code, failure.message)
 }
 
 fn admission(request: &AgentTurnRequest) -> Result<TurnAdmissionMetadata, SessionError> {
@@ -369,6 +411,41 @@ fn admitted_turn(admission: TurnAdmission) -> Result<String, SessionError> {
             format!("the session rejected the turn: {reason:?}"),
         )),
     }
+}
+
+/// The turn that `events` show was admitted with `idempotency_key` by the `agent` step.
+pub(super) fn admitted_with(
+    events: &[bcode_session_models::SessionEvent],
+    idempotency_key: &str,
+) -> Option<String> {
+    events.iter().find_map(|event| {
+        let (admission, turn) = match &event.kind {
+            SessionEventKind::UserMessage { admission, .. } => (
+                admission,
+                TurnId::from_accepted_event(event.session_id, event.sequence),
+            ),
+            SessionEventKind::SubmissionAccepted { submission } => match &submission.target {
+                SubmissionTarget::OwnTurn { turn_id } => (&submission.admission, turn_id.clone()),
+                SubmissionTarget::Steering { .. } => return None,
+            },
+            _ => return None,
+        };
+        (admission.idempotency_identity() == Some((AGENT_PRODUCER, idempotency_key)))
+            .then_some(turn.0)
+    })
+}
+
+/// The turn a spawn admitted, or why there is none.
+pub(super) fn spawned_turn(
+    result: bcode_session_models::SessionSpawnResult,
+) -> Result<String, SessionError> {
+    if let Some(admitted) = result.admission {
+        return admitted_turn(admitted);
+    }
+    Err(result.failure.map_or_else(
+        || SessionError::transient("spawn_incomplete", "the child session was not admitted"),
+        |failure| classified(failure.code, failure.message),
+    ))
 }
 
 /// Called after every operation, to give back the connections it used.
@@ -476,13 +553,7 @@ where
                 delegation: None,
             })
             .await;
-        if let Some(admitted) = result.admission {
-            return admitted_turn(admitted);
-        }
-        Err(result.failure.map_or_else(
-            || SessionError::transient("spawn_incomplete", "the child session was not admitted"),
-            |failure| SessionError::terminal(failure.code, failure.message),
-        ))
+        spawned_turn(result)
     }
 
     async fn create_session(
@@ -519,6 +590,43 @@ where
             .await
             .map_err(failure)?;
         admitted_turn(admitted)
+    }
+
+    async fn find_turn(
+        &self,
+        session: &str,
+        idempotency_key: &str,
+        since: u64,
+    ) -> Result<Option<String>, SessionError> {
+        let _release = self.operation();
+        let session = parse_session(session)?;
+        let oldest = since.saturating_sub(LOOKUP_MARGIN_MS);
+        let mut cursor = None;
+        for _ in 0..MAX_LOOKUP_PAGES {
+            let page = self
+                .application
+                .session_history_page(
+                    session,
+                    SessionHistoryQuery {
+                        cursor,
+                        limit: HISTORY_PAGE,
+                        direction: SessionHistoryDirection::Backward,
+                    },
+                )
+                .await
+                .map_err(failure)?;
+            if let Some(turn) = admitted_with(&page.events, idempotency_key) {
+                return Ok(Some(turn));
+            }
+            if !page.has_more || page.events.iter().any(|event| event.timestamp_ms < oldest) {
+                return Ok(None);
+            }
+            cursor = page.next_cursor;
+        }
+        Err(SessionError::terminal(
+            "turn_lookup_limit",
+            "the session's history since the step started is too long to look for its turn",
+        ))
     }
 
     async fn turn_result(
@@ -581,17 +689,16 @@ where
         let Some((outcome, reported)) = finished else {
             return Ok(None);
         };
+        // Oldest first, so the last one is the final answer.
+        segments.reverse();
         segments.sort_by_key(|(order, _)| *order);
+        let segments: Vec<String> = segments.into_iter().map(|(_, text)| text).collect();
+        let message = message.filter(|text| !text.trim().is_empty());
+        let answer = segments.last().cloned().or_else(|| message.clone());
         let text = if segments.is_empty() {
-            message.filter(|text| !text.trim().is_empty())
+            message
         } else {
-            Some(
-                segments
-                    .into_iter()
-                    .map(|(_, text)| text)
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            )
+            Some(segments.join("\n\n"))
         };
         let outcome = match outcome {
             ModelTurnOutcome::Completed => TurnEnd::Completed,
@@ -601,7 +708,11 @@ where
                 message: reported,
             },
         };
-        Ok(Some(TurnResult { outcome, text }))
+        Ok(Some(TurnResult {
+            outcome,
+            text,
+            answer,
+        }))
     }
 
     async fn activity(&self, session: &str) -> Result<Activity, SessionError> {
@@ -781,6 +892,16 @@ impl AgentSessions for CandidateSessions {
         request: &AgentTurnRequest,
     ) -> Result<String, SessionError> {
         self.first(|sessions| sessions.submit(session, request))
+            .await
+    }
+
+    async fn find_turn(
+        &self,
+        session: &str,
+        idempotency_key: &str,
+        since: u64,
+    ) -> Result<Option<String>, SessionError> {
+        self.first(|sessions| sessions.find_turn(session, idempotency_key, since))
             .await
     }
 
