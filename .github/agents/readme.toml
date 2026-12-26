@@ -1,2 +1,3 @@
 extends = "readme"
 context = ["AGENTS.md"]
+model = "claude-opus-5-6"
