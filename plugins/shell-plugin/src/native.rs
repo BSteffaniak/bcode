@@ -472,6 +472,44 @@ fn shell_job_policy_identity() -> bcode_plugin_sdk::ToolPolicyIdentity {
     }
 }
 
+/// The directory that redirections are relative to if the call asks for one: relative to the
+/// workspace if it is inside, else absolute.
+fn redirection_directory(request: &bcode_tool::ToolPreparationRequest) -> Option<PathBuf> {
+    let cwd = request.invocation.arguments.get("cwd")?.as_str()?;
+    let root = shell_preparation_descriptor(request)
+        .ok()
+        .and_then(|descriptor| descriptor.workspace_root);
+    let cwd = Path::new(cwd);
+    let directory = root
+        .and_then(|root| cwd.strip_prefix(root).ok())
+        .unwrap_or(cwd)
+        .components()
+        .filter(|part| *part != std::path::Component::CurDir)
+        .collect::<PathBuf>();
+    (!directory.as_os_str().is_empty()).then_some(directory)
+}
+
+/// Declare the files of redirections as seen from the workspace, as the policy reads them, when
+/// the command runs in another `directory`.
+fn place_redirections(
+    analysis: &mut bcode_shell_command_analysis_models::ShellAnalysis,
+    directory: &Path,
+) {
+    use bcode_shell_command_analysis_models::ShellRedirectionKind;
+    for redirection in &mut analysis.redirections {
+        if matches!(
+            redirection.kind,
+            ShellRedirectionKind::Input
+                | ShellRedirectionKind::OutputTruncate
+                | ShellRedirectionKind::OutputAppend
+                | ShellRedirectionKind::InputOutput
+        ) && let Some(path) = &mut redirection.static_path
+        {
+            *path = directory.join(&*path).to_string_lossy().into_owned();
+        }
+    }
+}
+
 fn shell_policy_operation(
     request: &bcode_tool::ToolPreparationRequest,
 ) -> bcode_plugin_sdk::ToolPolicyOperation {
@@ -496,7 +534,12 @@ fn shell_policy_operation(
         |command| match bcode_shell_command_analysis::analyze(
             &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(command),
         ) {
-            Ok(analysis) => (Some(analysis), None),
+            Ok(mut analysis) => {
+                if let Some(directory) = redirection_directory(request) {
+                    place_redirections(&mut analysis, &directory);
+                }
+                (Some(analysis), None)
+            }
             Err(error) => (None, Some(error)),
         },
     );
@@ -3549,6 +3592,57 @@ mod tests {
         assert!(command.is_none());
         assert!(analysis.is_none());
         assert!(analysis_error.is_some());
+    }
+
+    #[test]
+    fn redirections_are_declared_from_the_directory_the_command_runs_in() {
+        let command = "cat < in > /tmp/out 2>&1";
+        for (cwd, expected) in [
+            (None, "in"),
+            (Some("."), "in"),
+            (Some("/work"), "in"),
+            (Some("/work/secret"), "secret/in"),
+            (Some("secret"), "secret/in"),
+            (Some("../other"), "../other/in"),
+            (Some("/other"), "/other/in"),
+        ] {
+            let mut arguments = serde_json::json!({"command": command});
+            if let Some(cwd) = cwd {
+                arguments["cwd"] = cwd.into();
+            }
+            let request = bcode_tool::ToolPreparationRequest {
+                invocation: bcode_tool::ToolInvocationDescriptor {
+                    invocation_id: "call".to_owned(),
+                    tool_name: SHELL_RUN_TOOL_NAME.to_owned(),
+                    arguments,
+                },
+                host_context: vec![bcode_tool::ToolHostContextEntry {
+                    schema: bcode_tool::TOOL_WORKSPACE_CONTEXT_SCHEMA.to_owned(),
+                    schema_version: bcode_tool::TOOL_WORKSPACE_CONTEXT_SCHEMA_VERSION,
+                    payload: serde_json::json!({"working_directory": "/work"}),
+                }],
+            };
+            let bcode_plugin_sdk::ToolPolicyOperation::Command {
+                analysis: Some(analysis),
+                ..
+            } = shell_policy_operation(&request)
+            else {
+                panic!("an analyzed command");
+            };
+            let paths = analysis
+                .redirections
+                .iter()
+                .map(|redirection| {
+                    let path = redirection.static_path.as_deref().expect("a static path");
+                    Path::new(path).components().collect::<PathBuf>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                [expected, "/tmp/out", "1"].map(PathBuf::from),
+                "{cwd:?}"
+            );
+        }
     }
 
     #[test]
