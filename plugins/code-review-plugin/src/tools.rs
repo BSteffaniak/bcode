@@ -28,12 +28,14 @@
 //! * Guide tools (`guide.start`, `guide.write`) change only a versioned guide of the review, and
 //!   `guide_preferences` reads or changes the user's standing guide preferences: they are allowed
 //!   by default like reads, under their own permission category `code_review.guide`, which users
-//!   can set to ask. `guide.start` and `guide.write` declare the files they read (context files,
-//!   cited files). `guide.get`, `guide.check`, `guide.plan`, `guide.export` and `guide_status`
-//!   are read-only.
-//! * `publish` sends the review out of the repository and asks by default. An `output_path`
-//!   must be relative to the session's working directory and stay inside it; the publish also
-//!   declares that file as a write, so write path rules apply and the prompt names it.
+//!   can set to ask. `guide.start` and `guide.plan` declare the context files they read,
+//!   `guide.write` and `guide.check` the cited files. `guide.get`, `guide.check`, `guide.plan`,
+//!   `guide.export` and `guide_status` are read-only.
+//! * `publish` exports the review and asks by default. An `output_path` must be a relative path
+//!   without `..`, taken from the session's working directory (symbolic links are followed); the
+//!   publish also declares that file as a write, so write path rules apply and the prompt names
+//!   it. Without one, a submit writes `.bcode/reviews/<review>.md` (`.json` for `json_file`)
+//!   under the repository root, a write it does not declare.
 //!
 //! The session's id and working directory come from the host's workspace context during
 //! preparation and travel to the invocation in the preparation descriptor.
