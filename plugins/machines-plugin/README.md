@@ -26,6 +26,15 @@ bcode machine stop 'bm*'             # several at once, by a pattern; see below
 bcode machine delete work            # says what is lost and asks
 bcode machine continue work          # go on with the work of one that ended
 
+bcode machine providers              # what each service can do and what not, sizes and places
+bcode machine login boat             # sign in to a service; see below
+bcode machine rename work web
+bcode machine recover work           # bring back one that does not answer
+bcode machine logs work              # what the service wrote down about it
+bcode machine usage work             # hours and money it used
+bcode machine snapshot save work clean     # keep its disk; see below
+bcode machine copy notes.md work:docs/     # files, in every direction; see below
+
 bcode machine create work --profile web   # a kind of machine you described; see below
 bcode machine create work --instructions notes.md  # tell every agent there; see below
 bcode machine create work --task "Fix the tabs"    # and have an agent begin; see below
@@ -85,7 +94,8 @@ seconds, when the service takes 0.3 seconds for a question and a connection take
 
 A machine that is `asleep` is kept, costs little and wakes when it is used. That is up to its provider.
 Commands that name it, such as `run web` and `open web`, wake it. `status`, `list`, `wait`, patterns and
-`--all` never do; they show it as it was last seen or leave it alone.
+`--all` never do; they show it as it was last seen or leave it alone. A look at a machine counts as use.
+So `status --watch` and `wait` look only once an hour at one that may fall asleep and where nothing works.
 
 The Bcode on the machine tells all of this about its sessions; no file of a harness is read. One that is
 older than `bcode session status` only tells which agents work and which stopped. Pull requests need `gh`
@@ -136,9 +146,11 @@ what `run` prints on a machine, the first megabyte is kept.
 
 ### Before something is lost
 
-`delete` always asks first. `stop` asks where an agent still works, may work or goes on by itself after a
-usage limit, where work was not pushed or Git could not tell, or where a machine keeps nothing. The question
-tells what is lost on each machine:
+`delete`, `logout` and `snapshot delete` always ask first. `stop` asks where an agent still works, may work
+or goes on by itself after a usage limit, where work was not pushed or Git could not tell, where a machine
+keeps nothing, or where its provider could not say what it can do. `recover` asks where an agent works.
+Every other command that changes something at a service, and an [action](#services), asks where the provider
+says that something is lost. The question tells what is lost on each machine:
 
 ```text
 $ bcode machine stop 'bm*'
@@ -154,6 +166,73 @@ computer, or that nothing is known of it.
 
 Only `y` or `yes` goes on. `--yes` skips the question. Without a terminal and without `--yes` the command
 fails and changes nothing.
+
+## Services
+
+```text
+$ bcode machine providers github --check
+github (GitHub Actions)
+  ready
+  signed in: me
+  everything works
+  can sign in
+  can create machines: GitHub ends every runner after six hours
+  cannot stop machines: a GitHub runner keeps nothing once it is off; …
+  size ubuntu-24.04: Linux, the usual one
+  place me/web
+  action add-repository repository=VALUE: …
+```
+
+You need no service's own commands, only their programs where a provider uses one. `providers` shows what
+each can do, why it cannot do the rest, and the sizes and places for `create --size` and `--place` (also
+called `--project`). `--check` asks the services whether everything works and fails when something does not.
+`--json` is for scripts. A command that a service cannot do says why, before anything is done.
+
+```sh
+bcode machine login boat                 # in this terminal
+bcode machine login boat <token-file     # or with a token, which only the service's program reads
+bcode machine logout boat                # asks first
+bcode machine action                     # what only one service can do
+bcode machine action publish-port web port=8080
+```
+
+`action` lists what providers declare as their own, with what it takes as `NAME=VALUE`. When an action
+loses something, it asks first. A machine that an action turned on is treated as after `start`.
+
+`recover` with a pattern or `--all` takes only machines that failed or do not answer. Name one to bring back
+a machine that still answers.
+
+### Copies of a disk
+
+```sh
+bcode machine snapshot save web clean    # the disk as it is now
+bcode machine snapshot list
+bcode machine create new --snapshot clean
+bcode machine snapshot delete clean      # asks first
+```
+
+A snapshot stays when its machine is deleted. It holds everything on the disk, sign-ins too. Some
+services delete a stopped machine after a time: `list` and `status` show how long it is still kept. To keep
+it longer, `start` it or save a snapshot.
+
+### Files
+
+```sh
+bcode machine copy notes.md web:docs/    # into ~/docs there
+bcode machine copy web:site/dist .       # a directory, to here
+bcode machine copy a:notes b:plan here/  # from several
+bcode machine copy settings.json 'bm*:'  # to several
+```
+
+A path on a machine is written `NAME:PATH`, from the home directory. A directory that exists gets the copy
+in it, and one that ends in `/` is created. Files with the same name are replaced; nothing is deleted. Write
+`./a:b` for a file here with a colon in its name. `~/docs` on a machine is `docs`; another user's `~name` is
+refused. Both sides need `tar`.
+
+A copy is called as you wrote it, never as the other computer says, so that a machine cannot choose which of
+your files is replaced. What has no name of its own, as in `web:.`, comes into a directory with the machine's
+name. Inside a directory that you copy, the names and links are those of the machine, and a link there is replaced,
+never followed, by the next copy.
 
 ## What a machine gets from you
 
@@ -479,7 +558,8 @@ when something changed, and twice shortly before the end.
   Checkouts in hidden, `target` or `node_modules` directories are not looked for.
 * **Work in progress moves on by itself.** When an agent is working or a session is open as the end
   comes near, a machine like it takes over under the same name: agents are told to go on, and `open`
-  shows the session there. A machine that nobody uses just ends.
+  shows the session there. A machine that nobody uses just ends. When the provider could not make another
+  one like it, it is used until its end, and its saved work waits.
 * **This computer moves it.** It has the sign-ins, so machines need no right to create others. A small
   process waits in the background for as long as there are such machines; Bcode and every
   `bcode machine` command start it when needed. When this computer was off at the end, it goes on as
@@ -565,17 +645,10 @@ it. The token lasts a year and any number of machines can use it at once.
 
 ## Adding a service
 
-Serve `machine-provider/v1` (`packages/machines/models/bpdl/machine-provider.bpdl`) from a plugin.
-Naming, waiting, setup and the commands stay here. Only show machines created through the provider,
-and create them without the account's own secrets. A provider of computers that already exist sets
-`existing`; it is used by `add` instead of `create`. Say with `no_copies` and `disposable` what a
-service cannot do; packs then take its place.
-
-What else a service can do has optional interfaces in the same file, which the plugin serves beside the
-first: `machine-allowances/v1` tells what is left to use and how fast it goes, and `machine-sleep/v1` which
-of the stopped machines are only asleep. Listing machines or telling of one must never wake it; only `start`
-and running something with `reach` do. An interface never changes once it is published, since a change
-locks out the plugins that were built with it.
+Serve `machine-provider/v1` from a plugin, here or in a repository of your own, and beside it the optional
+interfaces for what the service can do. Naming, waiting, setup and the commands stay here.
+[Providers of machines](../../docs/machine-providers.md) explains the contract, with a small example and
+tests to run against yours.
 
 To keep packed machines elsewhere, serve `file-store/v1` (`file-store.bpdl` beside it). It needs to
 hand out links that work without its credentials.

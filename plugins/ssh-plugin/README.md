@@ -8,6 +8,8 @@ computer also needs `sh` and `base64`, which Windows does not come with.
 bcode machine add me@studio.local       # called "studio.local"
 bcode machine add build-box --name big  # a name from ~/.ssh/config works too
 bcode machine open big code/project
+bcode machine rename big studio         # only here, not on the computer
+bcode machine providers ssh --check     # whether each of them answers
 bcode machine delete big                # off the list; the computer keeps everything
 ```
 

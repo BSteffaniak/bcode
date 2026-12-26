@@ -1,7 +1,7 @@
 # boat.dev machines
 
 Offers [boat.dev](https://boat.dev) machines to [`bcode machine`](../machines-plugin/README.md). It
-uses the installed `boat` command and its sign-in: install it, run `boat login`, and restart the
+uses the installed `boat` command: install it, run `bcode machine login boat`, and restart the
 Bcode daemon if it was started without `boat` on its `PATH`.
 
 * Machines carry the label `machine=managed`, which `bmux machine` uses too, so both show the same
@@ -10,6 +10,11 @@ Bcode daemon if it was started without `boat` on its `PATH`.
 * A copy is a fork. boat reports it ready while its disk is still arriving, when a build is far
   slower than on a finished one; Bcode waits for the disk.
 * Sizes are boat's: `small`, `default`, `large`, `xlarge`.
-* A stopped machine's disk is kept for boat's retention period, 14 days at the time of writing.
+* A stopped machine's disk is kept for at least 14 days. `bcode machine list` shows how many are left.
+* Snapshots are saved with `machine-` before their name. Only those are shown and deleted.
+* `bcode machine recover` restarts a sandbox that does not answer. `logs` shows its commands of the last 24
+  hours, and `usage` its hours and money.
+* Actions of its own, for `bcode machine action`: `publish-port` gives a port an HTTPS address, `desktop` tells
+  the address of the desktop, and `start-as` starts a stopped machine with another size.
 * `bcode machine status` shows the hours of the usual size that the plan still pays for and how long they
   last at the present rate, counting every running sandbox of the account.

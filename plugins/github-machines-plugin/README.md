@@ -13,6 +13,10 @@ bcode github-machines list                    # the repositories in use
 bcode github-machines forget OWNER/REPOSITORY # its workflow and machines stay
 ```
 
+* **Without `gh` and `init`.** `bcode machine login github` signs in, `bcode machine action add-repository`
+  does what `init` does, and `forget-repository` what `forget` does. `bcode machine providers github --check`
+  tells whether the sign-in and every repository's workflow work, and `bcode machine logs NAME` shows a run's
+  steps and the end of its log.
 * **Several repositories.** Run `init` for each one you work on. A new machine uses the runners of the
   one that `--project OWNER/REPOSITORY` or a `project` setting names, else of the one whose
   checkout you are in, else of the one chosen last. `bcode machine list` shows the

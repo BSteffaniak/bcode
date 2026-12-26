@@ -1,0 +1,176 @@
+# Providers of machines
+
+[`bcode machine`](../plugins/machines-plugin/README.md) and other clients know no service by name. A
+plugin serves the interfaces below and declares what it can do; everything shown and offered comes from
+that. This page is for authors of such a plugin, in this repository or outside of it, and lists what the
+bundled ones do.
+
+## The contract
+
+`packages/machines/models/bpdl/machine-provider.bpdl` has all of it, with what each operation must do.
+`bcode_machine_models` holds the types and traits.
+
+| Interface | What for |
+| --- | --- |
+| `machine-provider/v1` | Required. Describe, list, get, create, extend, start, stop, delete, and how to run a command there. |
+| `machine-offers/v1` | What can be done, with limits and reasons; sizes and places to choose from; actions of its own. |
+| `machine-account/v1` | Check that everything works, sign in and out. |
+| `machine-allowances/v1` | What is left to use, and how fast it goes. |
+| `machine-sleep/v1` | Which machines sleep: they are kept, cost little, and wake when they are used. |
+| `machine-care/v1` | Rename, bring back, usage, logs, and how long stopped machines are kept. |
+| `machine-snapshots/v1` | Copies of disks that are kept apart from their machines. |
+| `machine-actions/v1` | Runs the actions that it declared. |
+
+A plugin names those that it serves in its manifest. A plugin with only the first works: `create`,
+`start`, `stop`, `extend` and copies are then as the flags of `describe` say, and nothing else is offered.
+
+### Declaring
+
+`declare` returns, for each ability by name:
+
+* `missing`: why it cannot be done, as a sentence for the user, such as "the time is set when the machine is
+  created". Leave it out when it can be done.
+* `limit`: what to know about it, such as "a stopped machine is kept for at least 14 days".
+* `longest_seconds`: the longest time that it can set. More is refused before the plugin is asked.
+* `loses`: what it may lose for good. The user is then asked first, with `--yes` to skip it. That holds for
+  every ability that changes something. What only tells something (`check`, `usage`, `logs`, `kept`) loses
+  nothing, so it must not have one.
+
+`declare` is asked with every command, so it must not ask the service. An interface may serve abilities that
+are `missing`: refuse those with an error.
+
+When `declare` fails, it is asked again. Until it answers, no ability is used, because nobody knows what
+would be lost. Listing and reaching machines goes on. So does ending them, as they cost money: deleting
+always asks, and stopping then asks too and says that the losses are not known.
+
+Two things are told by serving their interface alone and have no ability: `machine-allowances/v1` and
+`machine-sleep/v1`.
+
+What only this service has is an **action**: an identifier, a title, its parameters, whether it is done to
+one machine, and what it `loses` if anything. Clients show it, check the parameters, ask where something is
+lost, and pass it on without knowing what it is. An action that turns a machine on returns only when `get`
+no longer says `stopped`, and fails when that takes too long. Clients look once afterwards, to give the
+machine its time limit and what else `start` gives one.
+
+Clients use `Offered` of `bcode_machine_models`, which joins the description and the declarations:
+`missing(ability)` is the reason to show, and `check(ability, seconds)` applies the limits.
+
+### Versions
+
+An interface never changes once it is published, not even by an optional field: each call carries the
+identity of the whole interface, and a plugin built with another one refuses it. What comes later gets a new
+interface, or a new version beside the old one. So a plugin that was built earlier goes on working and
+offers less. Names of abilities that a client does not know are ignored.
+
+### Rules
+
+* Only show and change machines that were created through the plugin, never others of the account.
+* Create machines without the account's own secrets.
+* Return promptly. A machine may be `starting`; it is asked for with `get` until it is ready.
+* A machine that sleeps is `stopped` in `machine-provider/v1`, and `asleep` of `machine-sleep/v1` names it. No
+  operation that reads may wake it. Clients reach it only for a command that names it.
+* `get` fails with `machine_not_found` for one that is gone. Deleting what is gone succeeds.
+* Leave secrets to the service's own program: `sign-in` names a local program that has the user's terminal,
+  or reads a token from its standard input.
+
+## A small example
+
+[`tests/example.rs`](../packages/machines/contract-tests/tests/example.rs) is a whole plugin with its
+[manifest](../packages/machines/contract-tests/tests/example/bcode-plugin.toml). Its declarations are:
+
+```rust
+impl offers::v1::MachineOffers for Shelf {
+    async fn declare(&self, _cx: &Call) -> Result<Offers> {
+        // …
+        let create = MachineAbility {
+            limit: Some("a machine goes back on the shelf after a day".to_owned()),
+            longest_seconds: Some(24 * 3600),
+            ..able.clone()
+        };
+        let extend = MachineAbility {
+            missing: Some("the time is set when the machine is taken".to_owned()),
+            ..able
+        };
+        // …
+    }
+}
+```
+
+`bcode machine providers shelf` then shows both, and `create --hours 30` is refused with the first.
+
+Test a plugin with `bcode_machine_contract_tests::check`, as the example does and as all bundled ones do. It
+needs a stand-in for the service, goes through what the plugin declares, and fails when something that is
+offered does not work or something that is not offered does.
+
+## What the bundled providers do
+
+"No" means that `bcode machine` says why, in the words of the provider. The names are those of the
+abilities, or of the commands of `bcode machine`.
+
+| What a user needs | Before | boat | github | ssh |
+| --- | --- | --- | --- | --- |
+| Sign in: `login` | with the service's tool | added | added | No: `ssh` uses your keys |
+| Sign out: `logout` | with the service's tool | added | No: other work uses the sign-in of `gh` too | No: there is none |
+| Whether it works: `providers --check` | – | added | added, with each repository's workflow | added, asks every computer |
+| Create, with a size | present | present, sizes now listed | present, sizes now listed | `add` instead |
+| Create in a place: `--place` | as `--project` | No: the service has one | present, repositories now listed | – |
+| State, and why it stopped | the state | the reason added | present | present |
+| Name: `rename` | – | added | No: set when it is created | added |
+| Time left: `list`, `status` | present | present | present | no limit |
+| Hours or money left, and the rate: `status` | present | present | No: GitHub does not tell | no limit |
+| Used by one machine: `usage` | – | added | No: counted for the account | No: nobody counts |
+| Extend | present | present, 30 days at once | No: set when it is created, 6 hours at most | – |
+| Stop and start | present | present | No: a runner keeps nothing | No: it is yours |
+| Asleep, apart from off: `list`, `status` | – | No: a machine is on or off | No | No |
+| Bring back: `recover` | – | added | No: create another | No: it is yours |
+| How long a disk is kept: `list`, `status` | – | added, 14 days at least | No: a runner keeps nothing | for ever |
+| Keep it longer | – | `start` it, or `snapshot save` | `continue` its work | – |
+| Copy a machine: `create --copy-of` | present | present | No | No |
+| Snapshots: `snapshot`, `create --snapshot` | – | added | No | No |
+| Commands, a shell: `run`, `shell`, `open` | present | present | present | present |
+| Copy files: `copy` | – | added | added | added |
+| Logs: `logs` | – | added, commands of 24 hours | added, the run's steps and log | No: `run` shows its own |
+| Delete | present | present | present | takes it off the list |
+
+### Commands of boat's tool
+
+| Command | Here |
+| --- | --- |
+| `login`, `logout`, `status` | `login`, `logout`, `providers --check` |
+| `new`, `fork`, `list`, `info`, `rename`, `extend`, `stop`, `resume`, `recover`, `delete` | `create`, `create --copy-of`, `list`, `status`, `rename`, `extend`, `stop`, `start`, `recover`, `delete` |
+| `resume` with another size | `action start-as` |
+| `ssh`, `exec`, `run`, `ps` | `shell`, `run` |
+| `scp`, `files`, `push` | `copy` |
+| `history` | `logs` |
+| `limits`, `usage` | `status`, `usage` |
+| `snapshots`, `snapshot` | `snapshot list`, `save`, `delete`. Left out: looking into one, and sharing it outside the account. Create a machine from it instead. |
+| `host` | `action publish-port` |
+| `desktop` | `action desktop` |
+| `browser` | Left out: programs on the machine use it, as with `run` |
+| `prompt`, `steer`, `interrupt`, `events`, `conversations`, `share` | Left out: they are about boat's own agents. Bcode's are `task`, `send`, `open`, `status` and `wait`. |
+| `forward` | Left out: it lasts as long as the command and each service does it differently. `action publish-port` covers most of it. |
+| `billing`, `wallet`, `org`, `key`, `api-key`, `data-retention`, `telemetry` | Left out: they administer the account, not a machine. Its web page does that. |
+| `env`, `ai` | Left out: machines get your secrets from Bcode, and never those of the account |
+| `ci`, `webhook`, `network` | Left out: nothing here needs them |
+
+### GitHub's runners
+
+| What GitHub offers | Here |
+| --- | --- |
+| Start, list, cancel a run | `create`, `list`, `delete` |
+| Its steps and log | `logs`; the reason of a failure is also in `list` |
+| Add the workflow to a repository, stop its use | `action add-repository`, `action forget-repository` |
+| Runner labels | `providers` lists the usual ones; `--size` takes any |
+| Run it again | Left out: a new machine is the same, and `continue` brings the work along |
+| Artifacts and caches | Left out: `copy` and [packs](../plugins/machines-plugin/README.md#packed) do that for every provider |
+| Self-hosted and larger runners, secrets, billing | Left out: they are set up at GitHub. Their labels work as `--size`. |
+
+### Plain SSH
+
+| What `ssh` and its tools do | Here |
+| --- | --- |
+| `ssh HOST`, `ssh HOST COMMAND` | `shell`, `run` |
+| `scp`, `sftp`, `rsync` | `copy`, which always sends everything |
+| Keys, host keys, jump hosts | Left out: `~/.ssh/config` and the agent do it, also for Bcode |
+| Port forwarding | Left out: `ssh -L` works with the same name |
+| Turning the computer on and off | Left out: no way fits every computer |
