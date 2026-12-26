@@ -684,13 +684,13 @@ mod tests {
 
     #[test]
     fn state_file_follows_the_state_directory_environment() {
-        let home = Environment(BTreeMap::from([("HOME", "/home/user")]));
+        let home = Environment(BTreeMap::from([("HOME", "/no/such/home")]));
         assert_eq!(
             default_tui_state_path_with_environment(&home),
-            PathBuf::from("/home/user/.local/state/bcode/tui.toml")
+            PathBuf::from("/no/such/home/.local/state/bcode/tui.toml")
         );
         let xdg = Environment(BTreeMap::from([
-            ("HOME", "/home/user"),
+            ("HOME", "/no/such/home"),
             ("XDG_STATE_HOME", "/xdg"),
         ]));
         assert_eq!(
@@ -718,14 +718,14 @@ mod tests {
     #[test]
     fn empty_variables_count_as_not_set() {
         let environment = Environment(BTreeMap::from([
-            ("HOME", "/home/user"),
+            ("HOME", "/no/such/home"),
             ("XDG_STATE_HOME", ""),
             (BCODE_STATE_DIR_ENV, ""),
             (BCODE_TUI_STATE_ENV, ""),
         ]));
         assert_eq!(
             default_tui_state_path_with_environment(&environment),
-            PathBuf::from("/home/user/.local/state/bcode/tui.toml")
+            PathBuf::from("/no/such/home/.local/state/bcode/tui.toml")
         );
         let nothing = Environment(BTreeMap::from([("HOME", ""), ("XDG_STATE_HOME", "")]));
         assert_eq!(
