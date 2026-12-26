@@ -1,4 +1,4 @@
-//! Native TUI rendering for Vim edit visuals and playback interaction.
+//! Native TUI rendering for Vim edit request, live and playback visuals.
 
 use bcode_tui_components::tool_card::{push_tool_card_detail, tool_card_header};
 use bmux_tui::prelude::{Color, Line, Modifier, Span, Style};

@@ -1159,6 +1159,8 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
     registrations
 }
 
+/// Builds the registry holding the visual adapter that draws this plugin's
+/// request, request draft, live and playback cards in the TUI.
 #[cfg(feature = "tui")]
 #[must_use]
 pub fn vim_edit_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
