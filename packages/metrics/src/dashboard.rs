@@ -132,6 +132,9 @@ pub struct MetricFilter {
     /// Filter operation.
     pub op: MetricFilterOp,
     /// Filter value when the operation needs one.
+    ///
+    /// If it is missing, or not an integer when compared with the event value, no event matches,
+    /// except that `NotEquals` on other targets then matches every event.
     #[serde(default)]
     pub value: Option<String>,
 }
@@ -210,6 +213,8 @@ pub struct MetricFacet {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsDashboardQueryResult {
     /// Filtered report.
+    ///
+    /// Its snapshot and descriptors are rebuilt from the matching events, even without filters.
     pub report: MetricsReport,
     /// Dashboard built from the filtered report and query grouping/sorting.
     pub dashboard: MetricsDashboardData,
@@ -289,7 +294,7 @@ pub struct MetricTableRow {
     pub metric: String,
     /// Row label/group.
     pub group: String,
-    /// Sample count.
+    /// Sample count. Negative event values are left out of rows.
     pub count: u64,
     /// Average value.
     pub average: u64,

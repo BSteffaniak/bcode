@@ -447,7 +447,7 @@ pub struct HistogramSnapshot {
     /// Largest observed sample value.
     #[serde(default)]
     pub max: Option<u64>,
-    /// Cumulative bucket upper-bound counts.
+    /// Cumulative bucket upper-bound counts. Samples above 60,000 are in no bucket.
     pub buckets: Vec<HistogramBucketSnapshot>,
 }
 
@@ -800,9 +800,10 @@ impl MetricsContext {
 impl MetricsRegistry {
     /// Load a metrics report from a persisted metrics event-log directory or legacy file hint.
     ///
-    /// Events queued by this process for the same root are flushed first. The snapshot and
-    /// descriptors are rebuilt from only the events returned, which are limited by `max_events`
-    /// and `config.recent_read_max_bytes`.
+    /// Events queued by this process for the same root are flushed first; if it has no writer for
+    /// that root, one is started with `config` and stays running. The snapshot and descriptors are
+    /// rebuilt from only the events returned, which are limited by `max_events` and
+    /// `config.recent_read_max_bytes`.
     ///
     /// # Panics
     ///
@@ -847,7 +848,11 @@ impl MetricsRegistry {
     /// Create a metrics registry that persists timeline events near `event_log_path`.
     ///
     /// Paths with an extension, such as `events.jsonl`, are treated as legacy-compatible hints;
-    /// segmented metrics are stored in the parent directory.
+    /// segmented metrics are stored in the parent directory. Writing deletes any `events.jsonl` or
+    /// `events_*.jsonl` file there that the log's manifest does not list.
+    ///
+    /// Events are written in the background; call [`Self::flush_persistence`] before the process
+    /// exits, or queued ones can be lost.
     ///
     /// # Panics
     ///
@@ -860,7 +865,8 @@ impl MetricsRegistry {
     /// Create a metrics registry that persists timeline events with explicit log settings.
     ///
     /// Registries in one process that use the same root share a writer, which keeps the `config`
-    /// it was started with until it is shut down.
+    /// it was started with until it is shut down. The path and writes behave as in
+    /// [`Self::with_event_log`].
     ///
     /// # Panics
     ///
@@ -940,6 +946,8 @@ impl MetricsRegistry {
     }
 
     /// Start a named metrics span that records duration and count when finished or dropped.
+    ///
+    /// They are recorded as `<name>.duration_ms` and `<name>.total`.
     ///
     /// Correlation context is captured at creation. An explicit finish records its outcome;
     /// dropping without finishing records `unfinished`, not success or inferred cancellation.

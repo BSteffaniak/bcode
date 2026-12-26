@@ -25,6 +25,8 @@ pub struct StartupReport {
     /// Exact artifact's diagnostic identity.
     pub artifact: String,
     /// Launcher identifier inherited by the child, when available.
+    ///
+    /// Read from `BCODE_STARTUP_CORRELATION`; ignored unless it is 1 to 64 ASCII digits or `-`.
     pub correlation: Option<String>,
     /// Wall clock anchor for approximate cross-process alignment only.
     pub started_unix_us: u64,
@@ -32,8 +34,8 @@ pub struct StartupReport {
     pub elapsed_us: u64,
     /// Time not covered by any measured interval (overlaps counted once).
     pub unattributed_us: u64,
-    /// Nonzero when the bounded phase capacity was exhausted. Collection of phases then stops, so
-    /// this does not count every omitted phase.
+    /// Nonzero when the bounded phase capacity was exhausted. Collection of phases and counts then
+    /// stops, so this does not count every omitted phase.
     pub dropped_phases: u64,
     /// Bounded low-cardinality workload counts; absent in older schema-1 reports.
     #[serde(default)]
@@ -54,7 +56,8 @@ pub struct StartupPhase {
     pub subject: Option<String>,
     /// Offset from process entry.
     pub start_us: u64,
-    /// End offset, absent when interrupted or still active.
+    /// End offset, absent while active or if the end was never recorded. A dropped guard records
+    /// one.
     pub end_us: Option<u64>,
     /// `ok`, `error`, or `incomplete`; dropping a guard never implies success.
     pub outcome: String,
@@ -133,7 +136,10 @@ pub fn phase(name: &'static str) -> Phase {
     phase_for(name, "")
 }
 
-/// Start a phase for a plugin ID or diagnostic launch ID. Invalid subjects are omitted.
+/// Start a phase for a plugin ID or diagnostic launch ID.
+///
+/// A subject is omitted if it is empty, over 128 bytes, or has characters other than ASCII
+/// alphanumerics, `.`, `-` and `_`.
 ///
 /// The guard records nothing if collection is not initialized, [`ready`] has been called, phase
 /// capacity is exhausted, or the queue does not accept the phase.
@@ -174,6 +180,8 @@ pub fn phase_for(name: &'static str, subject: &str) -> Phase {
 }
 
 /// Record a bounded, secret-safe workload count while startup collection is active.
+///
+/// Values for one name are summed. Names beyond the first 32 are ignored.
 pub fn count(name: &'static str, value: u64) {
     if let Some(recorder) = RECORDER.get()
         && !recorder.ready.load(std::sync::atomic::Ordering::Relaxed)
@@ -220,7 +228,8 @@ pub fn ready() {
 }
 
 /// Drain queued diagnostics at orderly CLI exit, waiting at most one second.
-/// Returns false when storage failed or the worker did not acknowledge the flush.
+/// Returns false when storage failed or the worker did not acknowledge the flush, and true if
+/// collection was never initialized.
 #[must_use]
 pub fn flush() -> bool {
     let Some(recorder) = RECORDER.get() else {
@@ -238,6 +247,8 @@ fn micros(duration: std::time::Duration) -> u64 {
 }
 
 /// Initialize opt-in collection once for this process, after configuration resolution.
+///
+/// Calls after a successful one ignore their arguments and return `Ok`.
 ///
 /// `started` must be captured at process/application entry. Early setup remains unattributed.
 /// Storage is capped at 32 process reports of 512 KiB, plus fixed lock/temp files.
