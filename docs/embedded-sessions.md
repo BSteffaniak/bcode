@@ -206,7 +206,10 @@ Related contracts: [session persistence](session-persistence-architecture.md),
 * Observation is snapshot-only: every `observation` event carries a complete view that replaces
   the previous one, with a per-observation sequence; changes within 50 ms coalesce. The bridge
   follows the session with the session view follower, which reattaches after daemon restarts.
-  After `observation_ended`, the application observes again.
+  After `observation_ended`, the application observes again, with growing pauses, unless
+  `summary` answers `session_not_found`: a session that Bcode does not find, as after it was
+  deleted, ends its observations for good.
+  `bcode_session_bridge_assistant` does this for its application.
 * Listing waits up to five seconds while discovery is still loading and nothing was found; a
   page reports `degraded` whenever discovery is not complete (for example a fresh store before
   its first discovery) and `unclassified` for candidates an origin filter could not read.

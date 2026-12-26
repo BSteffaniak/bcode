@@ -11,6 +11,9 @@ use crate::{Application, Bridge};
 /// Every request the script received, oldest first (each names its `op`).
 pub type Requests = Arc<Mutex<Vec<serde_json::Value>>>;
 
+/// A conversation the script does not find when asked for its summary.
+pub const MISSING_SESSION: &str = "missing";
+
 /// The frame of a bridge event, such as `{"event": "tool_invoke", ...}`.
 #[must_use]
 pub fn event(event: &serde_json::Value) -> serde_json::Value {
@@ -34,7 +37,8 @@ pub fn tool_call(id: &str, tool: &str, arguments: &serde_json::Value) -> serde_j
 /// A scripted session bridge.
 ///
 /// It gives each request a canned answer, records it, and sends `before(op, n)` (for the n-th
-/// request with that `op`) ahead of its answer. Send events as [`event`]s. It negotiates
+/// request with that `op`) ahead of its answer. Send events as [`event`]s. The n-th `observe`
+/// begins observation `o<n>`. It negotiates
 /// protocol version 1, so writes register as `mutating`, and [`Bridge::open_command`] fails.
 ///
 /// # Panics
@@ -85,7 +89,9 @@ pub async fn scripted(
                         "client_count": 0
                     }
                 }),
-                "observe" => serde_json::json!({"kind": "observing", "observation_id": "o1"}),
+                "observe" => serde_json::json!({
+                    "kind": "observing", "observation_id": format!("o{seen}")
+                }),
                 "list_models" => serde_json::json!({"kind": "models", "models": [
                     {"provider": "openai", "model": "gpt-x", "display_name": "GPT X",
                      "efforts": []}
@@ -102,7 +108,15 @@ pub async fn scripted(
                 _ => serde_json::json!({"kind": "done"}),
             };
             let mut out = before(&op, seen);
-            out.push(serde_json::json!({"frame": "response", "id": frame["id"], "ok": ok}));
+            out.push(
+                if op == "summary" && frame["request"]["session_id"] == MISSING_SESSION {
+                    serde_json::json!({"frame": "response", "id": frame["id"], "error": {
+                        "code": "session_not_found", "message": "session not found"
+                    }})
+                } else {
+                    serde_json::json!({"frame": "response", "id": frame["id"], "ok": ok})
+                },
+            );
             for frame in out {
                 if bridge_write
                     .write_all(format!("{frame}\n").as_bytes())
