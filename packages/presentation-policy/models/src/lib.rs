@@ -68,11 +68,15 @@ pub const UNIT_HEADER_FIELDS: [&str; 11] = [
 pub const GROUP_HEADER_FIELDS: [&str; 9] = [
     "marker", "bullet", "count", "plural", "tool", "tools", "status", "timing", "elapsed",
 ];
-/// Header used for non-group units when no rule sets `header`.
+/// Header the terminal renderer uses for tool, permission, and interaction units when no rule sets
+/// `header`; message units show their title.
 pub const DEFAULT_UNIT_HEADER: [&str; 5] = ["marker", "label", "tool", "status", "timing"];
 /// Header used for group units when no rule sets `header`.
 pub const DEFAULT_GROUP_HEADER: [&str; 5] = ["marker", "count", "tools", "status", "timing"];
 /// Field names that summary templates may substitute.
+///
+/// The terminal renderer leaves `elapsed`, `count`, and `plural` empty in summaries, and fills only
+/// `title`, `tool`, `target`, and `status` in those of message units.
 pub const TEMPLATE_FIELDS: [&str; 9] = [
     "tool",
     "target",
@@ -282,7 +286,8 @@ pub enum FactType {
 }
 
 impl FactType {
-    /// Whether `value` has this type.
+    /// Whether `value` has this type; the line and length limits of [`Self::String`] are not
+    /// checked.
     #[must_use]
     pub const fn admits(self, value: &FactValue) -> bool {
         matches!(
@@ -351,7 +356,8 @@ pub struct PluginPropertySchema {
     /// Value constraints.
     #[serde(flatten)]
     pub value_type: PropertyType,
-    /// Value used when no rule sets the property; satisfies `value_type`.
+    /// Value for when no rule sets the property; satisfies `value_type`. Policy compilation does
+    /// not apply it, so the host must supply it as a rule.
     pub default: FactValue,
 }
 
@@ -402,7 +408,7 @@ pub fn valid_plugin_key(name: &str, plugin: &str) -> bool {
 pub struct UnitFacts {
     /// Unit kind. `None` only for detached test fixtures; matchers on kind fail.
     pub kind: Option<UnitKind>,
-    /// Tool name, for tool units.
+    /// Tool name, for tool and permission units and groups whose members share one.
     pub tool: Option<String>,
     /// Producing plugin id.
     pub producer: Option<String>,
@@ -698,6 +704,10 @@ impl ResolvedSection {
 /// Field names come from [`HEADER_FIELDS`]. A `template` (at most
 /// [`MAX_SUMMARY_TEMPLATE_BYTES`]) substitutes the same names in braces and replaces `fields`;
 /// renderers style each substituted field by its role and literal text as metadata.
+///
+/// The terminal renderer draws only `marker`, `label`, `title`, `tool`, `target`, and `status` on
+/// message units, never draws `count` on non-group units, and draws `bullet`, `plural`, and
+/// `elapsed` on groups only from a `template`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeaderSpec {
@@ -842,7 +852,8 @@ pub struct PropertyPatch {
     /// Placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
-    /// Chrome container recipe id.
+    /// Chrome container recipe id. The terminal renderer does not apply it to tool, permission,
+    /// interaction, or group units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
     /// Legacy part visibility keyed by part name; an alias for
@@ -866,7 +877,8 @@ pub struct PropertyPatch {
     /// Extra indent, in columns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indent: Option<u8>,
-    /// Name presented for the unit's tool (`{tool}`); at most [`MAX_DISPLAY_NAME_BYTES`].
+    /// Name headers present for the unit's tool (`{tool}`); summaries keep the tool's own name.
+    /// Truncated to [`MAX_DISPLAY_NAME_BYTES`] on resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// How body sections are introduced.
@@ -882,6 +894,9 @@ pub struct PropertyPatch {
 
 impl PropertyPatch {
     /// Overlay `other` on this patch; set values in `other` win.
+    ///
+    /// `sections` merge per section and field and `plugin` per key; any other value, such as
+    /// `spacing` or `summary`, is replaced whole, including the fields `other` left at defaults.
     pub fn merge(&mut self, other: &Self) {
         if other.disclosure.is_some() {
             self.disclosure = other.disclosure;
@@ -1156,7 +1171,7 @@ impl FactCondition {
 }
 
 /// Conjunction of fact conditions. Absent conditions always match; a list
-/// matches when any listed value matches.
+/// matches when any listed value matches, and an empty list counts as absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactMatcher {
@@ -1181,7 +1196,8 @@ pub struct FactMatcher {
     /// Turn recency.
     #[serde(default, skip_serializing_if = "OneOrMany::is_unset")]
     pub turn: OneOrMany<TurnRecency>,
-    /// Minimum child-session depth (inclusive).
+    /// Minimum child-session depth (inclusive). The terminal transcript reports every unit at
+    /// depth `0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_depth: Option<u16>,
     /// Line-count buckets.
