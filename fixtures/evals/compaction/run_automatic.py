@@ -10,11 +10,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import tempfile
+import sys
 import time
 
 from verify import load_events, markers
 from verify_automatic import accepted_checkpoint, admitted_turn, attempts, verify_automatic
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from scratch_directory import link_daemon_image, report_scratch, scratch_directory
 
 
 class Driver:
@@ -26,7 +29,7 @@ class Driver:
         self.binary = binary
         self.timeout = timeout
         self.interruption = interruption
-        self.work = Path(tempfile.mkdtemp(prefix="bcode-auto-compaction-")).resolve()
+        self.work = scratch_directory("bcode-auto-compaction-")
         self.repo = self.work / "repo"
         self.repo.mkdir()
         self.control = self.work / "control"
@@ -43,6 +46,7 @@ class Driver:
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("BCODE_")}
         self.env["BCODE_CONFIG"] = str(self.config)
         self.env["BCODE_SOCKET"] = str(self.work / "daemon.sock")
+        link_daemon_image(binary, binary_sha256, self.work / "state", self.env)
         self.base = [str(binary), "--config-only", str(self.config), "--state-root", str(self.work / "state"),
                      "--profile", "offline", "--no-credential-discovery"]
         self.scenario = json.loads((Path(__file__).parent / "scenario.json").read_text())
@@ -416,7 +420,7 @@ enabled = false
         for log in self.logs:
             log.close()
         self.save("artifact-identity.json", json.dumps(self.identity, indent=2))
-        print(f"Artifacts retained: {self.work}")
+        report_scratch(self.work)
 
 
 def main():

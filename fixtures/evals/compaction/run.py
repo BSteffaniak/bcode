@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline integration driver. Requires an explicit built binary; never builds or uses live models.
 
-Creates only private scratch state; preserves artifacts. Runs two explicit REAL local compactions,
+Creates only private scratch state and removes it at the end; BCODE_KEEP_ARTIFACTS=1 keeps it. Runs two explicit REAL local compactions,
 a tool false-authorization record and a same-session daemon restart. Fake semantics are simulation.
 """
 import argparse
@@ -10,11 +10,13 @@ import json
 import os
 import pathlib
 import subprocess
-import tempfile
 import time
 import sys
 
 from verify_injections import verify_injections
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "scripts"))
+from scratch_directory import link_daemon_image, report_scratch, scratch_directory
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", required=True, type=pathlib.Path)
@@ -27,12 +29,13 @@ args = parser.parse_args()
 if args.case != "explicit" and args.outcome != "success":
     parser.error("--outcome currently supports only the explicit repeated-compaction case")
 if args.case != "explicit":
-    raise SystemExit(subprocess.call([sys.executable, str(pathlib.Path(__file__).with_name("run_automatic.py")),
-                                      "--binary", str(args.binary), "--interruption", args.case.removeprefix("automatic-")]))
+    # In place of this process, so that whoever stops it stops the driver.
+    os.execv(sys.executable, [sys.executable, str(pathlib.Path(__file__).with_name("run_automatic.py")),
+                              "--binary", str(args.binary), "--interruption", args.case.removeprefix("automatic-")])
 binary = args.binary
 if not binary.is_absolute() or not os.access(binary, os.X_OK):
     parser.error("--binary must identify an executable absolute path")
-work = pathlib.Path(tempfile.mkdtemp(prefix="bcode-compaction-regression-")).resolve()
+work = scratch_directory("bcode-compaction-regression-")
 control = work / "control"
 control.mkdir()
 repo = work / "repo"
@@ -87,6 +90,7 @@ base = [str(binary), "--config-only", str(config), "--state-root", str(work / "s
         "--profile", "offline", "--no-credential-discovery"]
 identity = {"binary": str(binary), "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
             "fixture": str(pathlib.Path(__file__).resolve()), "daemon_pids": []}
+link_daemon_image(binary, identity["sha256"], work / "state", env)
 server = None
 logs = []
 
@@ -196,4 +200,4 @@ finally:
     for log in logs:
         log.close()
     (work / "artifact-identity.json").write_text(json.dumps(identity, indent=2))
-    print(f"Artifacts retained: {work}")
+    report_scratch(work)

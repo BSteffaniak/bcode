@@ -77,6 +77,8 @@ import tempfile
 import termios
 import time
 
+from scratch_directory import remove_daemon_images, report_scratch, scratch_directory
+
 MAX_CAPTURE = 8 * 1024 * 1024
 MODE = re.compile(rb"\x1b\[\?([0-9;]+)([hl])")
 ALT_MODES = {47, 1047, 1049}
@@ -908,7 +910,7 @@ def self_test():
             pass
         else:
             raise AssertionError("invalid generic step fields accepted")
-    work = Path(tempfile.mkdtemp(prefix="bcode-continuous-pty-selftest-"))
+    work = scratch_directory("bcode-continuous-pty-selftest-")
     fixture_work = work / "review-fixture"
     env, _, _ = isolated_fixture(fixture_work, "/offline/not-loaded.dylib", True, "review")
     repo = fixture_work / "repo"
@@ -1002,7 +1004,8 @@ def self_test():
     run_pty([sys.executable, "-c", fixture + "; raise SystemExit(1)"],
             os.environ.copy(), error_work,
             [{"expect": ["HARNESS_READY"], "send": "q"}], None, 5, exit_code=1)
-    print(f"harness self-test PASS (not product acceptance); artifacts: {work}")
+    print("harness self-test PASS (not product acceptance)")
+    report_scratch(work)
 
 
 def main():
@@ -1133,6 +1136,7 @@ def main():
             (work / "cold-daemon-stop.txt").write_bytes(result.stdout + result.stderr)
             if result.returncode:
                 raise AssertionError("isolated cold-start daemon cleanup failed")
+        remove_daemon_images(work)
     print(f"PASS: {plan.get('name', options.case or 'quick-cancel')} (only specified steps); artifacts: {work}")
 
 

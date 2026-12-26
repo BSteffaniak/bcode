@@ -5,10 +5,11 @@ Optional argument selects an explicit test executable; state and HOME are isolat
 BCODE_TEST_DIFFERENT_CWD=1 starts the daemon in another workspace.
 BCODE_TEST_NATIVE_LOGIN=1 exercises signed-out native terminal login.
 """
-import os, pathlib, tempfile, subprocess, sys, json, pty, fcntl, termios, struct, select, time, signal, hashlib
+import os, pathlib, subprocess, sys, json, pty, fcntl, termios, struct, select, time, signal, hashlib
+from scratch_directory import report_scratch, scratch_directory
 repo=pathlib.Path(__file__).resolve().parents[1]
 binary=pathlib.Path(sys.argv[1]).resolve() if len(sys.argv)>1 else repo/'target/debug/bcode'
-root=pathlib.Path(tempfile.mkdtemp(prefix='bcode-picker-smoke-')).resolve()
+root=scratch_directory('bcode-picker-smoke-')
 native=root/'native';native.mkdir();(native/'scenario').write_text('multi_turn');(native/'application-idle-seconds').write_text('120')
 exe=root/'claude';source=(repo/'packages/bcode/tests/fixtures/harness/claude_native.py').read_text();source=source.replace('session = next(arg.split("=", 1)[1] for arg in sys.argv\n                   if arg.startswith(("--session-id=", "--resume=")))','session = next((arg.split("=", 1)[1] for arg in sys.argv if arg.startswith(("--session-id=", "--resume="))), str(uuid.uuid4()))');exe.write_text('#!'+sys.executable+'\n'+source.split('\n',1)[1]);exe.chmod(0o700)
 login_test=os.environ.get('BCODE_TEST_NATIVE_LOGIN')=='1'
@@ -120,4 +121,4 @@ finally:
   try:proc.wait(timeout=8)
   except subprocess.TimeoutExpired:os.killpg(proc.pid,signal.SIGKILL)
  subprocess.run(args+['server','stop','--force','--yes'],env=env,cwd=root,capture_output=True,timeout=30)
- print('smoke artifacts',root,flush=True)
+ report_scratch(root)

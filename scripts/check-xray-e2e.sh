@@ -30,11 +30,13 @@ fi
 # Python owns the entire isolated subprocess environment and bounded execution.
 # No caller credentials, BCODE_* overrides, proxy settings, or config are inherited.
 exec python3 - "$selection" "$@" <<'PY'
+import atexit
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -64,6 +66,8 @@ for name, offset in selections:
 os.umask(0o077)
 work = Path(tempfile.mkdtemp(prefix="bcode-xray-e2e-"))
 print(f"private acceptance artifacts retained: {work}", flush=True)
+# The evidence stays, without the executables that daemons copied into their state roots.
+atexit.register(lambda: [shutil.rmtree(images, ignore_errors=True) for images in list(work.rglob("daemon-images"))])
 for directory in ("home", "config", "state", "tmp", "work"):
     (work / directory).mkdir(mode=0o700)
 config = work / "config" / "test.toml"

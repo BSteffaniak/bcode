@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -19,6 +20,9 @@ import uuid
 
 from verify import load_events, markers
 from verify_automatic import admitted_turn
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from scratch_directory import remove_daemon_images
 
 CORPUS = Path(__file__).with_name("retention_cases.json")
 FORMAT = "bcode.compaction.retention-run.v1"
@@ -372,6 +376,7 @@ def main():
         raise
     finally:
         write_json(work / "run.json", report)
+        remove_daemon_images(work)
         print(f"Artifacts retained: {work}")
 
 
