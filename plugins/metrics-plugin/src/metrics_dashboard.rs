@@ -127,6 +127,8 @@ pub struct MetricsDashboardSurface {
 }
 
 /// Parse generic dashboard query options, accepting legacy `session_id` as a label filter.
+///
+/// A `query` entry that is missing or cannot be decoded is replaced by the default query.
 #[must_use]
 pub fn dashboard_query_from_options(options: &serde_json::Value) -> MetricsDashboardQuery {
     let mut query = options
@@ -158,6 +160,14 @@ impl MetricsDashboardSurface {
             .collect();
     }
 
+    /// Create a dashboard from the recent events of the log at `metrics_path`, applying `query`.
+    ///
+    /// A path with an extension, such as `events.jsonl`, stands for its parent directory, which
+    /// holds the log segments. A log that cannot be read gives an empty dashboard.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a metrics writer thread is needed for the log and cannot be started.
     #[must_use]
     pub fn load(metrics_path: PathBuf, query: MetricsDashboardQuery) -> Self {
         let (report, query_result, status) = load_report(&metrics_path, &query);
@@ -497,8 +507,8 @@ impl MetricsDashboardSurface {
         )
     }
 
-    /// Route only semantic native events (or pointer events) through the original
-    /// component priority; unresolved physical keyboard input never reaches here.
+    /// Route only semantic native events through the original component priority;
+    /// unresolved physical keyboard input never reaches here.
     fn handle_control_event(&mut self, event: &Event) -> PluginTuiAction {
         match TabBar::new(&dashboard_tabs())
             .styles(metric_tab_styles())

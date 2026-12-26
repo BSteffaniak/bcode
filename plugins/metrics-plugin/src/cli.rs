@@ -19,16 +19,16 @@ struct MetricsCli {
     /// Print the current in-memory metrics snapshot as JSON.
     #[arg(long)]
     json: bool,
-    /// Print the persisted metrics report as JSON.
+    /// Print the daemon's in-memory metrics report as JSON.
     #[arg(long)]
     report: bool,
-    /// Analyze the persisted metrics report.
+    /// Print an analysis of the daemon's in-memory metrics report as JSON.
     #[arg(long)]
     analyze: bool,
-    /// Write a standalone HTML dashboard.
+    /// Write the daemon's in-memory metrics report to this file as JSON.
     #[arg(long)]
     html: Option<PathBuf>,
-    /// Metrics event log path. Defaults to Bcode's persisted metrics store.
+    /// Metrics event log path for the dashboard. Defaults to Bcode's persisted metrics store.
     #[arg(long)]
     path: Option<PathBuf>,
     /// Repository path used for plugin surface context.

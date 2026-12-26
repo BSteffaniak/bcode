@@ -10,7 +10,7 @@ use std::path::PathBuf;
 /// Metrics dashboard surface kind.
 pub const METRICS_DASHBOARD_SURFACE_KIND: &str = "metrics-dashboard";
 
-/// Register metrics TUI surfaces.
+/// Register metrics TUI surfaces and their keymap actions.
 #[must_use]
 pub fn tui_registry() -> PluginTuiRegistry {
     let mut registry = PluginTuiRegistry::default();
