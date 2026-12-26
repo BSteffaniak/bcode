@@ -5,7 +5,9 @@
 //! Tests of the `brouter` binary. They use no network beyond the local host.
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
+
+use serde_json::Value;
 
 /// A home directory with a configuration.
 struct Home {
@@ -36,14 +38,81 @@ impl Home {
             .args(arguments);
         command
     }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.command(arguments)
+            .output()
+            .expect("brouter should run")
+    }
 }
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+const CONFIG: &str = r#"
+    [telemetry]
+    database_path = "~/telemetry.db"
+    [router]
+    default_judge = false
+    [router.metadata]
+    refresh_on_startup = false
+    [providers.box]
+    base_url = "http://127.0.0.1:1/v1"
+    [models.good]
+    provider = "box"
+    model = "good-1"
+    context_window = 100000
+    quality = 90
+    capabilities = ["chat"]
+    [models.fair]
+    provider = "box"
+    model = "fair-1"
+    context_window = 100000
+    quality = 50
+    input_cost_per_million = 0.0
+    output_cost_per_million = 0.0
+    capabilities = ["chat"]
+    [router.profiles.fair_only]
+    allow = [{ models = ["fair"] }]
+"#;
+
+#[test]
+fn validate_and_serve_report_the_same_mistakes() {
+    let home = Home::new(
+        "[router]\ndefault_objective = \"best\"\n\
+         [[router.profiles.p.deny]]\ncapabilities = [\"visoin\"]",
+    );
+
+    let validated = home.run(&["validate"]);
+    let served = home.run(&["serve"]);
+    let json = home.run(&["check-config", "--json"]);
+
+    assert!(!validated.status.success() && !served.status.success() && !json.status.success());
+    let mistakes = text(&validated.stderr);
+    assert!(mistakes.contains("router.default_objective") && mistakes.contains("visoin"));
+    assert_eq!(text(&served.stderr), mistakes);
+    let report: Value = serde_json::from_slice(&json.stdout).expect("output should be JSON");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["errors"].as_array().map(Vec::len), Some(2));
+}
+
+#[test]
+fn validate_reports_unknown_keys_and_unused_settings() {
+    let unknown = Home::new("[router]\ndefault_objektive = \"cheapest\"").run(&["validate"]);
+    assert!(!unknown.status.success());
+    assert!(text(&unknown.stderr).contains("default_objektive"));
+
+    let unused = Home::new("[router]\ndebug_headers = true");
+    let validated = unused.run(&["validate"]);
+    assert!(validated.status.success());
+    assert!(text(&validated.stderr).contains("warning: router.debug_headers"));
+    assert!(!unused.run(&["validate", "--strict"]).status.success());
+}
+
 #[cfg(unix)]
 mod unix {
+    use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
     use std::process::{Child, Stdio};
     use std::time::{Duration, Instant};
@@ -74,8 +143,8 @@ mod unix {
     }
 
     #[test]
-    fn the_log_of_a_stopped_server_is_complete() {
-        let home = Home::new("[telemetry]\ndisabled = true");
+    fn sessions_and_logs_of_a_stopped_server_are_complete() {
+        let home = Home::new(CONFIG);
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
             .expect("a port should be free")
@@ -86,7 +155,21 @@ mod unix {
                 .spawn()
                 .expect("brouter should start"),
         );
-        drop(connect(port));
+        let body = r#"{"model":"brouter/auto","messages":[{"role":"user","content":"hello"}]}"#;
+        let mut stream = connect(port);
+        write!(
+            stream,
+            "POST /v1/chat/completions HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
+             x-brouter-session: my-session\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("request should be sent");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("the server should answer");
+        // Nothing listens at the provider, which does not matter here.
+        assert!(response.starts_with("HTTP/1.1 5"), "{response}");
 
         let killed = Command::new("kill")
             .arg(server.0.id().to_string())
@@ -99,6 +182,9 @@ mod unix {
         let log = std::fs::read_to_string(home.path("brouter.log")).expect("there is a log");
         let last = log.lines().last().unwrap_or_default();
         assert!(last.contains("stopping brouter server"), "{log}");
+        assert!(home.path("telemetry.db").exists());
+        let sessions = home.run(&["sessions", "list"]);
+        assert!(text(&sessions.stdout).contains("my-session"));
     }
 
     #[test]

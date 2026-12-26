@@ -255,6 +255,10 @@ pub struct CandidateSelector {
     pub providers: Vec<brouter_provider_models::ProviderId>,
     /// The model must have all of these.
     pub capabilities: Vec<ModelCapability>,
+    /// Required names that are no known capability. No model has them, so a
+    /// selector with one matches nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_capabilities: Vec<String>,
     /// The model must have all of these attribute values.
     pub attributes: BTreeMap<String, String>,
 }
@@ -267,6 +271,7 @@ impl CandidateSelector {
             && self.upstream_models.is_empty()
             && self.providers.is_empty()
             && self.capabilities.is_empty()
+            && self.unknown_capabilities.is_empty()
             && self.attributes.is_empty()
     }
 }

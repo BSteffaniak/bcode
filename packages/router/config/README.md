@@ -19,7 +19,8 @@ let models = brouter_config::routeable_models(&config);
 4. `./brouter.toml`
 
 `load_config` applies provider presets, providers auto-detected from environment variables, and
-other defaults before validating. It fails on a model that names an unknown provider or sets
-`context_window = 0`; `validate_config_warnings` reports non-fatal problems.
+other defaults before validating. It fails on unknown keys and on every mistake that `validate_config`
+finds, such as an unknown capability in a selector or a negative budget. `validate_config_warnings`
+reports what is allowed but probably not meant, such as a setting without effect.
 
 See the [configuration schema](../docs/config.md) and [example configuration](../brouter.example.toml).

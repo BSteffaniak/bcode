@@ -4,6 +4,8 @@
 
 //! Configuration loading, validation, and conversion helpers for brouter.
 
+mod validation;
+
 use std::path::{Path, PathBuf};
 
 use brouter_catalog::FallbackCatalog;
@@ -11,16 +13,19 @@ use brouter_catalog_models::{
     MetadataOverrideMode, MetadataProvenance, MetadataSource, ResolvedModelMetadata,
 };
 use brouter_config_models::{
-    BrouterConfig, ProviderConfig, ProviderIntrospectionConfig, ProviderKind,
+    BrouterConfig, CandidateSelectorConfig, DenyRuleConfig, ProviderConfig,
+    ProviderIntrospectionConfig, ProviderKind,
 };
-use brouter_introspection_models::{CatalogModel, IntrospectionSnapshot};
+use brouter_introspection_models::{CatalogModel, IntrospectionSnapshot, MetadataField};
 use brouter_provider_models::{ModelCapability, ModelId, ProviderId, RouteableModel};
 use brouter_router_models::{
     CandidateDenyRule, CandidateSelector, ContextPolicy, JudgeConfig, JudgeOutput,
-    JudgeShortlistConfig, JudgeShortlistDeny, JudgeTrigger, RoutingObjective, RoutingProfile,
-    RoutingRule, ScoringWeights,
+    JudgeShortlistConfig, JudgeShortlistDeny, JudgeTrigger, PromptIntent, RoutingObjective,
+    RoutingProfile, RoutingRule, ScoringWeights,
 };
 use thiserror::Error;
+
+pub use validation::{ConfigProblem, validate_config, validate_config_warnings};
 
 /// Configuration loading and validation error.
 #[derive(Debug, Error)]
@@ -37,13 +42,9 @@ pub enum ConfigError {
         path: String,
         source: toml::de::Error,
     },
-    #[error("model {model_id} references unknown provider {provider_id}")]
-    UnknownProvider {
-        model_id: String,
-        provider_id: String,
-    },
-    #[error("model {model_id} has context_window = 0")]
-    EmptyContextWindow { model_id: String },
+    /// The configuration does not mean what it says; all mistakes are listed.
+    #[error("{}", mistakes.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]
+    Invalid { mistakes: Vec<ConfigProblem> },
 }
 
 /// Resolves a brouter config file path using the following priority:
@@ -126,8 +127,8 @@ fn xdg_config_path() -> Option<PathBuf> {
 /// Returns an error when:
 ///
 /// * The file cannot be read.
-/// * The TOML cannot be parsed.
-/// * The parsed configuration is invalid.
+/// * The TOML cannot be parsed or holds an unknown key.
+/// * The parsed configuration is invalid, see [`validate_config`].
 pub fn load_config(path: &Path) -> Result<BrouterConfig, ConfigError> {
     let contents = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
         path: path.display().to_string(),
@@ -143,10 +144,35 @@ pub fn load_config(path: &Path) -> Result<BrouterConfig, ConfigError> {
     Ok(config)
 }
 
+/// Expands a leading `~/` in a configured path to the home directory.
+#[must_use]
+pub fn expand_user_path(path: &str) -> PathBuf {
+    if let Some(stripped) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(stripped);
+    }
+    PathBuf::from(path)
+}
+
+/// Returns the telemetry database that a configuration names, or `None` if
+/// telemetry is disabled or has no database.
+#[must_use]
+pub fn telemetry_database_path(config: &BrouterConfig) -> Option<PathBuf> {
+    if config.telemetry.disabled {
+        return None;
+    }
+    config
+        .telemetry
+        .database_path
+        .as_deref()
+        .map(expand_user_path)
+}
+
 /// Applies provider presets, environment auto-detection, and default policies.
 ///
-/// Adding a provider from the environment also turns
-/// `router.metadata.refresh_on_startup` on, even if it was configured as false.
+/// What is configured explicitly stays as it is, except that a preset decides
+/// the kind of its provider.
 pub fn apply_default_config(config: &mut BrouterConfig) {
     apply_provider_presets(config);
     apply_env_provider_autodetection(config);
@@ -165,97 +191,98 @@ fn apply_provider_presets(config: &mut BrouterConfig) {
             .as_deref()
             .unwrap_or(provider_id)
             .to_lowercase();
+        // The provider id is only a hint, which an explicit other kind refutes.
+        let is_other_kind = provider.kind != ProviderKind::default()
+            && preset_kind(&preset).is_some_and(|kind| kind != provider.kind);
+        if provider.preset.is_none() && is_other_kind {
+            continue;
+        }
         apply_provider_preset(provider, &preset);
     }
 }
 
+/// Returns the provider kind of a preset, or `None` for an unknown preset.
+fn preset_kind(preset: &str) -> Option<ProviderKind> {
+    match preset {
+        "openrouter" | "openai" | "ollama" | "deepseek" => Some(ProviderKind::OpenAiCompatible),
+        "anthropic" => Some(ProviderKind::Anthropic),
+        _ => None,
+    }
+}
+
 fn apply_provider_preset(provider: &mut ProviderConfig, preset: &str) {
+    let Some(kind) = preset_kind(preset) else {
+        return;
+    };
+    provider.kind = kind;
+    provider.introspection.enabled.get_or_insert(true);
     match preset {
         "openrouter" => {
-            provider.kind = ProviderKind::OpenAiCompatible;
             provider
                 .base_url
                 .get_or_insert_with(|| "https://openrouter.ai/api/v1".to_string());
             provider
                 .api_key_env
                 .get_or_insert_with(|| "OPENROUTER_API_KEY".to_string());
-            provider.introspection.enabled = true;
-            provider.introspection.catalog = true;
-            provider.introspection.account = true;
+            provider.introspection.account.get_or_insert(true);
         }
         "openai" => {
-            provider.kind = ProviderKind::OpenAiCompatible;
             provider
                 .base_url
                 .get_or_insert_with(|| "https://api.openai.com/v1".to_string());
             provider
                 .api_key_env
                 .get_or_insert_with(|| "OPENAI_API_KEY".to_string());
-            provider.introspection.enabled = true;
-            provider.introspection.catalog = true;
         }
         "anthropic" => {
-            provider.kind = ProviderKind::Anthropic;
             provider
                 .base_url
                 .get_or_insert_with(|| "https://api.anthropic.com/v1".to_string());
             provider
                 .api_key_env
                 .get_or_insert_with(|| "ANTHROPIC_API_KEY".to_string());
-            provider.introspection.enabled = true;
-            provider.introspection.catalog = true;
         }
         "ollama" => {
-            provider.kind = ProviderKind::OpenAiCompatible;
             provider.base_url.get_or_insert_with(|| {
                 std::env::var("OLLAMA_HOST").map_or_else(
                     |_| "http://localhost:11434/v1".to_string(),
                     |host| format!("{}/v1", host.trim_end_matches('/')),
                 )
             });
-            provider.introspection.enabled = true;
-            provider.introspection.catalog = true;
         }
         "deepseek" => {
-            provider.kind = ProviderKind::OpenAiCompatible;
             provider
                 .base_url
                 .get_or_insert_with(|| "https://api.deepseek.com/v1".to_string());
             provider
                 .api_key_env
                 .get_or_insert_with(|| "DEEPSEEK_API_KEY".to_string());
-            provider.introspection.enabled = true;
-            provider.introspection.catalog = true;
         }
         _ => {}
     }
 }
 
 fn apply_env_provider_autodetection(config: &mut BrouterConfig) {
-    let mut added_provider = false;
     if std::env::var_os("OPENROUTER_API_KEY").is_some() {
-        added_provider |= insert_auto_provider(config, "openrouter", "openrouter");
+        insert_auto_provider(config, "openrouter", "openrouter");
     }
     if std::env::var_os("OPENAI_API_KEY").is_some() {
-        added_provider |= insert_auto_provider(config, "openai", "openai");
+        insert_auto_provider(config, "openai", "openai");
     }
     if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
-        added_provider |= insert_auto_provider(config, "anthropic", "anthropic");
+        insert_auto_provider(config, "anthropic", "anthropic");
     }
     if std::env::var_os("OLLAMA_HOST").is_some() {
-        added_provider |= insert_auto_provider(config, "ollama", "ollama");
+        insert_auto_provider(config, "ollama", "ollama");
     }
     if std::env::var_os("DEEPSEEK_API_KEY").is_some() {
-        added_provider |= insert_auto_provider(config, "deepseek", "deepseek");
-    }
-    if added_provider {
-        config.router.metadata.refresh_on_startup = true;
+        insert_auto_provider(config, "deepseek", "deepseek");
     }
 }
 
-fn insert_auto_provider(config: &mut BrouterConfig, provider_id: &str, preset: &str) -> bool {
+fn insert_auto_provider(config: &mut BrouterConfig, provider_id: &str, preset: &str) {
     if config.providers.contains_key(provider_id) {
-        return false;
+        return;
     }
     let mut provider = ProviderConfig {
         kind: ProviderKind::OpenAiCompatible,
@@ -276,7 +303,6 @@ fn insert_auto_provider(config: &mut BrouterConfig, provider_id: &str, preset: &
     };
     apply_provider_preset(&mut provider, preset);
     config.providers.insert(provider_id.to_string(), provider);
-    true
 }
 
 /// Returns default `omit_request_fields` based on the provider `base_url`.
@@ -317,24 +343,22 @@ fn apply_default_provider_introspection(config: &mut BrouterConfig) {
         }
         match provider.kind {
             ProviderKind::OpenaiCodex => {
-                provider.introspection.enabled = true;
-                provider.introspection.account = true;
-                provider.introspection.limits = true;
+                provider.introspection.enabled.get_or_insert(true);
+                provider.introspection.account.get_or_insert(true);
+                provider.introspection.limits.get_or_insert(true);
                 apply_openai_codex_control_defaults(provider);
             }
             ProviderKind::OpenAiCompatible => {
                 if provider.base_url.is_some() {
-                    provider.introspection.enabled = true;
-                    provider.introspection.catalog = true;
+                    provider.introspection.enabled.get_or_insert(true);
                 }
                 if is_openrouter_like(provider_id, provider) {
-                    provider.introspection.account = true;
+                    provider.introspection.account.get_or_insert(true);
                 }
             }
             ProviderKind::Anthropic => {
                 if provider.base_url.is_some() || provider.api_key_env.is_some() {
-                    provider.introspection.enabled = true;
-                    provider.introspection.catalog = true;
+                    provider.introspection.enabled.get_or_insert(true);
                 }
             }
         }
@@ -420,7 +444,7 @@ fn apply_default_metadata_policy(config: &mut BrouterConfig) {
     if !config
         .providers
         .values()
-        .any(|provider| provider.introspection.enabled && !provider.introspection.disabled)
+        .any(|provider| provider.introspection.is_enabled())
     {
         return;
     }
@@ -459,487 +483,6 @@ fn apply_default_dynamic_policy(config: &mut BrouterConfig) {
         .disable_attributes_when_low
         .entry("reasoning_effort".to_string())
         .or_insert_with(|| "high".to_string());
-}
-
-/// Validates a parsed brouter configuration.
-///
-/// # Errors
-///
-/// Returns an error when a model references an unknown provider or declares an
-/// invalid context window.
-pub fn validate_config(config: &BrouterConfig) -> Result<(), ConfigError> {
-    for (model_id, model) in &config.models {
-        if !config.providers.contains_key(&model.provider) {
-            return Err(ConfigError::UnknownProvider {
-                model_id: model_id.clone(),
-                provider_id: model.provider.clone(),
-            });
-        }
-        if model.context_window == Some(0) {
-            return Err(ConfigError::EmptyContextWindow {
-                model_id: model_id.clone(),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Configuration validation warning.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfigWarning {
-    ServerApiKeyEnvMissing {
-        env_var: String,
-    },
-    UnknownModelCapability {
-        model_id: String,
-        capability: String,
-    },
-    /// Neither the model's `capabilities` nor its fallback catalog entry lists the
-    /// chat or embeddings capability.
-    ModelMissingChatCapability {
-        model_id: String,
-    },
-    OpenAiCompatibleProviderMissingBaseUrl {
-        provider_id: String,
-    },
-    ProviderApiKeyEnvMissing {
-        provider_id: String,
-        env_var: String,
-    },
-    UnknownRuleIntent {
-        rule_name: String,
-        intent: String,
-    },
-    UnknownDefaultObjective {
-        objective: String,
-    },
-    DefaultLocalOnlyWithoutLocalModel,
-    UnknownRuleObjective {
-        rule_name: String,
-        objective: String,
-    },
-    UnknownRuleCapability {
-        rule_name: String,
-        capability: String,
-    },
-    LocalOnlyRuleWithoutLocalModel {
-        rule_name: String,
-    },
-    UnknownAliasTarget {
-        alias: String,
-        target: String,
-    },
-    UnknownGroupModel {
-        group: String,
-        model_id: String,
-    },
-    UnknownDefaultProfile {
-        profile: String,
-    },
-    UnknownProfileModel {
-        profile: String,
-        model_id: String,
-    },
-    UnknownProfileProvider {
-        profile: String,
-        provider_id: String,
-    },
-    UnknownProfileCapability {
-        profile: String,
-        capability: String,
-    },
-    UnknownProfileObjective {
-        profile: String,
-        objective: String,
-    },
-    /// No context window is set in the model's configuration, metadata overrides, or
-    /// fallback catalog entry. Live provider metadata is not consulted.
-    MissingModelContextMetadata {
-        model_id: String,
-    },
-    /// A `force` metadata override gives neither a `reason` nor a `source_url`.
-    ForcedMetadataOverrideMissingProvenance {
-        model_id: String,
-    },
-}
-
-impl std::fmt::Display for ConfigWarning {
-    #[allow(clippy::too_many_lines)]
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ServerApiKeyEnvMissing { env_var } => write!(
-                formatter,
-                "server references missing API key environment variable {env_var}"
-            ),
-            Self::UnknownModelCapability {
-                model_id,
-                capability,
-            } => {
-                write!(
-                    formatter,
-                    "model {model_id} declares unknown capability {capability}"
-                )
-            }
-            Self::ModelMissingChatCapability { model_id } => {
-                write!(
-                    formatter,
-                    "model {model_id} does not declare chat or embeddings capability"
-                )
-            }
-            Self::OpenAiCompatibleProviderMissingBaseUrl { provider_id } => write!(
-                formatter,
-                "open-ai-compatible provider {provider_id} is missing base_url"
-            ),
-            Self::ProviderApiKeyEnvMissing {
-                provider_id,
-                env_var,
-            } => write!(
-                formatter,
-                "provider {provider_id} references missing environment variable {env_var}"
-            ),
-            Self::UnknownRuleIntent { rule_name, intent } => {
-                write!(
-                    formatter,
-                    "rule {rule_name} declares unknown intent {intent}"
-                )
-            }
-            Self::UnknownDefaultObjective { objective } => {
-                write!(
-                    formatter,
-                    "router declares unknown default objective {objective}"
-                )
-            }
-            Self::DefaultLocalOnlyWithoutLocalModel => write!(
-                formatter,
-                "router default objective can select local_only but no model declares local capability"
-            ),
-            Self::UnknownRuleObjective {
-                rule_name,
-                objective,
-            } => write!(
-                formatter,
-                "rule {rule_name} declares unknown objective {objective}"
-            ),
-            Self::UnknownRuleCapability {
-                rule_name,
-                capability,
-            } => write!(
-                formatter,
-                "rule {rule_name} declares unknown capability {capability}"
-            ),
-            Self::LocalOnlyRuleWithoutLocalModel { rule_name } => write!(
-                formatter,
-                "rule {rule_name} can select local_only but no model declares local capability"
-            ),
-            Self::UnknownAliasTarget { alias, target } => {
-                write!(formatter, "alias {alias} references unknown model {target}")
-            }
-            Self::UnknownGroupModel { group, model_id } => {
-                write!(
-                    formatter,
-                    "group {group} references unknown model {model_id}"
-                )
-            }
-            Self::UnknownDefaultProfile { profile } => {
-                write!(
-                    formatter,
-                    "router default profile {profile} is not configured"
-                )
-            }
-            Self::UnknownProfileModel { profile, model_id } => write!(
-                formatter,
-                "profile {profile} references unknown model {model_id}"
-            ),
-            Self::UnknownProfileProvider {
-                profile,
-                provider_id,
-            } => write!(
-                formatter,
-                "profile {profile} references unknown provider {provider_id}"
-            ),
-            Self::UnknownProfileCapability {
-                profile,
-                capability,
-            } => write!(
-                formatter,
-                "profile {profile} declares unknown capability {capability}"
-            ),
-            Self::UnknownProfileObjective { profile, objective } => write!(
-                formatter,
-                "profile {profile} declares unknown objective {objective}"
-            ),
-            Self::MissingModelContextMetadata { model_id } => write!(
-                formatter,
-                "model {model_id} has no context metadata from config, override, or fallback catalog"
-            ),
-            Self::ForcedMetadataOverrideMissingProvenance { model_id } => write!(
-                formatter,
-                "model {model_id} uses forced metadata overrides without reason or source_url"
-            ),
-        }
-    }
-}
-
-/// Returns non-fatal configuration validation warnings.
-#[must_use]
-pub fn validate_config_warnings(config: &BrouterConfig) -> Vec<ConfigWarning> {
-    let mut warnings = Vec::new();
-    collect_server_warnings(config, &mut warnings);
-    collect_provider_warnings(config, &mut warnings);
-    collect_model_warnings(config, &mut warnings);
-    collect_alias_warnings(config, &mut warnings);
-    collect_profile_warnings(config, &mut warnings);
-    collect_rule_warnings(config, &mut warnings);
-    warnings
-}
-
-fn collect_server_warnings(config: &BrouterConfig, warnings: &mut Vec<ConfigWarning>) {
-    if let Some(env_var) = &config.server.api_key_env
-        && std::env::var_os(env_var).is_none()
-    {
-        warnings.push(ConfigWarning::ServerApiKeyEnvMissing {
-            env_var: env_var.clone(),
-        });
-    }
-}
-
-fn collect_provider_warnings(config: &BrouterConfig, warnings: &mut Vec<ConfigWarning>) {
-    for (provider_id, provider) in &config.providers {
-        if matches!(provider.kind, ProviderKind::OpenAiCompatible) && provider.base_url.is_none() {
-            warnings.push(ConfigWarning::OpenAiCompatibleProviderMissingBaseUrl {
-                provider_id: provider_id.clone(),
-            });
-        }
-        if let Some(env_var) = &provider.api_key_env
-            && std::env::var_os(env_var).is_none()
-        {
-            warnings.push(ConfigWarning::ProviderApiKeyEnvMissing {
-                provider_id: provider_id.clone(),
-                env_var: env_var.clone(),
-            });
-        }
-    }
-}
-
-fn collect_model_warnings(config: &BrouterConfig, warnings: &mut Vec<ConfigWarning>) {
-    let catalog = FallbackCatalog::default();
-    for (model_id, model) in &config.models {
-        let mut has_chat = false;
-        let mut has_embeddings = false;
-        for capability in &model.capabilities {
-            match capability.parse() {
-                Ok(brouter_provider_models::ModelCapability::Chat) => has_chat = true,
-                Ok(brouter_provider_models::ModelCapability::Embeddings) => has_embeddings = true,
-                Ok(_) => {}
-                Err(_) => warnings.push(ConfigWarning::UnknownModelCapability {
-                    model_id: model_id.clone(),
-                    capability: capability.clone(),
-                }),
-            }
-        }
-        let catalog_model = config.providers.get(&model.provider).and_then(|provider| {
-            catalog.find(
-                provider.kind,
-                &provider_family(&model.provider, provider.kind, provider.base_url.as_deref()),
-                &model.model,
-            )
-        });
-        if let Some(catalog_model) = catalog_model.as_ref() {
-            for capability in &catalog_model.capabilities {
-                match capability.parse() {
-                    Ok(ModelCapability::Chat) => has_chat = true,
-                    Ok(ModelCapability::Embeddings) => has_embeddings = true,
-                    Ok(_) | Err(_) => {}
-                }
-            }
-        }
-        if !has_chat && !has_embeddings {
-            warnings.push(ConfigWarning::ModelMissingChatCapability {
-                model_id: model_id.clone(),
-            });
-        }
-        let override_config = model.metadata_overrides.as_ref();
-        if model.context_window.is_none()
-            && override_config
-                .and_then(|overrides| overrides.context_window)
-                .is_none()
-            && catalog_model
-                .and_then(|metadata| metadata.context_window)
-                .is_none()
-        {
-            warnings.push(ConfigWarning::MissingModelContextMetadata {
-                model_id: model_id.clone(),
-            });
-        }
-        if override_config.is_some_and(|overrides| {
-            MetadataOverrideMode::from_name(&overrides.mode) == MetadataOverrideMode::Force
-                && overrides.reason.is_none()
-                && overrides.source_url.is_none()
-        }) {
-            warnings.push(ConfigWarning::ForcedMetadataOverrideMissingProvenance {
-                model_id: model_id.clone(),
-            });
-        }
-    }
-}
-
-fn collect_alias_warnings(config: &BrouterConfig, warnings: &mut Vec<ConfigWarning>) {
-    for (alias, target) in &config.router.aliases {
-        if !config.models.contains_key(target) {
-            warnings.push(ConfigWarning::UnknownAliasTarget {
-                alias: alias.clone(),
-                target: target.clone(),
-            });
-        }
-    }
-    for (group, models) in &config.router.groups {
-        for model_id in models {
-            if !config.models.contains_key(model_id) {
-                warnings.push(ConfigWarning::UnknownGroupModel {
-                    group: group.clone(),
-                    model_id: model_id.clone(),
-                });
-            }
-        }
-    }
-}
-
-fn collect_profile_warnings(config: &BrouterConfig, warnings: &mut Vec<ConfigWarning>) {
-    if let Some(default_profile) = &config.router.default_profile
-        && !config.router.profiles.contains_key(default_profile)
-    {
-        warnings.push(ConfigWarning::UnknownDefaultProfile {
-            profile: default_profile.clone(),
-        });
-    }
-    for (profile_name, profile) in &config.router.profiles {
-        if let Some(objective) = &profile.objective
-            && !is_known_objective(objective)
-        {
-            warnings.push(ConfigWarning::UnknownProfileObjective {
-                profile: profile_name.clone(),
-                objective: objective.clone(),
-            });
-        }
-        for selector in &profile.allow {
-            collect_selector_warnings(config, warnings, profile_name, selector);
-        }
-        for deny in &profile.deny {
-            let selector = brouter_config_models::CandidateSelectorConfig {
-                models: deny.models.clone(),
-                upstream_models: deny.upstream_models.clone(),
-                providers: deny.providers.clone(),
-                capabilities: deny.capabilities.clone(),
-                attributes: deny.attributes.clone(),
-            };
-            collect_selector_warnings(config, warnings, profile_name, &selector);
-        }
-    }
-}
-
-fn collect_selector_warnings(
-    config: &BrouterConfig,
-    warnings: &mut Vec<ConfigWarning>,
-    profile_name: &str,
-    selector: &brouter_config_models::CandidateSelectorConfig,
-) {
-    for model_id in &selector.models {
-        if !config.models.contains_key(model_id) {
-            warnings.push(ConfigWarning::UnknownProfileModel {
-                profile: profile_name.to_string(),
-                model_id: model_id.clone(),
-            });
-        }
-    }
-    for provider_id in &selector.providers {
-        if !config.providers.contains_key(provider_id) {
-            warnings.push(ConfigWarning::UnknownProfileProvider {
-                profile: profile_name.to_string(),
-                provider_id: provider_id.clone(),
-            });
-        }
-    }
-    for capability in &selector.capabilities {
-        if capability
-            .parse::<brouter_provider_models::ModelCapability>()
-            .is_err()
-        {
-            warnings.push(ConfigWarning::UnknownProfileCapability {
-                profile: profile_name.to_string(),
-                capability: capability.clone(),
-            });
-        }
-    }
-}
-
-fn collect_rule_warnings(config: &BrouterConfig, warnings: &mut Vec<ConfigWarning>) {
-    let has_local_model = config.models.values().any(|model| {
-        model
-            .capabilities
-            .iter()
-            .any(|capability| capability == "local")
-    });
-    if !is_known_objective(&config.router.default_objective) {
-        warnings.push(ConfigWarning::UnknownDefaultObjective {
-            objective: config.router.default_objective.clone(),
-        });
-    }
-    if matches!(
-        config.router.default_objective.as_str(),
-        "local_only" | "local-only" | "local"
-    ) && !has_local_model
-    {
-        warnings.push(ConfigWarning::DefaultLocalOnlyWithoutLocalModel);
-    }
-    for rule in &config.router.rules {
-        if let Some(intent) = &rule.intent
-            && intent
-                .parse::<brouter_router_models::PromptIntent>()
-                .is_err()
-        {
-            warnings.push(ConfigWarning::UnknownRuleIntent {
-                rule_name: rule.name.clone(),
-                intent: intent.clone(),
-            });
-        }
-        if let Some(objective) = &rule.objective {
-            if !is_known_objective(objective) {
-                warnings.push(ConfigWarning::UnknownRuleObjective {
-                    rule_name: rule.name.clone(),
-                    objective: objective.clone(),
-                });
-            }
-            if matches!(objective.as_str(), "local_only" | "local-only" | "local")
-                && !has_local_model
-            {
-                warnings.push(ConfigWarning::LocalOnlyRuleWithoutLocalModel {
-                    rule_name: rule.name.clone(),
-                });
-            }
-        }
-        for capability in rule
-            .prefer_capabilities
-            .iter()
-            .chain(rule.require_capabilities.iter())
-        {
-            if capability
-                .parse::<brouter_provider_models::ModelCapability>()
-                .is_err()
-            {
-                warnings.push(ConfigWarning::UnknownRuleCapability {
-                    rule_name: rule.name.clone(),
-                    capability: capability.clone(),
-                });
-            }
-        }
-    }
-}
-
-fn is_known_objective(value: &str) -> bool {
-    matches!(
-        value,
-        "cheapest" | "fastest" | "balanced" | "strongest" | "local_only" | "local-only" | "local"
-    )
 }
 
 /// Converts router scoring configuration into concrete scoring weights.
@@ -1116,9 +659,8 @@ pub const fn context_policy(config: &BrouterConfig) -> ContextPolicy {
 /// `local`, and `conserve_quota` profiles. A configured profile with the same name
 /// replaces the built-in one.
 ///
-/// Unrecognized objective names become `balanced`. Unrecognized capability names
-/// are dropped, so an `allow` or `deny` selector left with no condition matches
-/// every model.
+/// Unrecognized objective names, which [`validate_config`] rejects, become
+/// `balanced`. A selector with an unrecognized capability name matches no model.
 #[must_use]
 pub fn routing_profiles(
     config: &BrouterConfig,
@@ -1137,7 +679,7 @@ pub fn routing_profiles(
                     .deny
                     .iter()
                     .map(|deny| CandidateDenyRule {
-                        selector: deny_selector_config(deny),
+                        selector: selector_config(&deny_selector(deny)),
                         reason: deny.reason.clone(),
                         hard: deny.hard,
                         penalty: deny.penalty,
@@ -1217,7 +759,7 @@ fn default_routing_profiles() -> std::collections::BTreeMap<String, RoutingProfi
     ])
 }
 
-fn selector_config(selector: &brouter_config_models::CandidateSelectorConfig) -> CandidateSelector {
+fn selector_config(selector: &CandidateSelectorConfig) -> CandidateSelector {
     CandidateSelector {
         models: selector.models.iter().cloned().map(ModelId::new).collect(),
         upstream_models: selector.upstream_models.clone(),
@@ -1227,44 +769,44 @@ fn selector_config(selector: &brouter_config_models::CandidateSelectorConfig) ->
             .cloned()
             .map(ProviderId::new)
             .collect(),
-        capabilities: selector
+        capabilities: parse_capabilities(&selector.capabilities),
+        unknown_capabilities: selector
             .capabilities
             .iter()
-            .filter_map(|capability| capability.parse().ok())
+            .filter(|capability| capability.parse::<ModelCapability>().is_err())
+            .cloned()
             .collect(),
         attributes: selector.attributes.clone(),
     }
 }
 
-fn deny_selector_config(deny: &brouter_config_models::DenyRuleConfig) -> CandidateSelector {
-    CandidateSelector {
-        models: deny.models.iter().cloned().map(ModelId::new).collect(),
+/// Returns the matching fields of a deny rule.
+fn deny_selector(deny: &DenyRuleConfig) -> CandidateSelectorConfig {
+    CandidateSelectorConfig {
+        models: deny.models.clone(),
         upstream_models: deny.upstream_models.clone(),
-        providers: deny
-            .providers
-            .iter()
-            .cloned()
-            .map(ProviderId::new)
-            .collect(),
-        capabilities: deny
-            .capabilities
-            .iter()
-            .filter_map(|capability| capability.parse().ok())
-            .collect(),
+        providers: deny.providers.clone(),
+        capabilities: deny.capabilities.clone(),
         attributes: deny.attributes.clone(),
     }
 }
 
 /// Converts configured router rules into runtime routing rules.
 ///
-/// Unrecognized intent and capability names are dropped, and unrecognized objective
-/// names become `balanced`.
+/// A rule with an unrecognized intent is dropped, as it would match other prompts
+/// than it says. Unrecognized capability names are dropped too, and unrecognized
+/// objective names become `balanced`. [`validate_config`] rejects all of them.
 #[must_use]
 pub fn routing_rules(config: &BrouterConfig) -> Vec<RoutingRule> {
     config
         .router
         .rules
         .iter()
+        .filter(|rule| {
+            rule.intent
+                .as_ref()
+                .is_none_or(|intent| intent.parse::<PromptIntent>().is_ok())
+        })
         .map(|rule| RoutingRule {
             name: rule.name.clone(),
             when_contains: rule
@@ -1277,16 +819,8 @@ pub fn routing_rules(config: &BrouterConfig) -> Vec<RoutingRule> {
                 .as_deref()
                 .and_then(|intent| intent.parse().ok()),
             objective: rule.objective.as_deref().map(RoutingObjective::from_name),
-            prefer_capabilities: rule
-                .prefer_capabilities
-                .iter()
-                .filter_map(|capability| capability.parse().ok())
-                .collect(),
-            require_capabilities: rule
-                .require_capabilities
-                .iter()
-                .filter_map(|capability| capability.parse().ok())
-                .collect(),
+            prefer_capabilities: parse_capabilities(&rule.prefer_capabilities),
+            require_capabilities: parse_capabilities(&rule.require_capabilities),
             prefer_attributes: rule.prefer_attributes.clone(),
             require_attributes: rule.require_attributes.clone(),
             llm_judge: rule.llm_judge,
@@ -1518,7 +1052,7 @@ fn catalog_model_to_routeable(
     snapshot: &IntrospectionSnapshot,
     catalog_model: &CatalogModel,
 ) -> Option<RouteableModel> {
-    let context_window = catalog_model.fields.context_window.value?;
+    let context_window = catalog_model.fields.context_window.value.filter(is_known)?;
     let mut capabilities = catalog_model
         .fields
         .capabilities
@@ -1656,6 +1190,13 @@ fn resolve_model_metadata(
     }
 }
 
+/// Returns whether a reported context window is one. Some providers report 0 for
+/// a size they do not know.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_known(context_window: &u32) -> bool {
+    *context_window > 0
+}
+
 fn resolve_context_window(
     model: &brouter_config_models::ModelConfig,
     live_model: Option<&CatalogModel>,
@@ -1672,7 +1213,7 @@ fn resolve_context_window(
         );
     }
     if let Some(field) = live_model.map(|model| &model.fields.context_window)
-        && let Some(value) = field.value
+        && let Some(value) = field.value.filter(is_known)
     {
         return (value, field.provenance.clone());
     }
@@ -1695,6 +1236,10 @@ fn resolve_context_window(
     (0, MetadataProvenance::new(MetadataSource::Unknown))
 }
 
+/// Resolves the input and the output price, each from its best source.
+///
+/// The provenance is that of the input price, or of the output price if the
+/// input price is unknown.
 fn resolve_cost(
     model: &brouter_config_models::ModelConfig,
     live_model: Option<&CatalogModel>,
@@ -1702,66 +1247,64 @@ fn resolve_cost(
     override_config: Option<&brouter_config_models::ModelMetadataOverridesConfig>,
     override_mode: MetadataOverrideMode,
 ) -> (f64, f64, MetadataProvenance) {
-    if override_mode == MetadataOverrideMode::Force
-        && let Some(input_cost) =
-            override_config.and_then(|overrides| overrides.input_cost_per_million)
-    {
-        return (
-            sanitized_cost(input_cost),
-            sanitized_cost(
-                override_config
-                    .and_then(|overrides| overrides.output_cost_per_million)
-                    .unwrap_or(model.output_cost_per_million),
-            ),
-            override_provenance(override_config, MetadataSource::UserForcedOverride),
-        );
-    }
-    if let Some(live_model) = live_model
-        && let Some(input_cost) = live_model.fields.input_cost_per_million.value
-    {
-        return (
-            sanitized_cost(input_cost),
-            sanitized_cost(
-                live_model
-                    .fields
-                    .output_cost_per_million
-                    .value
-                    .unwrap_or_default(),
-            ),
-            live_model.fields.input_cost_per_million.provenance.clone(),
-        );
-    }
-    if model.input_cost_per_million > 0.0 || model.output_cost_per_million > 0.0 {
-        return (
-            sanitized_cost(model.input_cost_per_million),
-            sanitized_cost(model.output_cost_per_million),
-            MetadataProvenance::new(MetadataSource::UserConfig),
-        );
-    }
-    if override_mode == MetadataOverrideMode::Fallback
-        && let Some(input_cost) =
-            override_config.and_then(|overrides| overrides.input_cost_per_million)
-    {
-        return (
-            sanitized_cost(input_cost),
-            sanitized_cost(
-                override_config
-                    .and_then(|overrides| overrides.output_cost_per_million)
-                    .unwrap_or_default(),
-            ),
-            override_provenance(override_config, MetadataSource::UserVerifiedFallback),
-        );
-    }
-    if let Some(catalog_model) = catalog_model
-        && let Some(input_cost) = catalog_model.input_cost_per_million
-    {
-        return (
-            sanitized_cost(input_cost),
-            sanitized_cost(catalog_model.output_cost_per_million.unwrap_or_default()),
-            catalog_provenance(catalog_model),
-        );
-    }
-    (0.0, 0.0, MetadataProvenance::new(MetadataSource::Unknown))
+    let live = live_model.map(|model| &model.fields);
+    let input = resolve_price(
+        override_config.and_then(|overrides| overrides.input_cost_per_million),
+        live.map(|fields| &fields.input_cost_per_million),
+        model.input_cost_per_million,
+        catalog_model.and_then(|model| model.input_cost_per_million),
+        (override_config, override_mode, catalog_model),
+    );
+    let output = resolve_price(
+        override_config.and_then(|overrides| overrides.output_cost_per_million),
+        live.map(|fields| &fields.output_cost_per_million),
+        model.output_cost_per_million,
+        catalog_model.and_then(|model| model.output_cost_per_million),
+        (override_config, override_mode, catalog_model),
+    );
+    let price =
+        |resolved: &Option<(f64, MetadataProvenance)>| resolved.as_ref().map(|(price, _)| *price);
+    (
+        sanitized_cost(price(&input).unwrap_or_default()),
+        sanitized_cost(price(&output).unwrap_or_default()),
+        input
+            .or(output)
+            .map_or_else(MetadataProvenance::default, |(_, provenance)| provenance),
+    )
+}
+
+/// Resolves one price from its override, live, configured and catalog values.
+fn resolve_price(
+    overridden: Option<f64>,
+    live: Option<&MetadataField<f64>>,
+    configured: Option<f64>,
+    cataloged: Option<f64>,
+    (override_config, override_mode, catalog_model): (
+        Option<&brouter_config_models::ModelMetadataOverridesConfig>,
+        MetadataOverrideMode,
+        Option<&brouter_catalog_models::CatalogModelMetadata>,
+    ),
+) -> Option<(f64, MetadataProvenance)> {
+    let overridden = |mode, source| {
+        overridden
+            .filter(|_| override_mode == mode)
+            .map(|price| (price, override_provenance(override_config, source)))
+    };
+    overridden(
+        MetadataOverrideMode::Force,
+        MetadataSource::UserForcedOverride,
+    )
+    .or_else(|| live.and_then(|field| Some((field.value?, field.provenance.clone()))))
+    .or_else(|| {
+        configured.map(|price| (price, MetadataProvenance::new(MetadataSource::UserConfig)))
+    })
+    .or_else(|| {
+        overridden(
+            MetadataOverrideMode::Fallback,
+            MetadataSource::UserVerifiedFallback,
+        )
+    })
+    .or_else(|| cataloged.zip(catalog_model.map(catalog_provenance)))
 }
 
 const fn sanitized_cost(cost: f64) -> f64 {
@@ -1978,7 +1521,7 @@ fn inferred_quality(capabilities: &[String]) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use brouter_config_models::{ModelConfig, ProviderConfig, ProviderKind, RouterRuleConfig};
+    use brouter_config_models::{ModelConfig, ProviderConfig, ProviderKind};
 
     use super::*;
 
@@ -2011,8 +1554,8 @@ mod tests {
                 provider: "local".to_string(),
                 model: "llama".to_string(),
                 context_window: Some(8_192),
-                input_cost_per_million: 0.0,
-                output_cost_per_million: 0.0,
+                input_cost_per_million: None,
+                output_cost_per_million: None,
                 quality: None,
                 capabilities: vec!["chat".to_string()],
                 attributes: std::collections::BTreeMap::new(),
@@ -2060,8 +1603,8 @@ mod tests {
                 provider: "codex".to_string(),
                 model: "gpt-5.5".to_string(),
                 context_window: Some(1_000_000),
-                input_cost_per_million: 0.0,
-                output_cost_per_million: 0.0,
+                input_cost_per_million: None,
+                output_cost_per_million: None,
                 quality: Some(98),
                 capabilities: vec!["chat".to_string(), "reasoning".to_string()],
                 attributes: std::collections::BTreeMap::new(),
@@ -2122,8 +1665,8 @@ mod tests {
                 provider: "openai".to_string(),
                 model: "gpt-4.1".to_string(),
                 context_window: None,
-                input_cost_per_million: 0.0,
-                output_cost_per_million: 0.0,
+                input_cost_per_million: None,
+                output_cost_per_million: None,
                 quality: None,
                 capabilities: Vec::new(),
                 attributes: std::collections::BTreeMap::new(),
@@ -2172,8 +1715,8 @@ mod tests {
                 provider: "openai".to_string(),
                 model: "gpt-4.1".to_string(),
                 context_window: None,
-                input_cost_per_million: 0.0,
-                output_cost_per_million: 0.0,
+                input_cost_per_million: None,
+                output_cost_per_million: None,
                 quality: None,
                 capabilities: Vec::new(),
                 attributes: std::collections::BTreeMap::new(),
@@ -2202,76 +1745,147 @@ mod tests {
         );
     }
 
+    fn parsed(toml: &str) -> BrouterConfig {
+        let mut config = toml::from_str(toml).expect("test config should parse");
+        apply_default_config(&mut config);
+        config
+    }
+
     #[test]
-    fn reports_non_fatal_config_warnings() {
-        let mut config = BrouterConfig::default();
-        config.providers.insert(
-            "local".to_string(),
-            ProviderConfig {
-                kind: ProviderKind::OpenAiCompatible,
-                preset: None,
-                base_url: None,
-                api_key_env: None,
-                timeout_ms: None,
-                max_estimated_cost: None,
-                auth_backend: None,
-                auth_profile: None,
-                auth_vault_path: None,
-                introspection: brouter_config_models::ProviderIntrospectionConfig::default(),
-                resource_pools: Vec::new(),
-                controls: brouter_config_models::ProviderControlsConfig::default(),
-                virtual_variants: brouter_config_models::VirtualVariantsConfig::default(),
-                attribute_mappings: std::collections::BTreeMap::new(),
-                omit_request_fields: Vec::new(),
-            },
+    fn explicit_false_is_kept() {
+        let config = parsed(
+            r#"
+            [router.metadata]
+            refresh_on_startup = false
+            [providers.openai.introspection]
+            enabled = false
+            [providers.openrouter.introspection]
+            account = false
+            catalog = false
+            [providers.codex]
+            kind = "openai-codex"
+            introspection = { enabled = false, limits = false }
+            "#,
         );
-        config.models.insert(
-            "fast".to_string(),
-            ModelConfig {
-                provider: "local".to_string(),
-                model: "llama".to_string(),
-                context_window: Some(8_192),
-                input_cost_per_million: 0.0,
-                output_cost_per_million: 0.0,
-                quality: None,
-                capabilities: vec!["made_up".to_string()],
-                attributes: std::collections::BTreeMap::new(),
-                display_badges: Vec::new(),
-                max_estimated_cost: None,
-                metadata_overrides: None,
-            },
-        );
-        config.router.rules.push(RouterRuleConfig {
-            name: "private".to_string(),
-            objective: Some("local_only".to_string()),
-            require_capabilities: vec!["also_made_up".to_string()],
-            ..RouterRuleConfig::default()
-        });
 
-        let warnings = validate_config_warnings(&config);
+        assert!(!config.router.metadata.refresh_on_startup);
+        assert!(!config.providers["openai"].introspection.is_enabled());
+        assert!(!config.providers["codex"].introspection.is_enabled());
+        assert!(!config.providers["codex"].introspection.wants_limits());
+        let openrouter = &config.providers["openrouter"].introspection;
+        assert!(openrouter.is_enabled());
+        assert!(!openrouter.wants_account() && !openrouter.wants_catalog());
+    }
 
-        assert!(
-            warnings.contains(&ConfigWarning::OpenAiCompatibleProviderMissingBaseUrl {
-                provider_id: "local".to_string(),
-            })
+    #[test]
+    fn unset_introspection_is_enabled_by_presets() {
+        let config = parsed("[providers.openrouter]\n[providers.openai]");
+
+        let openrouter = &config.providers["openrouter"].introspection;
+        assert!(openrouter.is_enabled() && openrouter.wants_account());
+        let openai = &config.providers["openai"].introspection;
+        assert!(openai.is_enabled() && openai.wants_catalog() && !openai.wants_account());
+    }
+
+    #[test]
+    fn a_provider_id_does_not_change_an_explicit_kind() {
+        let config = parsed("[providers.openai]\nkind = \"openai-codex\"");
+
+        assert_eq!(config.providers["openai"].kind, ProviderKind::OpenaiCodex);
+        assert_eq!(config.providers["openai"].base_url, None);
+    }
+
+    fn model<'a>(models: &'a [RouteableModel], id: &str) -> &'a RouteableModel {
+        models
+            .iter()
+            .find(|model| model.id.as_str() == id)
+            .expect("model should be routeable")
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn each_price_has_its_own_source() {
+        let config = parsed(
+            r#"
+            [providers.box]
+            base_url = "http://localhost:1/v1"
+            [providers.openai]
+            [models.output_only]
+            provider = "box"
+            model = "a"
+            output_cost_per_million = 3.0
+            [models.free]
+            provider = "openai"
+            model = "gpt-4.1"
+            input_cost_per_million = 0.0
+            [models.forced]
+            provider = "box"
+            model = "b"
+            input_cost_per_million = 1.0
+            output_cost_per_million = 2.0
+            metadata_overrides = { mode = "force", output_cost_per_million = 9.0 }
+            "#,
         );
-        assert!(warnings.contains(&ConfigWarning::UnknownModelCapability {
-            model_id: "fast".to_string(),
-            capability: "made_up".to_string(),
-        }));
-        assert!(
-            warnings.contains(&ConfigWarning::ModelMissingChatCapability {
-                model_id: "fast".to_string(),
-            })
+        let models = routeable_models(&config);
+        let prices = |id| {
+            let model = model(&models, id);
+            (model.input_cost_per_million, model.output_cost_per_million)
+        };
+
+        assert_eq!(prices("output_only"), (0.0, 3.0));
+        assert_eq!(
+            model(&models, "output_only").metadata.cost.source,
+            MetadataSource::UserConfig
         );
-        assert!(warnings.contains(&ConfigWarning::UnknownRuleCapability {
-            rule_name: "private".to_string(),
-            capability: "also_made_up".to_string(),
-        }));
-        assert!(
-            warnings.contains(&ConfigWarning::LocalOnlyRuleWithoutLocalModel {
-                rule_name: "private".to_string(),
-            })
+        assert_eq!(prices("forced"), (1.0, 9.0));
+        let (input, output) = prices("free");
+        assert_eq!(input, 0.0);
+        assert!(output > 0.0, "the catalog knows the output price");
+    }
+
+    #[test]
+    fn unknown_names_never_widen_what_a_selector_or_rule_matches() {
+        let config = parsed(
+            r#"
+            [providers.box]
+            base_url = "http://localhost:1/v1"
+            [models.a]
+            provider = "box"
+            model = "a"
+            capabilities = ["chat"]
+            [[router.profiles.p.deny]]
+            capabilities = ["visoin"]
+            [[router.rules]]
+            name = "typo"
+            intent = "codeing"
+            "#,
         );
+        let deny = &routing_profiles(&config)["p"].deny[0].selector;
+
+        assert_eq!(deny.unknown_capabilities, ["visoin"]);
+        assert_eq!(routing_rules(&config), Vec::new());
+    }
+
+    #[test]
+    fn the_example_config_is_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../brouter.example.toml");
+        let config = load_config(&path).expect("the example should load");
+        let warnings = validate_config_warnings(&config)
+            .into_iter()
+            .filter(|warning| !warning.setting.ends_with("api_key_env"))
+            .collect::<Vec<_>>();
+
+        assert_eq!(warnings, Vec::new());
+    }
+
+    #[test]
+    fn telemetry_path_is_expanded() {
+        let config = parsed("[telemetry]\ndatabase_path = \"~/logs/b.db\"");
+        let path = telemetry_database_path(&config).expect("telemetry has a database");
+
+        assert!(path.ends_with("logs/b.db"));
+        assert!(!path.starts_with("~"));
+        let disabled = parsed("[telemetry]\ndisabled = true\ndatabase_path = \"b.db\"");
+        assert_eq!(telemetry_database_path(&disabled), None);
     }
 }

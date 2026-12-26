@@ -11,7 +11,6 @@ default_objective = "balanced"
 # Optional named profile for brouter/auto. Requests can also use model = "profile:<name>",
 # x-brouter-profile, or metadata.brouter_profile.
 # default_profile = "conserve_openai"
-debug_headers = true
 # When router.llm_judge is omitted, brouter picks a safe low-cost judge from
 # configured chat models and uses it when deterministic scores are close.
 default_judge = true

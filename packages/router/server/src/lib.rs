@@ -27,8 +27,9 @@ use brouter_api_models::{
 use brouter_catalog_models::ResolvedModelMetadata;
 use brouter_catalog_models::{MetadataProvenance, MetadataSource};
 use brouter_config::{
-    ConfigError, context_policy, llm_judge_config_or_default, routeable_models_with_introspection,
-    routing_profiles, routing_rules, scoring_weights,
+    ConfigError, context_policy, expand_user_path, llm_judge_config_or_default,
+    routeable_models_with_introspection, routing_profiles, routing_rules, scoring_weights,
+    telemetry_database_path,
 };
 use brouter_config_models::{BrouterConfig, ContextReportingMode};
 use brouter_introspection::{DynamicPolicyConfig, IntrospectionCache, dynamic_policy_effects};
@@ -111,7 +112,7 @@ struct AppState {
     groups: BTreeMap<String, Vec<ModelId>>,
     default_profile: Option<String>,
     session_state: Arc<Mutex<BTreeMap<String, SessionState>>>,
-    telemetry_database_path: Option<String>,
+    telemetry_database_path: Option<PathBuf>,
     introspection_cache_path: Option<String>,
     runtime_refresh_lock: Arc<AsyncMutex<()>>,
 }
@@ -176,6 +177,9 @@ struct AttemptTelemetry {
 /// if run outside a Tokio runtime with I/O and time enabled.
 pub async fn serve(config: BrouterConfig) -> Result<(), ServerError> {
     brouter_config::validate_config(&config)?;
+    for warning in brouter_config::validate_config_warnings(&config) {
+        warn!(%warning, "configuration warning");
+    }
     let bind_address = config.server.bind_address();
     let address = parse_bind_address(&bind_address)?;
     let telemetry = telemetry_store(&config).await?;
@@ -254,7 +258,7 @@ fn build_app_with_api_key_and_introspection(
             .collect(),
         default_profile: config.router.default_profile.clone(),
         session_state: Arc::new(Mutex::new(BTreeMap::new())),
-        telemetry_database_path: config.telemetry.database_path.clone(),
+        telemetry_database_path: telemetry_database_path(config),
         introspection_cache_path: config.router.metadata.cache_path.clone(),
         runtime_refresh_lock: Arc::new(AsyncMutex::new(())),
     };
@@ -447,7 +451,7 @@ async fn refresh_introspection_snapshots(
         let Some(provider) = config.providers.get(provider_id.as_str()) else {
             continue;
         };
-        if provider.introspection.disabled || !provider.introspection.enabled {
+        if !provider.introspection.is_enabled() {
             continue;
         }
         if !force_live && !config.router.metadata.refresh_on_startup {
@@ -457,9 +461,9 @@ async fn refresh_introspection_snapshots(
             continue;
         }
         let request = IntrospectionRequest {
-            include_catalog: provider.introspection.catalog,
-            include_account: provider.introspection.account,
-            include_limits: provider.introspection.limits,
+            include_catalog: provider.introspection.wants_catalog(),
+            include_account: provider.introspection.wants_account(),
+            include_limits: provider.introspection.wants_limits(),
         };
         match client.introspect(&registry, &provider_id, request).await {
             Ok(snapshot) => {
@@ -484,15 +488,6 @@ fn metadata_cache_path(config: &BrouterConfig) -> Option<PathBuf> {
         .cache_path
         .as_deref()
         .map(expand_user_path)
-}
-
-fn expand_user_path(path: &str) -> PathBuf {
-    if let Some(stripped) = path.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home).join(stripped);
-    }
-    PathBuf::from(path)
 }
 
 fn load_introspection_cache(path: &Path) -> Option<IntrospectionCache> {
@@ -707,13 +702,9 @@ fn resource_unit(value: &str) -> ResourceUnit {
 }
 
 async fn telemetry_store(config: &BrouterConfig) -> Result<TelemetryStore, TelemetryError> {
-    if config.telemetry.disabled {
-        return Ok(TelemetryStore::memory());
-    }
-    if let Some(path) = &config.telemetry.database_path {
-        TelemetryStore::sqlite(Path::new(path)).await
-    } else {
-        Ok(TelemetryStore::memory())
+    match telemetry_database_path(config) {
+        Some(path) => TelemetryStore::sqlite(&path).await,
+        None => Ok(TelemetryStore::memory()),
     }
 }
 
@@ -4219,8 +4210,8 @@ mod tests {
                 provider: "healthy".to_string(),
                 model: "cheap-upstream".to_string(),
                 context_window: Some(128_000),
-                input_cost_per_million: 0.15,
-                output_cost_per_million: 0.60,
+                input_cost_per_million: Some(0.15),
+                output_cost_per_million: Some(0.60),
                 quality: Some(70),
                 capabilities: vec!["chat".to_string(), "embeddings".to_string()],
                 attributes: BTreeMap::new(),
@@ -4239,8 +4230,8 @@ mod tests {
             .models
             .get_mut("cheap_cloud")
             .expect("cheap model should exist");
-        model.input_cost_per_million = 0.0;
-        model.output_cost_per_million = 10.0;
+        model.input_cost_per_million = Some(0.0);
+        model.output_cost_per_million = Some(10.0);
         config
     }
 
@@ -4294,8 +4285,8 @@ mod tests {
                 provider: "failing".to_string(),
                 model: "strong-upstream".to_string(),
                 context_window: Some(128_000),
-                input_cost_per_million: 2.0,
-                output_cost_per_million: 8.0,
+                input_cost_per_million: Some(2.0),
+                output_cost_per_million: Some(8.0),
                 quality: Some(90),
                 capabilities: vec!["chat".to_string(), "code".to_string()],
                 attributes: BTreeMap::new(),
@@ -4310,8 +4301,8 @@ mod tests {
                 provider: "healthy".to_string(),
                 model: "cheap-upstream".to_string(),
                 context_window: Some(128_000),
-                input_cost_per_million: 0.15,
-                output_cost_per_million: 0.60,
+                input_cost_per_million: Some(0.15),
+                output_cost_per_million: Some(0.60),
                 quality: Some(70),
                 capabilities: vec!["chat".to_string(), "code".to_string()],
                 attributes: BTreeMap::new(),

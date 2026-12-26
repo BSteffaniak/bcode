@@ -704,7 +704,8 @@ fn hard_matching_deny<'a>(
 }
 
 fn selector_matches_model(selector: &CandidateSelector, model: &RouteableModel) -> bool {
-    (selector.models.is_empty() || selector.models.contains(&model.id))
+    selector.unknown_capabilities.is_empty()
+        && (selector.models.is_empty() || selector.models.contains(&model.id))
         && (selector.upstream_models.is_empty()
             || selector.upstream_models.contains(&model.upstream_model))
         && (selector.providers.is_empty() || selector.providers.contains(&model.provider))
@@ -1148,6 +1149,53 @@ mod tests {
             excluded.model_id == ModelId::new("small_context")
                 && excluded.reason.contains("below required context")
         }));
+    }
+
+    #[test]
+    fn selector_with_an_unknown_capability_matches_nothing() {
+        for hard in [true, false] {
+            let mut profile = RoutingProfile {
+                deny: vec![CandidateDenyRule {
+                    selector: CandidateSelector {
+                        unknown_capabilities: vec!["tols".to_string()],
+                        ..CandidateSelector::default()
+                    },
+                    reason: "typo".to_string(),
+                    hard,
+                    penalty: None,
+                }],
+                ..RoutingProfile::default()
+            };
+            let route = |profile: &RoutingProfile| {
+                Router::new_with_policy(
+                    test_models(),
+                    RoutingObjective::Balanced,
+                    ScoringWeights::default(),
+                    Vec::new(),
+                    BTreeMap::from([("typo".to_string(), profile.clone())]),
+                    ContextPolicy::default(),
+                )
+                .route_chat_with_options(
+                    &chat_request("hello"),
+                    true,
+                    RoutingOptions {
+                        profile: Some("typo".to_string()),
+                        ..RoutingOptions::default()
+                    },
+                )
+            };
+            let decision = route(&profile).expect("the deny rule matches no model");
+            assert_eq!(decision.candidates.len(), 2);
+            assert!(
+                decision
+                    .reasons
+                    .iter()
+                    .all(|reason| !reason.contains("typo"))
+            );
+            // An allowlist that names nothing real allows nothing.
+            profile.allow = vec![profile.deny.remove(0).selector];
+            assert!(matches!(route(&profile), Err(RouterError::NoCandidate)));
+        }
     }
 
     fn priority_trigger_router() -> Router {

@@ -19,8 +19,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use brouter_api_models::{ChatCompletionRequest, ChatMessage, MessageContent};
 use brouter_catalog_models::ResolvedModelMetadata;
 use brouter_config::{
-    apply_default_config, llm_judge_config_or_default, load_config, resolve_config_path,
-    routeable_models, routing_rules, scoring_weights, validate_config_warnings,
+    ConfigError, ConfigProblem, apply_default_config, expand_user_path,
+    llm_judge_config_or_default, load_config, resolve_config_path, routeable_models, routing_rules,
+    scoring_weights, telemetry_database_path, validate_config_warnings,
 };
 use brouter_config_models::{BrouterConfig, ProviderConfig, ProviderKind};
 use brouter_provider::{ProviderClient, ProviderRegistry};
@@ -59,7 +60,7 @@ use zeroize::Zeroizing;
 ///
 /// * the configuration cannot be loaded (`serve` falls back to a default
 ///   configuration if no config file is found),
-/// * `check-config --strict` reports warnings,
+/// * `check-config` finds a mistake or, with `--strict`, a warning,
 /// * `doctor` without `--json` finds a failing provider,
 /// * an `auth` login cannot obtain or store credentials,
 /// * `sessions` has no configured telemetry database, cannot read it, or does
@@ -82,7 +83,7 @@ pub async fn run_cli() -> Result<()> {
             config,
             strict,
             json,
-        } => check_config(&resolve_and_load(config.as_deref())?, strict, json),
+        } => check_config(config.as_deref(), strict, json),
         Command::PrintExampleConfig => {
             print_example_config();
             Ok(())
@@ -168,15 +169,6 @@ fn default_state_file(file_name: &str) -> PathBuf {
         .join(file_name)
 }
 
-fn expand_user_path(path: &str) -> PathBuf {
-    if let Some(stripped) = path.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home).join(stripped);
-    }
-    PathBuf::from(path)
-}
-
 fn resolve_and_load(config: Option<&Path>) -> Result<BrouterConfig> {
     let path = resolve_config_path(config).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(load_config(&path)?)
@@ -197,6 +189,7 @@ async fn serve(config: Option<&Path>, port_override: Option<u16>) -> Result<()> 
     if let Some(port) = port_override {
         config.server.port = port;
     }
+    print_warnings(&validate_config_warnings(&config));
     tokio::select! {
         result = brouter_server::serve(config) => result?,
         signal = shutdown_signal() => tracing::info!(signal = signal?, "stopping brouter server"),
@@ -222,7 +215,31 @@ async fn shutdown_signal() -> std::io::Result<&'static str> {
     tokio::signal::ctrl_c().await.map(|()| "Ctrl-C")
 }
 
-fn check_config(config: &BrouterConfig, strict: bool, json_output: bool) -> Result<()> {
+fn print_warnings(warnings: &[ConfigProblem]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+}
+
+fn check_config(path: Option<&Path>, strict: bool, json_output: bool) -> Result<()> {
+    let loaded = resolve_config_path(path).and_then(|path| load_config(&path));
+    let config = match loaded {
+        Ok(config) => config,
+        Err(error) => {
+            if json_output {
+                let errors = match &error {
+                    ConfigError::Invalid { mistakes } => {
+                        mistakes.iter().map(ToString::to_string).collect()
+                    }
+                    error => vec![error.to_string()],
+                };
+                let report = serde_json::json!({"ok": false, "errors": errors, "warnings": []});
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            return Err(error.into());
+        }
+    };
+    let config = &config;
     let warnings = validate_config_warnings(config);
     if json_output {
         println!(
@@ -231,6 +248,7 @@ fn check_config(config: &BrouterConfig, strict: bool, json_output: bool) -> Resu
                 "ok": warnings.is_empty(),
                 "providers": config.providers.len(),
                 "models": config.models.len(),
+                "errors": [],
                 "warnings": warnings.iter().map(ToString::to_string).collect::<Vec<_>>(),
             }))?
         );
@@ -241,9 +259,7 @@ fn check_config(config: &BrouterConfig, strict: bool, json_output: bool) -> Resu
             config.models.len(),
             warnings.len()
         );
-        for warning in &warnings {
-            eprintln!("warning: {warning}");
-        }
+        print_warnings(&warnings);
     }
     if strict && !warnings.is_empty() {
         bail!(
@@ -265,16 +281,17 @@ async fn doctor(config: &BrouterConfig, json_output: bool) -> Result<()> {
                 "ok": warnings.is_empty(),
                 "providers": config.providers.len(),
                 "models": config.models.len(),
+                "errors": [],
                 "warnings": warnings.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "introspection": {
                     "refresh_on_startup": config.router.metadata.refresh_on_startup,
                     "allow_stale_on_provider_error": config.router.metadata.allow_stale_on_provider_error,
                     "cache_path": &config.router.metadata.cache_path,
-                    "enabled_providers": config.providers.iter().filter(|(_, provider)| provider.introspection.enabled && !provider.introspection.disabled).map(|(id, _)| id).collect::<Vec<_>>(),
+                    "enabled_providers": config.providers.iter().filter(|(_, provider)| provider.introspection.is_enabled()).map(|(id, _)| id).collect::<Vec<_>>(),
                 },
                 "telemetry": {
                     "disabled": config.telemetry.disabled,
-                    "database_path": &config.telemetry.database_path,
+                    "database_path": telemetry_database_path(config),
                 },
                 "logs": {
                     "file": log_file_path().map(|path| path.display().to_string()),
@@ -310,11 +327,8 @@ async fn doctor(config: &BrouterConfig, json_output: bool) -> Result<()> {
         } else {
             "sqlite"
         },
-        config
-            .telemetry
-            .database_path
-            .as_deref()
-            .unwrap_or("<memory>")
+        telemetry_database_path(config)
+            .map_or_else(|| "<memory>".to_string(), |path| path.display().to_string())
     );
     if let Some(judge) = &judge {
         println!("judge: default/explicit model {}", judge.model);
@@ -324,9 +338,7 @@ async fn doctor(config: &BrouterConfig, json_output: bool) -> Result<()> {
     if let Some(path) = log_file_path() {
         println!("logs: {}", path.display());
     }
-    for warning in &warnings {
-        eprintln!("warning: {warning}");
-    }
+    print_warnings(&warnings);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -464,10 +476,10 @@ async fn telemetry_store_from_config(config: &BrouterConfig) -> Result<Telemetry
     if config.telemetry.disabled {
         bail!("telemetry is disabled; no session event log is available");
     }
-    let Some(path) = &config.telemetry.database_path else {
+    let Some(path) = telemetry_database_path(config) else {
         bail!("telemetry.database_path is not configured; no session event log is available");
     };
-    Ok(TelemetryStore::sqlite(&expand_user_path(path)).await?)
+    Ok(TelemetryStore::sqlite(&path).await?)
 }
 
 fn print_session_summary(summary: &SessionSummary) {
@@ -1957,6 +1969,10 @@ enum Command {
         port: Option<u16>,
     },
     /// Validates the brouter TOML config.
+    ///
+    /// Mistakes, such as an unknown setting or name, also stop `serve`. Warnings, such as a
+    /// setting without effect, do not.
+    #[command(visible_alias = "validate")]
     CheckConfig {
         /// Path to the brouter TOML config.
         ///
