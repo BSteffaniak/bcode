@@ -78,8 +78,10 @@ write = { "**" = "ask", "**/target/**" = "allow" }
 edit  = { "**" = "ask" }
 
 [agent.plan.tools]
-"filesystem.write" = false
-"filesystem.edit"  = false
+"filesystem.write"      = false
+"filesystem.edit"       = false
+"filesystem.multi_edit" = false
+"vim_edit.apply"        = false
 
 [agent.plan.permission]
 external_directory = "allow"
@@ -480,7 +482,16 @@ Rules that allow command runners or arbitrary execution remain powerful even whe
 
 `[agent.<id>.tools]` maps exact model-callable tool IDs to booleans. Disabling a tool short-circuits the category rules with a hard `deny`. Enabling a tool only lets it run if the category rules also permit it. Removed shorthand IDs such as `bash`, `command`, `read`, `write`, or `edit` are rejected; use exact IDs like `shell.run`, `filesystem.read`, `filesystem.write`, and `filesystem.edit`.
 
-Setting `tools = { "filesystem.write" = false, "filesystem.edit" = false }` additionally triggers the shell hard-deny for common file-writing commands (`>`, `tee`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `sed -i`, etc.) in `shell.run`, so plan-style agents can't bypass the write restriction through shell commands.
+An agent whose own `tools` map enables no tool that changes files (`filesystem.write`, `filesystem.edit`, `filesystem.multi_edit` and `vim_edit.apply` are `false` or missing) is also denied the shell equivalents `tee`, `touch`, `cp`, `mv`, `rm`, `mkdir` and `sed -i` in `shell.run`, even where `"*" = "allow"`. The built-in `plan` agent is one.
+
+* A command rule that names the command wins, so `"mkdir *" = "allow"` or `"tee /tmp/*" = "allow"` permits what it matches. For `sed`, the rule has to name `-i` or `--in-place`, as in `"sed -i *"`.
+* Only the agent's own map counts, with the built-in one below it for `build` and `plan`. The global `[tools]` selection takes tools away from an agent without making it a read-only one, and an agent without a `tools` map is not covered.
+* It applies to the command itself, by any path, to the commands behind `env`, `command`, `exec`, `builtin` and `time`, and to those in substitutions and shell scripts.
+* It only restricts: a command that it does not cover still needs a rule that allows it. Other programs can write files too, so allow only commands that you reviewed.
+* A `sed` argument that is not known could be `-i`. Where that would edit a file, as in `sed s/a/b/ $files`, the command is denied as one that cannot be checked. Put `--` before such arguments: `sed -e s/a/b/ -- $files`.
+* A redirection to a file is denied as always unless a `write` rule matches its path.
+
+> **Upgrading:** earlier versions documented this denial for two tools and did not apply it. Name the commands that such an agent needs in its rules.
 
 ## Built-in defaults
 

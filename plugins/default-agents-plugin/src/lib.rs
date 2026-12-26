@@ -4,7 +4,6 @@
 
 //! default agent profile policy plugin.
 
-use bcode_agent_permissions::evaluate_profile_tool_call;
 use bcode_agent_policy::{
     AgentConfig, AgentPermissionConfig, BUILD_AGENT, PLAN_AGENT, active_tools_for, agent_config,
     default_config as policy_default_config,
@@ -441,6 +440,7 @@ fn evaluate_tool(request: &EvaluateToolCallRequest) -> EvaluateToolCallResponse 
             never_asks,
         );
     };
+    let own_tools = agent.tools.clone();
     apply_tool_selection_for_evaluation(&mut agent, &tools_config, &request.tool_name);
     if let Some(profile) = &request.client_profile {
         apply_profile_preauthorization(&mut agent, profile, &request.tool_name);
@@ -480,7 +480,8 @@ fn evaluate_tool(request: &EvaluateToolCallRequest) -> EvaluateToolCallResponse 
             };
         }
     }
-    evaluate_profile_tool_call(&agent, request, &cwd)
+    bcode_agent_policy::evaluate_tool_call_with_own_tools(&agent, &own_tools, request, &cwd)
+        .response
 }
 
 /// Bundled tools whose calls this policy decides by a rule category, and the category.
@@ -960,6 +961,63 @@ mod preview_tests {
     }
 
     #[test]
+    fn only_the_agents_own_tool_map_denies_shell_file_writers() {
+        let decision = |agent_id: &str, config: &str| {
+            let command = "mkdir a";
+            let analysis = bcode_shell_command_analysis::analyze(
+                &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(command),
+            )
+            .unwrap();
+            evaluate_tool(&EvaluateToolCallRequest {
+                client_profile: None,
+                claimed: false,
+                session_id: bcode_session_models::SessionId::new(),
+                agent_id: agent_id.to_owned(),
+                tool_name: "shell.run".to_owned(),
+                operation: bcode_agent_profile::ToolPolicyOperation::Command {
+                    command: Some(command.to_owned()),
+                    analysis: Some(analysis),
+                    analysis_error: None,
+                },
+                aliases: Vec::new(),
+                requires_permission: true,
+                policy_profile: None,
+                cwd: Some("/tmp/project".to_owned()),
+                effective_config_toml: Some(Box::new(config.to_owned())),
+            })
+            .decision
+        };
+        let allow = |agent: &str| {
+            format!("[agent.{agent}.permission]\ncommand = {{ \"*\" = \"allow\" }}\n")
+        };
+        // A selection of tools for other reasons does not make the build agent a read-only one.
+        for selection in [
+            "",
+            "[tools]\ndefault = \"none\"\nenabled = [\"shell.run\"]\n",
+            "[tools]\ndisabled = [\"filesystem.write\", \"filesystem.edit\", \"filesystem.multi_edit\"]\n",
+        ] {
+            let config = format!("{selection}{}", allow(BUILD_AGENT));
+            assert_eq!(
+                decision(BUILD_AGENT, &config),
+                AgentDecision::Allow,
+                "{config}"
+            );
+        }
+        assert_eq!(
+            decision(PLAN_AGENT, &allow(PLAN_AGENT)),
+            AgentDecision::Deny
+        );
+        let named =
+            "[agent.plan.permission]\ncommand = { \"*\" = \"allow\", \"mkdir *\" = \"allow\" }\n";
+        assert_eq!(decision(PLAN_AGENT, named), AgentDecision::Allow);
+        let reader = format!(
+            "[agent.reader.tools]\n\"shell.run\" = true\n{}",
+            allow("reader")
+        );
+        assert_eq!(decision("reader", &reader), AgentDecision::Deny);
+    }
+
+    #[test]
     fn preview_aggregates_without_executing_and_omits_values() {
         let response =
             preview_command_request(&request("TOKEN=supersecret printf credential; forbidden"))
@@ -1312,7 +1370,9 @@ read = { "**" = "deny" }
             effective_config_toml: None,
         };
 
-        let result = evaluate_profile_tool_call(&agent, &request, Path::new("/tmp/project"));
+        let result =
+            bcode_agent_policy::evaluate_tool_call(&agent, &request, Path::new("/tmp/project"))
+                .response;
 
         assert_eq!(result.decision, AgentDecision::Deny);
     }
@@ -1468,13 +1528,17 @@ command = { "python3 *" = "allow" }
         };
         let cwd = std::path::Path::new("/tmp");
         assert_eq!(
-            evaluate_profile_tool_call(&agent, &request, cwd).decision,
+            bcode_agent_policy::evaluate_tool_call(&agent, &request, cwd)
+                .response
+                .decision,
             AgentDecision::Ask,
             "a claim exposes a mutating tool; it still asks"
         );
         let unclaimed = agent_config(&default_config(), BUILD_AGENT);
         assert_eq!(
-            evaluate_profile_tool_call(&unclaimed, &request, cwd).decision,
+            bcode_agent_policy::evaluate_tool_call(&unclaimed, &request, cwd)
+                .response
+                .decision,
             AgentDecision::Deny
         );
         let plan_request = EvaluateToolCallRequest {

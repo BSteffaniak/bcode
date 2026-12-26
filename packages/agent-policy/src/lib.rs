@@ -7,6 +7,7 @@
 mod compiled_commands;
 mod environment;
 mod execution_views;
+mod file_writes;
 mod legacy_symbolic;
 mod refusal;
 mod shell_subject;
@@ -186,7 +187,22 @@ pub fn evaluate_tool_call(
     request: &EvaluateToolCallRequest,
     cwd: &Path,
 ) -> PolicyEvaluation {
-    let result = evaluate_attended(config, request, cwd);
+    evaluate_tool_call_with_own_tools(config, &config.tools, request, cwd)
+}
+
+/// Evaluate as [`evaluate_tool_call`] does, for an agent whose tool map was changed for this call.
+///
+/// `own_tools` is the map that the agent's configuration gives it. It decides whether the agent is
+/// one that does not edit files, which denies shell commands that do; a selection of tools for
+/// other reasons does not make it one.
+#[must_use]
+pub fn evaluate_tool_call_with_own_tools(
+    config: &AgentConfig,
+    own_tools: &BTreeMap<String, bool>,
+    request: &EvaluateToolCallRequest,
+    cwd: &Path,
+) -> PolicyEvaluation {
+    let result = evaluate_attended(config, own_tools, request, cwd);
     if config.permission.refuse_instead_of_asking == Some(true) {
         refusal::instead_of_asking(request, result)
     } else {
@@ -198,10 +214,11 @@ pub fn evaluate_tool_call(
 /// too, so a question about one part never hides a denial of another.
 fn evaluate_attended(
     config: &AgentConfig,
+    own_tools: &BTreeMap<String, bool>,
     request: &EvaluateToolCallRequest,
     cwd: &Path,
 ) -> PolicyEvaluation {
-    let mut result = evaluate_operation(config, request, cwd);
+    let mut result = evaluate_operation(config, own_tools, request, cwd);
     if result.response.decision == AgentDecision::Ask
         && let Some(urls) = web_operation_urls(&request.operation)
     {
@@ -294,11 +311,12 @@ fn web_remember_options(urls: &[String]) -> Vec<bcode_session_models::Permission
 
 fn evaluate_operation(
     config: &AgentConfig,
+    own_tools: &BTreeMap<String, bool>,
     request: &EvaluateToolCallRequest,
     cwd: &Path,
 ) -> PolicyEvaluation {
     if matches!(request.operation, ToolPolicyOperation::Process { .. }) {
-        return evaluate_process(config, request, cwd);
+        return evaluate_process(config, own_tools, request, cwd);
     }
     if let ToolPolicyOperation::Compound { operations } = &request.operation {
         if operations.is_empty()
@@ -318,7 +336,7 @@ fn evaluate_operation(
         for operation in operations {
             let mut child = request.clone();
             child.operation = operation.clone();
-            let result = evaluate_attended(config, &child, cwd);
+            let result = evaluate_attended(config, own_tools, &child, cwd);
             if result.response.decision == AgentDecision::Deny {
                 return result;
             }
@@ -349,13 +367,13 @@ fn evaluate_operation(
 
     if let Some(path) = external_path(config, request, cwd) {
         return match config.permission.external_directory {
-            Action::Allow => evaluate_after_path(config, request),
+            Action::Allow => evaluate_after_path(config, own_tools, request),
             Action::Ask => {
                 // Preserve single-path precedence, but never let an external-path prompt
                 // mask a denial on another resource in a batch.
                 let paths = candidate_paths(request);
                 if paths.len() > 1 {
-                    let path_decision = evaluate_after_path(config, request);
+                    let path_decision = evaluate_after_path(config, own_tools, request);
                     if path_decision.response.decision == AgentDecision::Deny {
                         return path_decision;
                     }
@@ -382,11 +400,12 @@ fn evaluate_operation(
         };
     }
 
-    evaluate_after_path(config, request)
+    evaluate_after_path(config, own_tools, request)
 }
 
 fn evaluate_process(
     config: &AgentConfig,
+    own_tools: &BTreeMap<String, bool>,
     request: &EvaluateToolCallRequest,
     cwd: &Path,
 ) -> PolicyEvaluation {
@@ -453,11 +472,12 @@ fn evaluate_process(
         url: Some(url.clone()),
     }));
     process.operation = ToolPolicyOperation::Compound { operations };
-    evaluate_attended(config, &process, cwd)
+    evaluate_attended(config, own_tools, &process, cwd)
 }
 
 fn evaluate_after_path(
     config: &AgentConfig,
+    own_tools: &BTreeMap<String, bool>,
     request: &EvaluateToolCallRequest,
 ) -> PolicyEvaluation {
     match &request.operation {
@@ -473,7 +493,7 @@ fn evaluate_after_path(
             None,
             None,
         ),
-        ToolPolicyOperation::Command { .. } => evaluate_shell(config, request),
+        ToolPolicyOperation::Command { .. } => evaluate_shell(config, own_tools, request),
         ToolPolicyOperation::Web { .. } => evaluate_web_url(config, request),
         ToolPolicyOperation::Write { category, .. } => {
             evaluate_filesystem_path(config, request, write_path_rules(config, category))
@@ -702,6 +722,9 @@ struct ShellSubjectDecision {
     locator: Option<(usize, bool, usize)>,
     /// Whether a restriction view decided instead of the command as written.
     restriction_view: bool,
+    /// Whether the decision rests on an argument that is not known, without a rule match that
+    /// says so.
+    possible: bool,
 }
 
 // Defaults restrict the original subject only. Reapplying a catch-all after
@@ -839,6 +862,7 @@ fn evaluate_ordered_subject(
         kind: ShellPolicySubjectKind::Command,
         locator,
         restriction_view: restriction_only,
+        possible: false,
     }
 }
 
@@ -1016,6 +1040,7 @@ fn evaluate_base_subject(
         kind: ShellPolicySubjectKind::Command,
         locator,
         restriction_view: restriction_only,
+        possible: false,
     }
 }
 
@@ -1050,7 +1075,11 @@ fn evaluate_subject(
 }
 
 #[allow(clippy::too_many_lines)]
-fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> PolicyEvaluation {
+fn evaluate_shell(
+    config: &AgentConfig,
+    own_tools: &BTreeMap<String, bool>,
+    request: &EvaluateToolCallRequest,
+) -> PolicyEvaluation {
     let ToolPolicyOperation::Command {
         command,
         analysis,
@@ -1104,6 +1133,7 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
     let mut results = Vec::new();
     let mut matches = Vec::new();
     let mut definite_deny = false;
+    let writers_denied = file_writes::denied(own_tools);
     for (subject_index, original) in commands.iter().enumerate() {
         let subject = match environment::effective_command(original) {
             Ok(subject) => subject,
@@ -1121,7 +1151,10 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
         }
         let (mut result, mut subject_matches) =
             evaluate_subject(&compiled, subject, false, subject_index);
+        let mut writes = file_writes::writes(subject);
+        let mut named = writers_denied && names_writer(&compiled, subject, &subject_matches);
         if let Err(error) = execution_views::visit(subject, |view| {
+            writes = writes.max(file_writes::writes(view));
             // Variables that cannot change the command do not bring back a restriction that a
             // later rule lifts from the same command without them.
             if view.without_inert_assignments
@@ -1134,6 +1167,7 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
             }
             let (mut restriction, view_matches) =
                 evaluate_subject(&compiled, view, true, subject_index);
+            named |= writers_denied && names_writer(&compiled, view, &view_matches);
             let replaces = restriction.locator.is_some()
                 && action_precedence(restriction.action) > action_precedence(result.action);
             if replaces {
@@ -1164,9 +1198,14 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
         }) {
             return shell_fact_unverifiable(request, &error);
         }
+        if writers_denied && !named && writes != file_writes::Writes::No {
+            definite_deny |= writes == file_writes::Writes::Yes;
+            deny_file_writes(&mut result, &mut subject_matches, writes);
+        }
         // A deny that holds only through a possible match (words that depend on runtime
         // values) is uncertain; any definite denial in the program keeps the whole one certain.
         if result.action == Action::Deny
+            && !result.possible
             && !subject_matches
                 .iter()
                 .any(|matched| matched.winning && matched.uncertain)
@@ -1225,6 +1264,7 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
             kind: ShellPolicySubjectKind::Redirection,
             locator: None,
             restriction_view: false,
+            possible: false,
         });
     }
 
@@ -1238,9 +1278,10 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
         .iter()
         .position(|command| Some(command.span) == winner.span && command.source == winner.subject)
         .map(preview_index);
-    let possible = matches.iter().any(|matched| {
-        Some(matched.subject_index) == winner_index && matched.winning && matched.uncertain
-    });
+    let possible = winner.possible
+        || matches.iter().any(|matched| {
+            Some(matched.subject_index) == winner_index && matched.winning && matched.uncertain
+        });
     let certainty = if possible { "possible" } else { "definite" };
     let aggregate_reason = format!(
         "{} shell program: {} '{}' at bytes {}..{} using candidate '{}'{} matched rule '{}'{} ({:?}); configured action {:?}, {} match; aggregate precedence deny > ask > allow selected {:?}",
@@ -1271,6 +1312,11 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
         certainty,
         decision,
     );
+    let aggregate_reason = if winner.rule.pattern == file_writes::RULE {
+        format!("{aggregate_reason}; {}", file_writes::HINT)
+    } else {
+        aggregate_reason
+    };
     let remember_patterns = shell_remember_patterns(&winner, &analysis.commands);
     let diagnostic = ShellPolicyDiagnostic {
         original_source: analysis.source.clone(),
@@ -1327,6 +1373,52 @@ fn whole_program(
             transformation: None,
         }],
         source,
+    }
+}
+
+/// Whether a rule that matches for certain and does not deny names the file-writing command that
+/// `subject` is.
+fn names_writer(
+    compiled: &compiled_commands::CompiledCommandPolicy,
+    subject: &shell_subject::Subject<'_>,
+    matches: &[bcode_agent_profile::PreviewCommandMatch],
+) -> bool {
+    matches
+        .iter()
+        .filter(|matched| !matched.uncertain && matched.decision != AgentDecision::Deny)
+        .filter_map(|matched| {
+            let layer = compiled.layers.get(matched.layer_index as usize)?;
+            let index = matched.rule_index as usize;
+            if matched.rule_kind == "command" {
+                layer.legacy.get(index).map(|rule| rule.pattern.as_str())
+            } else {
+                layer.words.get(index).map(|rule| rule.pattern.as_str())
+            }
+        })
+        .any(|pattern| file_writes::is_named_by(subject, pattern))
+}
+
+/// Turn an allow or an ask for a file-writing command into a deny. A deny stays as it is.
+fn deny_file_writes(
+    result: &mut ShellSubjectDecision,
+    matches: &mut [bcode_agent_profile::PreviewCommandMatch],
+    writes: file_writes::Writes,
+) {
+    if result.action == Action::Deny {
+        return;
+    }
+    result.action = Action::Deny;
+    result.rule = Rule {
+        pattern: file_writes::RULE.to_owned(),
+        action: Action::Deny,
+        specificity: usize::MAX,
+    };
+    result.candidate.clone_from(&result.subject);
+    result.locator = None;
+    result.restriction_view = false;
+    result.possible = writes == file_writes::Writes::Possibly;
+    for matched in matches {
+        matched.winning = false;
     }
 }
 

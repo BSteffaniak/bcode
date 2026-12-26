@@ -3,13 +3,15 @@
 //! The plan agent's rules judge every command that a shell program runs, wherever it is written.
 
 use bcode_agent_policy::{
-    Action, AgentConfig, PLAN_AGENT, agent_config, default_config, evaluate_tool_call,
+    Action, AgentConfig, CommandPolicy, CommandPolicyLayer, PLAN_AGENT, agent_config,
+    default_config, evaluate_tool_call, evaluate_tool_call_with_own_tools,
 };
 use bcode_agent_profile::{
     AgentDecision, EvaluateToolCallRequest, EvaluateToolCallResponse, ToolPolicyOperation,
 };
 use bcode_shell_command_analysis::analyze;
 use bcode_shell_command_analysis_models::ShellAnalysisRequest;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 fn request(source: &str) -> EvaluateToolCallRequest {
@@ -56,6 +58,22 @@ fn plan_with(commands: &[&str]) -> AgentConfig {
             .permission
             .command
             .insert((*command).to_owned(), Action::Allow);
+    }
+    config
+}
+
+/// Every tool that changes files.
+const EDITING_TOOLS: [&str; 4] = [
+    "filesystem.write",
+    "filesystem.edit",
+    "filesystem.multi_edit",
+    "vim_edit.apply",
+];
+
+/// `config` without the file-editing tools, as the plan agent runs.
+fn without_writing(mut config: AgentConfig) -> AgentConfig {
+    for tool in EDITING_TOOLS {
+        config.tools.insert(tool.to_owned(), false);
     }
     config
 }
@@ -255,8 +273,7 @@ fn the_same_words_are_allowed_with_a_command_that_a_rule_allows() {
 
 #[test]
 fn harmless_forms_stay_allowed_for_the_plan_agent() {
-    {
-        let config = plan();
+    for config in [plan(), without_writing(plan())] {
         for source in [
             "for item in a 'b c' *.rs; do ls \"$item\"; done",
             "case \"$z\" in a|b) ls;; *) git status;; esac",
@@ -289,6 +306,121 @@ fn write_rules_judge_a_file_that_a_descriptor_form_names() {
     let unknown = evaluate(&config, "ls >&\"$z\"");
     assert_eq!(unknown.decision, AgentDecision::Deny);
     assert!(unknown.uncertain);
+}
+
+#[test]
+fn file_writing_commands_are_denied_without_the_file_writing_tools() {
+    let mut open = plan();
+    open.permission
+        .command
+        .insert("*".to_owned(), Action::Allow);
+    let base = without_writing(open.clone());
+    let mut ordered = base.clone();
+    ordered.permission.command_policy = Some(CommandPolicy {
+        layers: vec![CommandPolicyLayer {
+            command: BTreeMap::from([("*".to_owned(), Action::Allow)]),
+            command_patterns: BTreeMap::new(),
+        }],
+        ..CommandPolicy::default()
+    });
+    for source in [
+        "ls | tee out",
+        "touch x",
+        "cp a b",
+        "mv a b",
+        "rm -r a",
+        "mkdir a",
+        "sed -i s/a/b/ file",
+        "/bin/rm a",
+        "MODE=test rm a",
+        "env MODE=test rm a",
+        "command rm a",
+        "exec /bin/rm a",
+        "sh -c 'rm a'",
+        "ls \"$(rm a)\"",
+        "for item in a b; do rm \"$item\"; done",
+    ] {
+        assert_eq!(decision(&open, source), AgentDecision::Allow, "{source}");
+        for config in [&base, &ordered] {
+            let response = evaluate(config, source);
+            assert_eq!(response.decision, AgentDecision::Deny, "{source}");
+            assert!(!response.uncertain, "{source}");
+            let rule = response.shell.unwrap().matched_rule;
+            assert!(rule.contains("filesystem.write"), "{source}: {rule}");
+        }
+    }
+    for source in [
+        "ls",
+        "sed -n '1,5p' file",
+        "rg rm",
+        "git status",
+        "echo touch x",
+        "command -v rm",
+    ] {
+        assert_eq!(decision(&base, source), AgentDecision::Allow, "{source}");
+    }
+    // An argument that can turn out to be `-i`.
+    let possible = evaluate(&base, "sed s/a/b/ $files");
+    assert_eq!(possible.decision, AgentDecision::Deny);
+    assert!(possible.uncertain);
+}
+
+#[test]
+fn the_hard_deny_needs_every_editing_tool_off() {
+    let everything = plan_with(&["*"]);
+    assert_eq!(decision(&everything, "rm a"), AgentDecision::Allow);
+    for tool in EDITING_TOOLS {
+        let mut one = without_writing(everything.clone());
+        one.tools.insert(tool.to_owned(), true);
+        assert_eq!(decision(&one, "rm a"), AgentDecision::Allow, "{tool}");
+    }
+    // A tool map that does not name them does not offer them.
+    let mut omitted = everything;
+    omitted.tools.insert("shell.run".to_owned(), true);
+    assert_eq!(decision(&omitted, "rm a"), AgentDecision::Deny);
+    // The map of the agent counts, not what is left of it for one call.
+    let own = BTreeMap::from([("filesystem.edit".to_owned(), true)]);
+    let result = evaluate_tool_call_with_own_tools(
+        &omitted,
+        &own,
+        &request("rm a"),
+        Path::new("/tmp/project"),
+    );
+    assert_eq!(result.response.decision, AgentDecision::Allow);
+}
+
+#[test]
+fn a_rule_that_names_the_command_wins_over_the_hard_deny() {
+    let config = without_writing(plan_with(&["*", "tee /tmp/*", "mkdir *", "sed -i *"]));
+    for (source, expected) in [
+        ("cargo test | tee /tmp/log", AgentDecision::Allow),
+        ("cargo test | tee log", AgentDecision::Deny),
+        ("mkdir -p /tmp/x", AgentDecision::Allow),
+        ("env mkdir a", AgentDecision::Allow),
+        ("sh -c 'mkdir a'", AgentDecision::Allow),
+        ("sed -i s/a/b/ file", AgentDecision::Allow),
+        ("rm a", AgentDecision::Deny),
+        ("mkdir a; rm a", AgentDecision::Deny),
+    ] {
+        assert_eq!(decision(&config, source), expected, "{source}");
+    }
+    let denied = evaluate(&config, "rm a").reason.unwrap();
+    assert!(denied.contains("when a command rule names it"), "{denied}");
+
+    let mut config = without_writing(plan_with(&["*", "sed *"]));
+    assert_eq!(decision(&config, "sed -i p file"), AgentDecision::Deny);
+    config
+        .permission
+        .command_patterns
+        .insert("rm ...".to_owned(), Action::Ask);
+    assert_eq!(decision(&config, "rm a"), AgentDecision::Ask);
+
+    // What a rule denies keeps that rule, and what no rule allows is not allowed.
+    let config = without_writing(plan_with(&["rm *"]));
+    let denied = evaluate(&config, "touch x");
+    assert_eq!(denied.decision, AgentDecision::Deny);
+    assert_eq!(denied.shell.unwrap().matched_rule, "*");
+    assert_eq!(decision(&config, "make x"), AgentDecision::Deny);
 }
 
 #[test]

@@ -144,6 +144,7 @@ plan_disabled_tools = [
     "filesystem.write",
     "filesystem.edit",
     "filesystem.multi_edit",
+    "vim_edit.apply",
     "harness.delegate",
     "harness.continue",
     "harness.respond",
