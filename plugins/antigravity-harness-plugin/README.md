@@ -107,5 +107,5 @@ can be resumed only with the `agy` version recorded in its binding.
 * `tests/native_subscription.rs` (`#[ignore]`) — live opt-in turn against installed `agy`.
   Run with
   `cargo test -p bcode_antigravity_harness_plugin --test native_subscription -- --ignored --nocapture`;
-  set `BCODE_NATIVE_AGY_EXECUTABLE` to your `agy` path (the default is machine-specific).
+  It uses the `agy` on `PATH`, or the one `BCODE_NATIVE_AGY_EXECUTABLE` names.
   `BCODE_NATIVE_AGY_GEMINI_DIR` overrides `~/.gemini`.

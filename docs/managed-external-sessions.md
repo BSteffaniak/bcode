@@ -495,8 +495,9 @@ view pinned for its owner, exactly like admitted execute calls, never the daemon
 baseline (which may predate the instance's setup). Adapters that
 ignore `wait_millis` remain correct: empty pages that were not held back off. A page that
 carries live updates counts as progress, so streaming text asks for the next page immediately;
-the adapter's own coalescing window bounds the page rate. The Claude Code plugin holds a
-live-only page for its whole coalescing window (40 ms from the first ready delta), returning
+the adapter's own coalescing window bounds the page rate. The Claude Code plugin returns
+the first text after an idle period at once and holds later live-only pages for its whole
+coalescing window (`LIVE_COALESCE`, a few milliseconds from the first ready delta), returning
 early only for durable evidence or when the live buffer reaches half of its bounds.
 
 Long holds occupy a shared plugin invocation slot, so only a bounded number of sessions hold
@@ -659,13 +660,21 @@ cargo test --locked -p bcode --features app,static-bundled-claude-code-plugin \
   --test harness_native_acceptance -- --ignored --nocapture
 ```
 
-The test verifies the pinned Claude executable and wrapped executable hashes, uses
-native credential custody, and starts a matching client/daemon in private Bcode
-state without any model-provider credentials. It checks two sequential submissions,
-exact result/attempt correlation, foreground completion and settled activity, then
-compares canonical history after daemon restart with the adapter disabled. It does
-not establish native login handoff, safe recovery, managed-tool execution, or
-background-continuation settlement. `BCODE_NATIVE_CLAUDE_CONFIG_DIR` may select an
+The tests verify the pinned Claude executable and wrapped executable hashes, use
+native credential custody, and start a matching client/daemon in private Bcode
+state without any model-provider credentials:
+
+* `native_discovered_model_selected_before_two_turns` opens with a discovered model and runs two
+  sequential submissions.
+* `native_cli_two_turns_and_offline_canonical_history` checks two sequential submissions, exact
+  result/attempt correlation, foreground completion and settled activity, then compares canonical
+  history after daemon restart with the adapter disabled.
+* `native_journey_approves_switches_model_and_resumes_after_restart` walks a selected-model open, a
+  turn with a native approval, a mid-session model switch, a graceful daemon restart, recovery of
+  the exact native conversation and resumed native context.
+
+They do not establish native login handoff, recovery after a daemon that ended without releasing,
+managed-tool execution, or background-continuation settlement. `BCODE_NATIVE_CLAUDE_CONFIG_DIR` may select an
 existing native credential namespace; credentials must not be copied into test state.
 
 For Codex (installed `codex` on `PATH`, existing native login in `BCODE_NATIVE_CODEX_HOME`,
@@ -681,7 +690,7 @@ completion, a mid-session model switch, a graceful daemon restart, recovery of t
 thread and resumed native context. Codex never reports authoritative settlement, so turns end at
 the exact attempt's `SubmissionTerminal`. See `plugins/codex-harness-plugin/README.md`.
 
-For Antigravity (installed `agy` on `PATH`, existing native Google OAuth login in `~/.gemini`):
+For Antigravity (installed `agy` on `PATH` or named by `BCODE_NATIVE_AGY_EXECUTABLE`, existing native Google OAuth login in `~/.gemini`):
 
 ```sh
 cargo test -p bcode_antigravity_harness_plugin --test native_subscription -- --ignored --nocapture

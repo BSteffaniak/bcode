@@ -13,12 +13,20 @@ use bcode_harness_models::{
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// The installed `agy` on `PATH`.
+fn installed_agy() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH required");
+    std::env::split_paths(&path)
+        .map(|directory| directory.join("agy"))
+        .find(|candidate| candidate.is_absolute() && candidate.is_file())
+        .expect("installed agy on PATH or BCODE_NATIVE_AGY_EXECUTABLE required")
+}
+
 #[test]
 #[ignore = "Requires installed `agy` CLI and live Google OAuth login"]
 fn live_first_turn_against_installed_agy() {
-    let exe = std::env::var_os("BCODE_NATIVE_AGY_EXECUTABLE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/etc/profiles/per-user/bsteffaniak/bin/agy"));
+    let exe =
+        std::env::var_os("BCODE_NATIVE_AGY_EXECUTABLE").map_or_else(installed_agy, PathBuf::from);
     let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
     let gemini_dir = std::env::var_os("BCODE_NATIVE_AGY_GEMINI_DIR")
         .map(PathBuf::from)

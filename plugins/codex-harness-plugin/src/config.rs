@@ -13,7 +13,8 @@ pub struct Config {
     /// `CODEX_HOME` when absent.
     #[serde(default)]
     pub auth_working_directory: Option<String>,
-    /// Per-instance launch selection written by setup discovery.
+    /// Per-instance launch selection. An instance added through Setup gets its entry from the
+    /// harness plugin's local registration state, never from a rewritten `bcode.toml`.
     #[serde(default)]
     pub instances: BTreeMap<String, InstanceConfig>,
 }

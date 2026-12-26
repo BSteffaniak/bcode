@@ -13,7 +13,8 @@ pub struct Config {
     /// instance's `gemini_dir` when absent. The client-terminal login plan does not use it.
     #[serde(default)]
     pub auth_working_directory: Option<String>,
-    /// Per-instance launch selection written by setup discovery.
+    /// Per-instance launch selection. An instance added through Setup gets its entry from the
+    /// harness plugin's local registration state, never from a rewritten `bcode.toml`.
     #[serde(default)]
     pub instances: BTreeMap<String, InstanceConfig>,
 }
