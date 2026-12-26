@@ -7852,51 +7852,35 @@ impl OpenAiCompatibleProviderPlugin {
 }
 
 fn catalog_hints(settings: &Settings) -> ModelCatalogHints {
-    let provider_id = catalog_provider_id(settings).map(str::to_string);
-    let support = provider_id.as_deref().and_then(|provider_id| {
-        matches!(provider_id, "openai" | "xai" | "opencode-go").then(|| ModelCatalogSupportHint {
-            provider: provider_id.to_string(),
-            auth_mode: if matches!(settings.auth, AuthSettings::ChatGpt { .. }) {
-                "chatgpt_subscription"
-            } else {
-                "api_key"
-            }
-            .to_string(),
-            api_surface: if matches!(settings.auth, AuthSettings::ChatGpt { .. }) {
-                "chatgpt_codex"
-            } else {
-                settings.dialect.metadata_value()
-            }
-            .to_string(),
-            integration: Some("bcode".to_string()),
-        })
-    });
-    if settings.model_ids_are_explicit {
-        return ModelCatalogHints {
-            policy: provider_id.map_or(ModelCatalogPolicy::Unmapped, |provider_id| {
-                ModelCatalogPolicy::EnrichOnly {
-                    provider_id,
-                    target: support,
-                    authority: ModelListAuthority::Explicit,
-                }
-            }),
-            ..ModelCatalogHints::default()
-        };
-    }
-    let Some(provider_id) = provider_id else {
+    let Some(provider_id) = catalog_provider_id(settings).map(str::to_string) else {
         return ModelCatalogHints::default();
     };
-    ModelCatalogHints {
-        policy: ModelCatalogPolicy::ExpandSupported {
+    let (auth_mode, api_surface) = if matches!(settings.auth, AuthSettings::ChatGpt { .. }) {
+        ("chatgpt_subscription", "chatgpt_codex")
+    } else {
+        ("api_key", settings.dialect.metadata_value())
+    };
+    let target = ModelCatalogSupportHint {
+        provider: provider_id.clone(),
+        auth_mode: auth_mode.to_string(),
+        api_surface: api_surface.to_string(),
+        integration: Some("bcode".to_string()),
+    };
+    let policy = if settings.model_ids_are_explicit {
+        ModelCatalogPolicy::EnrichOnly {
             provider_id,
-            target: support.unwrap_or_else(|| ModelCatalogSupportHint {
-                provider: "xai".to_string(),
-                auth_mode: "api_key".to_string(),
-                api_surface: "responses".to_string(),
-                integration: Some("bcode".to_string()),
-            }),
+            target: Some(target),
+            authority: ModelListAuthority::Explicit,
+        }
+    } else {
+        ModelCatalogPolicy::ExpandSupported {
+            provider_id,
+            target,
             authority: ModelListAuthority::Fallback,
-        },
+        }
+    };
+    ModelCatalogHints {
+        policy,
         ..ModelCatalogHints::default()
     }
 }
@@ -15251,6 +15235,35 @@ mod tests {
         };
         assert_eq!(target.auth_mode, "api_key");
         assert_eq!(target.api_surface, "responses_api");
+    }
+
+    #[test]
+    fn catalog_hints_describe_the_mapped_provider() {
+        let mut settings = test_settings(
+            test_api_key_auth(),
+            OpenAiCompatibleDialect::ChatCompletions,
+        );
+        settings.catalog_provider_id = Some("openrouter".to_owned());
+        for explicit in [false, true] {
+            settings.model_ids_are_explicit = explicit;
+            let (ModelCatalogPolicy::ExpandSupported {
+                provider_id,
+                target,
+                ..
+            }
+            | ModelCatalogPolicy::EnrichOnly {
+                provider_id,
+                target: Some(target),
+                ..
+            }) = catalog_hints(&settings).policy
+            else {
+                panic!("expected a target");
+            };
+            assert_eq!(provider_id, "openrouter");
+            assert_eq!(target.provider, "openrouter");
+            assert_eq!(target.auth_mode, "api_key");
+            assert_eq!(target.api_surface, "chat_completions");
+        }
     }
 
     #[test]
