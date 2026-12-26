@@ -27,7 +27,7 @@ python3 scripts/stage-plugin.py examples/hello-plugin target/hello-plugins
 ```
 
 Installing a changed build into the same root leaves two backends, which
-discovery refuses, so remove the root first.
+discovery refuses, so remove the root's `example.hello` directory first.
 
 Enable it in your Bcode configuration:
 
@@ -45,6 +45,8 @@ bcode plugin invoke --root target/hello-plugins example.hello example-hello/v1 e
 Only commands given `--root` read `target/hello-plugins`. For the daemon and the
 TUI to load the plugin, install it into one of the
 [default plugin roots](../../docs/plugins.md#bundled-and-discovered-plugins).
+While it is enabled there, its visual adapter replaces the TUI's cards for shell
+commands with a `hello dynamic` line, which hides the command and its output.
 
 See [Dynamic plugin packaging](../../docs/dynamic-plugin-packaging.md) for:
 
