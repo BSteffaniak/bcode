@@ -34,7 +34,7 @@ recap --store /absolute/path/recaps tui --id existing-recap
 
 Bare `recap` opens the BMUX terminal application only with terminal stdin/stdout/stderr; otherwise it prints help. Explicit `recap tui` requires a terminal. Existing one-shot subcommands remain headless even in a terminal: no alternate screen, prompts or implicit browser opening.
 
-The TUI has source/model fields, source/transcript options, a bounded local library, stage/elapsed-time progress, a chapter reader, optional focus refinement, HTML export and explicit browser opening. `F2` generates, `F3` toggles chapters/library, `F4` opens focus/source options, `F5` exports, `F6` opens exported HTML, `F7` opens connection/model Settings, `F8` cycles themes, `F9` shows failure details, `F11`/`F12` move between chapters in the reader, and `F10`, `Ctrl+C`, or `Ctrl+Q` quits. Tab and mouse navigate controls. While working, `F3` toggles live output and Escape requests cancellation. Themes are currently per-launch presentation choices; `NO_COLOR` starts monochrome. Native still previews depend on the terminal's advertised BMUX image capabilities; HTML remains the video-playback surface. A theme change does not rewrite model configuration.
+The TUI has source/model fields, source/transcript options, a bounded local library, stage/elapsed-time progress, a chapter reader, optional focus refinement, HTML export and explicit browser opening. `F2` generates, `F3` toggles chapters/library, `F4` opens focus/source options, `F5` exports, `F6` opens exported HTML, `F7` opens connection/model Settings, `F8` cycles themes, `F9` shows failure details, `F11`/`F12` move between chapters in the reader, and `F10`, `Ctrl+C`, or `Ctrl+Q` quits. Tab and mouse navigate controls. While working, `F3` toggles live output and Escape requests cancellation. Themes are currently per-launch presentation choices; `NO_COLOR` starts monochrome. Native still previews depend on the terminal's advertised BMUX image capabilities; HTML remains the video-playback surface. A theme change does not rewrite model configuration. Unless you enter an export destination, the TUI writes HTML into the store directory (`.recap` by default), not the current directory.
 
 ## Generate
 
@@ -51,7 +51,7 @@ recap create --source 'https://www.youtube.com/watch?v=VIDEO_ID_11' \
 
 Inference uses the embedded SDK; no running Bcode daemon is required. Without `--model-config`, the existing Bcode model setup is discovered. TUI Settings choices are saved to `recap/selection.json` in Bcode's state directory and also apply to later one-shot commands; explicit flags override them. Model/profile selection is resolved centrally. Provider credentials never enter the HTML. Inference may incur provider charges according to the selected account.
 
-For local files, supply timestamped VTT/SRT captions or configure an explicit transcription command with the CLI's transcription options. `recap create --help` documents supported tool paths, limits, configuration, and output controls. A source without captions/transcription fails rather than inventing spoken content.
+For local files, supply timestamped VTT/SRT captions or configure an explicit transcription command with the CLI's transcription options. `recap create --help` documents supported tool paths, limits, configuration, and output controls. A source without a supplied transcript, downloaded captions, or a transcription command is recapped from visual evidence only.
 
 ## Refine and export
 
@@ -99,7 +99,7 @@ CSS, JavaScript, images, and selected silent clips are embedded. Reading works o
 
 ## Detailed readable editions
 
-Choose **Detailed** in source options or pass `--depth detailed` to `create`.
+Choose **Detailed** with the TUI's **Depth** button or pass `--depth detailed` to `create`.
 Brief and Standard remain selective recaps. Detailed writes passages directly from
 timestamped source windows, reviews them against source evidence with bounded targeted
 repair, and assembles them in source order. Chapter count follows
@@ -136,7 +136,8 @@ Existing documents remain readable without conversion.
 
 ```sh
 cargo test -p bcode_recap
+cargo test -p bcode_recap_cli # CLI, TUI, and embedded model adapter
 scripts/check-recap.sh
 ```
 
-The acceptance script uses local ffmpeg/ffprobe and deterministic model responses; it does not call a provider or download a source. Browser checks require an existing Playwright/Chromium installation and exercise offline `file://` reading with JavaScript on/off. Those tests prove mechanics, not live model factual quality. Real acquisition, model generation/refinement, and Bcode-hosted execution require separate acceptance runs.
+The acceptance script uses local ffmpeg/ffprobe and deterministic model responses; it does not call a provider or download a source. Browser checks require an existing Playwright/Chromium installation and exercise offline `file://` reading with JavaScript on/off; set `RECAP_SKIP_BROWSER=1` to skip them. Those tests prove mechanics, not live model factual quality. Real acquisition, model generation/refinement, and Bcode-hosted execution require separate acceptance runs.
