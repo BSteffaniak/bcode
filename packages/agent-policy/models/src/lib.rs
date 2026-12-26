@@ -44,18 +44,22 @@ pub struct AgentConfig {
 /// `shell.run` or plugin-defined IDs. Permission categories are separate rule
 /// buckets used by plugin policy metadata:
 ///
+/// * `tools` — actions keyed by exact tool ID.
 /// * `command` — legacy text globs for shell commands.
 /// * `command_patterns` — parsed word patterns for shell commands.
+/// * `command_policy` — ordered layers of further shell command rules.
 /// * `read` — patterns matched against path arguments for tools categorized as read-only path tools.
 /// * `write` — patterns matched against path arguments for tools categorized as file writes.
 /// * `edit` — patterns matched against path arguments for tools categorized as file edits.
 /// * `web` — patterns matched against URL arguments for web/network tools.
-/// * `external_directory` — single action governing any tool argument resolving outside
-///   the session working directory.
+/// * `external_directory` — single action governing file read and write paths resolving
+///   outside the session working directory. It does not check shell commands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "permission")]
 pub struct PermissionConfig {
-    /// Exact tool rules for generic mutating operations. Application authorization still applies.
+    /// Exact tool rules for generic mutating operations, file writes that match no path rule,
+    /// and read-only operations (where only `ask` and `deny` change the outcome).
+    /// Application authorization still applies.
     #[config_doc(map_key = "<tool-id>")]
     #[serde(default)]
     pub tools: BTreeMap<String, Action>,
@@ -63,8 +67,11 @@ pub struct PermissionConfig {
     #[config_doc(map_key = "<pattern>")]
     #[serde(default)]
     pub command: BTreeMap<String, Action>,
-    /// Parsed shell word patterns. Literal words, `[word]` (optional literal), and
-    /// a final `...` (zero or more arguments) are supported.
+    /// Parsed shell word patterns, starting with a literal executable. Literal words,
+    /// `<arg>` (any one value), `/regex/flags` (whole-value match), `[a | b c]` (optional
+    /// alternatives, repeatable with a following `*`), `<options>*` (dash-led options and
+    /// their values), and a final `...` (zero or more arguments) are supported.
+    /// An invalid pattern causes shell commands to be denied.
     #[config_doc(map_key = "<word-pattern>")]
     #[serde(default)]
     pub command_patterns: BTreeMap<String, Action>,
@@ -72,15 +79,18 @@ pub struct PermissionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[config_doc(nested)]
     pub command_policy: Option<CommandPolicy>,
-    /// Read-only filesystem tool rules keyed by path glob.
+    /// Read-only filesystem tool rules keyed by path glob. Also applied to shell input
+    /// redirections.
     #[config_doc(map_key = "<path-glob>")]
     #[serde(default)]
     pub read: BTreeMap<String, Action>,
-    /// `filesystem.write` rules keyed by path glob.
+    /// Rules keyed by path glob for file writes in any category other than `edit`, and for
+    /// shell output redirections.
     #[config_doc(map_key = "<path-glob>")]
     #[serde(default)]
     pub write: BTreeMap<String, Action>,
-    /// `filesystem.edit` rules keyed by path glob.
+    /// Rules keyed by path glob for file writes in the `edit` category, such as
+    /// `filesystem.edit`.
     #[config_doc(map_key = "<path-glob>")]
     #[serde(default)]
     pub edit: BTreeMap<String, Action>,
@@ -88,13 +98,16 @@ pub struct PermissionConfig {
     #[config_doc(map_key = "<url-glob>")]
     #[serde(default)]
     pub web: BTreeMap<String, Action>,
-    /// Action governing any path resolving outside the session working directory.
+    /// Action governing file read and write paths resolving outside the session working
+    /// directory; shell commands are not checked. `allow` leaves the decision to other rules.
     #[serde(default = "default_external_directory_action")]
     pub external_directory: Action,
 }
 
 /// Ordered command policy. Version 1 evaluates the implicit legacy base followed
 /// by these layers; the last matching layer wins independently for each command.
+/// However, an `ask` or `deny` rule that only might match, because words depend on
+/// runtime values, is not relaxed by a later layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[serde(deny_unknown_fields)]
 pub struct CommandPolicy {
@@ -157,7 +170,7 @@ impl Default for PermissionConfig {
     }
 }
 
-/// Default action applied to arguments that resolve outside the session working directory.
+/// Default [`PermissionConfig::external_directory`] action.
 #[must_use]
 pub const fn default_external_directory_action() -> Action {
     Action::Allow
