@@ -74,7 +74,7 @@ pub struct XrayArgs {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub duration_seconds: Option<u64>,
     /// Maximum time to drain the network after requesting a delivery cutoff.
-    /// Exporter shutdown has a separate nonrenewable 30-second deadline and bounded reap.
+    /// The exporter's nonrenewable 30-second shutdown deadline also caps it.
     #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..=300))]
     pub finalize_timeout_seconds: u64,
 }

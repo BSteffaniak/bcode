@@ -3396,7 +3396,7 @@ enum ServerCommand {
         #[arg(long)]
         verbose: bool,
     },
-    /// Measure one verified connection using the normal client availability policy.
+    /// Measure one connection to a running daemon, without starting one.
     #[command(hide = true)]
     StartupProbe,
     /// Read bounded retained startup reports without connecting to or starting a daemon.
@@ -3417,7 +3417,7 @@ enum ServerCommand {
         #[arg(long)]
         wait: bool,
     },
-    /// Remove disposable executable images after offline ownership verification.
+    /// Stop idle daemons and remove disposable executable images; fails while a daemon is busy.
     PruneIdleImages,
     Stop {
         #[arg(long)]
@@ -14261,8 +14261,8 @@ enum DaemonControlPolicy {
     /// The current build can decode the daemon protocol; stop over IPC.
     GracefulIpc,
     /// The current build cannot decode the daemon protocol, but independent process evidence
-    /// exactly identifies the daemon. Graceful stop is delegated to the daemon's own retained
-    /// content-addressed executable; forced termination remains a reviewed explicit action.
+    /// exactly identifies the daemon. Graceful stop is refused, because only a separately started
+    /// matching process may request it; forced termination remains a reviewed explicit action.
     DelegatedGraceful,
     /// Identity is mismatched or unverifiable; preserve the record and refuse control.
     PreserveAndRefuse,
