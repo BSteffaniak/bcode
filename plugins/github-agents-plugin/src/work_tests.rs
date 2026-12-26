@@ -463,3 +463,18 @@ fn a_check_of_everything_that_failed_before_blames_nobody() {
         assert!(text.contains(said), "{text}");
     }
 }
+
+#[test]
+fn a_summary_is_found_without_its_tags() {
+    let rest = "<elsewhere>\n* `b.md` is old.\n</elsewhere>";
+    for before in [
+        "Talk.<summary>\nDone.\n</summary>\n",
+        "Done.\n\n",
+        "<summary>\nDone.\n",
+    ] {
+        let message = format!("{before}{rest}");
+        assert_eq!(summary(&message), "Done.");
+        assert_eq!(elsewhere(&message), ["`b.md` is old."]);
+    }
+    assert_eq!(summary("Done."), "Done.");
+}

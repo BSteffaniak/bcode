@@ -252,10 +252,7 @@ impl Work<'_> {
                             State::Changed
                         },
                         part,
-                        note: within(&message, "summary")
-                            .unwrap_or(&message)
-                            .trim()
-                            .to_owned(),
+                        note: summary(&message).to_owned(),
                         elsewhere: elsewhere(&message),
                         unchecked,
                         withheld: false,
@@ -464,6 +461,20 @@ fn is_tidy(checkout: &Path, command: &str) -> bool {
 fn within<'text>(message: &'text str, tag: &str) -> Option<&'text str> {
     let (_, rest) = message.rsplit_once(&format!("<{tag}>"))?;
     rest.split_once(&format!("</{tag}>")).map(|(text, _)| text)
+}
+
+/// What the message says about the changes. Agents now and then leave the tags out, and then it is what
+/// stands before the problems to report.
+fn summary(message: &str) -> &str {
+    within(message, "summary")
+        .unwrap_or_else(|| {
+            message
+                .split_once("<elsewhere>")
+                .map_or(message, |(before, _)| before)
+                .trim()
+                .trim_start_matches("<summary>")
+        })
+        .trim()
 }
 
 fn elsewhere(message: &str) -> Vec<String> {
