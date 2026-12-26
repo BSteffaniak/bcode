@@ -55,11 +55,35 @@ Additions create minimal missing entries without inferred capability/pricing dat
 Removals record exact `unsupported_by` deployment targets; other deployments,
 capabilities, global model status and operational metadata remain independent.
 Later reviewed success restores only its target. The generated catalog artifact
-is usable by the existing catalog overlay/distribution pipeline.
+is a catalog document, but the remote overlay keeps local support targets: for models already
+in a client's embedded baseline, support additions and removals in a downloaded catalog are not
+applied.
 
 
 Loads hand-authored TOML model catalog definitions and builds static catalog artifacts for Bcode and
  the models site.
+
+## Command line
+
+Run from the repository root with `cargo run -p bcode_model_catalog -- <command>`.
+
+* `validate [--source DIR]` checks the provider TOML in `DIR/providers/`. `DIR` defaults to
+  `packages/model-catalog/catalog`.
+* `build --output DIR [--source DIR] [--live DIR] [--format pretty-json|json]` writes
+  `catalog.json`, `providers.json`, `providers/<id>.json` and `search-index.json`. `--live` merges
+  live snapshot JSON files and also writes them under `live/`.
+* `status` prints the bundled and remote catalog revisions. Unless remote use is disabled, it may
+  fetch and cache the remote catalog.
+* `verify [--provider openai|bedrock]` sends a small completion request, which may be billed, to
+  each candidate model (default provider `openai`). Narrow the run with `--id-pattern`,
+  `--max-models`, `--catalog-only` or `--discovered-only`; `--dry-run` sends no completion requests
+  but still needs credentials. The JSON report goes to stdout or `--output`. See `verify --help`
+  for the other options.
+
+For `openai`, `--auth-mode auto` (the default) uses `BCODE_OPENAI_CODEX_ACCESS_TOKEN` or
+`OPENAI_CODEX_ACCESS_TOKEN` if set, otherwise `BCODE_OPENAI_API_KEY` or `OPENAI_API_KEY`.
+`bedrock` requires `AWS_BEARER_TOKEN_BEDROCK` and takes its region from `BCODE_BEDROCK_REGION`
+or `AWS_REGION` (default `us-east-1`).
 
 ## Offline xAI inventory
 
@@ -94,6 +118,13 @@ The default refresh reads `/v1/catalog.json` with HTTP validators. For a static 
 never probes live endpoints for providers named in a download. Failed revalidation leaves the
 current resolver snapshot intact and does not advance its successful-refresh timestamp.
 
+The cache is in `BCODE_MODEL_CATALOG_CACHE_DIR`, defaulting to
+`$XDG_CACHE_HOME/bcode/model-catalog/remote` or `~/.cache/bcode/model-catalog/remote`. Cached data
+is fresh for 15 minutes and expires after 6 hours. `BCODE_MODEL_CATALOG_LIVE_DIR` names a directory
+of local live snapshots applied by `ModelCatalog::load_bundled_with_remote_overlay` and
+`load_bundled_with_remote_options` (and so by `verify`). `BCODE_MODEL_CATALOG_GENERATED_AT` sets the
+`generated_at` value of loaded and built catalogs (default `1970-01-01T00:00:00Z`).
+
 Browsing does not write the picker cache. Choosing a direct provider model saves that provider's
 normalized listing in `model-inventory-v1.json` under the state directory. This disposable
 24-hour preview contains direct plugin/model IDs and token limits only (16 providers, 128 models
@@ -102,9 +133,9 @@ are searchable before discovery but never grant access or become executable on a
 
 ## Provider inventory audit
 
-The registered provider plugins are OpenAI-compatible, Bedrock, JEV and fake. OpenAI-compatible
-registers OpenAI, OpenRouter and xAI startup routes. OpenAI and Bedrock have embedded catalogs;
-xAI now does too. OpenRouter still lacks a provider-owned embedded catalog and catalog hint,
+The registered provider plugins are OpenAI-compatible, Bedrock, JEV, auth broker and fake.
+OpenAI-compatible registers OpenAI, OpenRouter, OpenCode Go and xAI startup routes. OpenAI and
+Bedrock have embedded catalogs; xAI and OpenCode Go now do too. OpenRouter still lacks a provider-owned embedded catalog and catalog hint,
 so its remote discovery cannot supply a dependable offline first-run choice. Other custom
 OpenAI-compatible endpoints likewise have no authoritative provider-owned baseline. JEV owns a
 narrow verified inventory; fake owns test inventory. No registered standalone Anthropic/Gemini
