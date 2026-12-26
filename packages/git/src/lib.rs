@@ -4,9 +4,10 @@
 
 //! Git repository access through the `git` command line.
 //!
-//! Every operation runs the user's own `git`, so hooks, credential helpers, signing, attributes
-//! and configuration behave exactly as they do in a terminal. Output is requested in stable
-//! machine-readable formats and parsed into [`bcode_git_models`] types.
+//! Git commands run the user's own `git` (unless another executable is chosen), so hooks,
+//! credential helpers, signing, attributes and configuration apply. A few settings are forced to
+//! keep output parseable, and git's terminal credential prompt is disabled. Output is requested in
+//! stable machine-readable formats and parsed into [`bcode_git_models`] types.
 //!
 //! Commands are synchronous; interactive frontends should run them off their input thread.
 
@@ -31,7 +32,7 @@ pub use runner::{
 /// Failure running or interpreting git.
 #[derive(Debug)]
 pub enum GitError {
-    /// git could not be spawned or communicated with.
+    /// git could not be spawned or communicated with, or a file could not be accessed.
     Io(std::io::Error),
     /// git exited unsuccessfully.
     Command {
@@ -39,7 +40,7 @@ pub enum GitError {
         args: String,
         /// Exit code, if the process exited normally.
         code: Option<i32>,
-        /// Trimmed standard error.
+        /// Trimmed standard error; for a command run on a terminal, the text the terminal showed.
         stderr: String,
         /// Trimmed standard output (some commands report conflicts there).
         stdout: String,

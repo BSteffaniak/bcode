@@ -3,7 +3,8 @@
 //! Commands shown in the command log run on a pseudo-terminal: standard error (progress,
 //! hooks, advice, errors) is a terminal, so it is shown as git and hooks drew it and recorded
 //! live in the [`CommandLog`], while standard output stays a byte-exact pipe for parsing.
-//! Other commands run on plain pipes.
+//! Other commands run on plain pipes, as do logged commands when no terminal can be used; no
+//! output is recorded for those.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -74,7 +75,7 @@ impl Default for CommandLog {
 }
 
 impl CommandLog {
-    /// Log retaining at most `capacity` records.
+    /// Log retaining at most `capacity` records (at least one).
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -248,7 +249,7 @@ impl GitInvocation {
 pub struct GitOutput {
     /// Standard output bytes.
     pub stdout: Vec<u8>,
-    /// Standard error bytes.
+    /// Standard error bytes; for a command run on a terminal, the text the terminal showed.
     pub stderr: Vec<u8>,
 }
 
@@ -329,7 +330,8 @@ impl GitRunner {
     /// Run an invocation.
     ///
     /// # Errors
-    /// * [`GitError::Io`] when git cannot be spawned or its input cannot be written.
+    /// * [`GitError::Io`] when git cannot be spawned, its input cannot be written, or its exit
+    ///   status cannot be obtained.
     /// * [`GitError::Command`] when git exits unsuccessfully.
     pub fn run(&self, invocation: &GitInvocation) -> Result<GitOutput, GitError> {
         let started = Instant::now();
@@ -367,7 +369,7 @@ impl GitRunner {
     }
 
     /// Run on a pseudo-terminal, recording terminal output under `id` as it arrives. `None`
-    /// when no terminal can be created, to run on pipes instead.
+    /// when git cannot be spawned on a terminal, to run on pipes instead.
     fn run_terminal(
         &self,
         invocation: &GitInvocation,

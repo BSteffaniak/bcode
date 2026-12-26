@@ -9,6 +9,8 @@ use crate::GitError;
 /// Lines are split on `\n` only, so carriage returns in CRLF content are preserved and patches
 /// rebuilt from the result apply byte-for-byte.
 ///
+/// Hunks of combined (`diff --cc`) output are not parsed.
+///
 /// # Errors
 /// * [`GitError::Parse`] for malformed hunk headers.
 pub fn parse_unified_diff(diff: &str) -> Result<Vec<DiffFile>, GitError> {
@@ -274,7 +276,8 @@ pub fn unquote(path: &str) -> String {
 /// Parse a `@@ -a,b +c,d @@ heading` hunk header.
 ///
 /// # Errors
-/// * [`GitError::Parse`] when the ranges are missing or not numeric.
+/// * [`GitError::Parse`] when the line is not of that form (a count of 1 may be omitted) or a
+///   range is not numeric.
 pub fn parse_hunk_header(line: &str) -> Result<DiffHunk, GitError> {
     let invalid = || GitError::Parse(format!("invalid hunk header: {line}"));
     let rest = line.strip_prefix("@@ ").ok_or_else(invalid)?;
