@@ -36,11 +36,14 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::env;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::time::Duration;
 use switchy_database::query::{FilterableQuery as _, SortDirection, where_eq};
 use switchy_database::schema::{Column, DataType, create_table};
-use switchy_database::{Database, DatabaseValue, Row};
+use switchy_database::{Database, DatabaseValue, Row, TransactionMode};
+use switchy_database_connection::{SqliteAccess, SqliteOpenOptions, open_sqlite_rusqlite};
 use thiserror::Error;
 
 /// Blims protocol version for daemon/UI IPC payloads.
@@ -50,6 +53,10 @@ const BLIMS_STATE_DIR_ENV: &str = "BCODE_BLIMS_STATE_DIR";
 const DEFAULT_STATE_ROOT: &str = ".bcode/blims";
 const DATABASE_FILE_NAME: &str = "blims.sqlite";
 const SCHEMA_VERSION: i64 = 1;
+
+/// How long a call waits for another one to finish with the database. Calls hold it for
+/// milliseconds; only a rebuild of a long event log takes longer.
+const DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Request to list prepared AI work items.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +122,16 @@ impl EventContext {
             causation: format!("service:{operation}"),
             expected_latest: None,
         }
+    }
+
+    /// Check the expected latest event id for an operation that records several events, and
+    /// return the context for all of them. Its own events do not count as a conflict.
+    async fn checked(&self, database: &dyn Database) -> Result<Self, BlimsStateError> {
+        check_expected_latest_event_id(database, self.expected_latest).await?;
+        Ok(Self {
+            expected_latest: None,
+            ..self.clone()
+        })
     }
 
     fn merge_world_tick_request(&self, request: &WorldTickRequest) -> Self {
@@ -626,8 +643,8 @@ impl BlimsCommand {
     }
 }
 
-/// Request to submit a frontend-neutral Blims command. A command that fails while running leaves
-/// its operation `running`, not `failed`.
+/// Request to submit a frontend-neutral Blims command. A command that fails while running changes
+/// nothing but its operation, which is recorded as `failed` with the error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSubmitRequest {
     /// Workspace or repository directory.
@@ -642,9 +659,8 @@ pub struct CommandSubmitRequest {
     /// Optional Bcode session id associated with the command.
     #[serde(default)]
     pub session_id: Option<String>,
-    /// Expected latest event id for optimistic concurrency. It is checked before every event,
-    /// and a submission records several: when set, a matching id records the submission and
-    /// then fails with a conflict, leaving the operation queued.
+    /// Expected latest event id for optimistic concurrency. It is checked once, before the
+    /// submission: a conflict refuses the command, and no operation is recorded.
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
     /// Typed command payload.
@@ -932,8 +948,8 @@ pub struct WorldTickRequest {
     /// Causation id, preferred over the [`wire::CommandContext`]'s.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Expected latest event id, preferred over the [`wire::CommandContext`]'s. Every event a
-    /// tick records is checked against it, so a tick recording several fails after the first.
+    /// Expected latest event id, preferred over the [`wire::CommandContext`]'s. It is checked
+    /// once, before the tick records anything.
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -1973,7 +1989,7 @@ pub enum BlimsStateError {
         /// Database path that could not be opened.
         path: PathBuf,
         /// Underlying database initialization error.
-        source: switchy_database_connection::InitDbError,
+        source: switchy_database_connection::InitSqliteRusqliteError,
     },
     /// A database query or write failed, during schema initialization or later. The message
     /// names the schema either way.
@@ -2120,12 +2136,7 @@ fn create_company_state(working_directory: &Path) -> Result<CompanyStatus, Blims
             .build()
             .expect("current-thread Tokio runtime should build");
         runtime.block_on(async {
-            let database = switchy_database_connection::init(Some(&paths.database_path), None)
-                .await
-                .map_err(|source| BlimsStateError::InitDatabase {
-                    path: paths.database_path.clone(),
-                    source,
-                })?;
+            let database = open_database(&paths.database_path, SqliteAccess::ReadWriteCreate)?;
             initialize_schema(database.as_ref()).await?;
             write_daemon_metadata(&paths).map_err(|source| {
                 BlimsStateError::CreateStateDirectory {
@@ -2178,13 +2189,41 @@ fn set_company_lifecycle(
     Ok(company_status(working_directory))
 }
 
-async fn initialize_schema(database: &dyn Database) -> Result<(), switchy_database::DatabaseError> {
-    create_core_tables(database).await?;
-    // Keep seed existence checks and inserts on one transaction snapshot. A
-    // competing initializer must conflict rather than commit duplicate seeds.
-    let transaction = database.begin_transaction().await?;
-    seed_core_rows(&*transaction).await?;
-    transaction.commit().await
+/// Open a Blims database, with `rusqlite` whatever else the build contains. Switchy's general
+/// `init` picks a backend from the features that all crates of a build turn on together, and in the
+/// `bcode` binary that is Turso. Switchy's Turso has no transaction that takes the write lock at
+/// once.
+fn open_database(path: &Path, access: SqliteAccess) -> Result<Box<dyn Database>, BlimsStateError> {
+    let options = SqliteOpenOptions {
+        access,
+        allow_uri: false,
+        busy_timeout: DATABASE_BUSY_TIMEOUT,
+        foreign_keys: false,
+        connections: NonZeroUsize::MIN,
+    };
+    match open_sqlite_rusqlite(path, &options) {
+        Ok(database) => Ok(Box::new(database)),
+        Err(source) => Err(BlimsStateError::InitDatabase {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Create the tables and starter content that the database lacks, and rebuild its projections.
+///
+/// One write transaction holds the checks for starter content and their inserts, so that two calls
+/// that open the database at once do not both insert it.
+#[allow(clippy::future_not_send)]
+async fn initialize_schema(database: &dyn Database) -> Result<(), BlimsStateError> {
+    in_transaction(database, |database| {
+        Box::pin(async move {
+            create_core_tables(database).await?;
+            seed_core_rows(database).await?;
+            Ok(())
+        })
+    })
+    .await
 }
 
 async fn create_core_tables(
@@ -3522,7 +3561,55 @@ struct CompanyData {
     world_objects: Vec<WorldObjectRecord>,
 }
 
+/// Run `operation` in one transaction: it changes everything it records, or nothing.
 fn with_database<T>(
+    working_directory: &Path,
+    operation: impl for<'a> FnOnce(
+        &'a dyn Database,
+    )
+        -> Pin<Box<dyn Future<Output = Result<T, BlimsStateError>> + 'a>>
+    + Send
+    + 'static,
+) -> Result<T, BlimsStateError>
+where
+    T: Send + 'static,
+{
+    with_connection(working_directory, move |database| {
+        Box::pin(in_transaction(database, operation))
+    })
+}
+
+/// Run `operation` in a write transaction.
+///
+/// It takes the write lock at once. An operation reads before it writes, and one that had to turn
+/// its read lock into a write lock would fail when another did the same.
+// Every caller awaits this on a current-thread runtime of its own.
+#[allow(clippy::future_not_send)]
+async fn in_transaction<T>(
+    database: &dyn Database,
+    operation: impl for<'a> FnOnce(
+        &'a dyn Database,
+    )
+        -> Pin<Box<dyn Future<Output = Result<T, BlimsStateError>> + 'a>>,
+) -> Result<T, BlimsStateError> {
+    let transaction = database
+        .begin_transaction_with_mode(TransactionMode::Immediate)
+        .await?;
+    match operation(&*transaction).await {
+        Ok(value) => {
+            transaction.commit().await?;
+            Ok(value)
+        }
+        Err(error) => {
+            // The operation's error says more than a failed rollback; closing the connection
+            // discards the transaction either way.
+            let _ = transaction.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+fn with_connection<T>(
     working_directory: &Path,
     operation: impl for<'a> FnOnce(
         &'a dyn Database,
@@ -3545,12 +3632,7 @@ where
             .build()
             .expect("current-thread Tokio runtime should build");
         runtime.block_on(async {
-            let database = switchy_database_connection::init(Some(&paths.database_path), None)
-                .await
-                .map_err(|source| BlimsStateError::InitDatabase {
-                    path: paths.database_path.clone(),
-                    source,
-                })?;
+            let database = open_database(&paths.database_path, SqliteAccess::ReadWrite)?;
             initialize_schema(database.as_ref()).await?;
             operation(database.as_ref()).await
         })
@@ -3642,7 +3724,7 @@ async fn apply_work_event_projection(
             kind,
             priority,
         } => {
-            let operation_id = format!("op-{command_id}");
+            let operation_id = operation_id(command_id);
             upsert_operation(
                 database,
                 &OperationProjectionRecord {
@@ -4382,6 +4464,7 @@ async fn tick_world_in_database(
     {
         return Ok(());
     }
+    let event_context = &event_context.checked(database).await?;
     for (index, agent) in data.agents.iter().enumerate() {
         if !agent.is_employed() {
             continue;
@@ -5190,6 +5273,7 @@ fn register_proposal(
     let event_context = event_context.clone();
     with_database(&request.working_directory, move |database| {
         Box::pin(async move {
+            let event_context = event_context.checked(database).await?;
             let task = load_task(database, &request.task_id).await?;
             let id = format!("proposal-{}", request.task_id);
             let summary = format!("Draft work proposal for {}", task.title);
@@ -5531,6 +5615,7 @@ fn import_initiative_plan(
     let event_context = event_context.clone();
     with_database(&request.working_directory, move |database| {
         Box::pin(async move {
+            let event_context = event_context.checked(database).await?;
             let payload_json = serde_json::to_string(&plan)?;
             let artifact_id = format!("plan-{initiative_id}");
             let artifact = ArtifactDetail {
@@ -5867,60 +5952,104 @@ fn submit_command(
     let request = request.clone();
     let event_context = request.event_context();
     let working_directory = request.working_directory.clone();
-    with_database(&working_directory, move |database| {
+    with_connection(&working_directory, move |database| {
         Box::pin(async move {
-            let operation_id = format!("op-{}", request.command_id);
-            let priority = request.command.priority();
-            append_event(
-                database,
-                &event_context,
-                "command.submitted",
-                format!("Command submitted: {}", request.command.operation_kind()),
-                &BlimsEventPayload::CommandSubmitted {
-                    command_id: request.command_id.clone(),
-                    actor: request.actor.clone(),
-                    frontend_id: request.frontend_id.clone(),
-                    kind: request.command.operation_kind().to_string(),
-                    priority: priority.to_string(),
-                },
-            )
-            .await?;
-            run_command_operation(database, &request, &operation_id).await?;
-            Ok(CommandSubmitResponse {
-                command_id: request.command_id,
-                operation_id,
-                status: BlimsOperationStatus::Completed,
-                priority,
+            let attempt = request.clone();
+            let attempted = in_transaction(database, move |database| {
+                Box::pin(async move {
+                    let event_context = event_context.checked(database).await?;
+                    record_command_submission(database, &attempt, &event_context).await?;
+                    run_command_operation(database, &attempt, &event_context).await
+                })
             })
+            .await;
+            match attempted {
+                Ok(()) => Ok(CommandSubmitResponse {
+                    operation_id: operation_id(&request.command_id),
+                    status: BlimsOperationStatus::Completed,
+                    priority: request.command.priority(),
+                    command_id: request.command_id,
+                }),
+                // The command was refused, not run.
+                Err(error @ BlimsStateError::EventConflict { .. }) => Err(error),
+                Err(error) => {
+                    let reason = error.to_string();
+                    in_transaction(database, move |database| {
+                        Box::pin(
+                            async move { record_failed_command(database, &request, &reason).await },
+                        )
+                    })
+                    .await?;
+                    Err(error)
+                }
+            }
         })
     })
+}
+
+async fn record_command_submission(
+    database: &dyn Database,
+    request: &CommandSubmitRequest,
+    event_context: &EventContext,
+) -> Result<(), BlimsStateError> {
+    append_event(
+        database,
+        event_context,
+        "command.submitted",
+        format!("Command submitted: {}", request.command.operation_kind()),
+        &BlimsEventPayload::CommandSubmitted {
+            command_id: request.command_id.clone(),
+            actor: request.actor.clone(),
+            frontend_id: request.frontend_id.clone(),
+            kind: request.command.operation_kind().to_string(),
+            priority: request.command.priority().to_string(),
+        },
+    )
+    .await
+}
+
+/// Record a command whose own changes were rolled back, and why.
+async fn record_failed_command(
+    database: &dyn Database,
+    request: &CommandSubmitRequest,
+    reason: &str,
+) -> Result<(), BlimsStateError> {
+    let event_context = EventContext {
+        expected_latest: None,
+        ..request.event_context()
+    };
+    record_command_submission(database, request, &event_context).await?;
+    set_operation_status(
+        database,
+        &event_context,
+        &operation_id(&request.command_id),
+        BlimsOperationStatus::Failed,
+        reason,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_lines)]
 async fn run_command_operation(
     database: &dyn Database,
     request: &CommandSubmitRequest,
-    operation_id: &str,
+    event_context: &EventContext,
 ) -> Result<(), BlimsStateError> {
-    let event_context = request.event_context();
-    append_event(
+    let operation_id = &operation_id(&request.command_id);
+    set_operation_status(
         database,
-        &event_context,
-        "operation.status_set",
-        format!("Operation {operation_id} is running."),
-        &BlimsEventPayload::OperationStatusSet {
-            operation_id: operation_id.to_string(),
-            status: BlimsOperationStatus::Running.to_string(),
-            error: None,
-        },
+        event_context,
+        operation_id,
+        BlimsOperationStatus::Running,
+        "",
     )
     .await?;
     match &request.command {
         BlimsCommand::RefreshDashboard => {
-            run_refresh_dashboard_command(database, operation_id, &event_context).await
+            run_refresh_dashboard_command(database, operation_id, event_context).await
         }
         BlimsCommand::MovePlayer { room_id } => {
-            run_move_player_command(database, room_id, operation_id, &event_context).await
+            run_move_player_command(database, room_id, operation_id, event_context).await
         }
         BlimsCommand::TickWorld { tick_id, now_ms } => {
             run_tick_world_command(
@@ -5928,27 +6057,27 @@ async fn run_command_operation(
                 tick_id.as_deref(),
                 *now_ms,
                 operation_id,
-                &event_context,
+                event_context,
             )
             .await
         }
         BlimsCommand::SelectWorldTemplate { template_id } => {
-            select_world_template_in_database(database, template_id, &event_context).await?;
-            complete_operation(database, &event_context, operation_id).await
+            select_world_template_in_database(database, template_id, event_context).await?;
+            complete_operation(database, event_context, operation_id).await
         }
         BlimsCommand::SetProposalStatus {
             proposal_id,
             status,
         } => {
-            set_proposal_status_in_database(database, proposal_id, status, &event_context).await?;
-            complete_operation(database, &event_context, operation_id).await
+            set_proposal_status_in_database(database, proposal_id, status, event_context).await?;
+            complete_operation(database, event_context, operation_id).await
         }
         BlimsCommand::SetArtifactStatus {
             artifact_id,
             status,
         } => {
-            set_artifact_status_in_database(database, artifact_id, status, &event_context).await?;
-            complete_operation(database, &event_context, operation_id).await
+            set_artifact_status_in_database(database, artifact_id, status, event_context).await?;
+            complete_operation(database, event_context, operation_id).await
         }
         BlimsCommand::OpenAgentConversation {
             agent_id,
@@ -5962,10 +6091,10 @@ async fn run_command_operation(
                 agent_id,
                 session_id,
                 summary,
-                &event_context,
+                event_context,
             )
             .await?;
-            complete_operation(database, &event_context, operation_id).await
+            complete_operation(database, event_context, operation_id).await
         }
         BlimsCommand::RecordConversationMessage {
             conversation_id,
@@ -5979,27 +6108,31 @@ async fn run_command_operation(
                 agent_id,
                 speaker,
                 message,
-                &event_context,
+                event_context,
             )
             .await?;
-            complete_operation(database, &event_context, operation_id).await
+            complete_operation(database, event_context, operation_id).await
         }
         BlimsCommand::ScheduleCompanyTick { tick_id, now_ms } => {
-            tick_world_in_database(database, tick_id.as_deref(), *now_ms, &event_context).await?;
-            complete_operation(database, &event_context, operation_id).await
+            tick_world_in_database(database, tick_id.as_deref(), *now_ms, event_context).await?;
+            complete_operation(database, event_context, operation_id).await
         }
         BlimsCommand::ScheduleAgentPlanning { agent_id } => {
-            record_agent_planning_cycle(database, agent_id, &event_context).await?;
-            complete_operation(database, &event_context, operation_id).await
+            record_agent_planning_cycle(database, agent_id, event_context).await?;
+            complete_operation(database, event_context, operation_id).await
         }
         BlimsCommand::ScheduleTaskWork { task_id } => {
-            record_scheduled_task_work(database, task_id, &event_context).await?;
-            complete_operation(database, &event_context, operation_id).await
+            record_scheduled_task_work(database, task_id, event_context).await?;
+            complete_operation(database, event_context, operation_id).await
         }
         BlimsCommand::OpenDashboardView | BlimsCommand::CloseDashboardView => {
-            complete_operation(database, &event_context, operation_id).await
+            complete_operation(database, event_context, operation_id).await
         }
     }
+}
+
+fn operation_id(command_id: &str) -> String {
+    format!("op-{command_id}")
 }
 
 async fn run_refresh_dashboard_command(
@@ -6055,18 +6188,41 @@ async fn complete_operation(
     event_context: &EventContext,
     operation_id: &str,
 ) -> Result<(), BlimsStateError> {
-    append_event(
+    set_operation_status(
         database,
         event_context,
-        "operation.status_set",
-        format!("Operation {operation_id} completed."),
-        &BlimsEventPayload::OperationStatusSet {
-            operation_id: operation_id.to_string(),
-            status: BlimsOperationStatus::Completed.to_string(),
-            error: None,
-        },
+        operation_id,
+        BlimsOperationStatus::Completed,
+        "",
     )
     .await
+}
+
+async fn set_operation_status(
+    database: &dyn Database,
+    event_context: &EventContext,
+    operation_id: &str,
+    status: BlimsOperationStatus,
+    error: &str,
+) -> Result<(), BlimsStateError> {
+    let (kind, summary, payload) = operation_status_event(operation_id, status, error);
+    append_event(database, event_context, kind, summary, &payload).await
+}
+
+fn operation_status_event(
+    operation_id: &str,
+    status: BlimsOperationStatus,
+    error: &str,
+) -> (&'static str, String, BlimsEventPayload) {
+    (
+        "operation.status_set",
+        format!("Operation {operation_id} is {status}."),
+        BlimsEventPayload::OperationStatusSet {
+            operation_id: operation_id.to_string(),
+            status: status.to_string(),
+            error: (!error.is_empty()).then(|| error.to_string()),
+        },
+    )
 }
 
 fn dashboard_projection(working_directory: &Path) -> Result<DashboardProjection, BlimsStateError> {

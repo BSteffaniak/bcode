@@ -220,7 +220,11 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let database = switchy_database_connection::init(None, None).await.unwrap();
+            let database = super::super::open_database(
+                std::path::Path::new(":memory:"),
+                switchy_database_connection::SqliteAccess::ReadWriteCreate,
+            )
+            .unwrap();
             // Initialization is explicit fixture setup, never part of the retrieval operation.
             super::super::create_core_tables(database.as_ref())
                 .await

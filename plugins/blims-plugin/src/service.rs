@@ -1016,6 +1016,9 @@ impl contract::v1::Blims for BlimsPlugin {
 }
 
 #[cfg(test)]
+mod state_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::wire::Command;

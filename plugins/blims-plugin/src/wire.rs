@@ -1993,7 +1993,7 @@ pub struct Command<T> {
     /// The request.
     pub request: T,
     /// Who issued the command, when the caller says. An expected latest event id here is
-    /// checked before each event, so a command recording several fails after the first.
+    /// checked once, before the command records anything.
     pub context: Option<CommandContext>,
 }
 
