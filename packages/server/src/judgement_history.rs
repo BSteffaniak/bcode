@@ -144,6 +144,16 @@ fn install(
     lineage
 }
 
+/// Where the newest `count` messages [`append`] inserted stand: directly before the newest task.
+pub fn inserted_range(messages: &[ModelMessage], count: usize) -> std::ops::Range<usize> {
+    let end = messages
+        .iter()
+        .rposition(|message| message.role == MessageRole::User)
+        .filter(|_| count > 0)
+        .unwrap_or_default();
+    end.saturating_sub(count)..end
+}
+
 async fn hydrate(
     state: &ServerState,
     session: SessionId,
