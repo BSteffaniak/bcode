@@ -68,7 +68,7 @@ pub enum ScriptCall {
     },
     /// `wf.wait(signal, options)`: a gate on a typed signal.
     Wait {
-        /// The signal's name. A signal whose name contains `/` cannot be delivered.
+        /// The signal's name, without `/`: such a signal could not be delivered.
         signal: String,
         /// The wait's key within the signal; the child's key when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,6 +182,17 @@ impl SpawnRequest {
             }
             ScriptCall::Wait { signal, .. } if signal.trim().is_empty() => {
                 return Err("wf.wait needs a signal name".into());
+            }
+            ScriptCall::Wait { signal, .. } if signal.contains('/') => {
+                return Err(format!(
+                    "wf.wait cannot wait for the signal {signal:?}: a signal name must not contain /"
+                ));
+            }
+            ScriptCall::Wait {
+                signal_key: Some(key),
+                ..
+            } if key.is_empty() => {
+                return Err("wf.wait needs a signal_key that is not empty".into());
             }
             ScriptCall::Sleep {
                 duration_ms: None,
