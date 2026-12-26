@@ -103,8 +103,9 @@ fn level_of(level: &str) -> LogLevel {
 }
 
 impl Session {
-    /// A state bounded by `limits` with `wf` bound to `context`; without one, every `wf` call
-    /// fails as unavailable, as at module scope during a load.
+    /// A state bounded by `limits` with `wf` bound to `context`. Without one, as at module scope
+    /// during a load, `wf` calls that need it fail as unavailable, `wf.log` does nothing, and
+    /// `wf.input` and `wf.params` are nil.
     pub fn new(limits: &ScriptLimits, context: Option<&ScriptContext>) -> mlua::Result<Self> {
         let lua = Lua::new_with(
             StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH,

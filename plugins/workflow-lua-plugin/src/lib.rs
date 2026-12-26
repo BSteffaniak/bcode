@@ -11,15 +11,17 @@
 //!   `bcode.script` task with `wf` as its argument (`wf` is also a global);
 //! * a table with a `workflow` field instead makes the file a static definition, read exactly
 //!   like TOML;
+//! * when what is returned gives no entry point, a global `main` function is one;
 //! * the table's `outline` declares the children for previews, and `meta` gives schemas.
 //!
 //! Child calls return handles; `handle:await()` gives a child's output or raises its error as
 //! a table with `code` and `message`. Awaiting an unfinished child halts the execution in a way
 //! `pcall` cannot catch, and the script reruns from the top once the child settles.
 //!
-//! Scripts are sandboxed: only `wf`, the base library without code loading, and the `table`,
-//! `string`, `utf8` and `math` libraries without `string.dump` and randomness. There is no
-//! `io`, `os`, `package`, `debug` or `coroutine`, and `wf.now()` is the only clock.
+//! Scripts are sandboxed: only `wf`, the base library without code loading and
+//! `collectgarbage`, and the `table`, `string`, `utf8` and `math` libraries without
+//! `string.dump` and randomness. There is no `io`, `os`, `package`, `debug` or `coroutine`, and
+//! `wf.now()` is the only clock.
 
 mod lua;
 mod plugin;
