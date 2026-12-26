@@ -1,0 +1,4 @@
+[
+  {"name": "add_note", "description": "Store a note in the notebook", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+  {"name": "list_notes", "description": "List all notes of the notebook", "inputSchema": {"type": "object", "properties": {}}}
+]

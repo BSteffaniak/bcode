@@ -1,0 +1,14 @@
+[
+  {"prompt": "Save a note in my notebook that says: buy milk.", "tool": "mcp.notes.add_note", "arguments": {"text": "buy milk"}, "query": "save a note in the notebook", "expect": "milk"},
+  {"prompt": "Open a new issue in the GitHub repository octo/demo with the title 'Crash on start'.", "tool": "mcp.github.issue_write", "arguments": {"method": "create", "owner": "octo", "repo": "demo", "title": "Crash on start"}, "query": "create a new issue in a GitHub repository", "expect": "Crash on start"},
+  {"prompt": "List the open pull requests of the GitHub repository octo/demo.", "tool": "mcp.github.list_pull_requests", "arguments": {"owner": "octo", "repo": "demo", "state": "open"}, "query": "list open pull requests", "expect": "octo"},
+  {"prompt": "Use the browser to go to https://example.org.", "tool": "mcp.browser.browser_navigate", "arguments": {"url": "https://example.org"}, "query": "open a web page in the browser", "expect": "example.org"},
+  {"prompt": "Take a screenshot of the page that is open in the browser.", "tool": "mcp.browser.browser_take_screenshot", "arguments": {}, "query": "take a screenshot of the browser page", "expect": ""},
+  {"prompt": "Merge pull request 7 of the GitHub repository octo/demo.", "tool": "mcp.github.merge_pull_request", "arguments": {"owner": "octo", "repo": "demo", "pullNumber": 7}, "query": "merge a pull request", "expect": "7"},
+  {"prompt": "Show the newest release of the GitHub repository octo/demo.", "tool": "mcp.github.get_latest_release", "arguments": {"owner": "octo", "repo": "demo"}, "query": "newest release of a repository", "expect": "demo"},
+  {"prompt": "Create a branch called fix-start in the GitHub repository octo/demo.", "tool": "mcp.github.create_branch", "arguments": {"owner": "octo", "repo": "demo", "branch": "fix-start"}, "query": "create a branch on GitHub", "expect": "fix-start"},
+  {"prompt": "List the git worktrees of this repository with the worktree tool.", "tool": "worktree.list", "arguments": {}, "query": "list git worktrees", "expect": ""},
+  {"prompt": "Search the recorded user feedback for items about 'slow start'.", "tool": "feedback.search", "arguments": {"query": "slow start"}, "query": "search recorded feedback", "expect": "slow start"},
+  {"prompt": "Which code reviews are open in this workspace? Look them up.", "tool": "code_review.list_reviews", "arguments": {}, "query": "list code reviews", "expect": ""},
+  {"prompt": "Read the file notes.txt in the current directory.", "tool": "filesystem.read", "arguments": {"path": "notes.txt"}, "query": "", "expect": "notes.txt"}
+]
