@@ -197,8 +197,8 @@ jobs:
           path: |
             target/dist/*.sha256
             target/dist/staging/*/bcode-runtimes/tesseract/manifest.json
-            target/debug/build/bcode_tesseract_sys-*/out/bundled-runtimes/*/tessdata/*.traineddata
-            target/x86_64-pc-windows-msvc/release/build/bcode_tesseract_sys-*/out/bundled-runtimes/*/tessdata/*.traineddata
+            target/debug/build/bcode_tesseract_sys*/**/bundled-runtimes/*/tessdata/*.traineddata
+            target/x86_64-pc-windows-msvc/release/build/bcode_tesseract_sys*/**/bundled-runtimes/*/tessdata/*.traineddata
           if-no-files-found: ignore
           retention-days: 14
           include-hidden-files: false

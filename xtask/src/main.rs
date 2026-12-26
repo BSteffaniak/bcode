@@ -1152,6 +1152,8 @@ fn smoke_test_tesseract(options: &Options) -> Result<()> {
         return Ok(());
     }
     ensure_dir(&runtime_root)?;
+    // Programs accept only an absolute runtime root from the environment.
+    let runtime_root = fs::canonicalize(runtime_root)?;
     let expected_runtime = latest_bundled_runtime_root(&options.target)?;
     verify_packaged_runtime(&runtime_root, &expected_runtime)?;
     run_command(
@@ -1198,13 +1200,25 @@ fn latest_bundled_runtime_root(target: &str) -> Result<PathBuf> {
         })
 }
 
+/// The runtimes that build scripts left below `build_dir`. Cargo names their output directories
+/// `<package>/<hash>/out`, and before version 1.101 `<package>-<hash>/out`.
 fn bundled_runtime_roots(build_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut roots = Vec::new();
-    for entry in fs::read_dir(build_dir)? {
-        let path = entry?.path().join("out").join("bundled-runtimes");
-        if path.is_dir() {
-            roots.push(path);
+    for package in fs::read_dir(build_dir)? {
+        let package = package?.path();
+        if !package.is_dir() {
+            continue;
         }
+        let mut units = vec![package.clone()];
+        for unit in fs::read_dir(&package)? {
+            units.push(unit?.path());
+        }
+        roots.extend(
+            units
+                .into_iter()
+                .map(|unit| unit.join("out").join("bundled-runtimes"))
+                .filter(|path| path.is_dir()),
+        );
     }
     Ok(roots)
 }
@@ -4302,8 +4316,9 @@ fn print_help() {
         .chain([
             "xray-dev [--demo] [--no-open] [--require-pairing] [--lifetime-seconds <1..86400>]",
         ])
-        .map(|usage| format!("  cargo xtask {usage}\n"))
-        .collect::<String>();
+        .fold(String::new(), |commands, usage| {
+            commands + "  cargo xtask " + usage + "\n"
+        });
     println!(
         "Bcode release tasks\n\n\
          Usage:\n\
@@ -4957,7 +4972,27 @@ mod tests {
     }
 
     #[test]
+    fn built_runtimes_are_found_in_both_layouts_of_cargo() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        for unit in ["sys-0123", "sys/4567"] {
+            let runtimes = temp.path().join(unit).join("out/bundled-runtimes");
+            fs::create_dir_all(runtimes).expect("runtimes");
+        }
+        fs::create_dir_all(temp.path().join("other/89ab/out")).expect("other package");
+        fs::write(temp.path().join("file"), "").expect("file");
+        let mut roots = bundled_runtime_roots(temp.path()).expect("roots");
+        roots.sort();
+        assert_eq!(
+            roots,
+            ["sys/4567", "sys-0123"]
+                .map(|unit| temp.path().join(unit).join("out/bundled-runtimes"))
+        );
+    }
+
+    #[test]
     fn packaged_runtime_must_match_the_built_one_and_its_manifest() {
+        type Change<'a> = &'a dyn Fn(&Path);
+
         let temp = tempfile::tempdir().expect("temp dir");
         let built = temp.path().join("built");
         let packaged = temp.path().join("packaged");
@@ -4966,7 +5001,7 @@ mod tests {
         fs::write(built.join("5.5.2/lib/tesseract.dll"), b"dll").expect("built DLL");
         fs::write(built.join("5.5.2/tessdata/eng.traineddata"), b"eng").expect("built language");
 
-        let after = |change: &dyn Fn(&Path)| {
+        let after = |change: Change<'_>| {
             recreate_dir(&packaged).expect("destination");
             copy_dir_recursive(&built, &packaged).expect("copy runtime");
             write_runtime_manifest(&packaged).expect("manifest");
@@ -4982,7 +5017,7 @@ mod tests {
         let write = |path: &'static str, content: &'static str| {
             move |root: &Path| fs::write(root.join(path), content).expect("write file")
         };
-        let cases: [(&dyn Fn(&Path), &str); 7] = [
+        let cases: [(Change<'_>, &str); 7] = [
             (&remove(library), "missing 5.5.2/lib/tesseract.dll"),
             (&write(library, "DLL"), "changed 5.5.2/lib/tesseract.dll"),
             (&write("5.5.2/extra", ""), "additional 5.5.2/extra"),
