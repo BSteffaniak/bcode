@@ -171,8 +171,9 @@ impl ClaudeClient {
     ///
     /// Claude Code lists short names, and also takes the full IDs of models. For an ID that it does
     /// not list, it asks its API with a request of one token to that model, which counts like any
-    /// other. Only a full ID is asked for. Only an answer that names exactly that ID means yes, and
-    /// only Claude Code's word that there is no such model means no.
+    /// other. Only a full ID is asked for; anything else means no. Only an answer that names exactly
+    /// that ID means yes. Any other successful answer means no, as does Claude Code's word that
+    /// there is no such model.
     ///
     /// The transport keeps the model it was last asked for, so use one that is for discovery.
     /// # Errors
@@ -199,7 +200,8 @@ impl ClaudeClient {
     /// any user prompt.
     /// The caller must retain exclusive custody until this operation completes. Native
     /// advertised route aliases use only the verified native acknowledgment contract;
-    /// no catalog alias resolution, unknown-key fallback, retry or inference is performed.
+    /// no catalog alias resolution, unknown-key fallback, retry or inference is performed, except
+    /// that Claude Code checks an unlisted ID with a request of one token to that model.
     /// # Errors
     /// Not control-ready or a prompt already submitted, missing discovery, unknown model, native
     /// rejection (`Refused`), mismatched effective model or uncertain transport outcome.
@@ -244,8 +246,8 @@ impl ClaudeClient {
     /// failed or timed-out write does.
     /// # Errors
     /// `InvalidConfiguration` when not control-ready, while a turn is active or for an
-    /// unadvertised key; native rejection or a mismatched effective model as `Protocol`;
-    /// uncertain transport outcome.
+    /// unadvertised key; native rejection as `Refused`; a mismatched effective model as
+    /// `Protocol`; uncertain transport outcome.
     pub async fn select_model(
         &self,
         models: &[NativeModel],
@@ -305,7 +307,7 @@ impl ClaudeClient {
     /// Returns only after the correlated native control response. Host approval policy is
     /// unchanged: native callbacks still surface as Bcode interactions.
     /// # Errors
-    /// Uninitialized transport, native rejection (`Protocol`) or uncertain delivery.
+    /// Uninitialized transport, native rejection (`Refused`) or uncertain delivery.
     pub async fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), Error> {
         if !self.is_control_ready() {
             return Err(Error::InvalidConfiguration(
