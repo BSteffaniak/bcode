@@ -276,7 +276,9 @@ pub fn default_config_paths_from(start: &Path) -> Vec<PathBuf> {
 /// The order is the user config (`$XDG_CONFIG_HOME/bcode/bcode.toml`, else
 /// `$HOME/.config/bcode/bcode.toml`), then `<root>/bcode.toml`, then
 /// `<root>/.bcode/bcode.toml`, where `<root>` is the nearest ancestor of
-/// `start` containing `.git` (or `start` itself when there is none).
+/// `start` containing `.git` (or `start` itself when there is none). An empty
+/// `XDG_CONFIG_HOME` still counts as set, which makes the user config path
+/// relative.
 #[must_use]
 pub fn default_config_paths_from_with_environment(
     start: &Path,
@@ -304,6 +306,9 @@ pub fn default_config_paths_from_with_environment(
 }
 
 /// Return the nearest ancestor of `start` (inclusive) that contains `.git`.
+///
+/// Ancestors are taken from the path as written, so a relative `start` never
+/// searches above the current directory.
 #[must_use]
 pub fn discover_config_root(start: &Path) -> Option<PathBuf> {
     let mut current = if start.is_file() {
@@ -586,7 +591,7 @@ struct CompositionProfile {
 /// Config load resolution details.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompositionResolution {
-    /// Profile selected by composition, if any.
+    /// The normalized `active_profile`, if set, even when the layer order does not apply it.
     pub selected_profile: Option<String>,
     /// Effective layer order after defaulting.
     pub layer_order: Vec<String>,
@@ -645,7 +650,8 @@ fn resolve_profile_patch(
 ///
 /// A layer order may also name `profile:<id>` for a specific profile. `defaults`
 /// is always the base, wherever it appears, and an order without `config` leaves
-/// the remaining configuration out.
+/// the remaining configuration out. Unknown keys in `[composition]` and in its
+/// profiles are ignored.
 ///
 /// # Errors
 ///
@@ -773,9 +779,10 @@ impl Layered {
     /// Best-effort origin of a composed value: the layer that set it directly, else the
     /// active profile patch that set it, else the nearest ancestor's layer.
     ///
-    /// A direct setting is reported even if the layer order puts a profile above it. Inherited
-    /// and `profile:<id>` patches are not searched, and the active profile's patch is found only
-    /// when its table is keyed by the normalized (trimmed, lowercase) id.
+    /// A direct setting is reported even if the layer order puts a profile above it, and the
+    /// active profile's patch even if the order does not apply it. Inherited and `profile:<id>`
+    /// patches are not searched, and the active profile's patch is found only when its table is
+    /// keyed by the normalized (trimmed, lowercase) id.
     #[must_use]
     pub fn origin(&self, path: &[String]) -> Option<ValueOrigin> {
         let direct = |layer: &LayerOrigin| ValueOrigin {

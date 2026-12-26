@@ -7,6 +7,9 @@
 //!
 //! The state file also holds each app's own appearance choice and state sections, and saved
 //! theme override values.
+//!
+//! Every change rewrites the whole file without locking it, so one of two concurrent changes can
+//! be lost.
 
 use std::path::{Path, PathBuf};
 
@@ -59,6 +62,8 @@ fn refuse_forbidden_test_state_dir(path: &Path) {
 /// * `$HOME/.local/state/bcode`.
 /// * `bcode` in the system temporary directory.
 ///
+/// An empty `XDG_STATE_HOME` or `HOME` still counts as set, which makes the directory relative.
+///
 /// # Panics
 ///
 /// In debug builds, panics when the directory is inside one listed in the process's
@@ -89,8 +94,8 @@ fn select_state_dir(environment: &impl ConfigEnvironment) -> PathBuf {
     std::env::temp_dir().join("bcode")
 }
 
-/// The interactive TUI state file for a state directory: `$BCODE_TUI_STATE` when set, else
-/// [`TUI_STATE_FILE_NAME`] inside `state_dir`.
+/// The interactive TUI state file for a state directory: `$BCODE_TUI_STATE` when set (even if
+/// empty), else [`TUI_STATE_FILE_NAME`] inside `state_dir`.
 #[must_use]
 pub fn tui_state_path_in(environment: &impl ConfigEnvironment, state_dir: &Path) -> PathBuf {
     environment
@@ -419,7 +424,8 @@ fn write_theme_override(
 /// Replace the app's own theme choice (`[apps.<app>.theme]`) in the state file at `path`.
 ///
 /// Every other section and key stays as it is. `None` removes it, so the app follows Bcode's
-/// choice again. The file is replaced atomically.
+/// choice again; `Some` with both fields `None` is still the app's own choice. The file is
+/// replaced atomically.
 ///
 /// # Errors
 ///
