@@ -129,6 +129,8 @@ static-bundled-github-review-publisher-plugin = ["_static-bundled"]
 static-bundled-graphite-plugin = ["_static-bundled"]
 static-bundled-open-plugin = ["_static-bundled"]
 static-bundled-openai-compatible-provider-plugin = ["_static-bundled"]
+static-bundled-claude-code-session-import-plugin = ["_static-bundled"]
+static-bundled-codex-session-import-plugin = ["_static-bundled"]
 static-bundled-opencode-session-import-plugin = ["_static-bundled"]
 static-bundled-page-plugin = ["_static-bundled"]
 static-bundled-pi-session-import-plugin = ["_static-bundled"]
@@ -147,6 +149,8 @@ static-bundled-plugins = [
     "static-bundled-github-review-publisher-plugin",
     "static-bundled-graphite-plugin",
     "static-bundled-openai-compatible-provider-plugin",
+    "static-bundled-claude-code-session-import-plugin",
+    "static-bundled-codex-session-import-plugin",
     "static-bundled-opencode-session-import-plugin",
     "static-bundled-pi-session-import-plugin",
     "static-bundled-sdk-session-import-plugin",

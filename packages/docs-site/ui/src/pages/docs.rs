@@ -226,6 +226,12 @@ fn session_import_config_examples() -> String {
          enabled = true\n\
          auto_discover_on_startup = true\n\
 \n\
+         [session_import.claude_code]\n\
+         enabled = true\n\
+\n\
+         [session_import.codex]\n\
+         enabled = true\n\
+\n\
          [session_import.pi]\n\
          enabled = true\n\
          path_mode = \"defaults_and_custom\"\n\
@@ -336,6 +342,8 @@ mod tests {
         assert!(doc.contains("openai-failover"));
         assert!(doc.contains("[worktree.setup]"));
         assert!(doc.contains("[tools.shell.env]"));
+        assert!(doc.contains("[session_import.claude_code]"));
+        assert!(doc.contains("[session_import.codex]"));
         assert!(doc.contains("[session_import.pi]"));
     }
 

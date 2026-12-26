@@ -1867,9 +1867,11 @@ dependencies = [
  "bcode_blims_plugin",
  "bcode_boat_plugin",
  "bcode_claude_code_plugin",
+ "bcode_claude_code_session_import_plugin",
  "bcode_code_review_models",
  "bcode_code_review_plugin",
  "bcode_codex_harness_plugin",
+ "bcode_codex_session_import_plugin",
  "bcode_command",
  "bcode_compressed_session_search_plugin",
  "bcode_config",
@@ -1963,6 +1965,18 @@ dependencies = [
  "tokio",
  "toml 1.2.2+spec-1.1.0",
  "tracing",
+]
+
+[[package]]
+name = "bcode_claude_code_session_import_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_plugin_sdk",
+ "bcode_session_import",
+ "bcode_session_import_jsonl",
+ "bmux_plugin_sdk",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2262,6 +2276,18 @@ dependencies = [
  "tokio",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "bcode_codex_session_import_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_plugin_sdk",
+ "bcode_session_import",
+ "bcode_session_import_jsonl",
+ "bmux_plugin_sdk",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
