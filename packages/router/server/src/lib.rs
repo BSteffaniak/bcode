@@ -2194,7 +2194,7 @@ async fn invoke_llm_judge(
 
         match state
             .provider_client
-            .chat_completions(&state.providers, &judge_model, &judge_request)
+            .chat_completions_best_effort(&state.providers, &judge_model, &judge_request)
             .await
         {
             Ok(response) => {

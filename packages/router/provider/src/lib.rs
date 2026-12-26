@@ -4,15 +4,18 @@
 
 //! Provider registry and forwarding primitives for brouter.
 
+mod answer;
+mod anthropic;
+mod chat_input;
+#[cfg(test)]
+mod conversation_tests;
 mod openai_codex;
+mod sse;
 
 use std::collections::BTreeMap;
-use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use brouter_api_models::{
-    ChatCompletionRequest, EmbeddingsRequest, MessageContent, ReasoningEffort,
-};
+use brouter_api_models::{ChatCompletionRequest, EmbeddingsRequest, ReasoningEffort};
 use brouter_catalog_models::{MetadataProvenance, MetadataSource};
 use brouter_config_models::{BrouterConfig, ProviderConfig, ProviderKind};
 use brouter_introspection_models::{
@@ -22,9 +25,11 @@ use brouter_introspection_models::{
 };
 use brouter_provider_models::{ModelCapability, ProviderId, RouteableModel};
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt, TryStreamExt};
-use serde_json::{Map, Value, json};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use serde_json::{Value, json};
 use thiserror::Error;
+
+use crate::answer::{ByteStream, openai_error_body, openai_stream};
 
 /// Registry of configured upstream providers.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -46,13 +51,13 @@ impl ProviderRegistry {
 
     /// Returns the number of configured providers.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.providers.len()
     }
 
     /// Returns true when no providers are configured.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.providers.is_empty()
     }
 
@@ -148,22 +153,25 @@ impl ProviderClient {
     /// A non-success upstream status is returned as a [`ProviderResponse`], not
     /// as an error.
     ///
-    /// Do not set `stream` on the request. If it is set, Anthropic content comes
-    /// back empty and an OpenAI-compatible body is the raw event text.
+    /// Do not set `stream` on the request, or an OpenAI-compatible upstream
+    /// answers with an event stream, which is an error here.
     ///
-    /// Anthropic and `OpenAI` Codex requests are rebuilt, ignoring some input
-    /// without an error. Both ignore `tool_choice` and `response_format`.
-    /// Anthropic also drops `tools`, `tool_calls`, messages with roles other
-    /// than `system`, `user` and `assistant`, and, when thinking is enabled,
-    /// `temperature`. Its `max_tokens` defaults to 1024 and is raised to fit the
-    /// thinking budget of `reasoning_effort`. Codex ignores `max_tokens` and
-    /// non-text content.
+    /// Anthropic and `OpenAI` Codex requests are rebuilt. What they cannot
+    /// express is an error, unless the provider's `omit_request_fields` names
+    /// the field. Hints that do not change what the answer may be, such as
+    /// `seed` or `user`, are left out. For Anthropic, `temperature` is left out
+    /// while thinking is enabled, and `max_tokens` defaults to the output limit
+    /// in the metadata of the model. For `OpenAI` Codex, output limits are left
+    /// out with a warning in the log. `reasoning_effort` enables thinking only if the output
+    /// limit leaves room for it and Anthropic allows it with the tool use of
+    /// the request.
     ///
     /// # Errors
     ///
     /// Returns an error when the selected provider is missing, lacks required
-    /// configuration, its credentials cannot be resolved or refreshed, or the
-    /// HTTP request fails or times out.
+    /// configuration, cannot express the request, its credentials cannot be
+    /// resolved or refreshed, the HTTP request fails or times out, or the
+    /// upstream answer is unreadable or incomplete.
     pub async fn chat_completions(
         &self,
         registry: &ProviderRegistry,
@@ -181,7 +189,7 @@ impl ProviderClient {
                         RequestTimeoutScope::FullResponse,
                     )
                     .await?;
-                buffered_provider_response(response).await
+                buffered_provider_response(response, None).await
             }
             ProviderKind::Anthropic => {
                 self.anthropic_chat_completions(provider, model, request)
@@ -193,29 +201,54 @@ impl ProviderClient {
         }
     }
 
+    /// Forwards a chat completion request, giving up options the provider
+    /// cannot express.
+    ///
+    /// If [`Self::chat_completions`] cannot translate the request, it is sent
+    /// again without `response_format`. This suits internal requests, such as
+    /// those to an LLM judge, for which it is only a hint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error in the cases of [`Self::chat_completions`].
+    pub async fn chat_completions_best_effort(
+        &self,
+        registry: &ProviderRegistry,
+        model: &RouteableModel,
+        request: &ChatCompletionRequest,
+    ) -> Result<ProviderResponse, ProviderError> {
+        match self.chat_completions(registry, model, request).await {
+            Err(ProviderError::UnsupportedRequest { .. }) => {
+                let mut request = request.clone();
+                request.response_format = None;
+                self.chat_completions(registry, model, &request).await
+            }
+            result => result,
+        }
+    }
+
     /// Forwards a chat completion request and returns the response as a stream.
     ///
     /// This is used for streaming responses where the server must proxy the
     /// upstream byte stream without buffering it first. OpenAI-compatible bytes
     /// are passed through unchanged. Successful Anthropic and `OpenAI` Codex
-    /// streams are converted to OpenAI-style server-sent events. Each Anthropic
-    /// chunk is converted on its own, so an event split across chunks is lost.
-    /// Converted Anthropic streams have no `finish_reason`, and `OpenAI` Codex
-    /// streams report `stop` even after tool calls.
+    /// streams are converted to OpenAI-style server-sent events, with the usage
+    /// in a chunk of its own at the end. If such an answer fails or breaks off,
+    /// the stream yields an `error` event and then an error, and no `[DONE]`.
     ///
-    /// Input is ignored as in [`Self::chat_completions`]. For Anthropic, set
-    /// `stream` on the request, or the response content is lost.
+    /// Requests are translated as in [`Self::chat_completions`]. Set `stream`
+    /// on the request, which only an OpenAI-compatible upstream reads.
     ///
-    /// The configured timeout limits only the wait for the initial response,
-    /// except for Anthropic, where it also limits reading the stream. A
+    /// The configured timeout limits only the wait for the initial response. A
     /// non-success upstream status is returned in the
-    /// [`ProviderStreamResponse`], not as an error.
+    /// [`ProviderStreamResponse`], not as an error, and its stream then holds
+    /// one JSON error body.
     ///
     /// # Errors
     ///
     /// Returns an error when the selected provider is missing, lacks required
-    /// configuration, its credentials cannot be resolved or refreshed, or the
-    /// HTTP request fails or times out.
+    /// configuration, cannot express the request, its credentials cannot be
+    /// resolved or refreshed, or the HTTP request fails or times out.
     pub async fn chat_completions_response(
         &self,
         registry: &ProviderRegistry,
@@ -233,13 +266,34 @@ impl ProviderClient {
                         RequestTimeoutScope::InitialResponse,
                     )
                     .await?;
-                Ok(raw_stream_response(response))
+                if !response.status().is_success() {
+                    return error_stream_response(response, provider).await;
+                }
+                Ok(ProviderStreamResponse {
+                    status: response.status().as_u16(),
+                    stream: byte_stream(response),
+                })
             }
             ProviderKind::Anthropic => {
                 let response = self
-                    .anthropic_chat_completions_response(provider, model, request)
+                    .send_anthropic_request(
+                        provider,
+                        model,
+                        request,
+                        RequestTimeoutScope::InitialResponse,
+                    )
                     .await?;
-                Ok(anthropic_stream_response(response, &model.upstream_model))
+                if !response.status().is_success() {
+                    return error_stream_response(response, provider).await;
+                }
+                Ok(ProviderStreamResponse {
+                    status: response.status().as_u16(),
+                    stream: openai_stream(
+                        byte_stream(response),
+                        anthropic::Decoder::default(),
+                        model.upstream_model.clone(),
+                    ),
+                })
             }
             ProviderKind::OpenaiCodex => {
                 openai_codex::chat_completions_response(&self.http, provider, model, request).await
@@ -269,7 +323,7 @@ impl ProviderClient {
                 let response = self
                     .openai_compatible_embeddings(provider, model, request)
                     .await?;
-                buffered_provider_response(response).await
+                buffered_provider_response(response, None).await
             }
             ProviderKind::Anthropic => Err(ProviderError::UnsupportedProviderKind {
                 provider_id: model.provider.to_string(),
@@ -448,65 +502,39 @@ impl ProviderClient {
         model: &RouteableModel,
         request: &ChatCompletionRequest,
     ) -> Result<ProviderResponse, ProviderError> {
-        let base_url = provider
-            .base_url
-            .as_deref()
-            .unwrap_or("https://api.anthropic.com/v1");
-        let url = format!("{}/messages", base_url.trim_end_matches('/'));
-        let anthropic_request = anthropic_request(model, request);
-        let mut request_builder = self
-            .http
-            .post(url)
-            .header("anthropic-version", "2023-06-01")
-            .json(&anthropic_request);
-        if let Some(timeout) = provider_timeout(provider) {
-            request_builder = request_builder.timeout(timeout);
+        let response = self
+            .send_anthropic_request(provider, model, request, RequestTimeoutScope::FullResponse)
+            .await?;
+        let is_success = response.status().is_success();
+        let mut response = buffered_provider_response(response, None).await?;
+        if is_success {
+            response.body = anthropic::response_to_openai(&response.body, &model.upstream_model)
+                .ok_or_else(unreadable_answer)?;
         }
-        if let Some(api_key_env) = &provider.api_key_env {
-            let api_key = resolve_api_key_from_provider(provider, api_key_env).map_err(|e| {
-                ProviderError::Auth {
-                    provider_id: model.provider.to_string(),
-                    message: e,
-                }
-            })?;
-            request_builder = request_builder.header("x-api-key", api_key);
-        }
-
-        let response =
-            send_provider_request(request_builder, provider, RequestTimeoutScope::FullResponse)
-                .await?;
-        let status = response.status();
-        let response = buffered_provider_response(response).await?;
-        if status.is_success() {
-            Ok(ProviderResponse {
-                status: response.status,
-                body: anthropic_response_to_openai(&response.body, model),
-            })
-        } else {
-            Ok(response)
-        }
+        Ok(response)
     }
 
-    async fn anthropic_chat_completions_response(
+    async fn send_anthropic_request(
         &self,
         provider: &ProviderConfig,
         model: &RouteableModel,
         request: &ChatCompletionRequest,
+        timeout_scope: RequestTimeoutScope,
     ) -> Result<reqwest::Response, ProviderError> {
         let base_url = provider
             .base_url
             .as_deref()
             .unwrap_or("https://api.anthropic.com/v1");
         let url = format!("{}/messages", base_url.trim_end_matches('/'));
-        let anthropic_request = anthropic_request(model, request);
+        let request = chat_input::without_omitted_fields(provider, request);
+        let stream = timeout_scope == RequestTimeoutScope::InitialResponse;
+        let body = anthropic::request_body(model, &request, stream)
+            .map_err(|message| unsupported_request(model, message))?;
         let mut request_builder = self
             .http
             .post(url)
             .header("anthropic-version", "2023-06-01")
-            .json(&anthropic_request);
-        if let Some(timeout) = provider_timeout(provider) {
-            request_builder = request_builder.timeout(timeout);
-        }
+            .json(&body);
         if let Some(api_key_env) = &provider.api_key_env {
             let api_key = resolve_api_key_from_provider(provider, api_key_env).map_err(|e| {
                 ProviderError::Auth {
@@ -516,12 +544,7 @@ impl ProviderClient {
             })?;
             request_builder = request_builder.header("x-api-key", api_key);
         }
-        send_provider_request(
-            request_builder,
-            provider,
-            RequestTimeoutScope::InitialResponse,
-        )
-        .await
+        send_provider_request(request_builder, provider, timeout_scope).await
     }
 
     async fn openai_compatible_chat_completions(
@@ -945,21 +968,24 @@ pub(crate) async fn send_provider_request(
 
     tokio::time::timeout(timeout, builder.send())
         .await
-        .map_err(|_| ProviderError::Timeout {
-            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-        })?
+        .map_err(|_| timeout_error(timeout))?
         .map_err(ProviderError::Http)
+}
+
+fn timeout_error(timeout: Duration) -> ProviderError {
+    ProviderError::Timeout {
+        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+    }
 }
 
 /// Provider response payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderResponse {
     pub status: u16,
-    /// Response body, or a JSON string holding the raw text if it is not JSON.
-    /// Successful Anthropic and `OpenAI` Codex responses are converted to the
-    /// `OpenAI` chat completion shape, except that Anthropic's `finish_reason`
-    /// values are not translated. Codex responses report zero `usage` and never
-    /// a `length` finish reason.
+    /// Response body. Successful Anthropic and `OpenAI` Codex responses are
+    /// converted to the `OpenAI` chat completion shape, without `usage` if the
+    /// upstream reported none. A non-success body has an `OpenAI` style `error`
+    /// field.
     pub body: Value,
 }
 
@@ -968,7 +994,7 @@ pub struct ProviderStreamResponse {
     pub status: u16,
     /// Body chunks. See [`ProviderClient::chat_completions_response`] for when
     /// they are converted from the upstream format.
-    pub stream: Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>>,
+    pub stream: ByteStream,
 }
 
 /// Provider forwarding error.
@@ -1001,14 +1027,77 @@ pub enum ProviderError {
         provider_id: String,
         message: String,
     },
-    /// No initial response arrived in time from an OpenAI-compatible or
-    /// `OpenAI` Codex provider in
-    /// [`ProviderClient::chat_completions_response`]. Other timeouts, including
-    /// Anthropic ones, are reported as [`ProviderError::Http`].
+    /// The provider cannot express something the request asks for, or the
+    /// request is malformed.
+    #[error("provider {provider_id} cannot serve this request: {message}")]
+    UnsupportedRequest {
+        provider_id: String,
+        message: String,
+    },
+    /// The upstream answer reported a failure, broke off or is unreadable.
+    #[error("upstream answer failed: {message}")]
+    Upstream {
+        /// HTTP status that describes the failure.
+        status: u16,
+        /// Upstream error code or type.
+        error_type: String,
+        message: String,
+    },
+    /// No initial response arrived in time in
+    /// [`ProviderClient::chat_completions_response`]. Other timeouts are
+    /// reported as [`ProviderError::Http`].
     #[error("upstream HTTP request timed out after {timeout_ms} ms")]
     Timeout { timeout_ms: u64 },
     #[error("upstream HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
+}
+
+impl ProviderError {
+    /// Returns the HTTP status with which to report this error to a client.
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::UnsupportedRequest { .. } => 400,
+            Self::Upstream { status, .. } => *status,
+            Self::Timeout { .. } => 504,
+            Self::Http(error) if error.is_timeout() => 504,
+            _ => 502,
+        }
+    }
+
+    /// Returns the `type` of an `OpenAI` error object for this error.
+    #[must_use]
+    pub fn error_type(&self) -> &str {
+        match self {
+            Self::UnsupportedRequest { .. } => "invalid_request_error",
+            Self::Upstream { error_type, .. } => error_type,
+            _ => "provider_error",
+        }
+    }
+
+    /// Returns this error in the `OpenAI` error format.
+    pub(crate) fn body(&self) -> Value {
+        json!({"error": {
+            "message": self.to_string(),
+            "type": self.error_type(),
+            "code": self.status(),
+        }})
+    }
+}
+
+pub(crate) fn unsupported_request(model: &RouteableModel, message: String) -> ProviderError {
+    ProviderError::UnsupportedRequest {
+        provider_id: model.provider.to_string(),
+        message,
+    }
+}
+
+fn unreadable_answer() -> ProviderError {
+    ProviderError::Upstream {
+        status: 502,
+        error_type: "upstream_error".to_string(),
+        message: "the upstream sent a success status without a readable answer".to_string(),
+    }
 }
 
 fn provider_for<'a>(
@@ -1022,222 +1111,46 @@ fn provider_for<'a>(
         })
 }
 
-async fn buffered_provider_response(
+/// Reads a whole response. `timeout` limits this only where the request itself
+/// has no time limit for the full response.
+pub(crate) async fn buffered_provider_response(
     response: reqwest::Response,
+    timeout: Option<Duration>,
 ) -> Result<ProviderResponse, ProviderError> {
-    let status = response.status().as_u16();
-    let text = response.text().await?;
-    let body = parse_provider_body(&text);
-    Ok(ProviderResponse { status, body })
-}
-
-fn parse_provider_body(text: &str) -> Value {
-    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
-}
-
-pub(crate) fn raw_stream_response(response: reqwest::Response) -> ProviderStreamResponse {
-    let status = response.status().as_u16();
-    let stream = response.bytes_stream().map_err(ProviderError::Http);
-    ProviderStreamResponse {
-        status,
-        stream: Box::pin(stream),
-    }
-}
-
-fn anthropic_stream_response(response: reqwest::Response, model: &str) -> ProviderStreamResponse {
-    let status = response.status().as_u16();
-    if !response.status().is_success() {
-        return raw_stream_response(response);
-    }
-    let model = model.to_string();
-    let stream = response.bytes_stream().map(move |chunk| {
-        chunk
-            .map(|bytes| anthropic_sse_chunk_to_openai(&String::from_utf8_lossy(&bytes), &model))
-            .map(Bytes::from)
-            .map_err(ProviderError::Http)
-    });
-    ProviderStreamResponse {
-        status,
-        stream: Box::pin(stream),
-    }
-}
-
-fn anthropic_sse_chunk_to_openai(chunk: &str, model: &str) -> String {
-    let mut output = String::new();
-    for line in chunk.lines() {
-        if let Some(event) = line.strip_prefix("data: ")
-            && let Some(openai_event) = anthropic_event_to_openai(event, model)
-        {
-            output.push_str("data: ");
-            output.push_str(&openai_event);
-            output.push_str("\n\n");
-        }
-    }
-    output
-}
-
-fn anthropic_event_to_openai(event: &str, model: &str) -> Option<String> {
-    let value = serde_json::from_str::<Value>(event).ok()?;
-    match value.get("type").and_then(Value::as_str) {
-        Some("message_start") => Some(
-            json!({
-                "id": value.get("message").and_then(|message| message.get("id")).cloned().unwrap_or_else(|| Value::String("anthropic".to_string())),
-                "object": "chat.completion.chunk",
-                "created": 0,
-                "model": model,
-                "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
-            })
-            .to_string(),
-        ),
-        Some("content_block_delta") => value
-            .get("delta")
-            .and_then(|delta| delta.get("text"))
-            .and_then(Value::as_str)
-            .map(|text| {
-                json!({
-                    "id": "anthropic",
-                    "object": "chat.completion.chunk",
-                    "created": 0,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]
-                })
-                .to_string()
-            }),
-        Some("message_stop") => Some("[DONE]".to_string()),
-        _ => None,
-    }
-}
-
-fn anthropic_request(model: &RouteableModel, request: &ChatCompletionRequest) -> Value {
-    let mut body = Map::new();
-    body.insert(
-        "model".to_string(),
-        Value::String(model.upstream_model.clone()),
-    );
-    let max_tokens = anthropic_max_tokens(request);
-    body.insert("max_tokens".to_string(), Value::from(max_tokens));
-    if let Some(temperature) = request.temperature {
-        body.insert("temperature".to_string(), Value::from(temperature));
-    }
-    if let Some(top_p) = request.top_p {
-        body.insert("top_p".to_string(), Value::from(top_p));
-    }
-    if request.is_streaming() {
-        body.insert("stream".to_string(), Value::Bool(true));
-    }
-    if let Some(thinking) = anthropic_thinking(request.reasoning_effort, max_tokens) {
-        body.insert("thinking".to_string(), thinking);
-        body.remove("temperature");
-    }
-
-    let system = anthropic_system_prompt(request);
-    if !system.is_empty() {
-        body.insert("system".to_string(), Value::String(system));
-    }
-    body.insert(
-        "messages".to_string(),
-        Value::Array(anthropic_messages(request)),
-    );
-    Value::Object(body)
-}
-
-fn anthropic_max_tokens(request: &ChatCompletionRequest) -> u32 {
-    let requested = request.max_tokens.unwrap_or(1_024);
-    request
-        .reasoning_effort
-        .and_then(anthropic_desired_thinking_budget)
-        .map_or(requested, |budget| {
-            requested.max(budget.saturating_add(1_024))
-        })
-}
-
-fn anthropic_thinking(effort: Option<ReasoningEffort>, max_tokens: u32) -> Option<Value> {
-    let desired_budget = effort.and_then(anthropic_desired_thinking_budget)?;
-    let budget_tokens = desired_budget.min(max_tokens.saturating_sub(1)).max(1_024);
-    Some(json!({"type": "enabled", "budget_tokens": budget_tokens}))
-}
-
-const fn anthropic_desired_thinking_budget(effort: ReasoningEffort) -> Option<u32> {
-    match effort {
-        ReasoningEffort::None => None,
-        ReasoningEffort::Minimal => Some(1_024),
-        ReasoningEffort::Low => Some(2_048),
-        ReasoningEffort::Medium => Some(4_096),
-        ReasoningEffort::High => Some(8_192),
-        ReasoningEffort::Max => Some(16_384),
-    }
-}
-
-fn anthropic_system_prompt(request: &ChatCompletionRequest) -> String {
-    request
-        .messages
-        .iter()
-        .filter(|message| message.role == "system")
-        .map(|message| message.content.as_text())
-        .filter(|content| !content.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn anthropic_messages(request: &ChatCompletionRequest) -> Vec<Value> {
-    request
-        .messages
-        .iter()
-        .filter(|message| message.role == "user" || message.role == "assistant")
-        .map(|message| {
-            json!({
-                "role": message.role.clone(),
-                "content": anthropic_message_content(&message.content),
-            })
-        })
-        .collect()
-}
-
-fn anthropic_message_content(content: &MessageContent) -> Value {
-    match content {
-        MessageContent::Text(text) => Value::String(text.clone()),
-        MessageContent::Parts(parts) => Value::Array(parts.clone()),
-        MessageContent::Null => Value::String(String::new()),
-    }
-}
-
-fn anthropic_response_to_openai(response: &Value, model: &RouteableModel) -> Value {
-    let content = response
-        .get("content")
-        .and_then(Value::as_array)
-        .map(|parts| {
-            parts
-                .iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    let finish_reason = response
-        .get("stop_reason")
-        .and_then(Value::as_str)
-        .unwrap_or("stop");
-    let usage = response.get("usage").cloned().unwrap_or_else(|| json!({}));
-    json!({
-        "id": response.get("id").cloned().unwrap_or_else(|| Value::String("anthropic".to_string())),
-        "object": "chat.completion",
-        "created": 0,
-        "model": model.upstream_model.clone(),
-        "choices": [{
-            "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": content,
-            },
-            "finish_reason": finish_reason,
-        }],
-        "usage": {
-            "prompt_tokens": usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-            "completion_tokens": usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
-            "total_tokens": usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
-                + usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
-        }
+    let status = response.status();
+    let text = match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, response.text())
+            .await
+            .map_err(|_| timeout_error(timeout))??,
+        None => response.text().await?,
+    };
+    let body = serde_json::from_str(&text);
+    let body = if status.is_success() {
+        body.map_err(|_| unreadable_answer())?
+    } else {
+        openai_error_body(status.as_u16(), body.unwrap_or(Value::String(text)))
+    };
+    Ok(ProviderResponse {
+        status: status.as_u16(),
+        body,
     })
+}
+
+/// Turns a non-success response to a streaming request into one JSON body.
+pub(crate) async fn error_stream_response(
+    response: reqwest::Response,
+    provider: &ProviderConfig,
+) -> Result<ProviderStreamResponse, ProviderError> {
+    let response = buffered_provider_response(response, provider_timeout(provider)).await?;
+    let body = Bytes::from(response.body.to_string());
+    Ok(ProviderStreamResponse {
+        status: response.status,
+        stream: Box::pin(stream::once(async move { Ok(body) })),
+    })
+}
+
+pub(crate) fn byte_stream(response: reqwest::Response) -> ByteStream {
+    response.bytes_stream().map_err(ProviderError::Http).boxed()
 }
 
 /// Resolves an API key from the provider configuration.
@@ -1508,75 +1421,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_forwarding_converts_response_to_openai_shape() {
-        let upstream = spawn_anthropic_upstream().await;
-        let config = anthropic_config(upstream);
-        let registry = ProviderRegistry::from_config(&config);
-        let model = RouteableModel {
-            id: ModelId::new("anthropic_selected"),
-            provider: ProviderId::new("anthropic"),
-            upstream_model: "claude-test".to_string(),
-            context_window: 200_000,
-            input_cost_per_million: 3.0,
-            output_cost_per_million: 15.0,
-            quality: 90,
-            capabilities: vec![ModelCapability::Chat, ModelCapability::Reasoning],
-            attributes: BTreeMap::new(),
-            display_badges: Vec::new(),
-            metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
-        };
-
-        let response = ProviderClient::new()
-            .chat_completions(&registry, &model, &chat_request(false))
-            .await
-            .expect("anthropic forwarding should succeed");
-
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body["object"], "chat.completion");
-        assert_eq!(response.body["model"], "claude-test");
-        assert_eq!(
-            response.body["choices"][0]["message"]["content"],
-            "anthropic hello"
-        );
-    }
-
-    #[tokio::test]
-    async fn anthropic_streaming_converts_to_openai_sse() {
-        let upstream = spawn_anthropic_streaming_upstream().await;
-        let config = anthropic_config(upstream);
-        let registry = ProviderRegistry::from_config(&config);
-        let model = RouteableModel {
-            id: ModelId::new("anthropic_selected"),
-            provider: ProviderId::new("anthropic"),
-            upstream_model: "claude-test".to_string(),
-            context_window: 200_000,
-            input_cost_per_million: 3.0,
-            output_cost_per_million: 15.0,
-            quality: 90,
-            capabilities: vec![ModelCapability::Chat],
-            attributes: BTreeMap::new(),
-            display_badges: Vec::new(),
-            metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
-        };
-
-        let mut response = ProviderClient::new()
-            .chat_completions_response(&registry, &model, &chat_request(true))
-            .await
-            .expect("anthropic stream should succeed");
-        let body = response
-            .stream
-            .next()
-            .await
-            .expect("stream should yield")
-            .expect("body should be readable");
-        let body = String::from_utf8(body.to_vec()).expect("body should be utf8");
-
-        assert!(body.contains("chat.completion.chunk"));
-        assert!(body.contains("anthropic hello"));
-        assert!(body.contains("[DONE]"));
-    }
-
-    #[tokio::test]
     async fn openai_compatible_streaming_returns_raw_response() {
         let upstream = spawn_echo_upstream().await;
         let config = test_config(upstream);
@@ -1608,50 +1452,6 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).expect("body should be utf8");
 
         assert!(body.contains("real-streaming-model"));
-    }
-
-    async fn spawn_anthropic_streaming_upstream() -> String {
-        async fn messages() -> &'static str {
-            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-test\"}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"anthropic hello\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
-        }
-        let app = AxumRouter::new().route("/v1/messages", post(messages));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener should bind");
-        let address = listener.local_addr().expect("address should be available");
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("fake upstream should serve");
-        });
-        base_url(address)
-    }
-
-    async fn spawn_anthropic_upstream() -> String {
-        async fn messages(Json(body): Json<Value>) -> Json<Value> {
-            assert_eq!(body["model"], "claude-test");
-            Json(json!({
-                "id": "msg-test",
-                "type": "message",
-                "role": "assistant",
-                "model": body["model"].clone(),
-                "content": [{"type": "text", "text": "anthropic hello"}],
-                "stop_reason": "end_turn",
-                "usage": {"input_tokens": 3, "output_tokens": 2}
-            }))
-        }
-
-        let app = AxumRouter::new().route("/v1/messages", post(messages));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener should bind");
-        let address = listener.local_addr().expect("address should be available");
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("fake upstream should serve");
-        });
-        base_url(address)
     }
 
     async fn spawn_openrouter_upstream() -> String {
@@ -1733,52 +1533,6 @@ mod tests {
 
     fn base_url(address: SocketAddr) -> String {
         format!("http://{address}/v1")
-    }
-
-    fn anthropic_config(base_url: String) -> BrouterConfig {
-        let mut providers = BTreeMap::new();
-        providers.insert(
-            "anthropic".to_string(),
-            ProviderConfig {
-                kind: ProviderKind::Anthropic,
-                preset: None,
-                base_url: Some(base_url),
-                api_key_env: None,
-                timeout_ms: None,
-                max_estimated_cost: None,
-                auth_backend: None,
-                auth_profile: None,
-                auth_vault_path: None,
-                introspection: brouter_config_models::ProviderIntrospectionConfig::default(),
-                resource_pools: Vec::new(),
-                controls: brouter_config_models::ProviderControlsConfig::default(),
-                virtual_variants: brouter_config_models::VirtualVariantsConfig::default(),
-                attribute_mappings: BTreeMap::new(),
-                omit_request_fields: Vec::new(),
-            },
-        );
-        let mut models = BTreeMap::new();
-        models.insert(
-            "anthropic_selected".to_string(),
-            ModelConfig {
-                provider: "anthropic".to_string(),
-                model: "claude-test".to_string(),
-                context_window: Some(200_000),
-                input_cost_per_million: 3.0,
-                output_cost_per_million: 15.0,
-                quality: Some(90),
-                capabilities: vec!["chat".to_string(), "reasoning".to_string()],
-                attributes: BTreeMap::new(),
-                display_badges: Vec::new(),
-                max_estimated_cost: None,
-                metadata_overrides: None,
-            },
-        );
-        BrouterConfig {
-            providers,
-            models,
-            ..BrouterConfig::default()
-        }
     }
 
     fn test_config(base_url: String) -> BrouterConfig {

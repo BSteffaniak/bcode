@@ -24,7 +24,7 @@ serde                        = { workspace = true, features = ["derive"] }
 serde_json                   = { workspace = true, features = ["std"] }
 sshenv_vault                 = { workspace = true }
 thiserror                    = { workspace = true }
-tokio                        = { workspace = true, features = ["time"] }
+tokio                        = { workspace = true, features = ["rt", "time"] }
 tracing                      = { workspace = true }
 
 [dev-dependencies]

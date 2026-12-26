@@ -40,9 +40,10 @@ described below is run through `brouter_cli`.
 - `GET /v1/brouter/status`
 
 `/v1/chat/completions` supports non-streaming and streaming OpenAI-compatible
-upstreams, provider timeouts, fallback attempts for retryable failures,
-provider cooldowns after repeated failures, Anthropic non-streaming and streaming
-conversion, OpenAI-compatible embeddings forwarding, configurable scoring/routing rules, named routing profiles with allow/deny policy, context-window safety for session-aware model switching, cached live provider/account introspection with periodic and manual refresh, quota-aware dynamic policy, virtual service-tier/reasoning route variants for supported providers, a configurable [LLM judge](#llm-judge) for close routing decisions, generic model/provider route attributes, and SQLite telemetry via
+upstreams, provider timeouts, fallback attempts for retryable failures and for
+requests a provider cannot express (status 400 if no candidate can), provider
+cooldowns after repeated failures, Anthropic and Codex non-streaming and streaming
+[conversion](provider/README.md#translation), OpenAI-compatible embeddings forwarding, configurable scoring/routing rules, named routing profiles with allow/deny policy, context-window safety for session-aware model switching, cached live provider/account introspection with periodic and manual refresh, quota-aware dynamic policy, virtual service-tier/reasoning route variants for supported providers, a configurable [LLM judge](#llm-judge) for close routing decisions, generic model/provider route attributes, and SQLite telemetry via
 `switchy_database`. Successful chat responses include brouter headers such as
 `x-brouter-request-id`, `x-brouter-event-id`, `x-brouter-selected-model`,
 `x-brouter-provider`, `x-brouter-service-tier`, `x-brouter-reasoning-effort`,

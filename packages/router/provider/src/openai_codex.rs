@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use brouter_api_models::{ChatCompletionRequest, ChatMessage, MessageContent, ReasoningEffort};
+use brouter_api_models::{ChatCompletionRequest, ChatMessage, ReasoningEffort};
 use brouter_catalog_models::{MetadataProvenance, MetadataSource};
 use brouter_config_models::ProviderConfig;
 use brouter_introspection_models::{
@@ -13,29 +14,36 @@ use brouter_introspection_models::{
     ResourceUnit, SnapshotSource, SnapshotSourceKind,
 };
 use brouter_provider_models::{ModelCapability, ProviderId, RouteableModel};
-use bytes::Bytes;
-use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::answer::{
+    AnswerDecoder, AnswerEvent, FinishReason, UpstreamFailure, collect_answer, openai_stream,
+    usage_object,
+};
+use crate::chat_input::{self, Part, ResponseFormat, ToolChoice};
 use crate::{
     ProviderError, ProviderResponse, ProviderStreamResponse, RequestTimeoutScope,
-    apply_attribute_mappings, send_provider_request,
+    apply_attribute_mappings, buffered_provider_response, byte_stream, error_stream_response,
+    send_provider_request, unsupported_request,
 };
 
 const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const OPENAI_CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const OPENAI_CODEX_API_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
+/// Time limit for a token refresh. It does not follow the provider's timeout: a
+/// refresh cut short may lose the new refresh token.
+const TOKEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const BROUTER_PREFIX: &str = "BROUTER_OPENAI";
 
 #[derive(Debug, Clone)]
-struct CodexAuth {
-    access_token: String,
-    refresh_token: Option<String>,
-    expires_at: Option<u64>,
-    account_id: Option<String>,
-    profile: String,
-    vault: PathBuf,
+pub struct CodexAuth {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<u64>,
+    pub account_id: Option<String>,
+    pub profile: String,
+    pub vault: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,29 +63,10 @@ pub async fn chat_completions(
     model: &RouteableModel,
     request: &ChatCompletionRequest,
 ) -> Result<ProviderResponse, ProviderError> {
-    let mut auth = codex_auth(provider, model)?;
-    refresh_auth_if_needed(http, &mut auth, model).await?;
-    let response = send_codex_request(
-        http,
-        provider,
-        model,
-        request,
-        &auth,
-        RequestTimeoutScope::FullResponse,
-    )
-    .await?;
-    let status = response.status().as_u16();
-    let text = response.text().await?;
-    if !(200..300).contains(&status) {
-        return Ok(ProviderResponse {
-            status,
-            body: codex_error_body(status, &text),
-        });
-    }
-    Ok(ProviderResponse {
-        status,
-        body: codex_sse_to_chat_completion(&text, &model.upstream_model),
-    })
+    let body = request_body(provider, model, request)?;
+    let auth = current_auth(http, provider, model).await?;
+    let builder = codex_request(http, OPENAI_CODEX_API_ENDPOINT, &body, request, &auth);
+    answer(builder, provider, model).await
 }
 
 pub async fn chat_completions_response(
@@ -86,68 +75,57 @@ pub async fn chat_completions_response(
     model: &RouteableModel,
     request: &ChatCompletionRequest,
 ) -> Result<ProviderStreamResponse, ProviderError> {
+    let body = request_body(provider, model, request)?;
+    let auth = current_auth(http, provider, model).await?;
+    let builder = codex_request(http, OPENAI_CODEX_API_ENDPOINT, &body, request, &auth);
+    streamed_answer(builder, provider, model).await
+}
+
+async fn current_auth(
+    http: &reqwest::Client,
+    provider: &ProviderConfig,
+    model: &RouteableModel,
+) -> Result<CodexAuth, ProviderError> {
     let mut auth = codex_auth(provider, model)?;
     refresh_auth_if_needed(http, &mut auth, model).await?;
-    let response = send_codex_request(
-        http,
-        provider,
-        model,
-        request,
-        &auth,
-        RequestTimeoutScope::InitialResponse,
-    )
-    .await?;
-    let status = response.status().as_u16();
+    Ok(auth)
+}
+
+/// Sends a request and collects its event stream into one response.
+pub async fn answer(
+    builder: reqwest::RequestBuilder,
+    provider: &ProviderConfig,
+    model: &RouteableModel,
+) -> Result<ProviderResponse, ProviderError> {
+    let response =
+        send_provider_request(builder, provider, RequestTimeoutScope::FullResponse).await?;
     if !response.status().is_success() {
-        return Ok(codex_error_stream_response(response).await);
+        return buffered_provider_response(response, None).await;
     }
+    let status = response.status().as_u16();
+    let upstream = byte_stream(response);
+    let body = collect_answer(upstream, Decoder::default(), &model.upstream_model).await?;
+    Ok(ProviderResponse { status, body })
+}
 
-    let upstream = response.bytes_stream();
-    let converter = CodexSseConverter::new(model.upstream_model.clone());
-    let stream = stream::unfold(
-        (upstream, converter, String::new(), false),
-        |(mut upstream, mut converter, mut buffer, mut done)| async move {
-            loop {
-                if done {
-                    return None;
-                }
-                match upstream.next().await {
-                    Some(Ok(bytes)) => {
-                        buffer.push_str(&String::from_utf8_lossy(&bytes));
-                        let output = drain_complete_sse_lines(&mut buffer, &mut converter);
-                        if !output.is_empty() {
-                            return Some((
-                                Ok(Bytes::from(output)),
-                                (upstream, converter, buffer, done),
-                            ));
-                        }
-                    }
-                    Some(Err(error)) => {
-                        done = true;
-                        return Some((
-                            Err(ProviderError::Http(error)),
-                            (upstream, converter, buffer, done),
-                        ));
-                    }
-                    None => {
-                        done = true;
-                        let output = converter.finish();
-                        if output.is_empty() {
-                            return None;
-                        }
-                        return Some((
-                            Ok(Bytes::from(output)),
-                            (upstream, converter, buffer, done),
-                        ));
-                    }
-                }
-            }
-        },
-    );
-
+/// Sends a request and converts its event stream while it arrives.
+pub async fn streamed_answer(
+    builder: reqwest::RequestBuilder,
+    provider: &ProviderConfig,
+    model: &RouteableModel,
+) -> Result<ProviderStreamResponse, ProviderError> {
+    let response =
+        send_provider_request(builder, provider, RequestTimeoutScope::InitialResponse).await?;
+    if !response.status().is_success() {
+        return error_stream_response(response, provider).await;
+    }
     Ok(ProviderStreamResponse {
-        status,
-        stream: Box::pin(stream),
+        status: response.status().as_u16(),
+        stream: openai_stream(
+            byte_stream(response),
+            Decoder::default(),
+            model.upstream_model.clone(),
+        ),
     })
 }
 
@@ -158,8 +136,7 @@ pub async fn introspect(
     request: IntrospectionRequest,
 ) -> Result<IntrospectionSnapshot, ProviderError> {
     let model = introspection_model(provider_id);
-    let mut auth = codex_auth(provider, &model)?;
-    refresh_auth_if_needed(http, &mut auth, &model).await?;
+    let auth = current_auth(http, provider, &model).await?;
 
     let mut warnings = Vec::new();
     let mut account = None;
@@ -566,7 +543,14 @@ async fn refresh_auth_if_needed(
             provider_id: model.provider.to_string(),
             message: "ChatGPT/Codex token is expired and no refresh token is available".to_string(),
         })?;
-    let refreshed = refresh_openai_codex_token(http, &refresh_token, model).await?;
+    let refreshed = refresh_openai_codex_token(
+        http,
+        OPENAI_CODEX_TOKEN_URL,
+        TOKEN_REFRESH_TIMEOUT,
+        &refresh_token,
+        model,
+    )
+    .await?;
     let next_refresh_token = refreshed.refresh_token.clone().unwrap_or(refresh_token);
     let next_expires_at =
         unix_timestamp().saturating_add(refreshed.expires_in.unwrap_or(3_600).saturating_sub(60));
@@ -592,6 +576,8 @@ async fn refresh_auth_if_needed(
 
 async fn refresh_openai_codex_token(
     http: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
     refresh_token: &str,
     model: &RouteableModel,
 ) -> Result<OpenAiOauthTokenResponse, ProviderError> {
@@ -600,11 +586,7 @@ async fn refresh_openai_codex_token(
         ("client_id", OPENAI_CODEX_CLIENT_ID),
         ("refresh_token", refresh_token),
     ];
-    let response = http
-        .post(OPENAI_CODEX_TOKEN_URL)
-        .form(&params)
-        .send()
-        .await?;
+    let response = http.post(url).timeout(timeout).form(&params).send().await?;
     let status = response.status();
     // Error bodies may echo submitted credentials. Do not read or expose them.
     if !status.is_success() {
@@ -738,31 +720,41 @@ fn update_refreshed_values(
     Ok(())
 }
 
-async fn send_codex_request(
-    http: &reqwest::Client,
+/// Builds the Responses API request body, or says what cannot be translated.
+pub fn request_body(
     provider: &ProviderConfig,
     model: &RouteableModel,
     request: &ChatCompletionRequest,
-    auth: &CodexAuth,
-    timeout_scope: RequestTimeoutScope,
-) -> Result<reqwest::Response, ProviderError> {
-    let mut body = codex_request_body(model, request);
+) -> Result<Value, ProviderError> {
+    let request = chat_input::without_omitted_fields(provider, request);
+    let mut body = codex_request_body(model, &request)
+        .map_err(|message| unsupported_request(model, message))?;
     apply_attribute_mappings(provider, model, &mut body);
+    Ok(body)
+}
+
+pub fn codex_request(
+    http: &reqwest::Client,
+    url: &str,
+    body: &Value,
+    request: &ChatCompletionRequest,
+    auth: &CodexAuth,
+) -> reqwest::RequestBuilder {
     let mut builder = http
-        .post(OPENAI_CODEX_API_ENDPOINT)
+        .post(url)
         .bearer_auth(&auth.access_token)
         .header("OpenAI-Beta", "responses=experimental")
         .header("originator", "brouter")
         .header("User-Agent", "brouter/0.1.0")
         .header("accept", "text/event-stream")
-        .json(&body);
+        .json(body);
     if let Some(account_id) = &auth.account_id {
         builder = builder.header("ChatGPT-Account-Id", account_id);
     }
     if let Some(session_id) = codex_session_id(request) {
         builder = builder.header("session_id", session_id);
     }
-    send_provider_request(builder, provider, timeout_scope).await
+    builder
 }
 
 #[derive(Debug, Serialize)]
@@ -774,7 +766,7 @@ struct CodexResponsesRequest {
     store: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<Value>,
-    tool_choice: &'static str,
+    tool_choice: Value,
     parallel_tool_calls: bool,
     text: CodexTextOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -792,7 +784,9 @@ struct CodexResponsesRequest {
 
 #[derive(Debug, Serialize)]
 struct CodexTextOptions {
-    verbosity: &'static str,
+    verbosity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -800,28 +794,69 @@ struct CodexReasoningOptions {
     effort: String,
 }
 
-fn codex_request_body(model: &RouteableModel, request: &ChatCompletionRequest) -> Value {
-    let input = request
-        .messages
-        .iter()
-        .flat_map(message_to_responses_input)
-        .collect::<Vec<_>>();
-    let tools = request.tools.as_ref().map_or_else(Vec::new, |tools| {
-        tools
-            .iter()
-            .filter_map(openai_tool_to_responses_tool)
-            .collect()
-    });
+/// Models, by provider and upstream name, whose dropped output limit was logged.
+static LIMIT_WARNINGS: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+
+/// Notes an output limit and returns whether it is the first one for the model.
+fn is_first_limit(warnings: &Mutex<BTreeSet<(String, String)>>, model: &RouteableModel) -> bool {
+    warnings
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((model.provider.to_string(), model.upstream_model.clone()))
+}
+
+fn codex_request_body(
+    model: &RouteableModel,
+    request: &ChatCompletionRequest,
+) -> Result<Value, String> {
+    chat_input::reject_untranslatable_options(request)?;
+    if chat_input::output_limit(request)?.is_some() && is_first_limit(&LIMIT_WARNINGS, model) {
+        tracing::warn!(
+            provider_id = %model.provider,
+            upstream_model = %model.upstream_model,
+            "the ChatGPT/Codex backend accepts no output limit; leaving out `max_tokens` and \
+             `max_completion_tokens` in all requests to this model"
+        );
+    }
+    if !chat_input::stop_sequences(request)?.is_empty() {
+        return Err("the ChatGPT/Codex backend accepts no `stop` sequences".to_string());
+    }
+    let mut input = Vec::new();
+    for message in &request.messages {
+        input.extend(message_to_responses_input(message)?);
+    }
+    let instructions = chat_input::instructions(request)?;
     let body = CodexResponsesRequest {
         model: model.upstream_model.clone(),
-        instructions: codex_instructions(request),
+        instructions: if instructions.is_empty() {
+            "You are a helpful assistant.".to_string()
+        } else {
+            instructions
+                .iter()
+                .map(|parts| joined_text(parts))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        },
         input,
         stream: true,
         store: false,
-        tools,
-        tool_choice: "auto",
-        parallel_tool_calls: true,
-        text: CodexTextOptions { verbosity: "low" },
+        tools: responses_tools(request)?,
+        tool_choice: match chat_input::tool_choice(request)? {
+            None | Some(ToolChoice::Auto) => json!("auto"),
+            Some(ToolChoice::None) => json!("none"),
+            Some(ToolChoice::Required) => json!("required"),
+            Some(ToolChoice::Function(name)) => json!({"type": "function", "name": name}),
+        },
+        parallel_tool_calls: chat_input::parallel_tool_calls(request)?.unwrap_or(true),
+        text: CodexTextOptions {
+            verbosity: request
+                .extra
+                .get("verbosity")
+                .and_then(Value::as_str)
+                .unwrap_or("low")
+                .to_string(),
+            format: chat_input::response_format(request)?.map(text_format),
+        },
         reasoning: codex_reasoning(request),
         service_tier: request
             .extra
@@ -833,7 +868,19 @@ fn codex_request_body(model: &RouteableModel, request: &ChatCompletionRequest) -
         temperature: request.temperature,
         top_p: request.top_p,
     };
-    serde_json::to_value(body).unwrap_or_else(|_| json!({}))
+    serde_json::to_value(body).map_err(|error| error.to_string())
+}
+
+/// The Responses API has the fields of `json_schema` beside the type.
+fn text_format(format: ResponseFormat<'_>) -> Value {
+    match format {
+        ResponseFormat::JsonObject => json!({"type": "json_object"}),
+        ResponseFormat::JsonSchema(schema) => {
+            let mut format = schema.clone();
+            format["type"] = json!("json_schema");
+            format
+        }
+    }
 }
 
 fn codex_reasoning(request: &ChatCompletionRequest) -> Option<CodexReasoningOptions> {
@@ -859,357 +906,319 @@ fn codex_session_id(request: &ChatCompletionRequest) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-async fn codex_error_stream_response(response: reqwest::Response) -> ProviderStreamResponse {
-    let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
-    let body =
-        serde_json::to_vec(&codex_error_body(status, &text)).unwrap_or_else(|_| text.into_bytes());
-    ProviderStreamResponse {
-        status,
-        stream: Box::pin(stream::once(async move { Ok(Bytes::from(body)) })),
+fn message_to_responses_input(message: &ChatMessage) -> Result<Vec<Value>, String> {
+    if chat_input::is_instruction(message) {
+        return Ok(Vec::new());
     }
-}
-
-fn codex_error_body(status: u16, text: &str) -> Value {
-    if text.trim().is_empty() {
-        return json!({
-            "error": {
-                "message": format!("ChatGPT/Codex upstream returned {status} with an empty body"),
-                "type": "upstream_error",
-                "code": status,
-            }
-        });
-    }
-    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
-}
-
-fn codex_instructions(request: &ChatCompletionRequest) -> String {
-    system_instructions(request).unwrap_or_else(|| "You are a helpful assistant.".to_string())
-}
-
-fn system_instructions(request: &ChatCompletionRequest) -> Option<String> {
-    let parts = request
-        .messages
-        .iter()
-        .filter(|message| message.role == "system" || message.role == "developer")
-        .map(|message| message.content.as_text())
-        .filter(|text| !text.trim().is_empty())
-        .collect::<Vec<_>>();
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
-}
-
-fn message_to_responses_input(message: &ChatMessage) -> Vec<Value> {
     match message.role.as_str() {
-        "system" | "developer" => Vec::new(),
+        "user" => {
+            let content = input_content(&chat_input::content_parts(&message.content)?)?;
+            Ok(responses_message("user", &content))
+        }
         "assistant" => assistant_items(message),
-        "tool" => message
-            .tool_call_id
-            .as_ref()
-            .map(|call_id| {
-                vec![json!({
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": message.content.as_text(),
-                })]
-            })
-            .unwrap_or_default(),
-        _ => text_message("user", &message.content, true),
+        "tool" => {
+            let parts = chat_input::content_parts(&message.content)?;
+            let has_only_text = parts.iter().all(|part| matches!(part, Part::Text { .. }));
+            let output = if has_only_text {
+                Value::String(message.content.as_text())
+            } else {
+                Value::Array(input_content(&parts)?)
+            };
+            Ok(vec![json!({
+                "type": "function_call_output",
+                "call_id": chat_input::tool_result_id(message)?,
+                "output": output,
+            })])
+        }
+        role => Err(chat_input::unsupported_role(role)),
     }
 }
 
-fn text_message(role: &str, content: &MessageContent, input_text: bool) -> Vec<Value> {
-    let text = content.as_text();
-    if text.trim().is_empty() {
+fn responses_message(role: &str, content: &[Value]) -> Vec<Value> {
+    if content.is_empty() {
         return Vec::new();
     }
-    let content_type = if input_text {
-        "input_text"
-    } else {
-        "output_text"
-    };
-    vec![json!({
-        "type": "message",
-        "role": role,
-        "content": [{"type": content_type, "text": text}],
-    })]
+    vec![json!({"type": "message", "role": role, "content": content})]
 }
 
-fn assistant_items(message: &ChatMessage) -> Vec<Value> {
-    let mut items = text_message("assistant", &message.content, false);
-    if let Some(tool_calls) = &message.tool_calls {
-        items.extend(tool_calls.iter().filter_map(|tool_call| {
-            let function = tool_call.get("function")?;
-            Some(json!({
-                "type": "function_call",
-                "call_id": tool_call.get("id").and_then(Value::as_str).unwrap_or("call"),
-                "name": function.get("name").and_then(Value::as_str).unwrap_or("tool"),
-                "arguments": function.get("arguments").and_then(Value::as_str).unwrap_or("{}"),
-            }))
-        }));
-    }
-    items
+fn joined_text(parts: &[Part<'_>]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text { text, .. } => Some(*text),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-fn openai_tool_to_responses_tool(tool: &Value) -> Option<Value> {
-    let function = tool.get("function")?;
-    Some(json!({
-        "type": "function",
-        "name": function.get("name")?.clone(),
-        "description": function.get("description").cloned().unwrap_or_else(|| Value::String(String::new())),
-        "parameters": function.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-    }))
-}
-
-fn drain_complete_sse_lines(buffer: &mut String, converter: &mut CodexSseConverter) -> String {
-    let mut output = String::new();
-    while let Some(position) = buffer.find('\n') {
-        let mut line = buffer[..position].to_string();
-        if line.ends_with('\r') {
-            line.pop();
-        }
-        buffer.drain(..=position);
-        output.push_str(&converter.process_line(line.trim()));
-    }
-    output
-}
-
-#[derive(Debug, Clone)]
-struct CodexSseConverter {
-    model: String,
-    emitted_role: bool,
-    done: bool,
-}
-
-impl CodexSseConverter {
-    const fn new(model: String) -> Self {
-        Self {
-            model,
-            emitted_role: false,
-            done: false,
-        }
-    }
-
-    fn process_line(&mut self, line: &str) -> String {
-        let Some(data) = line.strip_prefix("data: ") else {
-            return String::new();
-        };
-        if data == "[DONE]" {
-            self.done = true;
-            return self.done_chunk("stop");
-        }
-        let Ok(event) = serde_json::from_str::<Value>(data) else {
-            return String::new();
-        };
-        match event.get("type").and_then(Value::as_str) {
-            Some("response.output_text.delta") => event
-                .get("delta")
-                .and_then(Value::as_str)
-                .map_or_else(String::new, |delta| self.text_delta(delta)),
-            Some("response.output_item.added" | "response.output_item.done") => {
-                self.output_item(&event)
-            }
-            Some("response.function_call_arguments.delta") => self.tool_arguments_delta(&event),
-            Some("response.completed" | "response.done") => {
-                self.done = true;
-                self.done_chunk("stop")
-            }
-            Some("response.incomplete") => {
-                self.done = true;
-                self.done_chunk("length")
-            }
-            _ => String::new(),
-        }
-    }
-
-    fn text_delta(&mut self, delta: &str) -> String {
-        let role = (!self.emitted_role).then_some("assistant");
-        self.emitted_role = true;
-        let mut delta_obj = json!({"content": delta});
-        if let Some(role) = role {
-            delta_obj["role"] = Value::String(role.to_string());
-        }
-        self.chunk(&delta_obj, None)
-    }
-
-    fn output_item(&self, event: &Value) -> String {
-        let Some(item) = event.get("item") else {
-            return String::new();
-        };
-        if item.get("type").and_then(Value::as_str) != Some("function_call") {
-            return String::new();
-        }
-        let index = event
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let id = item
-            .get("call_id")
-            .and_then(Value::as_str)
-            .unwrap_or("call");
-        let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
-        self.chunk(
-            &json!({
-                "tool_calls": [{
-                    "index": index,
-                    "id": id,
-                    "type": "function",
-                    "function": {"name": name, "arguments": ""},
-                }]
-            }),
-            None,
-        )
-    }
-
-    fn tool_arguments_delta(&self, event: &Value) -> String {
-        let index = event
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let delta = event
-            .get("delta")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        self.chunk(
-            &json!({
-                "tool_calls": [{
-                    "index": index,
-                    "function": {"arguments": delta},
-                }]
-            }),
-            None,
-        )
-    }
-
-    fn done_chunk(&self, reason: &str) -> String {
-        self.chunk(&json!({}), Some(reason)) + "data: [DONE]\n\n"
-    }
-
-    fn finish(&mut self) -> String {
-        if self.done {
-            String::new()
-        } else {
-            self.done = true;
-            self.done_chunk("stop")
-        }
-    }
-
-    fn chunk(&self, delta: &Value, finish_reason: Option<&str>) -> String {
-        format!(
-            "data: {}\n\n",
-            json!({
-                "id": "chatcmpl-brouter-codex",
-                "object": "chat.completion.chunk",
-                "created": 0,
-                "model": self.model,
-                "choices": [{
-                    "index": 0,
-                    "delta": delta,
-                    "finish_reason": finish_reason,
-                }]
-            })
-        )
-    }
-}
-
-#[derive(Debug, Default)]
-struct ToolCallAccumulator {
-    id: Option<String>,
-    name: Option<String>,
-    arguments: String,
-}
-
-fn codex_sse_to_chat_completion(text: &str, model: &str) -> Value {
-    let mut content = String::new();
-    let mut tool_calls = BTreeMap::<u64, ToolCallAccumulator>::new();
-    for line in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
-        if line == "[DONE]" {
-            continue;
-        }
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        match event.get("type").and_then(Value::as_str) {
-            Some("response.output_text.delta") => {
-                if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                    content.push_str(delta);
+fn input_content(parts: &[Part<'_>]) -> Result<Vec<Value>, String> {
+    parts
+        .iter()
+        .map(|part| match part {
+            Part::Text { text, .. } => Ok(json!({"type": "input_text", "text": text})),
+            Part::Image { url, detail, .. } => {
+                let mut image = json!({"type": "input_image", "image_url": url});
+                if let Some(detail) = detail {
+                    image["detail"] = json!(detail);
                 }
+                Ok(image)
             }
-            Some("response.output_item.added" | "response.output_item.done") => {
-                if let Some(item) = event.get("item")
-                    && item.get("type").and_then(Value::as_str) == Some("function_call")
-                {
-                    let index = event
-                        .get("output_index")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let entry = tool_calls.entry(index).or_default();
-                    entry.id = item
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    entry.name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                }
-            }
-            Some("response.function_call_arguments.delta") => {
-                let index = event
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                    tool_calls
-                        .entry(index)
-                        .or_default()
-                        .arguments
-                        .push_str(delta);
-                }
-            }
-            _ => {}
-        }
-    }
-    let tool_calls = tool_calls
-        .into_values()
-        .filter_map(|tool_call| {
-            Some(json!({
-                "id": tool_call.id?,
-                "type": "function",
-                "function": {
-                    "name": tool_call.name?,
-                    "arguments": tool_call.arguments,
-                }
-            }))
+            Part::AnthropicBlock(_) => Err(
+                "it does not support content parts in Anthropic's format; use `image_url`"
+                    .to_string(),
+            ),
+        })
+        .collect()
+}
+
+fn assistant_items(message: &ChatMessage) -> Result<Vec<Value>, String> {
+    let content = chat_input::assistant_parts(message)?
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text { text, .. } => Some(json!({"type": "output_text", "text": text})),
+            Part::Image { .. } | Part::AnthropicBlock(_) => None,
         })
         .collect::<Vec<_>>();
-    let finish_reason = if tool_calls.is_empty() {
-        "stop"
-    } else {
-        "tool_calls"
-    };
-    let mut message = json!({
-        "role": "assistant",
-        "content": content,
-    });
-    if !tool_calls.is_empty() {
-        message["tool_calls"] = Value::Array(tool_calls);
+    let mut items = responses_message("assistant", &content);
+    for call in chat_input::tool_calls(message)? {
+        items.push(json!({
+            "type": "function_call",
+            "call_id": call.id,
+            "name": call.name,
+            "arguments": call.arguments,
+        }));
     }
-    json!({
-        "id": "chatcmpl-brouter-codex",
-        "object": "chat.completion",
-        "created": 0,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "message": message,
-            "finish_reason": finish_reason,
-        }],
-        "usage": {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
+    Ok(items)
+}
+
+fn responses_tools(request: &ChatCompletionRequest) -> Result<Vec<Value>, String> {
+    Ok(chat_input::tools(request)?
+        .into_iter()
+        .map(|tool| {
+            let mut body = json!({
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description.unwrap_or_default(),
+                "parameters": tool
+                    .parameters
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+            });
+            if let Some(strict) = tool.strict {
+                body["strict"] = json!(strict);
+            }
+            body
+        })
+        .collect())
+}
+
+/// Function call seen in a Responses API stream.
+#[derive(Debug)]
+struct SeenToolCall {
+    index: usize,
+    has_arguments: bool,
+}
+
+/// Decodes the events of a streamed Responses API answer.
+#[derive(Debug, Default)]
+pub struct Decoder {
+    /// Function calls by the upstream index of their output item.
+    calls: BTreeMap<u64, SeenToolCall>,
+    /// Upstream indexes of the messages whose content already arrived.
+    messages: BTreeSet<u64>,
+    /// Usage of the response object that ended the answer.
+    usage: Option<Value>,
+}
+
+impl Decoder {
+    /// Opens a function call when its item is first seen. Its arguments may
+    /// come in deltas, or only with the finished item.
+    fn function_call(&mut self, item_index: u64, item: &Value) -> Vec<AnswerEvent> {
+        let mut events = Vec::new();
+        if !self.calls.contains_key(&item_index) {
+            let index = self.calls.len();
+            self.calls.insert(
+                item_index,
+                SeenToolCall {
+                    index,
+                    has_arguments: false,
+                },
+            );
+            events.push(AnswerEvent::ToolCall {
+                id: string_field_or_empty(item, "call_id"),
+                name: string_field_or_empty(item, "name"),
+            });
         }
-    })
+        events
+    }
+
+    fn whole_arguments(&mut self, item_index: u64, arguments: &str) -> Vec<AnswerEvent> {
+        match self.calls.get(&item_index) {
+            Some(call) if !call.has_arguments => self.arguments(item_index, arguments),
+            _ => Vec::new(),
+        }
+    }
+
+    fn arguments(&mut self, item_index: u64, arguments: &str) -> Vec<AnswerEvent> {
+        match self.calls.get_mut(&item_index) {
+            Some(call) if !arguments.is_empty() => {
+                call.has_arguments = true;
+                vec![AnswerEvent::ToolArguments {
+                    index: call.index,
+                    text: arguments.to_string(),
+                }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn output_item(&mut self, item_index: u64, item: &Value, done: bool) -> Vec<AnswerEvent> {
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => {
+                let mut events = self.function_call(item_index, item);
+                if done {
+                    let arguments = string_field_or_empty(item, "arguments");
+                    events.extend(self.whole_arguments(item_index, &arguments));
+                }
+                events
+            }
+            Some("message") if done && self.messages.insert(item_index) => item
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|part| match part.get("type").and_then(Value::as_str) {
+                    Some("output_text") => {
+                        Some(AnswerEvent::Text(string_field_or_empty(part, "text")))
+                    }
+                    Some("refusal") => {
+                        Some(AnswerEvent::Refusal(string_field_or_empty(part, "refusal")))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Ends the answer. The response object says best how, if it has a status.
+    fn end(&mut self, event_type: &str, event: &Value) -> AnswerEvent {
+        let response = event.get("response");
+        let field = |name: &str| response.and_then(|response| response.get(name));
+        let status = field("status")
+            .and_then(Value::as_str)
+            .unwrap_or(match event_type {
+                "response.incomplete" => "incomplete",
+                "response.failed" => "failed",
+                "response.cancelled" => "cancelled",
+                _ => "completed",
+            });
+        self.usage = field("usage").and_then(usage);
+        let reason = match status {
+            "completed" if self.calls.is_empty() => FinishReason::Stop,
+            "completed" => FinishReason::ToolCalls,
+            "incomplete" => match field("incomplete_details")
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str)
+            {
+                Some("content_filter") => FinishReason::ContentFilter,
+                _ => FinishReason::Length,
+            },
+            _ => {
+                return AnswerEvent::Failed(UpstreamFailure::from_error(field("error")));
+            }
+        };
+        AnswerEvent::Finished {
+            reason,
+            usage: self.usage.clone(),
+        }
+    }
+}
+
+fn usage(usage: &Value) -> Option<Value> {
+    let count = |value: &Value, name: &str| value.get(name).and_then(Value::as_u64);
+    let detail =
+        |details: &str, name: &str| usage.get(details).and_then(|details| count(details, name));
+    Some(usage_object(
+        count(usage, "input_tokens")?,
+        count(usage, "output_tokens")?,
+        detail("input_tokens_details", "cached_tokens"),
+        detail("output_tokens_details", "reasoning_tokens"),
+    ))
+}
+
+fn string_field_or_empty(value: &Value, name: &str) -> String {
+    value
+        .get(name)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+impl AnswerDecoder for Decoder {
+    fn usage(&self) -> Option<Value> {
+        self.usage.clone()
+    }
+
+    fn decode(&mut self, data: &str) -> Vec<AnswerEvent> {
+        if data == "[DONE]" {
+            return Vec::new();
+        }
+        let Ok(event) = serde_json::from_str::<Value>(data) else {
+            return vec![AnswerEvent::Failed(UpstreamFailure::unreadable_event())];
+        };
+        let item_index = event
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        let event_type = event
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match event_type {
+            "response.created" => event
+                .get("response")
+                .and_then(|response| response.get("id"))
+                .and_then(Value::as_str)
+                .map(|id| AnswerEvent::Started { id: id.to_string() })
+                .into_iter()
+                .collect(),
+            "response.output_text.delta" => {
+                self.messages.insert(item_index);
+                vec![AnswerEvent::Text(string_field_or_empty(&event, "delta"))]
+            }
+            "response.refusal.delta" => {
+                self.messages.insert(item_index);
+                vec![AnswerEvent::Refusal(string_field_or_empty(&event, "delta"))]
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                let done = event_type == "response.output_item.done";
+                event
+                    .get("item")
+                    .map_or_else(Vec::new, |item| self.output_item(item_index, item, done))
+            }
+            "response.function_call_arguments.delta" => {
+                self.arguments(item_index, &string_field_or_empty(&event, "delta"))
+            }
+            "response.function_call_arguments.done" => {
+                self.whole_arguments(item_index, &string_field_or_empty(&event, "arguments"))
+            }
+            "response.completed"
+            | "response.done"
+            | "response.incomplete"
+            | "response.failed"
+            | "response.cancelled" => vec![self.end(event_type, &event)],
+            // The fields of an `error` event are its own or in an `error` object.
+            "error" => vec![AnswerEvent::Failed(UpstreamFailure::from_error(
+                event
+                    .get("error")
+                    .filter(|error| error.is_object())
+                    .or(Some(&event)),
+            ))],
+            _ => Vec::new(),
+        }
+    }
 }
 
 fn chatgpt_account_id_from_access_token(token: &str) -> Option<String> {
@@ -1405,7 +1414,7 @@ mod tests {
             extra: BTreeMap::new(),
         };
 
-        let body = codex_request_body(&model, &request);
+        let body = codex_request_body(&model, &request).unwrap();
 
         assert_eq!(body["model"], "gpt-5.5");
         assert_eq!(body["instructions"], "be helpful");
@@ -1423,7 +1432,7 @@ mod tests {
             Value::String("priority".to_string()),
         );
 
-        let body = codex_request_body(&model, &request);
+        let body = codex_request_body(&model, &request).unwrap();
 
         assert_eq!(body["reasoning"]["effort"], "high");
         assert_eq!(body["service_tier"], "priority");
@@ -1454,13 +1463,30 @@ mod tests {
     }
 
     #[test]
-    fn codex_sse_converts_text_to_openai_completion() {
-        let body = codex_sse_to_chat_completion(
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n\ndata: {\"type\":\"response.completed\"}\n\n",
-            "gpt-5.5",
-        );
+    fn a_dropped_output_limit_is_logged_once_per_model() {
+        let warnings = Mutex::new(BTreeSet::new());
+        let model = routeable_model();
+        let mut other = routeable_model();
+        other.upstream_model = "other".to_string();
+        assert!(is_first_limit(&warnings, &model));
+        assert!(!is_first_limit(&warnings, &model));
+        assert!(is_first_limit(&warnings, &other));
+    }
 
-        assert_eq!(body["choices"][0]["message"]["content"], "hello");
+    #[tokio::test]
+    async fn token_refresh_has_a_time_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let error = refresh_openai_codex_token(
+            &reqwest::Client::new(),
+            &url,
+            Duration::from_millis(100),
+            "refresh",
+            &routeable_model(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status(), 504);
     }
 
     fn test_request() -> ChatCompletionRequest {

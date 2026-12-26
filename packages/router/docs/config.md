@@ -174,13 +174,14 @@ Built-in profiles available without config: `balanced`, `cheap`, `fast`, `strong
 - `preset`: optional provider preset: `openrouter`, `openai`, `anthropic`, or `ollama`
 - `base_url` optional string; required for OpenAI-compatible providers
 - `api_key_env` optional string
-- `timeout_ms` optional integer
+- `timeout_ms` optional integer; for streamed chat responses it limits only the wait for the response to start
 - `max_estimated_cost` optional float; provider-level per-request budget
 - `auth_backend` optional string; `openai-codex` currently supports `sshenv`
 - `auth_profile` optional string; sshenv profile containing ChatGPT/Codex tokens
 - `auth_vault_path` optional string; sshenv vault path. If omitted, brouter uses `$BROUTER_AUTH_VAULT` or `~/.local/state/brouter/auth/vault`.
 - `introspection` optional live introspection settings
 - `controls` optional declarative provider controls. This is the preferred source of truth for virtual route variants and provider-specific request fields.
+- `controls.omit_request_fields` removes request fields before sending. For `anthropic` and `openai-codex` it also accepts requests that would otherwise get status 400 because the provider has no equivalent, such as `stop` for `openai-codex`; see the [provider README](../provider/README.md#translation).
 - Legacy top-level `virtual_variants`, `attribute_mappings`, and `omit_request_fields` remain supported and are merged with `controls`.
 
 Provider introspection is generic: adapters translate provider API responses into provider-neutral catalog/account snapshots. Current adapters fetch OpenAI-compatible `/models` metadata, including OpenRouter-style `context_length`, `pricing`, and `supported_parameters` when present, OpenRouter-compatible `/auth/key` credit/account data, and Anthropic `/models` as a partial catalog. Discovered catalog models become routeable automatically. Missing fields continue through the generic resolver to user overrides and the fallback catalog.

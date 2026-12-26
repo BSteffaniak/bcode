@@ -1596,7 +1596,7 @@ async fn maybe_invoke_judge(
         });
 
         match client
-            .chat_completions(&registry, &judge_model, &judge_req)
+            .chat_completions_best_effort(&registry, &judge_model, &judge_req)
             .await
         {
             Ok(response) => {

@@ -53,8 +53,10 @@ pub struct ChatCompletionRequest {
     pub temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
-    /// The Anthropic adapter defaults it to 1024 and raises it to fit a
-    /// thinking budget; the Codex adapter ignores it.
+    /// The Anthropic adapter defaults to the known output limit of the model.
+    /// The Codex adapter leaves a limit out and logs a warning, as its backend
+    /// accepts none. `max_completion_tokens`, which is kept in `extra`, has the
+    /// same meaning and precedence over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     /// When `None`, brouter's server may set it from its routing decision.
@@ -62,15 +64,14 @@ pub struct ChatCompletionRequest {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
-    /// The Anthropic adapter ignores tools; the Codex adapter keeps only
-    /// function tools.
+    /// The Anthropic and Codex adapters reject tools other than functions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<Value>>,
-    /// Ignored by the Anthropic and Codex adapters; the latter always sends
-    /// `auto`.
+    /// The Anthropic and Codex adapters support `auto`, `none`, `required` and
+    /// the choice of one function.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<Value>,
-    /// Ignored by the Anthropic and Codex adapters.
+    /// The Anthropic adapter supports `json_schema` but rejects `json_object`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<Value>,
     /// Free-form request metadata, from which brouter reads routing hints and
@@ -79,7 +80,8 @@ pub struct ChatCompletionRequest {
     pub metadata: Option<BTreeMap<String, Value>>,
     /// Top-level fields without a dedicated field here. They are forwarded to
     /// OpenAI-compatible upstreams unless the provider is configured to omit
-    /// them; the Anthropic and Codex adapters do not forward them wholesale.
+    /// them. The Anthropic and Codex adapters translate the ones they know and
+    /// reject others that would change the answer.
     /// brouter's server overwrites `service_tier` if its routing decision has
     /// one.
     #[serde(default, flatten)]
@@ -97,17 +99,17 @@ impl ChatCompletionRequest {
 /// A single chat message.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMessage {
-    /// The Anthropic adapter drops messages whose role is not `system`, `user`,
-    /// or `assistant`, including `developer` and `tool`.
+    /// The Anthropic and Codex adapters support `system`, `developer`, `user`,
+    /// `assistant` and `tool`, and reject other roles. They send `system` and
+    /// `developer` messages as instructions ahead of the conversation.
     pub role: String,
     pub content: MessageContent,
     /// Not forwarded by the Anthropic and Codex adapters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Not forwarded by the Anthropic adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<Value>>,
-    /// The Codex adapter drops a `tool` message without it.
+    /// The Anthropic and Codex adapters reject a `tool` message without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     /// Provider-specific fields that aren't part of the canonical schema
@@ -125,7 +127,9 @@ pub enum MessageContent {
     Text(String),
     /// Array of raw content-part objects, such as text or image parts.
     ///
-    /// The Codex adapter forwards only their text.
+    /// The Anthropic and Codex adapters support text and images, and reject
+    /// other parts. The Anthropic one also takes that API's own `image` and
+    /// `document` blocks and `cache_control` markers.
     Parts(Vec<Value>),
     /// Explicit `null`, as on assistant turns that only call tools.
     Null,
