@@ -2378,12 +2378,13 @@ impl<'a> ReviewTools<'a> {
         let anchor = self.kept_anchor(review, location)?;
         let label = location_label(&anchor);
         let suggestion_id = format!(
-            "suggestion-{}-{now_ms}",
+            "suggestion-{}-{}",
             crate::scope::annotation_workspace_id(&review.workspace)
                 .chars()
                 .rev()
                 .take(8)
-                .collect::<String>()
+                .collect::<String>(),
+            crate::store::unique_id_part(now_ms),
         );
         let (target, scope) = review.scope();
         let saved = self

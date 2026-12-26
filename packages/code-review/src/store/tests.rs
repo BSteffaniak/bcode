@@ -326,6 +326,15 @@ fn publish_record_thread_membership_round_trips() {
 }
 
 #[test]
+fn publish_records_made_in_the_same_millisecond_have_their_own_ids() {
+    let made = 1_000;
+    let ids: std::collections::BTreeSet<String> = (0..made)
+        .map(|_| publish_record_id("workspace", "forge", true))
+        .collect();
+    assert_eq!(ids.len(), made);
+}
+
+#[test]
 fn review_bundle_excludes_requested_thread_anchors() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = temp.path().join("repo");

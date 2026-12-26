@@ -1317,3 +1317,49 @@ fn messages_carry_the_users_standing_guide_preferences_without_storing_them() {
         block.text
     );
 }
+
+#[test]
+fn two_suggestions_made_in_the_same_millisecond_are_both_kept() {
+    use bcode_code_review_models::{ListReviewSuggestionsRequest, ReviewSourceKind};
+    let fixture = super::app::fixture();
+    let backend = std::sync::Arc::new(crate::testing::backend::TestBackend::default());
+    let workspace = super::app::create(
+        &backend,
+        &fixture,
+        "Suggestions",
+        vec![ReviewSourceKind::LastCommit],
+    );
+    let services = backend.services();
+    let data = bcode_code_review::ReviewData::default();
+    let mut tools = ReviewTools::new(&data, services.store());
+    let opened = tools
+        .open(fixture.root(), &ReviewRef::Workspace(workspace.id.clone()))
+        .expect("review");
+    let whole = bcode_code_review::assistant::Location {
+        path: None,
+        line: None,
+        end_line: None,
+        side: bcode_code_review::assistant::Side::New,
+        source: None,
+    };
+    for body in ["First", "Second"] {
+        tools
+            .suggest(&opened, &whole, body, None, None, 1_700_000_000_000)
+            .expect("suggested");
+    }
+    let scope = crate::notes::NoteScope::for_workspace(&workspace);
+    let mut bodies: Vec<String> = services
+        .store()
+        .list_suggestions(&ListReviewSuggestionsRequest {
+            repo_path: scope.repo_path.display().to_string(),
+            target: scope.target,
+            scope: scope.scope,
+        })
+        .expect("listed")
+        .suggestions
+        .into_iter()
+        .map(|suggestion| suggestion.body)
+        .collect();
+    bodies.sort();
+    assert_eq!(bodies, ["First", "Second"]);
+}

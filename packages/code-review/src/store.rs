@@ -1322,8 +1322,16 @@ fn publish_record_id(workspace_id: &str, publisher_id: &str, submitted: bool) ->
     let status = if submitted { "submitted" } else { "skipped" };
     format!(
         "publish-{workspace_id}-{publisher_id}-{status}-{}",
-        now_ms()
+        unique_id_part(now_ms())
     )
+}
+
+/// The end of a stored record's id: the time `now_ms`, then the process and a count within it, so
+/// that records made in the same millisecond, here or in another process, get their own ids.
+pub(crate) fn unique_id_part(now_ms: u64) -> String {
+    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{now_ms}-{}-{count}", std::process::id())
 }
 
 fn with_publisher<T>(
