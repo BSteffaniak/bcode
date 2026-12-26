@@ -412,3 +412,37 @@ fn child_session_depth_selects_min_depth_rules_for_units_and_groups() {
         assert!(rendered.rows[0].contains(expected), "{:?}", rendered.rows);
     }
 }
+
+#[test]
+fn control_characters_in_tool_names_never_reach_group_headers() {
+    let mut items = three_reads(ToolInvocationViewStatus::Finished);
+    for item in &mut items[1..] {
+        if let bcode_session_view_models::TranscriptViewItemKind::ToolInvocation { tool } =
+            &mut item.kind
+        {
+            tool.tool_name = Some("re\u{1b}[2J\nad".to_owned());
+        }
+    }
+    for header in [
+        json!({ "fields": ["tool", "tools"] }),
+        json!({ "template": (["tool", "tools"].map(|field| format!("{{{field}}}")).join(" ")) }),
+    ] {
+        let rules = json!([
+            { "match": { "kind": "tool" }, "set": { "group": { "by": "consecutive" } } },
+            { "match": { "kind": "group" }, "set": { "header": header } }
+        ]);
+        let fixture = Fixture::new(config(rules), items.clone());
+        for width in [0_u16, 1, 2, 9, 60] {
+            let rendered = fixture.render(&UnitKey::GroupHeader(id("a")), width);
+            assert_geometry_inside(&rendered, width);
+            for row in &rendered.rows {
+                assert!(!row.contains(char::is_control), "{width}: {row:?}");
+            }
+            assert!(
+                width < 60 || rendered.rows[0].contains("re [2J ad"),
+                "{:?}",
+                rendered.rows
+            );
+        }
+    }
+}

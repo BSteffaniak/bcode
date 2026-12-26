@@ -879,3 +879,41 @@ fn counts_plurals_and_elapsed_reach_headers_and_summaries() {
         }
     }
 }
+
+#[test]
+fn control_characters_in_names_never_reach_headers_or_section_labels() {
+    let hostile = |fields: &[&str], template: Option<&str>| {
+        let header = template.map_or_else(
+            || json!({ "fields": fields }),
+            |template| json!({ "template": template }),
+        );
+        json!([{ "match": { "kind": "tool" },
+                 "set": { "disclosure": "expanded", "header": header } }])
+    };
+    let call = invocation(
+        "re\u{1b}[31mad\n\u{85}x",
+        ToolInvocationViewStatus::Finished,
+        Some("{\"ke\\u001b[2Jy\": \"value\"}"),
+        Some("done"),
+    );
+    for (rules, first) in [
+        (hostile(&["label", "tool", "status"], None), "re [31mad   x"),
+        (hostile(&[], Some("{tool} {status}")), "re [31mad   x"),
+    ] {
+        let fixture = single(config(rules), tool_item("t", call.clone()));
+        for width in WIDTHS {
+            let rendered = fixture.render_item("t", width);
+            assert_geometry_inside(&rendered, width);
+            for row in &rendered.rows {
+                assert!(!row.contains(char::is_control), "{width}: {row:?}");
+            }
+        }
+        let rendered = fixture.render_item("t", 60);
+        assert!(rendered.rows[0].contains(first), "{:?}", rendered.rows);
+        assert!(
+            rendered.rows.iter().any(|row| row.contains("ke [2Jy")),
+            "{:?}",
+            rendered.rows
+        );
+    }
+}

@@ -471,8 +471,9 @@ pub fn tools_text(tools: &[(String, u64)]) -> String {
         .iter()
         .take(MAX_HEADER_TOOLS)
         .map(|(tool, count)| {
+            let tool = common::sanitize(tool);
             if *count == 1 {
-                tool.clone()
+                tool
             } else {
                 format!("{tool} ×{count}")
             }
@@ -621,8 +622,9 @@ fn group_tool_name(group: &GroupStructure) -> Option<String> {
     group
         .presentation
         .display_name
-        .clone()
-        .or_else(|| group.facts.tool.clone())
+        .as_ref()
+        .or(group.facts.tool.as_ref())
+        .map(|name| common::sanitize(name))
 }
 
 /// What a group header row is drawn from.
