@@ -1262,7 +1262,7 @@ pub enum SetupConfigCapability {
     ModelSelection,
     /// Config currently has auth profiles or legacy auth config.
     AuthConfiguration,
-    /// Permission/agent config is present.
+    /// Per-agent permission/tool config is present.
     PermissionConfiguration,
     /// Session import config is present.
     SessionImportConfiguration,
@@ -1273,7 +1273,7 @@ pub enum SetupConfigCapability {
 pub struct SetupConfigSummary {
     /// Detected config capabilities.
     pub capabilities: BTreeSet<SetupConfigCapability>,
-    /// Enabled plugin IDs.
+    /// Plugin IDs that config enables explicitly, without those enabled by default.
     pub enabled_plugins: BTreeSet<String>,
     /// Disabled plugin IDs.
     pub disabled_plugins: BTreeSet<String>,
@@ -1663,7 +1663,7 @@ pub struct ModelSetupCard {
     pub model_profile: Option<String>,
     /// Selected model identifier, if any.
     pub model_id: Option<String>,
-    /// Whether a usable model selection exists.
+    /// Whether a model or profile is selected; it is not checked to be usable.
     pub configured: bool,
     /// Provider/model compatibility notes.
     pub compatibility_notes: Vec<String>,
@@ -2409,6 +2409,9 @@ pub struct SetupReadinessReport {
 }
 
 /// Build a readiness report from reconciled setup sections and recommendations.
+///
+/// `launch_ready` only requires that no section is blocked, so it is also true without any
+/// provider, model or authentication. [`operational_setup_readiness`] requires all three.
 #[must_use]
 pub fn setup_readiness_report(
     sections: &[ReconciledSetupSection],
@@ -2478,10 +2481,10 @@ impl SetupPlanReview {
     }
 }
 
-/// Result of applying a setup plan through settings/domain services.
+/// Result of recording a setup plan with [`SettingsStore::apply_setup_plan`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedSetupPlan {
-    /// Applied actions.
+    /// Mutating actions that were recorded as applied, but not carried out.
     pub applied_actions: Vec<SetupPlanAction>,
     /// Skipped non-mutating actions such as launch prompts.
     pub skipped_actions: Vec<SetupPlanAction>,
@@ -2508,6 +2511,8 @@ pub fn settings_experience_mode(progress: Option<&OnboardingProgress>) -> Settin
 }
 
 /// Generate a conservative setup plan from the reconciled setup state and recommendations.
+///
+/// `launch_ready` only requires that no section is blocked, as in [`setup_readiness_report`].
 #[must_use]
 pub fn generate_setup_plan(
     sections: &[ReconciledSetupSection],
