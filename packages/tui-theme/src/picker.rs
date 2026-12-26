@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-use crate::appearance::{AppearanceResolution, SavedAppearance};
+use crate::appearance::{AppearanceResolution, NO_PROFILE, SavedAppearance};
 use crate::definition::{ThemeCatalog, ThemeKind};
 use crate::discovery::{ThemeDiscoveryDiagnostic, ThemeExternalSource, ThemeSourceKind};
 
@@ -564,7 +564,7 @@ impl AppearanceSelection {
     /// The choices to save in user state for this selection, over `prior`: an axis the user
     /// changed replaces its saved choice; an unchanged axis keeps it.
     ///
-    /// The theme default row saves no profile, so a configured profile still applies.
+    /// The theme default row saves [`NO_PROFILE`], which also replaces a configured profile.
     #[must_use]
     pub fn saved_choice(&self, prior: &SavedAppearance) -> SavedAppearance {
         SavedAppearance {
@@ -574,7 +574,7 @@ impl AppearanceSelection {
                 prior.theme.clone()
             },
             profile: if self.profile_changed() {
-                self.selected_profile().map(str::to_owned)
+                Some(self.selected_profile().unwrap_or(NO_PROFILE).to_owned())
             } else {
                 prior.profile.clone()
             },
@@ -1006,6 +1006,63 @@ mod tests {
         assert_eq!(
             selection.saved_choice(&prior).profile.as_deref(),
             Some("bare")
+        );
+        let _ = selection.select_row(AppearanceAxis::Profile, 0);
+        assert_eq!(
+            selection.saved_choice(&prior).profile.as_deref(),
+            Some(NO_PROFILE),
+            "the theme default row is a choice of its own"
+        );
+    }
+
+    #[test]
+    fn the_theme_default_row_removes_a_configured_profile_and_stays_saved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sources = |app_saved| AppearanceSources {
+            configured: ThemePreferences {
+                name: "nord".to_owned(),
+                profile: Some("bare".to_owned()),
+                ..ThemePreferences::default()
+            },
+            app_saved,
+            user_config_dir: dir.path().to_path_buf(),
+            project_root: dir.path().to_path_buf(),
+            ..AppearanceSources::default()
+        };
+        let live = LiveAppearance::new(sources(None).resolve(TerminalBackground::Unknown));
+        let configured = live.begin_preview();
+        assert_eq!(configured.preferences.profile.as_deref(), Some("bare"));
+        let mut selection =
+            configured.app_selection(AppearanceAxis::Profile, |path| path.display().to_string());
+        let _ = live.set_following(&mut selection, false);
+        let _ = selection.select_row(AppearanceAxis::Profile, 0);
+        assert_eq!(live.preview(&selection).preferences.profile, None);
+
+        let mut written = None;
+        let applied = live
+            .apply(
+                &selection,
+                |app| {
+                    written = app.cloned();
+                    Ok::<(), ()>(())
+                },
+                |_| {},
+            )
+            .expect("saved");
+        assert_eq!(applied.preferences.profile, None);
+        let restarted = sources(written).resolve(TerminalBackground::Unknown);
+        assert_eq!(restarted.preferences.profile, None);
+        assert_eq!(restarted.notices, []);
+        assert_eq!(
+            restarted.resolved.expect("resolves").chrome,
+            sources(Some(SavedAppearance {
+                theme: None,
+                profile: Some(NO_PROFILE.to_owned()),
+            }))
+            .resolve(TerminalBackground::Unknown)
+            .resolved
+            .expect("resolves")
+            .chrome
         );
     }
 

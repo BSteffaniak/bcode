@@ -1303,7 +1303,8 @@ pub enum TuiEffect {
     ClearThemeSelection,
     /// Persist (or clear, with `None`) the interactive profile selection.
     PersistProfileSelection {
-        /// Profile id, or none to clear.
+        /// Profile id ([`bcode_tui_theme::appearance::NO_PROFILE`] for the theme default), or
+        /// none to clear the saved choice.
         name: Option<String>,
     },
     /// Persist per-theme contrast values edited in the appearance picker; each value replaces
