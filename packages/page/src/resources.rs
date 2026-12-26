@@ -28,7 +28,9 @@ use html5ever::tokenizer::Tag;
 use sha2::Digest as _;
 use url::Url;
 
-use crate::html::{Decision, UrlKind, Visitor, attribute, classify_url, rewrite};
+use crate::html::{
+    Decision, UrlKind, Visitor, attribute, classify_url, rewrite, srcset_candidates, srcset_value,
+};
 use crate::store::AssetInput;
 
 /// Page-relative directory fetched resources are stored under.
@@ -132,7 +134,7 @@ fn resource_kind(element: &str, name: &str, tag: &Tag) -> Option<ResourceKind> {
         ("img" | "input", "src") | ("img" | "source", "srcset") | ("video", "poster") => {
             Some(ResourceKind::Image)
         }
-        ("image" | "feimage", "href") => Some(ResourceKind::Image),
+        ("image" | "feimage", "href" | "xlink:href") => Some(ResourceKind::Image),
         ("source" | "video" | "audio" | "track", "src") => Some(ResourceKind::Media),
         _ => None,
     }
@@ -350,30 +352,17 @@ impl Visitor for ResourceVisitor<'_> {
             };
             if name == "srcset" {
                 let mut changed = false;
-                let candidates = attr
-                    .value
-                    .split(',')
-                    .map(|candidate| {
-                        let candidate = candidate.trim();
-                        let (url, descriptor) = candidate
-                            .split_once(char::is_whitespace)
-                            .unwrap_or((candidate, ""));
+                let candidates = srcset_candidates(&attr.value)
+                    .into_iter()
+                    .map(|(url, descriptors)| {
                         let replacement = resolve(url, self.base)
                             .and_then(|resolved| self.note(&resolved, kind, None));
-                        replacement.map_or_else(
-                            || candidate.to_owned(),
-                            |replacement| {
-                                changed = true;
-                                format!("{replacement} {}", descriptor.trim())
-                                    .trim_end()
-                                    .to_owned()
-                            },
-                        )
+                        changed |= replacement.is_some();
+                        (replacement.unwrap_or_else(|| url.to_owned()), descriptors)
                     })
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .collect::<Vec<_>>();
                 if changed {
-                    updates.push((index, candidates));
+                    updates.push((index, srcset_value(&candidates)));
                 }
                 continue;
             }
@@ -631,6 +620,19 @@ pub struct FetchLimits {
     pub max_resources: usize,
     /// Time one request may take.
     pub timeout: Duration,
+}
+
+impl FetchLimits {
+    /// The default bounds with libraries capped at `library_mb` MiB (`[page.limits]
+    /// library_mb`), never above what the page store keeps of one asset.
+    #[must_use]
+    pub fn with_library_mb(library_mb: u32) -> Self {
+        Self {
+            max_library_bytes: (u64::from(library_mb) * 1024 * 1024)
+                .min(crate::store::MAX_ASSET_BYTES as u64),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for FetchLimits {

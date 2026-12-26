@@ -177,9 +177,8 @@ pub fn script_hash(body: &str) -> String {
 /// A page's sanitized HTML with its assets inlined as `data:` URLs and a CSP `<meta>`
 /// matching `policy`: one self-contained `.html` document.
 ///
-/// Assets are inlined by [`html::inline_assets`], which leaves `srcset` as written and
-/// currently drops what an existing `<head>` held. `bc-*` elements are not expanded
-/// ([`html::link_bridge`] does that).
+/// Assets are inlined by [`html::inline_assets`], and `bc-*` elements become plain HTML
+/// ([`html::link_bridge`]), as in the browser view.
 #[must_use]
 pub fn export_html(
     html: &str,
@@ -190,7 +189,7 @@ pub fn export_html(
     let head = format!(
         "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">"
     );
-    html::inline_assets(html, &data_urls(assets), Some(&head))
+    html::inline_assets(&html::link_bridge(html), &data_urls(assets), Some(&head))
 }
 
 /// A page's sanitized HTML with its assets inlined as `data:` URLs, without a policy `<meta>`.
@@ -349,6 +348,19 @@ mod tests {
         assert!(out.contains("src=\"data:image/png;base64,AQID\""), "{out}");
         assert!(out.contains("http-equiv=\"Content-Security-Policy\""));
         assert!(out.contains("script-src 'none'"));
+        assert!(out.contains("<title>T</title></head><body>"), "{out}");
+    }
+
+    #[test]
+    fn exports_expand_components() {
+        let out = export_html(
+            "<bc-callout kind=note title=N>text</bc-callout><bc-file path=\"a.rs\">a</bc-file>",
+            &BTreeMap::new(),
+            &PagePolicy::default(),
+        );
+        assert!(out.contains("class=\"bc-callout "), "{out}");
+        assert!(out.contains("href=\"bcode://open?file=a.rs\""), "{out}");
+        assert!(!out.contains("<bc-"), "{out}");
     }
 
     #[test]

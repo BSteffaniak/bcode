@@ -2,8 +2,8 @@
 //! into plain HTML that the [base stylesheet](crate::style) draws.
 //!
 //! They need no script and degrade to readable text where styles are missing. The HTML of a
-//! [`PageRef`](crate::models::PageRef) has them expanded; [`crate::export_html`] neither
-//! expands them nor adds the stylesheet.
+//! [`PageRef`](crate::models::PageRef) and of an export ([`crate::export_html`]) has them
+//! expanded; neither adds the stylesheet.
 //!
 //! * `<bc-flow>`: boxes and arrows. Children `<bc-node title="Parser" edge="parses">detail
 //!   </bc-node>`, in order; `edge` labels the arrow into a node; `direction="down"` stacks

@@ -159,11 +159,71 @@ pub fn normalize_relative(path: &str) -> String {
     parts.join("/")
 }
 
+/// Whether `element.attribute` is navigation (a link, a form target) and not something the
+/// page embeds. `<link href>` and the `href` of SVG `<image>` and `<feImage>` embed.
 fn navigates(element: &str, attribute: &str) -> bool {
     matches!(
         attribute,
-        "href" | "action" | "formaction" | "ping" | "cite" | "longdesc" | "manifest"
-    ) && !matches!(element, "link")
+        "href" | "xlink:href" | "action" | "formaction" | "ping" | "cite" | "longdesc" | "manifest"
+    ) && !matches!(element, "link" | "image" | "feimage")
+}
+
+/// Whether `attribute` holds a list of image candidates ([`srcset_candidates`]).
+fn is_srcset(attribute: &str) -> bool {
+    matches!(attribute, "srcset" | "imagesrcset")
+}
+
+/// The candidates of a `srcset` value, as a browser splits it: each URL with its descriptors
+/// (`2x`, `640w`; empty without any).
+///
+/// A URL runs to the next whitespace, so the commas of a `data:` URL belong to it; commas at
+/// its end separate candidates.
+pub(crate) fn srcset_candidates(value: &str) -> Vec<(&str, &str)> {
+    let mut candidates = Vec::new();
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if rest.is_empty() {
+            return candidates;
+        }
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let (url, after) = rest.split_at(end);
+        if url.ends_with(',') {
+            candidates.push((url.trim_end_matches(','), ""));
+            rest = after;
+            continue;
+        }
+        let mut depth = 0_usize;
+        let end = after
+            .find(|c: char| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                c == ',' && depth == 0
+            })
+            .unwrap_or(after.len());
+        candidates.push((url, after[..end].trim()));
+        rest = &after[end..];
+    }
+}
+
+/// A `srcset` value of `candidates` ([`srcset_candidates`]).
+pub(crate) fn srcset_value<U: AsRef<str>>(candidates: &[(U, &str)]) -> String {
+    candidates
+        .iter()
+        .map(|(url, descriptors)| {
+            if descriptors.is_empty() {
+                url.as_ref().to_owned()
+            } else {
+                format!("{} {descriptors}", url.as_ref())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn allowed(element: &str, attribute: &str, kind: &UrlKind<'_>) -> bool {
@@ -193,6 +253,12 @@ pub(crate) enum Decision {
 
 pub(crate) trait Visitor {
     fn start_tag(&mut self, tag: &mut Tag) -> Decision;
+    /// Markup to emit in front of the next content: the start tag `Some(name)`, or an end tag
+    /// or text other than HTML whitespace (`None`). Doctypes, comments and whitespace do not ask.
+    fn before(&mut self, start_tag: Option<&str>) -> Option<String> {
+        let _ = start_tag;
+        None
+    }
     fn text(&mut self, _element: Option<&str>, text: &str) -> Option<String> {
         let _ = text;
         None
@@ -268,6 +334,23 @@ fn write_tag(out: &mut String, tag: &Tag) {
     }
 }
 
+/// The characters HTML calls whitespace: any other one, such as a no-break space or a vertical
+/// tab, is content that ends the head.
+const HTML_WHITESPACE: [char; 5] = ['\t', '\n', '\u{c}', '\r', ' '];
+
+impl Sink<'_> {
+    /// What the visitor puts in front of `token` ([`Visitor::before`]).
+    fn before(&self, token: &Token) -> Option<String> {
+        let start_tag = match token {
+            Token::TagToken(tag) if tag.kind == TagKind::StartTag => Some(&*tag.name),
+            Token::TagToken(_) | Token::NullCharacterToken => None,
+            Token::CharacterTokens(text) if !text.trim_matches(HTML_WHITESPACE).is_empty() => None,
+            _ => return None,
+        };
+        self.visitor.borrow_mut().before(start_tag)
+    }
+}
+
 impl TokenSink for Sink<'_> {
     type Handle = ();
 
@@ -293,6 +376,9 @@ impl TokenSink for Sink<'_> {
                 // Raw-text elements inside the skipped subtree still switch tokenizer state.
                 return raw_state(&token);
             }
+        }
+        if let Some(markup) = self.before(&token) {
+            out.push_str(&markup);
         }
         match token {
             Token::TagToken(mut tag) => match tag.kind {
@@ -439,21 +525,27 @@ impl Visitor for Sanitizer {
         let removed = &mut self.report.removed_urls;
         tag.attrs.retain_mut(|attr| {
             let name = attr.name.local.to_string();
-            if name == "srcset" || name == "imagesrcset" {
-                let kept = attr
-                    .value
-                    .split(',')
-                    .filter(|candidate| {
-                        let url = candidate.split_whitespace().next().unwrap_or("");
-                        allowed(&element, "src", &classify_url(url))
+            if is_srcset(&name) {
+                let kept = srcset_candidates(&attr.value)
+                    .into_iter()
+                    .filter_map(|(url, descriptors)| {
+                        let kind = classify_url(url);
+                        allowed(&element, "src", &kind).then(|| {
+                            let url = match kind {
+                                UrlKind::Relative { path, suffix } if !path.is_empty() => {
+                                    format!("{path}{suffix}")
+                                }
+                                _ => url.to_owned(),
+                            };
+                            (url, descriptors)
+                        })
                     })
-                    .map(str::trim)
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .collect::<Vec<_>>();
                 if kept.is_empty() {
                     removed.push(format!("{element}.{name}"));
                     return false;
                 }
+                let kept = srcset_value(&kept);
                 attr.value = StrTendril::from_slice(&kept);
                 return true;
             }
@@ -480,9 +572,8 @@ impl Visitor for Sanitizer {
 ///
 /// Removes `<base>` and refresh `<meta>`, drops URL attributes with disallowed schemes
 /// (`javascript:`, `file:`, `data:` navigation, ...), and normalizes page-relative URLs
-/// (other than in `srcset` and CSS) so they resolve against the page origin. Scripts and
-/// event handlers are kept: whether they run is the script policy's decision. `srcset` is
-/// split at every comma, which breaks a `data:` URL in it.
+/// (other than in CSS) so they resolve against the page origin. Scripts and event handlers
+/// are kept: whether they run is the script policy's decision.
 #[must_use]
 pub fn sanitize(html: &str) -> (String, SanitizeReport) {
     let mut sanitizer = Sanitizer {
@@ -494,8 +585,8 @@ pub fn sanitize(html: &str) -> (String, SanitizeReport) {
 
 struct Inliner<'a> {
     assets: &'a BTreeMap<String, String>,
+    /// Head markup not written yet.
     head: Option<String>,
-    head_written: bool,
 }
 
 impl Inliner<'_> {
@@ -515,9 +606,28 @@ impl Inliner<'_> {
         }
         changed.then_some(out)
     }
+
+    /// The data URL of the asset `url` references, if any.
+    fn data(&self, url: &str) -> Option<&String> {
+        match classify_url(url) {
+            UrlKind::Relative { path, .. } => self.assets.get(&path),
+            _ => None,
+        }
+    }
 }
 
 impl Visitor for Inliner<'_> {
+    fn before(&mut self, start_tag: Option<&str>) -> Option<String> {
+        if matches!(start_tag, Some("html" | "head")) {
+            return None;
+        }
+        self.head.take()
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        self.head.take()
+    }
+
     fn start_tag(&mut self, tag: &mut Tag) -> Decision {
         let element = tag.name.to_string();
         for attr in &mut tag.attrs {
@@ -528,21 +638,31 @@ impl Visitor for Inliner<'_> {
                 }
                 continue;
             }
+            if is_srcset(&name) {
+                let candidates = srcset_candidates(&attr.value);
+                if candidates.iter().any(|(url, _)| self.data(url).is_some()) {
+                    let inlined = candidates
+                        .into_iter()
+                        .map(|(url, descriptors)| {
+                            (self.data(url).map_or(url, String::as_str), descriptors)
+                        })
+                        .collect::<Vec<_>>();
+                    let inlined = srcset_value(&inlined);
+                    attr.value = StrTendril::from_slice(&inlined);
+                }
+                continue;
+            }
             if !URL_ATTRIBUTES.contains(&name.as_str()) || navigates(&element, &name) {
                 continue;
             }
-            if let UrlKind::Relative { path, .. } = classify_url(&attr.value)
-                && let Some(data) = self.assets.get(&path)
-            {
+            if let Some(data) = self.data(&attr.value) {
                 attr.value = StrTendril::from_slice(data);
             }
         }
-        if !self.head_written
-            && let Some(head) = &self.head
-            && matches!(element.as_str(), "head")
+        if element == "head"
+            && let Some(head) = self.head.take()
         {
-            self.head_written = true;
-            return Decision::Replace(format!("{}{head}", start_tag_markup(tag)));
+            return Decision::Markup(format!("{}{head}", start_tag_markup(tag)));
         }
         Decision::Keep
     }
@@ -562,14 +682,13 @@ fn start_tag_markup(tag: &Tag) -> String {
 
 /// Inline assets as data URLs and insert head markup.
 ///
-/// Rewrites asset references (URL attributes, `style` attributes and `<style>` `url(...)`)
-/// to the given data URLs, keyed by normalized relative path, and inserts `head_markup` at
-/// the start of `<head>` (or the start of the document when it has no `<head>`). `srcset` and
-/// navigating attributes (`href` outside `<link>`, `action`, ...) are left as written.
+/// Rewrites asset references (URL attributes, `srcset`, `style` attributes and `<style>`
+/// `url(...)`) to the given data URLs, keyed by normalized relative path. Navigating attributes
+/// (`<a href>`, `action`, ...) are left as written.
 ///
-/// With `head_markup`, the content of an existing `<head>` is currently lost: only its start
-/// tag and `head_markup` are written, and everything through `</head>` (the rest of the
-/// document when there is none) is dropped.
+/// `head_markup` goes in front of everything the document holds, so a policy in it covers the
+/// whole document: at the start of `<head>`, or, when other content comes before a `<head>`,
+/// in front of that content. It follows a doctype, which keeps the document's rendering mode.
 #[must_use]
 pub fn inline_assets(
     html: &str,
@@ -579,13 +698,8 @@ pub fn inline_assets(
     let mut inliner = Inliner {
         assets: data_urls,
         head: head_markup.map(ToOwned::to_owned),
-        head_written: false,
     };
-    let out = rewrite(html, &mut inliner);
-    match (head_markup, inliner.head_written) {
-        (Some(head), false) => format!("{head}{out}"),
-        _ => out,
-    }
+    rewrite(html, &mut inliner)
 }
 
 struct Patcher<'a> {
@@ -1244,6 +1358,112 @@ mod tests {
         assert!(out.contains("url(\"data:image/png;base64,AA\")"));
         let headless = inline_assets("<p>x</p>", &assets, Some("<meta x>"));
         assert!(headless.starts_with("<meta x><p>"));
+    }
+
+    #[test]
+    fn head_markup_keeps_the_head_and_comes_before_all_content() {
+        let none = BTreeMap::new();
+        let insert = |html: &str| inline_assets(html, &none, Some("<meta x>"));
+        assert_eq!(
+            insert(
+                "<!DOCTYPE html><html lang=en><head><title>T</title><style>p{}</style>\
+                 <script>a<b</script></head><body><p>x</p></body></html>"
+            ),
+            "<!DOCTYPE html><html lang=\"en\"><head><meta x><title>T</title><style>p{}</style>\
+             <script>a<b</script></head><body><p>x</p></body></html>"
+        );
+        // `</head>` may be left out.
+        assert_eq!(
+            insert("<head><title>T</title><p>x</p>"),
+            "<head><meta x><title>T</title><p>x</p>"
+        );
+        // Without a head, a doctype stays first.
+        assert_eq!(
+            insert("<!-- c --><!DOCTYPE html>\n<title>T</title>"),
+            "<!-- c --><!DOCTYPE html>\n<meta x><title>T</title>"
+        );
+        // Content in front of a late `<head>` is covered too.
+        assert_eq!(
+            insert("<script>a<b</script><head></head>"),
+            "<meta x><script>a<b</script><head></head>"
+        );
+        assert_eq!(insert("text<head></head>"), "<meta x>text<head></head>");
+        // What is not HTML whitespace opens the body, so it counts as content.
+        for (content, written) in [
+            ("\u{a0}", "&nbsp;"),
+            ("&nbsp;", "&nbsp;"),
+            ("\u{b}", "\u{b}"),
+            ("\u{2003}", "\u{2003}"),
+            ("\u{0}", "\u{fffd}"),
+            ("</br>", "</br>"),
+        ] {
+            assert_eq!(
+                insert(&format!("<html>{content}<head></head><p>x</p>")),
+                format!("<html><meta x>{written}<head></head><p>x</p>"),
+                "{content:?}"
+            );
+        }
+        assert_eq!(
+            insert(" \t\n\u{c}<head></head>"),
+            " \t\n\u{c}<head><meta x></head>"
+        );
+        assert_eq!(insert(""), "<meta x>");
+    }
+
+    #[test]
+    fn srcset_candidates_split_as_browsers_split_them() {
+        assert_eq!(
+            srcset_candidates(
+                " a.png, data:image/png;base64,AA== 2x,b.png 640w , ,c.png calc(1px, 2px)"
+            ),
+            [
+                ("a.png", ""),
+                ("data:image/png;base64,AA==", "2x"),
+                ("b.png", "640w"),
+                ("c.png", "calc(1px, 2px)"),
+            ]
+        );
+        assert_eq!(srcset_candidates(" , "), []);
+        let (out, report) =
+            sanitize("<img srcset=\"data:image/png;base64,AA== 1x, /img/../b.png 2x\">");
+        assert!(report.is_clean());
+        assert!(
+            out.contains("srcset=\"data:image/png;base64,AA== 1x, b.png 2x\""),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn srcset_and_svg_images_are_inlined() {
+        let assets = BTreeMap::from([("a.png".to_owned(), "data:image/png;base64,AA".to_owned())]);
+        let out = inline_assets(
+            "<img srcset=\"a.png 1x, other.png 2x\"><svg><image href=\"a.png\"/>\
+             <image xlink:href=\"./a.png\"/><a xlink:href=\"a.png\">l</a></svg>",
+            &assets,
+            None,
+        );
+        for expected in [
+            "srcset=\"data:image/png;base64,AA 1x, other.png 2x\"",
+            "<image href=\"data:image/png;base64,AA\" />",
+            "<image xlink:href=\"data:image/png;base64,AA\" />",
+            "<a xlink:href=\"a.png\">",
+        ] {
+            assert!(out.contains(expected), "{expected}: {out}");
+        }
+    }
+
+    #[test]
+    fn svg_links_navigate_and_svg_images_embed() {
+        let (out, report) = sanitize(
+            "<svg><a xlink:href=\"data:text/html,x\">a</a><a xlink:href=\"bcode://open?file=a\">b</a>\
+             <image href=\"data:image/png;base64,AA\"/><image xlink:href=\"javascript:x\"/></svg>",
+        );
+        assert_eq!(report.removed_urls, ["a.xlink:href", "image.xlink:href"]);
+        assert!(out.contains("xlink:href=\"bcode://open?file=a\""), "{out}");
+        assert!(
+            out.contains("<image href=\"data:image/png;base64,AA\" />"),
+            "{out}"
+        );
     }
 
     /// Records bridge elements and wraps them in brackets naming their attributes.
