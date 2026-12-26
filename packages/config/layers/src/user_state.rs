@@ -4,6 +4,9 @@
 //! a state file instead of rewriting declarative `bcode.toml` files. Every program that presents
 //! Bcode's theme reads the same file through these functions, so a choice made in one is honored
 //! by all of them.
+//!
+//! The state file also holds each app's own appearance choice and state sections, and saved
+//! theme override values.
 
 use std::path::{Path, PathBuf};
 
@@ -55,6 +58,11 @@ fn refuse_forbidden_test_state_dir(path: &Path) {
 /// * `$XDG_STATE_HOME/bcode`.
 /// * `$HOME/.local/state/bcode`.
 /// * `bcode` in the system temporary directory.
+///
+/// # Panics
+///
+/// In debug builds, panics when the directory is inside one listed in the process's
+/// [`BCODE_TEST_FORBIDDEN_STATE_DIRS_ENV`].
 #[must_use]
 pub fn default_state_dir_with_environment(environment: &impl ConfigEnvironment) -> PathBuf {
     let path = select_state_dir(environment);
@@ -91,6 +99,11 @@ pub fn tui_state_path_in(environment: &impl ConfigEnvironment, state_dir: &Path)
 }
 
 /// The interactive TUI state file in the state directory the environment selects.
+///
+/// # Panics
+///
+/// Panics when [`default_state_dir_with_environment`] does, even if `$BCODE_TUI_STATE` names
+/// the file.
 #[must_use]
 pub fn default_tui_state_path_with_environment(environment: &impl ConfigEnvironment) -> PathBuf {
     tui_state_path_in(
@@ -163,11 +176,13 @@ fn located(path: &Path, error: &LayersError) -> LayersError {
 }
 
 impl SavedTuiAppearance {
-    /// Read the theme choices from state file text. Other sections are ignored.
+    /// Read the theme choices from state file text. Other sections are not returned, but
+    /// `[apps]` is still validated.
     ///
     /// # Errors
     ///
-    /// * [`LayersError::Composition`] when the text is not TOML or `[theme]` is malformed.
+    /// * [`LayersError::Composition`] when the text is not TOML, `[theme]` or an app's theme
+    ///   section is malformed, or `[apps]` or one of its entries is not a table.
     pub fn parse(text: &str) -> Result<Self, LayersError> {
         Ok(parse_document(text)?.theme.into())
     }
@@ -203,12 +218,13 @@ impl SavedAppAppearance {
         self.app.as_ref().unwrap_or(&self.bcode)
     }
 
-    /// Read the choices of `app` from state file text. Other sections are ignored.
+    /// Read the choices of `app` from state file text. Other sections are not returned, but
+    /// the rest of `[apps]` is still validated.
     ///
     /// # Errors
     ///
-    /// * [`LayersError::Composition`] when the text is not TOML or a theme section is
-    ///   malformed.
+    /// * [`LayersError::Composition`] when the text is not TOML, a theme section is
+    ///   malformed, or `[apps]` or one of its entries is not a table.
     pub fn parse(text: &str, app: &str) -> Result<Self, LayersError> {
         let mut document = parse_document(text)?;
         Ok(Self {
@@ -266,7 +282,8 @@ pub fn save_tui_appearance(
 /// # Errors
 ///
 /// * [`LayersError::Io`] when the file exists but cannot be read.
-/// * [`LayersError::Composition`] when it is not TOML or an override does not parse as `T`.
+/// * [`LayersError::Composition`] when it is not TOML, `[theme.overrides]` is not a table or
+///   an override does not parse as `T`.
 pub fn load_saved_theme_overrides<T: serde::de::DeserializeOwned>(
     path: &Path,
 ) -> Result<std::collections::BTreeMap<String, T>, LayersError> {
@@ -297,8 +314,8 @@ pub fn load_saved_theme_overrides<T: serde::de::DeserializeOwned>(
 }
 
 /// Replace the values saved for `theme_id` (`[theme.overrides.<theme-id>]`) in the state file at
-/// `path`; `None` removes them. Every other section and key stays as it is, and the file is
-/// replaced atomically.
+/// `path`; `None` or an empty table removes them. Every other section and key stays as it is,
+/// and the file is replaced atomically.
 ///
 /// # Errors
 ///
@@ -323,8 +340,8 @@ pub fn save_theme_override<T: serde::Serialize>(
 /// Change the values saved for `theme_id` in the state file at `path` in one read and write.
 ///
 /// `update` receives the saved values of `[theme.overrides.<theme-id>]` (`None` when there are
-/// none) and returns the values to save (`None` removes them). Every other section and key
-/// stays as it is, and the file is replaced atomically.
+/// none) and returns the values to save (`None` or an empty table removes them). Every other
+/// section and key stays as it is, and the file is replaced atomically.
 ///
 /// # Errors
 ///

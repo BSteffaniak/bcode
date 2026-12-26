@@ -8,8 +8,8 @@
 //! `BCODE_CONFIG`/`BCODE_CONFIG_TOML`/CLI overlays stack on top of them, and how
 //! the `[composition]` section selects profiles and layer order. It produces
 //! untyped TOML; typed validation and product-specific transforms stay with the
-//! caller (for example `bcode_config`). [`user_state`] locates the interactive user state that
-//! layers over configuration for presentation choices.
+//! caller (for example `bcode_config`). [`user_state`] locates, reads and writes the interactive
+//! user state that layers over configuration for presentation choices.
 //!
 //! Lightweight tools load configuration with the same semantics as Bcode itself:
 //!
@@ -43,8 +43,9 @@ pub const BCODE_CONFIG_ENV: &str = "BCODE_CONFIG";
 pub const BCODE_CONFIG_TOML_ENV: &str = "BCODE_CONFIG_TOML";
 /// Environment variable selecting the active model profile.
 ///
-/// A non-blank value is applied as an inline `[model] profile = ...` overlay
-/// after `BCODE_CONFIG_TOML`.
+/// A non-blank value is appended as `[model] profile = ...` to the text of
+/// `BCODE_CONFIG_TOML`. Both form one TOML document, so loading fails if that
+/// text already has a `[model]` table.
 pub const BCODE_MODEL_PROFILE_ENV: &str = "BCODE_MODEL_PROFILE";
 
 /// Source of environment-dependent config inputs.
@@ -78,7 +79,8 @@ impl ConfigEnvironment for ProcessConfigEnvironment {
 /// Errors produced while reading or composing configuration layers.
 #[derive(Debug, Error)]
 pub enum LayersError {
-    /// A filesystem operation needed to anchor configuration failed.
+    /// A filesystem operation failed, either while anchoring configuration or while reading or
+    /// writing user state.
     #[error("I/O error while reading {path}: {source}")]
     Io {
         /// Path involved in the failed operation.
@@ -86,7 +88,8 @@ pub enum LayersError {
         /// Underlying I/O error.
         source: std::io::Error,
     },
-    /// A layer could not be read, parsed, or composed.
+    /// A layer could not be read, parsed, or composed, or user state or a request to change it
+    /// was invalid.
     #[error("composition error: {message}")]
     Composition {
         /// Human-readable description of the failure.
@@ -151,7 +154,8 @@ impl ConfigLoadOverrides {
         Self::from_env_with_cli(None, None)
     }
 
-    /// Build overrides from `BCODE_CONFIG`, `BCODE_CONFIG_TOML`, and optional CLI values.
+    /// Build overrides from `BCODE_CONFIG`, `BCODE_CONFIG_TOML`, and
+    /// `BCODE_MODEL_PROFILE` of the current process, and optional CLI values.
     #[must_use]
     pub fn from_env_with_cli(
         cli_config_path: Option<PathBuf>,
@@ -205,7 +209,9 @@ impl ConfigLoadOverrides {
         self
     }
 
-    /// Fluent setter for the CLI raw TOML override.
+    /// Append to the CLI raw TOML override; `None` keeps the present one.
+    ///
+    /// The texts are joined into one TOML document, not merged as separate layers.
     #[must_use]
     pub fn with_cli_config_toml(mut self, toml: Option<String>) -> Self {
         self.cli_config_toml = merge_config_toml_overrides(self.cli_config_toml, toml);
@@ -220,6 +226,9 @@ pub fn model_profile_override_toml(profile: &str) -> String {
 }
 
 /// Quote text as a TOML basic string as used by synthesized override layers.
+///
+/// Only backslashes, double quotes and newlines are escaped, so text holding
+/// other control characters (except tab) does not produce valid TOML.
 #[must_use]
 pub fn toml_basic_string(value: &str) -> String {
     let escaped = value
@@ -358,7 +367,8 @@ pub enum LayerOrigin {
     File(PathBuf),
     /// An inline TOML layer.
     Inline(InlineLayer),
-    /// Caller-supplied defaults or a value with no recorded layer.
+    /// A source that is neither a file nor inline TOML. Values that come only from
+    /// caller-supplied composition defaults are not recorded in [`Origins`].
     Defaults,
 }
 
@@ -453,7 +463,7 @@ impl<E> From<bmux_config_composition::Error> for TransformError<E> {
 ///
 /// # Errors
 ///
-/// * A required layer file is missing or unreadable.
+/// * A required layer file is missing, or a layer file cannot be read.
 /// * A layer is not valid TOML or exceeds the composition engine's limits.
 /// * The current directory is unavailable while a relative path is used.
 /// * `transform` returns an error, which is passed through unchanged.
@@ -633,6 +643,10 @@ fn resolve_profile_patch(
 /// order. Without an explicit `layer_order`, the order is `defaults`,
 /// `profile:active` (only when `active_profile` is set), `config`.
 ///
+/// A layer order may also name `profile:<id>` for a specific profile. `defaults`
+/// is always the base, wherever it appears, and an order without `config` leaves
+/// the remaining configuration out.
+///
 /// # Errors
 ///
 /// * `raw` is not a table or `[composition]` is malformed.
@@ -742,7 +756,7 @@ pub struct Layered {
 pub struct ValueOrigin {
     /// The layer.
     pub layer: LayerOrigin,
-    /// The composition profile whose patch set it, when it came from one.
+    /// The selected composition profile, when the origin was found in its own patch.
     pub profile: Option<String>,
 }
 
@@ -758,6 +772,10 @@ impl std::fmt::Display for ValueOrigin {
 impl Layered {
     /// Best-effort origin of a composed value: the layer that set it directly, else the
     /// active profile patch that set it, else the nearest ancestor's layer.
+    ///
+    /// A direct setting is reported even if the layer order puts a profile above it. Inherited
+    /// and `profile:<id>` patches are not searched, and the active profile's patch is found only
+    /// when its table is keyed by the normalized (trimmed, lowercase) id.
     #[must_use]
     pub fn origin(&self, path: &[String]) -> Option<ValueOrigin> {
         let direct = |layer: &LayerOrigin| ValueOrigin {
