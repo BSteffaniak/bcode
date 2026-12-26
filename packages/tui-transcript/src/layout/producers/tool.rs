@@ -454,14 +454,20 @@ fn finished_duration(timing: &ToolTimingView) -> Option<u64> {
         .or_else(|| Some(timing.finished_at_ms?.saturating_sub(timing.started_at_ms?)))
 }
 
-/// Source lines of a call's result text; `None` while it has none.
+/// Lines of a call's result: of its text, or as the plugin states them for an artifact.
+///
+/// The text beside an artifact is what the model reads, often encoded as JSON, so its lines are
+/// not those of the output. Such a result without a stated count, and a JSON result, have none.
 fn result_line_count(tool: &ToolInvocationView) -> Option<usize> {
-    let text = match &tool.result {
-        Some(ToolResultView::Text { text }) => Some(text.as_str()),
-        Some(ToolResultView::Json { value }) => Some(value.as_str()),
-        Some(ToolResultView::Artifact { .. }) | None => tool.result_text.as_deref(),
-    };
-    text.map(|text| source_lines(text).len())
+    let lines = |text: &str| source_lines(text).len();
+    match &tool.result {
+        Some(ToolResultView::Text { text }) => Some(lines(text)),
+        Some(ToolResultView::Json { .. }) => None,
+        Some(ToolResultView::Artifact { artifact }) => {
+            usize::try_from(artifact.artifact.output_lines()?).ok()
+        }
+        None => tool.result_text.as_deref().map(lines),
+    }
 }
 
 /// Text of the `count` field of a tool header: `14 lines`.

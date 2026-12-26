@@ -13,6 +13,10 @@ pub mod interaction;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Optional member of a tool artifact's `metadata` that any plugin may set: the number of lines of
+/// output the result stands for, as an unsigned integer. Hosts show it as the size of the result.
+pub const TOOL_ARTIFACT_OUTPUT_LINES_KEY: &str = "output_lines";
+
 /// Generic lifecycle stage for a tool invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

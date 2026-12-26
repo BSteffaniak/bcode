@@ -881,6 +881,49 @@ fn counts_plurals_and_elapsed_reach_headers_and_summaries() {
 }
 
 #[test]
+fn an_artifact_counts_the_lines_its_plugin_states_and_not_its_json() {
+    let header = |metadata: serde_json::Value, fields: &[&str], width| {
+        let mut call = invocation(
+            "shell",
+            ToolInvocationViewStatus::Finished,
+            None,
+            Some("{\n  \"output\": \"1\\n2\"\n}"),
+        );
+        call.result = Some(ToolResultView::Artifact {
+            artifact: bcode_session_view_models::ToolArtifactView {
+                artifact: bcode_session_models::ToolArtifact {
+                    artifact_id: "a".to_owned(),
+                    producer_plugin_id: "p".to_owned(),
+                    schema: "s".to_owned(),
+                    schema_version: 1,
+                    tool_call_id: None,
+                    title: None,
+                    metadata,
+                    refs: Vec::new(),
+                },
+                generic_payload: serde_json::Value::Null,
+            },
+        });
+        let rules = json!([{ "match": { "kind": "tool" },
+            "set": { "disclosure": "collapsed", "header": { "fields": fields } } }]);
+        let rendered = single(config(rules), tool_item("t", call)).render_item("t", width);
+        assert_geometry_inside(&rendered, width);
+        trimmed(&rendered).first().cloned().unwrap_or_default()
+    };
+    let known = json!({ "output_lines": 3000 });
+    let fields = ["tool", "count"];
+    assert_eq!(header(known.clone(), &fields, 40), "shell · 3000 lines");
+    for unknown in [json!({}), json!(null), json!({ "output_lines": "3" })] {
+        assert_eq!(header(unknown, &fields, 40), "shell");
+    }
+    let plural = ["tool", "status", "plural"];
+    assert_eq!(header(known.clone(), &plural, 40), "shell · finished");
+    for width in WIDTHS {
+        let _ = header(known.clone(), &fields, width);
+    }
+}
+
+#[test]
 fn control_characters_in_names_never_reach_headers_or_section_labels() {
     let hostile = |fields: &[&str], template: Option<&str>| {
         let header = template.map_or_else(
