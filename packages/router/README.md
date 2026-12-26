@@ -70,7 +70,9 @@ cargo test
 
 ## Build and run
 
-Start with no config if you have a supported provider environment variable such as `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OLLAMA_HOST`:
+Run the commands below from `packages/router`.
+
+Start with no config if you have a supported provider environment variable such as `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OLLAMA_HOST`, or `DEEPSEEK_API_KEY`:
 
 ```sh
 cargo run -p brouter_cli -- serve
@@ -88,8 +90,19 @@ For a release binary:
 
 ```sh
 cargo build --release -p brouter_cli
-./target/release/brouter serve --config brouter.toml
+../../target/release/brouter serve --config brouter.toml
 ```
+
+brouter reads the first config file that exists among the `--config` path,
+`$BROUTER_CONFIG`, `$XDG_CONFIG_HOME/brouter/brouter.toml` (or
+`~/.config/brouter/brouter.toml`), and `./brouter.toml`. `serve --port <port>`
+(`-p`) overrides the configured port.
+
+Unless configured otherwise, the telemetry database (`brouter.db`), log file
+(`brouter.log`), and introspection cache (`introspection.json`) are stored in
+`router/` under the Bcode state directory: `$BCODE_STATE_DIR`, else
+`$XDG_STATE_HOME/bcode`, else `~/.local/state/bcode`. Set `BROUTER_LOG_FILE` to
+another path, or to `off` to log to standard output.
 
 Then point an OpenAI-compatible client at:
 
@@ -113,13 +126,34 @@ intents/objectives, OpenAI-compatible providers without a `base_url`, and
 non-zero exit. `doctor` also checks provider `/models` reachability. The full
 configuration schema is documented in `docs/config.md`.
 
+## Credentials and route explanation
+
+Provider API keys can come from environment variables or from brouter's sshenv
+vault (default `~/.local/state/brouter/auth/vault`, or `$BROUTER_AUTH_VAULT`):
+
+```sh
+brouter auth openai-codex login   # add --headless for device-code login
+brouter auth openrouter login
+brouter auth opencode-zen login
+brouter auth openaicom login
+```
+
+To use a stored API key, set `api_key_env` and `auth_profile` on the provider.
+The environment variable takes precedence when it is set.
+
+To see how a prompt would be routed:
+
+```sh
+brouter route --config brouter.toml "debug this Rust compile error"
+```
+
 ## Session routing timeline
 
 ```sh
-brouter sessions list --config brouter.toml
-brouter sessions show <session-id> --config brouter.toml
-brouter sessions timeline <session-id> --last 20 --config brouter.toml
-brouter sessions event <event-id> --json --config brouter.toml
+brouter sessions --config brouter.toml list
+brouter sessions --config brouter.toml show <session-id>
+brouter sessions --config brouter.toml timeline <session-id> --last 20
+brouter sessions --config brouter.toml event <event-id> --json
 ```
 
 The timeline reads the configured telemetry SQLite database and shows why each
@@ -203,10 +237,20 @@ For structured logs, set:
 BROUTER_LOG_FORMAT=json RUST_LOG=info brouter serve --config brouter.toml
 ```
 
-## Non-Nix service example
+## Service example
 
 A typical Linux deployment can keep declarative config in `/etc/brouter` and
-state in `/var/lib/brouter`:
+state in `/var/lib/brouter`. Point the state paths there in `brouter.toml`:
+
+```toml
+[telemetry]
+database_path = "/var/lib/brouter/brouter.db"
+
+[router.metadata]
+cache_path = "/var/lib/brouter/introspection.json"
+```
+
+Then run it with a unit such as:
 
 ```ini
 [Unit]
@@ -217,6 +261,7 @@ Wants=network-online.target
 [Service]
 ExecStart=/usr/local/bin/brouter serve --config /etc/brouter/brouter.toml
 EnvironmentFile=-/etc/brouter/brouter.env
+Environment=BROUTER_LOG_FILE=off
 Restart=on-failure
 StateDirectory=brouter
 DynamicUser=yes
@@ -225,83 +270,10 @@ DynamicUser=yes
 WantedBy=multi-user.target
 ```
 
-The same TOML config format is used everywhere. Nix modules only generate that
-TOML and systemd wiring for users who prefer declarative Nix deployments.
-
-## Container image
-
-On Linux, the flake can build an OCI/Docker image:
-
-```sh
-nix build .#container
-```
-
-Run the resulting image with a mounted config directory and optional env file:
-
-```sh
-docker load < result
-docker run --rm -p 8080:8080 \
-  --env-file ./brouter.env \
-  -v "$PWD:/config:ro" \
-  brouter:latest
-```
-
 ## Nix usage
 
-Nix is a first-class, fully supported deployment path, but it is not required for
-building or running brouter.
-
-The flake exposes:
-
-- `packages.default` / `packages.brouter`
-- `apps.default` / `apps.brouter`
-- `checks.package` and `checks.example-config`
-- `nixosModules.default`
-- `homeManagerModules.default`
-
-A NixOS configuration can generate the TOML config declaratively:
-
-```nix
-{
-  inputs.brouter.url = "github:your-org/brouter";
-
-  outputs = { nixpkgs, brouter, ... }: {
-    nixosConfigurations.host = nixpkgs.lib.nixosSystem {
-      system = "x86_64-linux";
-      modules = [
-        brouter.nixosModules.default
-        {
-          services.brouter = {
-            enable = true;
-            environmentFile = "/run/secrets/brouter.env";
-            settings = {
-              server = {
-                host = "127.0.0.1";
-                port = 8080;
-              };
-              telemetry.database_path = "/var/lib/brouter/brouter.db";
-              providers.ollama = {
-                kind = "open-ai-compatible";
-                base_url = "http://localhost:11434/v1";
-              };
-              models.fast_local = {
-                provider = "ollama";
-                model = "qwen2.5-coder:7b";
-                context_window = 32768;
-                capabilities = [ "chat" "code" "local" ];
-              };
-            };
-          };
-        }
-      ];
-    };
-  };
-}
-```
-
-Runtime state, such as the telemetry database, should stay outside routing
-policy. The NixOS module creates a systemd state directory and expects paths like
-`/var/lib/brouter/brouter.db` for persisted telemetry.
+Nix is not required for building or running brouter. The repository's flake
+provides only a development shell.
 
 For development with Nix, prefix the development commands with `nix develop -c`:
 
