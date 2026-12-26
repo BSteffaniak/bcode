@@ -44,7 +44,7 @@ installation, or automatic mutation retry.
   future initialize-response ID can also confirm identity, but is not assumed.
 * `client()` returns a cloneable process-scoped `ClaudeClient`. Call
   `initialize()` once before `submit`, `request`, or `interrupt`. Initialization
-  with hooks uses `request(ControlRequest::Initialize { ... }).await?.wait()`.
+  with hooks uses `request(ControlRequest::Initialize { ... }).await?.wait().await`.
 * `request` returns an independently awaitable `ControlTicket`. `cancel`/drop
   abandons the local waiter, **not** native execution. Incoming native
   `control_cancel_request` invalidates callbacks and suppresses queued responses
@@ -73,7 +73,9 @@ installation, or automatic mutation retry.
   authoritative settlement. Once a background shell is observed, that process never
   reports `Settled`. Native process loss is uncertain.
 * `interrupt` is cooperative control only. `terminate` and `close` kill/reap the
-  owned process and invalidate callbacks; these never imply rollback. The host
+  owned process and invalidate callbacks; these never imply rollback. `terminate`
+  returns before the process is gone: await `wait_reaped`, or use `close_reaped`, when
+  its exit must be confirmed. The host
   still owns durable cancellation/reconciliation and generation fencing.
 * `auth_status` returns sanitized **local** readiness and route, not remote
   verification. On the `NativeAccount` route it requires an exact-version attestation
@@ -117,7 +119,8 @@ the library does not supply a generic MCP tool implementation.
 
 `tests/fake_process.rs` uses local shell fixtures, never an installed Claude
 executable. The live tests in `tests/native_subscription.rs` are `#[ignore]`d: they
-use an installed CLI and subscription and need explicit authorization.
+use a subscription and the hash-checked 2.1.308 CLI at the fixed Nix store path in that
+file, not any other installed CLI, and need explicit authorization.
 
 Dependencies use existing workspace entries: serde, serde_json, thiserror, tokio;
 `tempfile` is test-only. Production exact-version compatibility, managed-policy
