@@ -23,6 +23,9 @@ are no reasons to add:
   promises what the defect prevents only where a reader would lose work or money by trusting it.
 * A few lines of a README that is short on purpose, for a package that nobody uses by itself.
 
+Look at the history of a sentence before you change it (`git log -L`): if somebody set or restored the
+wording on purpose, change it only where it is false.
+
 Leave alone what is correct. Do not rephrase, reorder or restyle it, and do not add badges, lists of
 features or praise. A README that is right needs no change, which is a good and common result, but only
 after you checked: a wrong claim that you overlook is as bad as a needless change.

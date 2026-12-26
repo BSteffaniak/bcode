@@ -213,7 +213,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 1
+          # Whether somebody chose a wording on purpose shows in the history.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:

@@ -35,9 +35,14 @@ make a mistake in ordinary use without it. In particular these are no reasons:
 * Rare details of the implementation that no caller notices or should rely on, and who calls,
   implements or configures the item at present. That goes stale when they change. Where such a claim is
   wrong, remove it instead of updating it, unless the reader has to act on it.
+* How another package does its part. Say what this item needs or guarantees. Where a sentence about
+  another package is wrong, shorten it to what this package relies on.
 * A comment on a private item or a test that is not false.
 * A defect of the code. Documentation must not make it look intended. Leave the text and report the
-  defect instead.
+  defect instead. The same holds for an item that nothing uses, or a list whose entries are out of date.
+* Text that a recent commit already corrected. Look at the history of a comment before you change it
+  (`git log -L`). If somebody set or restored the wording on purpose, change it only where it is false,
+  and keep the reason that it gives.
 * Wording, order, length or style that could be better.
 
 Most packages were reviewed before, so expect few changes and often none. That is a good result, but
