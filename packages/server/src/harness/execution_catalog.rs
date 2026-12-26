@@ -132,7 +132,9 @@ pub async fn discover(
             }
             Some(*client_id)
         }
-        ManagedCaller::Invocation { .. } | ManagedCaller::ParentDelegation { .. } => {
+        ManagedCaller::Invocation { .. }
+        | ManagedCaller::ParentDelegation { .. }
+        | ManagedCaller::Decision { .. } => {
             return Err(ManagedHarnessError::Unsupported);
         }
     };

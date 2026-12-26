@@ -4582,6 +4582,7 @@ mod tests {
     #[test]
     fn permission_batch_correlation_round_trips_and_defaults_when_absent() {
         let summary = PermissionSummary {
+            native_request: None,
             interaction_route: None,
             permission_id: "perm-1".to_string(),
             session_id: SessionId::new(),

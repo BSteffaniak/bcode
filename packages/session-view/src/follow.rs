@@ -409,7 +409,8 @@ async fn attach_once(
     Ok(view)
 }
 
-/// Pending permission requests addressed to `session_id`, as view state.
+/// Pending permission requests addressed to `session_id`, as view state. What the session's native
+/// agent asks is left out: the view has it among its external interactions.
 #[must_use]
 pub fn permission_views(
     permissions: Vec<PermissionSummary>,
@@ -417,7 +418,9 @@ pub fn permission_views(
 ) -> Vec<PermissionView> {
     permissions
         .into_iter()
-        .filter(|permission| permission.is_addressed_to(session_id))
+        .filter(|permission| {
+            permission.native_request.is_none() && permission.is_addressed_to(session_id)
+        })
         .map(|permission| PermissionView {
             permission_id: permission.permission_id,
             session_id: Some(permission.session_id),
@@ -445,7 +448,8 @@ pub fn permission_views(
         .collect()
 }
 
-/// Pending tool exchanges addressed to `session_id`, as interaction view state.
+/// Pending tool exchanges addressed to `session_id`, as interaction view state. What the session's
+/// native agent asks is left out: the view has it among its external interactions.
 ///
 /// `interaction_kind` names each exchange's interaction kind; without it, or when it returns
 /// `None`, the exchange's schema is the kind.
@@ -463,7 +467,7 @@ pub async fn load_pending_interactions(
         .list_pending_tool_exchanges()
         .await?
         .into_iter()
-        .filter(|request| request.is_addressed_to(session_id))
+        .filter(|request| request.native_request.is_none() && request.is_addressed_to(session_id))
     {
         let exchange = request.request;
         let kind = interaction_kind

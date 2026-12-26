@@ -8,13 +8,14 @@
 //! no authority and dispatches nothing.
 
 use bcode_harness_models::{
-    HarnessActivity, HarnessCapabilities, HarnessConnectivity, HarnessExecutionEvent,
-    HarnessExecutionStatus, HarnessInteractionKind, HarnessObservation, HarnessObservationKind,
-    HarnessSupportLevel,
+    HarnessActivity, HarnessApprovalInput, HarnessCapabilities, HarnessConnectivity,
+    HarnessExecutionEvent, HarnessExecutionStatus, HarnessInteraction, HarnessInteractionKind,
+    HarnessObservation, HarnessObservationKind, HarnessSupportLevel,
 };
+use bcode_session_models::external_harness::HostApprovalDecision;
 use bcode_session_models::{SessionActivityState, SessionId};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Background identities tracked per session before the session is pinned busy.
 const MAX_BACKGROUND_WORK: usize = 256;
@@ -46,13 +47,32 @@ impl BackgroundWork {
     }
 }
 
+/// What one committed observation page says about the requests and work of its session.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NativePage<'a> {
+    pub observations: &'a [HarnessObservation],
+    /// The whole inputs of approvals whose preview is shortened.
+    pub approval_inputs: &'a [HarnessApprovalInput],
+    /// The host's decisions about the approvals in the page.
+    pub decisions: &'a [HostApprovalDecision],
+}
+
+/// A native request without an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Request {
+    /// The request, with the whole input in place of a shortened preview.
+    interaction: Arc<HarnessInteraction>,
+    /// The host decided it and delivers the answer, so it waits for nobody.
+    decided: bool,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct SessionActivity {
     foreground: bool,
     awaiting_settlement: bool,
     background: BackgroundWork,
     /// What the native agent asked somebody and got no answer to yet, by request.
-    requests: BTreeMap<String, HarnessInteractionKind>,
+    requests: BTreeMap<String, Request>,
     /// The native process is gone: nothing runs, and nothing can take input until the
     /// conversation is resumed.
     disconnected: bool,
@@ -77,9 +97,10 @@ impl SessionActivity {
             states.push(SessionActivityState::Running);
         }
         let waits_for = |approval| {
-            self.requests
-                .values()
-                .any(|kind| (*kind == HarnessInteractionKind::Approval) == approval)
+            self.requests.values().any(|request| {
+                !request.decided
+                    && (request.interaction.kind == HarnessInteractionKind::Approval) == approval
+            })
         };
         if waits_for(true) {
             states.push(SessionActivityState::PermissionWait);
@@ -94,8 +115,13 @@ impl SessionActivity {
         match &observation.kind {
             HarnessObservationKind::Interaction { interaction } => {
                 if self.requests.len() < MAX_REQUESTS {
-                    self.requests
-                        .insert(interaction.request_id.clone(), interaction.kind);
+                    self.requests.insert(
+                        interaction.request_id.clone(),
+                        Request {
+                            interaction: Arc::new(interaction.clone()),
+                            decided: false,
+                        },
+                    );
                 }
             }
             HarnessObservationKind::InteractionWithdrawn { request_id } => {
@@ -176,14 +202,25 @@ impl NativeActivity {
         &self,
         session: SessionId,
         capabilities: &HarnessCapabilities,
-        observations: &[HarnessObservation],
+        page: NativePage<'_>,
         status: &HarnessExecutionStatus,
     ) {
         let settlement_supported =
             capabilities.authoritative_settlement.support == HarnessSupportLevel::Supported;
         self.update(session, |activity| {
-            for observation in observations {
+            for observation in page.observations {
                 activity.observe(observation, settlement_supported);
+            }
+            for input in page.approval_inputs {
+                if let Some(request) = activity.requests.get_mut(&input.request_id) {
+                    Arc::make_mut(&mut request.interaction).input_preview =
+                        Some(input.input_json.clone());
+                }
+            }
+            for decision in page.decisions {
+                if let Some(request) = activity.requests.get_mut(&decision.request_id) {
+                    request.decided = true;
+                }
             }
             match status.connectivity {
                 // No turn or background work outlives its native connection, and no further
@@ -203,6 +240,36 @@ impl NativeActivity {
         self.update(session, |activity| {
             activity.requests.remove(request_id);
         });
+    }
+
+    /// The host's decision for `request_id` did not reach the native agent, so the user answers.
+    pub fn undelivered(&self, session: SessionId, request_id: &str) {
+        self.update(session, |activity| {
+            if let Some(request) = activity.requests.get_mut(request_id) {
+                request.decided = false;
+            }
+        });
+    }
+
+    /// Every request that waits for the user's answer, by session, with its whole input where
+    /// the adapter gave one.
+    #[must_use]
+    pub fn requests(&self) -> Vec<(SessionId, Arc<HarnessInteraction>)> {
+        self.sessions.lock().map_or_else(
+            |_| Vec::new(),
+            |sessions| {
+                sessions
+                    .iter()
+                    .flat_map(|(session, activity)| {
+                        activity
+                            .requests
+                            .values()
+                            .filter(|request| !request.decided)
+                            .map(|request| (*session, Arc::clone(&request.interaction)))
+                    })
+                    .collect()
+            },
+        )
     }
 
     /// What `session` does by its committed evidence: it runs, or waits for an answer. Empty
@@ -260,6 +327,14 @@ mod tests {
     use bcode_harness_models::{
         HarnessAttention, HarnessCompleteness, HarnessContinuation, HarnessWorkState,
     };
+
+    /// A page without approval inputs or decisions.
+    fn page(observations: &[HarnessObservation]) -> NativePage<'_> {
+        NativePage {
+            observations,
+            ..NativePage::default()
+        }
+    }
 
     fn observation(kind: HarnessObservationKind) -> HarnessObservation {
         HarnessObservation {
@@ -330,9 +405,9 @@ mod tests {
         activity.observed(
             session,
             &caps,
-            &[observation(HarnessObservationKind::Result {
+            page(&[observation(HarnessObservationKind::Result {
                 text: "done".into(),
-            })],
+            })]),
             &status(HarnessConnectivity::Connected),
         );
         // Awaiting settlement or background work does not hold the next message.
@@ -350,10 +425,10 @@ mod tests {
         activity.observed(
             session,
             &caps,
-            &[observation(HarnessObservationKind::Text {
+            page(&[observation(HarnessObservationKind::Text {
                 text: "partial".into(),
                 segment_id: None,
-            })],
+            })]),
             &status(HarnessConnectivity::Connected),
         );
         assert_eq!(
@@ -364,9 +439,9 @@ mod tests {
         activity.observed(
             session,
             &caps,
-            &[observation(HarnessObservationKind::Result {
+            page(&[observation(HarnessObservationKind::Result {
                 text: "done".into(),
-            })],
+            })]),
             &status(HarnessConnectivity::Connected),
         );
         assert_eq!(activity.busy_sessions(), 0);
@@ -381,28 +456,28 @@ mod tests {
         activity.observed(
             session,
             &caps,
-            &[
+            page(&[
                 background(HarnessWorkState::Running),
                 observation(HarnessObservationKind::Result {
                     text: "done".into(),
                 }),
-            ],
+            ]),
             &status(HarnessConnectivity::Connected),
         );
         assert_eq!(activity.busy_sessions(), 1, "background work is unsettled");
         activity.observed(
             session,
             &caps,
-            &[background(HarnessWorkState::Completed)],
+            page(&[background(HarnessWorkState::Completed)]),
             &status(HarnessConnectivity::Connected),
         );
         assert_eq!(activity.busy_sessions(), 1, "settlement is still awaited");
         activity.observed(
             session,
             &caps,
-            &[observation(HarnessObservationKind::Settlement {
+            page(&[observation(HarnessObservationKind::Settlement {
                 native_turn_id: "turn".into(),
-            })],
+            })]),
             &status(HarnessConnectivity::Connected),
         );
         assert_eq!(activity.busy_sessions(), 0);
@@ -437,10 +512,10 @@ mod tests {
         activity.observed(
             session,
             &caps,
-            &[
+            page(&[
                 asks("command", HarnessInteractionKind::Approval),
                 asks("which", HarnessInteractionKind::Question),
-            ],
+            ]),
             &connected,
         );
         assert_eq!(
@@ -452,28 +527,64 @@ mod tests {
         activity.observed(
             session,
             &caps,
-            &[observation(HarnessObservationKind::InteractionWithdrawn {
+            page(&[observation(HarnessObservationKind::InteractionWithdrawn {
                 request_id: "which".into(),
-            })],
+            })]),
             &connected,
         );
         assert_eq!(activity.states(session), [Running]);
         activity.observed(
             session,
             &caps,
-            &[asks("late", HarnessInteractionKind::Question)],
+            page(&[asks("late", HarnessInteractionKind::Question)]),
             &connected,
         );
         activity.observed(
             session,
             &caps,
-            &[],
+            page(&[]),
             &status(HarnessConnectivity::Disconnected),
         );
         assert!(
             activity.states(session).is_empty(),
             "nobody can answer an agent that is gone"
         );
+    }
+
+    #[test]
+    fn a_request_the_host_decided_waits_for_the_user_only_when_it_was_not_delivered() {
+        use SessionActivityState::PermissionWait;
+        let activity = NativeActivity::default();
+        let session = SessionId::new();
+        activity.observed(
+            session,
+            &capabilities(HarnessSupportLevel::Supported),
+            NativePage {
+                observations: &[asks("command", HarnessInteractionKind::Approval)],
+                approval_inputs: &[HarnessApprovalInput {
+                    request_id: "command".into(),
+                    input_json: "whole input".into(),
+                }],
+                decisions: &[HostApprovalDecision {
+                    request_id: "command".into(),
+                    approved: true,
+                    decided_by:
+                        bcode_session_models::external_harness::HostApprovalAuthority::AgentPolicy,
+                    reason: None,
+                }],
+            },
+            &status(HarnessConnectivity::Connected),
+        );
+        assert_eq!(activity.states(session), Vec::new());
+        assert_eq!(activity.requests(), Vec::new());
+        activity.undelivered(session, "command");
+        assert_eq!(activity.states(session), [PermissionWait]);
+        let [(asking, request)] = activity.requests().try_into().unwrap();
+        assert_eq!(asking, session);
+        // What the user decides about is the whole input, not its shortened preview.
+        assert_eq!(request.input_preview.as_deref(), Some("whole input"));
+        activity.answered(session, "command");
+        assert_eq!(activity.requests(), Vec::new());
     }
 
     #[test]
@@ -494,7 +605,7 @@ mod tests {
         activity.observed(
             session,
             &caps,
-            &[background(HarnessWorkState::Running)],
+            page(&[background(HarnessWorkState::Running)]),
             &status(HarnessConnectivity::Unknown),
         );
         assert!(
@@ -506,7 +617,7 @@ mod tests {
         activity.observed(
             session,
             &caps,
-            &[],
+            page(&[]),
             &status(HarnessConnectivity::Disconnected),
         );
         assert!(!activity.busy(session));
@@ -525,11 +636,16 @@ mod tests {
         activity.observed(
             session,
             &caps,
-            &[],
+            page(&[]),
             &status(HarnessConnectivity::Disconnected),
         );
         assert!(activity.holds_input(session));
-        activity.observed(session, &caps, &[], &status(HarnessConnectivity::Connected));
+        activity.observed(
+            session,
+            &caps,
+            page(&[]),
+            &status(HarnessConnectivity::Connected),
+        );
         assert!(!activity.holds_input(session));
     }
 }

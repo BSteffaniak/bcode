@@ -168,7 +168,8 @@ bcode tui ID                           # look at it, answer it, go on by hand
 * **Permissions are the usual ones.** Nothing is approved that would not be in a terminal. What the
   agent of the session (`build`, unless changed) may do without asking is set in
   [`[agent.ID.permission]`](permissions.md#config-shape), and applies to native agents as described
-  below. Everything else waits for an answer.
+  below. Everything else waits for an answer, and is in [the inbox](inbox.md#native-agents) with
+  what Bcode's own tools ask.
 * **`send` resumes.** A session whose native agent was let go, or whose daemon ended, is resumed
   first. `--steering`, `--wait`, `--background` and `--idempotency-key` are for Bcode's own agent
   and refused here.

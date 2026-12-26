@@ -1569,6 +1569,178 @@ fn a_harness_works_on_messages_without_a_terminal_also_after_its_daemon_ended() 
     cli.stop();
 }
 
+/// A person in another directory than the session.
+#[cfg(feature = "static-bundled-harness-plugin")]
+struct Elsewhere<'a>(&'a Cli, PathBuf);
+
+#[cfg(feature = "static-bundled-harness-plugin")]
+impl<'a> Elsewhere<'a> {
+    fn new(cli: &'a Cli) -> Self {
+        let directory = cli.root.path().join("elsewhere");
+        std::fs::create_dir(&directory).unwrap();
+        Self(cli, directory)
+    }
+
+    fn run(&self, args: &[&str]) -> Reply {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bcode"));
+        let output = self
+            .0
+            .isolate(&mut command, &self.0.config)
+            .current_dir(&self.1)
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        Reply {
+            ok: output.status.success(),
+            value: serde_json::from_str(&stdout).unwrap_or(Value::Null),
+            output: stdout + &String::from_utf8(output.stderr).unwrap(),
+        }
+    }
+
+    /// The one permission that waits, as `bcode permission list` tells it.
+    fn waiting(&self, session: &str) -> Value {
+        self.0
+            .await_activity(session, |states| states.contains(&"permission_wait"));
+        let listed = self.run(&["permission", "list", "--json"]);
+        let [permission] = listed.value.as_array().unwrap().as_slice() else {
+            panic!("one permission waits: {}", listed.output);
+        };
+        assert_eq!(permission["session_id"], session);
+        permission.clone()
+    }
+}
+
+/// The client that opened the session is gone. What its native agent asks is still shown and
+/// answered by a short id from any directory, also after a daemon restart resumed the
+/// conversation at another generation.
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_native_approval_is_listed_and_decided_by_its_id_from_any_directory() {
+    let cli = Cli::registered("multi_turn");
+    for oracle in ["rich-output", "approve-turn-1", "approve-turn-2"] {
+        std::fs::write(cli.native.join(oracle), "enabled").unwrap();
+    }
+    let person = Elsewhere::new(&cli);
+    let session = cli.start_unattended("turn-1");
+    let first = person.waiting(&session);
+    assert_eq!(first["tool_name"], "Read");
+    assert_eq!(
+        first["arguments_json"],
+        r#"{"file_path":"/fixture/notes.txt"}"#
+    );
+    let id = first["permission_id"].as_str().unwrap();
+    let listed = person.run(&["permission", "list"]);
+    assert!(listed.output.contains(id) && listed.output.contains("/fixture/notes.txt"));
+    let approved = person.run(&["permission", "approve", id]);
+    assert!(approved.ok, "{} {}", approved.output, cli.daemon_warnings());
+    cli.await_effect("approved-turn-1");
+    cli.await_activity(&session, at_rest);
+    // Nothing waits any more, and an old id decides nothing.
+    let listed = person.run(&["permission", "list", "--json"]);
+    assert_eq!(listed.value, json!([]));
+    assert!(!person.run(&["permission", "approve", id]).ok);
+
+    cli.stop();
+    cli.await_daemon_exit();
+    let started = cli.run(&cli.config, &["server", "start"]);
+    assert!(started.ok, "{}", started.output);
+    let sent = cli.run(&cli.config, &["send", &session, "turn-2", "--json"]);
+    assert!(sent.ok, "{} {}", sent.output, cli.daemon_warnings());
+    let second = person.waiting(&session);
+    assert_eq!(second["native_request"]["generation"], 2);
+    let id = second["permission_id"].as_str().unwrap();
+    let denied = person.run(&["permission", "deny", id]);
+    assert!(denied.ok, "{} {}", denied.output, cli.daemon_warnings());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !cli.native.join("approve-turn-2.denied").exists() {
+        assert!(Instant::now() < deadline, "the denial never arrived");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!cli.native.join("approved-turn-2.effect").exists());
+    cli.stop();
+}
+
+/// The low-level answer with the harness's own ids, for scripts that have them.
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_native_approval_is_answered_with_its_native_ids() {
+    let cli = Cli::registered("multi_turn");
+    for oracle in ["rich-output", "approve-turn-1"] {
+        std::fs::write(cli.native.join(oracle), "enabled").unwrap();
+    }
+    let person = Elsewhere::new(&cli);
+    let session = cli.start_unattended("turn-1");
+    cli.await_activity(&session, |states| states.contains(&"permission_wait"));
+    let history = cli.run(&cli.config, &["harness", "history", &session]);
+    let mut target = Value::Null;
+    let mut interaction = Value::Null;
+    let mut unread = vec![&history.value];
+    while let Some(value) = unread.pop() {
+        if value["kind"] == "binding_confirmed" {
+            target = json!({"state":"confirmed","session":value["binding"]});
+        }
+        if value["kind"] == "interaction" {
+            interaction = value["interaction"].clone();
+        }
+        unread.extend(value.as_array().into_iter().flatten());
+        unread.extend(
+            value
+                .as_object()
+                .into_iter()
+                .flat_map(|fields| fields.values()),
+        );
+    }
+    let request = json!({"session_id":session,"parent_session_id":null,
+        "assistance_destination_session_id":null,
+        "harness":{"schema_version":1,"request_id":"by-hand","instance":cli.instance,
+            "kind":{"operation":"respond","target":target,
+                "response":{"response_id":"by-hand","request_id":interaction["request_id"],
+                    "session_id":session,"generation":interaction["generation"],
+                    "value":{"kind":"approval","approved":true}}}}});
+    let path = cli.root.path().join("by-hand.json");
+    std::fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
+    let answer = ["harness", "respond", "--request", path.to_str().unwrap()];
+    let answered = person.run(&answer);
+    assert!(answered.ok, "{} {}", answered.output, cli.daemon_warnings());
+    cli.await_effect("approved-turn-1");
+    cli.stop();
+}
+
+/// What a native agent asks as a question is listed with its choices and answered like the
+/// questions of Bcode's own tools.
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_native_question_is_listed_and_answered_from_any_directory() {
+    let cli = Cli::registered("question");
+    let person = Elsewhere::new(&cli);
+    let session = cli.start_unattended("fixture-only");
+    cli.await_activity(&session, |states| states.contains(&"input_wait"));
+    let listed = person.run(&["interaction", "list", "--json"]);
+    let [question] = listed.value.as_array().unwrap().as_slice() else {
+        panic!("one question waits: {}", listed.output);
+    };
+    let request = &question["request"];
+    assert_eq!(question["session_id"], session);
+    assert_eq!(request["payload"]["question"], "Choose fixture mode");
+    let safe = &request["payload"]["choices"][0];
+    assert_eq!(safe["label"], "safe");
+    let payload = person.1.join("answer.json");
+    std::fs::write(&payload, json!({ "choice": safe["id"] }).to_string()).unwrap();
+    let answered = person.run(&[
+        "interaction",
+        "respond",
+        request["exchange_id"].as_str().unwrap(),
+        "--payload",
+        payload.to_str().unwrap(),
+    ]);
+    assert!(answered.ok, "{} {}", answered.output, cli.daemon_warnings());
+    cli.await_effect("respond");
+    let listed = person.run(&["interaction", "list", "--json"]);
+    assert_eq!(listed.value, json!([]));
+    cli.stop();
+}
+
 #[test]
 #[cfg(feature = "static-bundled-harness-plugin")]
 fn a_question_waits_in_an_unattended_session_until_somebody_cancels() {

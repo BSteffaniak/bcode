@@ -90,6 +90,22 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity.states(session)
     }
 
+    /// Every native request that waits for the user's answer, by session.
+    #[must_use]
+    pub fn native_requests(
+        &self,
+    ) -> Vec<(
+        SessionId,
+        std::sync::Arc<bcode_harness_models::HarnessInteraction>,
+    )> {
+        self.activity.requests()
+    }
+
+    /// The host's decision for `request_id` did not reach the native agent, so the user answers.
+    pub fn native_decision_undelivered(&self, session: SessionId, request_id: &str) {
+        self.activity.undelivered(session, request_id);
+    }
+
     /// Native approvals the host decided for `session` whose decision is not yet delivered.
     pub fn take_native_approvals(
         &self,
@@ -541,6 +557,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         // the in-memory result, where daemon ingestion publishes it as session live events.
         let live = std::mem::take(&mut page.live);
         let mut host_decisions = Vec::new();
+        let mut approval_inputs = Vec::new();
         if self.unchanged_idle_page(
             owner.session_id,
             previous_after.as_deref(),
@@ -556,7 +573,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                 .observation_page(owner, previous_after.as_deref(), &page)
                 .await?;
             host_decisions = committed.host_decisions;
-            page.approval_inputs.clear();
+            approval_inputs = std::mem::take(&mut page.approval_inputs);
             if let Ok(mut replaced) = self.replaced_pages.lock() {
                 match (&committed.replaced, page.retention.take()) {
                     (Some(_), Some(offered)) => replaced.insert(owner.session_id, offered),
@@ -577,7 +594,11 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity.observed(
             owner.session_id,
             &session.capabilities,
-            &page.observations,
+            super::activity::NativePage {
+                observations: &page.observations,
+                approval_inputs: &approval_inputs,
+                decisions: &host_decisions,
+            },
             &page.status,
         );
         self.approvals

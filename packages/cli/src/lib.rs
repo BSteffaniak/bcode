@@ -5196,6 +5196,8 @@ enum PermissionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// List every permission that an agent waits for, of Bcode's tools and of native agents:
+    /// its id, session, tool call, tool, agent, whole input and the reason it is asked.
     List {
         /// Include canonical requests from this session and requests explicitly routed to it.
         #[arg(long)]
@@ -5204,6 +5206,7 @@ enum PermissionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Approve one waiting permission by its id, from any directory.
     Approve {
         permission_id: String,
         /// Persist the approved operation as a policy rule when supported.
@@ -5213,6 +5216,7 @@ enum PermissionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Deny one waiting permission by its id, from any directory.
     Deny {
         permission_id: String,
         /// Print the resolution result as JSON.
@@ -19137,13 +19141,18 @@ fn write_permission_list<W: std::io::Write>(
     for permission in permissions {
         writeln!(
             output,
-            "{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
             permission.permission_id,
             permission.session_id,
             permission.tool_call_id,
             permission.tool_name,
             permission.agent_id,
-            permission.arguments_json
+            permission.arguments_json,
+            permission
+                .policy_reason
+                .as_deref()
+                .unwrap_or_default()
+                .escape_debug()
         )?;
     }
     output.flush()?;
@@ -27918,6 +27927,7 @@ mod json_stream_output_tests {
     fn interaction_lists_preserve_formats_and_propagate_output_failures() {
         let session_id = bcode_session_models::SessionId::new();
         let exchange = bcode_session_models::PendingToolExchangeSummary {
+            native_request: None,
             background: false,
             interaction_route: None,
             session_id,
@@ -28200,6 +28210,7 @@ mod json_stream_output_tests {
     fn populated_permission_lists_preserve_metadata_order_and_output_errors() {
         let session_id = bcode_session_models::SessionId::new();
         let permissions = ["second", "first"].map(|id| bcode_session_models::PermissionSummary {
+            native_request: None,
             interaction_route: None,
             permission_id: id.to_owned(),
             session_id,
@@ -28251,7 +28262,7 @@ mod json_stream_output_tests {
                 assert_eq!(decoded, permissions);
             } else {
                 let expected = format!(
-                    "second\t{session_id}\tcall-second\tfilesystem.read\tbuild\t{{\"path\":\"雪\"}}\nfirst\t{session_id}\tcall-first\tfilesystem.read\tbuild\t{{\"path\":\"雪\"}}\n"
+                    "second\t{session_id}\tcall-second\tfilesystem.read\tbuild\t{{\"path\":\"雪\"}}\tapproval required\nfirst\t{session_id}\tcall-first\tfilesystem.read\tbuild\t{{\"path\":\"雪\"}}\tapproval required\n"
                 );
                 assert_eq!(output.bytes, expected.as_bytes());
             }
@@ -28665,6 +28676,7 @@ mod interaction_cli_tests {
         }) if id == selected));
         let make_exchange =
             |session_id, exchange_id: &str| bcode_session_models::PendingToolExchangeSummary {
+                native_request: None,
                 background: false,
                 interaction_route: None,
                 session_id,

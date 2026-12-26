@@ -4986,8 +4986,10 @@ fn apply_permission_list_result(
             let viewing = chat.viewing_session_id();
             let active_permissions = permissions
                 .iter()
+                // The chat presents the native agent's own requests from its session view.
                 .filter(|permission| {
-                    viewing.is_some_and(|session_id| permission.is_addressed_to(session_id))
+                    permission.native_request.is_none()
+                        && viewing.is_some_and(|session_id| permission.is_addressed_to(session_id))
                 })
                 .cloned()
                 .map(|permission| {
