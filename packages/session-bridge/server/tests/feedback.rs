@@ -315,7 +315,8 @@ fn report(
 #[tokio::test(flavor = "multi_thread")]
 async fn apps_report_agent_friction_and_see_occurrences_while_older_apps_never_see_merged_items() {
     use bcode_session_bridge::models::bcode_feedback_models::{
-        FeedbackStatus, MergeFeedbackRequest, ReportState, ReporterKind,
+        Actor, FeedbackItem, FeedbackStatus, MergeFeedbackRequest, NoteFeedbackRequest,
+        ReportState, ReporterKind,
     };
     let _serial = SERIAL.lock().await;
     let daemon = start_daemon(vec![feedback_plugin()]).await;
@@ -375,6 +376,31 @@ async fn apps_report_agent_friction_and_see_occurrences_while_older_apps_never_s
     assert!(
         refused.to_string().contains("feedback_status_unsupported"),
         "{refused}"
+    );
+    // A change that was saved is not reported as refused.
+    let noted = old
+        .feedback_note(NoteFeedbackRequest {
+            id: other,
+            actor: Actor::User,
+            text: "seen again".into(),
+            retriage: false,
+        })
+        .await
+        .expect("the note is saved");
+    assert_eq!(noted.status, FeedbackStatus::Dismissed);
+    assert_eq!(noted.merged_into, None);
+    let kinds = |item: &FeedbackItem| {
+        let kinds = item.history.iter().map(|event| event.change.kind());
+        kinds.collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(&noted), ["note"], "protocol 4 has no merges");
+    let survivor = old.feedback_get(item.id).await.expect("an open item");
+    assert_eq!(kinds(&survivor), [""; 0], "nor reports");
+    let read = app.feedback_get(other).await.expect("get");
+    assert_eq!(read.status, FeedbackStatus::Merged);
+    assert!(
+        read.history.len() > merged.history.len(),
+        "the note is kept"
     );
     let page = old
         .feedback_list(FeedbackQuery {

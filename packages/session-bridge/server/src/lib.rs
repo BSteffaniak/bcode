@@ -195,7 +195,9 @@ where
                 while handlers.try_join_next().is_some() {}
                 let bridge = Arc::clone(&bridge);
                 handlers.spawn(async move {
-                    let result = feedback::for_version(bridge.handle(request).await, version);
+                    let changes = !matches!(request, BridgeRequest::FeedbackGet { .. });
+                    let result =
+                        feedback::for_version(bridge.handle(request).await, version, changes);
                     bridge.respond(frame.id, result).await;
                 });
             }

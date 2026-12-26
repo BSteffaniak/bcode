@@ -5,7 +5,7 @@ use std::pin::Pin;
 
 use bcode_feedback_client::FeedbackClientError;
 use bcode_feedback_models::{
-    FeedbackItem, FeedbackStatus, RecordFeedbackRequest, RecordForTriageRequest,
+    FeedbackChange, FeedbackItem, FeedbackStatus, RecordFeedbackRequest, RecordForTriageRequest,
     TriageDispatchState, TriageIntent,
 };
 use bcode_session_bridge_models::{
@@ -33,28 +33,37 @@ pub const UNSUPPORTED_STATUS: &str = "feedback_status_unsupported";
 
 /// Adapt a feedback response to the negotiated protocol `version`.
 ///
-/// Sessions negotiated below [`FEEDBACK_REPORT_PROTOCOL_VERSION`] cannot decode statuses added
-/// since, such as `merged`: such items are left out of pages, and reading one alone is refused
-/// with [`UNSUPPORTED_STATUS`], naming the protocol that has it. Other responses pass through.
-pub fn for_version(result: Handled, version: u32) -> Handled {
+/// Sessions negotiated below [`FEEDBACK_REPORT_PROTOCOL_VERSION`] cannot decode statuses and
+/// history changes added since, and drop an answer that contains one. Items with such a status,
+/// like `merged`, are left out of pages, and reading one alone is refused with
+/// [`UNSUPPORTED_STATUS`], naming the protocol that has it. When the request `changes` an item,
+/// the change is already saved and must not look refused, or the application repeats it: the item
+/// is returned as `dismissed`, the older status that also takes it out of the open ones. An item
+/// returned alone comes without the newer history entries. Other responses pass through.
+pub fn for_version(result: Handled, version: u32, changes: bool) -> Handled {
     if version >= FEEDBACK_REPORT_PROTOCOL_VERSION {
         return result;
     }
-    let decodable = |item: &FeedbackItem| {
-        matches!(
-            item.status,
-            FeedbackStatus::Open
-                | FeedbackStatus::AgentResolved
-                | FeedbackStatus::Verified
-                | FeedbackStatus::Dismissed
-        )
-    };
     match result {
         Ok(BridgeResponse::FeedbackPage(mut page)) => {
-            page.items.retain(decodable);
+            page.items.retain(|item| older_status(item.status));
             Ok(BridgeResponse::FeedbackPage(page))
         }
-        Ok(BridgeResponse::Feedback { item }) if !decodable(&item) => Err(BridgeError {
+        Ok(BridgeResponse::Feedback { item }) if changes || older_status(item.status) => {
+            Ok(BridgeResponse::Feedback {
+                item: older_item(item),
+            })
+        }
+        Ok(BridgeResponse::FeedbackSubmitted {
+            item,
+            intake,
+            triage_error,
+        }) => Ok(BridgeResponse::FeedbackSubmitted {
+            item: older_item(item),
+            intake,
+            triage_error,
+        }),
+        Ok(BridgeResponse::Feedback { item }) => Err(BridgeError {
             code: UNSUPPORTED_STATUS.to_owned(),
             message: format!(
                 "{} has status {}, which needs session bridge protocol \
@@ -66,6 +75,48 @@ pub fn for_version(result: Handled, version: u32) -> Handled {
         }),
         other => other,
     }
+}
+
+/// Whether a session below [`FEEDBACK_REPORT_PROTOCOL_VERSION`] knows the status.
+const fn older_status(status: FeedbackStatus) -> bool {
+    matches!(
+        status,
+        FeedbackStatus::Open
+            | FeedbackStatus::AgentResolved
+            | FeedbackStatus::Verified
+            | FeedbackStatus::Dismissed
+    )
+}
+
+/// Whether a session below [`FEEDBACK_REPORT_PROTOCOL_VERSION`] can decode the change. This names
+/// the kinds it knows, so that a kind added later is left out.
+const fn older_change(change: &FeedbackChange) -> bool {
+    match change {
+        FeedbackChange::StatusChanged { from, to, .. } => older_status(*from) && older_status(*to),
+        FeedbackChange::Edited { .. }
+        | FeedbackChange::Note { .. }
+        | FeedbackChange::Answered { .. }
+        | FeedbackChange::FieldsSet { .. }
+        | FeedbackChange::FieldsCleared { .. }
+        | FeedbackChange::FacetSet { .. }
+        | FeedbackChange::FacetRemoved { .. }
+        | FeedbackChange::Attached { .. }
+        | FeedbackChange::Detached { .. }
+        | FeedbackChange::Linked { .. }
+        | FeedbackChange::Triaged { .. }
+        | FeedbackChange::RetriageRequested { .. } => true,
+        _ => false,
+    }
+}
+
+/// The item as a session below [`FEEDBACK_REPORT_PROTOCOL_VERSION`] can decode it.
+fn older_item(mut item: FeedbackItem) -> FeedbackItem {
+    if !older_status(item.status) {
+        item.status = FeedbackStatus::Dismissed;
+    }
+    item.merged_into = None;
+    item.history.retain(|event| older_change(&event.change));
+    item
 }
 
 impl Bridge {
@@ -179,4 +230,124 @@ fn started_intake(item: &FeedbackItem) -> Option<FeedbackIntake> {
         session_id: dispatch.session_id.clone()?,
         turn_id: dispatch.turn_id.clone()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// The `change` of every history entry that protocol 4 has. Its clients cannot decode others.
+    const PROTOCOL_4_CHANGES: [&str; 13] = [
+        "edited",
+        "note",
+        "answered",
+        "fields_set",
+        "fields_cleared",
+        "facet_set",
+        "facet_removed",
+        "attached",
+        "detached",
+        "status_changed",
+        "linked",
+        "triaged",
+        "retriage_requested",
+    ];
+    const PROTOCOL_4_STATUSES: [&str; 4] = ["open", "agent_resolved", "verified", "dismissed"];
+
+    /// An item with every kind of change: first those that protocol 4 has, then newer ones.
+    fn item(status: &str) -> FeedbackItem {
+        let changes = [
+            json!({"change": "edited", "previous": "a", "text": "b"}),
+            json!({"change": "note", "text": "a"}),
+            json!({"change": "answered", "question": "a", "answer": "b"}),
+            json!({"change": "fields_set", "fields": {}}),
+            json!({"change": "fields_cleared", "fields": []}),
+            json!({"change": "facet_set", "facet": {"key": "a.b", "value": "c"}}),
+            json!({"change": "facet_removed", "key": "a.b"}),
+            json!({"change": "attached", "ordinal": 1, "name": "a"}),
+            json!({"change": "detached", "ordinal": 1, "name": "a"}),
+            json!({"change": "status_changed", "from": "open", "to": "dismissed"}),
+            json!({"change": "linked", "kind": "related", "target": 2}),
+            json!({"change": "triaged", "title": "a"}),
+            json!({"change": "retriage_requested", "reason": "a"}),
+            json!({"change": "status_changed", "from": "open", "to": "merged"}),
+            json!({"change": "status_changed", "from": "merged", "to": "open"}),
+            json!({"change": "filed", "report": 1, "reporter": "agent"}),
+            json!({"change": "occurred", "occurrence": 1, "matcher": "origin",
+                   "score_permille": 1000}),
+            json!({"change": "occurrence_detached", "occurrence": 1}),
+            json!({"change": "decided", "report": 1, "decision": "new", "reasoning": "a"}),
+            json!({"change": "merged_into", "survivor": 2, "merge": 1, "reasoning": "a"}),
+            json!({"change": "absorbed", "loser": 2, "merge": 1, "occurrences": 0, "notes": 0}),
+            json!({"change": "merge_undone", "merge": 1, "other": 2}),
+            json!({"change": "regression_suspected"}),
+            json!({"change": "regression_cleared"}),
+            json!({"change": "of_a_later_build"}),
+        ];
+        let history = changes.map(|mut change| {
+            change["at_ms"] = 1.into();
+            change["by"] = "user".into();
+            change
+        });
+        serde_json::from_value(json!({
+            "id": 1, "app": "app", "text": "text", "created_at_ms": 1, "updated_at_ms": 1,
+            "triage_state": "pending", "status": status, "merged_into": 2, "history": history,
+        }))
+        .expect("item")
+    }
+
+    fn assert_decodable_by_protocol_4(answer: &BridgeResponse) -> Value {
+        let item = serde_json::to_value(answer).expect("json")["item"].take();
+        let known = |value: &Value, names: &[&str]| {
+            assert!(
+                value.as_str().is_some_and(|name| names.contains(&name)),
+                "{value} in {item}"
+            );
+        };
+        known(&item["status"], &PROTOCOL_4_STATUSES);
+        assert_eq!(item.get("merged_into"), None);
+        let history = item["history"].as_array().expect("history");
+        assert_eq!(history.len(), PROTOCOL_4_CHANGES.len(), "{item}");
+        for event in history {
+            known(&event["change"], &PROTOCOL_4_CHANGES);
+            for status in ["from", "to"].iter().filter_map(|side| event.get(side)) {
+                known(status, &PROTOCOL_4_STATUSES);
+            }
+        }
+        item
+    }
+
+    #[test]
+    fn protocol_4_receives_only_the_statuses_and_changes_that_it_has() {
+        let single = |status| BridgeResponse::Feedback { item: item(status) };
+        for (status, shown) in [
+            ("open", "open"),
+            ("merged", "dismissed"),
+            ("new", "dismissed"),
+        ] {
+            let submitted = BridgeResponse::FeedbackSubmitted {
+                item: item(status),
+                intake: None,
+                triage_error: None,
+            };
+            for answer in [single(status), submitted] {
+                let answer = for_version(Ok(answer), 4, true).expect("the change is saved");
+                assert_eq!(assert_decodable_by_protocol_4(&answer)["status"], shown);
+            }
+        }
+        let read = for_version(Ok(single("open")), 4, false).expect("open items can be read");
+        assert_decodable_by_protocol_4(&read);
+        let refused = for_version(Ok(single("merged")), 4, false).expect_err("needs protocol 5");
+        assert_eq!(refused.code, UNSUPPORTED_STATUS);
+    }
+
+    #[test]
+    fn protocol_5_receives_items_as_they_are() {
+        let answer = BridgeResponse::Feedback {
+            item: item("merged"),
+        };
+        let same = for_version(Ok(answer.clone()), FEEDBACK_REPORT_PROTOCOL_VERSION, true);
+        assert_eq!(same.expect("answer"), answer);
+    }
 }
