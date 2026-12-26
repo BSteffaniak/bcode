@@ -28,15 +28,17 @@ pub const MAX_GUIDE_CITATIONS: usize = 1_000;
 pub const MAX_GUIDE_DOCUMENT_BYTES: usize = 1024 * 1024;
 /// Most bytes of one section body that is not HTML.
 pub const MAX_GUIDE_SECTION_BODY_BYTES: usize = 16 * 1024;
-/// Most bytes of the body of a guide's single page section (the `page` template), which holds
-/// the whole guide as one HTML page.
+/// Most bytes of the body of one page section ([`GUIDE_PAGE_SECTION_KEY`]).
 pub const MAX_GUIDE_PAGE_BODY_BYTES: usize = 512 * 1024;
 /// Most bytes of one HTML section body other than a guide's page section (markup takes more
 /// room than markdown).
 pub const MAX_GUIDE_HTML_SECTION_BODY_BYTES: usize = 64 * 1024;
-/// Most parts (`<bc-section>` elements) of one HTML section body.
+/// Most parts ([`SectionPart`]) of one HTML section body.
 pub const MAX_GUIDE_SECTION_PARTS: usize = 200;
-/// Catalog key of the single section of a guide written as one HTML page.
+/// Catalog key of a section that is a whole HTML page.
+///
+/// A guide written as one page has one such section, a pages guide ([`GUIDE_PAGES_TEMPLATE`]) one
+/// per page.
 pub const GUIDE_PAGE_SECTION_KEY: &str = "page";
 /// Most bytes of one citation excerpt.
 pub const MAX_GUIDE_EXCERPT_BYTES: usize = 2 * 1024;
@@ -285,7 +287,7 @@ pub struct GuideOrigin {
     /// The user's ad-hoc directions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directions: Option<String>,
-    /// Digest of the context the writer was given, so a refresh can tell when it changed.
+    /// Digest of the context the writer was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_digest: Option<String>,
     /// The turn of the writing session that wrote a pages version (the transcript id of the
@@ -550,7 +552,7 @@ pub struct AreaTokens {
 /// One planned area of a fan-out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationArea {
-    /// Area id, such as a package root or a layer's source id.
+    /// Area id, such as a package root; for a layer not its source id, which is [`Self::layer`].
     pub area_id: String,
     /// Display title.
     pub title: String,
@@ -559,7 +561,8 @@ pub struct GenerationArea {
     pub session_id: Option<String>,
     /// Where it stands.
     pub status: GuideAreaStatus,
-    /// Repository-relative paths the area covers (an area of a fan-out by area).
+    /// Repository-relative directories the area covers, `(root)` for files in the repository root
+    /// (an area of a fan-out by area).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// The stack layer's source id (a layer of a fan-out by layer).
@@ -666,7 +669,7 @@ impl GuideAreaStatus {
 /// One section of a guide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Section {
-    /// Stable id (`s3`, `s3.1`), never reused within a guide.
+    /// Stable id (`s3`, `s3.1`), never reused within a version.
     pub id: String,
     /// What it is.
     pub kind: SectionKind,
@@ -679,8 +682,8 @@ pub struct Section {
     /// The body's markup; markdown for documents written before HTML bodies existed.
     #[serde(default, skip_serializing_if = "BodyFormat::is_markdown")]
     pub body_format: BodyFormat,
-    /// Parts of an HTML body (its `<bc-section>` elements) in document order: outline entries
-    /// below the section, each with the citations inside it.
+    /// Parts of an HTML body in document order: outline entries below the section, each with the
+    /// citations inside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<SectionPart>,
     /// Risks, questions, suggestions, and notes.
@@ -805,6 +808,9 @@ impl From<BodyFormat> for String {
 }
 
 /// One part of an HTML section body: a `<bc-section id title>` element.
+///
+/// In a page of a pages guide ([`GUIDE_PAGES_TEMPLATE`]) without such elements, an `h1`, `h2` or
+/// `h3` heading with what follows it up to the next one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SectionPart {
     /// The element's id, unique within the section.
@@ -896,7 +902,7 @@ pub struct Citation {
     pub lines: ReviewLineInterval,
     /// The revision read.
     pub revision: RevisionRef,
-    /// The blob read, when known (the identity of working-tree and index content).
+    /// Object id of the blob read, when known; working-tree content git has not hashed has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_oid: Option<String>,
     /// SHA-256 (hex) of the range's normalized text; empty when the range could not be read.
@@ -1055,7 +1061,7 @@ pub struct GuideThread {
     pub guide_id: String,
     /// The version asked about.
     pub version: u32,
-    /// The section asked about.
+    /// The section asked about, or the entry id of one of its parts (see [`part_entry_id`]).
     pub section_id: String,
     /// The answering session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1110,7 +1116,7 @@ impl GuideThreadStatus {
 pub struct GuideSectionMark {
     /// The guide.
     pub guide_id: String,
-    /// The section.
+    /// The section, or the entry id of one of its parts (see [`part_entry_id`]).
     pub section_id: String,
     /// When marked, in milliseconds since the Unix epoch.
     pub reviewed_at_ms: u64,

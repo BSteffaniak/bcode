@@ -32,6 +32,9 @@ pub const REVIEW_PATHS_FIND_DEFAULT_LIMIT: u32 = 10;
 /// Maximum matches of `paths-find`.
 pub const REVIEW_PATHS_FIND_MAX_LIMIT: u32 = 50;
 /// Diagnostic code: a browse listing was cut to its file limit.
+///
+/// No operation reports it: a cut listing sets
+/// [`ReviewIndexResponse::untruncated_entries`](crate::ReviewIndexResponse::untruncated_entries).
 pub const REVIEW_DIAGNOSTIC_LISTING_TRUNCATED: &str = "listing_truncated";
 
 impl PathSelector {
@@ -291,7 +294,7 @@ impl BrowseOptions {
     }
 }
 
-/// The message of a [`REVIEW_DIAGNOSTIC_LISTING_TRUNCATED`] diagnostic.
+/// The message for a browse listing cut to its file limit.
 #[must_use]
 pub fn listing_truncated_message(label: &str, total: u32, shown: u32) -> String {
     format!(
