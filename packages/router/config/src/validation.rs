@@ -651,13 +651,6 @@ fn provider_warnings(id: &str, provider: &ProviderConfig, warnings: &mut Problem
         path_of("usage_endpoints"),
         codex_only,
     );
-    if provider.kind() != ProviderKind::OpenAiCompatible {
-        warnings.add_if(
-            !provider.effective_omit_request_fields().is_empty(),
-            format!("{path}.controls.omit_request_fields"),
-            "has no effect; only open-ai-compatible providers use it",
-        );
-    }
     if provider.kind() == ProviderKind::Anthropic {
         let ignored = "has no effect for anthropic providers";
         warnings.add_if(
@@ -1365,6 +1358,21 @@ mod tests {
             ),
         ] {
             assert_eq!(warnings(&base_with(toml)), [setting], "{toml}");
+        }
+    }
+
+    #[test]
+    fn every_provider_kind_can_omit_request_fields() {
+        for kind in ["open-ai-compatible", "anthropic", "openai-codex"] {
+            let mut config = base_with(&format!(
+                "[providers.two]\nkind = \"{kind}\"\nomit_request_fields = [\"seed\"]\n\
+                 controls = {{ omit_request_fields = [\"stop\"] }}"
+            ));
+            if kind == "open-ai-compatible" {
+                let provider = config.providers.get_mut("two").expect("it is configured");
+                provider.base_url = Some("http://localhost:2/v1".to_string());
+            }
+            assert_eq!(warnings(&config), Vec::<String>::new(), "{kind}");
         }
     }
 
