@@ -143,11 +143,10 @@ fn github(
     path: &std::path::Path,
 ) -> Arc<dyn bcode_forge::models::PullRequestSource> {
     let settings = &config.ui.pull_requests;
-    let mut github = bcode_forge::GitHub::new(path)
+    let github = bcode_forge::GitHub::new(path)
         .transport(settings.transport)
-        .enterprise_hosts(settings.enterprise_hosts.clone());
-    if let Some(name) = &settings.token_env {
-        github = github.token_env(name);
-    }
+        .enterprise_hosts(settings.enterprise_hosts.clone())
+        // Loading the configuration reported a refused setting.
+        .token_variables(settings.token_variables().unwrap_or_default());
     Arc::new(github)
 }

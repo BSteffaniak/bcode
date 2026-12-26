@@ -1,6 +1,8 @@
 //! How requests are sent, against a stand-in for `gh` (`tests/fixtures/bin/gh`) and, with the
 //! `http` feature, a local HTTP server. Nothing here reaches GitHub.
 
+use std::path::Path;
+
 use super::*;
 use serde_json::json;
 
@@ -269,6 +271,234 @@ mod http {
 
     fn done() -> Value {
         json!({ "data": { "addComment": { "id": "C1" } } })
+    }
+
+    /// Answer every request with an empty result; returns the address and the heads of the requests.
+    fn record() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/graphql", listener.local_addr().unwrap());
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&heads);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut head).unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                recorded.lock().unwrap().push(head);
+                let answer = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 11\r\n\r\n\
+                              {\"data\":{}}";
+                let _ = reader.get_mut().write_all(answer.as_bytes());
+            }
+        });
+        (address, heads)
+    }
+
+    const ENTERPRISE_TOKEN: &str = "marker-enterprise-token";
+    const CORP_TOKEN: &str = "marker-corp-token";
+    const PUBLIC_TOKEN: &str = "marker-public-token";
+
+    /// Run the calling test, `name`, again in a process with these three tokens in its environment.
+    /// Returns whether this is that process.
+    fn with_tokens(name: &str) -> bool {
+        if std::env::var("GH_ENTERPRISE_TOKEN").as_deref() == Ok(ENTERPRISE_TOKEN) {
+            return true;
+        }
+        let name = format!("transport_tests::http::{name}");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([&name, "--exact", "--nocapture"])
+            .env("GH_ENTERPRISE_TOKEN", ENTERPRISE_TOKEN)
+            .env("CORP_TOKEN", CORP_TOKEN)
+            .env("GITHUB_TOKEN", PUBLIC_TOKEN)
+            .env_remove("GH_HOST")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// A client that serves github.com only, with the stand-in for `gh`, sending HTTP requests to
+    /// `address`.
+    fn plain(gh: &Gh, address: &str, transport: Transport) -> GitHub {
+        let mut github = GitHub::new(gh.0.path()).transport(transport);
+        github.gh = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin/gh");
+        github.endpoint = Some(address.to_owned());
+        github
+    }
+
+    fn sign_in(gh: &Gh, host: &str) {
+        std::fs::write(gh.0.path().join("signed-in"), format!("{host}\n")).unwrap();
+    }
+
+    #[test]
+    fn a_token_goes_only_to_a_host_the_user_configured() {
+        if !with_tokens("a_token_goes_only_to_a_host_the_user_configured") {
+            return;
+        }
+        let (address, heads) = record();
+        let gh = Gh::new(&[]);
+        let github = |transport| plain(&gh, &address, transport).enterprise_host_known_to_gh(HOST);
+        let repository = RepositoryRef {
+            host: HOST.into(),
+            owner: "octo".into(),
+            name: "hello".into(),
+        };
+        for transport in [Transport::Auto, Transport::Http, Transport::Cli] {
+            let github = github(transport);
+            assert!(!github.serves(&repository));
+            for error in [
+                send(&github, QUERY).unwrap_err(),
+                send(&github, MUTATION).unwrap_err(),
+                github.pull_requests(&repository).unwrap_err(),
+                github.token(HOST).unwrap_err(),
+            ] {
+                assert_eq!(error, ForgeError::UnsupportedHost(HOST.into()));
+            }
+        }
+        assert_eq!(*heads.lock().unwrap(), [""; 0], "nothing was sent");
+        assert_eq!(gh.calls(), 0, "gh was not asked to send anything");
+
+        // Once `gh` is signed in to the host, the same request carries that login.
+        sign_in(&gh, HOST);
+        send(&github(Transport::Http), QUERY).unwrap();
+        let heads = heads.lock().unwrap();
+        assert_eq!(heads.len(), 1);
+        assert!(heads[0].contains("Bearer stored-token"), "{}", heads[0]);
+    }
+
+    #[test]
+    fn a_token_variable_goes_to_no_host_but_its_own() {
+        if !with_tokens("a_token_variable_goes_to_no_host_but_its_own") {
+            return;
+        }
+        let (address, heads) = record();
+        let sent = |github: &GitHub, host: &str| {
+            heads.lock().unwrap().clear();
+            let answer = github.graphql(host, QUERY, json!({}));
+            let heads = heads.lock().unwrap();
+            assert_eq!(heads.len(), usize::from(answer.is_ok()), "{answer:?}");
+            heads.first().map(|head| {
+                let (_, rest) = head.split_once("Bearer ").expect("a token");
+                rest.lines().next().unwrap().to_owned()
+            })
+        };
+        let gh = Gh::new(&[]);
+        let http = || plain(&gh, &address, Transport::Http);
+
+        // A host's own variable never reaches github.com.
+        let corp = http()
+            .enterprise_hosts([HOST])
+            .token_variables([("GitHub.Test", "CORP_TOKEN")]);
+        assert_eq!(sent(&corp, HOST).as_deref(), Some(CORP_TOKEN));
+        assert_eq!(sent(&corp, GITHUB_HOST).as_deref(), Some(PUBLIC_TOKEN));
+
+        // The standard variable belongs to the only configured host, or the one GH_HOST names.
+        let only = http().enterprise_hosts([HOST]);
+        assert_eq!(sent(&only, HOST).as_deref(), Some(ENTERPRISE_TOKEN));
+        let mut named = http().enterprise_hosts([HOST, "other.test"]);
+        assert_eq!(sent(&named, HOST), None, "two hosts, none named");
+        named.gh_host = Some(HOST.into());
+        assert_eq!(sent(&named, HOST).as_deref(), Some(ENTERPRISE_TOKEN));
+        assert_eq!(sent(&named, "other.test"), None);
+
+        // Any other host has the login of `gh`, over HTTPS and through `gh` alike.
+        sign_in(&gh, "other.test");
+        assert_eq!(sent(&named, "other.test").as_deref(), Some("stored-token"));
+        let gh = Gh::new(&[Ok(json!({ "data": {} })), Ok(json!({ "data": {} }))]);
+        let mut cli = plain(&gh, &address, Transport::Cli).enterprise_hosts([HOST, "other.test"]);
+        cli.gh_host = Some(HOST.into());
+        for (call, host, token) in [(1, HOST, ENTERPRISE_TOKEN), (2, "other.test", "")] {
+            cli.graphql(host, QUERY, json!({})).unwrap();
+            let seen = gh.0.path().join(format!("calls/{call}/token"));
+            assert_eq!(std::fs::read_to_string(seen).unwrap(), token, "{host}");
+        }
+    }
+
+    #[test]
+    fn a_failure_names_the_token_that_was_left_out() {
+        const TENANT: &str = "team.ghe.com";
+        if !with_tokens("a_failure_names_the_token_that_was_left_out") {
+            return;
+        }
+        let two = [HOST, "other.test"].as_slice();
+        for (host, gh_host, configured, left_out) in [
+            (
+                HOST,
+                None,
+                two,
+                "GH_ENTERPRISE_TOKEN was not used for github.test: set GH_HOST=github.test",
+            ),
+            (
+                TENANT,
+                None,
+                &[TENANT],
+                "GITHUB_TOKEN was not used for team.ghe.com: set GH_HOST=team.ghe.com",
+            ),
+            (
+                GITHUB_HOST,
+                Some(TENANT),
+                &[],
+                "GITHUB_TOKEN belongs to team.ghe.com, which GH_HOST names",
+            ),
+        ] {
+            let repository = RepositoryRef {
+                host: host.into(),
+                owner: "octo".into(),
+                name: "hello".into(),
+            };
+            for transport in [Transport::Cli, Transport::Http, Transport::Auto] {
+                let gh = Gh::new(&[Err(SIGNED_OUT), Err(SIGNED_OUT), Err(OFFLINE)]);
+                // The tenant has the Enterprise variable, which this server rejects.
+                let (address, _) = serve(vec![Reply::Answer(401, "{}"), Reply::Answer(401, "{}")]);
+                let mut github =
+                    plain(&gh, &address, transport).enterprise_hosts(configured.iter().copied());
+                github.gh_host = gh_host.map(str::to_owned);
+                for error in [
+                    github.graphql(host, QUERY, json!({})).unwrap_err(),
+                    github.pull_requests(&repository).unwrap_err(),
+                ] {
+                    assert!(matches!(error, ForgeError::Unauthenticated(_)), "{error:?}");
+                    let message = error.to_string();
+                    assert!(message.starts_with(left_out), "{message}");
+                    assert_eq!(message.matches(left_out).count(), 1, "{message}");
+                    assert_eq!(
+                        message.contains("please run:  gh auth login"),
+                        transport != Transport::Http,
+                        "{message}"
+                    );
+                }
+                if transport == Transport::Cli {
+                    // Any other failure has nothing to do with the token.
+                    let offline = github.graphql(host, QUERY, json!({})).unwrap_err();
+                    assert_eq!(offline.to_string(), OFFLINE);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gh_host_makes_exactly_its_host_known() {
+        let gh = Gh::new(&[]);
+        let knows = |gh_host: Option<&str>| {
+            let mut github = plain(&gh, "unused", Transport::Http);
+            github.gh_host = gh_host.map(str::to_owned);
+            github
+                .enterprise_host_known_to_gh(HOST)
+                .hosts
+                .contains(&HOST.to_owned())
+        };
+        assert!(knows(Some(HOST)));
+        for other in [None, Some("test"), Some("github.test.example")] {
+            assert!(!knows(other), "{other:?}");
+        }
     }
 
     #[test]

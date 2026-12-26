@@ -39,7 +39,8 @@ use bcode_code_review_models::{
 };
 use bcode_code_review_provider::{ProviderCallError, ProviderResult, ReviewSourceProvider};
 use bcode_forge::models::{
-    ForgeError, PullRequest, PullRequestList, PullRequestState, RepositoryRef,
+    ForgeError, PullRequest, PullRequestList, PullRequestSource as _, PullRequestState,
+    RepositoryRef,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -124,7 +125,10 @@ impl ReviewSourceError {
 impl From<ForgeError> for ReviewSourceError {
     fn from(error: ForgeError) -> Self {
         match error {
-            ForgeError::UnsupportedHost(_) => Self::UnsupportedRepository(error.to_string()),
+            ForgeError::UnsupportedHost(host) => Self::UnsupportedRepository(format!(
+                "{host} is not a GitHub host you configured, so it is not asked and gets no token; \
+                 for a GitHub Enterprise host, run `gh auth login --hostname {host}` or set GH_HOST"
+            )),
             ForgeError::Unauthenticated(message) => Self::Unauthenticated(message),
             ForgeError::Failed(message) => Self::Failed(message),
             ForgeError::Forbidden(message) => Self::Forbidden(message),
@@ -584,20 +588,30 @@ impl Repository {
     /// A forge client for this repository's host, running `gh` in `repo_path`. Clients are kept
     /// for the process's lifetime per repository path and host, so successive operations (a
     /// lookup, a stack resolution, a fetch) reuse one token and connection.
+    ///
+    /// The host can come from a git remote, so an Enterprise host is served only when the user made
+    /// it known to `gh`; requests to another one fail as [`ForgeError::UnsupportedHost`]. That
+    /// client is not kept, so that signing in helps at once.
     fn github(&self, repo_path: &Path) -> bcode_forge::GitHub {
         static CLIENTS: std::sync::OnceLock<
             std::sync::Mutex<BTreeMap<(std::path::PathBuf, String), bcode_forge::GitHub>>,
         > = std::sync::OnceLock::new();
-        let mut clients = CLIENTS
-            .get_or_init(std::sync::Mutex::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clients
-            .entry((repo_path.to_path_buf(), self.0.host.clone()))
-            .or_insert_with(|| {
-                bcode_forge::GitHub::new(repo_path).enterprise_hosts([self.0.host.clone()])
-            })
-            .clone()
+        let clients = || {
+            CLIENTS
+                .get_or_init(std::sync::Mutex::default)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let key = (repo_path.to_path_buf(), self.0.host.clone());
+        if let Some(client) = clients().get(&key) {
+            return client.clone();
+        }
+        // Asking `gh` takes a moment, so the lock is not held meanwhile.
+        let client = bcode_forge::GitHub::new(repo_path).enterprise_host_known_to_gh(&self.0.host);
+        if !client.serves(&self.0) {
+            return client;
+        }
+        clients().entry(key).or_insert(client).clone()
     }
 
     /// The local remote that points at this repository (`origin` preferred), or its HTTPS URL.

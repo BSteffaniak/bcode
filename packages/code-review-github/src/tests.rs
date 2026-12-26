@@ -803,7 +803,14 @@ fn fetched_pull_requests_of_two_repositories_keep_their_own_references() {
 /// Run the calling test, `name` (its path in the crate), again in a process that finds the stand-in for `gh` and no
 /// token: every request goes to the stand-in, none to GitHub. Returns whether this is that
 /// process.
+///
+/// `gh` knows the Enterprise host `ghe.example.com` there.
 pub fn with_stand_in_gh(name: &str) -> bool {
+    with_stand_in_gh_and(name, &[("GH_HOST", "ghe.example.com")])
+}
+
+/// [`with_stand_in_gh`] with these environment variables.
+fn with_stand_in_gh_and(name: &str, variables: &[(&str, &str)]) -> bool {
     const MARK: &str = "BCODE_TEST_STAND_IN_GH";
     if std::env::var_os(MARK).is_some() {
         return true;
@@ -816,6 +823,10 @@ pub fn with_stand_in_gh(name: &str) -> bool {
         .env("PATH", format!("{bin}:{path}"))
         .env_remove("GITHUB_TOKEN")
         .env_remove("GH_TOKEN")
+        .env_remove("GH_ENTERPRISE_TOKEN")
+        .env_remove("GITHUB_ENTERPRISE_TOKEN")
+        .env_remove("GH_HOST")
+        .envs(variables.iter().copied())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -913,6 +924,62 @@ fn an_address_is_looked_up_in_its_own_repository() {
     assert_eq!(
         asked(None, enterprise).expect("a known host"),
         ("ghe.example.com/octo/hello".to_owned(), None)
+    );
+}
+
+/// The host of a git remote is asked, and sent a token, only when the user made it known to `gh`.
+/// A local proxy stands for the network: it sees each host a connection is opened to.
+#[test]
+fn the_host_of_a_remote_gets_no_request_unless_the_user_configured_it() {
+    const NAME: &str = "tests::the_host_of_a_remote_gets_no_request_unless_the_user_configured_it";
+    const HOST: &str = "git.example.com";
+    if std::env::var("GH_ENTERPRISE_TOKEN").is_ok_and(|token| token == "marker-token") {
+        let (_dir, _upstream, clone) = upstream_and_clone();
+        let url = format!("https://{HOST}/octo/hello.git");
+        run(&clone, &["remote", "set-url", "origin", &url]);
+        let repository = Repository::resolve(&clone, None).unwrap();
+        let error: ReviewSourceError = repository
+            .github(&clone)
+            .open_pull_requests(&repository.0)
+            .unwrap_err()
+            .into();
+        let known = std::env::var("GH_HOST").is_ok();
+        assert_eq!(
+            error.code() == REVIEW_SOURCE_ERROR_UNSUPPORTED_REPOSITORY,
+            !known,
+            "{error}"
+        );
+        assert_eq!(clone.join("calls").exists(), known);
+        return;
+    }
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    let (heard, connections) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in proxy.incoming() {
+            let mut line = String::new();
+            let mut stream = std::io::BufReader::new(stream.unwrap());
+            std::io::BufRead::read_line(&mut stream, &mut line).unwrap();
+            heard.send(line).unwrap();
+        }
+    });
+    let with = |more: &[(&str, &str)]| {
+        let mut variables = vec![
+            ("GH_ENTERPRISE_TOKEN", "marker-token"),
+            ("HTTPS_PROXY", address.as_str()),
+            ("https_proxy", address.as_str()),
+            ("NO_PROXY", ""),
+            ("no_proxy", ""),
+        ];
+        variables.extend_from_slice(more);
+        assert!(!with_stand_in_gh_and(NAME, &variables));
+        connections.try_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(with(&[]), Vec::<String>::new());
+    let asked = with(&[("GH_HOST", HOST)]);
+    assert!(
+        asked.iter().any(|line| line.contains(HOST)),
+        "the proxy sees a request to a known host: {asked:?}"
     );
 }
 

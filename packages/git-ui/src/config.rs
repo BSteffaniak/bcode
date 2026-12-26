@@ -12,7 +12,7 @@
 //!
 //! Files are discovered and composed by `bcode_config_layers`, the same policy bcode uses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -399,9 +399,94 @@ pub struct PullRequestsConfig {
     pub remote: String,
     /// GitHub Enterprise hosts to treat as GitHub.
     pub enterprise_hosts: Vec<String>,
-    /// Environment variable to read a token from before those `gh` reads for the host
-    /// (`GITHUB_TOKEN` and `GH_TOKEN` only for github.com).
-    pub token_env: Option<String>,
+    /// Which environment variables hold tokens, read before the standard ones. See
+    /// [`Self::token_variables`].
+    pub token_env: Option<TokenEnv>,
+}
+
+/// The `token_env` setting: a token belongs to one host.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(
+    untagged,
+    expecting = "expected a variable's name, or a table from host to variable with quoted hosts, such as { \"ghe.example.com\" = \"GHE_TOKEN\" }"
+)]
+pub enum TokenEnv {
+    /// The variable of github.com, when there are no Enterprise hosts.
+    Only(String),
+    /// The variable of each host.
+    ByHost(BTreeMap<String, String>),
+}
+
+impl PullRequestsConfig {
+    /// The variable that holds each host's token, by host.
+    ///
+    /// # Errors
+    /// When `token_env` is one variable and there are Enterprise hosts, so that it does not say
+    /// whose token it holds. The message shows the table that does.
+    pub fn token_variables(&self) -> Result<BTreeMap<String, String>, String> {
+        let variable = match &self.token_env {
+            None => return Ok(BTreeMap::new()),
+            Some(TokenEnv::ByHost(variables)) => {
+                return Ok(variables
+                    .iter()
+                    .map(|(host, variable)| (normal_host(host), variable.clone()))
+                    .collect());
+            }
+            Some(TokenEnv::Only(variable)) => variable,
+        };
+        let enterprise = self.normal_enterprise_hosts();
+        if enterprise.is_empty() {
+            return Ok(BTreeMap::from([(GITHUB_HOST.to_owned(), variable.clone())]));
+        }
+        // Placeholders, so that a copy sends no token to a host the user did not choose.
+        let table: Vec<String> = std::iter::once(GITHUB_HOST)
+            .chain(enterprise.iter().map(String::as_str))
+            .enumerate()
+            .map(|(index, host)| format!("\"{host}\" = \"VARIABLE_{}\"", index + 1))
+            .collect();
+        // Without the value: somebody may have written the token itself there.
+        Err(format!(
+            "pull_requests.token_env as one name is not used, since with enterprise_hosts it \
+             does not say which host the token is for; name the variable of each host that has \
+             one: token_env = {{ {} }}",
+            table.join(", ")
+        ))
+    }
+
+    /// Drop a `token_env` that does not say whose token it holds. Returns what is wrong with the
+    /// setting, which can also name hosts that are neither github.com nor in `enterprise_hosts`.
+    fn check_token_env(&mut self) -> Vec<String> {
+        let variables = match self.token_variables() {
+            Ok(variables) => variables,
+            Err(refused) => {
+                self.token_env = None;
+                return vec![refused];
+            }
+        };
+        let enterprise = self.normal_enterprise_hosts();
+        variables
+            .keys()
+            .filter(|host| *host != GITHUB_HOST && !enterprise.contains(*host))
+            .map(|host| {
+                format!(
+                    "pull_requests.token_env: the variable of \"{host}\" is not used, since \
+                     enterprise_hosts does not list that host"
+                )
+            })
+            .collect()
+    }
+
+    fn normal_enterprise_hosts(&self) -> BTreeSet<String> {
+        self.enterprise_hosts
+            .iter()
+            .map(|host| normal_host(host))
+            .filter(|host| host != GITHUB_HOST)
+            .collect()
+    }
+}
+
+fn normal_host(host: &str) -> String {
+    host.trim().to_ascii_lowercase()
 }
 
 impl Default for PullRequestsConfig {
@@ -715,6 +800,9 @@ pub struct ThemeSettings {
 /// Name of the git UI's own appearance choice in user state (`[apps.git.theme]`).
 pub const APPEARANCE_APP: &str = "git";
 
+/// The host a `token_env` without Enterprise hosts belongs to.
+const GITHUB_HOST: &str = "github.com";
+
 /// Where the git UI settings live inside `bcode.toml`; the dedicated files use the same schema
 /// at their root.
 pub const BCODE_SECTION: [&str; 4] = ["plugins", "config", "bcode.git", "ui"];
@@ -1007,6 +1095,8 @@ pub fn load_in(
             )
     };
     apply(&bcode_table, &ui, &locate, &mut loaded);
+    let problems = loaded.ui.pull_requests.check_token_env();
+    loaded.diagnostics.extend(problems);
     if loaded.ui.theme.name.is_some() {
         loaded.theme_pinned_by = Some(locate(&["theme".to_owned(), "name".to_owned()]));
     }
@@ -1740,6 +1830,78 @@ mod tests {
             loaded
                 .git_files
                 .contains(&root.join(".git").join("bcode-git.toml"))
+        );
+    }
+
+    /// The token settings of `loaded`: Enterprise hosts, and each host's variable.
+    fn tokens(loaded: &LoadedConfig) -> (Vec<String>, Vec<(String, String)>) {
+        let settings = &loaded.ui.pull_requests;
+        let variables = settings.token_variables().unwrap().into_iter().collect();
+        (settings.enterprise_hosts.clone(), variables)
+    }
+
+    #[test]
+    fn a_token_variable_belongs_to_named_hosts() {
+        let with = |settings: &str| {
+            let dir = repository();
+            let options = ConfigOptions {
+                file: None,
+                toml: Some(format!("[pull_requests]\n{settings}\n")),
+            };
+            load_with(dir.path(), &options)
+        };
+        let variables = |settings: &str| tokens(&with(settings)).1;
+        let pair = |host: &str, variable: &str| (host.to_owned(), variable.to_owned());
+        assert_eq!(variables("token_env = \"T\""), [pair("github.com", "T")]);
+        assert_eq!(
+            variables("token_env = \"T\"\nenterprise_hosts = [\"GitHub.com\"]"),
+            [pair("github.com", "T")]
+        );
+        assert_eq!(
+            variables(
+                "token_env = { \"A.test\" = \"A\", \"github.com\" = \"G\" }\n\
+                 enterprise_hosts = [\"a.test\", \"b.test\"]"
+            ),
+            [pair("a.test", "A"), pair("github.com", "G")]
+        );
+
+        // With any Enterprise host, one name does not say whose token it holds.
+        for (hosts, table) in [
+            (
+                "enterprise_hosts = [\"GHE.test\", \"ghe.test\"]",
+                "token_env = { \"github.com\" = \"VARIABLE_1\", \"ghe.test\" = \"VARIABLE_2\" }",
+            ),
+            (
+                "enterprise_hosts = [\"b.test\", \"a.test\"]",
+                "token_env = { \"github.com\" = \"VARIABLE_1\", \"a.test\" = \"VARIABLE_2\", \
+                 \"b.test\" = \"VARIABLE_3\" }",
+            ),
+        ] {
+            let refused = with(&format!("token_env = \"T\"\n{hosts}"));
+            assert_eq!(refused.ui.pull_requests.token_env, None);
+            let [message] = refused.diagnostics.as_slice() else {
+                panic!("{:?}", refused.diagnostics)
+            };
+            assert!(message.contains(table), "{message}");
+            // The table it shows is accepted.
+            let accepted = with(&format!("{table}\n{hosts}"));
+            assert_eq!(accepted.diagnostics, [""; 0]);
+        }
+        // A host that is not asked is reported.
+        let misspelled = with(
+            "token_env = { \"geh.test\" = \"T\", \"GitHub.com\" = \"G\" }\n\
+             enterprise_hosts = [\"ghe.test\"]",
+        );
+        let [message] = misspelled.diagnostics.as_slice() else {
+            panic!("{:?}", misspelled.diagnostics)
+        };
+        assert!(message.contains("\"geh.test\" is not used"), "{message}");
+        // Hosts without quotes are nested tables.
+        let unquoted = with("token_env = { a.test = \"T\" }");
+        assert!(
+            unquoted.diagnostics[0].contains("quoted hosts"),
+            "{:?}",
+            unquoted.diagnostics
         );
     }
 

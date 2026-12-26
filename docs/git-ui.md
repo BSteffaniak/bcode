@@ -393,7 +393,9 @@ transport = "auto"              # "auto" (HTTPS API, then gh) | "http" | "cli" (
 refresh_seconds = 120
 remote = "origin"               # whose host and repository are asked about
 enterprise_hosts = []           # GitHub Enterprise hosts to treat as GitHub
-# token_env = "MY_GITHUB_TOKEN" # read before GITHUB_TOKEN and GH_TOKEN
+# token_env = "MY_TOKEN"        # variable with the token of github.com, read before the standard
+                                # ones; with enterprise_hosts, name the variable of each host:
+# token_env = { "github.com" = "MY_TOKEN", "ghe.example.com" = "GHE_TOKEN" }
 
 [branches]
 dim_merged = true               # dim branches already merged into the base branch
@@ -556,16 +558,30 @@ colors = [
 Pull requests load in the background at startup, after fetch, pull and push, and every
 `refresh_seconds`; they are cached per repository (in `$XDG_CACHE_HOME/bcode-git/pull-requests`),
 so the next launch shows them at once. With `transport = "auto"`, the client asks GitHub's GraphQL
-API over HTTPS with a token from `token_env`, `GITHUB_TOKEN`, `GH_TOKEN` (for Enterprise hosts,
-`GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN`) or `gh auth token`, and falls back to
-`gh api graphql`, which uses `gh`'s own login and network settings. The standalone `bcode-git`
-binary has no HTTP client (it stays lightweight), so it always uses `gh`, which reads the same
-token variables. The status overview says which answered, or why pull requests are unavailable;
-nothing pops up.
+API over HTTPS with a token from `token_env`, the standard variables below or `gh auth token`, and
+falls back to `gh api graphql`, which uses `gh`'s own login and network settings. The standalone
+`bcode-git` binary has no HTTP client (it stays lightweight), so it always uses `gh`, which reads the
+standard variables but not `token_env`. The status overview says which answered, or why pull
+requests are unavailable; nothing pops up.
+
+A token goes only to the host it belongs to:
+
+| Token | Host |
+|---|---|
+| `token_env = "NAME"` | github.com. With any host in `enterprise_hosts` it is refused, since it does not say which host it is for; the message shows the table to write. |
+| `token_env = { "host" = "NAME", … }` | Each host its own variable. Quote the hosts. A host that is neither github.com nor in `enterprise_hosts` is reported. |
+| `GITHUB_TOKEN`, `GH_TOKEN` | github.com. When `GH_HOST` names a host under `ghe.com`, that host instead. |
+| `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` | The Enterprise host that `GH_HOST` names. When it names none, the one host of `enterprise_hosts`; with several, none. |
+| `gh auth login --hostname HOST` | That host, when no variable above belongs to it or is set. |
+
+When a variable is set but belongs to another host, and no other token is found or works, the
+message names the variable and the `GH_HOST` that would change it.
 
 What is sent: the repository's owner and name, with your token, to the remote's GitHub host
 (`api.github.com` for github.com, `https://<host>/api/graphql` for an Enterprise host), one
-request per refresh. Nothing is sent for other hosts, or with `enabled = false`.
+request per refresh. Nothing is sent for other hosts, or with `enabled = false`. These
+settings are the git UI's own; code reviews have
+[their own rule](code-review-app.md#github-enterprise).
 
 ### Commit message prefill
 

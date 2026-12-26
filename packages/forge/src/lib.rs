@@ -1,20 +1,21 @@
 //! Code forge access for bcode: GitHub pull requests.
 //!
 //! [`GitHub`] implements [`PullRequestSource`]. With the `http` feature it asks GitHub's
-//! GraphQL API over HTTPS with a token (see [`resolve_token`]), and falls back to
+//! GraphQL API over HTTPS with a token (see [`GitHub::token`]), and falls back to
 //! `gh api graphql`, which uses `gh`'s own login and network settings; [`Transport`] pins
 //! either. Without the feature
 //! (for lightweight binaries) only `gh` is used. GitHub Enterprise hosts are served when
-//! configured; their API lives at `https://<host>/api/graphql`.
+//! configured; their API lives at `https://<host>/api/graphql`. Every other host is refused before
+//! a token is looked up, so what a git remote names never decides where a token goes.
 
 #![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-use std::collections::BTreeMap;
 #[cfg(feature = "http")]
 use std::collections::btree_map::Entry;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::process::Command;
 #[cfg(feature = "http")]
 use std::sync::{Arc, Mutex, PoisonError};
@@ -474,49 +475,100 @@ impl std::fmt::Debug for Token {
     }
 }
 
-/// Find a GitHub token for `host`.
-///
-/// Looks at `token_env` when given, then the variables `gh` reads (`GITHUB_TOKEN` and
-/// `GH_TOKEN` for github.com; `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` for other
-/// hosts), then runs `gh auth token --hostname <host>` in `cwd`.
-///
-/// # Errors
-/// * [`ForgeError::Unauthenticated`] when none of these yields a token.
-pub fn resolve_token(host: &str, token_env: Option<&str>, cwd: &Path) -> Result<Token, ForgeError> {
-    resolve_token_with(
-        host,
-        token_env,
-        |name| std::env::var(name).ok(),
-        || gh_token(Path::new(GH), host, cwd),
-    )
-}
+/// The variables `gh` reads tokens for github.com from.
+const PUBLIC_VARIABLES: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
+/// The variables `gh` reads tokens for GitHub Enterprise hosts from.
+const ENTERPRISE_VARIABLES: [&str; 2] = ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+/// Both, for an Enterprise host under `ghe.com`, for which `gh` reads the public ones.
+const ALL_VARIABLES: [&str; 4] = [
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
 
-/// The token `program` (`gh`) is signed in to `host` with.
-fn gh_token(program: &Path, host: &str, cwd: &Path) -> Option<String> {
-    run_gh(program, &["auth", "token", "--hostname", host], cwd)
-        .ok()
-        .filter(|output| output.success)
-        .map(|output| output.stdout)
-}
-
-fn resolve_token_with(
+/// The variables whose token belongs to `host`. The variables do not say which host they are for,
+/// so an Enterprise host has them only when it is the one that `gh_host` (`GH_HOST`) names, or,
+/// when that names none, the only one the user `configured`.
+fn variables_of(
     host: &str,
-    token_env: Option<&str>,
+    gh_host: Option<&str>,
+    configured: &BTreeSet<String>,
+) -> &'static [&'static str] {
+    let on_ghe_com = |host: &str| host.ends_with(".ghe.com");
+    if host == GITHUB_HOST {
+        return if gh_host.is_some_and(on_ghe_com) {
+            &[]
+        } else {
+            &PUBLIC_VARIABLES
+        };
+    }
+    match gh_host.filter(|named| *named != GITHUB_HOST) {
+        Some(named) if named != host => &[],
+        Some(_) if on_ghe_com(host) => &ALL_VARIABLES,
+        Some(_) => &ENTERPRISE_VARIABLES,
+        None if configured.len() == 1 && configured.contains(host) => &ENTERPRISE_VARIABLES,
+        None => &[],
+    }
+}
+
+/// Which of the variables that `gh` reads for `host` have a token (`is_set`) but belong to another
+/// host ([`variables_of`]), and what to do about it.
+fn left_out(
+    host: &str,
+    gh_host: Option<&str>,
+    configured: &BTreeSet<String>,
+    is_set: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let read: &[&str] = if host == GITHUB_HOST {
+        &PUBLIC_VARIABLES
+    } else if host.ends_with(".ghe.com") {
+        &ALL_VARIABLES
+    } else {
+        &ENTERPRISE_VARIABLES
+    };
+    let own = variables_of(host, gh_host, configured);
+    let names: Vec<&str> = read
+        .iter()
+        .copied()
+        .filter(|name| !own.contains(name) && is_set(name))
+        .collect();
+    let one = names.len() == 1;
+    match (names.join(" and "), gh_host) {
+        (names, _) if names.is_empty() => None,
+        (names, Some(other)) if host == GITHUB_HOST => {
+            let belong = if one { "belongs" } else { "belong" };
+            Some(format!("{names} {belong} to {other}, which GH_HOST names"))
+        }
+        (names, _) => {
+            let (were, they_are) = if one {
+                ("was", "it is")
+            } else {
+                ("were", "they are")
+            };
+            Some(format!(
+                "{names} {were} not used for {host}: set GH_HOST={host} if {they_are} for it"
+            ))
+        }
+    }
+}
+
+/// The first token in `variables`, else the one `gh_token` answers.
+fn resolve_token_with<'a>(
+    host: &str,
+    variables: impl Iterator<Item = &'a str>,
     env: impl Fn(&str) -> Option<String>,
     gh_token: impl FnOnce() -> Option<String>,
 ) -> Result<Token, ForgeError> {
-    let variables: &[&str] = if host == GITHUB_HOST {
-        &["GITHUB_TOKEN", "GH_TOKEN"]
-    } else {
-        &["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
-    };
-    for name in token_env.into_iter().chain(variables.iter().copied()) {
+    let mut looked_at = Vec::new();
+    for name in variables {
         if let Some(value) = env(name).filter(|value| !value.trim().is_empty()) {
             return Ok(Token {
                 value: value.trim().to_owned(),
                 source: name.to_owned(),
             });
         }
+        looked_at.push(name);
     }
     gh_token()
         .filter(|value| !value.trim().is_empty())
@@ -525,9 +577,13 @@ fn resolve_token_with(
             source: "gh auth token".into(),
         })
         .ok_or_else(|| {
+            let set = if looked_at.is_empty() {
+                String::new()
+            } else {
+                format!("set {} or ", looked_at.join(" or "))
+            };
             ForgeError::Unauthenticated(format!(
-                "no GitHub token for {host} (set {} or run `gh auth login`)",
-                variables.join(" or ")
+                "no GitHub token for {host} ({set}run `gh auth login --hostname {host}`)"
             ))
         })
 }
@@ -544,7 +600,12 @@ fn resolve_token_with(
 pub struct GitHub {
     transport: Transport,
     hosts: Vec<String>,
-    token_env: Option<String>,
+    /// The Enterprise hosts of `hosts` that the user configured, rather than `gh` knows.
+    configured: BTreeSet<String>,
+    /// The host that `GH_HOST` names.
+    gh_host: Option<String>,
+    /// The variable that holds a host's token, by host.
+    token_variables: BTreeMap<String, String>,
     cwd: PathBuf,
     /// The `gh` to run; tests put another program here.
     gh: PathBuf,
@@ -676,7 +737,12 @@ impl GitHub {
         Self {
             transport: Transport::Auto,
             hosts: vec![GITHUB_HOST.to_owned()],
-            token_env: None,
+            configured: BTreeSet::new(),
+            gh_host: std::env::var("GH_HOST")
+                .ok()
+                .map(|host| host.trim().to_ascii_lowercase())
+                .filter(|host| !host.is_empty()),
+            token_variables: BTreeMap::new(),
             cwd: cwd.into(),
             gh: GH.into(),
             #[cfg(all(test, feature = "http"))]
@@ -693,25 +759,139 @@ impl GitHub {
         self
     }
 
-    /// Also serve these GitHub Enterprise hosts.
+    /// Also serve `host` when the user made it known to GitHub's command-line client: `GH_HOST`
+    /// names it, or `gh` is signed in to it. For a host that comes from elsewhere, such as a git
+    /// remote; [`PullRequestSource::serves`] tells the outcome.
+    #[must_use]
+    pub fn enterprise_host_known_to_gh(mut self, host: &str) -> Self {
+        if !self.hosts.iter().any(|served| served == host)
+            && (self.gh_host.as_deref() == Some(host) || self.gh_is_signed_in_to(host))
+        {
+            self.hosts.push(host.to_owned());
+        }
+        self
+    }
+
+    /// Whether `gh` has a login for `host`. A token in the environment does not count, since `gh`
+    /// answers with it for any host.
+    fn gh_is_signed_in_to(&self, host: &str) -> bool {
+        let mut command = self.gh_command(host, &["auth", "token", "--hostname", host]);
+        for name in ALL_VARIABLES {
+            command.env_remove(name);
+        }
+        command
+            .output()
+            .is_ok_and(|output| output.status.success() && !output.stdout.trim_ascii().is_empty())
+    }
+
+    /// Also serve these GitHub Enterprise hosts, which get the user's token: name only hosts the
+    /// user configured.
     #[must_use]
     pub fn enterprise_hosts(mut self, hosts: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.hosts.extend(
-            hosts
+        for host in hosts {
+            let host = host.into().trim().to_ascii_lowercase();
+            if host != GITHUB_HOST && self.configured.insert(host.clone()) {
+                self.hosts.push(host);
+            }
+        }
+        self
+    }
+
+    /// Read the token of each of these hosts from its variable, before the standard ones. The
+    /// token goes to no other host. Only HTTPS requests use it; `gh` is not told of it.
+    #[must_use]
+    pub fn token_variables(
+        mut self,
+        variables: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        self.token_variables.extend(
+            variables
                 .into_iter()
-                .map(|host| host.into().to_ascii_lowercase()),
+                .map(|(host, variable)| (host.into().trim().to_ascii_lowercase(), variable.into())),
         );
         self
     }
 
-    /// Read the token from this variable before the standard ones.
+    /// Find the token for `host`: in the host's own variable ([`Self::token_variables`]), then in
+    /// the variables `gh` reads, then in `gh`'s login.
     ///
-    /// The token is sent to every served host, so an Enterprise host's token also goes to
-    /// github.com when that is queried. Only HTTPS requests use it; `gh` is not told of it.
-    #[must_use]
-    pub fn token_env(mut self, name: impl Into<String>) -> Self {
-        self.token_env = Some(name.into());
-        self
+    /// `GITHUB_TOKEN` and `GH_TOKEN` are for github.com. `GH_ENTERPRISE_TOKEN` and
+    /// `GITHUB_ENTERPRISE_TOKEN` are for the Enterprise host that `GH_HOST` names; when it names
+    /// none, for the only host of [`Self::enterprise_hosts`]. Any other host has its login only.
+    /// When `GH_HOST` names a host under `ghe.com`, all four are for that host, as in `gh`.
+    ///
+    /// # Errors
+    /// * [`ForgeError::UnsupportedHost`] for a host this client does not serve.
+    /// * [`ForgeError::Unauthenticated`] when none of these yields a token.
+    pub fn token(&self, host: &str) -> Result<Token, ForgeError> {
+        if !self.hosts.iter().any(|served| served == host) {
+            return Err(ForgeError::UnsupportedHost(host.to_owned()));
+        }
+        let own = self.token_variables.get(host).map(String::as_str);
+        resolve_token_with(
+            host,
+            own.into_iter()
+                .chain(self.variables_of(host).iter().copied()),
+            |name| std::env::var(name).ok(),
+            || {
+                run_gh(self.gh_command(host, &["auth", "token", "--hostname", host]))
+                    .ok()
+                    .filter(|output| output.success)
+                    .map(|output| output.stdout)
+            },
+        )
+        .map_err(|error| self.explained(host, error))
+    }
+
+    /// `error`, preceded by the variables that were left out for `host`, when it is about a missing
+    /// or rejected token.
+    fn explained(&self, host: &str, error: ForgeError) -> ForgeError {
+        match (&error, self.left_out(host)) {
+            (ForgeError::Unauthenticated(message), Some(left_out)) => {
+                ForgeError::Unauthenticated(format!("{left_out}; {message}"))
+            }
+            _ => error,
+        }
+    }
+
+    fn left_out(&self, host: &str) -> Option<String> {
+        left_out(host, self.gh_host.as_deref(), &self.configured, |name| {
+            std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
+        })
+    }
+
+    /// Why HTTPS failed for `host`, and that `gh` did too. What both say about variables that were
+    /// left out is said once.
+    fn both_failed(&self, host: &str, http: ForgeError, cli: &ForgeError) -> ForgeError {
+        let (first, mut second) = (http.to_string(), cli.to_string());
+        if let Some(left_out) = self.left_out(host)
+            && first.starts_with(&left_out)
+            && let Some(rest) = second.strip_prefix(&format!("{left_out}; "))
+        {
+            second = rest.to_owned();
+        }
+        http.with_message(format!("{first}; gh: {second}"))
+    }
+
+    fn variables_of(&self, host: &str) -> &'static [&'static str] {
+        variables_of(host, self.gh_host.as_deref(), &self.configured)
+    }
+
+    /// `gh` for a request to `host`, without the token variables that belong to other hosts: `gh`
+    /// would prefer them to its login for `host`.
+    fn gh_command(&self, host: &str, args: &[&str]) -> Command {
+        let mut command = Command::new(&self.gh);
+        command
+            .args(args)
+            .current_dir(&self.cwd)
+            .env("GH_PROMPT_DISABLED", "1");
+        let own = self.variables_of(host);
+        for name in ALL_VARIABLES {
+            if !own.contains(&name) {
+                command.env_remove(name);
+            }
+        }
+        command
     }
 
     /// The 100 most recently updated open pull requests of `repository`. Unlike
@@ -908,7 +1088,7 @@ impl GitHub {
                 Ok(value) => Ok((value, Transport::Http)),
                 Err(http) => match self.cli(repository, query, &all) {
                     Ok(value) => Ok((value, Transport::Cli)),
-                    Err(cli) => Err(both_failed(http.error, &cli.error)),
+                    Err(cli) => Err(self.both_failed(&repository.host, http.error, &cli.error)),
                 },
             },
         }
@@ -962,14 +1142,10 @@ impl GitHub {
             match sessions.entry(host.to_owned()) {
                 Entry::Occupied(entry) => Arc::clone(entry.get()),
                 Entry::Vacant(entry) => {
-                    let session = resolve_token_with(
-                        host,
-                        self.token_env.as_deref(),
-                        |name| std::env::var(name).ok(),
-                        || gh_token(&self.gh, host, &self.cwd),
-                    )
-                    .and_then(HttpSession::new)
-                    .map_err(|error| SendFailure::new(Delivery::NotSent, error))?;
+                    let session = self
+                        .token(host)
+                        .and_then(HttpSession::new)
+                        .map_err(|error| SendFailure::new(Delivery::NotSent, error))?;
                     Arc::clone(entry.insert(Arc::new(session)))
                 }
             }
@@ -989,7 +1165,9 @@ impl GitHub {
                 sessions.remove(host);
             }
         }
-        result
+        result.map_err(|failure| {
+            SendFailure::new(failure.delivery, self.explained(host, failure.error))
+        })
     }
 
     #[cfg(not(feature = "http"))]
@@ -1002,11 +1180,13 @@ impl GitHub {
     /// standard input (so variables can be any JSON).
     fn cli_body(&self, host: &str, body: &Value) -> Result<Value, SendFailure> {
         gh_answer(run_gh_with_input(
-            &self.gh,
-            &["api", "graphql", "--hostname", host, "--input", "-"],
-            &self.cwd,
+            self.gh_command(
+                host,
+                &["api", "graphql", "--hostname", host, "--input", "-"],
+            ),
             &body.to_string(),
         )?)
+        .map_err(|failure| SendFailure::new(failure.delivery, self.explained(host, failure.error)))
     }
 
     /// Run any GraphQL request (a query or a mutation) on `host` with JSON `variables`, through
@@ -1043,7 +1223,10 @@ impl GitHub {
             Transport::Auto => match self.http_body(host, &body) {
                 Err(http) if http.may_go_through_gh(mutation) => {
                     self.cli_body(host, &body).map_err(|cli| {
-                        SendFailure::new(cli.delivery, both_failed(http.error, &cli.error))
+                        SendFailure::new(
+                            cli.delivery,
+                            self.both_failed(host, http.error, &cli.error),
+                        )
                     })
                 }
                 answer => answer,
@@ -1123,7 +1306,10 @@ impl GitHub {
             }
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        gh_answer(run_gh(&self.gh, &args, &self.cwd)?)
+        gh_answer(run_gh(self.gh_command(&repository.host, &args))?).map_err(|failure| {
+            let error = self.explained(&repository.host, failure.error);
+            SendFailure::new(failure.delivery, error)
+        })
     }
 }
 
@@ -1134,12 +1320,6 @@ fn no_http() -> SendFailure {
         Delivery::NotSent,
         ForgeError::Failed("the HTTPS transport is not built into this binary (use `gh`)".into()),
     )
-}
-
-/// Why the preferred way failed, and that the fallback did too.
-fn both_failed(http: ForgeError, cli: &ForgeError) -> ForgeError {
-    let message = format!("{http}; gh: {cli}");
-    http.with_message(message)
 }
 
 impl PullRequestSource for GitHub {
@@ -1164,23 +1344,16 @@ struct GhOutput {
     stderr: String,
 }
 
-/// Run `program` (`gh`) in `cwd`.
-fn run_gh(program: &Path, args: &[&str], cwd: &Path) -> Result<GhOutput, SendFailure> {
-    let output = gh_command(program, args, cwd)
-        .output()
-        .map_err(|error| gh_missing(&error))?;
+/// Run `command` ([`GitHub::gh_command`]).
+fn run_gh(mut command: Command) -> Result<GhOutput, SendFailure> {
+    let output = command.output().map_err(|error| gh_missing(&error))?;
     Ok(output.into())
 }
 
-/// Run `program` (`gh`) in `cwd` with `input` on its standard input.
-fn run_gh_with_input(
-    program: &Path,
-    args: &[&str],
-    cwd: &Path,
-    input: &str,
-) -> Result<GhOutput, SendFailure> {
+/// Run `command` ([`GitHub::gh_command`]) with `input` on its standard input.
+fn run_gh_with_input(mut command: Command, input: &str) -> Result<GhOutput, SendFailure> {
     use std::io::Write as _;
-    let mut child = gh_command(program, args, cwd)
+    let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1203,15 +1376,6 @@ fn run_gh_with_input(
         }
         _ => Ok(output),
     }
-}
-
-fn gh_command(program: &Path, args: &[&str], cwd: &Path) -> Command {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("GH_PROMPT_DISABLED", "1");
-    command
 }
 
 fn gh_missing(error: &std::io::Error) -> SendFailure {
@@ -1866,38 +2030,96 @@ mod tests {
                     .map(|(_, value)| (*value).to_owned())
             }
         };
-        let token = resolve_token_with(
-            GITHUB_HOST,
-            Some("MY_TOKEN"),
-            env(&[("MY_TOKEN", "mine"), ("GITHUB_TOKEN", "standard")]),
-            || panic!("gh is not asked when a variable is set"),
+        let resolve = |first: &[&'static str], values, stored: Option<&str>| {
+            let variables = first.iter().chain(&PUBLIC_VARIABLES).copied();
+            resolve_token_with(GITHUB_HOST, variables, env(values), || {
+                stored.map(str::to_owned)
+            })
+        };
+        let token = resolve(
+            &["MY_TOKEN"],
+            &[("MY_TOKEN", "mine"), ("GITHUB_TOKEN", "standard")],
+            Some("not asked"),
         )
         .unwrap();
         assert_eq!((token.value(), token.source.as_str()), ("mine", "MY_TOKEN"));
-        let token =
-            resolve_token_with(GITHUB_HOST, None, env(&[("GH_TOKEN", " gh ")]), || None).unwrap();
+        let token = resolve(&[], &[("GH_TOKEN", " gh ")], None).unwrap();
         assert_eq!((token.value(), token.source.as_str()), ("gh", "GH_TOKEN"));
-        // Enterprise hosts read the enterprise variables, not github.com's.
-        let token = resolve_token_with(
-            "ghe.example.com",
-            None,
-            env(&[("GITHUB_TOKEN", "public"), ("GH_ENTERPRISE_TOKEN", "corp")]),
-            || None,
-        )
-        .unwrap();
-        assert_eq!(token.value(), "corp");
-        let token = resolve_token_with(GITHUB_HOST, None, env(&[("GITHUB_TOKEN", "  ")]), || {
-            Some("from-gh\n".into())
-        })
-        .unwrap();
+        let token = resolve(&[], &[("GITHUB_TOKEN", "  ")], Some("from-gh\n")).unwrap();
         assert_eq!(
             (token.value(), token.source.as_str()),
             ("from-gh", "gh auth token")
         );
-        let missing = resolve_token_with(GITHUB_HOST, None, env(&[]), || None).unwrap_err();
+        let missing = resolve(&[], &[], None).unwrap_err();
         assert!(matches!(missing, ForgeError::Unauthenticated(_)));
         // The secret never shows in debug output.
         assert!(!format!("{token:?}").contains("from-gh"));
+    }
+
+    #[test]
+    fn a_standard_variable_belongs_to_one_host() {
+        const A: &str = "ghe.a.test";
+        const B: &str = "ghe.b.test";
+        const TENANT: &str = "team.ghe.com";
+        let of = |host, gh_host, configured: &[&str]| {
+            let configured = configured.iter().map(|host| (*host).to_owned()).collect();
+            variables_of(host, gh_host, &configured)
+        };
+        let none: &[&str] = &[];
+        // The host GH_HOST names has them, whatever else is configured.
+        assert_eq!(of(A, Some(A), &[]), ENTERPRISE_VARIABLES);
+        assert_eq!(of(A, Some(A), &[A, B]), ENTERPRISE_VARIABLES);
+        assert_eq!(of(B, Some(A), &[B]), none);
+        // Without a named one, the only configured host does.
+        for gh_host in [None, Some(GITHUB_HOST)] {
+            assert_eq!(of(A, gh_host, &[A]), ENTERPRISE_VARIABLES);
+            assert_eq!(of(A, gh_host, &[A, B]), none);
+            assert_eq!(of(A, gh_host, &[B]), none);
+            assert_eq!(of(A, gh_host, &[]), none);
+        }
+        assert_eq!(of(GITHUB_HOST, None, &[A]), PUBLIC_VARIABLES);
+        assert_eq!(of(GITHUB_HOST, Some(A), &[A]), PUBLIC_VARIABLES);
+        // `gh` reads the public variables for a host under ghe.com.
+        assert_eq!(of(TENANT, Some(TENANT), &[]), ALL_VARIABLES);
+        assert_eq!(of(TENANT, None, &[TENANT]), ENTERPRISE_VARIABLES);
+        assert_eq!(of(GITHUB_HOST, Some(TENANT), &[]), none);
+    }
+
+    #[test]
+    fn a_token_that_is_left_out_is_explained() {
+        const TENANT: &str = "team.ghe.com";
+        let of = |host, gh_host, configured: &[&str], set: &[&str]| {
+            let configured = configured.iter().map(|host| (*host).to_owned()).collect();
+            left_out(host, gh_host, &configured, |name| set.contains(&name))
+        };
+        let both = ["ghe.a.test", "ghe.b.test"];
+        assert_eq!(
+            of(both[0], None, &both, &ALL_VARIABLES[..3]).as_deref(),
+            Some(
+                "GH_ENTERPRISE_TOKEN was not used for ghe.a.test: \
+                 set GH_HOST=ghe.a.test if it is for it"
+            )
+        );
+        assert_eq!(
+            of(TENANT, None, &[TENANT], &ALL_VARIABLES).as_deref(),
+            Some(
+                "GITHUB_TOKEN and GH_TOKEN were not used for team.ghe.com: \
+                 set GH_HOST=team.ghe.com if they are for it"
+            )
+        );
+        assert_eq!(
+            of(GITHUB_HOST, Some(TENANT), &[], &ALL_VARIABLES).as_deref(),
+            Some("GITHUB_TOKEN and GH_TOKEN belong to team.ghe.com, which GH_HOST names")
+        );
+        // Nothing to say about a variable that is not set, was used, or `gh` does not read.
+        assert_eq!(of(both[0], None, &both, &PUBLIC_VARIABLES), None);
+        assert_eq!(of(both[0], None, &both[..1], &ALL_VARIABLES), None);
+        assert_eq!(of(TENANT, Some(TENANT), &[], &ALL_VARIABLES), None);
+        assert_eq!(of(GITHUB_HOST, Some(both[0]), &both, &ALL_VARIABLES), None);
+        assert_eq!(
+            of(GITHUB_HOST, Some(TENANT), &[], &ENTERPRISE_VARIABLES),
+            None
+        );
     }
 
     #[test]

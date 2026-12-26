@@ -866,6 +866,22 @@ belong to it, so the provider looks them up in a few batched requests, and adds 
 (for example a layer that needs a restack) to the stack step. See
 [`review-discovery.md`](review-discovery.md).
 
+### GitHub Enterprise
+
+Pull requests on github.com work with `GITHUB_TOKEN`, `GH_TOKEN` or a login of `gh`. An Enterprise
+host is asked, and gets a token, only when you made it known to `gh`:
+
+* `gh auth login --hostname HOST` signs in to it, or
+* `GH_HOST=HOST` names it, and `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN` holds its token.
+
+A git remote alone is not enough, and neither is `GH_ENTERPRISE_TOKEN` alone, since it does not say
+which host it is for. Any other host is refused with a message that says so. When `GH_HOST` names
+another host or none, those variables are left out and the login of `gh` is used. When it names a
+host under `ghe.com`, `GITHUB_TOKEN` and `GH_TOKEN` are for that host too, and github.com needs a
+login of `gh`.
+
+`enterprise_hosts` and `token_env` of the [git UI](git-ui.md) do not apply to code reviews.
+
 ### Rendering and terminal output
 
 Every frame repaints the whole screen from the app's state; BMUX diffs it against the previous
