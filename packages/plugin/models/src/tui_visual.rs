@@ -522,7 +522,7 @@ pub struct TuiVisualSourceRange {
 ///
 /// # Errors
 /// Returns an error for:
-/// * more than two anchors per row, or twice [`MAX_SERIALIZED_TUI_VISUAL_ROWS`] in total;
+/// * more anchors in total than twice `rows` or twice [`MAX_SERIALIZED_TUI_VISUAL_ROWS`];
 /// * an empty or over-long (more than 256 bytes) key or source identity;
 /// * a repeated key, a row not below `rows`, or a source range that ends before it starts;
 /// * ranges of one source identity that overlap or share a start.
