@@ -849,8 +849,9 @@ pub struct SessionPage {
     /// sets `degraded`.
     #[serde(default)]
     pub unclassified: usize,
-    /// Whether discovery was incomplete, so the page may miss sessions. Currently always set
-    /// when the request named a `working_directory`.
+    /// Whether the page may miss sessions: metadata of some could not be read, or sessions of
+    /// other applications in the requested `working_directory` were found and not imported, or
+    /// looking for them failed or has not ended.
     #[serde(default)]
     pub degraded: bool,
 }

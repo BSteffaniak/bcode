@@ -284,14 +284,11 @@ impl SessionCatalog {
         cursor: Option<bcode_session_models::SessionCatalogCursor>,
         limit: usize,
     ) -> Result<bcode_session_models::SessionCatalogPage, String> {
-        use bcode_session_models::{
-            SessionCatalogCursor, SessionCatalogPage, SessionDiscoveryScope,
-        };
+        use bcode_session_models::{SessionCatalogCursor, SessionCatalogPage};
         validate_catalog_selection(&scope, &query, limit)?;
         let revision = *self.revision_rx.borrow();
         // Activity keysets are live windows, not revision-pinned snapshots. Unrelated
         // discovery completion or session updates must not make ordinary browsing fail.
-        let local_import_gap = matches!(scope, SessionDiscoveryScope::WorkingDirectory(_));
         if let Some(cursor) = &cursor
             && (cursor.scope != scope || cursor.query != query)
         {
@@ -370,11 +367,59 @@ impl SessionCatalog {
         Ok(SessionCatalogPage {
             unclassified_origin_count,
             sessions,
-            catalog_status: page_status(&sources, local_import_gap),
+            catalog_status: self
+                .page_status(&sources, &scope, text.as_deref(), query.origin.as_ref())
+                .await,
             catalog_sources: sources,
             catalog_revision: revision,
             next_cursor,
         })
+    }
+
+    /// Whether a page may miss sessions: ones of its native `sources`, or ones of other
+    /// applications that can be imported and match. Of the latter, what discovery knows of the
+    /// directory is considered; none is started. Missing sessions say more than a search that
+    /// still runs.
+    async fn page_status(
+        &self,
+        sources: &[SessionCatalogSourceStatus],
+        scope: &bcode_session_models::SessionDiscoveryScope,
+        text: Option<&str>,
+        origin: Option<&bcode_session_models::SessionOriginFilter>,
+    ) -> SessionCatalogStatus {
+        let any = |matches: fn(&SessionCatalogStatus) -> bool| {
+            sources.iter().any(|source| matches(&source.status))
+        };
+        if any(|status| matches!(status, SessionCatalogStatus::Degraded(_))) {
+            return SessionCatalogStatus::Degraded("native catalog requires maintenance".into());
+        }
+        let imports = self.page_import_status(scope, text, origin).await;
+        if matches!(imports, SessionCatalogStatus::Loaded)
+            && any(|status| matches!(status, SessionCatalogStatus::Loading))
+        {
+            return SessionCatalogStatus::Loading;
+        }
+        imports
+    }
+
+    /// Whether sessions that can be imported may be missing from a page.
+    async fn page_import_status(
+        &self,
+        scope: &bcode_session_models::SessionDiscoveryScope,
+        text: Option<&str>,
+        origin: Option<&bcode_session_models::SessionOriginFilter>,
+    ) -> SessionCatalogStatus {
+        use bcode_session_models::SessionDiscoveryScope;
+        let SessionDiscoveryScope::WorkingDirectory(directory) = scope else {
+            return SessionCatalogStatus::Loaded;
+        };
+        // Sessions to import have no origin, so a page of one application's sessions misses none.
+        if origin.is_some_and(|filter| !filter.matches(None)) {
+            return SessionCatalogStatus::Loaded;
+        }
+        let directory = normalize_path(directory);
+        let inner = self.inner.lock().await;
+        import_status(&inner, &directory, text)
     }
 
     /// Return the current coherent catalog snapshot for a working directory.
@@ -919,23 +964,6 @@ impl SessionCatalog {
     }
 }
 
-/// Damage lasts, so it says more than a search that still runs.
-fn page_status(
-    sources: &[SessionCatalogSourceStatus],
-    local_import_gap: bool,
-) -> SessionCatalogStatus {
-    let any = |matches: fn(&SessionCatalogStatus) -> bool| {
-        sources.iter().any(|source| matches(&source.status))
-    };
-    if local_import_gap || any(|status| matches!(status, SessionCatalogStatus::Degraded(_))) {
-        SessionCatalogStatus::Degraded("native catalog requires maintenance or local imports require the compatibility listing API".into())
-    } else if any(|status| matches!(status, SessionCatalogStatus::Loading)) {
-        SessionCatalogStatus::Loading
-    } else {
-        SessionCatalogStatus::Loaded
-    }
-}
-
 // Retry pages replace matching retained rows; successful completion replaces the
 // entire source, so rows absent from the final discovery do not survive forever.
 fn merge_catalog_page(sessions: &mut Vec<SessionSummary>, page: Vec<SessionSummary>) {
@@ -1306,27 +1334,96 @@ fn snapshot_locked(
     sort_sessions(&mut sessions);
     mark_ambiguous_locations(&mut sessions);
     SessionCatalogSnapshot {
-        status: if inner
-            .import_plans
-            .get(working_directory)
-            .is_some_and(|plans| {
-                plans.as_ref().is_none_or(|plans| {
-                    plans
-                        .iter()
-                        .any(|plan| !inner.sources.contains_key(&plan.key()))
-                })
-            }) {
-            SessionCatalogStatus::Loading
-        } else if inner.retry_import_plans.contains_key(working_directory) {
-            SessionCatalogStatus::Degraded(
-                "Some import sources could not be enumerated; discovery will retry.".to_owned(),
-            )
-        } else {
-            aggregate_status(sources.iter().map(|source| &source.status))
-        },
+        status: import_planning_status(inner, working_directory)
+            .unwrap_or_else(|| aggregate_status(sources.iter().map(|source| &source.status))),
         sessions,
         sources,
         revision: inner.revision,
+    }
+}
+
+/// Why the import sources of a directory are not all known, or `None` when they are.
+fn import_planning_status(
+    inner: &SessionCatalogInner,
+    working_directory: &Path,
+) -> Option<SessionCatalogStatus> {
+    let planning = inner
+        .import_plans
+        .get(working_directory)
+        .is_some_and(|plans| {
+            plans.as_ref().is_none_or(|plans| {
+                plans
+                    .iter()
+                    .any(|plan| !inner.sources.contains_key(&plan.key()))
+            })
+        });
+    if planning {
+        return Some(SessionCatalogStatus::Loading);
+    }
+    inner
+        .retry_import_plans
+        .contains_key(working_directory)
+        .then(|| {
+            SessionCatalogStatus::Degraded(
+                "Some import sources could not be enumerated; discovery will retry.".to_owned(),
+            )
+        })
+}
+
+/// Whether sessions of `working_directory` that match `text` can be imported, or may be, as far as
+/// discovery knows its import sources.
+fn import_status(
+    inner: &SessionCatalogInner,
+    working_directory: &Path,
+    text: Option<&str>,
+) -> SessionCatalogStatus {
+    if let Some(status) = import_planning_status(inner, working_directory) {
+        return status;
+    }
+    let sources = || {
+        inner
+            .sources
+            .iter()
+            .filter_map(|(key, source)| match &key.scope {
+                CatalogSourceScope::WorkingDirectory(path) if path == working_directory => {
+                    Some(source)
+                }
+                _ => None,
+            })
+    };
+    if sources().next().is_none() {
+        return SessionCatalogStatus::Loaded;
+    }
+    match aggregate_status(&sources().map(SourceCache::status).collect::<Vec<_>>()) {
+        SessionCatalogStatus::Loaded => {}
+        // The page itself did not fail.
+        SessionCatalogStatus::Failed(message) => return SessionCatalogStatus::Degraded(message),
+        incomplete => return incomplete,
+    }
+    // Discovery was for this directory; not every source names it again.
+    let everywhere = bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories;
+    let imported = std::cell::LazyCell::new(|| {
+        native_import_identities(
+            inner
+                .sources
+                .get(&native_source_key())
+                .map_or(&[][..], SourceCache::sessions),
+        )
+    });
+    let importable = sources().flat_map(SourceCache::sessions).any(|session| {
+        session.import.as_ref().is_some_and(|import| {
+            import.imported_at_ms == 0
+                && catalog_summary_matches(session, &everywhere, text, None)
+                && !imported
+                    .contains(&(import.source_id.clone(), import.external_session_id.clone()))
+        })
+    });
+    if importable {
+        SessionCatalogStatus::Degraded(
+            "sessions that can be imported require the compatibility listing API".into(),
+        )
+    } else {
+        SessionCatalogStatus::Loaded
     }
 }
 
@@ -2455,6 +2552,155 @@ mod tests {
         let inner = catalog.inner.lock().await;
         assert_eq!(inner.sources[&super::native_source_key()].sessions(), []);
         drop(inner);
+    }
+
+    /// A session of another application that can be imported.
+    fn importable() -> SessionSummary {
+        SessionSummary {
+            import: Some(bcode_session_models::SessionImportSummary {
+                content_digest: None,
+                source_id: "other-app".into(),
+                source_display_name: "Other".into(),
+                external_session_id: "external".into(),
+                imported_at_ms: 0,
+            }),
+            ..summary(SessionId::new(), None)
+        }
+    }
+
+    /// Discovery of `importable` sessions in `directory` ended.
+    async fn discovered(
+        catalog: &SessionCatalog,
+        directory: &std::path::Path,
+        result: Result<Vec<SessionSummary>, String>,
+    ) {
+        let key = super::CatalogSourceKey {
+            source_id: "other-app".into(),
+            scope: super::CatalogSourceScope::WorkingDirectory(super::normalize_path(directory)),
+        };
+        let result = result.map(|sessions| SourceLoadResult {
+            sessions,
+            diagnostics: SourceDiagnostics::default(),
+        });
+        catalog
+            .apply_source_result(key, super::native_metadata(), result)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_directory_page_is_degraded_only_when_sessions_are_missing() {
+        use bcode_session_models::{
+            SessionCatalogQuery, SessionCatalogStatus, SessionDiscoveryScope, SessionOriginFilter,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().canonicalize().unwrap();
+        let sessions = root.path().join("sessions");
+        let manager = bcode_session::SessionManager::persistent(&sessions).unwrap();
+        let native = manager
+            .create_session(None, project.clone())
+            .await
+            .unwrap()
+            .id;
+        manager.flush_catalog_updates().await;
+        let state = single_location_state(&sessions);
+        let page = |query| {
+            state.session_catalog.page_with_scope(
+                &state,
+                SessionDiscoveryScope::WorkingDirectory(project.clone()),
+                query,
+                None,
+                10,
+            )
+        };
+        let of_an_app = || SessionCatalogQuery {
+            text: None,
+            origin: Some(SessionOriginFilter::app("bcode.code-review")),
+        };
+        let complete = page(SessionCatalogQuery::default()).await.unwrap();
+        assert_eq!(complete.sessions.len(), 1);
+        assert_eq!(complete.sessions[0].id, native);
+        assert_eq!(complete.catalog_status, SessionCatalogStatus::Loaded);
+
+        discovered(&state.session_catalog, &project, Ok(vec![importable()])).await;
+        let partial = page(SessionCatalogQuery::default()).await.unwrap();
+        assert!(matches!(
+            partial.catalog_status,
+            SessionCatalogStatus::Degraded(_)
+        ));
+        // No session of another application is missing from the sessions of one application.
+        let filtered = page(of_an_app()).await.unwrap();
+        assert_eq!(filtered.catalog_status, SessionCatalogStatus::Loaded);
+
+        // While the search at daemon start runs, only the page that misses nothing else says so.
+        state.session_catalog.begin_native_scan().await;
+        let filtered = page(of_an_app()).await.unwrap();
+        assert_eq!(filtered.catalog_status, SessionCatalogStatus::Loading);
+        let partial = page(SessionCatalogQuery::default()).await.unwrap();
+        assert!(matches!(
+            partial.catalog_status,
+            SessionCatalogStatus::Degraded(_)
+        ));
+        state.session_catalog.finish_native_scan(Ok(())).await;
+
+        std::fs::write(
+            sessions.join(native.to_string()).join("manifest.json"),
+            b"damaged",
+        )
+        .unwrap();
+        let damaged = page(of_an_app()).await.unwrap();
+        assert!(matches!(
+            damaged.catalog_status,
+            SessionCatalogStatus::Degraded(_)
+        ));
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn a_directory_page_tells_whether_discovery_failed_or_still_runs() {
+        use bcode_session_models::{SessionCatalogStatus, SessionDiscoveryScope};
+        let catalog = SessionCatalog::default();
+        let root = tempfile::tempdir().unwrap();
+        let directory = super::normalize_path(root.path());
+        let scope = SessionDiscoveryScope::WorkingDirectory(directory.clone());
+        let status = || catalog.page_status(&[], &scope, None, None);
+        assert_eq!(status().await, SessionCatalogStatus::Loaded);
+
+        discovered(&catalog, &directory, Ok(vec![importable()])).await;
+        assert!(matches!(status().await, SessionCatalogStatus::Degraded(_)));
+        // Imported by now, which leaves nothing to miss.
+        let mut imported = importable();
+        imported.import.as_mut().unwrap().imported_at_ms = 1;
+        let native = SourceLoadResult {
+            sessions: vec![imported],
+            diagnostics: SourceDiagnostics::default(),
+        };
+        catalog
+            .apply_source_result(
+                super::native_source_key(),
+                super::native_metadata(),
+                Ok(native),
+            )
+            .await;
+        assert_eq!(status().await, SessionCatalogStatus::Loaded);
+
+        discovered(&catalog, &directory, Err("unreadable".into())).await;
+        assert!(matches!(status().await, SessionCatalogStatus::Degraded(_)));
+        discovered(&catalog, &directory, Ok(Vec::new())).await;
+        assert_eq!(status().await, SessionCatalogStatus::Loaded);
+
+        let mut inner = catalog.inner.lock().await;
+        inner.import_plans.insert(directory.clone(), None);
+        drop(inner);
+        assert_eq!(status().await, SessionCatalogStatus::Loading);
+        let mut inner = catalog.inner.lock().await;
+        inner
+            .import_plans
+            .insert(directory.clone(), Some(Vec::new()));
+        inner
+            .retry_import_plans
+            .insert(directory.clone(), std::time::Instant::now());
+        drop(inner);
+        assert!(matches!(status().await, SessionCatalogStatus::Degraded(_)));
     }
 
     #[tokio::test]
