@@ -1,9 +1,9 @@
 //! The UI's state per area: the catalog, the runs and the editor.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use bcode_workflow_models::{CatalogEntry, RunGraph, RunId, Severity, StepKey, Workflow};
+use bcode_workflow_models::{CatalogEntry, Format, RunGraph, RunId, Severity, StepKey, Workflow};
 use bcode_workflow_ui_models::{
     CatalogSnapshot, PersonRequest, RunList, RunSnapshot, RunSummary, SessionGlance, SignalTarget,
 };
@@ -366,6 +366,52 @@ impl Runs {
     }
 }
 
+/// A definition to open in the editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Document {
+    /// The definition.
+    pub workflow: Workflow,
+    /// Where it was read from.
+    pub path: Option<PathBuf>,
+    /// It is shown but not edited, as its source is not a definition file.
+    pub read_only: bool,
+}
+
+impl Document {
+    /// The definition of `entry`, when it has one. A script's is a projection of its source,
+    /// which the editor cannot write, so it is read-only.
+    #[must_use]
+    pub fn of(entry: &CatalogEntry) -> Option<Self> {
+        Some(Self {
+            workflow: entry.workflow()?,
+            path: entry.path.clone().map(PathBuf::from),
+            read_only: !is_editable(entry),
+        })
+    }
+}
+
+/// Whether the editor can write the definition of `entry` back to where it came from.
+#[must_use]
+pub fn is_editable(entry: &CatalogEntry) -> bool {
+    entry.language.is_none()
+        && entry.path.as_deref().is_none_or(|path| {
+            Path::new(path)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .and_then(Format::from_extension)
+                .is_some()
+        })
+}
+
+/// What the user asked for while the editor had unsaved changes; it waits for their answer.
+#[derive(Debug)]
+pub enum Leaving {
+    /// Leave the UI.
+    Quit,
+    /// Open another definition in the editor.
+    Open(Box<Document>),
+}
+
 /// The editor's state.
 #[derive(Debug)]
 pub struct Author {
@@ -373,8 +419,17 @@ pub struct Author {
     pub workflow: Option<Workflow>,
     /// Where it was read from (and is saved to).
     pub path: Option<PathBuf>,
+    /// The definition is shown but not edited.
+    pub read_only: bool,
     /// Unsaved changes exist.
     pub dirty: bool,
+    /// Edits so far, of every definition opened. Tells whether a finished save wrote what is
+    /// shown now.
+    pub edits: u64,
+    /// [`Self::edits`] when the definition was opened.
+    pub opened: u64,
+    /// A save is running.
+    pub saving: bool,
     /// The plane.
     pub graph: GraphView,
     /// Move and connect gestures.
@@ -390,7 +445,11 @@ impl Author {
         Self {
             workflow: None,
             path: None,
+            read_only: false,
             dirty: false,
+            edits: 0,
+            opened: 0,
+            saving: false,
             graph: GraphView::new(motion),
             editor: PlaneEditor::new(PlaneEditorConfig {
                 move_items: true,
@@ -400,6 +459,33 @@ impl Author {
             }),
             cursor: ListCursor::default(),
         }
+    }
+
+    /// Replace the definition with `document`, without unsaved changes.
+    pub fn open(&mut self, document: Document) {
+        self.workflow = Some(document.workflow);
+        self.path = document.path;
+        self.read_only = document.read_only;
+        self.dirty = false;
+        self.edits += 1;
+        self.opened = self.edits;
+        self.graph.clear();
+    }
+
+    /// Note that the definition changed.
+    pub const fn edited(&mut self) {
+        self.dirty = true;
+        self.edits += 1;
+    }
+
+    /// Note that the definition as it was after `edits` edits is stored at `path`. Later edits
+    /// stay unsaved, and a definition opened since is left alone.
+    pub fn saved(&mut self, edits: u64, path: PathBuf) {
+        if edits < self.opened {
+            return;
+        }
+        self.path = Some(path);
+        self.dirty = self.edits != edits;
     }
 
     /// The top-level step keys, in definition order.

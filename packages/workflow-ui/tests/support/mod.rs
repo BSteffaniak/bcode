@@ -66,6 +66,8 @@ pub struct EngineHost {
     pub catalog: Arc<Mutex<Vec<CatalogEntry>>>,
     pub started: Arc<Mutex<Vec<RunId>>>,
     pub calls: Mutex<Vec<Call>>,
+    /// Holds the next save until its sender is used or dropped.
+    pub hold_save: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     /// Inputs `start_run` rejects, by definition name.
     pub reject_input: Mutex<Option<String>>,
     /// Child sessions shown for tasks, by step key, as if their steps were agents.
@@ -93,6 +95,7 @@ impl EngineHost {
             catalog: Arc::new(Mutex::new(catalog)),
             started: Arc::new(Mutex::new(Vec::new())),
             calls: Mutex::new(Vec::new()),
+            hold_save: Mutex::new(None),
             reject_input: Mutex::new(None),
             sessions: Mutex::new(BTreeMap::new()),
             glance: Mutex::new(SessionGlance::default()),
@@ -477,7 +480,13 @@ impl WorkflowUiHost for EngineHost {
             .lock()
             .unwrap()
             .push(Call::Save(path.clone(), Box::new(workflow)));
-        Box::pin(async move { Ok(path.unwrap_or_else(|| PathBuf::from("new.toml"))) })
+        let gate = self.hold_save.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            Ok(path.unwrap_or_else(|| PathBuf::from("new.toml")))
+        })
     }
 
     fn copy_to_clipboard(&self, text: &str) -> Result<(), HostError> {

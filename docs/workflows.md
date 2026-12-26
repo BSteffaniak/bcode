@@ -795,7 +795,11 @@ the workflows of recent runs and recent run ids. It has three areas, switched wi
   gate on the step, `a` approves its first pending permission, `m` approves and remembers it
   and `d` denies it; `I` opens the inbox. Decisions go to the permission's owner exactly as
   `bcode inbox approve|deny` sends them; questions are answered in their session.
-* **Author:** the same graph as an editor; `ctrl+s` saves the definition.
+* **Author:** the same graph as an editor; `ctrl+s` saves the definition to its file, in the
+  file's format. A file with something the editor does not show, such as an unknown field, is
+  not saved over: fix it in the file first. A script workflow opens read-only: edit its source
+  in your own editor. Quitting or opening another definition with unsaved changes asks first:
+  `d` discards them, and any other key keeps them.
 
 `y` copies the selection's id. `esc` clears the search or moves focus back to the list;
 `q` or `ctrl+c` closes the UI. Every key is an action in a

@@ -35,7 +35,7 @@ use bmux_tui_components::tab_bar::TabBarState;
 use crate::graph::{GraphView, Motion, PlanePaintRequest};
 use crate::host::WorkflowUiHost;
 use crate::keymap::{Action, Keymap};
-use crate::state::{Area, Author, Catalog, Inspector, Modal, Pane, RunView, Runs};
+use crate::state::{Area, Author, Catalog, Inspector, Leaving, Modal, Pane, RunView, Runs};
 use crate::styles::Styles;
 use crate::view::{self, Frame, PLANE_SLOT};
 
@@ -187,6 +187,8 @@ pub struct WorkflowUi {
     pub(crate) inspector: Inspector,
     pub(crate) modal: Option<Modal>,
     pub(crate) toast: Option<Toast>,
+    /// What waits for the user's answer about unsaved changes.
+    pub(crate) leaving: Option<Leaving>,
     pub(crate) area_tabs: RefCell<TabBarState>,
     pub(crate) page_tabs: RefCell<TabBarState>,
     pub(crate) panels: Panels,
@@ -236,6 +238,7 @@ impl WorkflowUi {
             author: Author::new(options.motion),
             inspector: Inspector::default(),
             modal: None,
+            leaving: None,
             toast: keymap_error.map(|error| Toast {
                 text: format!("keybindings: {error}; using the defaults"),
                 error: true,
@@ -281,6 +284,12 @@ impl WorkflowUi {
     #[must_use]
     pub const fn modal(&self) -> Option<&Modal> {
         self.modal.as_ref()
+    }
+
+    /// Whether the editor has changes that are not saved.
+    #[must_use]
+    pub const fn has_unsaved_changes(&self) -> bool {
+        self.author.dirty
     }
 
     /// The definition being edited.
@@ -548,7 +557,7 @@ impl WorkflowUi {
                 ),
                 Area::Author => (
                     Some(&mut self.author.graph),
-                    Some(&self.author.editor),
+                    (!self.author.read_only).then_some(&self.author.editor),
                     "workflows.author",
                 ),
             };

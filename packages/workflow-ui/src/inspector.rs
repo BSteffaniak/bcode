@@ -13,7 +13,7 @@ use bmux_tui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::graph::Selection;
-use crate::state::{Area, Author, Catalog, Glance, Requests, Runs};
+use crate::state::{Area, Author, Catalog, Glance, Requests, Runs, is_editable};
 use crate::styles::{Styles, readiness_glyph, run_glyph, status_glyph};
 
 /// Rows of a JSON value shown at most, so a huge value cannot stall a frame.
@@ -238,7 +238,12 @@ fn discover(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
                 b.action("Start a run…", RowAction::Launch);
             }
             if entry.definition.is_some() {
-                b.action("Edit the definition", RowAction::EditDefinition);
+                let label = if is_editable(entry) {
+                    "Edit the definition"
+                } else {
+                    "View the definition"
+                };
+                b.action(label, RowAction::EditDefinition);
             }
             b.action("Copy name", RowAction::Copy(entry.name.clone()));
         }
@@ -801,8 +806,10 @@ fn author(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
                     b.field(field.label, value);
                 }
                 b.blank();
-                b.action("Edit fields…", RowAction::EditStep(key.clone()));
-                b.action("Remove the step", RowAction::RemoveStep(key.clone()));
+                if !author.read_only {
+                    b.action("Edit fields…", RowAction::EditStep(key.clone()));
+                    b.action("Remove the step", RowAction::RemoveStep(key.clone()));
+                }
                 if author
                     .graph
                     .pins()
@@ -814,6 +821,7 @@ fn author(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
                     );
                 }
             }
+            None if author.read_only => b.muted("Select a step."),
             None => b.muted("Select a step, or add one."),
         }
     } else {
@@ -826,9 +834,13 @@ fn author(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
                 .map_or_else(|| "not saved yet".to_owned(), |p| p.display().to_string()),
         );
         b.field("steps", workflow.steps.len().to_string());
-        b.field("unsaved changes", if author.dirty { "yes" } else { "no" });
-        b.blank();
-        b.action("Save", RowAction::Save);
+        if author.read_only {
+            b.muted("Read-only: a script is edited in its own file.");
+        } else {
+            b.field("unsaved changes", if author.dirty { "yes" } else { "no" });
+            b.blank();
+            b.action("Save", RowAction::Save);
+        }
         if let Ok(value) = serde_json::to_value(workflow) {
             b.blank();
             b.json(&value);

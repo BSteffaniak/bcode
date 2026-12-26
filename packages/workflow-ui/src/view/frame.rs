@@ -8,7 +8,7 @@ use bmux_tui_components::key_hint_bar::KeyHint;
 use bmux_tui_components::selectable_list::SelectableListItem;
 use bmux_tui_components::tab_bar::TabItem;
 
-use crate::app::WorkflowUi;
+use crate::app::{Toast, WorkflowUi};
 use crate::inspector::{self, InspectorContext, Row};
 use crate::keymap::Action;
 use crate::live::{Live, Phase};
@@ -143,11 +143,15 @@ const fn hint_label(action: Action) -> &'static str {
         Action::Submit => "submit",
         Action::Cancel => "cancel",
         Action::NextField => "next field",
+        Action::Discard => "discard them; any other key keeps them",
         _ => "",
     }
 }
 
 fn hinted(ui: &WorkflowUi) -> Vec<Action> {
+    if ui.leaving.is_some() {
+        return vec![Action::Discard];
+    }
     if ui.modal.is_some() || ui.catalog.searching {
         return vec![Action::Submit, Action::Cancel, Action::NextField];
     }
@@ -180,6 +184,7 @@ fn hinted(ui: &WorkflowUi) -> Vec<Action> {
             actions.push(Action::AbortRun);
             actions
         }
+        Area::Author if ui.author.read_only => Vec::new(),
         Area::Author => vec![
             Action::AddStep,
             Action::RemoveStep,
@@ -189,6 +194,25 @@ fn hinted(ui: &WorkflowUi) -> Vec<Action> {
     });
     actions.extend([Action::NextPane, Action::Quit]);
     actions
+}
+
+/// The question whether to leave the edited definition, while it waits for its answer.
+fn leaving_question(ui: &WorkflowUi) -> Option<Toast> {
+    ui.leaving.as_ref()?;
+    let name = ui
+        .author
+        .workflow
+        .as_ref()
+        .map_or("The definition", |workflow| workflow.name.as_str());
+    let state = if ui.author.dirty {
+        "has unsaved changes"
+    } else {
+        "is saved now"
+    };
+    Some(Toast {
+        text: format!("{name} {state}"),
+        error: ui.author.dirty,
+    })
 }
 
 impl<'a> Frame<'a> {
@@ -213,7 +237,9 @@ impl<'a> Frame<'a> {
                 |open| feed_badge(ui, "run", &open.live),
             ),
             Area::Author => Line::from_spans(vec![Span::styled(
-                if ui.author.dirty {
+                if ui.author.read_only {
+                    "read-only "
+                } else if ui.author.dirty {
                     "● unsaved changes "
                 } else {
                     ""
@@ -221,7 +247,8 @@ impl<'a> Frame<'a> {
                 styles.accent(),
             )]),
         };
-        let status = ui.toast.as_ref().map(|toast| {
+        let question = leaving_question(ui);
+        let status = question.as_ref().or(ui.toast.as_ref()).map(|toast| {
             let style = if toast.error {
                 styles.error()
             } else {
@@ -233,7 +260,12 @@ impl<'a> Frame<'a> {
             .into_iter()
             .filter_map(|action| {
                 let key = ui.hint_keys.get(&action)?;
-                Some(KeyHint::new(key.as_str(), hint_label(action)))
+                let label = if action == Action::Discard && !ui.author.dirty {
+                    "leave; any other key stays"
+                } else {
+                    hint_label(action)
+                };
+                Some(KeyHint::new(key.as_str(), label))
             })
             .collect();
         let (list_title, list_items, list_empty) = list_content(ui, now);

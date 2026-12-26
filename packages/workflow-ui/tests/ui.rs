@@ -632,6 +632,147 @@ async fn editing_round_trips_into_the_workflow_model() {
     assert!(text(&buffer).contains("Saved workflows/release.workflow.toml"));
 }
 
+/// The editor open on `release`, with a step added, beside a second workflow `deploy`.
+async fn edited_release() -> (std::sync::Arc<EngineHost>, WorkflowUi) {
+    let host = EngineHost::new(vec![release(), Workflow::new("deploy", Vec::new())]);
+    let mut ui = ui(&host);
+    settle_ui(&mut ui, Instant::now()).await;
+    key(&mut ui, "e");
+    key(&mut ui, "a");
+    assert!(ui.has_unsaved_changes());
+    (host, ui)
+}
+
+fn authored(ui: &WorkflowUi) -> &str {
+    &ui.authored().expect("a definition is open").name
+}
+
+#[tokio::test]
+async fn unsaved_edits_are_lost_only_when_the_user_says_so() {
+    let (_host, mut ui) = edited_release().await;
+    // Anything but the discard key keeps the edits, also a click.
+    for answer in ["escape", "q", "n", "enter"] {
+        key(&mut ui, "q");
+        let (buffer, _) = render(&mut ui, WIDE);
+        let painted = text(&buffer);
+        assert!(painted.contains("release has unsaved changes"), "{painted}");
+        assert!(painted.contains("discard"), "{painted}");
+        key(&mut ui, answer);
+        let (buffer, _) = render(&mut ui, WIDE);
+        assert!(!text(&buffer).contains("has unsaved changes"), "{answer}");
+        assert!(!ui.wants_exit() && ui.has_unsaved_changes(), "{answer}");
+    }
+    key(&mut ui, "q");
+    click(&mut ui, Point::new(5, 5));
+    assert!(!ui.wants_exit() && ui.has_unsaved_changes());
+
+    // Opening another definition asks too.
+    let steps = ui.authored().expect("open").steps.len();
+    for stroke in ["1", "escape", "down", "e"] {
+        key(&mut ui, stroke);
+    }
+    assert_eq!(ui.area(), Area::Discover);
+    key(&mut ui, "escape");
+    assert_eq!(authored(&ui), "release");
+    assert_eq!(ui.authored().expect("open").steps.len(), steps);
+    key(&mut ui, "e");
+    key(&mut ui, "d");
+    assert_eq!((ui.area(), authored(&ui)), (Area::Author, "deploy"));
+    assert!(!ui.has_unsaved_changes());
+
+    key(&mut ui, "a");
+    key(&mut ui, "q");
+    key(&mut ui, "d");
+    assert!(ui.wants_exit());
+}
+
+#[tokio::test]
+async fn edits_made_while_a_save_runs_stay_unsaved() {
+    let (host, mut ui) = edited_release().await;
+    let (finish, gate) = tokio::sync::oneshot::channel();
+    *host.hold_save.lock().unwrap() = Some(gate);
+    key(&mut ui, "ctrl+s");
+    settle_ui(&mut ui, Instant::now()).await;
+    key(&mut ui, "a");
+    key(&mut ui, "ctrl+s");
+    let saves = |host: &EngineHost| {
+        host.calls()
+            .into_iter()
+            .filter(|call| matches!(call, Call::Save(..)))
+            .count()
+    };
+    assert_eq!(saves(&host), 1, "one save at a time");
+    finish.send(()).expect("the save waits");
+    settle_ui(&mut ui, Instant::now()).await;
+    assert!(
+        ui.toast()
+            .is_some_and(|toast| toast.text.starts_with("Saved"))
+    );
+    assert!(ui.has_unsaved_changes(), "the second step is not saved");
+    key(&mut ui, "ctrl+s");
+    settle_ui(&mut ui, Instant::now()).await;
+    assert_eq!(saves(&host), 2);
+    assert!(!ui.has_unsaved_changes());
+}
+
+#[tokio::test]
+async fn the_question_stays_until_its_answer_when_a_save_ends() {
+    let (host, mut ui) = edited_release().await;
+    for (answer, leaves) in [("escape", false), ("d", true)] {
+        let (finish, gate) = tokio::sync::oneshot::channel();
+        *host.hold_save.lock().unwrap() = Some(gate);
+        key(&mut ui, "a");
+        // In Runs, `d` denies what is selected.
+        for stroke in ["ctrl+s", "2", "q"] {
+            key(&mut ui, stroke);
+        }
+        assert_eq!(ui.area(), Area::Runs);
+        finish.send(()).expect("the save waits");
+        settle_ui(&mut ui, Instant::now()).await;
+        assert!(!ui.has_unsaved_changes());
+        let (buffer, _) = render(&mut ui, WIDE);
+        let painted = text(&buffer);
+        assert!(painted.contains("release is saved now"), "{painted}");
+        assert!(painted.contains("any other key stays"), "{painted}");
+        key(&mut ui, answer);
+        assert_eq!(ui.wants_exit(), leaves, "{answer}");
+        key(&mut ui, "3");
+    }
+}
+
+#[tokio::test]
+async fn a_late_save_says_nothing_about_a_definition_opened_since() {
+    let (host, mut ui) = edited_release().await;
+    let (finish, gate) = tokio::sync::oneshot::channel();
+    *host.hold_save.lock().unwrap() = Some(gate);
+    key(&mut ui, "ctrl+s");
+    for stroke in ["1", "escape", "down", "e", "d"] {
+        key(&mut ui, stroke);
+    }
+    assert_eq!(authored(&ui), "deploy");
+    key(&mut ui, "a");
+    finish.send(()).expect("the save waits");
+    settle_ui(&mut ui, Instant::now()).await;
+    assert!(ui.has_unsaved_changes());
+    key(&mut ui, "ctrl+s");
+    settle_ui(&mut ui, Instant::now()).await;
+    let paths: Vec<_> = host
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Save(path, workflow) => Some((path, workflow.name)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        ["release", "deploy"].map(|name| (
+            Some(format!("workflows/{name}.workflow.toml").into()),
+            name.to_owned()
+        ))
+    );
+}
+
 #[tokio::test]
 async fn wide_and_combining_step_names_render_and_hit_test() {
     let workflow = Workflow::new(

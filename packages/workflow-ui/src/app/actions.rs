@@ -16,7 +16,7 @@ use crate::form::{Field, FieldKind, FormModel, Shape};
 use crate::graph::Selection;
 use crate::host::{HostError, HostFuture};
 use crate::inspector::{self, InspectorContext, Row, RowAction};
-use crate::state::{Area, Modal, Pane};
+use crate::state::{Area, Document, Leaving, Modal, Pane};
 
 /// How long the Session tab waits between glances at a session.
 const GLANCE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -43,7 +43,12 @@ pub enum Completion {
     /// A retry started a run.
     Retried(Result<RunId, HostError>),
     /// The edited definition was saved.
-    Saved(Result<PathBuf, HostError>),
+    Saved {
+        /// How many edits it included ([`Author::edits`](crate::state::Author::edits)).
+        edits: u64,
+        /// Where it was saved.
+        result: Result<PathBuf, HostError>,
+    },
     /// A blocked step's requests arrived.
     Requested {
         /// The session.
@@ -160,14 +165,18 @@ impl WorkflowUi {
                 }
                 Err(error) => self.say(format!("Retry: {error}"), true),
             },
-            Completion::Saved(result) => match result {
-                Ok(path) => {
-                    self.author.dirty = false;
-                    self.say(format!("Saved {}", path.display()), false);
-                    self.author.path = Some(path);
+            Completion::Saved { edits, result } => {
+                self.author.saving = false;
+                match result {
+                    Ok(path) => {
+                        self.say(format!("Saved {}", path.display()), false);
+                        // An open question stays: its answer may be on its way, and must not
+                        // reach the area below as another key.
+                        self.author.saved(edits, path);
+                    }
+                    Err(error) => self.say(format!("Save: {error}"), true),
                 }
-                Err(error) => self.say(format!("Save: {error}"), true),
-            },
+            }
         }
     }
 
@@ -232,7 +241,7 @@ impl WorkflowUi {
                 match model::apply_fields(workflow, key.as_str(), &values) {
                     Ok(new_key) => {
                         self.modal = None;
-                        self.author.dirty = true;
+                        self.author.edited();
                         if new_key != key.as_str()
                             && let Some((x, y)) = self.author.graph.pins().get(&key).copied()
                         {
@@ -522,18 +531,39 @@ impl WorkflowUi {
         let Some(entry) = self.catalog.selected() else {
             return;
         };
-        let Some(definition) = entry.workflow() else {
+        let Some(document) = Document::of(entry) else {
             self.say(format!("{} has no editable definition", entry.name), true);
             return;
         };
-        let path = entry.path.clone().map(std::path::PathBuf::from);
-        self.author.workflow = Some(definition);
-        self.author.path = path;
-        self.author.dirty = false;
-        self.author.graph.clear();
+        if self.author.dirty {
+            self.leaving = Some(Leaving::Open(Box::new(document)));
+            return;
+        }
+        self.open_document(document, now);
+    }
+
+    /// Show `document` in the editor, in place of the one there.
+    pub(super) fn open_document(&mut self, document: Document, now: Instant) {
+        self.author.open(document);
         self.refresh_author(now);
         self.set_area(Area::Author, now);
         self.focus = Pane::Plane;
+    }
+
+    /// Whether the definition may be edited; says why when it may not.
+    fn may_edit(&mut self) -> bool {
+        if self.author.read_only {
+            let source = self
+                .author
+                .path
+                .as_ref()
+                .map_or_else(|| "a script".to_owned(), |path| path.display().to_string());
+            self.say(
+                format!("Read-only: this workflow is written in {source}; edit it there"),
+                true,
+            );
+        }
+        !self.author.read_only
     }
 
     pub(crate) fn refresh_author(&mut self, now: Instant) {
@@ -546,12 +576,15 @@ impl WorkflowUi {
     }
 
     pub(super) fn add_step(&mut self, now: Instant) {
+        if !self.may_edit() {
+            return;
+        }
         let Some(workflow) = self.author.workflow.as_mut() else {
             self.say("Edit a workflow from Discover first", true);
             return;
         };
         let key = model::add_step(workflow);
-        self.author.dirty = true;
+        self.author.edited();
         self.refresh_author(now);
         self.author
             .graph
@@ -560,12 +593,15 @@ impl WorkflowUi {
     }
 
     pub(crate) fn remove_step(&mut self, key: &str, now: Instant) {
+        if !self.may_edit() {
+            return;
+        }
         let Some(workflow) = self.author.workflow.as_mut() else {
             return;
         };
         match model::remove_step(workflow, key) {
             Ok(_) => {
-                self.author.dirty = true;
+                self.author.edited();
                 self.author.graph.unpin(&StepKey::from(key), now);
                 self.author.graph.select(None);
                 self.refresh_author(now);
@@ -581,7 +617,7 @@ impl WorkflowUi {
         };
         match model::connect(workflow, from.as_str(), to.as_str()) {
             Ok(true) => {
-                self.author.dirty = true;
+                self.author.edited();
                 self.refresh_author(now);
                 self.say(format!("{to} now needs {from}"), false);
             }
@@ -591,6 +627,9 @@ impl WorkflowUi {
     }
 
     pub(super) fn open_step_form(&mut self, key: &str) {
+        if !self.may_edit() {
+            return;
+        }
         let Some(step) = self
             .author
             .workflow
@@ -615,14 +654,23 @@ impl WorkflowUi {
         self.focus = Pane::Inspector;
     }
 
-    pub(super) fn save(&self) {
+    pub(super) fn save(&mut self) {
+        if !self.may_edit() {
+            return;
+        }
         let Some(workflow) = self.author.workflow.clone() else {
             return;
         };
+        if self.author.saving {
+            self.say("The last save is still running", true);
+            return;
+        }
+        self.author.saving = true;
+        let edits = self.author.edits;
         self.spawn(
             self.host
                 .save_definition(self.author.path.clone(), workflow),
-            Completion::Saved,
+            move |result| Completion::Saved { edits, result },
         );
     }
 

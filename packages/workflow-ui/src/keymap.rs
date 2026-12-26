@@ -28,6 +28,8 @@ pub enum Scope {
     Author,
     /// Text entry: the search box and form fields.
     Form,
+    /// The question whether to leave unsaved changes; any other key keeps them.
+    Leave,
 }
 
 impl Scope {
@@ -43,6 +45,7 @@ impl Scope {
             Self::Run => "workflows.run",
             Self::Author => "workflows.author",
             Self::Form => "workflows.form",
+            Self::Leave => "workflows.leave",
         }
     }
 }
@@ -160,6 +163,8 @@ actions! {
     Cancel => Form, "cancel", "Cancel", ["escape"];
     NextField => Form, "next-field", "Next field", ["tab"];
     PreviousField => Form, "previous-field", "Previous field", ["shift+tab"];
+
+    Discard => Leave, "discard", "Discard the unsaved changes", ["d"];
 }
 
 impl Action {

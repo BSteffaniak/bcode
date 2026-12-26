@@ -46,6 +46,14 @@ impl WorkflowUi {
 
     pub(super) fn mouse(&mut self, mouse: MouseEvent, event: &Event, now: Instant) -> Response {
         let pressed = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+        if self.leaving.is_some() {
+            // The question has the pointer too: a press keeps the changes, as any other key.
+            if pressed {
+                self.leaving = None;
+                return Response::REDRAW;
+            }
+            return Response::HANDLED;
+        }
         // While a pane's title or a divider is dragged, the panel layout has the pointer.
         let gesture = {
             let layout = self.panels.layout.borrow();
@@ -88,9 +96,8 @@ impl WorkflowUi {
             },
             Area::Author => {
                 let author = &mut self.author;
-                author
-                    .graph
-                    .handle_mouse(mouse, Some(&mut author.editor), now)
+                let editor = (!author.read_only).then_some(&mut author.editor);
+                author.graph.handle_mouse(mouse, editor, now)
             }
         };
         match outcome {
@@ -114,7 +121,9 @@ impl WorkflowUi {
                 Response::REDRAW
             }
             PlaneEvent::Moved { key, .. } => {
-                self.author.dirty |= self.area == Area::Author;
+                if self.area == Area::Author {
+                    self.author.edited();
+                }
                 self.say(format!("Pinned {key}"), false);
                 Response::REDRAW
             }

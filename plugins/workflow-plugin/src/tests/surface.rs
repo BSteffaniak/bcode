@@ -239,6 +239,80 @@ async fn the_surface_shows_the_catalog_and_follows_a_run_to_its_session() {
     assert!(matches!(quit.action, PluginTuiAction::Close { .. }));
 }
 
+/// Press `keys` in turn; returns what the last one asked of bcode.
+fn press(surface: &mut WorkflowSurface, bcode: &FakeBcode, keys: &[&str]) -> PluginTuiAction {
+    keys.iter()
+        .map(|stroke| surface.handle_event_result(&key(stroke), bcode).action)
+        .last()
+        .expect("a key")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_editor_saves_a_definition_and_asks_before_unsaved_edits_are_lost() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    let file = fixture
+        .workspace
+        .join(".bcode/workflows/review.workflow.toml");
+    let host = fixture.host("daemon-a");
+    let bcode = FakeBcode::default();
+    let (mut view, _) = surface(&fixture, &host, None);
+    screen_until(&mut view, &bcode, |text| text.contains("review")).await;
+
+    press(&mut view, &bcode, &["e", "a"]);
+    assert_eq!(view.ui().area(), Area::Author);
+    let asked = press(&mut view, &bcode, &["q"]);
+    assert!(!matches!(asked, PluginTuiAction::Close { .. }));
+    let text = screen(&mut view, &bcode);
+    assert!(text.contains("review has unsaved changes"), "{text}");
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), REVIEW);
+
+    press(&mut view, &bcode, &["escape", "ctrl+s"]);
+    screen_until(&mut view, &bcode, |text| text.contains("Saved ")).await;
+    let saved = std::fs::read_to_string(&file).expect("read");
+    let document =
+        bcode_workflow::representation::parse(&saved, bcode_workflow::models::Format::Toml)
+            .expect("TOML");
+    let edited = view.ui().authored().expect("open").steps.len();
+    assert_eq!(document.workflow.steps.len(), edited);
+    let quit = press(&mut view, &bcode, &["q"]);
+    assert!(
+        matches!(quit, PluginTuiAction::Close { .. }),
+        "nothing is lost now"
+    );
+}
+
+#[cfg(feature = "js-runtime")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_opens_read_only_and_its_source_stays() {
+    const SCRIPT: &str =
+        "// my work\nexport default async function (wf, input) { return input; }\n";
+    let fixture = Fixture::new();
+    let file = fixture.workspace.join(".bcode/workflows/hello.workflow.js");
+    std::fs::write(&file, SCRIPT).expect("write script");
+    let host = fixture.host("daemon-a");
+    let bcode = FakeBcode::default();
+    let (mut view, _) = surface(&fixture, &host, None);
+    screen_until(&mut view, &bcode, |text| {
+        text.contains("View the definition")
+    })
+    .await;
+
+    press(&mut view, &bcode, &["e"]);
+    let before = view.ui().authored().cloned().expect("shown");
+    let text = screen(&mut view, &bcode);
+    assert!(text.contains("read-only"), "{text}");
+    press(&mut view, &bcode, &["a", "x", "e", "ctrl+s"]);
+    let text = screen(&mut view, &bcode);
+    assert!(text.contains("Read-only: "), "{text}");
+    assert!(view.ui().modal().is_none());
+    assert_eq!(view.ui().authored(), Some(&before));
+    assert!(!view.ui().has_unsaved_changes());
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), SCRIPT);
+    let quit = press(&mut view, &bcode, &["q"]);
+    assert!(matches!(quit, PluginTuiAction::Close { .. }));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workflow_name_opens_its_launch_form_and_a_run_id_its_run() {
     let fixture = Fixture::new();

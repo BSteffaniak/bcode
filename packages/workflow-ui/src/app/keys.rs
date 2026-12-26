@@ -1,5 +1,5 @@
-//! Keyboard input: text entry first, then panel commands, then the focused pane's scope, the
-//! area's and global.
+//! Keyboard input: the question about unsaved changes and text entry first, then panel
+//! commands, then the focused pane's scope, the area's and global.
 
 use std::time::Instant;
 
@@ -12,7 +12,7 @@ use crate::form::FormModel;
 use crate::graph::Selection;
 use crate::inspector;
 use crate::keymap::{Action, Resolution, Scope};
-use crate::state::{Area, Pane};
+use crate::state::{Area, Leaving, Pane};
 
 impl WorkflowUi {
     const fn scopes(&self) -> [Scope; 3] {
@@ -30,6 +30,9 @@ impl WorkflowUi {
     }
 
     pub(super) fn key(&mut self, stroke: KeyStroke, now: Instant) -> Response {
+        if self.leaving.is_some() {
+            return self.leave_key(stroke, now);
+        }
         if self.modal.is_some() {
             return self.form_key(stroke, now);
         }
@@ -55,7 +58,40 @@ impl WorkflowUi {
         }
     }
 
+    /// Leave the UI, or ask first when changes would be lost.
+    fn quit(&mut self) -> Response {
+        if self.author.dirty {
+            self.leaving = Some(Leaving::Quit);
+        }
+        Response {
+            exit: !self.author.dirty,
+            ..Response::REDRAW
+        }
+    }
+
+    /// Answer the question about unsaved changes: only the discard key loses them.
+    fn leave_key(&mut self, stroke: KeyStroke, now: Instant) -> Response {
+        let discard = matches!(
+            self.keymap.resolve(&[Scope::Leave], &[stroke]),
+            Resolution::Action(Action::Discard)
+        );
+        match self.leaving.take() {
+            Some(Leaving::Quit) if discard => {
+                return Response {
+                    exit: true,
+                    ..Response::REDRAW
+                };
+            }
+            Some(Leaving::Open(document)) if discard => self.open_document(*document, now),
+            _ => {}
+        }
+        Response::REDRAW
+    }
+
     pub(super) fn paste(&mut self, text: &str, now: Instant) -> Response {
+        if self.leaving.is_some() {
+            return Response::HANDLED;
+        }
         let policy = FormModel::policy();
         let control = TextInputControl::new(&policy);
         if let Some(field) = self.modal.as_ref().and_then(|m| m.form().focused()) {
@@ -261,12 +297,7 @@ impl WorkflowUi {
 
     fn act(&mut self, action: Action, now: Instant) -> Response {
         match action {
-            Action::Quit => {
-                return Response {
-                    exit: true,
-                    ..Response::REDRAW
-                };
-            }
+            Action::Quit => return self.quit(),
             Action::Back => {
                 if self.focus == Pane::List {
                     if self.catalog.query().is_empty() {
@@ -353,7 +384,11 @@ impl WorkflowUi {
                 }
             }
             Action::Save => self.save(),
-            Action::Submit | Action::Cancel | Action::NextField | Action::PreviousField => {
+            Action::Submit
+            | Action::Cancel
+            | Action::NextField
+            | Action::PreviousField
+            | Action::Discard => {
                 return Response::IGNORED;
             }
         }
