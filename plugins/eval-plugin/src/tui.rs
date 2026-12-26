@@ -10,8 +10,8 @@ use std::path::PathBuf;
 /// Eval run picker surface kind.
 ///
 /// Options are the string `runs_root`, by default `target/bcode-evals/runs` and resolved against the
-/// request's `repo_path` when relative, and the boolean `open_latest`. The latter opens the first
-/// listed item: the most recently modified campaign if there is one, otherwise the latest run.
+/// request's `repo_path` when relative, and the boolean `open_latest`. The latter opens the most
+/// recently modified run, whether or not there are campaigns.
 pub const EVAL_RUN_PICKER_SURFACE_KIND: &str = "eval-run-picker";
 /// Eval run viewer surface kind.
 ///
@@ -63,7 +63,7 @@ impl PluginTuiSurfaceFactory for EvalRunPickerSurfaceFactory {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
             {
-                surface.open_selected();
+                surface.open_latest_run();
             }
             Ok(Box::new(surface) as BoxedPluginTuiSurface)
         })

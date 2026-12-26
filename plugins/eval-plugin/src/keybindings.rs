@@ -15,6 +15,8 @@ pub const RUN: &str = "eval-run-viewer";
 pub const CAMPAIGN: &str = "eval-campaign";
 pub const DETAIL: &str = "eval-generation";
 pub const WIZARD: &str = "eval-wizard";
+/// Wizard action that allows or forbids recording an attached run again.
+pub const TOGGLE_DUPLICATE: &str = "bcode.eval.wizard.toggle_duplicate";
 
 #[derive(serde::Deserialize)]
 struct Declarations {
@@ -64,6 +66,24 @@ pub fn event(event: &Event, host: &dyn PluginTuiHost, scope: &str) -> Option<Eve
             .map(Event::Key);
     }
     None
+}
+
+/// Whether `stroke` is what [`event`] delivers for an action of the plugin's own.
+pub fn is_default_stroke(scope: &str, id: &str, stroke: bmux_keyboard::KeyStroke) -> bool {
+    actions_for(scope)
+        .iter()
+        .find(|action| action.id == id)
+        .and_then(|action| action.defaults.first())
+        .and_then(|key| parse_key_stroke(key).ok())
+        == Some(stroke)
+}
+
+/// The declared description of an action, which also labels its hint.
+pub fn description(scope: &str, id: &str) -> Option<String> {
+    actions_for(scope)
+        .into_iter()
+        .find(|action| action.id == id)
+        .map(|action| action.description)
 }
 
 pub fn hints(host: &dyn PluginTuiHost, scope: &str) -> Vec<(String, String)> {

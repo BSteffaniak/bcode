@@ -234,8 +234,8 @@ impl EvalRunPickerSurface {
         match receiver.try_recv() {
             Ok(Ok(run)) => {
                 self.run_task = None;
-                self.status = format!("completed run {}", run.manifest.run_id);
                 self.refresh();
+                self.status = format!("completed run {}", run.manifest.run_id);
                 PluginTuiAction::Redraw
             }
             Ok(Err(error)) => {
@@ -311,8 +311,8 @@ impl EvalRunPickerSurface {
                     completion.options,
                 ) {
                     Ok(campaign) => {
-                        self.status = format!("created campaign {}", campaign.id);
                         self.refresh();
+                        self.status = format!("created campaign {}", campaign.id);
                     }
                     Err(error) => self.status = format!("failed to create campaign: {error}"),
                 }
@@ -321,8 +321,8 @@ impl EvalRunPickerSurface {
             EvalWizardCompletion::RecordGeneration(options) => {
                 match bcode_eval::record_improvement_generation(*options) {
                     Ok(generation) => {
-                        self.status = format!("recorded generation {}", generation.id);
                         self.refresh();
+                        self.status = format!("recorded generation {}", generation.id);
                     }
                     Err(error) => self.status = format!("failed to record generation: {error}"),
                 }
@@ -331,6 +331,23 @@ impl EvalRunPickerSurface {
                 self.status = "generation decisions are only available in campaigns".to_string();
             }
         }
+    }
+
+    /// Select and open the most recently modified run, if any.
+    pub fn open_latest_run(&mut self) {
+        if self.runs.is_empty() {
+            self.status = format!(
+                "no eval runs in {}",
+                display_from_current_dir(&self.runs_root)
+            );
+            return;
+        }
+        let latest = self
+            .overview_rows()
+            .iter()
+            .position(|row| matches!(row, OverviewRow::Run(0)));
+        self.table_state.set_selected(latest);
+        self.open_selected();
     }
 
     /// Open the currently selected run or campaign, if any.
@@ -682,7 +699,7 @@ struct RecordGenerationWizard {
     branch: TextInputState,
     delta_kind: bcode_eval_models::EvalImprovementDeltaKind,
     risk: bcode_eval_models::EvalImprovementRisk,
-    context: Vec<Line>,
+    intro: &'static str,
     summary: TextInputState,
     rationale: TextInputState,
     patch_path: TextInputState,
@@ -888,10 +905,6 @@ impl EvalWizard {
             .collect::<Vec<_>>();
         let parent_id = first.latest_generation_id.clone();
         let summary = format!("Recorded run {}", run.run_id);
-        let context = vec![
-            Line::from("Attach this run as the next campaign generation."),
-            Line::from(format!("Run: {}", run.run_id)),
-        ];
         Ok(Self::RecordGeneration(Box::new(RecordGenerationWizard {
             state: ActionRowState::new(),
             campaign_choices,
@@ -910,7 +923,7 @@ impl EvalWizard {
             branch: text_state("main"),
             delta_kind: bcode_eval_models::EvalImprovementDeltaKind::Mixed,
             risk: bcode_eval_models::EvalImprovementRisk::Low,
-            context,
+            intro: "Attach this run as the next campaign generation.",
             summary: text_state(&summary),
             rationale: text_state("Recorded from the eval overview TUI."),
             patch_path: text_state(""),
@@ -942,10 +955,6 @@ impl EvalWizard {
             })
             .unwrap_or(0);
         let summary = format!("Recorded {}", run.label);
-        let context = vec![
-            Line::from("Record a run or metadata-only generation."),
-            Line::from(format!("Run: {}", run.label)),
-        ];
         Ok(Self::RecordGeneration(Box::new(RecordGenerationWizard {
             state: ActionRowState::new(),
             campaign_choices: vec![RecordCampaignChoice {
@@ -961,7 +970,7 @@ impl EvalWizard {
             branch: text_state("main"),
             delta_kind: bcode_eval_models::EvalImprovementDeltaKind::Mixed,
             risk: bcode_eval_models::EvalImprovementRisk::Low,
-            context,
+            intro: "Record a run or metadata-only generation.",
             summary: text_state(&summary),
             rationale: text_state("Recorded from the campaign timeline TUI."),
             patch_path: text_state(""),
@@ -1003,6 +1012,17 @@ impl EvalWizard {
 
     fn handle_event(&mut self, area: Rect, event: &Event) -> EvalWizardOutcome {
         if let Event::Key(stroke) = event {
+            if let Self::RecordGeneration(wizard) = self
+                && crate::keybindings::is_default_stroke(
+                    crate::keybindings::WIZARD,
+                    crate::keybindings::TOGGLE_DUPLICATE,
+                    *stroke,
+                )
+            {
+                wizard.allow_duplicate_run = !wizard.allow_duplicate_run;
+                wizard.error = None;
+                return EvalWizardOutcome::Redraw;
+            }
             match stroke.key {
                 KeyCode::Escape => return EvalWizardOutcome::Cancel,
                 KeyCode::Tab => {
@@ -1289,7 +1309,8 @@ impl DecideGenerationWizard {
         ];
         body.extend(self.context.clone());
         if let Some(error) = &self.error {
-            body.push(Line::from(format!("Error: {error}")));
+            // The input covers the later rows.
+            body.insert(0, Line::from(format!("Error: {error}")));
         }
         paint_eval_dialog(
             Dialog::new(&body, &wizard_actions(action), eval_modal_theme())
@@ -1379,7 +1400,8 @@ impl StartCampaignWizard {
             ),
         ];
         if let Some(error) = &self.error {
-            body.push(Line::from(format!("Error: {error}")));
+            // The input covers the later rows.
+            body.insert(0, Line::from(format!("Error: {error}")));
         }
         paint_eval_dialog(
             Dialog::new(&body, &actions, eval_modal_theme())
@@ -1489,43 +1511,29 @@ impl StartCampaignWizard {
 impl RecordGenerationWizard {
     fn render(&mut self, area: Rect, frame: &mut PaintCx<'_, '_>) {
         let actions = wizard_actions("record");
-        let mut body = self.context.clone();
-        body.push(Line::from(format!(
-            "Campaign: {}",
-            self.selected_campaign().label
-        )));
-        body.push(Line::from(format!(
-            "Parent: {}",
-            self.selected_parent().label
-        )));
-        body.push(Line::from(format!("Run: {}", self.selected_run().label)));
-        body.push(Line::from(format!(
-            "Allow duplicate run: {} (D toggles)",
-            if self.allow_duplicate_run {
-                "yes"
-            } else {
-                "no"
-            }
-        )));
-        body.push(Line::from(format!(
-            "Kind: {}",
-            delta_kind_label(self.delta_kind)
-        )));
-        body.push(Line::from(format!("Risk: {}", risk_label(self.risk))));
-        body.push(Line::from(format!(
-            "Branch: {}",
-            empty_label(&input_text(&self.branch))
-        )));
-        body.push(Line::from(format!(
-            "Metadata field: {}",
-            self.metadata_field_label()
-        )));
-        body.push(Line::from(
-            "Click fields/buttons or use the configured focus, cancel, and submit actions.",
-        ));
-        if let Some(error) = &self.error {
-            body.push(Line::from(format!("Error: {error}")));
-        }
+        // The inputs cover the rows between these and those painted at the layout's rows.
+        let body = vec![
+            self.error.as_ref().map_or_else(
+                || Line::from(self.intro),
+                |error| Line::from(format!("Error: {error}")),
+            ),
+            Line::from(format!("Run: {}", self.selected_run().label)),
+            Line::from(format!(
+                "Allow duplicate run: {}{}",
+                if self.allow_duplicate_run {
+                    "yes"
+                } else {
+                    "no"
+                },
+                toggle_duplicate_keys()
+                    .map_or_else(String::new, |keys| format!(" ({keys} toggles)"))
+            )),
+            Line::from(format!(
+                "Campaign: {} · Branch: {}",
+                self.selected_campaign().label,
+                empty_label(&input_text(&self.branch))
+            )),
+        ];
         paint_eval_dialog(
             Dialog::new(&body, &actions, eval_modal_theme())
                 .title("Record Generation")
@@ -1535,6 +1543,23 @@ impl RecordGenerationWizard {
             frame,
         );
         let layout = wizard_layout(area);
+        for (row, text) in [
+            (
+                layout.parent,
+                format!("Parent: {}", self.selected_parent().label),
+            ),
+            (
+                layout.kind,
+                format!("Kind: {}", delta_kind_label(self.delta_kind)),
+            ),
+            (layout.risk, format!("Risk: {}", risk_label(self.risk))),
+        ] {
+            frame.write_line_with_fallback_style(
+                LocalRect::terminal(row),
+                &Line::from(text),
+                eval_modal_theme().text,
+            );
+        }
         render_input_box(
             layout.primary,
             frame,
@@ -1574,24 +1599,24 @@ impl RecordGenerationWizard {
             if !self.metadata_focus() {
                 self.focus = RecordGenerationField::Branch;
             }
-        } else if event_click_in(event, layout.choice) {
+        } else if event_click_in(event, layout.campaign) {
             self.focus = RecordGenerationField::Campaign;
             self.campaign_index =
                 cycle_index(self.campaign_choices.len(), self.campaign_index, true);
             return true;
-        } else if event_click_in(event, layout.choice_alt) {
+        } else if event_click_in(event, layout.parent) {
             self.focus = RecordGenerationField::Parent;
             self.parent_index = cycle_index(self.parent_choices.len(), self.parent_index, true);
             return true;
-        } else if event_click_in(event, layout.choice_second) {
+        } else if event_click_in(event, layout.kind) {
             self.focus = RecordGenerationField::Kind;
             self.delta_kind = cycle_delta_kind(self.delta_kind, true);
             return true;
-        } else if event_click_in(event, layout.choice_second_alt) {
+        } else if event_click_in(event, layout.risk) {
             self.focus = RecordGenerationField::Risk;
             self.risk = cycle_risk(self.risk, true);
             return true;
-        } else if event_click_in(event, layout.choice_third) {
+        } else if event_click_in(event, layout.run) {
             self.focus = RecordGenerationField::Run;
             self.run_index = cycle_index(self.run_choices.len(), self.run_index, true);
             return true;
@@ -1669,7 +1694,10 @@ impl RecordGenerationWizard {
             return Err("summary is required".to_string());
         }
         if self.selected_run().label.ends_with(" (duplicate)") && !self.allow_duplicate_run {
-            return Err("selected run is already attached; press D to allow duplicate".to_string());
+            return Err(
+                "the selected run is already attached; allow a duplicate run to record it again"
+                    .to_string(),
+            );
         }
         let branch = input_text(&self.branch);
         if branch.is_empty() || sanitize_id(&branch) != branch {
@@ -1711,6 +1739,22 @@ impl RecordGenerationWizard {
     }
 }
 
+/// The keys that toggle duplicates in the host's effective keymap, as the active hints name them.
+fn toggle_duplicate_keys() -> Option<String> {
+    let description = crate::keybindings::description(
+        crate::keybindings::WIZARD,
+        crate::keybindings::TOGGLE_DUPLICATE,
+    )?;
+    ACTIVE_HINTS.with(|hints| {
+        hints
+            .borrow()
+            .iter()
+            .flatten()
+            .find(|(_, label)| *label == description)
+            .map(|(keys, _)| keys.clone())
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 struct WizardLayout {
     primary: Rect,
@@ -1718,9 +1762,11 @@ struct WizardLayout {
     tertiary: Rect,
     choice: Rect,
     choice_alt: Rect,
-    choice_second: Rect,
-    choice_second_alt: Rect,
-    choice_third: Rect,
+    run: Rect,
+    campaign: Rect,
+    parent: Rect,
+    kind: Rect,
+    risk: Rect,
 }
 
 fn wizard_layout(area: Rect) -> WizardLayout {
@@ -1745,6 +1791,12 @@ fn wizard_layout(area: Rect) -> WizardLayout {
         u16::try_from(rect.width).unwrap_or(u16::MAX),
         u16::try_from(rect.height).unwrap_or(u16::MAX),
     );
+    // A row the body has no room for is empty, and neither painted nor clickable.
+    let row = |index: u16| {
+        Rect::new(body.x, body.y.saturating_add(index), body.width, 1).intersection(body)
+    };
+    let kind_and_risk = row(17);
+    let half = kind_and_risk.width / 2;
     WizardLayout {
         primary: Rect::new(body.x, body.y.saturating_add(4), body.width, 4),
         secondary: Rect::new(body.x, body.y.saturating_add(8), body.width, 4),
@@ -1756,14 +1808,16 @@ fn wizard_layout(area: Rect) -> WizardLayout {
             body.width / 2,
             1,
         ),
-        choice_second: Rect::new(body.x, body.y.saturating_add(18), body.width / 2, 1),
-        choice_second_alt: Rect::new(
-            body.x.saturating_add(body.width / 2),
-            body.y.saturating_add(18),
-            body.width / 2,
-            1,
+        run: row(1),
+        campaign: row(3),
+        parent: row(16),
+        kind: Rect::new(kind_and_risk.x, kind_and_risk.y, half, kind_and_risk.height),
+        risk: Rect::new(
+            kind_and_risk.x.saturating_add(half),
+            kind_and_risk.y,
+            kind_and_risk.width.saturating_sub(half),
+            kind_and_risk.height,
         ),
-        choice_third: Rect::new(body.x, body.y.saturating_add(19), body.width, 1),
     }
 }
 
@@ -1806,6 +1860,7 @@ fn render_input_box(
     );
 }
 
+/// Whether the event was the input's own. Submitting is not: it submits the wizard.
 fn handle_input_box(area: Rect, state: &mut TextInputState, event: &Event, focused: bool) -> bool {
     if !focused && !event_click_in(event, area) {
         return false;
@@ -1815,7 +1870,6 @@ fn handle_input_box(area: Rect, state: &mut TextInputState, event: &Event, focus
             .handle_event(state, event),
         bmux_tui_components::text_input::TextInputOutcome::Edited
             | bmux_tui_components::text_input::TextInputOutcome::Redraw
-            | bmux_tui_components::text_input::TextInputOutcome::Submitted
     )
 }
 
@@ -1890,7 +1944,9 @@ fn campaign_run_choices(data: &EvalCampaignData) -> Result<(Vec<RecordRunChoice>
         .generations
         .iter()
         .filter_map(|generation| generation.run_dir.as_ref())
+        .map(|run_dir| canonical_path(run_dir))
         .collect::<std::collections::BTreeSet<_>>();
+    let is_used = |run_dir: &std::path::Path| used_runs.contains(&canonical_path(run_dir));
     let all_runs = discover_runs(&runs_root)
         .into_iter()
         .filter(|run| run.suite_id == data.campaign.suite_id)
@@ -1906,7 +1962,7 @@ fn campaign_run_choices(data: &EvalCampaignData) -> Result<(Vec<RecordRunChoice>
         run_dir: None,
     }];
     choices.extend(all_runs.iter().map(|run| RecordRunChoice {
-        label: if used_runs.contains(&run.run_dir) {
+        label: if is_used(&run.run_dir) {
             format!("{} (duplicate)", run.run_id)
         } else {
             run.run_id.clone()
@@ -1919,10 +1975,15 @@ fn campaign_run_choices(data: &EvalCampaignData) -> Result<(Vec<RecordRunChoice>
             choice
                 .run_dir
                 .as_ref()
-                .is_some_and(|run_dir| !used_runs.contains(run_dir))
+                .is_some_and(|run_dir| !is_used(run_dir))
         })
         .unwrap_or(0);
     Ok((choices, index))
+}
+
+/// The path a campaign stores for a run, whatever way the run was found.
+fn canonical_path(path: &std::path::Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn campaign_parent_choices(data: &EvalCampaignData) -> Vec<RecordParentChoice> {
@@ -5803,5 +5864,203 @@ mod interaction_tests {
         }
 
         assert_eq!(input_text(&state), "query data");
+    }
+
+    struct Host(bcode_plugin_sdk::tui::keymap::KeymapRegistry);
+
+    impl Host {
+        fn new(overrides: &[(&str, &str)]) -> Self {
+            let wizard = overrides
+                .iter()
+                .map(|(key, action)| ((*key).to_string(), (*action).to_string()))
+                .collect();
+            Self(
+                bcode_plugin_sdk::tui::keymap::controls::resolve_registry(
+                    crate::keybindings::actions(),
+                    [(crate::keybindings::WIZARD.to_string(), wizard)].into(),
+                )
+                .expect("keymap"),
+            )
+        }
+    }
+
+    impl bcode_plugin_sdk::tui::PluginTuiHost for Host {
+        fn spawn(&self, _task: bcode_plugin_sdk::tui::PluginTask) {}
+        fn spawn_blocking(&self, _task: Box<dyn FnOnce() + Send + 'static>) {}
+        fn request_redraw(&self) {}
+        fn keymap_action(&self, scope: &str, stroke: KeyStroke) -> Option<String> {
+            self.0.action_for_key(scope, stroke).map(str::to_owned)
+        }
+        fn keymap_keys(&self, scope: &str, action: &str) -> Vec<String> {
+            self.0
+                .keys_for_action(scope, action)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        }
+        fn keymap_is_overridden(&self, scope: &str, stroke: KeyStroke) -> bool {
+            self.0.is_overridden_key(scope, stroke)
+        }
+    }
+
+    fn text_of(surface: &mut EvalRunPickerSurface, host: &Host) -> String {
+        let area = Rect::new(0, 0, 160, 44);
+        let mut buffer = Buffer::empty(area);
+        surface.render_with_host(
+            area,
+            &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+            None,
+            host,
+        );
+        (0..area.height)
+            .filter_map(|row| buffer.row_symbols(row))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A project with one attached run in one campaign.
+    fn project() -> (tempfile::TempDir, std::path::PathBuf) {
+        let root = tempfile::tempdir().expect("project");
+        let suite = root.path().join("suite.toml");
+        bcode_eval::init_suite(root.path(), "suite", "Suite").expect("suite");
+        let runs = root.path().join("evals/runs");
+        let run = bcode_eval::run_suite(&bcode_eval::EvalRunOptions {
+            suite_path: suite.clone(),
+            output_root: runs.clone(),
+            run_id: Some("first".into()),
+        })
+        .expect("run");
+        bcode_eval::start_improvement_campaign(
+            &suite,
+            bcode_eval::EvalImprovementStartOptions {
+                output_root: root.path().join("evals/improvements"),
+                campaign_id: Some("campaign".into()),
+                name: None,
+                baseline_run: Some(run.manifest.output_dir),
+                objective: super::EvalImprovementObjective::Progression,
+            },
+        )
+        .expect("campaign");
+        (root, runs)
+    }
+
+    #[test]
+    fn open_latest_opens_a_run_even_when_there_is_a_campaign() {
+        let (_root, runs) = project();
+        let mut surface = EvalRunPickerSurface::load(runs);
+        assert_eq!(surface.campaigns.len(), 1);
+        surface.open_latest_run();
+        assert!(surface.embedded_campaign.is_none());
+        assert_eq!(
+            surface
+                .embedded_viewer
+                .as_ref()
+                .expect("run viewer")
+                .data
+                .result
+                .manifest
+                .run_id,
+            "first"
+        );
+        assert_eq!(
+            surface.selected_run_summary().expect("selected").run_id,
+            "first"
+        );
+
+        let mut empty = EvalRunPickerSurface::load("/nonexistent/evals/runs".into());
+        empty.open_latest_run();
+        assert!(empty.status.contains("no eval runs"));
+    }
+
+    #[test]
+    fn the_shown_key_allows_an_attached_run_to_be_recorded_again() {
+        let toggle = crate::keybindings::TOGGLE_DUPLICATE;
+        for (overrides, key) in [(vec![], "alt+d"), (vec![("ctrl+t", toggle)], "ctrl+t")] {
+            let host = Host::new(&overrides);
+            let (_root, runs) = project();
+            let mut surface = EvalRunPickerSurface::load(runs);
+            let data =
+                crate::eval_data::EvalCampaignData::load(surface.campaigns[0].campaign_dir.clone())
+                    .expect("campaign");
+            let mut wizard =
+                super::EvalWizard::record_generation_for_campaign(&data, None).expect("wizard");
+            let super::EvalWizard::RecordGeneration(record) = &mut wizard else {
+                panic!("record wizard")
+            };
+            // The only run is attached already, though the campaign and the picker name it by
+            // different paths.
+            assert_eq!(record.selected_run().label, "no run");
+            record.run_index = 1;
+            assert_eq!(record.selected_run().label, "first (duplicate)");
+            surface.active_wizard = Some(wizard);
+
+            let shown = text_of(&mut surface, &host);
+            assert!(
+                shown.contains(&format!("Allow duplicate run: no ({key} toggles)")),
+                "{shown}"
+            );
+            // The inputs hide none of the choices.
+            for choice in [
+                "Run: first",
+                "Campaign: campaign",
+                "Parent: 0000",
+                "Kind: ",
+                "Risk: ",
+            ] {
+                assert!(shown.contains(choice), "{choice}: {shown}");
+            }
+            let submit = Event::Key(KeyStroke::simple(KeyCode::Enter));
+            surface.handle_event(&submit, &host);
+            assert!(text_of(&mut surface, &host).contains("already attached"));
+
+            let stroke = bmux_keyboard::parse_key_stroke(key).expect("key");
+            surface.handle_event(&Event::Key(stroke), &host);
+            assert!(text_of(&mut surface, &host).contains("Allow duplicate run: yes"));
+            surface.handle_event(&submit, &host);
+            assert!(surface.active_wizard.is_none(), "{}", surface.status);
+            assert!(surface.status.contains("recorded generation 0001"));
+        }
+    }
+
+    #[test]
+    fn enter_submits_a_decision_once_it_has_a_rationale() {
+        let (_root, runs) = project();
+        let surface = EvalRunPickerSurface::load(runs);
+        let campaign = surface.campaigns[0].campaign_dir.clone();
+        bcode_eval::record_improvement_generation(bcode_eval::EvalImprovementRecordOptions {
+            campaign: campaign.clone(),
+            parent_id: None,
+            branch: "main".into(),
+            delta_kind: bcode_eval_models::EvalImprovementDeltaKind::Mixed,
+            summary: "Change".into(),
+            run: None,
+            patch: None,
+            overlays: Vec::new(),
+            affected_files: Vec::new(),
+            affected_surfaces: Vec::new(),
+            expected_impact: None,
+            risk: bcode_eval_models::EvalImprovementRisk::Low,
+            rationale: None,
+        })
+        .expect("generation");
+        let data = crate::eval_data::EvalCampaignData::load(campaign).expect("campaign");
+        let generation = data.generations.last().expect("generation");
+        let mut wizard = super::EvalWizard::decide_generation(
+            &data,
+            generation,
+            bcode_eval_models::EvalImprovementVerdictStatus::Promoted,
+        )
+        .expect("wizard");
+        let area = Rect::new(0, 0, 160, 44);
+        let enter = Event::Key(KeyStroke::simple(KeyCode::Enter));
+        assert!(matches!(
+            wizard.handle_event(area, &enter),
+            super::EvalWizardOutcome::Redraw
+        ));
+        wizard.handle_event(area, &Event::Key(KeyStroke::simple(KeyCode::Char('y'))));
+        assert!(matches!(
+            wizard.handle_event(area, &enter),
+            super::EvalWizardOutcome::Complete(_)
+        ));
     }
 }

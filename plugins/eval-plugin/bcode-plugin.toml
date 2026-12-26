@@ -570,6 +570,9 @@ keymap_actions = [
     { id = "bcode.eval.text.select_end", scope = "eval-wizard", description = "Select to boundary end", defaults = [
         "shift+end",
     ] },
+    { id = "bcode.eval.wizard.toggle_duplicate", scope = "eval-wizard", description = "Allow duplicate run", defaults = [
+        "alt+d",
+    ] },
 ]
 
 [[services]]

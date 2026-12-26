@@ -42,7 +42,8 @@ tokio = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros"] }
+tempfile = { workspace = true }
+tokio    = { workspace = true, features = ["macros"] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one

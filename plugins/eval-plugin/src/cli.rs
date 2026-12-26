@@ -93,7 +93,7 @@ fn read_xray_token(path: &std::path::Path) -> Result<String, CliError> {
 fn surface_outcome(kind: &str, run: Option<PathBuf>) -> StaticCliOutcome {
     let mut options = BTreeMap::new();
     if let Some(run) = run {
-        options.insert("run".into(), run.to_string_lossy().into_owned());
+        options.insert("run_path".into(), run.to_string_lossy().into_owned());
     }
     StaticCliOutcome {
         host_action: Some(StaticCliHostAction::OpenTuiSurface {

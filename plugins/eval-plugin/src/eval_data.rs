@@ -639,8 +639,8 @@ const MAX_ARTIFACT_BYTES: u64 = 1_048_576;
 
 /// Load a repetition's first artifact of a kind, reading at most 1 MiB.
 ///
-/// A bare file name is looked up in the repetition's directory below `run_dir`, a longer relative
-/// path below `run_dir` itself. Returns `None` when there is no such artifact, its path is absolute
+/// A relative path is looked up below the repetition's directory unless it already starts there,
+/// see [`bcode_eval::artifact_path`]. Returns `None` when there is no such artifact, its path is absolute
 /// or leads outside `run_dir`, or it is not a readable file.
 #[must_use]
 pub fn load_repetition_artifact(
@@ -652,19 +652,10 @@ pub fn load_repetition_artifact(
         .artifacts
         .iter()
         .find(|artifact| artifact.kind == kind)?;
-    let relative = if artifact.path.is_absolute() {
+    if artifact.path.is_absolute() {
         return None;
-    } else if artifact.path.components().count() > 1 {
-        artifact.path.clone()
-    } else {
-        PathBuf::from("cases")
-            .join(&repetition.case_id)
-            .join("variants")
-            .join(&repetition.variant_id)
-            .join("repetitions")
-            .join(format!("{:04}", repetition.repetition))
-            .join(&artifact.path)
-    };
+    }
+    let relative = bcode_eval::artifact_path(repetition, artifact);
     let canonical_root = run_dir.canonicalize().ok()?;
     let path = canonical_root.join(relative).canonicalize().ok()?;
     if !path.starts_with(&canonical_root) || !path.is_file() {
@@ -741,6 +732,21 @@ mod tests {
         assert!(result.is_none());
         let _ = fs::remove_file(outside);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn nested_artifacts_are_found_below_their_repetition() {
+        let root = tempfile::tempdir().expect("run root");
+        let nested = "cases/case/variants/variant/repetitions/0001/xray/manifest.json";
+        let path = root.path().join(nested);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        fs::write(&path, "recording").expect("write artifact");
+        for recorded in ["xray/manifest.json", nested] {
+            let artifact =
+                load_repetition_artifact(root.path(), &repetition(recorded.into()), "diff")
+                    .expect("load artifact");
+            assert_eq!(artifact.text, "recording");
+        }
     }
 
     #[test]

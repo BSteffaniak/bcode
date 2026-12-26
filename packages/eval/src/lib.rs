@@ -3496,6 +3496,24 @@ pub fn capture_expected_patch(
     )
 }
 
+/// An artifact's path below its run directory; absolute paths stay as they are.
+///
+/// Executors record artifacts relative to the repetition, the runner relative to the run.
+#[must_use]
+pub fn artifact_path(repetition: &EvalRepetitionResult, artifact: &EvalArtifactRef) -> PathBuf {
+    let directory = PathBuf::from("cases")
+        .join(&repetition.case_id)
+        .join("variants")
+        .join(&repetition.variant_id)
+        .join("repetitions")
+        .join(format!("{:04}", repetition.repetition));
+    if artifact.path.is_absolute() || artifact.path.starts_with(&directory) {
+        artifact.path.clone()
+    } else {
+        directory.join(&artifact.path)
+    }
+}
+
 /// Load an eval run result from `summary.json` or a run directory.
 ///
 /// # Errors
@@ -3667,24 +3685,11 @@ fn artifact_links(repetition: &EvalRepetitionResult) -> String {
         .artifacts
         .iter()
         .map(|artifact| {
-            let path = report_artifact_path(repetition, artifact);
+            let path = artifact_path(repetition, artifact);
             format!("[{}]({})", artifact.kind, display_from_current_dir(path))
         })
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-fn report_artifact_path(repetition: &EvalRepetitionResult, artifact: &EvalArtifactRef) -> PathBuf {
-    if artifact.path.is_absolute() || artifact.path.components().count() > 1 {
-        return artifact.path.clone();
-    }
-    PathBuf::from("cases")
-        .join(&repetition.case_id)
-        .join("variants")
-        .join(&repetition.variant_id)
-        .join("repetitions")
-        .join(format!("{:04}", repetition.repetition))
-        .join(&artifact.path)
 }
 
 fn stable_text_hash(value: &str) -> u64 {
