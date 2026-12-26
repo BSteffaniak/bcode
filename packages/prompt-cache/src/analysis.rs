@@ -201,11 +201,13 @@ fn record_measurements(analysis: &mut PromptCacheAnalysis, rounds: &[CacheRoundO
                 > pair[0].cached_input_tokens.unwrap_or_default()
         })
         .count();
-    let sum = |field: fn(&CacheRoundObservation) -> Option<u32>| -> f64 {
+    // `None` when no round reported the field, which is not a count of zero.
+    let sum = |field: fn(&CacheRoundObservation) -> Option<u32>| -> Option<f64> {
         rounds
             .iter()
-            .map(|round| f64::from(field(round).unwrap_or_default()))
-            .sum()
+            .filter_map(field)
+            .map(f64::from)
+            .reduce(|sum, tokens| sum + tokens)
     };
     let input = sum(|round| round.input_tokens);
     let cached = sum(|round| round.cached_input_tokens);
@@ -213,33 +215,25 @@ fn record_measurements(analysis: &mut PromptCacheAnalysis, rounds: &[CacheRoundO
     let uncached = sum(|round| round.uncached_input_tokens);
     let dropped = rounds
         .iter()
-        .map(|round| usize_f64(round.dropped_cache_points.unwrap_or_default()))
-        .sum::<f64>();
+        .filter_map(|round| round.dropped_cache_points)
+        .map(usize_f64)
+        .reduce(|sum, dropped| sum + dropped);
 
     let late_start = eligible.len().saturating_sub(eligible.len() / 3);
     let late = &eligible[late_start.min(eligible.len())..];
-    let late_input = late
+    let late_ratio = late
         .iter()
-        .map(|round| f64::from(round.input_tokens.unwrap_or_default()))
-        .sum::<f64>();
-    let late_uncached = late
-        .iter()
-        .map(|round| f64::from(round.uncached_input_tokens.unwrap_or_default()))
-        .sum::<f64>();
-    let late_ratio = if late_input > 0.0 {
-        late_uncached / late_input
-    } else {
-        0.0
-    };
-    let final_input = rounds
+        .filter_map(|round| round.uncached_input_tokens.zip(round.input_tokens))
+        .map(|(uncached, input)| (f64::from(uncached), f64::from(input)))
+        .reduce(|sum, round| (sum.0 + round.0, sum.1 + round.1))
+        .filter(|(_, input)| *input > 0.0)
+        .map(|(uncached, input)| uncached / input);
+    let write_amplification = rounds
         .last()
         .and_then(|round| round.input_tokens)
-        .map_or(0.0, f64::from);
-    let write_amplification = if final_input > 0.0 {
-        writes / final_input
-    } else {
-        0.0
-    };
+        .filter(|input| *input > 0)
+        .zip(writes)
+        .map(|(input, writes)| writes / f64::from(input));
 
     // A tiny cached prefix can make every round a "hit" while nearly all input is
     // reprocessed at the user-turn boundary. Keep this separate from tool-loop ratios.
@@ -269,13 +263,19 @@ fn record_measurements(analysis: &mut PromptCacheAnalysis, rounds: &[CacheRoundO
         measurement::CACHED_INPUT_INCREASE_COUNT,
         usize_f64(increases),
     );
-    analysis.measure(measurement::INPUT_TOKENS, input);
-    analysis.measure(measurement::CACHED_INPUT_TOKENS, cached);
-    analysis.measure(measurement::CACHE_WRITE_INPUT_TOKENS, writes);
-    analysis.measure(measurement::UNCACHED_INPUT_TOKENS, uncached);
-    analysis.measure(measurement::LATE_UNCACHED_RATIO, late_ratio);
-    analysis.measure(measurement::WRITE_AMPLIFICATION, write_amplification);
-    analysis.measure(measurement::DROPPED_CACHE_POINTS, dropped);
+    for (name, value) in [
+        (measurement::INPUT_TOKENS, input),
+        (measurement::CACHED_INPUT_TOKENS, cached),
+        (measurement::CACHE_WRITE_INPUT_TOKENS, writes),
+        (measurement::UNCACHED_INPUT_TOKENS, uncached),
+        (measurement::LATE_UNCACHED_RATIO, late_ratio),
+        (measurement::WRITE_AMPLIFICATION, write_amplification),
+        (measurement::DROPPED_CACHE_POINTS, dropped),
+    ] {
+        if let Some(value) = value {
+            analysis.measure(name, value);
+        }
+    }
 }
 
 fn usize_f64(value: usize) -> f64 {
@@ -470,5 +470,27 @@ mod tests {
         let measurements = measure_rounds(&[]);
         assert_close(measurements[measurement::ROUND_COUNT], 0.0);
         assert_close(measurements[measurement::HIT_ROUND_RATIO], 0.0);
+    }
+
+    #[test]
+    fn usage_no_round_reported_is_absent_rather_than_zero() {
+        let unreported = CacheRoundObservation::default;
+        for rounds in [vec![], vec![unreported(), unreported(), unreported()]] {
+            let measurements = measure_rounds(&rounds);
+            for name in [
+                measurement::INPUT_TOKENS,
+                measurement::CACHED_INPUT_TOKENS,
+                measurement::CACHE_WRITE_INPUT_TOKENS,
+                measurement::UNCACHED_INPUT_TOKENS,
+                measurement::LATE_UNCACHED_RATIO,
+                measurement::WRITE_AMPLIFICATION,
+                measurement::DROPPED_CACHE_POINTS,
+            ] {
+                assert!(!measurements.contains_key(name), "{name}");
+            }
+        }
+        let measurements = measure_rounds(&[round(0, 100, 0, 0), unreported()]);
+        assert_close(measurements[measurement::INPUT_TOKENS], 100.0);
+        assert_close(measurements[measurement::CACHE_WRITE_INPUT_TOKENS], 0.0);
     }
 }
