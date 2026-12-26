@@ -83,8 +83,8 @@ enum ProxyCommand {
     },
     /// Builds and starts brouter as a child process, plus the proxy, with multiplexed logs.
     ///
-    /// Needs Cargo and must be run inside the Bcode repository. Without `--no-build`, the
-    /// `brouter` next to this executable, or else on `PATH`, is started after a debug build.
+    /// Needs Cargo and must be run inside the Bcode repository. Without `--no-build`, it makes a
+    /// debug build of `brouter` and starts that.
     Up {
         /// Path to the brouter TOML config passed to the backend.
         ///
@@ -431,11 +431,13 @@ async fn run_up(
 ) -> anyhow::Result<()> {
     // The backend would refuse it too, but only after the build.
     brouter_config::named_config_path(config.as_deref())?;
-    if !no_build {
-        build_backend().await?;
-    }
+    let binary = if no_build {
+        None
+    } else {
+        Some(build_backend().await?)
+    };
 
-    let mut backend = spawn_backend(config, backend_port, no_build)?;
+    let mut backend = spawn_backend(config, backend_port, binary)?;
     if let Some(stdout) = backend.stdout.take() {
         spawn_output_task(stdout, "backend stdout");
     }
@@ -481,30 +483,46 @@ async fn run_up(
     }
 }
 
-async fn build_backend() -> anyhow::Result<()> {
+/// Builds the backend and returns the path of its binary, as another `brouter`, such as an
+/// installed one, may be older.
+async fn build_backend() -> anyhow::Result<PathBuf> {
     info!("building brouter backend");
-    let status = Command::new("cargo")
+    let output = Command::new("cargo")
         .args(["build", "--package", "brouter_cli", "--bin", "brouter"])
-        .status()
+        .args(["--message-format", "json-render-diagnostics"])
+        .stderr(Stdio::inherit())
+        .output()
         .await?;
-    if !status.success() {
-        anyhow::bail!("backend build failed with {status}");
+    if !output.status.success() {
+        anyhow::bail!("backend build failed with {}", output.status);
     }
-    Ok(())
+    built_binary(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| anyhow::anyhow!("cargo did not name the brouter binary that it built"))
 }
 
+/// Finds the path of the `brouter` binary in the JSON messages of a Cargo build.
+fn built_binary(messages: &str) -> Option<PathBuf> {
+    messages
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["target"]["name"] == "brouter")
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+}
+
+/// Starts the binary of the backend, or `cargo run` if there is none.
 fn spawn_backend(
     config: Option<PathBuf>,
     backend_port: u16,
-    use_cargo_run: bool,
+    binary: Option<PathBuf>,
 ) -> anyhow::Result<Child> {
-    let mut command = if use_cargo_run {
-        let mut command = Command::new("cargo");
-        command.args(["run", "--package", "brouter_cli", "--bin", "brouter", "--"]);
-        command
-    } else {
-        Command::new(resolve_backend_binary())
-    };
+    let mut command = binary.map_or_else(
+        || {
+            let mut command = Command::new("cargo");
+            command.args(["run", "--package", "brouter_cli", "--bin", "brouter", "--"]);
+            command
+        },
+        Command::new,
+    );
 
     command.args(["serve", "--port", &backend_port.to_string()]);
     if let Some(config) = config {
@@ -516,14 +534,6 @@ fn spawn_backend(
         .kill_on_drop(true)
         .spawn()
         .map_err(Into::into)
-}
-
-fn resolve_backend_binary() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|parent| parent.join("brouter")))
-        .filter(|path| path.exists())
-        .unwrap_or_else(|| PathBuf::from("brouter"))
 }
 
 fn spawn_output_task<R>(reader: R, label: &'static str)
@@ -586,6 +596,23 @@ mod tests {
     use axum::response::IntoResponse;
     use futures_util::stream;
     use serde_json::Value;
+
+    #[test]
+    fn the_binary_that_cargo_built_is_found() {
+        let messages = [
+            r#"{"reason":"compiler-artifact","target":{"name":"build-script-build"},"executable":"/t/build"}"#,
+            r#"{"reason":"compiler-artifact","target":{"name":"brouter_cli"},"executable":null}"#,
+            "a line of a build script",
+            r#"{"reason":"compiler-artifact","target":{"name":"brouter"},"executable":"/t/debug/brouter"}"#,
+            r#"{"reason":"build-finished","success":true}"#,
+        ];
+
+        assert_eq!(
+            built_binary(&messages.join("\n")),
+            Some(PathBuf::from("/t/debug/brouter"))
+        );
+        assert_eq!(built_binary(messages[1]), None);
+    }
 
     async fn serve(app: Router) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
