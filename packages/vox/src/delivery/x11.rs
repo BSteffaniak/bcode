@@ -1,8 +1,8 @@
-//! Conservative XTEST adapter using only the active unmodified keymap.
+//! Conservative XTEST adapter using only the active keymap, with and without Shift.
 //!
-//! Never remaps the server keyboard, emits modifiers, or falls back to clipboard.
-//! Input not representable by an unmodified key is rejected before the first
-//! event. This intentionally has less Unicode coverage than the Wayland sink.
+//! Never remaps the server keyboard, emits other modifiers, or falls back to clipboard.
+//! Input that needs anything else is rejected before the first event. This
+//! intentionally has less Unicode coverage than the Wayland sink.
 use std::collections::BTreeMap;
 use std::io::{self, IoSlice};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,15 +10,17 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-use x11rb::connection::{Connection, RequestConnection};
-use x11rb::protocol::xkb::{ConnectionExt as _, ID};
-use x11rb::protocol::xproto::{ConnectionExt as _, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
+use x11rb::connection::RequestConnection;
+use x11rb::protocol::xkb::{ConnectionExt as _, ID, KeySymMap, KeyType, MapPart};
+use x11rb::protocol::xproto::{
+    ConnectionExt as _, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, Keycode, Keysym, ModMask,
+};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::reexports::x11rb_protocol::{parse_display, xauth};
 use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
 use x11rb::utils::RawFdContainer;
 
-use super::{KeyEvents, key_pair, prepare};
+use super::{KeyEvents, key_chord, prepare};
 use crate::contracts::{Cancellation, Error, Result, TextSink};
 
 pub(super) struct X11Sink {
@@ -65,31 +67,29 @@ impl X11Sink {
                 "X11 text safety requires XKB state discovery".into(),
             ));
         }
-        let setup = connection.setup();
-        let first = setup.min_keycode;
-        let count = setup
-            .max_keycode
-            .checked_sub(first)
-            .and_then(|value| value.checked_add(1))
-            .ok_or_else(failure)?;
         cancel.check()?;
-        let mapping = connection
-            .get_keyboard_mapping(first, count)
-            .map_err(|_| failure())?
-            .reply()
-            .map_err(|_| failure())?;
-        let codes = unmodified_codes(first, mapping.keysyms_per_keycode, &mapping.keysyms)?;
+        let chords = keyboard_chords(&connection)?;
         // Whole-text preflight prevents unsupported characters late in the text
         // from producing a known partial delivery.
-        let keys: Vec<u32> = output.chars().map(|character| {
-            codes.get(&keysym(character)).copied().map(u32::from)
-                .ok_or_else(|| Error::Unsupported("text is not representable by unmodified X11 keys; use Wayland or explicit clipboard".into()))
-        }).collect::<Result<_>>()?;
+        let text: Vec<&[u32]> = output
+            .chars()
+            .map(|character| {
+                chords
+                    .get(&keysym(character))
+                    .map(Vec::as_slice)
+                    .ok_or_else(|| {
+                        Error::Unsupported(
+                            "text needs more than plain and Shift keys of the X11 keymap".into(),
+                        )
+                    })
+            })
+            .collect::<Result<_>>()?;
         let mut session = Session {
             connection,
-            pending_press: None,
+            held: 0,
+            unchecked: Vec::new(),
         };
-        for key in keys {
+        for chord in text {
             cancel.check()?;
             // Fail rather than turn literal text into a user's held-key chord.
             // A physical key may still change between this query and injection;
@@ -120,7 +120,7 @@ impl X11Sink {
             {
                 return Err(Error::Unsupported("X11 modifiers or alternate keyboard groups are active; text delivery stopped without retry".into()));
             }
-            key_pair(&mut session, key, cancel)?;
+            key_chord(&mut session, chord, cancel)?;
         }
         cancel.check()
     }
@@ -141,82 +141,147 @@ const fn keysym(character: char) -> u32 {
     }
 }
 
-fn unmodified_codes(first: u8, width: u8, symbols: &[u32]) -> Result<BTreeMap<u32, u8>> {
-    if width == 0 || !symbols.len().is_multiple_of(usize::from(width)) {
-        return Err(failure());
-    }
-    let mut codes = BTreeMap::new();
-    for (offset, row) in symbols.chunks(usize::from(width)).enumerate() {
-        let code = first
-            .checked_add(u8::try_from(offset).map_err(|_| failure())?)
+/// Ask the server which keys produce which symbols, see [`chords`].
+fn keyboard_chords(
+    connection: &RustConnection<BoundedStream>,
+) -> Result<BTreeMap<Keysym, Vec<u32>>> {
+    let none = MapPart::from(0_u16);
+    let keymap = connection
+        .xkb_get_map(
+            ID::USE_CORE_KBD.into(),
+            MapPart::KEY_TYPES | MapPart::KEY_SYMS,
+            none,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0_u16.into(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        .map_err(|_| failure())?
+        .reply()
+        .map_err(|_| failure())?;
+    let modifiers = connection
+        .get_modifier_mapping()
+        .map_err(|_| failure())?
+        .reply()
+        .map_err(|_| failure())?;
+    // The first of the eight equally long rows lists the keys that act as Shift.
+    let shifts = &modifiers.keycodes[..modifiers.keycodes.len() / 8];
+    chords(
+        keymap.first_key_sym,
+        &keymap.map.types_rtrn.ok_or_else(failure)?,
+        &keymap.map.syms_rtrn.ok_or_else(failure)?,
+        shifts,
+    )
+}
+
+/// The keys to press together for each symbol that the first group has without a modifier or
+/// with Shift. `keys` begins at keycode `first`; a symbol without Shift is preferred.
+fn chords(
+    first: Keycode,
+    types: &[KeyType],
+    keys: &[KeySymMap],
+    shifts: &[Keycode],
+) -> Result<BTreeMap<Keysym, Vec<u32>>> {
+    const SHIFT_KEYS: [Keysym; 2] = [0xffe1, 0xffe2];
+    let mut plain = BTreeMap::new();
+    let mut shifted = Vec::new();
+    let mut shift = None;
+    for (offset, key) in keys.iter().enumerate() {
+        let code = u8::try_from(offset)
+            .ok()
+            .and_then(|offset| first.checked_add(offset))
             .ok_or_else(failure)?;
-        if row[0] != 0 {
-            codes.entry(row[0]).or_insert(code);
+        let groups = key.group_info & 0x0f;
+        if groups == 0 {
+            continue;
+        }
+        let kind = types
+            .get(usize::from(key.kt_index[0]))
+            .ok_or_else(failure)?;
+        let symbols = key.syms.get(..usize::from(key.width)).ok_or_else(failure)?;
+        // Modifiers select a level of the key's type, and the first one unless it says otherwise.
+        let level = kind
+            .map
+            .iter()
+            .find(|entry| entry.active && entry.mods_mask == ModMask::SHIFT)
+            .map_or(0, |entry| usize::from(entry.level));
+        if let Some(&symbol) = symbols.first().filter(|symbol| **symbol != 0) {
+            plain.entry(symbol).or_insert_with(|| vec![u32::from(code)]);
+            if shift.is_none() && SHIFT_KEYS.contains(&symbol) && shifts.contains(&code) {
+                shift = Some(code);
+            }
+        }
+        if let Some(&symbol) = symbols.get(level).filter(|symbol| **symbol != 0) {
+            shifted.push((symbol, code));
         }
     }
-    Ok(codes)
+    let mut chords = plain;
+    if let Some(shift) = shift {
+        for (symbol, code) in shifted {
+            chords
+                .entry(symbol)
+                .or_insert_with(|| vec![u32::from(shift), u32::from(code)]);
+        }
+    }
+    Ok(chords)
 }
 
 struct Session {
     connection: RustConnection<BoundedStream>,
-    pending_press: Option<u64>,
+    /// Number of keys pressed and not yet released.
+    held: usize,
+    /// Requests whose errors nobody has looked at yet.
+    unchecked: Vec<u64>,
 }
 impl KeyEvents for Session {
     fn press(&mut self, key: u32) -> Result<()> {
-        let code = u8::try_from(key).map_err(|_| failure())?;
+        self.held += 1;
         self.connection
             .stream()
             .cleanup
             .store(true, Ordering::Release);
-        let cookie = self
-            .connection
-            .xtest_fake_input(
-                KEY_PRESS_EVENT,
-                code,
-                x11rb::CURRENT_TIME,
-                x11rb::NONE,
-                0,
-                0,
-                0,
-            )
-            .map_err(|_| failure())?;
-        self.pending_press = Some(cookie.sequence_number());
-        // Do not wait for a reply with a key held down. The release is queued
-        // next, before either request is checked or cancellation is observed.
-        std::mem::forget(cookie);
-        Ok(())
+        self.send(KEY_PRESS_EVENT, key)
     }
     fn release(&mut self, key: u32) -> Result<()> {
-        let result = self.release_checked(key);
+        let sent = self.send(KEY_RELEASE_EVENT, key);
+        self.held -= 1;
+        // Do not wait for a reply with a key held down: only the last release waits, for
+        // all events of the chord, and only then is cancellation observed again.
+        if self.held > 0 {
+            return sent;
+        }
+        let checked = std::mem::take(&mut self.unchecked)
+            .into_iter()
+            .try_for_each(|sequence| self.connection.check_for_error(sequence))
+            .map_err(|_| failure());
         self.connection
             .stream()
             .cleanup
             .store(false, Ordering::Release);
-        result
+        sent.and(checked)
     }
 }
 impl Session {
-    fn release_checked(&mut self, key: u32) -> Result<()> {
+    fn send(&mut self, event: u8, key: u32) -> Result<()> {
         let code = u8::try_from(key).map_err(|_| failure())?;
-        let release = self
+        let cookie = self
             .connection
-            .xtest_fake_input(
-                KEY_RELEASE_EVENT,
-                code,
-                x11rb::CURRENT_TIME,
-                x11rb::NONE,
-                0,
-                0,
-                0,
-            )
+            .xtest_fake_input(event, code, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
             .map_err(|_| failure())?;
-        let pressed = self.pending_press.take();
-        release.check().map_err(|_| failure())?;
-        if let Some(sequence) = pressed {
-            self.connection
-                .check_for_error(sequence)
-                .map_err(|_| failure())?;
-        }
+        self.unchecked.push(cookie.sequence_number());
+        // Dropping the cookie would discard the error that `release` looks for.
+        std::mem::forget(cookie);
         Ok(())
     }
 }
@@ -330,22 +395,87 @@ impl Stream for BoundedStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use x11rb::protocol::xkb::KTMapEntry;
+
+    /// A key type whose level 1 is reached with `modifiers`.
+    fn kind(modifiers: ModMask, active: bool) -> KeyType {
+        KeyType {
+            mods_mask: modifiers,
+            mods_mods: modifiers,
+            mods_vmods: 0_u16.into(),
+            num_levels: 2,
+            has_preserve: false,
+            map: vec![KTMapEntry {
+                active,
+                mods_mask: modifiers,
+                level: 1,
+                mods_mods: modifiers,
+                mods_vmods: 0_u16.into(),
+            }],
+            preserve: Vec::new(),
+        }
+    }
+
+    fn key(kind: u8, groups: u8, width: u8, syms: &[Keysym]) -> KeySymMap {
+        KeySymMap {
+            kt_index: [kind, 0, 0, 0],
+            group_info: groups,
+            width,
+            syms: syms.to_vec(),
+        }
+    }
+
+    const SHIFT_L: Keysym = 0xffe1;
 
     #[test]
-    fn only_unmodified_group_one_is_selected() {
-        let codes = unmodified_codes(8, 4, &[0x61, 0x41, 0x62, 0x42, 0x0100_4e2d, 0, 0, 0])
-            .expect("valid mapping");
-        assert_eq!(codes.get(&keysym('a')), Some(&8));
-        assert_eq!(codes.get(&keysym('中')), Some(&9));
-        assert!(!codes.contains_key(&keysym('A')));
-        assert!(!codes.contains_key(&keysym('b')));
+    fn shift_is_pressed_only_for_symbols_that_need_it() {
+        let types = [kind(ModMask::SHIFT, true)];
+        let keys = [
+            key(0, 1, 2, &[SHIFT_L, 0]),
+            key(0, 2, 2, &[0x61, 0x41, 0x62, 0x42]),
+            key(0, 0, 0, &[]),
+            key(0, 1, 2, &[0x2f, 0x3f]),
+            key(0, 1, 1, &[0x3f]),
+        ];
+        let chords = chords(8, &types, &keys, &[8]).expect("valid keymap");
+        assert_eq!(chords[&keysym('a')], [9]);
+        assert_eq!(chords[&keysym('A')], [8, 9]);
+        assert_eq!(chords[&keysym('/')], [11]);
+        assert_eq!(chords[&keysym('?')], [12], "a key without Shift is better");
+        assert!(!chords.contains_key(&keysym('b')), "another group");
+        assert!(!chords.contains_key(&0), "no symbol");
+    }
+
+    #[test]
+    fn symbols_behind_other_modifiers_stay_unavailable() {
+        let types = [kind(ModMask::M5, true), kind(ModMask::SHIFT, false)];
+        let keys = [
+            key(1, 1, 1, &[SHIFT_L]),
+            key(0, 1, 2, &[0x71, 0x40]),
+            key(1, 1, 2, &[0x61, 0x41]),
+        ];
+        let chords = chords(8, &types, &keys, &[8]).expect("valid keymap");
+        assert_eq!(chords[&keysym('q')], [9]);
+        assert!(!chords.contains_key(&keysym('@')));
+        assert!(!chords.contains_key(&keysym('A')));
+    }
+
+    #[test]
+    fn without_a_shift_key_only_plain_symbols_are_available() {
+        let types = [kind(ModMask::SHIFT, true)];
+        let keys = [key(0, 1, 1, &[SHIFT_L]), key(0, 1, 2, &[0x61, 0x41])];
+        let chords = chords(8, &types, &keys, &[]).expect("valid keymap");
+        assert_eq!(chords[&keysym('a')], [9]);
+        assert!(!chords.contains_key(&keysym('A')));
     }
 
     #[test]
     fn malformed_and_overflowing_maps_fail_closed() {
-        assert!(unmodified_codes(8, 0, &[]).is_err());
-        assert!(unmodified_codes(8, 2, &[1]).is_err());
-        assert!(unmodified_codes(255, 1, &[1, 2]).is_err());
+        let types = [kind(ModMask::SHIFT, true)];
+        assert!(chords(8, &[], &[key(0, 1, 1, &[1])], &[]).is_err());
+        assert!(chords(8, &types, &[key(0, 1, 2, &[1])], &[]).is_err());
+        let keys = [key(0, 1, 1, &[1]), key(0, 1, 1, &[2])];
+        assert!(chords(255, &types, &keys, &[]).is_err());
     }
 
     #[test]

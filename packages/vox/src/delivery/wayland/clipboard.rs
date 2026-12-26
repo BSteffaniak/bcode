@@ -17,7 +17,7 @@ use wayland_protocols::ext::data_control::v1::client::{
 
 use super::{Session, State, failure};
 use crate::contracts::{Cancellation, Error, Result, TextSink};
-use crate::delivery::{key_pair, prepare};
+use crate::delivery::{key_chord, prepare};
 
 const MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 const PASTE_KEYMAP: &str = concat!(
@@ -207,7 +207,7 @@ fn paste_once(events: &mut impl PasteEvents, cancel: &Cancellation) -> Result<()
     // Ctrl+V is an explicit GUI-field policy, not universal terminal paste.
     // Transcript bytes never choose keys, modifiers, or another shortcut.
     events.control(true);
-    let result = key_pair(events, 47, cancel);
+    let result = key_chord(events, &[47], cancel);
     events.control(false);
     result
 }

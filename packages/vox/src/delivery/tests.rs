@@ -184,10 +184,43 @@ fn cancellation_and_failed_presses_still_attempt_one_release() {
                 fail_press,
                 fail_release,
             };
-            assert!(key_pair(&mut keys, 42, &cancel).is_err());
+            assert!(key_chord(&mut keys, &[42], &cancel).is_err());
             assert_eq!(keys.events, [(42, true), (42, false)]);
         }
     }
+}
+
+#[test]
+fn a_chord_releases_in_reverse_what_it_tried_to_press() {
+    let cancel = Cancellation::new();
+    let mut keys = Keys {
+        events: Vec::new(),
+        cancel_on_press: None,
+        fail_press: false,
+        fail_release: false,
+    };
+    key_chord(&mut keys, &[50, 38], &cancel).expect("typed");
+    assert_eq!(
+        keys.events,
+        [(50, true), (38, true), (38, false), (50, false)]
+    );
+
+    keys.events.clear();
+    keys.cancel_on_press = Some(cancel.clone());
+    assert!(matches!(
+        key_chord(&mut keys, &[50, 38], &cancel),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(
+        keys.events,
+        [(50, true), (38, true), (38, false), (50, false)]
+    );
+
+    keys.events.clear();
+    keys.cancel_on_press = None;
+    keys.fail_press = true;
+    assert!(key_chord(&mut keys, &[50, 38], &Cancellation::new()).is_err());
+    assert_eq!(keys.events, [(50, true), (50, false)]);
 }
 
 #[test]
@@ -201,7 +234,7 @@ fn cancellation_before_press_has_no_key_events() {
         fail_release: false,
     };
     assert!(matches!(
-        key_pair(&mut keys, 42, &cancel),
+        key_chord(&mut keys, &[42], &cancel),
         Err(Error::Cancelled)
     ));
     assert_eq!(keys.events, [] as [(u32, bool); 0]);
@@ -217,7 +250,7 @@ fn cancellation_stops_subsequent_text_without_repeating_the_prefix() {
         fail_release: false,
     };
     for key in [30, 31, 32] {
-        if key_pair(&mut keys, key, &cancel).is_err() {
+        if key_chord(&mut keys, &[key], &cancel).is_err() {
             break;
         }
     }

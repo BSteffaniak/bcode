@@ -1,7 +1,8 @@
 //! Explicit final-text delivery. No backend retries or clipboard fallback.
 //!
-//! Typing never emits Enter, Tab, modifiers, or other command keys. Newlines are
-//! flattened by default; multiline typing fails closed. Explicit Wayland clipboard
+//! Typing never emits Enter, Tab, or other command keys, and no modifier except Shift
+//! where an X11 key needs it for a character. Newlines are flattened by default;
+//! multiline typing fails closed. Explicit Wayland clipboard
 //! mode owns the regular selection and sends one Ctrl+V gesture. Host delivery
 //! calls no `TextSink`: the embedding application takes the text with
 //! [`Handle::take_final_text`](crate::runtime::Handle::take_final_text).
@@ -201,8 +202,6 @@ fn clipboard_sink(config: &Config) -> Result<Box<dyn TextSink>> {
     ))
 }
 
-// A press attempt always has exactly one matching release attempt, even if the
-// press fails or cancellation arrives in between. Never retry a press.
 #[cfg(any(
     test,
     all(target_os = "linux", any(feature = "wayland", feature = "x11"))
@@ -216,11 +215,25 @@ trait KeyEvents {
     test,
     all(target_os = "linux", any(feature = "wayland", feature = "x11"))
 ))]
-fn key_pair(events: &mut impl KeyEvents, key: u32, cancel: &Cancellation) -> Result<()> {
+/// Press `keys` in order, and release them in reverse.
+///
+/// A press attempt always has exactly one matching release attempt, even if the
+/// press fails or cancellation arrives in between. Never retry a press.
+fn key_chord(events: &mut impl KeyEvents, keys: &[u32], cancel: &Cancellation) -> Result<()> {
     cancel.check()?;
-    let pressed = events.press(key);
-    let released = events.release(key);
-    pressed?;
-    released?;
+    let mut outcome = Ok(());
+    let mut attempted = 0;
+    for key in keys {
+        attempted += 1;
+        outcome = events.press(*key);
+        if outcome.is_err() {
+            break;
+        }
+    }
+    for key in keys[..attempted].iter().rev() {
+        let released = events.release(*key);
+        outcome = outcome.and(released);
+    }
+    outcome?;
     cancel.check()
 }

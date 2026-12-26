@@ -14,7 +14,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::{self, ZwpVirtualKeyboardV1},
 };
 
-use super::{KeyEvents, key_pair, prepare};
+use super::{KeyEvents, key_chord, prepare};
 use crate::contracts::{Cancellation, Error, Result, TextSink};
 
 #[cfg(feature = "clipboard")]
@@ -68,7 +68,7 @@ impl TextSink for WaylandSink {
                     .get(character)
                     .ok_or_else(|| failure("Wayland keymap entry missing"))?
                     - 8;
-                key_pair(&mut session, key, cancel)?;
+                key_chord(&mut session, &[key], cancel)?;
             }
             // Keep the unlinked fd alive until the compositor has consumed it.
             // This acknowledges protocol processing, not application text receipt.
