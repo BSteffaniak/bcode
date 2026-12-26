@@ -79,7 +79,7 @@ pub struct Transcript {
     /// Title.
     pub title: Option<String>,
     /// Items, oldest first, except that pending permission prompts come last. A long
-    /// conversation shows only its newest part.
+    /// conversation shows only its newest part, and very long texts are cut.
     pub items: Vec<TranscriptItem>,
     /// Whether a turn is running.
     pub turn_active: bool,
@@ -146,14 +146,14 @@ pub enum AssistantEvent<Q> {
     Ready {
         /// Which Bcode serves, for display.
         runtime: String,
-        /// Models to choose from.
+        /// Models to choose from; empty also when listing them failed.
         models: Vec<ModelChoice>,
     },
     /// There is no assistant (any more), and why.
     Unavailable(String),
     /// The open conversation changed: a complete snapshot replacing the previous one.
     Transcript(Transcript),
-    /// Saved conversations, newest first.
+    /// Saved conversations, newest first and at most 100.
     Conversations(Vec<ConversationSummary>),
     /// A tool needs the application.
     Host(HostRequest<Q>),
