@@ -70,40 +70,28 @@ pub fn prepare(
     if request.activation.query.len() > 1024 {
         return Err("query_too_large");
     }
-    if Path::new(&request.activation.query).is_absolute()
-        || !Path::new(&request.activation.query)
+    let typed = workspace_query(&request.activation.query);
+    if typed.starts_with('/')
+        || Path::new(typed).is_absolute()
+        || !Path::new(typed)
             .components()
-            .all(|part| matches!(part, Component::Normal(_)))
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
     {
         return Err("invalid_directory");
     }
-    let (directory, query) = request.activation.query.rsplit_once('/').map_or(
-        ("", request.activation.query.as_str()),
-        |(directory, query)| {
+    let (directory, query) = typed
+        .rsplit_once('/')
+        .filter(|(directory, _)| {
             // A slash constrains only an explicitly navigated directory, not an
             // ordinary whole-path fuzzy query such as `sr/ht`.
-            if request
+            request
                 .interaction_state
                 .get("directory")
                 .is_some_and(|value| {
-                    directory == value || directory.starts_with(&format!("{value}/"))
+                    *directory == value || directory.starts_with(&format!("{value}/"))
                 })
-            {
-                (directory, query)
-            } else {
-                ("", request.activation.query.as_str())
-            }
-        },
-    );
-    if request.activation.query.starts_with('/')
-        || request.activation.query.split('/').any(|part| part == "..")
-        || !Path::new(directory)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        || directory.split('/').any(|part| part == "..")
-    {
-        return Err("invalid_directory");
-    }
+        })
+        .unwrap_or(("", typed));
     let mut scope = match request.interaction_state.get("scope").map(String::as_str) {
         None => config.scope,
         Some("tracked") => SearchPathsScope::Tracked,
@@ -138,6 +126,16 @@ pub fn prepare(
         timeout_ms: config.timeout_ms.clamp(1, 1000),
         max_bytes: config.max_bytes.clamp(1024, 33_554_432),
     })
+}
+
+/// The typed query without a leading `./`, which names the workspace root itself.
+///
+/// A lone `.` stays: it may be the start of a hidden name.
+fn workspace_query(mut typed: &str) -> &str {
+    while let Some(rest) = typed.strip_prefix("./") {
+        typed = rest.trim_start_matches('/');
+    }
+    typed
 }
 
 /// Search via the invocation's nested service bridge.
@@ -256,10 +254,7 @@ pub fn snapshot(
         .to_owned(),
     )]);
     if let Some(directory) = request.interaction_state.get("directory")
-        && request
-            .activation
-            .query
-            .starts_with(&format!("{directory}/"))
+        && workspace_query(&request.activation.query).starts_with(&format!("{directory}/"))
     {
         interaction_state.insert("directory".to_owned(), directory.clone());
     }
@@ -454,6 +449,36 @@ mod tests {
         assert_eq!(prepared.timeout_ms, 1);
         for text in ["@/absolute", "@../outside", "@a/../../outside"] {
             assert!(prepare(&request(text), &Config::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn leading_dots_are_accepted_while_typing() {
+        for (text, query) in [
+            ("@.", "."),
+            ("@.gitignore", ".gitignore"),
+            ("@./", ""),
+            ("@./src", "src"),
+            ("@././/src", "src"),
+            ("@./.gitignore", ".gitignore"),
+            ("@src/.", "src/."),
+        ] {
+            let prepared = prepare(&request(text), &Config::default()).expect(text);
+            assert_eq!(prepared.search_query, query, "{text}");
+            assert_eq!(prepared.directory, "", "{text}");
+        }
+        let mut navigated = request("@./src/l");
+        navigated
+            .interaction_state
+            .insert("directory".into(), "src".into());
+        let prepared = prepare(&navigated, &Config::default()).unwrap();
+        assert_eq!(prepared.directory, "src");
+        assert_eq!(prepared.search_query, "l");
+        for text in ["@..", "@./..", "@./../outside", "@/."] {
+            assert!(
+                prepare(&request(text), &Config::default()).is_err(),
+                "{text}"
+            );
         }
     }
 
