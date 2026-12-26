@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use bcode_feedback_models::{
     Actor, AttachFeedbackRequest, Facet, FeedbackId, FeedbackItem, FeedbackQuery, FeedbackStatus,
     LinkFeedbackRequest, LinkKind, MAX_PAGE_LIMIT, NoteFeedbackRequest, RecordFeedbackRequest,
-    SetFeedbackStatusRequest, Severity, Triage, TriageFeedbackRequest, TriageState,
+    ReportId, SetFeedbackStatusRequest, Severity, Triage, TriageFeedbackRequest, TriageState,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ToolPolicyOperation, ToolPolicyPreparation};
@@ -149,6 +149,15 @@ fn run(
         }
         GET => {
             let args: IdArgs = parse(arguments)?;
+            // The intake agent decides reports, whose text its turn may have to cut.
+            if let Ok(report) = args.id.parse::<ReportId>()
+                && args.id.starts_with(['r', 'R'])
+            {
+                let report = store
+                    .stored_report(report)
+                    .map_err(|error| error.to_string())?;
+                return to_json(&report);
+            }
             store.get(parse_id(&args.id)?)
         }
         RECORD => {
@@ -440,8 +449,8 @@ pub fn definitions() -> Vec<ToolDefinition> {
             GET,
             "Read one feedback item with its history: edits of its text (each keeping the \
              previous wording), notes, answers to triage questions, fields the person set, \
-             attachments and status changes.",
-            &json!({ "id": id }),
+             attachments and status changes. Also reads one report by its id, such as r-17.",
+            &json!({"id": {"type": "string", "description": "Feedback id, such as fb-12, or report id, such as r-17"}}),
             &["id"],
         ),
         tool(

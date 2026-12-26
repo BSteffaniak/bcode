@@ -759,6 +759,23 @@ fn an_invalid_policy_value_stops_nothing_and_shows_in_the_statistics() {
 }
 
 #[test]
+fn a_report_is_read_in_full_by_its_id() {
+    let (_dir, plugin) = plugin();
+    let long = "why ".repeat(600);
+    report_with(
+        &plugin,
+        Value::Null,
+        json!({"title": "t", "what_happened": long}),
+        Value::Null,
+    );
+    let read = tool(&plugin, "feedback.get", json!({"id": "r-1"}));
+    assert!(!read.is_error, "{}", read.output);
+    let read: Value = serde_json::from_str(&read.output).unwrap();
+    assert_eq!(read["report"]["what_happened"], long);
+    assert!(tool(&plugin, "feedback.get", json!({"id": "r-9"})).is_error);
+}
+
+#[test]
 fn guidance_follows_the_offered_tools_and_the_agent_reports_switch() {
     let request = bcode_plugin_sdk::prompt_contribution::PromptContributionRequest {
         session_id: "s".into(),

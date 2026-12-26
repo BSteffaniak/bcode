@@ -32,15 +32,13 @@ pub const NOTICE_SOURCE: &str = bcode_feedback_models::FEEDBACK_PLUGIN_ID;
 const NOTICES_PER_PASS: usize = 16;
 /// Most bytes of one batch's turn text.
 const MAX_BATCH_TEXT_BYTES: usize = 48 * 1024;
-/// Most bytes of one quoted field in a batch.
-const MAX_FIELD_BYTES: usize = 1024;
 
 /// Standing instructions for a batch of reports.
 const INSTRUCTIONS: &str = "\
 Agents or the host reported problems with an application; an automatic filter could not tell \
 whether each is a known problem. For every report in this message:
-1. Compare it with its shortlisted items (feedback.get reads one in full; feedback.search finds \
-others). The same problem means the same cause and fix, not just the same area or tool family.
+1. Compare it with its shortlisted items (feedback.search finds others). Text here may be cut \
+to fit; feedback.get reads an item or a report in full by its id. The same problem means the same cause and fix, not just the same area or tool family.
 2. Settle it with feedback.adjudicate: decision attach with the item it duplicates, new when it \
 is a distinct problem, or related with the items it shares an area or likely fix with. When \
 unsure, keep it separate: new or related. Give your reasoning; it is recorded.
@@ -212,27 +210,85 @@ pub async fn submit_batch(
     })
 }
 
-/// The turn text of a batch: each report and its shortlist, bounded.
+/// How much of each report and of its shortlisted items a batch's text shows.
+#[derive(Debug, Clone, Copy)]
+struct Detail {
+    /// Most bytes of one field of a report.
+    field: usize,
+    candidates: Candidates,
+}
+
+/// How much of a shortlisted item is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Candidates {
+    /// Summary, occurrences and notes.
+    Full,
+    /// The start of the summary.
+    Brief,
+    /// Id, status, headline and score.
+    Line,
+}
+
+/// What is tried for a batch's text, richest first. With the last one the largest batch fits
+/// [`MAX_BATCH_TEXT_BYTES`].
+const DETAILS: [Detail; 5] = [
+    Detail {
+        field: 1024,
+        candidates: Candidates::Full,
+    },
+    Detail {
+        field: 1024,
+        candidates: Candidates::Brief,
+    },
+    Detail {
+        field: 1024,
+        candidates: Candidates::Line,
+    },
+    Detail {
+        field: 512,
+        candidates: Candidates::Line,
+    },
+    Detail {
+        field: 256,
+        candidates: Candidates::Line,
+    },
+];
+
+/// Most bytes of a shortlisted item's headline, and of its matching signals.
+const MAX_LINE_BYTES: usize = 200;
+
+/// The turn text of a batch: every report with all its shortlisted items, in as much detail as
+/// fits for the whole batch. Whatever is shortened is marked as cut.
 #[must_use]
 pub fn batch_text(batch: &AdjudicationBatch) -> String {
-    let mut text = format!("{} report(s) to decide.\n", batch.cases.len());
-    for case in &batch.cases {
-        let mut section = String::new();
-        case_text(&mut section, case);
-        if text.len() + section.len() > MAX_BATCH_TEXT_BYTES {
-            let _ = writeln!(
-                text,
-                "\n(More reports are in this batch than fit; feedback.get and feedback.search \
-                 have the rest.)"
+    let mut text = String::new();
+    for detail in DETAILS {
+        text = format!("{} report(s) to decide.\n", batch.cases.len());
+        if detail.candidates != Candidates::Full {
+            text.push_str(
+                "Shortlisted items are shortened to fit; read one in full with feedback.get.\n",
             );
+        }
+        for case in &batch.cases {
+            case_text(&mut text, case, detail);
+        }
+        if text.len() <= MAX_BATCH_TEXT_BYTES {
             break;
         }
-        text.push_str(&section);
     }
     text
 }
 
-fn case_text(out: &mut String, case: &AdjudicationCase) {
+/// `text` cut to `max` bytes, saying so when it was.
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        text.to_owned()
+    } else {
+        format!("{} … (cut)", clip(text, max))
+    }
+}
+
+fn case_text(out: &mut String, case: &AdjudicationCase, detail: Detail) {
     let report = &case.report;
     let _ = writeln!(
         out,
@@ -259,7 +315,7 @@ fn case_text(out: &mut String, case: &AdjudicationCase) {
         ("Area", report.report.area.as_ref()),
     ] {
         if let Some(value) = value {
-            let _ = writeln!(out, "{label}: {}", clip(value, MAX_FIELD_BYTES));
+            let _ = writeln!(out, "{label}: {}", cut(value, detail.field));
         }
     }
     if case.candidates.is_empty() {
@@ -274,24 +330,33 @@ fn case_text(out: &mut String, case: &AdjudicationCase) {
             "- {} [{}] {} (filter score {:.2}; {})",
             item.id,
             item.status.as_str(),
-            item.headline(),
+            cut(item.headline(), MAX_LINE_BYTES),
             f64::from(candidate.score_permille) / 1000.0,
-            candidate.signals.join(", ")
+            cut(&candidate.signals.join(", "), MAX_LINE_BYTES)
         );
-        candidate_details(out, item);
+        match detail.candidates {
+            Candidates::Full => candidate_details(out, item, detail.field),
+            Candidates::Brief => {
+                let _ = writeln!(out, "  {}", summary(item, MAX_LINE_BYTES));
+            }
+            Candidates::Line => {}
+        }
     }
 }
 
-fn candidate_details(out: &mut String, item: &FeedbackItem) {
-    if let Some(summary) = item
-        .triage
+/// An item's summary, or its text when it has none.
+fn summary(item: &FeedbackItem, max: usize) -> String {
+    item.triage
         .as_ref()
         .and_then(|triage| triage.summary.as_ref())
-    {
-        let _ = writeln!(out, "  Summary: {}", clip(summary, MAX_FIELD_BYTES));
-    } else {
-        let _ = writeln!(out, "  Text: {}", clip(&item.text, MAX_FIELD_BYTES));
-    }
+        .map_or_else(
+            || format!("Text: {}", cut(&item.text, max)),
+            |summary| format!("Summary: {}", cut(summary, max)),
+        )
+}
+
+fn candidate_details(out: &mut String, item: &FeedbackItem, field: usize) {
+    let _ = writeln!(out, "  {}", summary(item, field));
     if let Some(summary) = &item.occurrence_summary {
         let _ = writeln!(
             out,
@@ -305,7 +370,7 @@ fn candidate_details(out: &mut String, item: &FeedbackItem) {
             "  Occurrence {} via {}: {}",
             occurrence.id,
             occurrence.matcher.as_str(),
-            clip(&occurrence.context, 200)
+            cut(&occurrence.context, MAX_LINE_BYTES)
         );
     }
     for event in item.history.iter().rev().take(5) {
@@ -314,7 +379,7 @@ fn candidate_details(out: &mut String, item: &FeedbackItem) {
             reasoning: text, ..
         } = &event.change
         {
-            let _ = writeln!(out, "  Note: {}", clip(text, 400));
+            let _ = writeln!(out, "  Note: {}", cut(text, 400));
         }
     }
 }
@@ -400,7 +465,109 @@ pub async fn post_notices(client: &BcodeClient) -> Result<usize, FeedbackClientE
 
 #[cfg(test)]
 mod tests {
+    use bcode_feedback_models::{
+        AdjudicationCandidate, AgentReport, FeedbackStatus, MAX_ADJUDICATION_BATCH,
+        MAX_ADJUDICATION_CANDIDATES, MAX_FINGERPRINT_BYTES, MAX_NOTE_BYTES,
+        MAX_REPORTER_FIELD_BYTES, MAX_SIGNAL_BYTES, MAX_SIGNALS, MAX_TEXT_BYTES, MAX_TITLE_BYTES,
+        ReportId, ReportState, Reporter, ReporterKind, StoredReport, Triage, TriageState,
+    };
+
     use super::*;
+
+    fn item(id: u64, size: usize) -> FeedbackItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "app": "bcode",
+            "text": "t".repeat(size.min(MAX_TEXT_BYTES)),
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+            "triage_state": TriageState::Triaged,
+            "triage": Triage {
+                title: "h".repeat(size.min(MAX_TITLE_BYTES)),
+                summary: Some("s".repeat(size.min(MAX_NOTE_BYTES))),
+                ..Triage::default()
+            },
+            "status": FeedbackStatus::Open,
+        }))
+        .unwrap()
+    }
+
+    /// A full batch whose every field has `size` bytes, or as many as it may have.
+    fn batch(size: usize) -> AdjudicationBatch {
+        let note = || "n".repeat(size.min(MAX_NOTE_BYTES));
+        let cases = (1..=MAX_ADJUDICATION_BATCH as u64)
+            .map(|id| AdjudicationCase {
+                report: StoredReport {
+                    id: ReportId(id),
+                    report: AgentReport {
+                        app: "bcode".into(),
+                        title: "r".repeat(size.min(MAX_TITLE_BYTES)),
+                        what_happened: note(),
+                        expected: Some(note()),
+                        impact: Some(note()),
+                        evidence: Some(note()),
+                        area: Some("a".repeat(size.min(MAX_REPORTER_FIELD_BYTES))),
+                        fingerprint: Some("f".repeat(size.min(MAX_FINGERPRINT_BYTES))),
+                    },
+                    reporter: Reporter::new(ReporterKind::Agent),
+                    fingerprint: None,
+                    at_ms: 1,
+                    state: ReportState::Pending,
+                    item: None,
+                    decided_by: None,
+                    score_permille: None,
+                    signals: Vec::new(),
+                    held_reason: None,
+                    last_error: None,
+                },
+                candidates: (1..=MAX_ADJUDICATION_CANDIDATES as u64)
+                    .map(|candidate| AdjudicationCandidate {
+                        item: item(id * 100 + candidate, size),
+                        score_permille: 500,
+                        signals: vec!["g".repeat(size.min(MAX_SIGNAL_BYTES)); MAX_SIGNALS],
+                    })
+                    .collect(),
+                audit: true,
+            })
+            .collect();
+        AdjudicationBatch {
+            key: "r-1".into(),
+            generation: 1,
+            holder: "test".into(),
+            cases,
+        }
+    }
+
+    #[test]
+    fn a_batch_of_any_size_shows_every_report_and_every_shortlisted_item() {
+        for size in [10, 200, 700, 1_500, MAX_TEXT_BYTES] {
+            let batch = batch(size);
+            let text = batch_text(&batch);
+            assert!(text.len() <= MAX_BATCH_TEXT_BYTES, "{size}: {}", text.len());
+            for case in &batch.cases {
+                assert!(
+                    text.contains(&format!("## {} AUDIT", case.report.id)),
+                    "{size}: {} is missing",
+                    case.report.id
+                );
+                for candidate in &case.candidates {
+                    assert!(
+                        text.contains(&format!("- {} [open]", candidate.item.id)),
+                        "{size}: {} is missing",
+                        candidate.item.id
+                    );
+                }
+            }
+            assert!(size <= 1_024 || text.contains("(cut)"), "{size}");
+        }
+    }
+
+    #[test]
+    fn a_small_batch_keeps_its_details() {
+        let text = batch_text(&batch(10));
+        assert!(!text.contains("shortened") && !text.contains("(cut)"));
+        assert!(text.contains(&format!("Summary: {}", "s".repeat(10))));
+    }
 
     #[test]
     fn a_session_owned_elsewhere_keeps_reports_waiting_and_says_how_to_free_it() {
