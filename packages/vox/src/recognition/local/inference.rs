@@ -64,10 +64,14 @@ pub(super) fn recognizer(config: &Config) -> Result<Box<dyn Recognizer>> {
         Backend::Metal => Some("metal"),
         _ => None,
     };
-    if expected.is_some_and(|value| model.backend() != value) {
-        return Err(Error::Unsupported(
-            "requested local compute backend was not selected".into(),
-        ));
+    if let Some(expected) = expected {
+        // `Model::backend` is a name such as "CPU" or "Vulkan0"; only the kind is fixed.
+        let device = model.device().map_err(|error| native_error(&error))?;
+        if device.kind != expected {
+            return Err(Error::Unsupported(
+                "requested local compute backend was not selected".into(),
+            ));
+        }
     }
     let vocabulary = model.supports(Feature::Vocabulary);
     validate_options(&capabilities, vocabulary, &config.recognition)?;
