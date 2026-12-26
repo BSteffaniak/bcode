@@ -225,6 +225,10 @@ fn a_working_session_is_not_cut_off_by_changed_settings_and_is_named() {
         error.contains("`bcode server stop`"),
         "it says what to do: {error}"
     );
+    assert!(
+        error.contains("project whose own settings"),
+        "the settings need not have changed: {error}"
+    );
     assert_eq!(answer["message_may_have_arrived"], false);
     // The same session is named to somebody who asks the daemon to stop, and can be found.
     let busy = fixture.run(&["server", "stop-if-idle"]);

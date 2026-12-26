@@ -221,6 +221,10 @@ and what to do; the first connection after the work is done replaces the daemon.
 * It stops nothing when a new daemon would refuse it as well: its settings come from options of its
   process alone, or the files changed after it read them. A program that was open during the change
   therefore cannot bring the old plugins back; it is told to start again.
+* Settings differ between projects as well, because a repository's `bcode.toml` and variables such as
+  `BCODE_CONFIG` count. Commands from two projects that select different plugins therefore take turns
+  replacing the idle daemon. While one has work, the other is refused until it is done; the refusal
+  says that the work may belong to another project. Selecting the same plugins in both avoids this.
 * `RequireRunning` clients, explicit targets, and in-process hosts replace nothing.
 * Clients without a runtime context, such as `bcode server status`, `bcode server stop` and `bcode
   session list`, are never refused for their settings.
