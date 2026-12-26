@@ -50,6 +50,11 @@ enabled = true
 
 Relative `worktree.root` values resolve from the repository root.
 
+With `direnv_allow = true` under `[worktree.setup]`, Bcode runs `direnv allow` for the `.envrc` of a
+new worktree. It trusts a file inside that worktree and a symbolic link to the `.envrc` of the main
+worktree, such as one that `symlinks = [".envrc"]` in the setup config creates. It leaves a link to
+anywhere else alone and says so. It never trusts an `.envrc` in a directory above.
+
 ## CLI
 
 ```bash

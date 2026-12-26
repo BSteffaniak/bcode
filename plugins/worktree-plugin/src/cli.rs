@@ -178,6 +178,9 @@ async fn create(
         if let Some(session) = response.session {
             println!("session\t{}", session.id);
         }
+        for warning in response.warnings {
+            eprintln!("warning: {warning}");
+        }
     }
     Ok(())
 }
