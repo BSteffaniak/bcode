@@ -47,7 +47,12 @@ impl bcode_session_import::contract::v1::SessionImport for PiSessionImportPlugin
 
     /// Discover importable sessions.
     ///
-    /// Nothing is discovered when Pi import is disabled in the configuration.
+    /// Nothing is discovered when Pi import is disabled in the configuration. A configuration that
+    /// cannot be loaded counts as enabled, with only the default sessions path.
+    ///
+    /// Only `.jsonl` files directly inside the subdirectories of a sessions path are found, and
+    /// files that cannot be read as UTF-8 text are left out. A requested working directory keeps
+    /// only sessions that recorded the same path; symlinks and relative paths are not resolved.
     ///
     /// # Errors
     ///
@@ -63,6 +68,9 @@ impl bcode_session_import::contract::v1::SessionImport for PiSessionImportPlugin
     }
 
     /// Load one session for a one-time import.
+    ///
+    /// The file at the locator is loaded even when Pi import is disabled, and the requested
+    /// `external_session_id` is ignored.
     ///
     /// # Errors
     ///
