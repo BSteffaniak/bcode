@@ -1,7 +1,7 @@
 //! Test-owned exact-artifact backend process lifecycle, never a user daemon.
 use super::{
-    ActixChild, BTreeMap, BcodeClient, Path, PathBuf, TestResult, config, plugin_ids, plugins,
-    ready, require,
+    ActixChild, BTreeMap, BcodeClient, Path, PathBuf, READY_LIMIT, TestResult, config, plugin_ids,
+    plugins, ready, require,
 };
 use std::time::Duration;
 
@@ -53,10 +53,14 @@ pub async fn serve(root: PathBuf) -> TestResult<()> {
         bcode_agent_runtime::CancellationToken::new(),
         Some(locations),
     );
-    let (server_result, release_result) = tokio::join!(server, releases);
-    release_result?;
-    server_result?;
-    Ok(())
+    // The gate request may never come: a server that fails to start must still end this
+    // process, so its parent sees the exit instead of waiting for a socket.
+    let mut server = std::pin::pin!(server);
+    tokio::select! {
+        result = &mut server => return Ok(result?),
+        gate_result = releases => gate_result?,
+    }
+    Ok(server.await?)
 }
 
 pub async fn restart_on_request(
@@ -81,7 +85,7 @@ pub async fn restart_on_request(
     // Pooled sockets to the killed daemon are dead; the client deliberately never resends.
     client.release_idle_connections();
     *backend = spawn(root)?;
-    ready(client).await?;
+    ready(client, Some(backend), READY_LIMIT).await?;
     std::fs::write(
         root.join("backend-restart-complete"),
         b"same-artifact-test-backend-ready",

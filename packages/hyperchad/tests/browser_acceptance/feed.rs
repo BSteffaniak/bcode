@@ -159,7 +159,7 @@ impl Progress {
 }
 
 async fn exercise(client: &BcodeClient, root: &Path) -> TestResult<()> {
-    super::ready(client).await?;
+    super::ready(client, None, super::READY_LIMIT).await?;
     let session = client
         .create_session_in_working_directory(Some("browser-feed".into()), root.to_path_buf())
         .await?

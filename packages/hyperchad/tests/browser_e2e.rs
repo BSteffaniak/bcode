@@ -39,6 +39,9 @@ mod backend;
 mod feed;
 #[path = "browser_acceptance/policy_roundtrip.rs"]
 mod policy_roundtrip;
+#[cfg(unix)]
+#[path = "browser_acceptance/readiness.rs"]
+mod readiness;
 #[path = "browser_acceptance/scenarios.rs"]
 mod scenarios;
 
@@ -292,18 +295,47 @@ fn runtime_context(working_directory: &Path) -> TestResult<bcode_ipc::ClientRunt
     })
 }
 
-async fn ready(client: &BcodeClient) -> TestResult<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        // Verifies the exact integration-test executable and isolated state location.
-        match client.verified_server_status().await {
-            Ok(_) => return Ok(()),
-            Err(error) if tokio::time::Instant::now() >= deadline => {
-                return Err(format!("isolated backend never became ready: {error}").into());
+/// How long a started backend may take until it answers.
+const READY_LIMIT: Duration = Duration::from_secs(30);
+
+/// Wait until the backend answers, trying again until `limit` has passed: a daemon that is
+/// slow to start can hold a connection open unanswered for longer than one attempt lasts.
+///
+/// A `backend` process that exits ends the wait at once.
+async fn ready(
+    client: &BcodeClient,
+    mut backend: Option<&mut ActixChild>,
+    limit: Duration,
+) -> TestResult<()> {
+    let mut last_error = None;
+    let answered = tokio::time::timeout(limit, async {
+        loop {
+            // Verifies the exact integration-test executable and isolated state location.
+            match client.verified_server_status().await {
+                Ok(_) => return Ok(()),
+                Err(error) => last_error = Some(error),
             }
-            Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+            if let Some(backend) = backend.as_deref_mut()
+                && let Some(status) = backend.0.try_wait()?
+            {
+                return Err(
+                    format!("isolated backend exited before it was ready: {status}").into(),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    }
+    })
+    .await;
+    answered.unwrap_or_else(|_| {
+        let last_error = last_error.map_or_else(
+            || "the first attempt was still waiting".to_owned(),
+            |error| error.to_string(),
+        );
+        Err(
+            format!("isolated backend not ready within {limit:?}; last attempt: {last_error}")
+                .into(),
+        )
+    })
 }
 
 async fn history(client: &BcodeClient, session: SessionId) -> TestResult<Vec<SessionEvent>> {
@@ -390,7 +422,7 @@ async fn exercise(
     bundle: PathBuf,
     python: PathBuf,
 ) -> TestResult<(SessionId, SubmissionReceipt, String, Value)> {
-    ready(client).await?;
+    ready(client, None, READY_LIMIT).await?;
     let session = client
         .create_session_in_working_directory(Some("browser-e2e".into()), root.to_path_buf())
         .await?;
@@ -530,7 +562,7 @@ async fn retry_after_restart(
     text: &str,
     operation: &Value,
 ) -> TestResult<()> {
-    ready(client).await?;
+    ready(client, None, READY_LIMIT).await?;
     let router = router_from_state(HyperChadAppState::new_in_working_directory(
         client.clone(),
         "restart-test-token",
@@ -628,7 +660,7 @@ async fn real_wasm_registered_router_durable_retry_and_restart() -> TestResult<(
         "ambient model selection conflicts with isolated fake provider; unset model/provider overrides",
     )?;
     let mut backend = backend::spawn(directory.path())?;
-    ready(&client).await?;
+    ready(&client, Some(&mut backend), READY_LIMIT).await?;
     let work = async {
         let result = exercise(&client, directory.path(), chromium, bundle, python).await;
         std::fs::write(
@@ -646,7 +678,7 @@ async fn real_wasm_registered_router_durable_retry_and_restart() -> TestResult<(
     // Pooled sockets to the killed daemon are dead; the client deliberately never resends.
     client.release_idle_connections();
     backend = backend::spawn(directory.path())?;
-    ready(&client).await?;
+    ready(&client, Some(&mut backend), READY_LIMIT).await?;
     let result = retry_after_restart(
         &client,
         directory.path(),
