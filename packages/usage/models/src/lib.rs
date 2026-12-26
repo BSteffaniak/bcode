@@ -29,13 +29,14 @@ pub struct UsageQuery {
     pub version: u32,
     /// First-observed request interval, UTC milliseconds.
     pub range: SessionCostRange,
-    /// Empty selects every recorded model.
+    /// Empty selects every recorded model. At most 256, with names of at most 4096 bytes.
     pub models: BTreeSet<UsageModel>,
-    /// Empty selects every provider.
+    /// Empty selects every provider. At most 256, of at most 4096 bytes each.
     pub providers: BTreeSet<String>,
     /// Optional drill-down scope.
     pub session_id: Option<SessionId>,
-    /// UTC-aligned bucket duration; at most 366 buckets per report.
+    /// UTC-aligned bucket duration in milliseconds. The buckets containing the two `range`
+    /// timestamps, including the exclusive end, must be at most 365 apart.
     pub bucket_ms: u64,
     /// Exclusive reporting row cursor.
     pub after: Option<u64>,
@@ -88,7 +89,7 @@ impl UsageQuery {
     }
 }
 
-/// Checked aggregates; missing token buckets remain visibly incomplete.
+/// Checked aggregates; missing input or output counts remain visibly incomplete.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageTotals {
     /// Number of represented attempts.
@@ -149,11 +150,12 @@ pub struct UsageReport {
     pub totals: UsageTotals,
     /// All model rows represented by this report page.
     pub models: Vec<UsageModelRow>,
-    /// Bounded time series.
+    /// Bounded time series; buckets without matching requests are omitted.
     pub buckets: Vec<UsageBucket>,
     /// Request details for the selected page.
     pub requests: Vec<UsageRequestRow>,
-    /// Continue request export/drill-down from this ordinal.
+    /// Continue request export/drill-down from this ordinal; `None` at the end. Filters apply
+    /// after paging, so even an empty page can have a continuation.
     pub next_after: Option<u64>,
     /// Explicit coverage/status description. Reports are never provider invoices.
     pub coverage: String,
