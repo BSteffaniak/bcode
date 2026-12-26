@@ -19,13 +19,16 @@ fn basename(value: &str) -> &str {
 }
 
 /// Resolve only reviewed launcher syntax. Unknown/dynamic launcher options must
-/// not turn a configured denial into an allow.
-fn launched_word(executable: &str, arguments: &[ShellWord]) -> Result<Option<usize>, String> {
+/// not turn a configured denial into an allow. Also tells whether all assignments of the
+/// launcher are inert.
+fn launched_word(
+    executable: &str,
+    arguments: &[ShellWord],
+) -> Result<Option<(usize, bool)>, String> {
     if executable == "env" {
-        let index = crate::environment::utility(arguments)
-            .map_err(str::to_owned)?
-            .executable_index;
-        return Ok((index < arguments.len()).then_some(index));
+        let utility = crate::environment::utility(arguments).map_err(str::to_owned)?;
+        let index = utility.executable_index;
+        return Ok((index < arguments.len()).then_some((index, utility.inert_assignments)));
     }
     let mut index = 0;
     while let Some(word) = arguments.get(index) {
@@ -68,7 +71,7 @@ fn launched_word(executable: &str, arguments: &[ShellWord]) -> Result<Option<usi
         }
         break;
     }
-    Ok((index < arguments.len()).then_some(index))
+    Ok((index < arguments.len()).then_some((index, true)))
 }
 
 // A work allowance, not a wrapper-depth limit. Source/argv scans across all
@@ -103,6 +106,7 @@ pub fn visit(subject: &Subject<'_>, mut visitor: impl FnMut(&Subject<'_>)) -> Re
     let mut executable = subject.executable.as_ref();
     let mut arguments = subject.arguments;
     let mut first = true;
+    let mut inert_assignments = subject.inert_assignments;
     let mut work = ViewWork(MAX_VIEW_WORK);
     loop {
         validate_executable(executable).map_err(str::to_owned)?;
@@ -111,6 +115,7 @@ pub fn visit(subject: &Subject<'_>, mut visitor: impl FnMut(&Subject<'_>)) -> Re
         if name != value || (first && subject.has_assignments) {
             work.charge(subject, executable, arguments)?;
             let mut view = Subject::restriction(subject, executable, arguments, name != value);
+            view.inert_assignments = inert_assignments;
             view.without_inert_assignments =
                 first && subject.has_assignments && subject.inert_assignments && name == value;
             validate_executable(&view.executable).map_err(str::to_owned)?;
@@ -120,14 +125,17 @@ pub fn visit(subject: &Subject<'_>, mut visitor: impl FnMut(&Subject<'_>)) -> Re
         if !matches!(name, "env" | "command" | "exec") {
             break;
         }
-        let Some(index) = launched_word(name, arguments)? else {
+        let Some((index, launcher_is_inert)) = launched_word(name, arguments)? else {
             break;
         };
+        inert_assignments &= launcher_is_inert;
         executable = &arguments[index];
         arguments = &arguments[index + 1..];
         validate_executable(executable).map_err(str::to_owned)?;
         work.charge(subject, executable, arguments)?;
-        visitor(&Subject::restriction(subject, executable, arguments, false));
+        let mut view = Subject::restriction(subject, executable, arguments, false);
+        view.inert_assignments = inert_assignments;
+        visitor(&view);
     }
     Ok(())
 }
