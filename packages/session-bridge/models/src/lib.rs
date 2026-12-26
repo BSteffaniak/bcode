@@ -13,7 +13,8 @@
 //!   unsolicited [`BridgeEvent`] (observation updates, tool invocations).
 //!
 //! The first request must be [`BridgeRequest::Hello`], which negotiates the protocol version
-//! both sides support ([`negotiate`]). Within one version, requests reject unknown fields, while
+//! both sides support ([`negotiate`]). Within one version, a frame and its request reject unknown
+//! fields of their own (some objects nested in them, such as [`Origin`], ignore theirs), while
 //! responses and events may gain optional fields that older applications ignore; transcript
 //! items of kinds an application does not know decode as [`ViewItemKind::Other`] with display
 //! text. Changing the meaning of a field requires a new version.
@@ -104,7 +105,7 @@ pub enum VersionMismatch {
     ApplicationTooOld,
     /// The application only speaks versions newer than the bridge knows: update Bcode.
     BcodeTooOld,
-    /// The application sent an empty or zero range.
+    /// The application sent an empty range or one starting at 0.
     InvalidRange,
 }
 
@@ -167,7 +168,7 @@ pub struct ClientFrame {
 pub enum BridgeRequest {
     /// Negotiate the protocol version; must be the first request.
     Hello {
-        /// Name shown in daemon diagnostics, such as `bdata`.
+        /// The application's name, such as `bdata`; the bridge currently ignores it.
         client_name: String,
         /// Versions the application speaks.
         versions: VersionRange,
@@ -179,7 +180,8 @@ pub enum BridgeRequest {
         name: Option<String>,
         /// Absolute working directory; the session's workspace scope.
         working_directory: String,
-        /// The application that creates it.
+        /// The application that creates it. When its `app_id` is the `provider_id` this bridge
+        /// registered tools as, the new session is also claimed for those tools.
         #[serde(default)]
         origin: Option<Origin>,
         /// Agent to select for the session.
@@ -287,7 +289,7 @@ pub enum BridgeRequest {
     },
     /// Register the application's tools and agent profiles, replacing earlier ones.
     RegisterTools {
-        /// The application's namespace; tool and profile names start with `<provider_id>.`.
+        /// The application's namespace; tool names and profile ids start with `<provider_id>.`.
         provider_id: String,
         /// Tools the application runs.
         tools: Vec<ToolDescriptor>,
@@ -323,9 +325,9 @@ pub enum BridgeRequest {
     },
     /// Import one JSON conversation file the application kept with the in-process SDK.
     ImportSdkSession {
-        /// The file.
+        /// Absolute path of the file.
         path: String,
-        /// Working directory for imported history without its own.
+        /// Absolute working directory for imported history without its own.
         working_directory: String,
         /// Application recorded as the imported session's origin.
         #[serde(default)]
@@ -462,7 +464,7 @@ pub const MAX_TOOL_TEXT_BYTES: usize = 16 * 1024;
 pub enum BridgeFrame {
     /// The answer to the request with `id`.
     Response {
-        /// The request's id.
+        /// The request's id; 0 when a line could not be decoded and no id could be read from it.
         id: u64,
         /// The result.
         #[serde(flatten)]
@@ -657,7 +659,8 @@ pub enum BridgeEvent {
     },
 }
 
-/// The application that creates a session. Display and filter data only; it grants nothing.
+/// The application that creates a session. Recorded for display and filtering; it grants no
+/// permissions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     /// Stable application id, such as `bdata`.
@@ -676,7 +679,7 @@ pub struct Origin {
 /// Filter on the creating application.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginFilter {
-    /// Required application id.
+    /// Required application id; any when absent, though the session must still have an origin.
     #[serde(default)]
     pub app_id: Option<String>,
     /// Context entries that must all match.
@@ -715,8 +718,9 @@ pub struct ToolDescriptor {
     pub description: String,
     /// JSON Schema of the arguments.
     pub input_schema: serde_json::Value,
-    /// Whether calls only read (`read_only`) or may change things (`mutating`); mutating calls
-    /// ask for permission unless the user's rules say otherwise.
+    /// Whether calls only read (`read_only`) or may change things (`mutating`, or
+    /// `host_confirmed` when the application confirms them itself); mutating calls ask for
+    /// permission unless the user's rules say otherwise.
     pub policy: ToolPolicy,
     /// Longest a call may take before it fails as timed out.
     pub max_duration_ms: u32,
@@ -922,7 +926,8 @@ pub enum ViewItemKind {
     Interaction,
     /// A system or status note.
     Notice,
-    /// A kind this application does not know; show [`ViewItem::text`].
+    /// A kind this application does not know, or content the protocol has no kind for; show
+    /// [`ViewItem::text`].
     #[serde(other)]
     Other,
 }
@@ -1005,7 +1010,8 @@ pub struct PendingPermission {
     /// Its arguments as JSON text, bounded.
     #[serde(default)]
     pub arguments: String,
-    /// Title for the prompt.
+    /// Title for the prompt. In the answer to [`BridgeRequest::PendingPermissions`] this is
+    /// the permission policy's reason for asking.
     #[serde(default)]
     pub title: Option<String>,
 }
@@ -1058,6 +1064,8 @@ pub struct ModelInfo {
 }
 
 /// Shorten `text` to at most `max_bytes`, on a character boundary, ending with `…` when cut.
+/// When text is cut and `max_bytes` is smaller than `…` (3 bytes), the result is just `…`,
+/// which exceeds the limit.
 #[must_use]
 pub fn bounded_text(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
