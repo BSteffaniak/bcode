@@ -88,7 +88,10 @@ impl BuildInfo {
         })
     }
 
-    /// Return the product crate version without a leading `v`.
+    /// Return the product crate version as passed to [`Self::new`].
+    ///
+    /// It is expected to have no leading `v`, but one is neither rejected nor
+    /// stripped.
     #[must_use]
     pub fn version(&self) -> &str {
         &self.version
@@ -154,12 +157,16 @@ impl BuildInfo {
     }
 
     /// Return the compilation target triple.
+    ///
+    /// This is `unknown` unless set by [`Self::with_diagnostics`].
     #[must_use]
     pub fn target(&self) -> &str {
         &self.target
     }
 
     /// Return the Cargo profile used for this artifact.
+    ///
+    /// This is `unknown` unless set by [`Self::with_diagnostics`].
     #[must_use]
     pub fn profile(&self) -> &str {
         &self.profile
@@ -172,6 +179,8 @@ impl BuildInfo {
     }
 
     /// Return the compiler/toolchain identity.
+    ///
+    /// This is `unknown` unless set by [`Self::with_diagnostics`].
     #[must_use]
     pub fn compiler(&self) -> &str {
         &self.compiler
@@ -229,7 +238,9 @@ impl BuildFacts {
     }
 }
 
-/// Normalize a build-input path to a platform-independent relative form.
+/// Replace every backslash in a build-input path with `/`.
+///
+/// The path is not otherwise changed; in particular, it is not made relative.
 #[must_use]
 pub fn normalize_path(path: &str) -> String {
     path.replace('\\', "/")
@@ -322,6 +333,8 @@ fn validate_hex(
 }
 
 /// Invalid normalized build information.
+///
+/// Each variant carries the name of the rejected field.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum BuildInfoError {
     /// A required field was empty.
