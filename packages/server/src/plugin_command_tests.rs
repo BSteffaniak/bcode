@@ -1,0 +1,294 @@
+//! Bundled slash commands from a typed line to the plugin's operation.
+
+use crate::{CommandApplicationHandle, ServerState};
+use bcode_command::application::{
+    CommandApplication as _, CommandApplicationFailure, CommandInvocationOutcome,
+    CommandInvocationRequest,
+};
+use bcode_command::arguments::RAW_ARGUMENTS;
+use bcode_command::{CommandAction, CommandSurface, InvokeCommandRequest, InvokeCommandResponse};
+use bcode_session_models::{ClientId, SessionId};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const ADMISSION_REQUIRED: &str =
+    "recap model-host admission required; no media or store writes performed";
+
+fn state(store: &Path) -> Arc<ServerState> {
+    let plugins = [
+        crate::tests::shared_test_plugin(
+            include_str!("../../../plugins/recap-plugin/bcode-plugin.toml"),
+            bcode_recap_plugin::plugin_definition,
+        ),
+        crate::tests::shared_test_plugin(
+            include_str!("../../../plugins/loop-plugin/bcode-plugin.toml"),
+            bcode_loop_plugin::plugin_definition,
+        ),
+        crate::tests::shared_test_plugin(
+            include_str!("../../../plugins/session-milestones-plugin/bcode-plugin.toml"),
+            bcode_session_milestones_plugin::plugin_definition,
+        ),
+        crate::tests::shared_test_plugin(
+            include_str!("../../../plugins/session-derivation-plugin/bcode-plugin.toml"),
+            bcode_session_derivation_plugin::plugin_definition,
+        ),
+        crate::tests::shared_test_plugin(
+            include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),
+            bcode_default_agents_plugin::plugin_definition,
+        ),
+    ];
+    Arc::new(crate::tests::test_server_state_with_plugins(
+        bcode_session::SessionManager::persistent(store.join("sessions")).unwrap(),
+        crate::tests::load_test_plugins(&bcode_plugin::PluginSelection::all_enabled(), &plugins)
+            .unwrap(),
+    ))
+}
+
+async fn client_in(state: &Arc<ServerState>, directory: &Path) -> ClientId {
+    let client = ClientId::new();
+    state
+        .set_client_runtime_context(
+            client,
+            Some(bcode_ipc::ClientRuntimeContext {
+                working_directory: Some(directory.to_path_buf()),
+                ..Default::default()
+            }),
+        )
+        .await;
+    client
+}
+
+/// Run `line` as a user types it: resolve its command, and invoke it in `directory`.
+async fn run(
+    state: &Arc<ServerState>,
+    client: ClientId,
+    session: Option<SessionId>,
+    directory: &Path,
+    line: &str,
+) -> Result<InvokeCommandResponse, CommandApplicationFailure> {
+    let name = line
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .trim_start_matches('/');
+    let command = state
+        .plugins
+        .registered_command_contributions(&CommandSurface::Slash)
+        .into_iter()
+        .find(|command| command.matches_slash_name(name))
+        .unwrap_or_else(|| panic!("no command {line}"));
+    let args = command
+        .typed_arguments(line)
+        .map(|text| (RAW_ARGUMENTS.to_owned(), text))
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    let CommandAction::Plugin {
+        plugin_id,
+        command_id,
+    } = command.action
+    else {
+        panic!("{line} is not a plugin command");
+    };
+    let outcome = CommandApplicationHandle::new(state, client)
+        .invoke_command(CommandInvocationRequest {
+            plugin_id,
+            invocation_id: uuid::Uuid::new_v4().to_string(),
+            agent_id: None,
+            launch_root: Some(directory.to_path_buf()),
+            deadline_ms: 30_000,
+            command: InvokeCommandRequest {
+                command_id,
+                args,
+                context: Some(bcode_command::CommandInvocationContext::new(
+                    session, directory,
+                )),
+            },
+        })
+        .await
+        .outcome;
+    match outcome {
+        CommandInvocationOutcome::Completed(response) => Ok(response),
+        CommandInvocationOutcome::Failed(failure) => Err(failure),
+        CommandInvocationOutcome::Unknown(failure) => panic!("{line}: unknown {failure:?}"),
+    }
+}
+
+/// A new workspace `name` under `root`, with a stored recap `lesson` titled `name`.
+fn recap_workspace(root: &Path, name: &str) -> PathBuf {
+    let workspace = root.join(name);
+    std::fs::create_dir_all(workspace.join(".recap/lesson.assets")).unwrap();
+    let document = serde_json::json!({
+        "schema_version": 2,
+        "id": "lesson",
+        "revision": 1,
+        "title": name,
+        "source": {
+            "id": "video", "title": "Original", "url": null, "duration_ms": 1000
+        },
+        "intent": { "focus": null, "depth": "standard" },
+        "transcript": [],
+        "evidence": [],
+        "assets": [],
+        "sections": [{
+            "id": "intro",
+            "title": "Introduction",
+            "blocks": [{
+                "id": "opening",
+                "evidence_ids": [],
+                "content": { "type": "text", "text": "Hello" }
+            }]
+        }]
+    });
+    std::fs::write(
+        workspace.join(".recap/lesson.json"),
+        serde_json::to_vec(&document).unwrap(),
+    )
+    .unwrap();
+    workspace
+}
+
+#[tokio::test]
+async fn typed_recap_commands_reach_their_operations() {
+    let temp = crate::tests::test_socket_dir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = recap_workspace(&root, "workspace");
+    std::fs::write(workspace.join("my talk.mp4"), "video").unwrap();
+    let state = state(&root);
+    let client = client_in(&state, &workspace).await;
+
+    // Creating, refining and resuming stop at the model admission, which follows the checks of
+    // every argument; an argument the operation rejects shows that it arrived.
+    let long = "x".repeat(8193);
+    for (line, message) in [
+        (r#"/recap-create new "my talk.mp4""#, ADMISSION_REQUIRED),
+        (
+            r#"/recap-create new source='my talk.mp4' "the second half" talk.vtt"#,
+            ADMISSION_REQUIRED,
+        ),
+        ("/recap-create new other.mp4", "source unavailable"),
+        (
+            "/recap-create ../new 'my talk.mp4'",
+            "invalid recap identity",
+        ),
+        (
+            &format!("/recap-create new 'my talk.mp4' focus={long}"),
+            "focus exceeds budget",
+        ),
+        (
+            r#"/recap-refine lesson "make it shorter""#,
+            ADMISSION_REQUIRED,
+        ),
+        (r#"/recap-refine lesson """#, "refinement focus is required"),
+        ("/recap-resume lesson-r2 true", ADMISSION_REQUIRED),
+        (
+            "/recap-resume lesson retry_uncertain=maybe",
+            "invalid uncertain-call approval",
+        ),
+    ] {
+        let response = run(&state, client, None, &workspace, line).await.unwrap();
+        assert!(!response.success, "{line}: {response:?}");
+        assert_eq!(response.message.as_deref(), Some(message), "{line}");
+    }
+
+    let inspected = run(&state, client, None, &workspace, "/recap-inspect lesson")
+        .await
+        .unwrap();
+    assert!(inspected.success, "{inspected:?}");
+    let document: serde_json::Value = serde_json::from_str(&inspected.message.unwrap()).unwrap();
+    assert_eq!(document["id"], "lesson");
+
+    let exported = run(&state, client, None, &workspace, "/recap-export id=lesson")
+        .await
+        .unwrap();
+    assert!(exported.success, "{exported:?}");
+    assert!(workspace.join(".recap/lesson.html").is_file());
+    drop(state);
+}
+
+#[tokio::test]
+async fn mismatched_recap_arguments_answer_with_the_usage_and_run_nothing() {
+    let temp = crate::tests::test_socket_dir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = recap_workspace(&root, "workspace");
+    let state = state(&root);
+    let client = client_in(&state, &workspace).await;
+    for (line, message) in [
+        (
+            "/recap-create new",
+            "missing argument `source`; usage: /recap-create <id> <source> [focus] [transcript]",
+        ),
+        (
+            "/recap-refine lesson make it",
+            "unexpected value `it`; put quotes around a value with spaces; usage: /recap-refine <id> <focus>",
+        ),
+        (
+            "/recap-export",
+            "missing argument `id`; usage: /recap-export <id>",
+        ),
+        (
+            "/recap-export lesson format=pdf",
+            "unknown argument `format`; usage: /recap-export <id>",
+        ),
+        (
+            "/recap-inspect 'lesson",
+            "a quoted value must end with its closing quote; usage: /recap-inspect <id>",
+        ),
+        (
+            "/recap-resume id=a id=b",
+            "argument `id` is given more than once; usage: /recap-resume <id> [retry_uncertain]",
+        ),
+    ] {
+        let failure = run(&state, client, None, &workspace, line)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, "invalid_command_arguments", "{line}");
+        assert_eq!(failure.message, message, "{line}");
+    }
+    assert!(!workspace.join(".recap/lesson.html").exists());
+    drop(state);
+}
+
+#[tokio::test]
+async fn commands_that_take_the_raw_text_still_get_it() {
+    let temp = crate::tests::test_socket_dir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let state = state(&root);
+    let client = client_in(&state, &root).await;
+    let session = state
+        .sessions
+        .create_session(None, root.clone())
+        .await
+        .unwrap()
+        .id;
+    state
+        .sessions
+        .attach_session_recent(session, client, 8)
+        .await
+        .unwrap();
+    state.attach_client_session(client, session).await;
+    let run = |line| run(&state, client, Some(session), &root, line);
+
+    // Each refusal below is the plugin's own answer to its text.
+    for line in [
+        "/loop it's a \"prompt  --unknown a=b",
+        "/goal it's an \"objective --unknown a=b",
+    ] {
+        let response = run(line).await.unwrap();
+        assert!(!response.success);
+        let answer = format!("{response:?}");
+        assert!(
+            answer.contains("unknown or empty option --unknown"),
+            "{answer}"
+        );
+    }
+    let failure = run("/milestones list now").await.unwrap_err();
+    assert_eq!(failure.code, "invalid_arguments");
+    assert_eq!(failure.message, "usage: /milestones [list|generate]");
+    let listed = run("/milestones  list ").await.unwrap();
+    assert!(listed.success, "{listed:?}");
+
+    let cloned = run("/clone  name=typed-clone ignored").await.unwrap();
+    assert_eq!(cloned.message.as_deref(), Some("Created typed-clone"));
+    drop(state);
+}

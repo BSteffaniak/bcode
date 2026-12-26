@@ -92,6 +92,8 @@ pub mod harness;
 pub mod harness_auth;
 pub mod harness_dispatch;
 mod orphan_recovery;
+#[cfg(test)]
+mod plugin_command_tests;
 mod plugin_context;
 mod plugin_notifications;
 mod plugin_operations;

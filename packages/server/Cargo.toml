@@ -125,6 +125,7 @@ bcode_loop_plugin = { workspace = true }
 bcode_pi_session_import_plugin = { workspace = true }
 bcode_prompt_profile_plugin = { workspace = true }
 bcode_question_plugin = { workspace = true, features = ["tui"] }
+bcode_recap_plugin = { workspace = true }
 bcode_sdk_session_import_plugin = { workspace = true }
 bcode_session_derivation_plugin = { workspace = true }
 bcode_session_milestones_plugin = { workspace = true }

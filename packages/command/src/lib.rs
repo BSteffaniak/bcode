@@ -8,6 +8,7 @@
 //! discoverable via the command palette and slash commands.
 
 pub mod application;
+pub mod arguments;
 pub mod cli;
 pub mod completion;
 
@@ -355,8 +356,9 @@ pub enum CommandArgumentKind {
 
 /// One named command argument declaration.
 ///
-/// Hosts neither enforce it nor split input by it: the TUI passes the text after a slash
-/// command as the single argument `arguments`, and passes none from the palette.
+/// The daemon matches what a user typed to the declaration, and refuses to invoke the command
+/// when an argument is missing, unknown or surplus; see [`arguments`]. The order of the
+/// declarations is the order of values given without a name. The value kind is not checked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandArgumentContribution {
     /// Stable argument name.

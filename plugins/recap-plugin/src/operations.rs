@@ -378,54 +378,6 @@ async fn run_engine(
     }
 }
 
-/// Named arguments of a command invocation.
-///
-/// The TUI passes the text after a slash command as the single argument `arguments`. Its words are
-/// `name=value`, or values in the order of `names`. Quotes at the start of a value keep spaces.
-pub fn command_arguments(
-    mut args: BTreeMap<String, String>,
-    names: &[String],
-) -> Result<BTreeMap<String, String>, String> {
-    let Some(text) = args.remove("arguments") else {
-        return Ok(args);
-    };
-    let mut rest = text.trim_start();
-    while !rest.is_empty() {
-        let pair = rest.split_once('=').and_then(|(name, value)| {
-            names
-                .iter()
-                .find(|known| *known == name)
-                .map(|name| (name, value))
-        });
-        let (name, value) = match pair {
-            Some(pair) => pair,
-            None => (
-                names
-                    .iter()
-                    .find(|name| !args.contains_key(*name))
-                    .ok_or("too many recap arguments; put quotes around text with spaces")?,
-                rest,
-            ),
-        };
-        let quote = value
-            .chars()
-            .next()
-            .filter(|first| matches!(first, '"' | '\''));
-        let (value, tail) = if let Some(quote) = quote {
-            value[1..]
-                .split_once(quote)
-                .ok_or("a recap argument lacks its closing quote")?
-        } else {
-            value.split_once(char::is_whitespace).unwrap_or((value, ""))
-        };
-        if args.insert(name.clone(), value.to_owned()).is_some() {
-            return Err(format!("recap argument {name} is given twice"));
-        }
-        rest = tail.trim_start();
-    }
-    Ok(args)
-}
-
 fn validate_store_root(store_root: &Path) -> Result<(), String> {
     if store_root.exists()
         && (fs::symlink_metadata(store_root)
@@ -542,33 +494,6 @@ fn engine_options(store_root: &Path) -> EngineOptions {
 #[cfg(test)]
 mod tests {
     use bcode_plugin_sdk::{NativeServiceContext, ServiceRequest};
-    #[test]
-    fn slash_command_text_becomes_named_arguments() {
-        let names = ["id", "source", "focus"].map(str::to_owned);
-        let parse = |text: &str| {
-            super::command_arguments(
-                std::collections::BTreeMap::from([("arguments".to_owned(), text.to_owned())]),
-                &names,
-            )
-        };
-        for text in [
-            "lesson https://youtu.be/watch?v=x 'Don\"t skip'",
-            "  source=https://youtu.be/watch?v=x id=lesson  focus='Don\"t skip'",
-            "focus='Don\"t skip' lesson https://youtu.be/watch?v=x",
-        ] {
-            let args = parse(text).unwrap();
-            assert_eq!(args["id"], "lesson", "{text}");
-            assert_eq!(args["source"], "https://youtu.be/watch?v=x");
-            assert_eq!(args["focus"], "Don\"t skip");
-        }
-        assert!(parse("").unwrap().is_empty());
-        for wrong in ["a b c d", "a id=b", "a b 'open"] {
-            assert!(parse(wrong).is_err(), "{wrong}");
-        }
-        let given = std::collections::BTreeMap::from([("id".to_owned(), "two words".to_owned())]);
-        assert_eq!(super::command_arguments(given.clone(), &names), Ok(given));
-    }
-
     #[test]
     fn denied_inference_does_not_create_store_or_extract_media() {
         let workspace = tempfile::tempdir().unwrap();

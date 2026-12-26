@@ -46,6 +46,12 @@ impl<'a> CommandApplicationHandle<'a> {
                 "command request exceeds the bounded input allowance",
             ));
         }
+        request.command.args = declared_arguments(
+            self.state,
+            &request.plugin_id,
+            &request.command.command_id,
+            std::mem::take(&mut request.command.args),
+        )?;
         let session_id = request
             .command
             .context
@@ -227,6 +233,27 @@ fn plugin_command_contributions(
             if plugin_id == plugin && id == command_id)
     })
     .collect()
+}
+
+/// `args` as the command declares them; refuses arguments that do not match, with its usage.
+fn declared_arguments(
+    state: &ServerState,
+    plugin: &str,
+    command_id: &str,
+    args: std::collections::BTreeMap<String, String>,
+) -> Result<std::collections::BTreeMap<String, String>, CommandApplicationFailure> {
+    let contributions = plugin_command_contributions(state, plugin, command_id);
+    // The slash contribution first: its usage is what a user types.
+    let Some(contribution) = contributions
+        .iter()
+        .find(|contribution| contribution.slash_name().is_some())
+        .or_else(|| contributions.first())
+    else {
+        return Ok(args);
+    };
+    contribution
+        .resolve_arguments(args)
+        .map_err(|error| invalid("invalid_command_arguments", &error.to_string()))
 }
 
 /// Whether the command declared that it acts with its caller's model selection; capturing

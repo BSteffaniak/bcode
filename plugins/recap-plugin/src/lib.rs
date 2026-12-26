@@ -179,26 +179,15 @@ impl bcode_command::contract::v1::Commands for RecapPlugin {
             bcode_command::contract::OP_INVOKE.as_str(),
             ServiceEventEmitter::default(),
         )?;
-        let names = commands()
-            .into_iter()
-            .find(|command| command.id == request.command_id)
-            .map_or_else(Vec::new, |command| command.arguments)
-            .into_iter()
-            .map(|argument| argument.name)
-            .collect::<Vec<_>>();
-        let result = match operations::command_arguments(request.args, &names) {
-            Ok(args) => {
-                self.run(
-                    context,
-                    request.command_id.clone(),
-                    request.command_id,
-                    args,
-                    command_context.working_directory(),
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
+        let result = self
+            .run(
+                context,
+                request.command_id.clone(),
+                request.command_id,
+                request.args,
+                command_context.working_directory(),
+            )
+            .await;
         Ok(InvokeCommandResponse {
             success: result.is_ok(),
             message: Some(result.unwrap_or_else(|error| error)),

@@ -194,6 +194,38 @@ clients, never an unrelated identity or an explicit alternate route. A runtime
 `plugin_context_denied` remains a privacy-safe context or authorization rejection. Neither
 error should be worked around by broadening filesystem permissions.
 
+### Command arguments
+
+A command declares its arguments in order in `CommandContribution::arguments`. Bcode matches
+what a user types to that declaration, by the same rule for every plugin:
+
+```text
+/recap-create lesson "my talk.mp4" focus="the second half"
+```
+
+* **By position.** Values are separated by whitespace and fill the declared arguments in order,
+  leaving out those given by name.
+* **By name.** `name=value` gives the argument `name`. When the text before the `=` is not a plain
+  name (a letter, then letters, digits, `_`, `-` or `.`), as in a URL, the whole is a value.
+* **With quotes.** A value that starts with `"` or `'` ends at the matching quote and may contain
+  spaces, as may the value of `name="..."`. In double quotes `\"` and `\\` stand for `"` and `\`;
+  other backslashes are literal. Quotes around the whole also make text such as `"a=b"` a value.
+
+When a required argument is missing, a name is unknown or given twice, a value is left over, or a
+quote is not closed, the command does not run. The answer (`invalid_command_arguments`) names
+the problem and the usage, such as `/recap-export <id>`. The plugin still checks the values
+themselves, including their declared kind.
+
+A command that declares no arguments, or one named `arguments`, splits its text itself: it receives
+the whole text, unquoted and unmatched, as the argument `arguments`. `/loop`, `/goal`,
+`/milestones`, `/fork` and `/clone` do this.
+
+The daemon applies the rule, so it holds for every client. `args` of an invocation, such as the
+request of `bcode plugin command`, holds either the arguments by name or the typed text as
+`arguments`.
+
+### Command working directory
+
 A command runs in the invoking session's working directory, or without a session in the
 client's launch directory. By default a contribution requires that directory to resolve: when
 it is missing the host refuses the invocation before dispatch with an error that names the
@@ -208,6 +240,8 @@ when that resolves, otherwise the recorded directory unresolved, so filesystem u
 instead of acting somewhere unrelated. Either way the substitute is not a workspace: the host
 grants that invocation no workspace, resource, or external resource access. Contributions
 from builds that predate the declaration require the workspace.
+
+### Fork and clone
 
 The bundled `bcode.session-derivation` plugin exclusively contributes `/copy-session-id`,
 `/fork`, `/clone`, and their

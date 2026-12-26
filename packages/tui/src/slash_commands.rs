@@ -754,11 +754,12 @@ pub async fn execute_resolved(
         }),
         slash_registry::SlashResolution::PluginCommand(contribution) => {
             let contribution = *contribution;
+            let arguments = contribution.typed_arguments(message).unwrap_or_default();
             Ok(SlashCommandOutcome::PluginCommand {
                 action: contribution.action,
                 execution: contribution.execution,
                 session: contribution.session,
-                arguments: parts.iter().skip(1).copied().collect::<Vec<_>>().join(" "),
+                arguments,
             })
         }
         slash_registry::SlashResolution::Unknown => {
@@ -1415,6 +1416,49 @@ mod tests {
         assert!(markdown.contains("`bcode-light`; light"));
         assert!(markdown.contains("Rejected definitions"));
         assert!(markdown.contains("broken.toml: invalid color"));
+    }
+
+    #[tokio::test]
+    async fn plugin_commands_get_the_text_their_declaration_calls_for() {
+        let client = BcodeClient::default_endpoint();
+        let context = SlashExecutionContext {
+            working_directory: std::path::Path::new("/workspace"),
+            current_agent_id: "build",
+            reasoning_display_mode: bcode_config::TuiThinkingMode::All,
+            reasoning_visible: true,
+        };
+        let declared = vec![bcode_command::CommandArgumentContribution {
+            name: "focus".to_owned(),
+            kind: bcode_command::CommandArgumentKind::String,
+            required: true,
+            description: None,
+        }];
+        for (arguments, line, expected) in [
+            // Quoted values keep their whitespace; a command that splits its text itself gets
+            // it as before.
+            (declared.clone(), "/make 'two  words'", "'two  words'"),
+            (Vec::new(), "/make 'two  words'", "'two words'"),
+            (declared, "/make", ""),
+        ] {
+            let contribution = bcode_command::CommandContribution {
+                arguments,
+                ..bcode_command::CommandContribution::host_palette("make", "Make", "Make", "test")
+            };
+            let outcome = execute_resolved(
+                &client,
+                None,
+                context,
+                line,
+                slash_registry::SlashResolution::PluginCommand(Box::new(contribution)),
+                None,
+            )
+            .await
+            .expect("plugin command");
+            let SlashCommandOutcome::PluginCommand { arguments, .. } = outcome else {
+                panic!("unexpected outcome {outcome:?}");
+            };
+            assert_eq!(arguments, expected, "{line}");
+        }
     }
 
     #[tokio::test]

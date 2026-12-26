@@ -1507,7 +1507,7 @@ pub enum TuiEffect {
         plugin_id: String,
         /// Command identifier.
         command_id: String,
-        /// Optional command arguments.
+        /// Text for the command's arguments, which the daemon matches to its declaration.
         arguments: Option<String>,
         /// Working directory context.
         working_directory: std::path::PathBuf,
@@ -4074,7 +4074,10 @@ impl TuiEffect {
             } => {
                 let mut args = BTreeMap::new();
                 if let Some(arguments) = arguments.filter(|value| !value.is_empty()) {
-                    args.insert("arguments".to_owned(), arguments);
+                    args.insert(
+                        bcode_command::arguments::RAW_ARGUMENTS.to_owned(),
+                        arguments,
+                    );
                 }
                 let result = invoke_plugin_command(
                     &client,
