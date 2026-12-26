@@ -8,6 +8,7 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 
 #[derive(Debug, Parser)]
 #[command(name = "git", about = "Interactive git client (lazygit-style)")]
+#[allow(clippy::struct_excessive_bools)] // Independent flags.
 struct GitCli {
     /// Run as if started in this directory, except that relative --config and --import-lazygit
     /// paths still resolve against the current directory.
