@@ -28321,15 +28321,27 @@ fn tool_result_recovery(
                 );
             }
             ("artifact.read", Some(path)) => {
-                let start = serde_json::from_str::<serde_json::Value>(result)
+                let range = serde_json::from_str::<serde_json::Value>(result)
                     .ok()
-                    .and_then(|value| value.get("offset_bytes")?.as_u64());
-                if let (Some(start), Some([head, tail])) = (
-                    start,
+                    .and_then(|value| {
+                        let start = value.get("offset_bytes")?.as_u64()?;
+                        let read = value
+                            .get("returned_bytes")
+                            .and_then(serde_json::Value::as_u64);
+                        Some((start, read.unwrap_or(u64::MAX)))
+                    });
+                if let (Some((start, read)), Some([head, tail])) = (
+                    range,
                     json_string_field_positions(result, "contents", [omitted.start, omitted.end]),
                 ) {
-                    let from = start.saturating_add(usize_to_u64(head.bytes));
-                    let to = start.saturating_add(usize_to_u64(tail.bytes));
+                    // A replacement character takes three bytes and may stand for a single
+                    // invalid one. So the shown beginning covers at least this many bytes of
+                    // the file, which is more than none, and reading from there advances.
+                    let shown = head
+                        .bytes
+                        .saturating_sub(head.replacements.saturating_mul(2));
+                    let from = start.saturating_add(usize_to_u64(shown));
+                    let to = start.saturating_add(usize_to_u64(tail.bytes).min(read));
                     return format!(
                         "The omitted text is bytes {from}-{to} of {path:?}. Read exactly that range with artifact.read {{\"path\": {path:?}, \"offset_bytes\": {from}, \"max_bytes\": {}}}; {split}.",
                         to.saturating_sub(from).max(1)
@@ -28380,18 +28392,25 @@ struct JsonStringPosition {
     newlines: usize,
     /// Decoded UTF-8 bytes before the position.
     bytes: usize,
+    /// Decoded replacement characters, U+FFFD, before the position.
+    replacements: usize,
 }
 
-/// Decoded positions within the top-level string field `field` of compact JSON `raw` at
-/// each raw character index in `char_positions`. Positions before the value map to its
+/// Decoded positions within the top-level string field `field` of JSON `raw` at each
+/// raw character index in `char_positions`. Positions before the value map to its
 /// start and positions after it to its end.
 fn json_string_field_positions<const N: usize>(
     raw: &str,
     field: &str,
     char_positions: [usize; N],
 ) -> Option<[JsonStringPosition; N]> {
-    let key = format!("\"{field}\":\"");
-    let value_start = raw.find(&key)? + key.len();
+    let key = format!("\"{field}\"");
+    // Tools print compact or indented JSON, so whitespace may surround the colon.
+    let value_start = raw.match_indices(&key).find_map(|(index, _)| {
+        let value = raw[index + key.len()..].trim_start().strip_prefix(':')?;
+        let value = value.trim_start().strip_prefix('"')?;
+        Some(raw.len() - value.len())
+    })?;
     let mut positions = [None; N];
     let mut current = JsonStringPosition::default();
     let mut chars = raw.char_indices().enumerate();
@@ -28436,12 +28455,16 @@ fn json_string_field_positions<const N: usize>(
                             Ok(0xdc00..=0xdfff) | Err(_) => 0,
                             Ok(code) => char::from_u32(code).map_or(3, char::len_utf8),
                         };
+                        current.replacements += usize::from(hex.eq_ignore_ascii_case("fffd"));
                     }
                     _ => current.bytes += 1,
                 }
                 record(&mut positions, escape_end, before);
             }
-            character => current.bytes += character.len_utf8(),
+            character => {
+                current.bytes += character.len_utf8();
+                current.replacements += usize::from(character == char::REPLACEMENT_CHARACTER);
+            }
         }
     }
     let mut resolved = [current; N];
@@ -52738,7 +52761,10 @@ library = "test"
 
     fn recovery_number(projected: &str, key: &str) -> usize {
         let marker = format!("\"{key}\": ");
-        let start = projected.find(&marker).expect("recovery argument") + marker.len();
+        // The shown part of the result may name the same field.
+        let hint = projected.rfind("Read exactly that range").expect("hint");
+        let start = hint + projected[hint..].find(&marker).expect("recovery argument");
+        let start = start + marker.len();
         projected[start..]
             .chars()
             .take_while(char::is_ascii_digit)
@@ -52796,6 +52822,84 @@ library = "test"
         }
     }
 
+    /// An `artifact.read` result in the plugin's field order, compact and as it is sent.
+    fn artifact_read_results(offset: usize, returned: usize, contents: &str) -> [String; 2] {
+        #[derive(serde::Serialize)]
+        struct Response<'a> {
+            path: &'a str,
+            offset_bytes: usize,
+            returned_bytes: usize,
+            total_bytes: usize,
+            from_end: bool,
+            truncated: bool,
+            contents: &'a str,
+        }
+        let response = Response {
+            path: "/artifacts/out.txt",
+            offset_bytes: offset,
+            returned_bytes: returned,
+            total_bytes: 50_000,
+            from_end: false,
+            truncated: true,
+            contents,
+        };
+        [
+            serde_json::to_string(&response).expect("compact"),
+            serde_json::to_string_pretty(&response).expect("indented"),
+        ]
+    }
+
+    #[test]
+    fn truncated_artifact_read_with_invalid_bytes_always_advances() {
+        // Few invalid bytes early, many late, and nothing but invalid bytes.
+        let late = [b"plain text ".repeat(1_000), b"\xff".repeat(9_000)].concat();
+        for raw in [
+            b"abcd\xff".repeat(4_000),
+            late,
+            b"\xff".repeat(20_000),
+            "é\u{fffd}".repeat(4_000).into_bytes(),
+        ] {
+            let mut offset = 0;
+            let mut reads = 0;
+            // Follow the hints as a model would, until a result is shown whole.
+            loop {
+                let slice = &raw[offset..];
+                let contents = String::from_utf8_lossy(slice);
+                let [compact, indented] = artifact_read_results(offset, slice.len(), &contents);
+                let call = tool_call(
+                    "artifact.read",
+                    serde_json::json!({"path": "/artifacts/out.txt", "offset_bytes": offset}),
+                );
+                let mut next = None;
+                for output in [compact, indented] {
+                    let projected =
+                        project_tool_result_for_model_context(&output, Some(&call), 4_000);
+                    if projected == output {
+                        next = None;
+                        continue;
+                    }
+                    let from = recovery_number(&projected, "offset_bytes");
+                    let to = from + recovery_number(&projected, "max_bytes");
+                    assert!(from > offset, "the hint repeats offset {offset}");
+                    let head = projected.split("\n\n[... omitted").next().expect("head");
+                    let shown = head.rsplit('"').next().expect("contents");
+                    let shown_bytes = (0..=slice.len().min(4_000))
+                        .rev()
+                        .find(|end| shown.starts_with(&*String::from_utf8_lossy(&slice[..*end])))
+                        .expect("shown bytes");
+                    assert!(from <= offset + shown_bytes, "the hint skips bytes");
+                    assert!(to <= raw.len());
+                    next = Some(from);
+                }
+                let Some(from) = next else { break };
+                offset = from;
+                reads += 1;
+                assert!(reads < 100);
+            }
+            assert!(reads > 0);
+        }
+    }
+
     #[test]
     fn truncated_artifact_read_names_the_exact_omitted_byte_range() {
         let contents = (0..400).fold(String::new(), |mut contents, index| {
@@ -52803,37 +52907,29 @@ library = "test"
             contents
         });
         let base = 1_000_usize;
-        let output = serde_json::json!({
-            "path": "/artifacts/out.txt",
-            "offset_bytes": base,
-            "returned_bytes": contents.len(),
-            "total_bytes": 50_000,
-            "from_end": false,
-            "truncated": true,
-            "contents": contents,
-        })
-        .to_string();
         let call = tool_call(
             "artifact.read",
             serde_json::json!({"path": "/artifacts/out.txt", "offset_bytes": base}),
         );
-        let projected = project_tool_result_for_model_context(&output, Some(&call), 2_000);
-        assert!(projected.chars().count() <= 2_000);
-        let from = recovery_number(&projected, "offset_bytes");
-        let len = recovery_number(&projected, "max_bytes");
-        let omitted = from - base..from - base + len;
-        for index in 0..400 {
-            let token = format!("<{index:04}>");
-            let start = contents.find(&token).expect("token");
-            if !projected.contains(&token) {
-                // Tokens cut at a boundary are partly visible; their missing part is re-read.
-                assert!(
-                    start < omitted.end && start + token.len() > omitted.start,
-                    "token {token} at {start} outside re-read range {omitted:?}"
-                );
+        for output in artifact_read_results(base, contents.len(), &contents) {
+            let projected = project_tool_result_for_model_context(&output, Some(&call), 2_000);
+            assert!(projected.chars().count() <= 2_000);
+            let from = recovery_number(&projected, "offset_bytes");
+            let len = recovery_number(&projected, "max_bytes");
+            let omitted = from - base..from - base + len;
+            for index in 0..400 {
+                let token = format!("<{index:04}>");
+                let start = contents.find(&token).expect("token");
+                if !projected.contains(&token) {
+                    // Tokens cut at a boundary are partly visible; their missing part is re-read.
+                    assert!(
+                        start < omitted.end && start + token.len() > omitted.start,
+                        "token {token} at {start} outside re-read range {omitted:?}"
+                    );
+                }
             }
+            assert!(omitted.start > 0 && omitted.end < contents.len());
         }
-        assert!(omitted.start > 0 && omitted.end < contents.len());
     }
 
     #[test]

@@ -755,7 +755,7 @@ fn artifact_metadata_tool_definition() -> ToolDefinition {
 fn artifact_read_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "artifact.read".to_string(),
-        description: "Read a bounded UTF-8 slice from a saved tool-output artifact. Supports byte offsets and tail reads without loading the whole artifact into model context.".to_string(),
+        description: "Read a bounded text slice from a saved tool-output artifact. Supports byte offsets and tail reads without loading the whole artifact into model context. Bytes that are not UTF-8 appear as U+FFFD; `offset_bytes` and `returned_bytes` count the bytes of the file, so the next read starts at their sum.".to_string(),
         input_schema: json!({
             "type": "object",
             "required": ["path"],
@@ -1344,13 +1344,8 @@ fn read_artifact(
     } else {
         usize::try_from(request.offset_bytes.unwrap_or(0)).unwrap_or(usize::MAX)
     };
-    let offset = requested_offset.min(bytes.len());
-    let end = offset.saturating_add(max_bytes).min(bytes.len());
-    let start = utf8_boundary_at_or_after_bytes(&bytes, offset);
-    let end = utf8_boundary_at_or_before_bytes(&bytes, end);
-    let contents = std::str::from_utf8(&bytes[start..end])
-        .map_err(|error| format!("artifact slice is not valid UTF-8: {error}"))?
-        .to_string();
+    let (start, end) = artifact_slice(&bytes, requested_offset, max_bytes, request.from_end);
+    let contents = String::from_utf8_lossy(&bytes[start..end]).into_owned();
     Ok(ArtifactReadResponse {
         path: path.display().to_string(),
         offset_bytes: u64::try_from(start).unwrap_or(u64::MAX),
@@ -1392,7 +1387,8 @@ fn grep_artifact(
     path: &Path,
     request: &ArtifactGrepRequest,
 ) -> Result<ArtifactGrepResponse, String> {
-    let contents = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let contents = String::from_utf8_lossy(&bytes);
     let pattern = if request.ignore_case {
         request.pattern.to_lowercase()
     } else {
@@ -1423,7 +1419,7 @@ fn grep_artifact(
     Ok(ArtifactGrepResponse {
         path: path.display().to_string(),
         matches,
-        total_bytes: u64::try_from(contents.len()).unwrap_or(u64::MAX),
+        total_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         partial,
         message: partial.then(|| "maximum match count reached".to_string()),
     })
@@ -1437,18 +1433,47 @@ fn artifact_content_type(path: &Path) -> Option<String> {
     }
 }
 
-fn utf8_boundary_at_or_after_bytes(bytes: &[u8], mut index: usize) -> usize {
-    while index < bytes.len() && std::str::from_utf8(&bytes[..index]).is_err() {
-        index = index.saturating_add(1);
+/// The byte range to return for a requested offset and size.
+///
+/// The range never splits a valid character. It holds at least one character whenever bytes
+/// remain and `max_bytes` is not zero, even if that character is larger than `max_bytes`, so
+/// that repeated reads always advance.
+fn artifact_slice(bytes: &[u8], offset: usize, max_bytes: usize, from_end: bool) -> (usize, usize) {
+    let offset = offset.min(bytes.len());
+    let limit = offset.saturating_add(max_bytes).min(bytes.len());
+    let start = split_character(bytes, offset).map_or(offset, |character| character.end);
+    let end = split_character(bytes, limit)
+        .map_or(limit, |character| character.start)
+        .max(start);
+    if start < end || max_bytes == 0 {
+        return (start, end);
     }
-    index
+    if start < bytes.len() {
+        let next = start + 1;
+        let end = split_character(bytes, next).map_or(next, |character| character.end);
+        return (start, end);
+    }
+    if from_end {
+        let start = split_character(bytes, offset).map_or(offset, |character| character.start);
+        return (start, end);
+    }
+    (start, end)
 }
 
-fn utf8_boundary_at_or_before_bytes(bytes: &[u8], mut index: usize) -> usize {
-    while index > 0 && std::str::from_utf8(&bytes[..index]).is_err() {
-        index = index.saturating_sub(1);
-    }
-    index
+/// The valid UTF-8 character that a cut at `index` would split, if any. Only the bytes around
+/// `index` count, so invalid bytes elsewhere do not matter.
+fn split_character(bytes: &[u8], index: usize) -> Option<std::ops::Range<usize>> {
+    (index.saturating_sub(3)..index).find_map(|start| {
+        let length = match bytes[start] {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return None,
+        };
+        let end = start + length;
+        let character = bytes.get(start..end)?;
+        (end > index && std::str::from_utf8(character).is_ok()).then_some(start..end)
+    })
 }
 
 /// Store the image's bytes with the session, so a request can carry the picture itself.
@@ -4143,6 +4168,86 @@ mod tests {
         assert_eq!(response.contents, "tail");
         assert_eq!(response.total_bytes, 16);
         assert!(response.truncated);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Reading any bytes in steps of any size returns all of them, in order.
+    #[test]
+    fn artifact_slices_advance_over_any_bytes() {
+        let samples: [&[u8]; 7] = [
+            b"",
+            b"plain",
+            "é界🙂e\u{301}".as_bytes(),
+            b"log \xff bad \xc3\xa9 end",
+            b"\x80\x80\x80\x80\x80",
+            b"\xf0\x9f\x99",
+            b"a\xe2\x82\xffb\xf0\x9f\x99\x82\xc3",
+        ];
+        for bytes in samples {
+            for max_bytes in 0..=bytes.len() + 1 {
+                for offset in 0..=bytes.len() + 1 {
+                    for from_end in [false, true] {
+                        let (start, end) = artifact_slice(bytes, offset, max_bytes, from_end);
+                        assert!(start <= end && end <= bytes.len());
+                        assert!(split_character(bytes, start).is_none());
+                        assert!(split_character(bytes, end).is_none());
+                    }
+                }
+                if max_bytes == 0 {
+                    continue;
+                }
+                let mut offset = 0;
+                while offset < bytes.len() {
+                    let (start, end) = artifact_slice(bytes, offset, max_bytes, false);
+                    assert_eq!(start, offset);
+                    assert!(end > start);
+                    offset = end;
+                }
+                let tail = bytes.len().saturating_sub(max_bytes);
+                let (start, end) = artifact_slice(bytes, tail, max_bytes, true);
+                assert_eq!(end, bytes.len());
+                assert!(start < end || bytes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn artifact_tools_read_around_an_invalid_byte() {
+        let root = temp_dir("artifact-invalid");
+        let file = root.join("build.log");
+        std::fs::write(&file, b"ok\nbad \xff byte\nerror: \xc3\xa9\n").expect("write artifact");
+        let read = |offset_bytes, max_bytes| {
+            read_artifact(
+                &file,
+                &ArtifactReadRequest {
+                    path: file.clone(),
+                    offset_bytes: Some(offset_bytes),
+                    max_bytes: Some(max_bytes),
+                    from_end: false,
+                },
+            )
+            .expect("read artifact")
+        };
+        let all = read(0, 100);
+        assert_eq!(all.contents, "ok\nbad \u{fffd} byte\nerror: é\n");
+        assert_eq!(all.returned_bytes, 24);
+        assert!(!all.truncated);
+        let after = read(14, 9);
+        assert_eq!(after.contents, "error: é");
+        assert_eq!((after.offset_bytes, after.returned_bytes), (14, 9));
+
+        let found = grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                pattern: "error".to_string(),
+                ignore_case: false,
+                max_matches: None,
+            },
+        )
+        .expect("grep artifact");
+        assert_eq!(found.matches[0].line_number, 3);
+        assert_eq!(found.total_bytes, 24);
         let _ = std::fs::remove_dir_all(root);
     }
 
