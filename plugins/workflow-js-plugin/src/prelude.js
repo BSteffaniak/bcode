@@ -48,25 +48,40 @@
     }
   }
 
-  const handleId = (value) => {
-    if (value instanceof Handle) {
-      return value.id;
-    }
-    return reply(native.value(JSON.stringify(value === undefined ? null : value)));
+  // `value` as the JSON a call stores. JSON.stringify would turn a promise, and a handle nobody
+  // awaited, into `{}` without a word.
+  const json = (call, value) =>
+    JSON.stringify(value === undefined ? null : value, (_key, part) => {
+      if (part !== null && typeof part === "object" && typeof part.then === "function") {
+        throw new WfError({
+          code: "invalid_call",
+          message:
+            part instanceof Handle
+              ? `${call} got a value holding a handle that was not awaited: await it first`
+              : `${call} got a Promise, which has no value yet: await it first, or join ` +
+                "promises with Promise.all",
+        });
+      }
+      return part;
+    });
+
+  const spawn = (request) =>
+    new Handle(reply(native.spawn(json(`wf.${request.op}`, request))));
+
+  const joined = (name, how) => {
+    const member = (value) =>
+      value instanceof Handle ? value.id : reply(native.value(json(name, value)));
+    return (handles) =>
+      new Handle(reply(native.join(JSON.stringify(Array.from(handles, member)), how)));
   };
 
-  const spawn = (request) => new Handle(reply(native.spawn(JSON.stringify(request))));
-
-  const joined = (how) => (handles) =>
-    new Handle(reply(native.join(JSON.stringify(Array.from(handles, handleId)), how)));
-
-  const all = joined("all");
+  const all = joined("wf.all", "all");
 
   const document = (id) =>
     Object.freeze({
       get: () => reply(native.docGet(String(id))),
       set: (value) => {
-        reply(native.docSet(String(id), JSON.stringify(value === undefined ? null : value)));
+        reply(native.docSet(String(id), json("document.set", value)));
       },
     });
 
@@ -112,6 +127,8 @@
           native.leave();
         }
       });
+      // An async mapper gives promises, which no durable join can hold: the result is then a
+      // promise too, and must be awaited before it is passed on.
       if (results.every((result) => result instanceof Handle || typeof result?.then !== "function")) {
         return all(results);
       }
@@ -125,8 +142,8 @@
           : { ...options, ...duration, op: "sleep" },
       ),
     all,
-    allSettled: joined("all_settled"),
-    any: joined("any"),
+    allSettled: joined("wf.allSettled", "all_settled"),
+    any: joined("wf.any", "any"),
     now: (options) => reply(native.now(options?.key ?? null)),
     log: logAt("info"),
     document,
@@ -150,9 +167,16 @@
     }
     return Reflect.construct(RealDate, args, new.target);
   }
-  Object.setPrototypeOf(SandboxDate, RealDate);
+  // The real constructor must not be reachable from the sandboxed one, so it is not its
+  // prototype: its other static functions are copied.
   SandboxDate.prototype = RealDate.prototype;
-  SandboxDate.now = ambient;
+  for (const [name, value] of [
+    ["parse", RealDate.parse],
+    ["UTC", RealDate.UTC],
+    ["now", ambient],
+  ]) {
+    Object.defineProperty(SandboxDate, name, { value, writable: true, configurable: true });
+  }
   Object.defineProperty(RealDate.prototype, "constructor", {
     value: SandboxDate,
     writable: true,
