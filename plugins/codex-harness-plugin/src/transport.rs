@@ -141,7 +141,7 @@ fn is_live_delta(method: &str) -> bool {
 }
 
 /// Notifications the adapter interprets. Everything else (output deltas duplicated by item
-/// completion, diffs, rate limits, warnings, MCP status, realtime) is dropped at the reader
+/// completion, diffs, warnings, MCP status, realtime) is dropped at the reader
 /// so it cannot exhaust the bounded queue. Server requests are never dropped.
 fn interpreted_notification(method: &str) -> bool {
     is_live_delta(method)
@@ -157,6 +157,7 @@ fn interpreted_notification(method: &str) -> bool {
                 | "serverRequest/resolved"
                 | "remoteControl/status/changed"
                 | "account/login/completed"
+                | "account/rateLimits/updated"
         )
 }
 
@@ -655,6 +656,17 @@ fn receive(state: &Mutex<State>, mut value: Value) {
     if value["method"].as_str() == Some("account/login/completed") {
         let sanitized = json!({"method":"account/login/completed","params":{
             "loginId":value["params"]["loginId"],"success":value["params"]["success"]}});
+        wipe_value(&mut value);
+        value = sanitized;
+    } else if value["method"].as_str() == Some("account/rateLimits/updated") {
+        // Only how full the usage windows are and when they reset, nothing about the account.
+        let window = |name: &str| {
+            let window = &value["params"]["rateLimits"][name];
+            json!({"usedPercent":window["usedPercent"].as_f64(),
+                "resetsAt":window["resetsAt"].as_u64()})
+        };
+        let sanitized = json!({"method":"account/rateLimits/updated","params":{
+            "rateLimits":{"primary":window("primary"),"secondary":window("secondary")}}});
         wipe_value(&mut value);
         value = sanitized;
     } else if value["method"]
