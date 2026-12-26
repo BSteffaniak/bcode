@@ -8,7 +8,7 @@ Recap turns source video into a source-grounded visual document. Default generat
 * `packages/recap/cli` owns the independently usable `recap` executable and its configured embedded SDK model adapter. Keeping this executable in its own package avoids a dependency cycle through Bcode's bundled-plugin registry.
 * `plugins/recap-plugin` adapts Bcode tools and commands to direct Rust library calls. It must not invoke the standalone executable. Inference uses the authorized normalized model-host boundary, not private provider or daemon internals.
 
-The source files for the CLI initially live beside the library sources and are compiled only by the CLI package. Renderer-specific HTML policy stays in the exporter; portable contracts contain no browser, terminal, or HyperChad implementation types.
+The CLI's source files (`main.rs`, `cli.rs`, `application.rs`, `bcode_adapter.rs`, `connections.rs` and their submodules) live beside the library sources in `packages/recap/src` and are compiled only by the CLI package. Renderer-specific HTML policy stays in the exporter; portable contracts contain no browser, terminal, or HyperChad implementation types.
 
 ## Document and evidence
 
@@ -26,9 +26,9 @@ HTML generation escapes source/model text and validates URLs. Asset reads are bo
 
 ## Bcode capability integration
 
-The normalized model-host service gains explicit structured multimodal start and read-only admission operations. Legacy text-only start retains its restrictions; callers must select the new operation and unsupported hosts reject rather than treating it as legacy text. Image payloads, metadata, message counts, schemas, and serialized request size are bounded and validated. The bridge does not accept filesystem image paths or provider-private metadata. Provider selection is fixed by administrator admission, not request payloads. Invocation ownership scopes cancellation and terminal cleanup.
+The normalized model-host service has a text-only start, a separate structured multimodal start, and read-only admission and recovery-identity operations. The text-only start keeps its restrictions; callers must select the structured operation and unsupported hosts reject rather than treating it as text. Image payloads, metadata, message counts, schemas, and serialized request size are bounded and validated. The bridge does not accept filesystem image paths or provider-private metadata. Provider selection is fixed by administrator admission, not request payloads. Invocation ownership scopes cancellation and terminal cleanup.
 
-Recap operations can involve multiple resources. The portable tool-policy contract represents these as a bounded non-nested compound of existing operation facts. Every child must authorize; a denial takes precedence over an ask/allow, and nested or empty compound operations fail closed. This does not enable a tool, weaken filesystem/web rules, or grant inference. Literal subprocesses use separate `Process` facts and per-spawn admission under the original authorized tool agent; parent-tool enablement does not confer `process.<executable>` authority. Older consumers that do not recognize the added operations reject them through normal unsupported-variant handling.
+Recap operations can involve multiple resources. The portable tool-policy contract represents these as a bounded non-nested compound of existing operation facts. Every child must authorize; a denial takes precedence over an ask/allow, and nested or empty compound operations fail closed. This does not enable a tool, weaken filesystem/web rules, or grant inference. Literal subprocesses use separate `Process` facts and per-spawn admission under the original authorized tool agent; parent-tool enablement does not confer `process.<executable>` authority. The plugin installs this per-spawn admission for tool calls only, not for commands that the user runs. Older consumers that do not recognize the added operations reject them through normal unsupported-variant handling.
 
 Explicit command deadlines retain a 30-second client default and permit opt-in up to 900 seconds. The command client and contextual host enforce the same upper bound; neither reports a timeout as proof of rollback. Reading already-exported HTML has no execution deadline or runtime dependency.
 
@@ -36,7 +36,9 @@ Explicit command deadlines retain a 30-second client default and permit opt-in u
 
 YouTube acquisition requires a current `yt-dlp` and a supported JavaScript runtime/challenge package. Recap enables installed Node, Bun and QuickJS in addition to yt-dlp's default Deno, but never installs tools, downloads remote challenge components, loads browser cookies, or updates package environments. `--ignore-config` keeps acquisition independent of global downloader configuration. Every format fallback retains the caller's size ceiling and 720p height bound; video-only formats are preferred because composition uses stills, silent clips, and captions. Sites may still reject access: HTTP 403 is evidence of rejection, not proof of a particular cause.
 
-`recap doctor` checks tool availability and optional model readiness, not source reachability. `recap doctor --source URL` explicitly downloads bounded source video/captions without inference, then discards its temporary acquisition workspace. It can be combined with `--yt-dlp PATH` to select a newer package-managed downloader. Updating an old Nix environment is a user/package-management action, not something Recap performs silently.
+`recap doctor` checks tool availability and optional model readiness, not source reachability. `recap doctor --source URL` explicitly downloads the video (at most 720p) and captions of a YouTube URL without inference, then discards its temporary acquisition workspace. It sets no size, duration or time limit. It can be combined with `--yt-dlp PATH` to select a newer package-managed downloader. Updating an old Nix environment is a user/package-management action, not something Recap performs silently.
+
+Creating a recap from a source with a description also plans up to four supporting illustrations and fetches them from Wikimedia Commons. This step is skipped when host admission denies web access; network and license failures only omit pictures.
 
 The portable library emits renderer-neutral diagnostic events through an optional observer attached to cancellation. Events distinguish metadata, download, probing, extraction, composition, output validation, storage, and export, with monotonic timings. An actual model executor invocation and a successful revision commit are separate facts; executor invocation does not prove provider acceptance or billing. Cancellation and process admission remain shared when an observer is attached. Subprocess execution remains domain-generic; acquisition classifies bounded failed stderr into allowlisted categories and discards raw output.
 
@@ -46,11 +48,11 @@ Reports exclude prompts, captions, source URLs, signed URLs, frames, credentials
 
 ## Comprehensive Detailed generation
 
-`Detailed` is a source-information-preserving readable adaptation, while Brief and Standard retain selective recap behavior. The portable library owns a multi-stage pipeline behind an injected typed analysis executor: window inventories, inspected visual observations, item-accounted chapter planning, chapter composition, source-based auditing, and bounded targeted repair. Final assembly does not summarize chapters again. Chapter count follows source content rather than a fixed editorial cap.
+`Detailed` is a source-information-preserving readable adaptation, while Brief and Standard retain selective recap behavior. The portable library owns two multi-stage pipelines behind an injected typed analysis executor. The default writes [source-aligned passages](#source-aligned-detailed-passages). The inventory pipeline, used only when `DetailedPolicy::source_passages` is false, runs window inventories, inspected visual observations, item-accounted chapter planning, chapter composition, source-based auditing, and bounded targeted repair. Statements below about information items, chapter calls and coverage audits describe the inventory pipeline. Final assembly does not summarize chapters again. Chapter count follows source content rather than a fixed editorial cap.
 
 Source windows and information items carry host-validated evidence identities. Extraction and model-declared coverage are not proof of semantic completeness: audits compare drafts to source evidence, and operation diagnostics retain bounded acquisition/inspection facts separately from recap content. Sampled frames do not establish complete visual coverage. Focus changes emphasis rather than implicitly restricting Detailed's coverage.
 
-Resource allowances are distinct from editorial coverage. Independent extraction and chapter calls execute in pre-reserved bounded waves, with deterministic result ordering and no automatic retry. Each standalone request uses its own SDK runtime turn owner; it retains the configured provider, authentication context, model selection and policy rather than sharing a superseding turn scope. In-flight byte reservations cover dispatched request/image payloads and allowed responses, not total process memory.
+Resource allowances are distinct from editorial coverage. Independent extraction and chapter calls execute in pre-reserved bounded waves, with deterministic result ordering. The pipeline itself never retries a call; the standalone CLI's model adapter lets the SDK retry normalized transient provider failures, such as rate limits and timeouts, a bounded number of times. Each standalone request uses its own SDK runtime turn owner; it retains the configured provider, authentication context, model selection and policy rather than sharing a superseding turn scope. In-flight byte reservations cover dispatched request/image payloads and allowed responses, not total process memory.
 
 Source windows use the transcript planner's nearby sentence/pause boundaries, keep exactly one primary owner per cue, and label bounded preceding context separately. Temporal coverage includes visual-only gaps. Full source envelopes are budgeted, including escaped text and metadata.
 
@@ -86,8 +88,9 @@ is not reconstructed by guessing, and existing checkpoints are preserved.
 
 ## Source-aligned Detailed passages
 
-Detailed normally uses source-aligned passages across the standalone CLI, TUI and
-plugin/library engine. No opt-in flag is required. Persisted documents and Standard
+Detailed uses source-aligned passages by default in the library engine, and so in the
+standalone CLI and TUI. No opt-in flag is required. The Bcode plugin's tools and commands
+have no depth setting and always request Standard. Persisted documents and Standard
 behavior remain unchanged. Library integrators may explicitly set
 `DetailedPolicy::source_passages` to false to retain the legacy inventory pipeline.
 

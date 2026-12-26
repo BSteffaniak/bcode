@@ -3,14 +3,14 @@
 `bcode review` is an interactive terminal code review: browse a change as one scrolling diff,
 comment on lines and ranges, ask Bcode about the code, keep drafts and threads across restarts,
 and publish to a provider such as GitHub. The same app ships as the standalone `bcode-review`
-binary, which depends on the review, keymap, theme, configuration and BMUX crates but not on
-bcode's chat TUI, plugin host, server, session store or agent runtime.
+binary, which hosts Bcode's daemon and bundled plugins in its own process unless it is told to use
+an installed Bcode. The UI crate itself depends on neither bcode's chat TUI nor its server.
 
 ```sh
 bcode review                    # review home of the current repository
 bcode review staged             # open a transient review of the index
 bcode review branch main
-bcode review pr 42              # needs a review-source provider plugin
+bcode review pr 42              # the GitHub provider is built in
 bcode review resume             # the most recently updated saved review
 bcode review publish-github --pr 42 --submit
 bcode-review                    # standalone binary, same subcommands
@@ -20,8 +20,11 @@ bcode-review --print-config-paths
 
 ## Commands
 
-`bcode-review` takes `-C DIR` (run as if started in `DIR`) and `--print-config-paths`. Every
-subcommand takes `--repo PATH` (default `.`). Without a subcommand the app opens the review home.
+`bcode-review` takes `-C DIR` (or `--path DIR`: run as if started in `DIR`),
+`--print-config-paths`, `--bcode PATH` (use this installed Bcode; see
+[Sessions and the daemon](#sessions-and-the-daemon)) and `--yolo` (see
+[Permission bypass](#permission-bypass)). Every subcommand takes `--repo PATH` (default `.`).
+Without a subcommand the app opens the review home.
 
 | Subcommand | Opens |
 |---|---|
@@ -34,8 +37,8 @@ subcommand takes `--repo PATH` (default `.`). Without a subcommand the app opens
 | `files SELECTOR... [--show-ignored]` | Files, folders, globs or line ranges as they are now, not a change: `path`, `folder/`, `'src/**/*.rs'`, `path:START-END`. Folders and globs are listed again whenever the review opens. Selectors are relative to the current directory when it is inside the repository, else to its root; one that names nothing fails before the app opens ("examples/helo-plugin: no such file or folder"). See [Reviewing files and folders](review-files-and-folders.md). |
 | `branch [BASE]` | The current branch against its base (the upstream, else the default branch). |
 | `compare BASE HEAD [--two-dot]` | Two branches or revisions. |
-| `commit REV...` | One or more commits (one range when they form a first-parent chain). |
-| `pr NUMBER\|URL` | A pull request (needs a review-source provider plugin). |
+| `commit REV...` | One or more commits. Consecutive ones start combined, others start separately (see [Selected commits](#selected-commits)). |
+| `pr NUMBER\|URL` | A pull request. The GitHub provider is built in; plugins of a running Bcode can add others. |
 | `stack [NUMBER\|URL]` | A whole stack of pull requests; without a reference, the stack of the current branch's pull request. |
 | `resume [ID]` | A saved review; without an id, the most recently updated one. |
 | `publish` | Does not open the app: previews (or with `--submit` submits) the drafts of `--target` (default `unstaged`) as a review of pull request `--pull` (default: the current branch's) on `--provider` (default: the one built-in provider that submits reviews), in `--repository` (default: detected), with `--verdict comment\|request-changes\|approve`, `--summary` and `--unplaced-into-summary`. Runs the provider in-process; no daemon. `publish-github` is an alias that still reads its old flags (`--pr`, `--github-repo`, `--submit-event`, `--fallback-unmapped-to-summary`; `--token-env` is ignored, since providers find their own credentials). |
@@ -47,12 +50,15 @@ to the review home.
 
 | Crate | Responsibility |
 |---|---|
-| `bcode_code_review_models` | Provider-neutral contracts: workspaces, drafts, threads, bundles (the BPDL `review-model`), and the `code-review/v1`, `review-publisher/v1`, `review-importer/v1` and `review-source/v1` interfaces. |
+| `bcode_code_review_models` | Provider-neutral contracts: workspaces, drafts, threads, bundles (the BPDL `review-model`), and the `code-review/v1`, `review-publisher/v1`, `review-importer/v1`, `review-source/v1` and `review-discovery/v1` interfaces. |
 | `bcode_code_review` | The data layer as plain Rust calls: repository reads (`ReviewData`), stored review state (`ReviewStore`), provider routing, viewed marks, scopes, the renderer-neutral review document, and publish planning. |
+| `bcode_code_review_provider` | The traits review-source providers and discovery contributors implement, and their contract adapters. |
+| `bcode_code_review_github` | The GitHub provider, called in-process by the app. |
+| `bcode_code_review_graphite` | Stack discovery from Graphite. |
 | `bcode_code_review_ui` | The BMUX program: home, new-review wizard, the review surface, keymap, theme, configuration, the shared command line, and the `ReviewHost` boundary. |
 | `bcode_code_review_ui_cli` | Parses arguments, selects installed or embedded Bcode, and runs the review UI without linking a daemon host. |
 | `bcode_code_review_standalone` | The `bcode-review` binary. Supplies embedded daemon registration, bundled plugins, and runtime shutdown. |
-| `bcode_code_review_plugin` | Serves `code-review/v1` (checked BPDL frames) over `bcode_code_review` for agents and other plugins, and (when statically bundled) contributes the app's keymap actions to bcode's keymap and registers the `bcode review` subcommand. |
+| `bcode_code_review_plugin` | Serves `code-review/v1` (checked BPDL frames) and `review-discovery/v1` over `bcode_code_review` for other plugins, offers the `code_review.*` tools to agents, and (when statically bundled) contributes the app's keymap actions to bcode's keymap and registers the `bcode review` subcommand. |
 
 The app calls the data layer directly; there is no JSON encoding or service dispatch between
 the UI and its data. The daemon's plugin uses the same functions and the same state database,
@@ -79,27 +85,29 @@ handling `Action::OpenSession` itself, without changing the UI.
 ### Sessions and the daemon
 
 The app starts without a daemon. It reaches one only to ask Bcode about the code, to follow
-linked sessions, for plugin services, and for `publish-github`.
+linked sessions, and for plugin services. The built-in providers, and so `bcode review publish`,
+run without it.
 
-Every session the review creates records its origin (see
-[Embedded sessions](embedded-sessions.md)): app id `bcode.code-review`, the label `Code review`,
-and the context entries `purpose` (`question` for an inline question, `assistant` for the dock)
-and `workspace` (the review workspace id). `bcode tui` shows the label as a chip, and
-`bcode session list --origin bcode.code-review` lists them. The origin is a label only; the
-review's own `review_assistant_sessions` table still records which revisions a session was
-bound to.
+Every session the review creates records its origin (see [Embedded sessions](embedded-sessions.md)):
+app id `bcode.code-review`, the label `Code review`, and the context entries `purpose` (`question`
+for an inline question, `assistant` for the dock, `guide` for a guide writer), `workspace` (the
+review workspace id, absent on home and in the wizard) and `layer` (`#<number>`, the stack layer's
+pull request). `bcode tui` shows the label as a chip, and `bcode session list --origin
+bcode.code-review` lists them. The origin is a label only; the review's own
+`review_assistant_sessions` table still records which revisions a session was bound to.
 
 * Inside `bcode review` the client starts the daemon when needed, and opening a linked session
   (`o`) runs `bcode tui <session>` with the same executable.
-* The standalone `bcode-review` is not the Bcode executable, so its own artifact names no daemon.
-  On first use it reaches the user's installed Bcode with
-  `BcodeClient::for_installed_bcode`: the executable is `BCODE_BIN` when set (a value that is
-  not an executable file is reported as such, never replaced by another Bcode), else the first
-  `bcode` on `PATH`; its daemon for the current state and configuration scope is verified
-  (`DaemonTarget::verify`) and, when none is running, started with `bcode server start` the way
-  Bcode starts its own. Linked sessions open with that same executable. A missing executable or a
-  failed start is reported where the request was made (a question's toast, `publish-github`'s
-  error); when the daemon goes away later, the next request locates and verifies Bcode again.
+* The standalone `bcode-review` hosts Bcode's daemon in its own process, with the bundled plugins,
+  when it first needs one, and stops it on exit. A daemon that already answers at its endpoint is
+  used instead. Linked sessions open with the installed Bcode (`BCODE_BIN`, else the first `bcode`
+  on `PATH`).
+* `bcode-review --bcode PATH`, else a non-empty `BCODE_BIN`, selects an installed Bcode instead of
+  the built-in one. Its daemon for the current state and configuration scope is verified and, when
+  none is running, started with `bcode server start` the way Bcode starts its own, and linked
+  sessions open with that same executable. An executable that cannot be used is reported, never
+  replaced by another Bcode. When its daemon goes away later, the next request locates and
+  verifies Bcode again.
 
 Opening a session hands the terminal to `bcode tui` and resumes the review where it was when
 that exits.
@@ -165,9 +173,9 @@ the review no longer holds, stays at its own anchor.
 
 The card:
 
-* The title shows a spinner while the turn runs, the status (`asking…`, `working…`,
-  `needs you`, `stopping…`, `answered`, `stopped`, `failed`), the session's tokens and estimated
-  cost, and the seconds the turn has run.
+* The title shows a spinner while the turn runs, the status (`asking…`, `connecting…`, `working…`,
+  `needs you`, `stopping…`, `answered`, `stopped`, `failed`, `stream stopped`), the session's tokens
+  and estimated cost, and the seconds the turn has run.
 * The body is the question's turn: `▍you` and the question as asked, in full (wrapped, with its
   blank lines), reasoning collapsed to
   `▸ thinking · N words` (a click opens it), tool lines `◌` running, `✓` done, `✗` failed with
@@ -176,7 +184,9 @@ The card:
   ends with a line saying the rest is in Bcode), notices, and errors.
 * A pending permission request of the session replaces the card's actions with its prompt:
   `y` allow, `a` always, `n` decline, `d` never (scope `code-review-feed`; Always and Never
-  only when the request can be remembered). While the turn runs, `esc` or `ctrl+c` stops it.
+  only when the request can be remembered). For a request that cannot be remembered as a rule but
+  has choices proposed by the policy, `a` always allows its exact URLs and `shift+a` the hosts it
+  reaches. While the turn runs, `esc` or `ctrl+c` stops it.
   These keys apply only on such a card; elsewhere the same keys keep their review meaning.
 * `o` opens the session in Bcode (`Open in Bcode`).
 * A session written by an older Bcode is brought forward when the card follows it (as opening it
@@ -305,7 +315,8 @@ from it, is in [code review assistant](code-review-assistant.md).
   `shift+tab` in the question composer change the app default its new session gets.
 * **Permissions.** A permission request replaces the input with its prompt: `y` allow, `a`
   always, `n` decline, `d` never. Always and Never are offered only when the request can be
-  remembered, and never for publishing or deleting reviews. `ctrl+c` stops the running turn.
+  remembered, and never for publishing or deleting reviews; `shift+a` always allows the hosts a
+  request reaches when the policy proposes it, as on an AI card. `ctrl+c` stops the running turn.
 * **Live reflection.** When a `code_review.*` tool that changes the review finishes in the
   assistant's session (or an AI card's), the review on screen reloads its comments and viewed
   files as it does for the reviewer's own edits, and `code_review.navigate` moves the cursor to
@@ -330,6 +341,10 @@ stack it last opened with, else the pull requests and stacks the provider last r
 review cache). When their commits are not in the repository yet, the tool says to open the
 review in the app once.
 
+`summary`, `list_files`, `file_diff`, `file_content`, `diff_hunks`, `add_comment`, `add_comments`
+and `suggest_change` also take `series`, `series_view` (`one_member`, `all_members`, `combined`)
+and `member`, which choose how a series of commits or a stack is grouped for that call only.
+
 | Tool | Access | What it does |
 |---|---|---|
 | `code_review.list_reviews` | read | Saved reviews of the repository, most recently updated first: id, title, kind (`stack` (layers and the whole stack), `stack_step_through`, `whole_stack`, `pull_request`, `branch`, `range`, `working_tree`, ...), source labels, pull request numbers, viewed files, archived, created and updated times. `include_archived`, `query` (title, kind, label or pull request number). |
@@ -346,6 +361,8 @@ review in the app once.
 | `code_review.guide.check` | read | Checks citations or a section without writing. |
 | `code_review.guide.plan` | read | Sizes the review and recommends one agent or a fan-out, with the template and context. |
 | `code_review.guide.export` | read | Renders a guide version as markdown with numbered citations. |
+| `code_review.guide_status` | read | Checks a pages guide: its pages, links and coverage. |
+| `code_review.guide_preferences` | guide | Reads or changes the user's standing guide preferences (`guide.learn_preferences = false` refuses saving). |
 | `code_review.list_threads` | read | The review's local threads (location, kind, severity, resolved, comments), pending suggestions, and a page of its pull requests' threads (`origin = "pull_request"`: pull request, authors, the first and latest comments, resolved, outdated, where each was written and where the review shows it). `include_resolved`, `path` (the file a thread was written on or is shown on, matched whole), `offset`, `limit` (50, at most 100); the page has `total`, `next_offset`, and how many resolved threads it left out. |
 | `code_review.get_thread` | read | One thread in full by `thread_id`: a local thread, or a pull request thread with its comments in order, links, and the diff hunk it was written on. |
 | `code_review.pull_request` | read, web | The pull request behind the review (by its pull request sources, else its branch): title, state, branches, review decision, CI checks, via the GitHub CLI with the user's credentials. |
@@ -356,7 +373,7 @@ review in the app once.
 | `code_review.mark_viewed` | write | Marks many files viewed or not viewed at their current content in one call, selected by `paths`, a `glob`, `layers` (pull request numbers or source ids), `all`, or `unchanged_since_look` (files whose change is the same as when you last looked at their layer, or completed a pass); selectors narrow each other. Answers with the files changed, those already in that state and named paths not in the review. |
 | `code_review.add_comments` | write | Several draft comments in one call, each like `add_comment`, with a result per comment. |
 | `code_review.resolve_threads` | write | Resolves or reopens several local threads in one call. |
-| `code_review.create_review` | write | Creates a saved review from `sources`: `pull_request` (`number` or `url`), `stack_layers` (stepped through, bottom first), `stack` (one diff), `branch`, `current_branch`, `range`, `commits`, `commit`, `last_commit`, `working_tree`, `staged` or `unstaged` limited to `paths`, `files` (`paths` in the selector syntax: files, folders, globs, `path:START-END`; optional `exclude`), and `repository` (whole, or `paths` folders). With `directory`, the review is created in that directory's repository, and uncommitted changes, files and repository sources without `paths` are limited to it. Every kind the wizard creates can be created here. |
+| `code_review.create_review` | write | Creates a saved review from `sources`: `pull_request` (`number` or `url`), `stack_layers` (stepped through, bottom first), `stack` (one diff), `branch`, `current_branch`, `range`, `commits`, `commit`, `last_commit`, `working_tree`, `staged` or `unstaged` limited to `paths`, `files` (`paths` in the selector syntax: files, folders, globs, `path:START-END`; optional `exclude`), and `repository` (whole, or `paths` folders). With `directory`, the review is created in that directory's repository, and uncommitted changes, files and repository sources without `paths` are limited to it. `show_ignored` lists ignored files too. Every kind the wizard creates can be created here. |
 | `code_review.find_paths` | read | Repository paths by what the user calls them: folder names, package names (`Cargo.toml`, `package.json`, `pyproject.toml`), file names and path endings, best first, with file counts, `ambiguous` and `weak`. Ignored files only with `include_ignored`. |
 | `code_review.update_review` | write | Renames, archives or restores one review (`review`) or several (`reviews`). |
 | `code_review.delete_review` | write | Deletes reviews for good (their comments stay in the store, unreachable). |
@@ -400,15 +417,15 @@ and what is on screen now (`current_view`'s sections `screen`, `review`, `stack`
 | `bcode.code-review.current_view` | read-only | The live screen (see What it knows). |
 | `bcode.code-review.find_pull_requests` | read-only | Open pull requests chained into stacks, newest first, each layer with its branches and update time and each stack with a `create_review_source` for `code_review.create_review`. `filter`: `mine` (a layer's branch is a local branch: your own work), `review_requested`, `current_branch`, `all`; `query`; `limit` (10, at most 50). |
 | `bcode.code-review.go_to` | read-only | Moves within the review on screen to a `layer` (pull request number or source id), a `path` and `line` (`side`), a `thread`, or a `version` of the layer (its whole change as it was then, read-only where it differs from now), as the keys do. Another review's place fails, naming `open_review`. |
-| `bcode.code-review.set_comparison` | read-only | Any Compare menu choice: `baseline` (`off`, `last_looked`, `previous_push`, `ago` with `ago_minutes`, `between` with `from_ms`/`to_ms`, `pushes` with `from_push`/`to_push` as the push timeline picks them, `stack_at` with `at_ms`), `view` (`full`, `changes`), `only_changed`, `show_hidden_files`, `all_layers`, `stack_view` (`one_pr`, `all_prs`, `whole`), `versions` (`number`, `from`, `to`: vN to vM of one pull request), `mark_style`, `word_marks`, `seen_hunks`, `removed_inline`. Every argument is checked first: one bad argument changes nothing. Pushes and versions need the stack history; while it loads the call asks to be repeated. |
+| `bcode.code-review.set_comparison` | read-only | Any Compare menu choice: `baseline` (`off`, `last_looked`, `previous_push`, `ago` with `ago_minutes`, `between` with `from_ms`/`to_ms`, `pushes` with `from_push`/`to_push` as the push timeline picks them, `stack_at` with `at_ms`), `view` (`full`, `changes`), `only_changed`, `show_hidden_files`, `all_layers`, `stack_view` (`one_pr`, `all_prs`, `whole`), `series_view` (`one_member`, `all_members`, `combined`) and `member` for the grouping of commits or a stack, `versions` (`number`, `from`, `to`: vN to vM of one pull request), `mark_style`, `word_marks`, `seen_hunks`, `removed_inline`. Every argument is checked first: one bad argument changes nothing. Pushes and versions need the stack history; while it loads the call asks to be repeated. |
 | `bcode.code-review.set_view` | read-only | `layout` (`unified`, `side_by_side`), `wrap`, `hide_resolved_threads`, `hide_viewed_files`, `file_list` (`tree`, `flat`), `files_panel`, `threads_panel`, `fold_files`, `fold_threads`. |
 | `bcode.code-review.refresh` | read-only | Reloads home, or checks the review on screen for changes (`r`). |
 | `bcode.code-review.open_review` | mutating | Opens a saved review of the repository (`review`), optionally at a `layer`, `path`, `line`, `thread` or `version` once it loaded; or `screen = "home"`, or `"new_review"` (the wizard, filled in with `title` and `sources` as `create_review` takes them, at its last step for you to confirm). The review on screen is left through its close path first. |
 | `bcode.code-review.complete_pass` | mutating | Marks the review pass complete (`shift+m`). |
 | `bcode.code-review.pull_request_review` | mutating | Opens the dialog to `approve`, `request_changes`, `comment` or `approve_viewed_layers`; you confirm it. |
 | `bcode.code-review.publish` | mutating | Opens the publish dialog (`shift+p`); you confirm it. |
-| `bcode.code-review.guide_fan_out` | mutating | Writes the review's guide with child agents, one per area or stack layer, children of the conversation with its model and effort; asks the user to confirm a costly fan-out, and later asks the conversation to synthesize. See [Guided review](code-review-guide.md#fan-out-from-the-app). |
-| `bcode.code-review.guide_show` | read-only | Opens the review's guide (its panel, or the assistant's Guide tab when the screen has no room for it) and moves through it as the guide keys do: a `section`, a `citation`, or a `step` (`next`, `previous`, `next_unreviewed`). See [Guided review](code-review-guide.md#writing-a-guide-from-the-assistant). |
+| `bcode.code-review.guide_fan_out` | mutating | Offered with `guide.mode = "pipeline"`. Writes the review's guide with child agents, one per area or stack layer, children of the conversation with its model and effort; asks the user to confirm a costly fan-out, and later asks the conversation to synthesize. See [Guided review](code-review-guide.md#fan-out-from-the-app). |
+| `bcode.code-review.guide_show` | read-only | Opens the review's guide (its panel, or the assistant's Guide tab when the screen has no room for it) and moves through it as the guide keys do: a `section`, a `citation`, or a `step` (`next`, `previous`, `next_unreviewed`). `guide_id` and `version` choose the guide, and `focus` gives its panel the keyboard. See [Guided review](code-review-guide.md#writing-a-guide-from-the-assistant). |
 
 Read-only app tools run without asking: they change what is shown, not what is stored. Mutating
 ones follow the `build` agent's rules for mutating tools, so moving you to another screen asks
@@ -429,14 +446,16 @@ calls also declare the resources they touch, so the path and web rules apply to 
   names none), `guide.write` and `guide.check` the files their citations name, and
   `guide.start` and `guide.plan` the configured context files.
 * Guide tools (`guide.start`, `guide.write`) only change the review's guides, a derived and
-  versioned artifact: they are allowed by default, under the permission category
-  `code_review.guide`; set `"code_review.guide.write" = "ask"` to be asked. They are offered to
-  the `build` agent, not `plan`.
+  versioned artifact, and `guide_preferences` only the user's guide preferences: they are allowed by
+  default, under the permission category `code_review.guide`; set `"code_review.guide.write" =
+  "ask"` to be asked (by exact tool name, not by category). They are offered to the `build` agent,
+  not `plan`.
 * `pull_request` declares the repository's web address (its `origin` on GitHub), so web rules
   decide it; without a web rule that allows the address it asks. An exact-name `allow` alone
   does not skip the prompt; allow the address with a web rule instead.
 * `publish` with an `output_path` declares the file it writes, so write rules apply and the
-  prompt names the file.
+  prompt names the file. Without one, a submit writes under `.bcode/reviews/` and declares no
+  file.
 
 Set each tool to `allow`, `ask`, or `deny` per agent with exact-name rules, or turn it off:
 
@@ -654,17 +673,18 @@ work the same with or without one.
   when another choice was saved), with a banner: what changed, and **Only what changed**
   (`shift+l`), **Compare with…** (`b`) and **Dismiss**.
 * **`b`** (or a click on the control) opens the comparison menu, a live control over the review
-  behind it. Under **Show changes since** it lists the baselines as radio buttons: *you last
-  looked*, *the previous push*, *1 hour ago*, *yesterday*, *a week ago*, *pushes picked on the
-  timeline…* (the timeline takes the keys: `←`/`→`, `f` from, `t` to, `enter`, `esc`; a click on
-  a tick compares from before it, with `shift` up to after it), *two versions of #N…* (the
-  version picker), *the whole stack as it was* (listed while that history choice is in effect
-  or the menu opened on it, with its time) and *nothing: show the full change*. The baseline in
-  effect is marked `◉` with what it resolves to (`◉ you last looked · 4m ago`, `◉ pushes picked
-  on the timeline… · 3h ago → 1h ago`, `◉ yesterday · 1d ago`), and the menu opens with the
-  cursor on it. Under **View** it lists the check boxes *Only what changed* and *Only pull
-  requests with real changes*; both can be set while nothing is compared, and apply once
-  something is.
+  behind it. For a review of several commits or a stack, **Group changes** comes before the
+  baselines: one at a time, all separately, or combined (with the reason when they cannot be
+  combined); picking one closes the menu. Under **Show changes since** it lists the baselines as
+  radio buttons: *you last looked*, *the previous push*, *1 hour ago*, *yesterday*, *a week ago*,
+  *pushes picked on the timeline…* (the timeline takes the keys: `←`/`→`, `f` from, `t` to, `enter`,
+  `esc`; a click on a tick compares from before it, with `shift` up to after it), *two versions of
+  #N…* (the version picker), *the whole stack as it was* (listed while that history choice is in
+  effect or the menu opened on it, with its time) and *nothing: show the full change*. The baseline
+  in effect is marked `◉` with what it resolves to (`◉ you last looked · 4m ago`, `◉ pushes picked
+  on the timeline… · 3h ago → 1h ago`, `◉ yesterday · 1d ago`), and the menu opens with the cursor
+  on it. Under **View** it lists the check boxes *Only what changed* and *Only pull requests with
+  real changes*; both can be set while nothing is compared, and apply once something is.
   * `space` (or a click) picks the row in place: the review behind the menu compares with that
     baseline, or flips that option, at once, and the menu stays open; the footer says how far a
     comparison got while one computes. Comparisons computed before are laid again at once.
@@ -674,6 +694,8 @@ work the same with or without one.
     and which pull requests show the files the comparison hides.
   * Rows that open another picker (pushes, versions) close the menu and open it; what the menu
     previewed stays pending until that picker compares (kept) or is cancelled (put back too).
+  * *Guide these changes*, listed while a comparison is in effect, closes the menu and asks the
+    review assistant for a guide of them.
   Nothing is saved while the menu is open; the choice is kept with the review when it closes,
   and *you last looked* is worked out again on every open. A time picked as *1 hour ago*,
   *yesterday* or *a week ago* is kept as that: a reopened review compares with that long before
@@ -882,8 +904,9 @@ column at the far right, or under the document when the body is narrow (see
 `panel_chrome`, minimized rows and strips, maximize, double clicks, divider drags); the app's
 policy (which panels close, glyphs, keys, what is saved) is
 `packages/code-review-ui/src/panel_controls.rs` and `packages/code-review-ui/src/panels.rs`.
-Panel sizes and minimized panels are saved as the layout's snapshot (presentation schema 2);
-state saved by schema 1 (shares per place, minimized flags) is read into it:
+Dragging a panel's title swaps, docks or stacks it. The arrangement, sizes and minimized panels
+are saved as the layout's `PanelSave` (`REVIEW_PRESENTATION_SCHEMA_VERSION` in
+`packages/code-review/models`); state saved by older schemas is read into it:
 
 | Control | Glyph (ASCII) | Click | Key (focused panel) |
 |---|---|---|---|
@@ -921,10 +944,10 @@ state saved by schema 1 (shares per place, minimized flags) is read into it:
 * **Close** hides the panel (the file panel's `t`, the threads panel's `shift+t`, `alt+g` and
   `ctrl+k` open them again). The review document has no close control and its close key is
   refused. Closing or opening a panel restores it to its size.
-* **Saved.** Sizes, open panels and minimized panels are saved with the review (sizes as shares,
-  so they scale with the terminal). A maximized panel is not saved: a review reopens with every
-  panel at its size. The assistant's size is saved app-wide; it always opens focused, which
-  restores it, so its minimized state lasts for the run.
+* **Saved.** The arrangement, sizes, open panels and minimized panels are saved with the review
+  (sizes as shares, so they scale with the terminal). A maximized panel is not saved: a review
+  reopens with every panel at its size. The assistant's size is saved app-wide; it always opens
+  focused, which restores it, so its minimized state lasts for the run.
 * The old keys still work: `t`, `shift+t`, `alt+g` and `ctrl+k` open and close their panels, `>`
   and `<` resize the file panel from anywhere, and the assistant's reset entry resets its size.
   Every panel action is in the palette (`Panel: …`).
@@ -1029,8 +1052,8 @@ keys (see [Files, folders and the repository as they are now](#files-folders-and
 | `alt+-` | Panel: shrink the focused panel |
 | `alt+0` | Panel: reset the focused panel's size |
 | `alt+g` | Guide: open, focus, or close the guide panel |
-| `alt+down` | Guide: next citation, then the next section |
-| `alt+up` | Guide: previous citation, then the previous section |
+| `alt+down` | Guide: next citation, then the next section (the next page of a pages guide) |
+| `alt+up` | Guide: previous citation, then the previous section (the previous page of a pages guide) |
 | `alt+u` | Guide: next section not reviewed |
 | `'` | Guide: show the section citing the line |
 | `backspace` | Guide: jump back to where the last guide jump left |
@@ -1042,8 +1065,10 @@ keys (see [Files, folders and the repository as they are now](#files-folders-and
 | (palette) | Guide: Copy as markdown |
 | (palette) | Guide: Export to file |
 | (palette) | Guide: refresh stale sections |
-| (palette) | Guide: walk me through what changed since I last looked |
+| (palette) | Guide: walk me through what changed since I last looked (the comparison in effect) |
 | (palette) | Guide: versions… |
+| (palette) | Guide: Open in browser |
+| (palette) | Guide: finish an incomplete guide without its missing areas |
 | `ctrl+k` | Ask AI: open, focus, or close the review assistant |
 | `c` | Comment on the line, range, or file (reply on a thread) |
 | `a` | Ask Bcode about the line, range, or file |
@@ -1059,30 +1084,35 @@ keys (see [Files, folders and the repository as they are now](#files-folders-and
 | `o` | Open the AI answer's Bcode session |
 | `)` | Next thread |
 | `(` | Previous thread |
-| `v` | Mark the file viewed and go to the next unviewed file |
+| `v` | Mark the file viewed and go to the next unviewed file; on a thread, mark the thread viewed |
 | `u` | Next unviewed file |
 | `shift+u` | Previous unviewed file |
 | `/` | Search the review |
 | `shift+n` | Previous search match |
 | `:`, `ctrl+p` | Command palette |
 | `?` | Keyboard help |
+| `ctrl+t` | Appearance: the review's palette and profile… |
 | `ctrl+s` | Save this review to the reviews home |
 | `shift+p` | Publish the review… |
 | `shift+i` | Import an external review… |
 | `.` | Next stack layer |
 | `,` | Previous stack layer |
+| `shift+o` | Stack or selected commits: one at a time, all separately, or combined |
+| palette only | Stack: this file through the stack (every layer that changes it) |
+| palette only | Stack: files several layers change |
 | `shift+l` | Only what changed since you looked / the full change with what is new marked |
 | `b` | Changes since…: choose what pull requests are compared with |
 | palette only | Compare: only pull requests with real changes |
 | palette only | Compare: full change (no comparison) |
 | palette only | Compare: with what you last looked at |
+| palette only | Compare: show or hide the files the comparison hides (unchanged since then) |
 | palette only | Compare versions of this pull request… |
 | palette only | Compare pushes of the stack… |
 | `alt+,`, `alt+[` | This file's previous version (in a comparison) |
 | `alt+.`, `alt+]` | This file's next version (in a comparison) |
 | `shift+m` | Mark the review pass complete |
 | `enter` | Actions of the thread or AI answer (reveals a gap) |
-| `z` | Fold or open the thread or AI answer |
+| `z` | Fold or open the thread, AI answer, or file (on its header) |
 | `space` | Show or hide the line's cards behind its comment gutter marker; on a file header, the whole-file and outdated cards behind its marker (without the gutter: roll its folded cards out or up) |
 | `shift+z` | Collapse every thread (expand all when all are collapsed); on a file's header, fold every file (open all when all are folded) |
 | `shift+h` | Show / hide resolved threads |
@@ -1090,6 +1120,11 @@ keys (see [Files, folders and the repository as they are now](#files-folders-and
 | `` ` `` | List the file panel's files flat or as a tree |
 | palette only | Next open thread |
 | palette only | Previous open thread |
+| palette only | Next thread or AI answer not viewed (also a click on threads N/M) |
+| palette only | Mark every thread viewed (they fold until someone comments) |
+| palette only | Mark every thread unviewed |
+| palette only | Fold every thread |
+| palette only | Open every thread, viewed and resolved ones too |
 | palette only | Next AI answer |
 | palette only | Previous AI answer |
 | palette only | Next unviewed file, else next open thread |
@@ -1176,6 +1211,7 @@ keys (see [Files, folders and the repository as they are now](#files-folders-and
 | `shift+v` | Versions of the guide (older ones read-only) |
 | `f` | Write the guide with child agents, confirm their fan-out, or resume it |
 | `shift+x` | Stop the child agents writing the guide |
+| `shift+f` | Finish an incomplete guide without its missing areas |
 | `esc` | Back to the review (drops a fan-out waiting for confirmation) |
 
 See [Guided review](code-review-guide.md#presentation) for the panel and the diff's citation
@@ -1200,6 +1236,7 @@ markers.
 |---|---|
 | `y` | Allow the AI card's permission request once |
 | `a` | Always allow the AI card's permission request |
+| `shift+a` | Always allow the hosts the AI card's permission request reaches |
 | `n` | Decline the AI card's permission request once |
 | `d` | Never allow the AI card's permission request |
 | `esc`, `ctrl+c` | Stop the AI card's running turn |
@@ -1228,6 +1265,7 @@ markers.
 | `alt+t` | List the assistant's tools and how Bcode decides them |
 | `alt+g` | Switch between the conversation and the guide (when the screen has no room for the guide panel) |
 | `alt+z`, `alt+c`, `alt+w`, `alt+=`, `alt+-`, `alt+0` | Panel: maximize, minimize, close, grow, shrink, reset size (see Panel controls) |
+| (palette) | Reset the panel size to the configured default |
 | (palette) | Delete every conversation the review app started (asks first) |
 | (palette), the `⚠ bypass` chip | Permission bypass: step this conversation in or out |
 
@@ -1274,15 +1312,23 @@ bcode's own (`--print-config-paths` lists them in order):
 * `[plugins.config."bcode.code_review".assistant]` `model` and `effort`: the model (`"<model>"`
   or `"<provider>/<model>"`) and reasoning effort new assistant conversations and Ask AI card
   sessions get until one is chosen in the app (the app then remembers its own choice in the
-  review store). Unset, Bcode's default applies.
+  review store). Unset, Bcode's default applies. `width`, `height`, `size_scope`,
+  `attach_context` and `base_agent` are described under [Review assistant](#review-assistant)
+  and below.
+* `[plugins.config."bcode.code_review".guide]`: how guides are written. `mode` is `"pages"` (the
+  default: the assistant writes HTML pages, see [Agent-authored guides](agent-authored-guides.md))
+  or `"pipeline"` (the structured guide tools and fan-out). The other keys are in
+  [Guided review](code-review-guide.md#configuration).
 * `[plugins.config."bcode.code_review".assistant.tools]`: which tools the review assistant may
   use, by category, every one `true` by default: `review_reads` (the review read tools, the
   app's `current_view` and `find_pull_requests`), `review_writes` (comments, replies,
   resolution, suggestions, viewed marks, creating, changing and deleting reviews, and the app's
-  `complete_pass`), `guides` (`code_review.guide.start` and `guide.write`, allowed by default),
+  `complete_pass`), `guides` (by `guide.mode`: in `pages`, `code_review.guide_preferences`,
+  the `page_*` tools and the `harness.*` sub-agent tools of `PAGE_GUIDE_TOOLS`; in `pipeline`,
+  `code_review.guide.start`, `guide.write` and the app's `guide_fan_out`),
   `publish` (`code_review.publish` and the app's `publish` and
   `pull_request_review`), `navigation` (the app's `go_to`, `set_comparison`, `set_view`,
-  `refresh` and `open_review`), `file_reads` (`filesystem.read`, `list`,
+  `refresh`, `open_review` and `guide_show`), `file_reads` (`filesystem.read`, `list`,
   `find`, `grep`, `stat`, `exists`), `file_writes` (`filesystem.write`, `edit`, `multi_edit`)
   and `shell` (`shell.run`); `extra` lists exact names of other Bcode tools to expose, such as
   `"web.fetch"`. The app registers the agent profile `bcode.code-review.assistant` with the
@@ -1357,7 +1403,8 @@ bcode's own (`--print-config-paths` lists them in order):
   ```
 * `[tui.keybindings.scopes."code-review*"]`: keybinding overrides of the review scopes
   `code-review`, `code-review-home`, `code-review-wizard`, `code-review-files`,
-  `code-review-threads`, `code-review-composer`, `code-review-feed` and `code-review-assistant`.
+  `code-review-threads`, `code-review-guide`, `code-review-composer`, `code-review-feed`,
+  `code-review-assistant` and `code-review-assistant-history`.
   `none` or `unbind` removes a default.
 * `[tui.theme]`: the theme, selected as bcode's chat interface selects it: `name` (the
   palette or theme, such as `catppuccin-mocha`, `nord` or `bcode-dark`; default

@@ -54,9 +54,9 @@ Running `bcode` after setup opens the TUI. The client starts a matching local da
 
 ## Choose a provider
 
-The bundled distribution includes two provider integrations:
+The bundled build includes two integrations for conversational model providers:
 
-* **OpenAI-compatible:** OpenAI API keys, ChatGPT browser or device-code login, xAI API keys, and configurable compatible endpoints.
+* **OpenAI-compatible:** OpenAI API keys, ChatGPT browser or device-code login, xAI, OpenRouter and OpenCode Go API keys, and configurable compatible endpoints.
 * **Amazon Bedrock:** models available through the Bedrock `ConverseStream` API and the active AWS credential chain, plus Anthropic and `OpenAI` models served through the Bedrock Mantle endpoint. See [Bedrock-hosted OpenAI models](bedrock-openai-models.md) for the GPT-5.6 tier and other `OpenAI` models.
 
 For OpenAI or ChatGPT authentication, the canonical CLI flow is:
@@ -84,21 +84,22 @@ Useful entry points:
 
 * Run `bcode -n` to create a new session immediately.
 * Run `bcode -n --worktree my-task` to start a session in a new Git worktree.
-* Press `Ctrl-F` in the TUI to open the command palette.
+* Press `Ctrl-P` in the TUI to open the command palette.
 * Use `/plan` for read-oriented analysis and `/build` when implementation is allowed.
 * Use `/sessions` to switch sessions and `/compact` to compact long context.
-* Press `Esc` to interrupt active work.
+* Press `Esc` twice to interrupt active work.
 
 Bcode asks before sensitive operations according to the active agent's policy. Permission dialogs show the normalized operation and support one-time, batch, and remembered decisions when applicable. See [Permissions](permissions.md) for configuration and precedence.
 
 ## Full distribution build
 
-The complete release feature composition adds statically bundled OCR, HTML pages (including page-engine rasterization of Mermaid diagrams), and the optional web renderer:
+The complete release feature composition adds statically bundled Tesseract OCR, the interactive `bcode git` client, HTML pages (including page-engine rasterization of Mermaid diagrams), and the web renderer:
 
 ```sh
-cargo build --locked --release -p bcode --features distribution --bin bcode
+cargo xtask build --features distribution
 ```
 
+This developer build embeds the browser TUI only when `BCODE_TUI_WEB_BUNDLE` names a built bundle.
 Release automation and supported artifact targets are documented in [Release builds](release-builds.md). Public artifacts have not been published yet.
 
 ## Configuration

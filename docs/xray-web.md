@@ -16,11 +16,14 @@ from the command palette or use `/xray`. The enabled X-ray command plugin suppli
 this action; disabling it does not disable the standalone CLI.
 
 The launcher serves version-matched bundled assets. By default, opening its localhost
-URL connects directly: no pairing code, launch ticket or login is required.
-Any local visitor/process able to reach that port can observe the selected session
-while the launcher is running; use `--require-pairing` when that is not appropriate. Launching does not run npm, download assets, or require the repository as
-its working directory. Preserve your normal configuration, profile, and state-root
-options. `--deep` explicitly authorizes sensitive capture; it is not the default.
+URL connects directly: no pairing code, launch ticket or login is required. Any local
+visitor/process able to reach that port can observe the selected session while the
+launcher is running; use `--require-pairing` when that is not appropriate. Launching
+does not run npm, download assets, or require the repository as its working directory.
+Preserve your normal configuration, profile, and state-root options. `--deep`
+explicitly authorizes sensitive capture; it is not the default. Observing a real
+session needs Unix; `--demo` does not. An observation opened from the TUI is never
+deep.
 
 For an isolated synthetic demo while developing Bcode:
 
@@ -44,8 +47,12 @@ for a fresh code.
 
 The launcher defaults to loopback and serves assets, pairing and the typed X-ray
 gateway on one Origin. It grants access for the selected session and lifetime and
-revokes its endpoint on exit. Stopping observation never cancels session execution.
-Existing custom X-ray host/security policy remains authoritative.
+revokes its endpoint on exit. `--lifetime-seconds` sets that lifetime (one hour by
+default, at most one day). The launcher serves one observation at a time. The daemon
+also closes the endpoint after about 60 seconds without a connected browser, including
+before the first one; the page then can no longer observe, so launch again. Stopping
+observation never cancels session execution. Existing custom X-ray host/security
+policy remains authoritative.
 
 Over SSH, the launcher avoids opening the remote machine's browser and prints a
 single-port forwarding command. Deliberately supply your SSH destination, retain
@@ -54,12 +61,13 @@ if `--require-pairing` was enabled.
 No SSH destination is guessed. `--local-browser` explicitly opts into opening a
 browser on the serving host.
 
-Release packaging builds assets explicitly before embedding them. Source builds
-without embedded assets fail with build guidance; they do not install tooling at
-launch. `session xray-web SESSION_ID --asset-dir /absolute/dist` remains an explicit
-developer override. Unsafe, symlinked, oversized or unbuilt asset trees fail closed.
-Production hosting uses restrictive CSP and exact Host/Origin/fetch-metadata checks;
-Vite's development server is not a replacement capability host.
+Release packaging and `cargo xtask build` build assets before embedding them. In a
+source build without embedded assets the launch fails with build guidance; it does not
+install tooling. `session xray-web SESSION_ID --asset-dir /absolute/dist` remains an
+explicit developer override on Unix. Unsafe, symlinked, oversized or unbuilt asset
+trees fail closed. Production hosting uses restrictive CSP and exact
+Host/Origin/fetch-metadata checks; Vite's development server is not a replacement
+capability host.
 
 ## LAN hosting
 
@@ -103,13 +111,14 @@ require a secure context and remain unavailable over plain LAN HTTP.
   version-checked and incrementally scanned. Payload integrity is verified when
   explicitly read. Export window is explicitly incomplete retained evidence,
   without payloads; it cannot recover evicted data or certify session completeness.
-* Offline literal scan can search beyond the imported prefix within explicit scan
-  bounds. No sensitive payload is fetched implicitly for search.
+* Offline scan can search beyond the imported prefix within explicit scan bounds. It
+  takes the same filter syntax as the live view. No sensitive payload is fetched
+  implicitly for search.
 
-The recording module also exposes a bounded opt-in disk sink for integrations;
-the initial UI does not yet expose a live-to-disk recording control. Reconnecting
-starts a fresh observation, not durable or gapless replay. A full waterfall,
-server-side search, remote hosting and cross-session aggregation are not supplied.
+The recording module also exposes a bounded opt-in disk sink for integrations; the UI
+has no live-to-disk recording control. Reconnecting starts a fresh observation, not
+durable or gapless replay. A full waterfall, server-side search and cross-session
+aggregation are not supplied.
 
 ## Validation
 

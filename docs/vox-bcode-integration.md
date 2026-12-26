@@ -41,7 +41,9 @@ command registry (`PluginTuiRegistry::register_frontend_command`), and the TUI h
    commands, with `DeliveryMode::Host` forced. Recognition and capture stay on the runtime's worker.
 3. On its ticks the TUI drains final text (`drain_frontend_text_completions`) and pastes it into the
    composer, unless a modal or child panel has the focus, in which case it waits. It never submits
-   the text. No transcript goes into status, command messages, logs, artifacts or daemon IPC.
+   the text. Vox puts no transcript into status, command messages, logs or artifacts, and sends none
+   to the daemon. Pasted text is ordinary composer text, though, so the TUI autosaves it through the
+   daemon as part of the draft.
 4. When the TUI ends, `shutdown_frontend_commands` closes admission and shuts the runtime down.
 
 A dynamically loaded frontend takes the same path through the `tui-frontend` contract.
@@ -51,8 +53,8 @@ A dynamically loaded frontend takes the same path through the `tui-frontend` con
 These adapters serve clients other than the TUI, which does not use them:
 
 * `service::LocalControl` has `action(&mut self, Action) -> bcode_vox::Result<()>` and
-  `status(&self) -> bcode_vox::Result<Status>`. All failures and Failed status diagnostics are
-  normalized rather than reflecting backend strings.
+  `status(&self) -> bcode_vox::Result<Status>`. The service functions that call it normalize all
+  failures and Failed status diagnostics rather than reflecting backend strings.
 * `frontend::LocalFrontend<C: LocalControl>::new(control)` binds an explicitly local resource
   without capture. `invoke(&mut self, &ServiceRequest)` dispatches either the control interface or
   `commands/v1:invoke` payloads. `shutdown()` sends Cancel, once, and reports failure. The adapter is

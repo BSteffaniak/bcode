@@ -1,10 +1,8 @@
 # X-ray v1 protocol
 
-This describes source contracts, not a release certification. Ordinary-event
-ingestion and pending-cutoff caller integration have changed; fresh integrated
-acceptance remains pending. Historical provider tests do not establish broad model,
-stream, or provider coverage. See [Session X-ray](xray.md) for current scope and
-validation requirements.
+This describes source contracts, not a release certification. Provider tests do not
+establish broad model, stream, or provider coverage. See [Session X-ray](xray.md) for
+current scope and validation requirements.
 
 X-ray is live, session-scoped, read-only diagnostics. Dropping/finalizing an
 observer closes capture, never cancels or mutates the observed execution. It is
@@ -14,10 +12,10 @@ separate from public frontend events and canonical session trace export.
 
 The envelope/request boundary is `schema_version: 1`. Reject unknown versions and
 unsupported representations instead of guessing an older shape. Unknown domain
-names/event names within a supported bounded envelope are preservable diagnostic
-data, not new execution instructions. Requests deny unknown fields. Independently
-versioned provider projections, native diagnostic negotiation and recording bundles
-must be checked at their own boundaries, not inferred from the envelope version.
+names/event names within a supported bounded envelope are preservable diagnostic data,
+not new execution instructions. Requests deny unknown fields. Independently versioned
+provider projections and recording bundles must be checked at their own boundaries,
+not inferred from the envelope version.
 
 An envelope contains:
 
@@ -64,13 +62,15 @@ capability, not a provider API key. Public failures are fixed JSON error codes, 
 raw provider/OS errors. Transport/listener capacity, body/header sizes and timeouts
 are bounded separately from engine queues.
 
-Browser Origins are exact allowlist entries, with no wildcard or `null` grant.
-Allowed entries must be HTTP loopback origins; preflight permits only the supported
-POST/header use. **Automatic bootstrap currently uses the empty allowlist. There
-is no CLI/bootstrap Origin option or declarative runtime setting for it.** Browser
-use therefore requires a host embedding to explicitly construct the HTTP
-configuration with a narrowly chosen Origin and provision the scoped bearer out
-of band. Do not disable Origin checks or repurpose provider credentials.
+Browser Origins are exact allowlist entries, with no wildcard or `null` grant. Allowed
+entries must be HTTP loopback origins; preflight permits only the supported
+POST/header use. A bootstrapped endpoint has an empty allowlist unless the caller asks
+for one Origin with a positive lifetime, as `bcode session xray --allow-origin
+<origin> --origin-lifetime-seconds <seconds>` does. The lifetime is absolute and
+expires the whole endpoint, not only browser access. `--browser-handoff` prints the
+endpoint and the credential-file path so that the bearer can be provisioned out of
+band. There is no configuration-file setting. Do not disable Origin checks or
+repurpose provider credentials.
 
 ## HTTP operations
 
@@ -95,11 +95,12 @@ range bounds, and `durable_replay: false`. Verify session, version, observation
 identity and effective deep mode before submitting work. Headers alone are not
 readiness. Submission itself uses the ordinary application API.
 
-Capture lasts across idle and multiple turns until cutoff/drop. The default host
-observation duration is 30 minutes; host configuration permits bounded alternatives,
-not an unbounded transport lifetime. Nonblocking producers do not wait for queue
-capacity, disk, browser or network. Explicitly propagate originating contexts across
-spawn/thread/native boundaries; task-local inheritance is not assumed.
+Capture lasts across idle and multiple turns until cutoff/drop. Observations have no
+lifetime limit by default. A host can set `max_observation_duration`, which requests a
+cutoff when it elapses, and an Origin grant ends the endpoint at its expiry.
+Nonblocking producers do not wait for queue capacity, disk, browser or network.
+Explicitly propagate originating contexts across spawn/thread boundaries; task-local
+inheritance is not assumed.
 
 ### Ordering, gaps and omissions
 
@@ -124,17 +125,16 @@ domain omissions and failed consumer export must remain distinguishable.
 
 The response reports the accepted engine cutoff with `observation_id`,
 `final_sequence`, `dropped_events`, `hub_contention_drops`, and `evicted_payloads`.
-Concurrent/retried cutoff requests coalesce while the observation is registered.
-A pending/unavailable response is not permission to assume finalization succeeded.
+Concurrent/retried cutoff requests coalesce while the observation is registered. A
+pending/unavailable response (503 `xray_finalize_pending` or
+`xray_finalize_unavailable`) is not permission to assume finalization succeeded.
 Continue consuming SSE until the matching `xray.finalized` envelope with the same
 identity and final sequence. Internally, engine cutoff can remain `FinalizePending`
 while admitted publishers, ingress commands, or global loss reporters settle.
-Asynchronous completion resumes that same cutoff; applications bound waiting and
-must not cache pending as a terminal failure or report provisional success. This
-Rust API/configuration change does not change public models or the wire version.
-Drain queued events and tail gaps first. EOF before
-that envelope is incomplete. Retry support does not promise later replay after
-registration/retention ends.
+Asynchronous completion resumes that same cutoff; applications bound waiting and must
+not cache pending as a terminal failure or report provisional success. Drain queued
+events and tail gaps first. EOF before that envelope is incomplete. Retry support does
+not promise later replay after registration/retention ends.
 
 `hub_contention_drops` is the legacy wire name for conservative presequence
 uncertainty, including global ingress count/byte exhaustion, publication-operation
@@ -168,36 +168,43 @@ Reads resolve a fixed prior-publication prefix. Unresolved ingress is transient
 engine `Busy`, not absent/empty success; asynchronous application reads wait within
 their operational deadline and recheck scope, expiry, revocation, and lease membership
 before releasing bytes. Cutoff settles payload commands as well as ordinary events.
-Pending budgets and engine APIs do not change public wire models or version 1.
 A range response contains `schema_version`,
 `observation_id`, the complete `payload` reference, `offset`, `bytes` (JSON byte
 array), and `eof`. Zero requested length, overflow, oversized ranges, foreign/
 shallow/missing observations and unavailable/evicted content fail closed. EOF can
 be an empty successful range at declared length; it does not upgrade completeness.
 
-The current full-export consumer caps payloads at one MiB and ranges at 64 KiB,
-validates version/identity/offset/progress/EOF on every response, assembles bounded
-bytes, and verifies full length/SHA-256 in both the client and sink. Reference
-locations are declared by versioned `event.capture` attachments: each `payload_ref`
-attachment supplies a JSON pointer relative to `event.data`. Unsupported versions,
-missing/duplicate locations, malformed/foreign/conflicting references fail closed.
-An explicit empty attachment list declares inline/control content without references;
+The bundled client's full export caps payloads at one MiB, accepts a range size of up
+to 64 KiB but requests at most 16 KiB at a time, validates
+version/identity/offset/progress/EOF on every response, assembles bounded bytes, and
+verifies full length/SHA-256 in both the client and sink. Reference locations are
+declared by versioned `event.capture` attachments: each `payload_ref` attachment
+supplies a JSON pointer relative to `event.data`. Unsupported versions,
+missing/duplicate locations, malformed/foreign/conflicting references fail closed. An
+explicit empty attachment list declares inline/control content without references;
 absence means legacy opaque data, not an invitation to scan arbitrary JSON or claim
 payload completeness. Objects with reference-shaped keys outside declared locations
 remain ordinary content. Expected references are registered before fetching so failed
 export remains missing in the manifest.
 
-Fetch promptly while consuming events. HTTP keeps final retention only for bounded
-body-drain/disconnect grace; do not defer all exports until after closing SSE.
-Native payload transfer negotiates independently from event callbacks. An event-only
-host can keep event compatibility while declining payload retention. Supported hosts
-bound Begin/ordered Chunk/Finish operations, verify full length/digest, recheck deep
-scope and return host-origin references; Abort, expiry and lease release clean up
-unfinished transfers. The extension permits up to one MiB per transfer, four pending
-transfers per lease and bounded global reservation. Unavailable/oversized captures
-produce explicit loss/omission, not truncated success. Never substitute canonical
-session trace files, reconstruct content from history or reinterpret unavailable
-payloads as empty complete data.
+Fetch promptly while consuming events. After the cutoff, retained payloads stay
+readable even when the SSE stream has ended. That retention ends when no payload read
+has succeeded for `FINALIZED_PAYLOAD_IDLE` (60 seconds; each successful read renews
+it), on release, or when the endpoint closes. Closing SSE before the cutoff ends it at
+once. Unavailable/oversized captures produce explicit loss/omission, not truncated
+success. Never substitute canonical session trace files, reconstruct content from
+history or reinterpret unavailable payloads as empty complete data.
+
+### `/v1/xray/release`
+
+```json
+{"schema_version":1,"observation_id":"<id>"}
+```
+
+Ends payload retention after the last export. It returns 204 once the observation is
+gone, 409 `xray_finalize_required` before the cutoff, 404
+`xray_observation_unavailable` for an unknown, expired or already released
+observation, and 503 `xray_release_pending` when the release is not confirmed in time.
 
 ## Transport recovery
 
@@ -223,12 +230,12 @@ continuity, or upgrade a missing finalization/payload to successful completion.
 
 ## Minimal browser authenticated fetch example
 
-This is an illustrative source-level example, not exercised code or a full viewer.
-It requires the explicit host Origin grant described above; it will be rejected by
-default automatic-bootstrap endpoints. Obtain `endpoint` and a short-lived scoped
-`bearer` through trusted out-of-band provisioning; keep the bearer in memory only.
-Native `EventSource` cannot send the required authorization header, so use fetch.
-No token appears in a URL, local storage, DOM, log, history or cookie.
+This is an illustrative source-level example, not exercised code or a full viewer. It
+requires the explicit Origin grant described above; an endpoint bootstrapped without
+one rejects it. Obtain `endpoint` and a short-lived scoped `bearer` through trusted
+out-of-band provisioning; keep the bearer in memory only. Native `EventSource` cannot
+send the required authorization header, so use fetch. No token appears in a URL, local
+storage, DOM, log, history or cookie.
 
 ```javascript
 async function observeXray({ endpoint, bearer, sessionId, deep = false,
@@ -328,19 +335,21 @@ impose additional restrictions; no browser bypass is supplied.
 
 ## Recording bundles
 
-The independently versioned bundle contract is version 1. The current replaceable
-sink consumes portable envelopes and references, not daemon/private storage types.
-Its synchronous methods append envelopes, register expected payloads, store complete
-verified payloads, finalize with the received cutoff or explicitly interrupt.
-Call it on a consumer/blocking IO task, never from producer instrumentation.
+The bundle contract has its own version, `RECORDING_SCHEMA_VERSION` (2). Version 2
+adds `segment`; `inspect_bundle` also accepts version 1, which has none. The
+replaceable sink consumes portable envelopes and references, not daemon/private
+storage types. Its synchronous methods append envelopes, register expected payloads,
+store complete verified payloads, finalize with the received cutoff or explicitly
+interrupt. Call it on a consumer/blocking IO task, never from producer
+instrumentation.
 
 The filesystem implementation creates a **new absolute absent destination** with
-existing non-symlink ancestors; it never appends/resumes/overwrites a prior bundle.
-Unix directory-descriptor-relative no-follow operations confine writes. Directories
-are created mode 0700 and files mode 0600 (a restrictive umask may remove bits).
-Other platforms fail unsupported, not permissive fallback. Paths such as symlinked
-temporary roots need an intentionally resolved trusted parent, not a reader-chosen
-substitute location.
+existing non-symlink ancestors; it never appends/resumes/overwrites a prior bundle. On
+Unix and Windows, directory-relative no-follow operations confine writes. Unix
+directories are created mode 0700 and files mode 0600 (a restrictive umask may remove
+bits). Other platforms fail unsupported, not permissive fallback. Paths such as
+symlinked temporary roots need an intentionally resolved trusted parent, not a
+reader-chosen substitute location.
 
 Layout:
 
@@ -351,7 +360,8 @@ Layout:
   generated relative names; expected but unavailable bytes have no retained path.
 * `manifest.json`: version/identity, sensitive classification, lifecycle, event
   integrity, payload references/paths, missing-sequence and omitted-event counts,
-  optional engine finalization and fixed failure code.
+  optional engine finalization and fixed failure code. `segment` is `initial`, or
+  `restart_after_gap` with the `previous_observation_id` of a recovered capture.
 
 Manifest publication writes a private temporary file, flushes it, atomically
 renames it, and syncs the containing directory. Data/payload files are flushed before
@@ -364,18 +374,21 @@ prefix; only successful final close claims the declared complete local stream.
 Lifecycle is `recording`, `finalized`, `interrupted`, or `failed`. Finalize requires
 the matching delivered terminal envelope, not merely the HTTP cutoff response. A
 repeated identical final close is idempotent; conflicting/late input is rejected.
-`evidence_complete` requires finalized state, no sequence losses/domain omissions,
-no reported engine/contention drops or evictions, and all registered payloads stored.
-It means complete **registered local observation evidence**, not all-session content,
-all native callbacks, raw provider equivalence, or task success.
+`evidence_complete` requires finalized state, an `initial` segment, no sequence
+losses/domain omissions, no reported engine/contention drops or evictions, and all
+registered payloads stored. It means complete **registered local observation
+evidence**, not all-session content, all plugin diagnostics, raw provider equivalence,
+or task success.
 
-Default sink bounds are one MiB per serialized envelope/payload, 4096 references,
-one GiB event+payload bytes, and four MiB serialized manifest metadata. These are
+Default sink bounds are one MiB per serialized envelope/payload, 4096 references, one
+GiB event+payload bytes, and four MiB serialized manifest metadata. These are
 configurable recording resource policies, not architectural session limits.
-No database implementation, offline reader, signature scheme, automatic maintenance,
-reconstruction or durable replay protocol is provided. Future readers must bound
-input, reject unknown versions, no-follow/confine every reference open, verify full
-length/digest before returning bytes, and preserve explicit incomplete states.
+`inspect_bundle` in `bcode_xray::recording` verifies a bundle offline under the same
+bounds and returns its recorded state unchanged. No database implementation, signature
+scheme, automatic maintenance, reconstruction or durable replay protocol is provided.
+Other readers must bound input, reject unknown versions, no-follow/confine every
+reference open, verify full length/digest before returning bytes, and preserve
+explicit incomplete states.
 
 ## Outcome separation
 
