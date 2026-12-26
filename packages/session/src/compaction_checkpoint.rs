@@ -15,7 +15,8 @@ pub const MAX_COMPACTION_COMMIT_SOURCE_EVENTS: usize = 4096;
 pub struct CompactionEventIdentity {
     /// Canonical event sequence.
     pub sequence: u64,
-    /// SHA-256 of the event's `serde_json` serialization.
+    /// SHA-256 of the event's `serde_json` serialization, where a `SubmissionActivated` event is
+    /// serialized as the `UserMessage` that it becomes in model context.
     pub sha256: String,
 }
 

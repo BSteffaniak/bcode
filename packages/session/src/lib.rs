@@ -531,7 +531,7 @@ pub enum SessionError {
         payload_bytes: usize,
         max_bytes: usize,
     },
-    /// A durable event could not be measured before persistence.
+    /// An event could not be serialized, or a request was rejected as invalid or conflicting.
     #[error("session event serialization failed before persistence: {0}")]
     EventSerialization(String),
     #[error("unsupported session projection window request")]
@@ -3563,6 +3563,9 @@ impl SessionManager {
 
     /// Return the latest session-specific model selection, as `(provider plugin id, model id)`.
     ///
+    /// This does not load the session: a persistent one reports no selection until
+    /// [`Self::load_current_session`] or another operation has loaded it.
+    ///
     /// # Errors
     ///
     /// Returns [`SessionError::NotFound`] when the session does not exist.
@@ -3575,6 +3578,8 @@ impl SessionManager {
     }
 
     /// Return the latest session-specific reasoning selection, as `(effort, summary)`.
+    ///
+    /// Like [`Self::current_model_selection`], this does not load the session.
     ///
     /// # Errors
     ///
@@ -3589,6 +3594,8 @@ impl SessionManager {
 
     /// Return the reasoning selection remembered for one provider/model pair, when present.
     ///
+    /// Like [`Self::current_model_selection`], this does not load the session.
+    ///
     /// # Errors
     ///
     /// Returns [`SessionError::NotFound`] when the session does not exist.
@@ -3602,6 +3609,8 @@ impl SessionManager {
     }
 
     /// Return the latest session-specific agent selection if one has been set.
+    ///
+    /// Like [`Self::current_model_selection`], this does not load the session.
     ///
     /// # Errors
     ///

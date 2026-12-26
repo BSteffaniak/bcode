@@ -381,7 +381,7 @@ pub enum SessionOwnershipRelease {
     Released,
     /// The actor did not own the persistent session.
     AlreadyUnowned,
-    /// Clients or typed guards still require runtime ownership.
+    /// Clients or typed guards still require runtime ownership, or the database stayed open.
     Blocked(SessionOwnershipSnapshot),
 }
 

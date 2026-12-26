@@ -3378,8 +3378,9 @@ async fn validate_transport_released(
     Ok(())
 }
 
-/// Recovery transfers ownership exactly once from a released previous generation. The tail
-/// must be that owner's transport release, and the retained intent must match its evidence.
+/// Recovery transfers ownership exactly once from a previous generation. The tail must be that
+/// owner's transport release, or its last event if it was abandoned without a release, and the
+/// retained intent must match its evidence.
 async fn validate_recovery_prepared(
     db: &dyn Database,
     op: &ExternalHarnessOperation,

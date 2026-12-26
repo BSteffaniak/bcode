@@ -35,7 +35,9 @@ pub struct InvocationRecoveryCheckpoint {
 }
 
 impl InvocationRecoveryCheckpoint {
-    /// Recorded decision; inspect without granting dispatch authority.
+    /// Whether an approval is recorded; `false` means denied or still undecided.
+    ///
+    /// This does not grant dispatch authority.
     #[must_use]
     pub const fn is_approved(&self) -> bool {
         matches!(self.decision, Some(true))
@@ -65,7 +67,7 @@ impl InvocationRecoveryCheckpoint {
         &self.request
     }
 
-    /// Original unresolved permission request.
+    /// Original permission request, which may have a decision already.
     #[must_use]
     pub const fn permission(&self) -> &SessionEvent {
         &self.permission

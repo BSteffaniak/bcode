@@ -1,6 +1,6 @@
 //! Lossless current-format event payload envelope.
 //!
-//! This codec is independent of the event schema. Epoch-10 offline maintenance may write it after
+//! This codec is independent of the event schema. Offline maintenance may write it after
 //! validating the current storage contract; normal appends remain plain JSON. JSON is logical source
 //! content, preserved byte-for-byte including private evidence and unknown JSON fields.
 

@@ -925,7 +925,7 @@ async fn context_outcomes(
 impl SessionDb {
     /// Capture request-only conversational input using indexed, bounded canonical reads.
     /// # Errors
-    /// Rejects invalid budgets, stale projections and malformed canonical rows.
+    /// Rejects invalid budgets, sessions that are not conversational and malformed canonical rows.
     pub async fn milestone_context(
         &self,
         max_bytes: usize,

@@ -32,7 +32,8 @@ pub enum SessionStorageRelocation {
 ///
 /// # Errors
 ///
-/// Returns an error when lease metadata cannot be inspected.
+/// Returns an error when reading an owner directory entry fails. A directory that cannot be
+/// opened is reported as having no owner.
 pub fn session_has_active_owner(
     session_id: SessionId,
     root: &Path,

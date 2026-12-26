@@ -14,7 +14,7 @@ pub enum MaterializedProjection {
     Submissions,
     /// Projected current session state.
     SessionState,
-    /// User-authored input history.
+    /// History of accepted input, including what a producer submitted for the session.
     InputHistory,
     /// Transcript item spans for UI/history windows.
     Transcript,
