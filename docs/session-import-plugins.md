@@ -12,7 +12,7 @@ Open the session picker or run:
 /rescan-imports
 ```
 
-Import candidates are labeled with their source. Selecting one loads it through the source plugin, creates a normal Bcode session, records import provenance, and switches to the new session. Warnings are shown when source data cannot be represented exactly.
+Import candidates are labeled with their source. Selecting one loads it through the source plugin, creates a normal Bcode session, records import provenance, and switches to the new session. A notice in the session lists what could not be represented exactly and what happened to an earlier import.
 
 ## Use the CLI
 
@@ -50,6 +50,15 @@ bcode session import open --source codex <external-session-id>
 bcode session import open --source pi <external-session-id>
 bcode session import open --source opencode <external-session-id>
 ```
+
+Import from an OpenCode database you name:
+
+```sh
+bcode session import file --source opencode --session <session-id> path/to/opencode.db
+```
+
+Without `--session`, a database with one session imports it, and one with several lists their ids
+and titles. A session you continued in OpenCode since its import counts as different content.
 
 ## Import SDK JSON conversation files
 
@@ -181,17 +190,46 @@ Pi's default root is `~/.pi/agent/sessions`. The OpenCode importer checks `~/.lo
 
 Import plugins do not recursively scan arbitrary home directories. They inspect known application roots or configured paths, and they read source-owned files without modifying them.
 
+## Earlier imports
+
+One import runs at a time and waits for the session catalog, so a conversation is not imported
+twice. An import is stored whole or not at all.
+
+Importing a conversation from the list again returns the session of the first import. Sessions
+that an earlier version of Bcode imported from Pi or OpenCode can be cut short, and those from
+OpenCode show the user's prompts as replies. They are returned unchanged with an
+`unverified_earlier_import` warning. To replace such a session, delete it and import the
+conversation again; anything added to it in Bcode is lost.
+
 ## Normalization
 
 The shared import contract can represent:
 
 * user and assistant messages;
+* reasoning and token usage;
 * tool requests and results;
 * model and agent changes;
 * context compaction;
 * system messages.
 
 When source data cannot be represented exactly, the importer emits an `ImportWarning` and may add a visible system message for continuity. For example, referenced image blocks may be reported as lossy when their source artifacts are not copied.
+
+Tool call ids that a source repeats get a suffix (`_2`), because a session holds each id once. When the
+last agent of a conversation does not exist in Bcode, the session continues with the default agent
+(`unknown_agent`).
+
+The OpenCode importer reads both storage layouts: `session`, `message` and `part` of version 1, and
+`session_v2`, `session_message` and `session_part` of version 2:
+
+* Attachments are named in the message they belong to; their content is not imported.
+* A shell command of the user becomes the message `!command`. Its output, the text of skills and
+  context that OpenCode added become the results of closed tool calls (`opencode_shell`,
+  `opencode_skill`, `opencode_context`, `opencode_update`).
+* A compaction keeps the messages and tool results that OpenCode kept beside its summary.
+* Messages undone in OpenCode are left out and counted (`undone_messages`).
+* Token usage is converted to Bcode's counts: input includes the cache, output the reasoning.
+
+Its system messages hold only text that the importer itself wrote.
 
 ## Architecture boundary
 

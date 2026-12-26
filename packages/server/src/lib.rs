@@ -8424,6 +8424,7 @@ async fn handle_session_search_attach_request(
         SessionSearchAttachRequest::ImportSessionFile {
             source_id,
             path,
+            external_session_id,
             working_directory,
             origin,
         } => {
@@ -8431,6 +8432,7 @@ async fn handle_session_search_attach_request(
                 ImportSearchApplicationHandle::new(state, client_id).import_session_file(
                     &source_id,
                     &path,
+                    external_session_id.as_deref(),
                     &working_directory,
                     origin,
                 ),

@@ -393,6 +393,7 @@ pub enum SessionSearchAttachRequest {
     ImportSessionFile {
         source_id: String,
         path: PathBuf,
+        external_session_id: Option<String>,
         working_directory: PathBuf,
         origin: Option<bcode_session_models::SessionOrigin>,
     },
@@ -1509,11 +1510,13 @@ impl RoutedRequest {
             Request::ImportSessionFile {
                 source_id,
                 path,
+                external_session_id,
                 working_directory,
                 origin,
             } => Self::SessionSearchAttach(SessionSearchAttachRequest::ImportSessionFile {
                 source_id,
                 path,
+                external_session_id,
                 working_directory,
                 origin,
             }),

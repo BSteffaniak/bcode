@@ -18,7 +18,7 @@ pub struct ApplicationImportRequest {
 pub struct ApplicationImportResult {
     /// Verified canonical session summary.
     pub session: bcode_session_models::SessionSummary,
-    /// Normalized source warnings; empty when the session was already imported.
+    /// Normalized source warnings, or what to know about an earlier import of the session.
     pub warnings: Vec<crate::ImportWarning>,
 }
 
@@ -79,8 +79,7 @@ pub trait ImportApplication: Sync {
     /// absolute, import is disabled, the source or session cannot be found, or loading or
     /// creating the session fails. It can also fail after the session was imported, if that
     /// session cannot be read at the selected location or is active for an incompatible client.
-    /// A failure while creating the session can leave it partially written, and a later call can
-    /// return it as if complete.
+    /// A failure while creating the session leaves none behind.
     fn import_session(
         &self,
         request: ApplicationImportRequest,

@@ -117,12 +117,13 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   normalized content. Importing the same content again returns the existing session; different
   content under the same session id fails with `session_import_conflict` and nothing is merged.
   Source files are only read.
-* File imports run one at a time and look for an earlier import in the fully loaded catalog, so
+* Imports run one at a time and look for an earlier import in the fully loaded catalog, so
   concurrent imports, or an import right after the daemon starts, never create a conversation
-  twice (`session_import_catalog_unavailable` when the catalog cannot be loaded). An earlier
-  import with the same digest whose last event is missing (it stopped partway) fails with
-  `session_import_incomplete`, naming the session to delete before importing again; the check is
-  two bounded reads, not a replay.
+  twice (`session_import_catalog_unavailable` when the catalog cannot be loaded). An import is
+  stored whole or not at all. Earlier versions could stop partway: an import with the same digest
+  whose last event is missing fails with `session_import_incomplete`, naming the session to delete
+  before importing again. The check is two bounded reads, not a replay. When the session cannot be
+  read, it is returned with an `unchecked_earlier_import` warning.
 
 ### Session bridge
 
