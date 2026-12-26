@@ -638,19 +638,19 @@ impl ContrastSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContrastPreferences {
-    /// Lightness factor for every theme without an override.
+    /// Lightness factor for every theme that does not override it.
     pub contrast: ContrastFactor,
-    /// Contrast-ratio floor for every theme without an override.
+    /// Contrast-ratio floor for every theme that does not override it.
     pub minimum_contrast: MinimumContrast,
-    /// Adjusted parts for every theme without an override.
+    /// Adjusted parts for every theme that does not override them.
     pub contrast_parts: ContrastParts,
-    /// Vibrance for every theme without an override.
+    /// Vibrance for every theme that does not override it.
     pub vibrance: Vibrance,
-    /// Richness for every theme without an override.
+    /// Richness for every theme that does not override it.
     pub richness: Richness,
-    /// Background tint for every theme without an override.
+    /// Background tint for every theme that does not override it.
     pub background_tint: BackgroundTint,
-    /// Parts vibrance and richness change for every theme without an override.
+    /// Parts vibrance and richness change for every theme that does not override them.
     pub color_parts: ColorParts,
     /// Overrides keyed by theme (palette) id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
