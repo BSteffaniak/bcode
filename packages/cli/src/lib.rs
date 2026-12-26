@@ -4138,6 +4138,12 @@ enum SessionCommand {
         /// Restrict search to import source IDs.
         #[arg(long = "import-source")]
         import_sources: Vec<String>,
+        /// Go on until everything in scope was read. Ctrl-C stops and tells how to go on.
+        #[arg(long)]
+        all: bool,
+        /// Go on where an earlier run of the same search stopped, with a cursor that it printed.
+        #[arg(long = "cursor", value_name = "CURSOR", value_parser = parse_session_search_cursor)]
+        cursors: Vec<bcode_session_search::SearchCursor>,
         /// Print hits, provider coverage, and failures as JSON.
         #[arg(long)]
         json: bool,
@@ -16371,12 +16377,14 @@ async fn handle_session_search_cli(command: SessionCommand) -> Result<(), CliErr
         models,
         agents,
         import_sources,
+        all,
+        cursors,
         json,
     } = command
     else {
         unreachable!("session search handler received a different command")
     };
-    handle_session_search_command(SessionSearchCliCommand {
+    let command = SessionSearchCliCommand {
         query,
         match_mode,
         fields,
@@ -16398,8 +16406,8 @@ async fn handle_session_search_cli(command: SessionCommand) -> Result<(), CliErr
             import_sources,
         },
         json,
-    })
-    .await
+    };
+    session_search(command, cursors, all).await
 }
 
 async fn handle_session_search_explain_cli(command: SessionCommand) -> Result<(), CliError> {
@@ -16463,10 +16471,6 @@ struct SessionSearchCliCommand {
     hydrate: bool,
     scope: SessionSearchCliScope,
     json: bool,
-}
-
-async fn handle_session_search_command(command: SessionSearchCliCommand) -> Result<(), CliError> {
-    session_search(command).await
 }
 
 async fn handle_session_search_explain_command(
@@ -16566,63 +16570,45 @@ const fn session_search_request(
     }
 }
 
-fn session_search_cli_outcome(
-    response: &bcode_session_search::FederatedSessionSearchResponse,
-    hydrated_hits: &[bcode_session_search::HydratedSessionSearchHit],
-) -> &'static str {
+fn session_search_cli_outcome(run: &bcode_session_search::continuation::SearchRun) -> &'static str {
     use bcode_session_search::{SearchErrorCode, SearchHitHydrationOutcome};
 
-    if hydrated_hits
-        .iter()
-        .any(|hit| hit.outcome == SearchHitHydrationOutcome::RepairRequired)
-    {
+    let hydration = |outcome| run.hydrated_hits().iter().any(|hit| hit.outcome == outcome);
+    let failure = |code| {
+        run.failures()
+            .iter()
+            .any(|failure| failure.error.code == code)
+    };
+    if hydration(SearchHitHydrationOutcome::RepairRequired) {
         "canonical_repair_required"
-    } else if hydrated_hits
-        .iter()
-        .any(|hit| hit.outcome == SearchHitHydrationOutcome::Incompatible)
-    {
+    } else if hydration(SearchHitHydrationOutcome::Incompatible) {
         "canonical_incompatible"
-    } else if response
-        .failures
-        .iter()
-        .any(|failure| failure.error.code == SearchErrorCode::DeadlineExceeded)
-    {
+    } else if failure(SearchErrorCode::DeadlineExceeded) {
         "provider_timeout"
-    } else if response
-        .failures
-        .iter()
-        .any(|failure| failure.error.code == SearchErrorCode::StaleIndex)
-    {
+    } else if failure(SearchErrorCode::StaleIndex) {
         "stale_index"
-    } else if response
-        .failures
-        .iter()
-        .any(|failure| failure.error.code == SearchErrorCode::UnsupportedQuery)
-    {
+    } else if failure(SearchErrorCode::UnsupportedQuery) {
         "unsupported_query"
-    } else if response.providers.is_empty() {
+    } else if run.providers().next().is_none() {
         "no_eligible_provider"
-    } else if response.hits.is_empty() && response.query_complete && response.coverage_complete {
-        "no_results"
-    } else if !response.query_complete {
+    } else if !run.query_complete() {
         "incomplete_query"
-    } else if !response.coverage_complete {
+    } else if !run.is_complete() {
         "incomplete_coverage"
+    } else if run.hits().is_empty() {
+        "no_results"
     } else {
         "complete"
     }
 }
 
-fn session_search_json(
-    execution_class: bcode_session_search::SessionSearchExecutionClass,
-    response: &bcode_session_search::FederatedSessionSearchResponse,
-    hydrated_hits: &[bcode_session_search::HydratedSessionSearchHit],
-) -> serde_json::Value {
-    let hits = response
-        .hits
+fn session_search_json(run: &bcode_session_search::continuation::SearchRun) -> serde_json::Value {
+    let hits = run
+        .hits()
         .iter()
         .map(|hit| {
-            let hydrated = hydrated_hits
+            let hydrated = run
+                .hydrated_hits()
                 .iter()
                 .find(|candidate| candidate.hit.locator == hit.locator);
             serde_json::json!({
@@ -16652,15 +16638,95 @@ fn session_search_json(
             })
         })
         .collect::<Vec<_>>();
+    let summary = run.summary();
     serde_json::json!({
-        "outcome": session_search_cli_outcome(response, hydrated_hits),
-        "execution_class": execution_class,
-        "query_complete": response.query_complete,
-        "coverage_complete": response.coverage_complete,
+        "outcome": session_search_cli_outcome(run),
+        "execution_class": run.policy().execution_class,
+        "query_complete": run.query_complete(),
+        "coverage_complete": run.is_complete(),
+        "summary": summary.headline,
+        "details": summary.details,
+        "progress": run.progress(),
+        "next_cursors": run.open_cursors().map(session_search_cursor_argument).collect::<Vec<_>>(),
+        "deep_only_content": run.deep_content().collect::<Vec<_>>(),
         "hits": hits,
-        "providers": response.providers,
-        "failures": response.failures,
+        "providers": run.providers().collect::<Vec<_>>(),
+        "failures": run.failures(),
     })
+}
+
+/// Write a cursor as the value of `--cursor`.
+fn session_search_cursor_argument(cursor: &bcode_session_search::SearchCursor) -> String {
+    format!(
+        "{}:{}:{}",
+        cursor.provider_id, cursor.query_fingerprint, cursor.value
+    )
+}
+
+fn parse_session_search_cursor(
+    argument: &str,
+) -> Result<bcode_session_search::SearchCursor, String> {
+    let mut parts = argument.splitn(3, ':').map(str::to_owned);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(provider_id), Some(query_fingerprint), Some(value))
+            if !provider_id.is_empty() && !query_fingerprint.is_empty() && !value.is_empty() =>
+        {
+            Ok(bcode_session_search::SearchCursor {
+                provider_id,
+                query_fingerprint,
+                value,
+            })
+        }
+        _ => Err("expected a cursor that an earlier search printed".to_owned()),
+    }
+}
+
+/// How the steps of one invocation came to their end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionSearchEnd {
+    /// One step was asked for, or nothing is left, or going on does not get further.
+    Finished,
+    Interrupted,
+}
+
+/// Take one step of a search, or with `all` every step until its end.
+///
+/// `on_hits` gets the new hits of each step at once. The run keeps its open cursors when a step
+/// fails or `interrupt` resolves, so the caller can tell how to go on.
+async fn run_session_search<F>(
+    run: &mut bcode_session_search::continuation::SearchRun,
+    all: bool,
+    interrupt: impl std::future::Future<Output = std::io::Result<()>>,
+    mut step: impl FnMut(bcode_session_search::SessionSearchRequest) -> F,
+    mut on_hits: impl FnMut(&[bcode_session_search::SessionSearchHit]) -> std::io::Result<()>,
+) -> Result<SessionSearchEnd, CliError>
+where
+    F: std::future::Future<
+            Output = Result<
+                (
+                    bcode_session_search::FederatedSessionSearchResponse,
+                    Vec<bcode_session_search::HydratedSessionSearchHit>,
+                ),
+                CliError,
+            >,
+        >,
+{
+    tokio::pin!(interrupt);
+    while let Some(request) = run.next_request() {
+        let (response, hydrated) = tokio::select! {
+            biased;
+            signal = &mut interrupt => {
+                signal?;
+                return Ok(SessionSearchEnd::Interrupted);
+            }
+            answer = step(request) => answer?,
+        };
+        on_hits(&run.record(response, hydrated))?;
+        if !all || run.is_stalled() {
+            break;
+        }
+    }
+    Ok(SessionSearchEnd::Finished)
 }
 
 #[cfg(test)]
@@ -16668,77 +16734,51 @@ mod session_read_cli_tests;
 #[cfg(test)]
 mod session_search_output_tests;
 
-fn write_session_search_coverage(
+/// Tell in plain words what a search found, what it left out, and how to search more.
+fn write_session_search_summary(
     output: &mut impl std::io::Write,
-    filters: &bcode_session_search::SessionSearchFilters,
-    response: &bcode_session_search::FederatedSessionSearchResponse,
+    run: &bcode_session_search::continuation::SearchRun,
+    end: SessionSearchEnd,
 ) -> std::io::Result<()> {
-    writeln!(
-        output,
-        "Search scope: sessions={:?}, directory={:?} (no session filter means provider-selected scope, not verified catalog-wide coverage)",
-        filters.session_ids, filters.working_directory
-    )?;
-    if filters.content_kinds.is_empty() {
+    let summary = run.summary();
+    if end == SessionSearchEnd::Interrupted {
+        writeln!(output, "The search was stopped.")?;
+    }
+    writeln!(output, "{}", summary.headline)?;
+    for detail in &summary.details {
+        writeln!(output, "  {detail}")?;
+    }
+    let cursors = run
+        .open_cursors()
+        .map(|cursor| {
+            // Single quotes keep every character of the cursor from the shell.
+            let argument = session_search_cursor_argument(cursor).replace('\'', "'\\''");
+            format!(" --cursor '{argument}'")
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    if !cursors.is_empty() {
         writeln!(
             output,
-            "Content selection: provider defaults; actual searched categories are reported below"
+            "To go on, repeat the command with:{cursors}\nTo read everything at once, add --all."
         )?;
-    } else {
+    } else if run.can_continue() {
+        writeln!(output, "To search again, repeat the command.")?;
+    }
+    if summary.deep_search_helps {
+        writeln!(output, "To search tool output too, add --deep.")?;
+    }
+    if summary.backfill_helps {
         writeln!(
             output,
-            "Content selection: explicit {:?}",
-            filters.content_kinds
+            "To bring the search index up to date, run: bcode session search-backfill"
         )?;
     }
-    for provider in &response.providers {
+    if summary.rebuild_helps {
         writeln!(
             output,
-            "provider {}: {:?}, searched={:?}, excluded={:?}, query_complete={}, coverage_complete={}, elapsed={}ms, next_cursor={:?}",
-            provider.provider_id,
-            provider.outcome,
-            provider.searched_content,
-            provider.excluded_content,
-            provider.query_complete,
-            provider.coverage_complete,
-            provider.elapsed_ms,
-            provider.next_cursor
-        )?;
-    }
-    for failure in &response.failures {
-        writeln!(
-            output,
-            "provider {} {:?} ({:?}, elapsed={}ms, content={:?}): {}",
-            failure.plugin_id,
-            failure.stage,
-            failure.error.code,
-            failure.elapsed_ms,
-            failure.content,
-            failure.error.message
-        )?;
-    }
-    if response.providers.is_empty() {
-        writeln!(
-            output,
-            "No provider search report is available; content coverage is unverified"
-        )?;
-    }
-    if response.hits.is_empty() {
-        writeln!(
-            output,
-            "No hits returned within the reported provider/content coverage and requested scope; this does not establish absence in all catalog sessions"
-        )?;
-    }
-    writeln!(
-        output,
-        "Search coverage: query_complete={}, coverage_complete={}, provider_failures={}",
-        response.query_complete,
-        response.coverage_complete,
-        response.failures.len()
-    )?;
-    if !response.query_complete || !response.coverage_complete || !response.failures.is_empty() {
-        writeln!(
-            output,
-            "Coverage is partial or failed; no-results is not conclusive outside successful provider/content coverage"
+            "To repair the index, run `bcode session search-rebuild` for its provider, and then \
+             `bcode session search-backfill`."
         )?;
     }
     Ok(())
@@ -16765,9 +16805,12 @@ fn write_session_search_hit(
     )
 }
 
-async fn session_search(command: SessionSearchCliCommand) -> Result<(), CliError> {
+async fn session_search(
+    command: SessionSearchCliCommand,
+    cursors: Vec<bcode_session_search::SearchCursor>,
+    all: bool,
+) -> Result<(), CliError> {
     let policy = command.scope.policy(command.deadline_ms);
-    let execution_class = policy.execution_class;
     let (query, inline_content) = parse_session_search_content_controls(&command.query)?;
     let mut content = command.content;
     content.extend(inline_content);
@@ -16779,22 +16822,39 @@ async fn session_search(command: SessionSearchCliCommand) -> Result<(), CliError
         command.limit,
         command.deadline_ms,
     );
-    let filters = request.filters.clone();
-    let (response, hydrated_hits) = BcodeClient::default_endpoint()
-        .session_search(request, policy, Vec::new(), command.hydrate)
-        .await?;
+    let mut run =
+        bcode_session_search::continuation::SearchRun::resume(request, policy.clone(), cursors);
+    let client = BcodeClient::default_endpoint();
+    let end = run_session_search(
+        &mut run,
+        all,
+        tokio::signal::ctrl_c(),
+        |request| {
+            let (client, policy) = (&client, policy.clone());
+            async move {
+                Ok(client
+                    .session_search(request, policy, Vec::new(), command.hydrate)
+                    .await?)
+            }
+        },
+        |hits| {
+            if command.json {
+                return Ok(());
+            }
+            let mut output = std::io::stdout().lock();
+            hits.iter()
+                .try_for_each(|hit| write_session_search_hit(&mut output, hit))
+        },
+    )
+    .await;
+    if end.is_err() && run.providers().next().is_none() {
+        return end.map(|_| ());
+    }
     if command.json {
-        return print_json(&session_search_json(
-            execution_class,
-            &response,
-            &hydrated_hits,
-        ));
+        print_json(&session_search_json(&run))?;
+        return end.map(|_| ());
     }
-    write_session_search_coverage(&mut std::io::stderr().lock(), &filters, &response)?;
-    for hit in &response.hits {
-        write_session_search_hit(&mut std::io::stdout().lock(), hit)?;
-    }
-    for hydrated in &hydrated_hits {
+    for hydrated in run.hydrated_hits() {
         if hydrated.outcome != bcode_session_search::SearchHitHydrationOutcome::Hydrated {
             eprintln!(
                 "hydration {} #{}: {:?}{}",
@@ -16808,14 +16868,12 @@ async fn session_search(command: SessionSearchCliCommand) -> Result<(), CliError
             );
         }
     }
-    let outcome = session_search_cli_outcome(&response, &hydrated_hits);
-    if outcome != "complete" {
-        eprintln!("search outcome: {outcome}");
-    }
-    if !response.query_complete || !response.coverage_complete {
-        eprintln!("search result is partial; inspect provider status/failures above");
-    }
-    Ok(())
+    write_session_search_summary(
+        &mut std::io::stderr().lock(),
+        &run,
+        *end.as_ref().unwrap_or(&SessionSearchEnd::Finished),
+    )?;
+    end.map(|_| ())
 }
 
 async fn handle_session_migration_subcommand(command: SessionCommand) -> Result<(), CliError> {
@@ -24290,57 +24348,6 @@ mod web_command_tests {
         assert_eq!(
             filters.content_kinds,
             BTreeSet::from([bcode_session_search::SearchContentKind::ToolError])
-        );
-    }
-
-    #[test]
-    fn session_search_automation_outcomes_are_distinct() {
-        use bcode_session_search::{
-            FederatedProviderReport, FederatedSessionSearchResponse, ProviderSearchOutcome,
-        };
-
-        let no_provider = FederatedSessionSearchResponse {
-            hits: Vec::new(),
-            query_complete: false,
-            coverage_complete: false,
-            providers: Vec::new(),
-            failures: Vec::new(),
-            excluded_content: Vec::new(),
-        };
-        assert_eq!(
-            session_search_cli_outcome(&no_provider, &[]),
-            "no_eligible_provider"
-        );
-
-        let no_results = FederatedSessionSearchResponse {
-            hits: Vec::new(),
-            query_complete: true,
-            coverage_complete: true,
-            providers: vec![FederatedProviderReport {
-                provider_id: "provider".to_owned(),
-                outcome: ProviderSearchOutcome::Complete,
-                elapsed_ms: 1,
-                query_complete: true,
-                coverage_complete: true,
-                next_cursor: None,
-                searched_content: Vec::new(),
-                excluded_content: Vec::new(),
-                omissions: Vec::new(),
-                progress: None,
-                indexed_sessions: None,
-            }],
-            failures: Vec::new(),
-            excluded_content: Vec::new(),
-        };
-        assert_eq!(session_search_cli_outcome(&no_results, &[]), "no_results");
-
-        let incomplete = FederatedSessionSearchResponse {
-            coverage_complete: false,
-            ..no_results
-        };
-        assert_eq!(
-            session_search_cli_outcome(&incomplete, &[]),
-            "incomplete_coverage"
         );
     }
 

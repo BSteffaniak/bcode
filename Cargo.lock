@@ -1976,6 +1976,7 @@ dependencies = [
  "bcode_build_info",
  "bcode_client",
  "bcode_command",
+ "bcode_compressed_session_search_plugin",
  "bcode_config",
  "bcode_confined_fs",
  "bcode_daemon_lifecycle",
