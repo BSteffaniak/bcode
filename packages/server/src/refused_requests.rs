@@ -22,9 +22,9 @@ struct Limit {
 
 /// The sessions that wait for a usage limit to end, or ended a turn for it.
 #[derive(Debug, Default)]
-pub struct UsageLimits(Mutex<BTreeMap<SessionId, Limit>>);
+pub struct RefusedRequests(Mutex<BTreeMap<SessionId, Limit>>);
 
-impl UsageLimits {
+impl RefusedRequests {
     /// Remember that `error` ended a request, when a limit was the reason.
     pub(crate) fn met(&self, session_id: SessionId, error: &ProviderError, now_ms: u64) {
         if error.category != ProviderErrorCategory::RateLimit {
@@ -93,5 +93,5 @@ impl UsageLimits {
 }
 
 #[cfg(test)]
-#[path = "usage_limits_tests.rs"]
+#[path = "refused_requests_tests.rs"]
 mod tests;

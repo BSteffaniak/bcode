@@ -98,7 +98,7 @@ pub async fn glance(state: &ServerState, session_id: SessionId) -> Result<Sessio
     work.last_activity_ms = work
         .last_activity_ms
         .max(last_progress_ms(state, session_id));
-    if let Some(limit) = state.usage_limits.outcome(session_id) {
+    if let Some(limit) = state.refused_requests.outcome(session_id) {
         work.outcome = Some(limit);
     }
     let (model, usage, preview) = projection.map_or((None, None, None), |projection| {

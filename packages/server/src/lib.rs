@@ -145,6 +145,7 @@ mod host_failure_observers;
 #[cfg(all(test, unix))]
 mod permission_mode_tests;
 mod prompt_contributions;
+mod refused_requests;
 mod session_notifications;
 mod session_operations;
 mod session_search_operations;
@@ -166,7 +167,6 @@ mod trace_operations;
 mod turn_context;
 #[cfg(all(test, unix))]
 mod turn_context_tests;
-mod usage_limits;
 mod user_instructions;
 mod worktree_creation;
 mod worktree_operations;
@@ -524,7 +524,7 @@ pub struct ServerState {
     stalled_submissions: stalled_submissions::StalledSubmissions,
     progress_observations: StdMutex<session_progress::SessionProgressRegistry>,
     /// Sessions whose model refused their last request because its use is limited.
-    usage_limits: usage_limits::UsageLimits,
+    refused_requests: refused_requests::RefusedRequests,
     activity_observations: Mutex<session_activity::ActivityObservations>,
     activity_changes: ActivityChanges,
     /// Managed sessions whose native output cannot be recorded at present.
@@ -2065,7 +2065,7 @@ impl ServerState {
             progress_observations: StdMutex::new(session_progress::SessionProgressRegistry::new(
                 std::num::NonZeroUsize::new(4096).expect("positive retention budget"),
             )),
-            usage_limits: usage_limits::UsageLimits::default(),
+            refused_requests: refused_requests::RefusedRequests::default(),
             activity_observations: Mutex::new(activity_observations),
             activity_watches: activity_watch::ActivityWatchRegistry::default(),
             session_subscriptions: session_subscriptions::SessionSubscriptionHub::default(),
@@ -19578,7 +19578,7 @@ async fn run_model_turn_inner(
             );
         }
         append_estimated_request_context(state, session_id, context_projection.clone()).await;
-        state.usage_limits.forget(session_id);
+        state.refused_requests.forget(session_id);
         let outcome = match Box::pin(run_model_turn_round(
             state,
             session_id,
@@ -20140,7 +20140,9 @@ async fn maybe_retry_after_provider_error(
     let Some(error) = outcome.provider_error.as_ref() else {
         return ModelTurnRetry::None;
     };
-    state.usage_limits.met(session_id, error, current_time_ms());
+    state
+        .refused_requests
+        .met(session_id, error, current_time_ms());
 
     if recover_malformed_arguments(state, session_id, context.turn_id, error, recovery).await {
         return ModelTurnRetry::Continue;
@@ -20676,7 +20678,7 @@ async fn retry_after_provider_error(
 ) -> ModelTurnRetry {
     let delay = provider_retry_delay(policy, error, backoff_attempt);
     state
-        .usage_limits
+        .refused_requests
         .retries_in(session_id, delay, current_time_ms());
     append_provider_event_trace(
         state,

@@ -17,7 +17,7 @@ fn error(category: ProviderErrorCategory) -> ProviderError {
 
 #[test]
 fn a_limit_is_told_until_the_model_is_asked_again() {
-    let limits = UsageLimits::default();
+    let limits = RefusedRequests::default();
     let session = SessionId::new();
     limits.met(session, &error(ProviderErrorCategory::Overloaded), 1_000);
     assert_eq!(limits.outcome(session), None, "that is no usage limit");
@@ -37,7 +37,7 @@ fn a_limit_is_told_until_the_model_is_asked_again() {
 
 #[test]
 fn the_limits_that_are_remembered_are_bounded() {
-    let limits = UsageLimits::default();
+    let limits = RefusedRequests::default();
     let first = SessionId::new();
     let error = error(ProviderErrorCategory::RateLimit);
     limits.met(first, &error, 0);

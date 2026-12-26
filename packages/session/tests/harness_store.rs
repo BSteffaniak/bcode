@@ -5379,4 +5379,16 @@ async fn a_glance_tells_what_came_of_a_native_turn() {
             })
         );
     }
+    let limit = || HarnessObservationKind::Vendor {
+        namespace: "bcode.harness.usage_limit".into(),
+        detail: serde_json::json!({"code": "usage_limit_reached", "resets_at_ms": 5}),
+    };
+    for kinds in [vec![limit(), failed()], vec![failed(), limit()]] {
+        let work = Box::pin(glanced(kinds)).await;
+        let expected = Outcome::UsageLimit {
+            reason: None,
+            until_ms: Some(5),
+        };
+        assert_eq!(work.outcome, Some(expected));
+    }
 }

@@ -24,6 +24,10 @@ const PAGE: usize = 16;
 /// How many of them are read at most.
 const MOST_READ: usize = 160;
 
+/// Namespace of a vendor observation that tells of a reached usage limit and, as `resets_at_ms`,
+/// when it ends.
+const USAGE_LIMIT_NAMESPACE: &str = "bcode.harness.usage_limit";
+
 /// Events that record no work. A session on which only these happen is silent.
 const NO_WORK: [&str; 16] = [
     // What a harness operation is about tells only its content.
@@ -62,6 +66,12 @@ fn bounded(text: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// A usage limit as a harness reported it.
+#[derive(Clone, Copy)]
+struct Limit {
+    until_ms: Option<u64>,
+}
+
 /// What the events seen so far tell, newest first.
 #[derive(Default)]
 struct Scan {
@@ -71,6 +81,8 @@ struct Scan {
     has_result: bool,
     /// The newest diagnostic that a harness gave after its turn ended, which may say why it failed.
     diagnostic: Option<(bool, String)>,
+    /// A usage limit that a harness reported in the last turn, with its end.
+    limit: Option<Limit>,
     /// The beginning of the last turn was reached.
     turn_began: bool,
     /// A harness does the work here.
@@ -82,7 +94,10 @@ impl Scan {
     const fn is_done(&self) -> bool {
         let explained = !matches!(
             self.work.outcome,
-            None | Some(SessionGlanceOutcome::Failed { reason: None })
+            None | Some(
+                SessionGlanceOutcome::Failed { reason: None }
+                    | SessionGlanceOutcome::UsageLimit { reason: None, .. }
+            )
         );
         (explained || self.turn_began)
             && self.work.last_text.is_some()
@@ -206,6 +221,35 @@ impl Scan {
                     self.diagnostic = Some((limited, message.clone()));
                 }
             }
+            HarnessObservationKind::Vendor { namespace, detail }
+                if namespace == USAGE_LIMIT_NAMESPACE && !self.turn_began =>
+            {
+                let until_ms = detail
+                    .get("resets_at_ms")
+                    .and_then(serde_json::Value::as_u64);
+                self.limit = Some(Limit { until_ms });
+                self.limited();
+            }
+            _ => {}
+        }
+    }
+
+    /// Take a failed turn for one that a reported usage limit ended.
+    fn limited(&mut self) {
+        let Some(Limit { until_ms: limit }) = self.limit else {
+            return;
+        };
+        match &mut self.work.outcome {
+            Some(SessionGlanceOutcome::Failed { reason }) => {
+                let reason = reason.take();
+                self.work.outcome = Some(SessionGlanceOutcome::UsageLimit {
+                    reason,
+                    until_ms: limit,
+                });
+            }
+            Some(SessionGlanceOutcome::UsageLimit { until_ms, .. }) => {
+                *until_ms = until_ms.or(limit);
+            }
             _ => {}
         }
     }
@@ -219,6 +263,7 @@ impl Scan {
         if let Some((limited, message)) = self.diagnostic.take() {
             self.diagnose(limited, &message);
         }
+        self.limited();
     }
 
     /// Say with a harness's diagnostic why the turn failed, if it did.
@@ -238,9 +283,15 @@ impl Scan {
     /// Say why the turn failed, unless that is known already.
     fn explain(&mut self, text: &str) {
         if !self.turn_began
-            && let Some(SessionGlanceOutcome::Failed {
-                reason: reason @ None,
-            }) = &mut self.work.outcome
+            && let Some(
+                SessionGlanceOutcome::Failed {
+                    reason: reason @ None,
+                }
+                | SessionGlanceOutcome::UsageLimit {
+                    reason: reason @ None,
+                    ..
+                },
+            ) = &mut self.work.outcome
         {
             *reason = bounded(text);
         }
