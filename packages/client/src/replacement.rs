@@ -258,3 +258,57 @@ fn describe_obstacle(
     }
     Some(text)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obstacle(blocker: Option<&str>, names: &[Option<&str>], more: usize) -> Option<String> {
+        let shown = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (session(index), name.map(ToOwned::to_owned)))
+            .collect::<Vec<_>>();
+        let status = serde_json::from_value(serde_json::json!({
+            "connected_client_count": 1,
+            "sessions": [],
+            "idle_shutdown_blocker": blocker,
+            "idle_shutdown_blocking_sessions":
+                (0..names.len() + more).map(session).collect::<Vec<_>>(),
+        }))
+        .expect("status");
+        describe_obstacle(&status, &shown)
+    }
+
+    fn session(index: usize) -> SessionId {
+        format!("00000000-0000-4000-8000-{index:012}")
+            .parse()
+            .expect("session ID")
+    }
+
+    #[test]
+    fn the_work_in_the_way_is_described_by_its_sessions() {
+        let blocker = Some("daemon has 1 active turn; refusing idle-only stop");
+        assert_eq!(obstacle(None, &[Some("web")], 0), None);
+        // Work that belongs to no session is described as the daemon does, without its refusal.
+        assert_eq!(
+            obstacle(blocker, &[], 0).as_deref(),
+            Some("daemon has 1 active turn")
+        );
+        assert_eq!(
+            obstacle(blocker, &[None], 0),
+            Some(format!("work goes on in session {}", session(0)))
+        );
+        let (first, second, third) = (session(0), session(1), session(2));
+        assert_eq!(
+            obstacle(blocker, &[Some("web"), None], 0),
+            Some(format!("work goes on in sessions {first} (web), {second}"))
+        );
+        assert_eq!(
+            obstacle(blocker, &[None, Some("api"), None], 2),
+            Some(format!(
+                "work goes on in sessions {first}, {second} (api), {third} and 2 more"
+            ))
+        );
+    }
+}

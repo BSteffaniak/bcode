@@ -250,3 +250,22 @@ fn a_working_session_is_not_cut_off_by_changed_settings_and_is_named() {
     fixture.start_session("third");
     assert_ne!(fixture.daemon(), daemon);
 }
+
+#[test]
+fn sessions_that_start_together_after_a_change_share_one_new_daemon() {
+    let fixture = Fixture::new(0);
+    let before = fixture.start_session("first");
+    fixture.await_answer(&before);
+    let outdated = fixture.daemon();
+
+    fixture.write_settings(r#", "bcode.shell""#);
+    let together = std::thread::scope(|scope| {
+        let starts =
+            ["second", "third"].map(|message| scope.spawn(|| fixture.start_session(message)));
+        starts.map(|start| start.join().unwrap())
+    });
+    for session in &together {
+        fixture.await_answer(session);
+    }
+    assert_ne!(fixture.daemon(), outdated);
+}
