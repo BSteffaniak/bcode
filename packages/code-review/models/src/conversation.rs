@@ -59,7 +59,8 @@ impl Checks {
 }
 
 impl PullActivity {
-    /// The newest time anything in the conversation happened.
+    /// The newest time of a review, or of a comment (its last edit, else when it was written), in
+    /// milliseconds since the Unix epoch; 0 when none has a time.
     #[must_use]
     pub fn latest_ms(&self) -> u64 {
         let reviews = self.reviews.iter().filter_map(|review| review.at_ms);
@@ -72,8 +73,8 @@ impl PullActivity {
         reviews.chain(comments).max().unwrap_or(0)
     }
 
-    /// Each reviewer's latest review that states a verdict (approved or changes requested),
-    /// else their latest, newest reviewer first.
+    /// Each reviewer's latest review that states a verdict (approved, changes requested, or
+    /// dismissed), else their latest, newest first. Pending reviews are left out.
     #[must_use]
     pub fn latest_reviews(&self) -> Vec<&PullReview> {
         let mut latest: Vec<&PullReview> = Vec::new();
@@ -121,7 +122,7 @@ impl PullActivity {
 pub const MAX_SNAPSHOT_THREADS: usize = 1_000;
 /// Comments of one thread a snapshot keeps at most (the first, and the latest ones).
 pub const MAX_SNAPSHOT_COMMENTS: usize = 100;
-/// Bytes of one comment body a snapshot keeps at most.
+/// Bytes of one comment body a snapshot keeps at most, not counting the `…` that marks a cut.
 pub const MAX_SNAPSHOT_BODY_BYTES: usize = 16 * 1024;
 
 /// The id agents use for a pull request thread: `<repository>#<number>:<provider thread id>`.

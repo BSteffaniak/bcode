@@ -281,7 +281,8 @@ pub enum ReviewAssistantLookup {
         /// Bcode session id.
         session_id: String,
     },
-    /// The most recently refreshed binding of a review, by its annotation scope id.
+    /// The most recently refreshed attached (not detached) binding of a review, by its
+    /// annotation scope id.
     Review {
         /// Annotation scope id of the review's workspace.
         workspace_id: String,
@@ -366,7 +367,8 @@ pub struct ReviewAssistantSettings {
 }
 
 impl ReviewAssistantSettings {
-    /// Whether the record chooses nothing (Bcode's default model and its default effort).
+    /// Whether the record names no account, model, or effort. [`Self::provider_plugin_id`] is
+    /// not considered.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.account_reference.is_none() && self.model_id.is_none() && self.effort.is_none()

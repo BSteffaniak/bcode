@@ -27,7 +27,7 @@ pub const REVIEW_PATH_INDEX_MAX_PATHS: usize = 200_000;
 pub const REVIEW_WORKTREE_MARKS_MAX_PATHS: usize = 100;
 /// Files over this size are not marked (`too_large`).
 pub const REVIEW_WORKTREE_MARKS_MAX_BYTES: u64 = 4 * 1024 * 1024;
-/// Default and maximum matches of `paths-find`.
+/// Default matches of `paths-find`.
 pub const REVIEW_PATHS_FIND_DEFAULT_LIMIT: u32 = 10;
 /// Maximum matches of `paths-find`.
 pub const REVIEW_PATHS_FIND_MAX_LIMIT: u32 = 50;
@@ -102,7 +102,8 @@ impl PathSelector {
         self.pathspec_with("")
     }
 
-    /// The git pathspec excluding the selector's files: `:(exclude,literal)path`.
+    /// The git pathspec excluding the selector's files: `:(exclude,literal)path`,
+    /// `:(exclude,literal)folder/`, `:(exclude,glob)pattern`.
     #[must_use]
     pub fn exclude_pathspec(&self) -> String {
         self.pathspec_with("exclude,")
@@ -219,7 +220,8 @@ fn unescape(text: &str) -> String {
     out
 }
 
-/// `path` with its glob characters and backslashes escaped, so it parses back as itself.
+/// `path` with its glob characters and backslashes escaped, so they are read literally. A
+/// trailing `:N` is not escaped, so such a path parses back as a line range.
 fn escape(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for character in path.chars() {

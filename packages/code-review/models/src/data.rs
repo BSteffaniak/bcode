@@ -1,6 +1,6 @@
 //! Lazy, revision-pinned review data contracts (Code Review V2 data layer).
 //!
-//! These operations are additive to `bcode-code-review/v1`. Each one is bounded: none returns
+//! These operations are additive to `code-review/v1`. Each one is bounded: none returns
 //! the whole review. A client resolves a workspace's sources to [`ResolvedSource`] values once
 //! (`sources-resolve`), lists each source's files (`index-get`), and then loads
 //! hunks per file (`file-hunks-get`) and context lines per range

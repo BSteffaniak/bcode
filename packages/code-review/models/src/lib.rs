@@ -500,11 +500,13 @@ impl ReviewFile {
 pub const ADVERSARIAL_REVIEW_CONTRACT_VERSION: u32 = 1;
 /// Maximum reviewers retained in one panel result.
 pub const MAX_ADVERSARIAL_REVIEWERS: usize = 32;
-/// Maximum findings retained in one report or consensus.
+/// Maximum findings retained in one report, or decisions in one consensus; also the maximum
+/// selected paths of one assignment or assignment request.
 pub const MAX_ADVERSARIAL_REVIEW_FINDINGS: usize = 512;
-/// Maximum UTF-8 bytes retained in one evidence/remediation field.
+/// Maximum UTF-8 bytes retained in one free-text field (finding title, evidence or remediation,
+/// decision rationale, failure message).
 pub const MAX_ADVERSARIAL_REVIEW_TEXT_BYTES: usize = 16_384;
-/// Maximum model/tool fact entries retained for one reviewer.
+/// Maximum tool identities retained for one reviewer.
 pub const MAX_ADVERSARIAL_REVIEW_FACTS: usize = 64;
 
 /// Portable validation error for adversarial review contracts.
@@ -661,6 +663,7 @@ pub struct ReviewPanelAssignmentRequest {
     pub snapshot: ReviewRepositorySnapshot,
     /// Reviewer identities in deterministic panel order.
     pub reviewer_ids: Vec<String>,
+    /// Repository-relative paths every reviewer is limited to; empty means the full snapshot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include_paths: Vec<String>,
     pub policy_id: String,
@@ -672,6 +675,7 @@ pub struct ReviewPanelAssignmentRequest {
 pub struct ReviewPanelAssignments {
     pub version: u32,
     pub round_id: String,
+    /// The snapshot's [`ReviewRepositorySnapshot::aggregate_sha256`].
     pub snapshot_sha256: String,
     pub assignments: Vec<ReviewAssignment>,
 }
@@ -682,7 +686,9 @@ impl ReviewPanelAssignmentRequest {
     /// # Errors
     ///
     /// Returns an error for unsupported versions, malformed identities/paths/snapshot, fewer than
-    /// two reviewers, excessive reviewers, or reviewer identities not in strict unique order.
+    /// two reviewers, excessive reviewers, reviewer identities not in strict unique order,
+    /// excessive or duplicate paths, or a resulting assignment identity
+    /// (`round_id:reviewer_id`) that is too long.
     pub fn materialize(&self) -> Result<ReviewPanelAssignments, AdversarialReviewValidationError> {
         if self.version != ADVERSARIAL_REVIEW_CONTRACT_VERSION {
             return Err(adversarial_review_error(
@@ -755,8 +761,8 @@ impl ReviewAssignment {
     ///
     /// # Errors
     ///
-    /// Returns an error for unsupported versions, malformed identities, duplicate paths, or an
-    /// invalid repository snapshot.
+    /// Returns an error for unsupported versions, malformed identities, excessive, duplicate or
+    /// unconfined paths, or an invalid repository snapshot.
     pub fn validate(&self) -> Result<(), AdversarialReviewValidationError> {
         if self.version != ADVERSARIAL_REVIEW_CONTRACT_VERSION {
             return Err(adversarial_review_error(
@@ -847,6 +853,7 @@ impl ReviewSourceRange {
 pub struct ReviewFinding {
     pub version: u32,
     pub finding_id: String,
+    /// [`ReviewRepositorySnapshot::aggregate_sha256`] of the snapshot the finding is about.
     pub snapshot_sha256: String,
     pub severity: ReviewFindingSeverity,
     pub disposition: ReviewFindingDisposition,
@@ -862,7 +869,8 @@ impl ReviewFinding {
     ///
     /// # Errors
     ///
-    /// Returns an error for malformed identity/snapshot/range or oversized text.
+    /// Returns an error for unsupported versions, malformed identity/snapshot/range, or blank or
+    /// oversized text.
     pub fn validate(&self) -> Result<(), AdversarialReviewValidationError> {
         if self.version != ADVERSARIAL_REVIEW_CONTRACT_VERSION {
             return Err(adversarial_review_error(
@@ -918,6 +926,7 @@ pub struct ReviewReport {
     pub version: u32,
     pub assignment_id: String,
     pub reviewer_id: String,
+    /// [`ReviewRepositorySnapshot::aggregate_sha256`] of the reviewed snapshot.
     pub snapshot_sha256: String,
     pub execution: ReviewExecutionFacts,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -929,8 +938,8 @@ impl ReviewReport {
     ///
     /// # Errors
     ///
-    /// Returns an error for unsupported versions, malformed facts, duplicate/conflicting findings,
-    /// or mixed snapshot identities.
+    /// Returns an error for unsupported versions, malformed identities, facts or findings,
+    /// excessive tools or findings, duplicate finding identities, or mixed snapshot identities.
     pub fn validate(&self) -> Result<(), AdversarialReviewValidationError> {
         if self.version != ADVERSARIAL_REVIEW_CONTRACT_VERSION {
             return Err(adversarial_review_error(
@@ -997,6 +1006,7 @@ impl ReviewReport {
 #[serde(deny_unknown_fields)]
 pub struct ReviewPanelResult {
     pub version: u32,
+    /// [`ReviewRepositorySnapshot::aggregate_sha256`] of the reviewed snapshot.
     pub snapshot_sha256: String,
     /// Reports ordered by deterministic panel member identity.
     pub reports: Vec<ReviewReport>,
@@ -1007,8 +1017,8 @@ impl ReviewPanelResult {
     ///
     /// # Errors
     ///
-    /// Returns an error for unsupported versions, malformed reports, ordering/identity conflicts,
-    /// or mixed snapshots.
+    /// Returns an error for unsupported versions, a malformed snapshot digest or reports, fewer
+    /// than two or too many reports, ordering/identity conflicts, or mixed snapshots.
     pub fn validate(&self) -> Result<(), AdversarialReviewValidationError> {
         if self.version != ADVERSARIAL_REVIEW_CONTRACT_VERSION {
             return Err(adversarial_review_error(
@@ -1094,6 +1104,7 @@ pub struct ReviewConsensusDecision {
 #[serde(deny_unknown_fields)]
 pub struct ReviewConsensus {
     pub version: u32,
+    /// [`ReviewRepositorySnapshot::aggregate_sha256`] of the reviewed snapshot.
     pub snapshot_sha256: String,
     /// Decisions ordered by submitted finding identity.
     pub decisions: Vec<ReviewConsensusDecision>,
@@ -1104,8 +1115,9 @@ impl ReviewConsensus {
     ///
     /// # Errors
     ///
-    /// Returns an error for unsupported versions, malformed/duplicate decisions, inconsistent
-    /// disposition payloads, or mixed snapshot identities.
+    /// Returns an error for unsupported versions, a malformed snapshot digest, excessive,
+    /// malformed, unordered or duplicate decisions, inconsistent disposition payloads, or mixed
+    /// snapshot identities.
     pub fn validate(&self) -> Result<(), AdversarialReviewValidationError> {
         if self.version != ADVERSARIAL_REVIEW_CONTRACT_VERSION {
             return Err(adversarial_review_error(
@@ -1180,9 +1192,10 @@ impl ReviewConsensus {
     ///
     /// # Errors
     ///
-    /// Returns an error when a panel finding is omitted, an unknown finding is introduced, a
-    /// retained payload differs, a duplicate target is absent, or required reviewer findings are
-    /// silently downgraded or invalidated.
+    /// Returns an error when the consensus or panel is invalid or their snapshots differ, a panel
+    /// finding is omitted, an unknown finding is introduced, a retained payload differs, a
+    /// duplicate target is absent or itself a duplicate, or a required reviewer finding is not
+    /// decided as required.
     pub fn validate_against_panel(
         &self,
         panel: &ReviewPanelResult,
@@ -1252,6 +1265,9 @@ impl ReviewConsensus {
 }
 
 /// Terminal result of one bounded adversarial review round.
+///
+/// Each `snapshot_sha256` is the reviewed snapshot's
+/// [`ReviewRepositorySnapshot::aggregate_sha256`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReviewRoundOutcome {
@@ -1287,7 +1303,7 @@ impl ReviewRoundOutcome {
     /// # Errors
     ///
     /// Returns an error for unsupported versions, malformed snapshots/messages, zero exhaustion
-    /// rounds, or consensus bound to another snapshot.
+    /// rounds, or a consensus that is invalid or bound to another snapshot.
     pub fn validate(&self) -> Result<(), AdversarialReviewValidationError> {
         let (version, snapshot) = match self {
             Self::Clean {

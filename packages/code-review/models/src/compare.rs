@@ -164,7 +164,8 @@ impl DeltaKind {
 }
 
 impl FileSince {
-    /// Whether the file differs from the baseline.
+    /// Whether the file is known to differ from the baseline: `false` for
+    /// [`Self::ReplayConflict`] and [`Self::Unknown`] too.
     #[must_use]
     pub const fn changed(&self) -> bool {
         matches!(

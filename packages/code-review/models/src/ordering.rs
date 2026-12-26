@@ -75,7 +75,8 @@ macro_rules! hashed_enums {
 
 hashed_enums!(BrowseUntracked, DeltaKind, ReviewLineSide);
 
-/// `PartialOrd` and `Ord` of a variant from its `key`: the case's position, then its fields.
+/// `PartialOrd`, `Ord` and `Hash` of a variant from its `key`: the case's position, then its
+/// fields.
 macro_rules! ordered_variants {
     ($($ty:ident),* $(,)?) => {$(
         impl PartialOrd for $ty {

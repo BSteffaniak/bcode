@@ -26,7 +26,7 @@ pub const MAX_GUIDE_SECTIONS: usize = 200;
 pub const MAX_GUIDE_CITATIONS: usize = 1_000;
 /// Most bytes of one version's or area's document (outline and citations) as JSON.
 pub const MAX_GUIDE_DOCUMENT_BYTES: usize = 1024 * 1024;
-/// Most bytes of one section body.
+/// Most bytes of one section body that is not HTML.
 pub const MAX_GUIDE_SECTION_BODY_BYTES: usize = 16 * 1024;
 /// Most bytes of the body of a guide's single page section (the `page` template), which holds
 /// the whole guide as one HTML page.
@@ -40,7 +40,7 @@ pub const MAX_GUIDE_SECTION_PARTS: usize = 200;
 pub const GUIDE_PAGE_SECTION_KEY: &str = "page";
 /// Most bytes of one citation excerpt.
 pub const MAX_GUIDE_EXCERPT_BYTES: usize = 2 * 1024;
-/// Most bytes of a guide, section, or finding title, and of a thread question's first line.
+/// Most bytes of a guide, section, or section part title.
 pub const MAX_GUIDE_TITLE_BYTES: usize = 1024;
 /// Most bytes of one finding's text or one claim check's claim or note.
 pub const MAX_GUIDE_FINDING_BYTES: usize = 4 * 1024;
@@ -1128,19 +1128,19 @@ pub struct GuideGrant {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GrantMode {
-    /// Write a version: everything on its own version.
+    /// Write a version: everything on it except moving or removing written sections.
     Generate,
     /// Write one fan-out area's result.
     Area {
         /// The area.
         area_id: String,
     },
-    /// Add expansions under one section.
+    /// Add expansions under one section, and discard provisional ones there.
     Expand {
         /// The section.
         section_id: String,
     },
-    /// Add expansions under one section and promote them.
+    /// Add expansions under one section, and promote or discard them.
     Ask {
         /// The section.
         section_id: String,
@@ -1156,7 +1156,8 @@ pub enum GrantMode {
     Verify,
 }
 
-/// A guide row and its revision, which every write changes.
+/// A guide row and its revision. Writes of the row change it; saving one of its versions
+/// updates [`ReviewGuide::updated_at_ms`] without changing it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuideRecord {
     /// The guide.
@@ -1355,7 +1356,7 @@ pub struct GetReviewGuideResponse {
     pub guide: Option<GuideRecord>,
 }
 
-/// Request payload to replace a guide row (title, parent, current version, archive time).
+/// Request payload to replace a guide row (scope, title, parent, current version, archive time).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateReviewGuideRequest {
     /// Absolute repository path.
@@ -1373,7 +1374,7 @@ pub struct UpdateReviewGuideResponse {
     pub revision: u64,
 }
 
-/// Request payload to delete a guide with its versions, areas, threads, and marks.
+/// Request payload to delete a guide with its versions, areas, threads, marks, and pages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteReviewGuideRequest {
     /// Absolute repository path.
@@ -1625,7 +1626,7 @@ pub struct ListGuideSectionMarksResponse {
 /// pages attached to the review (see `docs/agent-authored-guides.md`).
 pub const GUIDE_PAGES_TEMPLATE: &str = "pages";
 
-/// Largest serialized [`GuidePage`] stored, in bytes.
+/// Largest serialized rendering ([`GuidePage::page`]) stored, in bytes.
 pub const MAX_GUIDE_PAGE_RECORD_BYTES: usize = 3 * 1024 * 1024;
 
 /// A page attached to a review's pages guide: one per guide version and page.

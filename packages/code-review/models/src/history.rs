@@ -109,6 +109,7 @@ pub enum ChangeKind {
 
 impl ChangeKind {
     /// Whether the version changes what the layer does (as opposed to only where it sits).
+    /// [`Self::Unavailable`] does not count.
     #[must_use]
     pub const fn changes_content(self) -> bool {
         matches!(
