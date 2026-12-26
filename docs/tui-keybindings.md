@@ -309,7 +309,8 @@ Typing `/` in the composer exposes slash-command completion. Common commands inc
 
 Available plugin commands depend on the active plugin selection. `/fork` and `/clone` are supplied
 by the bundled, disableable session-derivation plugin rather than by the TUI host. `/fork` opens a
-bounded prompt selector; `/clone` derives the current stable session snapshot.
+bounded prompt selector on the newest prompt, which scrolls with the selection and the mouse wheel;
+`/fork name=<name>` keeps the name for the chosen prompt. `/clone` derives the current stable session snapshot.
 
 ## Quick startup onboarding
 

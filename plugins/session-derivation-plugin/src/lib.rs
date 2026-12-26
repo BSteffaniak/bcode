@@ -5,6 +5,7 @@
 //! Plugin-owned fork and clone product workflows over generic session derivation.
 
 pub mod categorization;
+mod fork_select;
 
 use bcode_command::contract::v1::Commands;
 use bcode_command::{
@@ -23,11 +24,6 @@ use bcode_plugin_sdk::{
 use bcode_session_models::{SESSION_DERIVATION_CONTRACT_VERSION, SessionDerivationOperationId};
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
-use bmux_tui::event::Event;
-use bmux_tui::geometry::Rect;
-use bmux_tui::paint::{LocalRect, PaintCx};
-use bmux_tui::style::{Modifier, Style};
-use bmux_tui::text::{Line, Span};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -36,6 +32,10 @@ const PLUGIN_ID: &str = "bcode.session-derivation";
 const FORK_COMMAND_ID: &str = "session-derivation.fork";
 const CLONE_COMMAND_ID: &str = "session-derivation.clone";
 const COPY_SESSION_ID_COMMAND_ID: &str = "session-derivation.copy-session-id";
+/// Newest prompts one selection offers.
+const MAX_LISTED_PROMPTS: u32 = 50;
+/// Snapshots one read may take while the source session keeps changing.
+const SNAPSHOT_ATTEMPTS: u32 = 5;
 
 /// Fork, clone and copy-id commands, and session categorization.
 #[derive(Default)]
@@ -204,22 +204,20 @@ fn invoke_command(
     if request.command_id == COPY_SESSION_ID_COMMAND_ID {
         return Ok(copy_session_id_response(session_id));
     }
-    let snapshot = match call_derivation_service::<client::SnapshotEndpoint>(
-        context,
-        &request.command_id,
-        &client::SnapshotRequest {
-            request: derivation::SnapshotRequest {
-                session_id: session_id.into(),
-            },
-        },
-    ) {
-        Ok(snapshot) => snapshot,
-        Err(error) => return Err(author::Error::service("snapshot_failed", error)),
-    };
     let args = parse_arguments(request.args.get("arguments").map_or("", String::as_str));
-    let (operation_kind, cutoff_sequence, selected_source_sequence, default_prefix) =
+    let (operation_kind, source_policy, snapshot, cutoff_sequence, selected) =
         match request.command_id.as_str() {
-            CLONE_COMMAND_ID => ("clone", snapshot.latest_sequence, None, "clone"),
+            CLONE_COMMAND_ID => {
+                let snapshot = source_snapshot(context, &request.command_id, session_id)?;
+                let latest = snapshot.latest_sequence;
+                (
+                    "clone",
+                    derivation::SourcePolicy::ExactGeneration,
+                    snapshot,
+                    latest,
+                    None,
+                )
+            }
             FORK_COMMAND_ID => {
                 let Some(sequence) = args
                     .get("sequence")
@@ -229,10 +227,20 @@ fn invoke_command(
                         context,
                         &request.command_id,
                         session_id,
-                        snapshot.generation,
+                        args.get("name").map(String::as_str),
                     );
                 };
-                ("fork", sequence.saturating_sub(1), Some(sequence), "fork")
+                let (snapshot, prompt) =
+                    selected_prompt(context, &request.command_id, session_id, sequence)?;
+                // The copied prefix never changes, so a turn that keeps running in the source
+                // does not get in the way.
+                (
+                    "fork",
+                    derivation::SourcePolicy::StablePrefix,
+                    snapshot,
+                    prompt.cutoff_sequence,
+                    Some((sequence, prompt.text)),
+                )
             }
             _ => {
                 return Err(author::Error::service(
@@ -245,35 +253,19 @@ fn invoke_command(
         snapshot
             .title
             .as_ref()
-            .map(|title| format!("[{default_prefix}] {title}"))
+            .map(|title| format!("[{operation_kind}] {title}"))
     });
-    let authoritative_draft = match selected_source_sequence {
-        Some(sequence) => match call_derivation_service::<client::PromptEndpoint>(
-            context,
-            &request.command_id,
-            &client::PromptRequest {
-                request: derivation::PromptRequest {
-                    session_id: session_id.into(),
-                    generation: snapshot.generation,
-                    sequence,
-                },
-            },
-        ) {
-            Ok(text) => Some(text),
-            Err(error) => return Err(author::Error::service("prompt_failed", error)),
-        },
-        None => None,
-    };
+    let (selected_source_sequence, draft) = selected.unzip();
     let derive = derivation::DeriveRequest {
         version: SESSION_DERIVATION_CONTRACT_VERSION,
         operation_id: SessionDerivationOperationId::new().0.into(),
         idempotency_key: format!("{}-{}", operation_kind, SessionDerivationOperationId::new()),
         source: snapshot,
-        source_policy: derivation::SourcePolicy::ExactGeneration,
+        source_policy,
         cutoff_sequence,
         destination_working_directory: None,
         destination_name,
-        initial_draft: authoritative_draft,
+        initial_draft: draft,
         lineage: derivation::Lineage {
             producer: PLUGIN_ID.to_owned(),
             operation_kind: format!("{PLUGIN_ID}/{operation_kind}"),
@@ -311,34 +303,114 @@ fn invoke_command(
     })
 }
 
+/// Capture the source session as it is now.
+fn source_snapshot(
+    context: &NativeServiceContext,
+    invocation_id: &str,
+    session_id: bcode_session_models::SessionId,
+) -> author::Result<derivation::SourceSnapshot> {
+    call_derivation_service::<client::SnapshotEndpoint>(
+        context,
+        invocation_id,
+        &client::SnapshotRequest {
+            request: derivation::SnapshotRequest {
+                session_id: session_id.into(),
+            },
+        },
+    )
+    .map_err(|error| author::Error::service("snapshot_failed", error))
+}
+
+/// Read from a snapshot, capturing a new one when the source moved on in between, as it does
+/// while a turn runs.
+fn read_pinned<T>(
+    context: &NativeServiceContext,
+    invocation_id: &str,
+    session_id: bcode_session_models::SessionId,
+    failure: &'static str,
+    read: impl Fn(&derivation::SourceSnapshot) -> Result<T, String>,
+) -> author::Result<(derivation::SourceSnapshot, T)> {
+    let mut attempt = 1;
+    loop {
+        let snapshot = source_snapshot(context, invocation_id, session_id)?;
+        match read(&snapshot) {
+            Ok(value) => return Ok((snapshot, value)),
+            Err(error) => {
+                let moved = attempt < SNAPSHOT_ATTEMPTS
+                    && source_snapshot(context, invocation_id, session_id)?.generation
+                        != snapshot.generation;
+                if !moved {
+                    return Err(author::Error::service(failure, error));
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// The complete selected prompt and the cutoff right before it.
+fn selected_prompt(
+    context: &NativeServiceContext,
+    invocation_id: &str,
+    session_id: bcode_session_models::SessionId,
+    sequence: u64,
+) -> author::Result<(derivation::SourceSnapshot, derivation::PromptPosition)> {
+    read_pinned(
+        context,
+        invocation_id,
+        session_id,
+        "prompt_failed",
+        |snapshot| {
+            call_derivation_service::<client::PromptPositionEndpoint>(
+                context,
+                invocation_id,
+                &client::PromptPositionRequest {
+                    request: derivation::PromptRequest {
+                        session_id: session_id.into(),
+                        generation: snapshot.generation,
+                        sequence,
+                    },
+                },
+            )
+        },
+    )
+}
+
 fn prompt_selection_fallback(
     context: &NativeServiceContext,
     invocation_id: &str,
     session_id: bcode_session_models::SessionId,
-    generation: u64,
+    name: Option<&str>,
 ) -> author::Result<InvokeCommandResponse> {
-    let page = match call_derivation_service::<client::PromptsEndpoint>(
+    let (_, page) = read_pinned(
         context,
         invocation_id,
-        &client::PromptsRequest {
-            request: derivation::PromptsRequest {
-                session_id: session_id.into(),
-                generation,
-                before_sequence: None,
-                limit: 50,
-            },
+        session_id,
+        "prompts_failed",
+        |snapshot| {
+            call_derivation_service::<client::PromptsEndpoint>(
+                context,
+                invocation_id,
+                &client::PromptsRequest {
+                    request: derivation::PromptsRequest {
+                        session_id: session_id.into(),
+                        generation: snapshot.generation,
+                        before_sequence: None,
+                        limit: MAX_LISTED_PROMPTS,
+                    },
+                },
+            )
         },
-    ) {
-        Ok(page) => page,
-        Err(error) => return Err(author::Error::service("prompts_failed", error)),
-    };
+    )?;
     if page.candidates.is_empty() {
         return Err(author::Error::service(
             "no_prompts",
             "no user prompts are available to fork",
         ));
     }
-    let mut text = String::from("Select a prompt sequence and run `/fork sequence=<n>`:\n\n");
+    let name_argument = name.map_or_else(String::new, |name| format!(" name={name}"));
+    let mut text =
+        format!("Select a prompt sequence and run `/fork sequence=<n>{name_argument}`:\n\n");
     for candidate in &page.candidates {
         let preview = candidate.preview.replace('\n', " ");
         let _ = writeln!(text, "* `{}` — {}", candidate.sequence, preview);
@@ -359,8 +431,9 @@ fn prompt_selection_fallback(
                 instance_id: format!("fork-select-{session_id}"),
                 options: serde_json::json!({
                     "session_id": session_id,
-                    "generation": generation,
+                    "generation": page.generation,
                     "candidates": page.candidates,
+                    "name": name,
                 }),
             },
         ],
@@ -422,225 +495,31 @@ fn copy_session_id_response(session_id: bcode_session_models::SessionId) -> Invo
     }
 }
 
+/// Read `sequence=<n>` and `name=<text>`; a name runs until the next argument.
 fn parse_arguments(arguments: &str) -> BTreeMap<String, String> {
-    arguments
-        .split_whitespace()
-        .filter_map(|part| part.split_once('='))
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        .collect()
+    let mut parsed = BTreeMap::<String, String>::new();
+    let mut current = None;
+    for part in arguments.split_whitespace() {
+        if let Some((key @ ("name" | "sequence"), value)) = part.split_once('=') {
+            parsed.insert(key.to_owned(), value.to_owned());
+            current = Some(key);
+        } else if current == Some("name")
+            && let Some(name) = parsed.get_mut("name")
+        {
+            name.push(' ');
+            name.push_str(part);
+        }
+    }
+    parsed.retain(|_, value| {
+        *value = value.trim().to_owned();
+        !value.is_empty()
+    });
+    parsed
 }
 
 #[must_use]
 pub fn session_derivation_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
-    let mut registry = bcode_plugin_sdk::tui::PluginTuiRegistry::default();
-    for (action, keys) in [
-        ("close", vec!["esc", "q"]),
-        ("previous", vec!["up"]),
-        ("next", vec!["down"]),
-        ("select", vec!["enter"]),
-    ] {
-        registry.register_keymap_action(bcode_plugin_sdk::tui::keymap::KeymapAction {
-            id: format!("session-derivation.{action}"),
-            scope: "session-derivation".into(),
-            description: action.into(),
-            defaults: keys.into_iter().map(str::to_owned).collect(),
-        });
-    }
-    registry.register_factory(Box::new(ForkSelectSurfaceFactory));
-    registry
-}
-
-struct ForkSelectSurfaceFactory;
-
-impl bcode_plugin_sdk::tui::PluginTuiSurfaceFactory for ForkSelectSurfaceFactory {
-    fn surface_kind(&self) -> &'static str {
-        "session-derivation.fork-select"
-    }
-
-    fn open(
-        &self,
-        request: bcode_plugin_sdk::tui::PluginTuiSurfaceOpenRequest,
-    ) -> bcode_plugin_sdk::tui::PluginTuiSurfaceFuture {
-        Box::pin(async move {
-            let candidates = serde_json::from_value::<Vec<derivation::PromptCandidate>>(
-                request
-                    .options
-                    .get("candidates")
-                    .cloned()
-                    .unwrap_or_default(),
-            )?;
-            Ok(Box::new(ForkSelectSurface {
-                candidates,
-                hint: String::new(),
-                selected: 0,
-            })
-                as bcode_plugin_sdk::tui::BoxedPluginTuiSurface)
-        })
-    }
-}
-
-struct ForkSelectSurface {
-    hint: String,
-    candidates: Vec<derivation::PromptCandidate>,
-    selected: usize,
-}
-
-impl ForkSelectSurface {
-    fn selected_outcome(&self) -> Option<serde_json::Value> {
-        let candidate = self.candidates.get(self.selected)?;
-        let outcome = bcode_plugin_sdk::tui::PluginTuiSurfaceOutcome {
-            status: Some("creating fork…".to_owned()),
-            append_text: None,
-            invoke_command: Some(CommandAction::Plugin {
-                plugin_id: PLUGIN_ID.to_owned(),
-                command_id: FORK_COMMAND_ID.to_owned(),
-            }),
-            command_args: BTreeMap::from([("sequence".to_owned(), candidate.sequence.to_string())]),
-            set_session_working_directory: None,
-        };
-        serde_json::to_value(outcome).ok()
-    }
-    fn render_with_presentation(
-        &self,
-        area: Rect,
-        frame: &mut PaintCx<'_, '_>,
-        theme: Option<&bcode_plugin_sdk::tui::PluginTuiTheme>,
-    ) {
-        let canvas = theme.map_or_else(Style::new, |theme| theme.canvas);
-        let text = theme.map_or_else(Style::new, |theme| theme.text);
-        let focused = theme.map_or_else(
-            || Style::new().add_modifier(Modifier::BOLD),
-            |theme| theme.focused.add_modifier(Modifier::BOLD),
-        );
-        let selected = theme.map_or_else(
-            || Style::new().add_modifier(Modifier::REVERSED),
-            |theme| theme.selection,
-        );
-        frame.fill(LocalRect::terminal(area), " ", canvas);
-        frame.write_line(
-            LocalRect::terminal(Rect::new(area.x, area.y, area.width, 1)),
-            &Line::from_spans(vec![Span::styled(
-                "Select the prompt to edit in the fork",
-                focused,
-            )]),
-        );
-        frame.write_line(
-            LocalRect::terminal(Rect::new(area.x, area.y.saturating_add(1), area.width, 1)),
-            &Line::from(self.hint.clone()),
-        );
-        for (index, candidate) in self
-            .candidates
-            .iter()
-            .take(usize::from(area.height.saturating_sub(2)))
-            .enumerate()
-        {
-            let style = if index == self.selected {
-                selected
-            } else {
-                text
-            };
-            frame.write_line(
-                LocalRect::terminal(Rect::new(
-                    area.x,
-                    area.y
-                        .saturating_add(u16::try_from(index + 2).unwrap_or(u16::MAX)),
-                    area.width,
-                    1,
-                )),
-                &Line::from_spans(vec![Span::styled(
-                    format!(
-                        "{}  {}",
-                        candidate.sequence,
-                        candidate.preview.replace('\n', " ")
-                    ),
-                    style,
-                )]),
-            );
-        }
-    }
-}
-
-impl bcode_plugin_sdk::tui::PluginTuiSurface for ForkSelectSurface {
-    fn id(&self) -> &'static str {
-        "session-derivation.fork-select"
-    }
-
-    fn title(&self) -> &'static str {
-        "Fork Session"
-    }
-
-    fn render(&mut self, area: Rect, frame: &mut PaintCx<'_, '_>) {
-        self.render_with_presentation(area, frame, None);
-    }
-
-    fn render_with_theme(
-        &mut self,
-        area: Rect,
-        frame: &mut PaintCx<'_, '_>,
-        theme: Option<&bcode_plugin_sdk::tui::PluginTuiTheme>,
-    ) {
-        self.render_with_presentation(area, frame, theme);
-    }
-
-    fn render_with_host(
-        &mut self,
-        area: Rect,
-        frame: &mut PaintCx<'_, '_>,
-        theme: Option<&bcode_plugin_sdk::tui::PluginTuiTheme>,
-        host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
-    ) {
-        self.hint = ["previous", "next", "select", "close"]
-            .map(|action| {
-                let keys = host
-                    .keymap_keys(
-                        "session-derivation",
-                        &format!("session-derivation.{action}"),
-                    )
-                    .join("/");
-                if keys.is_empty() {
-                    format!("{action} (unbound)")
-                } else {
-                    format!("{keys}: {action}")
-                }
-            })
-            .join("  ");
-        self.render_with_presentation(area, frame, theme);
-    }
-
-    fn handle_event(
-        &mut self,
-        event: &Event,
-        host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
-    ) -> bcode_plugin_sdk::tui::PluginTuiAction {
-        let Event::Key(key) = event else {
-            return bcode_plugin_sdk::tui::PluginTuiAction::None;
-        };
-        match host.keymap_action("session-derivation", *key).as_deref() {
-            Some("session-derivation.close") => {
-                bcode_plugin_sdk::tui::PluginTuiAction::Close { outcome: None }
-            }
-            Some("session-derivation.previous") => {
-                self.selected = self.selected.saturating_sub(1);
-                bcode_plugin_sdk::tui::PluginTuiAction::Redraw
-            }
-            Some("session-derivation.next") => {
-                self.selected = self
-                    .selected
-                    .saturating_add(1)
-                    .min(self.candidates.len().saturating_sub(1));
-                bcode_plugin_sdk::tui::PluginTuiAction::Redraw
-            }
-            Some("session-derivation.select") => {
-                if self.candidates.get(self.selected).is_none() {
-                    return bcode_plugin_sdk::tui::PluginTuiAction::None;
-                }
-                bcode_plugin_sdk::tui::PluginTuiAction::Close {
-                    outcome: self.selected_outcome(),
-                }
-            }
-            _ => bcode_plugin_sdk::tui::PluginTuiAction::None,
-        }
-    }
+    fork_select::registry()
 }
 
 /// Component capabilities retained by the same shared plugin instance.
@@ -766,41 +645,6 @@ mod tests {
     }
 
     #[test]
-    fn fork_surface_selection_returns_plugin_command_continuation() {
-        let mut surface = ForkSelectSurface {
-            hint: String::new(),
-            candidates: vec![
-                derivation::PromptCandidate {
-                    sequence: 4,
-                    timestamp_ms: 1,
-                    preview: "first".to_owned(),
-                    truncated: false,
-                },
-                derivation::PromptCandidate {
-                    sequence: 9,
-                    timestamp_ms: 2,
-                    preview: "second".to_owned(),
-                    truncated: false,
-                },
-            ],
-            selected: 0,
-        };
-        surface.selected = 1;
-        let outcome: bcode_plugin_sdk::tui::PluginTuiSurfaceOutcome =
-            serde_json::from_value(surface.selected_outcome().expect("outcome"))
-                .expect("typed outcome");
-        assert_eq!(
-            outcome.command_args.get("sequence").map(String::as_str),
-            Some("9")
-        );
-        assert!(matches!(
-            outcome.invoke_command,
-            Some(CommandAction::Plugin { ref plugin_id, ref command_id })
-                if plugin_id == PLUGIN_ID && command_id == FORK_COMMAND_ID
-        ));
-    }
-
-    #[test]
     fn renderer_neutral_argument_parser_preserves_sequence_and_name() {
         assert_eq!(
             parse_arguments("sequence=42 name=branch"),
@@ -809,6 +653,18 @@ mod tests {
                 ("sequence".to_owned(), "42".to_owned()),
             ])
         );
+    }
+
+    #[test]
+    fn a_name_keeps_its_words_and_survives_the_selector_round_trip() {
+        let parsed = parse_arguments("name=try a=b again sequence=42");
+        assert_eq!(
+            parsed.get("name").map(String::as_str),
+            Some("try a=b again")
+        );
+        assert_eq!(parsed.get("sequence").map(String::as_str), Some("42"));
+        assert_eq!(parse_arguments("name= spaced")["name"], "spaced");
+        assert!(parse_arguments("name=").is_empty());
     }
 
     #[test]

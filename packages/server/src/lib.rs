@@ -78,6 +78,8 @@ mod model_request_target;
 mod native_delegation_tests;
 mod page_resources;
 mod permission_mode;
+#[cfg(all(test, unix))]
+mod session_fork_tests;
 #[cfg(test)]
 mod session_notifications_tests;
 #[cfg(test)]

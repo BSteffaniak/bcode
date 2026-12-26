@@ -1192,7 +1192,7 @@ async fn authorize_workspace(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use bcode_plugin_sdk::workspace_access::read_grant;
 
     /// A workspace-access request frame carrying `request`.
@@ -3006,7 +3006,8 @@ library = "libtest_wait_second.dylib"
         .await
     }
 
-    fn serve_fixture(
+    /// Serve `state` on a socket below `root` until the returned sender is used.
+    pub fn serve_fixture(
         state: std::sync::Arc<ServerState>,
         root: &Path,
     ) -> (

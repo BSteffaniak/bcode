@@ -202,7 +202,7 @@ fn recovery_fixture(
     recovery_fixture_with(directory, &[])
 }
 
-fn recovery_fixture_with(
+pub fn recovery_fixture_with(
     directory: &Path,
     settings: &[(&str, &str)],
 ) -> (
@@ -267,7 +267,7 @@ fn recovery_fixture_with(
     (config, runtime, descriptor)
 }
 
-async fn wait_for_terminals(
+pub async fn wait_for_terminals(
     state: &ServerState,
     session_id: SessionId,
     count: usize,
@@ -508,7 +508,7 @@ async fn persistent_restart_dispatches_two_original_recipes_once_in_fifo_order_i
     state.request_shutdown();
 }
 
-fn run_runtime_test(future: impl std::future::Future<Output = ()> + Send + 'static) {
+pub fn run_runtime_test(future: impl std::future::Future<Output = ()> + Send + 'static) {
     std::thread::Builder::new()
         .name("queued-recovery-lifecycle".into())
         .stack_size(16 * 1024 * 1024)

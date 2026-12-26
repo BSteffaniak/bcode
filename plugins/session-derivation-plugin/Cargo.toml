@@ -23,6 +23,7 @@ bcode_tool                   = { workspace = true }
 bmux_keyboard                = { workspace = true }
 bmux_plugin_sdk              = { workspace = true }
 bmux_tui                     = { workspace = true }
+bmux_tui_components          = { workspace = true, features = ["uniform-list"] }
 serde                        = { workspace = true }
 serde_json                   = { workspace = true }
 

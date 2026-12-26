@@ -218,9 +218,14 @@ post-success navigation. The host exposes only versioned generic command context
 effects.
 
 Fork prompt discovery is generation-pinned and bounded. Renderer-neutral Markdown presentation is
-always returned as a fallback; the native TUI adapter adds direct selection. After selection, the
-plugin separately retrieves the complete canonical user message so truncated preview text never
-becomes authoritative draft state. Disabling the plugin removes these commands without
+always returned as a fallback; the native TUI adapter adds direct selection. A `name` given with
+`/fork` runs to the next argument, may contain spaces, and stays with the selection. After selection,
+the plugin separately retrieves the complete canonical prompt so truncated preview text never
+becomes authoritative draft state. `prompt-position` returns that text together with the cutoff right
+before the prompt: a submission counts where it was delivered, so a queued prompt follows the answer
+it waited for, and one that was never delivered counts where it was accepted. Every prompt that
+`prompts` lists has a position. A fork needs only an unchanged prefix, so it also works while a turn
+runs in the source. Disabling the plugin removes these commands without
 affecting session storage or normal session use.
 
 ## Atlas contributions
