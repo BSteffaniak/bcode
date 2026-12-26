@@ -43,7 +43,7 @@ pub const PAGE_ARTIFACT_SCHEMA: &str = "bcode.page";
 pub const PAGE_ARTIFACT_SCHEMA_VERSION: u32 = 1;
 /// Fenced code block info string (first word) of an inline page in a message.
 pub const PAGE_FENCE_INFO: &str = "page";
-/// Prefix of the identity of an inline page whose fence names no `id`.
+/// Prefix of the identity of an inline page whose fence names no valid `id`.
 pub const INLINE_PAGE_ID_PREFIX: &str = "inline-";
 /// Longest page identity, in bytes.
 pub const MAX_PAGE_ID_BYTES: usize = 64;
@@ -57,7 +57,7 @@ pub const PAGE_PLUGIN_ID: &str = "bcode.page";
 #[serde(try_from = "String", into = "String")]
 pub struct PageId(String);
 
-/// Why a string is not a [`PageId`].
+/// Why a string is not a [`PageId`]; holds the rejected string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidPageId(pub String);
 
@@ -122,6 +122,8 @@ impl From<PageId> for String {
 }
 
 /// Version of a page, starting at 1.
+///
+/// The [`Default`] value is 0, which the page store never assigns.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
 )]
@@ -132,7 +134,7 @@ impl PageVersion {
     /// The first version.
     pub const FIRST: Self = Self(1);
 
-    /// The version after this one.
+    /// The version after this one, saturating at [`u32::MAX`].
     #[must_use]
     pub const fn next(self) -> Self {
         Self(self.0.saturating_add(1))
@@ -346,8 +348,9 @@ pub struct PageRef {
     pub policy: PagePolicy,
     /// Renderer-neutral fallback text.
     pub fallback_text: String,
-    /// Self-contained sanitized HTML (assets inlined), absent when it exceeded the inline
-    /// bound; renderers then show [`Self::fallback_text`] and offer the browser view.
+    /// Sanitized HTML with its assets inlined, except those in [`Self::libraries`]; absent
+    /// when it exceeded the inline bound; renderers then show [`Self::fallback_text`] and
+    /// offer the browser view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html: Option<String>,
     /// SHA-256 (hex) of the sanitized source HTML: a stable content identity.
@@ -387,6 +390,9 @@ pub struct PageLibrary {
 
 impl PageRef {
     /// Stable renderer identity of this rendering (page and content).
+    ///
+    /// Content means [`Self::html_digest`] (its first 16 characters): asset bytes that change
+    /// under an unchanged path do not change the key.
     #[must_use]
     pub fn render_key(&self) -> String {
         let digest = self.html_digest.get(..16).unwrap_or(&self.html_digest);
