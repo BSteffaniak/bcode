@@ -752,7 +752,7 @@ fn stored_version(
         .expect("version")
 }
 
-/// The refusal code of a call that failed.
+/// The output of a call that failed, which contains the refusal code.
 fn refusal(harness: &Harness, tool: &str, arguments: &Value, session: &str) -> String {
     let response = harness.call(tool, arguments, session);
     assert!(response.is_error, "{tool} {arguments}: {}", response.output);

@@ -39,9 +39,10 @@ pub struct CodeReviewPlugin {
     data: bcode_code_review::ReviewData,
 }
 
-/// Calls run side by side: the repository read state synchronizes itself, and stored state is
-/// opened per call and written with compare-and-swap, so one session's slow read never waits
-/// on another's (a fan-out's children each read the review at once).
+/// Calls run side by side (a fan-out's children each read the review at once).
+///
+/// The repository read state synchronizes itself, and stored state is opened per call. Calls of
+/// all sessions still take turns at blob reads and at the state database.
 impl Plugin for CodeReviewPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn bcode_tool::contract::v2::Tool>()
