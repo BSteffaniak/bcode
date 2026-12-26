@@ -2,7 +2,9 @@
 
 use crate::{Error, Result, merge_live_snapshots, stamp_missing_pricing_revisions};
 use bcode_model_catalog_models::{
-    CatalogDocument, LiveCatalogSnapshot, LiveModelMetadata, ModelCatalogEntry, ProviderCatalog,
+    CatalogCapabilities, CatalogDocument, CatalogReasoning, CatalogSourceMetadata,
+    LiveCatalogSnapshot, LiveModelMetadata, ModelCatalogEntry, ModelDeployment, ProviderCatalog,
+    ProviderErrorHandlingMetadata,
 };
 use reqwest::{StatusCode, header};
 use std::fs;
@@ -557,30 +559,47 @@ pub fn overlay_remote_live(local: &mut CatalogDocument, snapshots: &[LiveCatalog
     }
 }
 
+/// Replace `local` when the remote catalog sets a value; an absent value keeps the local one.
+fn overlay_option<T: Clone>(local: &mut Option<T>, remote: Option<&T>) {
+    if let Some(remote) = remote {
+        *local = Some(remote.clone());
+    }
+}
+
+// The overlays below name every field of the remote record. A new field therefore does not compile
+// until this module decides whether a downloaded catalog may change it.
 fn overlay_provider(local: &mut ProviderCatalog, remote: &ProviderCatalog) {
-    if remote.website_url.is_some() {
-        local.website_url.clone_from(&remote.website_url);
-    }
-    if remote.default_model_id.is_some() {
-        local.default_model_id.clone_from(&remote.default_model_id);
-    }
-    if remote.default_codex_model_id.is_some() {
-        local
-            .default_codex_model_id
-            .clone_from(&remote.default_codex_model_id);
-    }
+    let ProviderCatalog {
+        // Identity and integration of the provider belong to the installed Bcode.
+        provider_id: _,
+        kind: _,
+        display_name,
+        website_url,
+        default_model_id,
+        default_codex_model_id,
+        fallback_model_ids,
+        defaults,
+        error_handling,
+        models,
+    } = remote;
+    local.display_name.clone_from(display_name);
+    overlay_option(&mut local.website_url, website_url.as_ref());
+    overlay_option(&mut local.default_model_id, default_model_id.as_ref());
+    overlay_option(
+        &mut local.default_codex_model_id,
+        default_codex_model_id.as_ref(),
+    );
     // Remote inventory supplements the embedded offline baseline; a partial refresh must not
     // remove known fallback choices or change their stable ordering.
-    for model_id in &remote.fallback_model_ids {
+    for model_id in fallback_model_ids {
         if !local.fallback_model_ids.contains(model_id) {
             local.fallback_model_ids.push(model_id.clone());
         }
     }
-    if remote.defaults.is_some() {
-        local.defaults.clone_from(&remote.defaults);
-    }
+    overlay_option(&mut local.defaults, defaults.as_ref());
+    overlay_error_handling(&mut local.error_handling, error_handling);
 
-    for (model_id, remote_entry) in &remote.models {
+    for (model_id, remote_entry) in models {
         let matching_key = matching_local_model_key(local, model_id);
         if let Some(matching_key) = matching_key {
             let local_entry = local
@@ -599,6 +618,30 @@ fn overlay_provider(local: &mut ProviderCatalog, remote: &ProviderCatalog) {
             let mut entry = remote_entry.clone();
             mark_remote_only(&mut entry);
             local.models.insert(model_id.clone(), entry);
+        }
+    }
+}
+
+/// Overlay error patterns by ID.
+///
+/// A remote pattern replaces the local one with its ID, which can also turn it off through
+/// `enabled_by_default`. Local patterns that the remote catalog does not name stay.
+fn overlay_error_handling(
+    local: &mut ProviderErrorHandlingMetadata,
+    remote: &ProviderErrorHandlingMetadata,
+) {
+    let ProviderErrorHandlingMetadata {
+        recoverable_error_patterns,
+    } = remote;
+    for pattern in recoverable_error_patterns {
+        if let Some(existing) = local
+            .recoverable_error_patterns
+            .iter_mut()
+            .find(|existing| existing.id == pattern.id)
+        {
+            existing.clone_from(pattern);
+        } else {
+            local.recoverable_error_patterns.push(pattern.clone());
         }
     }
 }
@@ -639,101 +682,123 @@ fn alias_match_specificity(alias: &str, model_id: &str) -> Option<usize> {
 }
 
 fn overlay_entry(local: &mut ModelCatalogEntry, remote: &ModelCatalogEntry) {
-    let local_aliases = local.aliases.clone();
-    local.display_name.clone_from(&remote.display_name);
-    local.aliases.clone_from(&remote.aliases);
-    local.aliases.extend(local_aliases);
-    local.status = remote.status;
-    // Inventory is not evidence of support. Keep local decisions and target membership.
-    local.context_window = remote.context_window.or(local.context_window);
-    local.max_output_tokens = remote.max_output_tokens.or(local.max_output_tokens);
-    if remote.family.is_some() {
-        local.family.clone_from(&remote.family);
-    }
-    if remote.provider_model_kind.is_some() {
-        local
-            .provider_model_kind
-            .clone_from(&remote.provider_model_kind);
-    }
-    if remote.replaced_by.is_some() {
-        local.replaced_by.clone_from(&remote.replaced_by);
-    }
-    if remote.notes.is_some() {
-        local.notes.clone_from(&remote.notes);
-    }
-    if remote.documentation_url.is_some() {
-        local
-            .documentation_url
-            .clone_from(&remote.documentation_url);
-    }
-    if remote.pricing.is_some() {
-        local.pricing.clone_from(&remote.pricing);
-    }
-    local.capabilities = crate::merge_capabilities(&local.capabilities, &remote.capabilities);
-    if let Some(remote_reasoning) = &remote.reasoning {
-        local.reasoning = Some(merge_reasoning(local.reasoning.as_ref(), remote_reasoning));
-    }
-    for deployment in &remote.deployments {
+    let ModelCatalogEntry {
+        // Inventory is not evidence of support. Keep local decisions and target membership.
+        model_id: _,
+        bcode_support: _,
+        supported_by: _,
+        unsupported_by: _,
+        display_name,
+        aliases,
+        status,
+        context_window,
+        max_output_tokens,
+        max_image_input_base64_bytes,
+        family,
+        provider_model_kind,
+        replaced_by,
+        notes,
+        documentation_url,
+        pricing,
+        capabilities,
+        reasoning,
+        api_surface,
+        thinking_mode,
+        deployments,
+        live,
+        source,
+    } = remote;
+    local.display_name.clone_from(display_name);
+    local.aliases.extend(aliases.iter().cloned());
+    local.status = *status;
+    overlay_option(&mut local.context_window, context_window.as_ref());
+    overlay_option(&mut local.max_output_tokens, max_output_tokens.as_ref());
+    overlay_option(
+        &mut local.max_image_input_base64_bytes,
+        max_image_input_base64_bytes.as_ref(),
+    );
+    overlay_option(&mut local.family, family.as_ref());
+    overlay_option(&mut local.provider_model_kind, provider_model_kind.as_ref());
+    overlay_option(&mut local.replaced_by, replaced_by.as_ref());
+    overlay_option(&mut local.notes, notes.as_ref());
+    overlay_option(&mut local.documentation_url, documentation_url.as_ref());
+    overlay_option(&mut local.pricing, pricing.as_ref());
+    overlay_capabilities(&mut local.capabilities, capabilities);
+    overlay_reasoning(&mut local.reasoning, reasoning.as_ref());
+    overlay_option(&mut local.api_surface, api_surface.as_ref());
+    overlay_option(&mut local.thinking_mode, thinking_mode.as_ref());
+    for deployment in deployments {
         if let Some(existing) = local
             .deployments
             .iter_mut()
             .find(|existing| existing.target == deployment.target)
         {
-            if deployment.context_window.is_some() {
-                existing.context_window = deployment.context_window;
-            }
-            if deployment.max_output_tokens.is_some() {
-                existing.max_output_tokens = deployment.max_output_tokens;
-            }
-            if deployment.capabilities != bcode_model_catalog_models::CatalogCapabilities::default()
-            {
-                existing.capabilities =
-                    crate::merge_capabilities(&existing.capabilities, &deployment.capabilities);
-            }
-            if let Some(remote_reasoning) = &deployment.reasoning {
-                existing.reasoning = Some(merge_reasoning(
-                    existing.reasoning.as_ref(),
-                    remote_reasoning,
-                ));
-            }
-            if deployment.pricing.is_some() {
-                existing.pricing.clone_from(&deployment.pricing);
-            }
+            overlay_deployment(existing, deployment);
         }
     }
-    local.live = Some(remote_live_metadata(
-        remote.live.clone().unwrap_or_default(),
-    ));
+    local.live = Some(remote_live_metadata(live.clone().unwrap_or_default()));
+    let CatalogSourceMetadata {
+        pricing,
+        metadata,
+        last_verified_at,
+    } = source;
+    overlay_option(&mut local.source.pricing, pricing.as_ref());
+    overlay_option(&mut local.source.metadata, metadata.as_ref());
+    overlay_option(
+        &mut local.source.last_verified_at,
+        last_verified_at.as_ref(),
+    );
+}
+
+fn overlay_deployment(local: &mut ModelDeployment, remote: &ModelDeployment) {
+    let ModelDeployment {
+        target: _,
+        context_window,
+        max_output_tokens,
+        capabilities,
+        reasoning,
+        pricing,
+    } = remote;
+    overlay_option(&mut local.context_window, context_window.as_ref());
+    overlay_option(&mut local.max_output_tokens, max_output_tokens.as_ref());
+    overlay_capabilities(&mut local.capabilities, capabilities);
+    overlay_reasoning(&mut local.reasoning, reasoning.as_ref());
+    overlay_option(&mut local.pricing, pricing.as_ref());
+}
+
+/// Add the remote capabilities. An absent flag reads as `false`, so it cannot remove one.
+fn overlay_capabilities(local: &mut CatalogCapabilities, remote: &CatalogCapabilities) {
+    let min_prefix_tokens = remote
+        .prompt_cache_min_prefix_tokens
+        .or(local.prompt_cache_min_prefix_tokens);
+    *local = crate::merge_capabilities(local, remote);
+    local.prompt_cache_min_prefix_tokens = min_prefix_tokens;
+}
+
+fn overlay_reasoning(local: &mut Option<CatalogReasoning>, remote: Option<&CatalogReasoning>) {
+    if let Some(remote) = remote {
+        *local = Some(merge_reasoning(local.as_ref(), remote));
+    }
 }
 
 fn merge_reasoning(
-    local: Option<&bcode_model_catalog_models::CatalogReasoning>,
-    remote: &bcode_model_catalog_models::CatalogReasoning,
-) -> bcode_model_catalog_models::CatalogReasoning {
-    let Some(local) = local else {
-        return remote.clone();
-    };
-    bcode_model_catalog_models::CatalogReasoning {
-        effort_values: local
-            .effort_values
-            .union(&remote.effort_values)
-            .cloned()
-            .collect(),
-        default_effort: remote
-            .default_effort
-            .clone()
-            .or_else(|| local.default_effort.clone()),
-        summary_values: local
-            .summary_values
-            .union(&remote.summary_values)
-            .cloned()
-            .collect(),
-        default_summary: remote
-            .default_summary
-            .clone()
-            .or_else(|| local.default_summary.clone()),
-        raw_reasoning_supported: local.raw_reasoning_supported || remote.raw_reasoning_supported,
-    }
+    local: Option<&CatalogReasoning>,
+    remote: &CatalogReasoning,
+) -> CatalogReasoning {
+    let mut merged = local.cloned().unwrap_or_default();
+    let CatalogReasoning {
+        effort_values,
+        default_effort,
+        summary_values,
+        default_summary,
+        raw_reasoning_supported,
+    } = remote;
+    merged.effort_values.extend(effort_values.iter().cloned());
+    overlay_option(&mut merged.default_effort, default_effort.as_ref());
+    merged.summary_values.extend(summary_values.iter().cloned());
+    overlay_option(&mut merged.default_summary, default_summary.as_ref());
+    merged.raw_reasoning_supported |= raw_reasoning_supported;
+    merged
 }
 
 fn mark_remote_only(entry: &mut ModelCatalogEntry) {

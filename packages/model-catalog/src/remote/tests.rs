@@ -219,3 +219,204 @@ fn remote_support_cannot_override_local_denials_or_add_targets() {
         BcodeSupportStatus::Unknown
     );
 }
+
+/// One provider whose every field that the overlay may change differs between the two sides.
+fn full_provider(remote: bool) -> ProviderCatalog {
+    let side = if remote { "remote" } else { "local" };
+    let number = if remote { 20_000 } else { 10_000 };
+    let target = serde_json::json!({
+        "provider": "bedrock",
+        "auth_mode": "bearer_token",
+        "api_surface": "messages",
+        "integration": "bcode",
+    });
+    let with_target = |mut value: serde_json::Value| {
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(target.as_object().unwrap().clone());
+        value
+    };
+    let capabilities = serde_json::json!({
+        "text_input": remote,
+        "image_input": remote,
+        "text_output": remote,
+        "tool_use": remote,
+        "parallel_tool_calls": remote,
+        "required_tool_choice": remote,
+        "named_tool_choice": remote,
+        "strict_tool_schemas": remote,
+        "structured_outputs": remote,
+        "reasoning": remote,
+        "prompt_cache": remote,
+        "explicit_prompt_cache": remote,
+        "prompt_cache_ttl_seconds": [number],
+        "prompt_cache_min_prefix_tokens": number,
+        "native_web_search": remote,
+    });
+    let reasoning = serde_json::json!({
+        "effort_values": [side],
+        "default_effort": side,
+        "summary_values": [side],
+        "default_summary": side,
+        "raw_reasoning_supported": remote,
+    });
+    let pricing = serde_json::json!({
+        "currency": side,
+        "unit": "per_million_tokens",
+        "input_micros": number,
+        "revision": side,
+    });
+    let value = serde_json::json!({
+        "provider_id": side,
+        "display_name": side,
+        "kind": if remote { "other" } else { "bedrock" },
+        "website_url": side,
+        "default_model_id": side,
+        "default_codex_model_id": side,
+        "fallback_model_ids": [side],
+        "defaults": { "context_window": number },
+        "error_handling": { "recoverable_error_patterns": [
+            { "id": "shared", "enabled_by_default": remote, "match": { "code": side } },
+            { "id": side, "enabled_by_default": true, "match": { "code": side } },
+        ]},
+        "models": { "model": {
+            "model_id": side,
+            "display_name": side,
+            "aliases": [side],
+            "status": if remote { "deprecated" } else { "stable" },
+            "bcode_support": if remote { "unsupported" } else { "supported" },
+            "context_window": number,
+            "max_output_tokens": number,
+            "max_image_input_base64_bytes": number,
+            "family": side,
+            "provider_model_kind": side,
+            "replaced_by": side,
+            "notes": side,
+            "documentation_url": side,
+            "pricing": pricing,
+            "capabilities": capabilities,
+            "reasoning": reasoning,
+            "api_surface": if remote { "messages" } else { "converse" },
+            "thinking_mode": if remote { "adaptive" } else { "budget" },
+            "supported_by": [{ "provider": side, "auth_mode": "key", "api_surface": "messages" }],
+            "unsupported_by": if remote { vec![target.clone()] } else { Vec::new() },
+            "deployments": [with_target(serde_json::json!({
+                "context_window": number,
+                "max_output_tokens": number,
+                "capabilities": capabilities,
+                "reasoning": reasoning,
+                "pricing": pricing,
+            }))],
+            "live": { "source": side },
+            "source": { "pricing": side, "metadata": side, "last_verified_at": side },
+        }},
+    });
+    serde_json::from_value(value).unwrap()
+}
+
+/// Assert that the overlay changed every field of a record, except the fields in `kept`.
+fn assert_overlaid(
+    record: &str,
+    kept: &[&str],
+    local: &serde_json::Value,
+    remote: &serde_json::Value,
+    merged: &serde_json::Value,
+) {
+    for (field, remote) in remote.as_object().unwrap() {
+        let (local, merged) = (&local[field], &merged[field]);
+        if kept.contains(&field.as_str()) {
+            assert_eq!(
+                merged, local,
+                "{record}.{field} belongs to the local catalog"
+            );
+        } else {
+            assert_ne!(
+                local, remote,
+                "{record}.{field}: give both sides of `full_provider` a different value"
+            );
+            assert_ne!(merged, local, "{record}.{field} ignores the remote catalog");
+        }
+    }
+}
+
+#[test]
+fn a_downloaded_catalog_changes_every_field_it_may_change() {
+    let (local, remote) = (full_provider(false), full_provider(true));
+    let mut merged = local.clone();
+    overlay_provider(&mut merged, &remote);
+    let [local, remote, merged] =
+        [local, remote, merged].map(|provider| serde_json::to_value(provider).unwrap());
+
+    for (path, kept) in [
+        ("", ["provider_id", "kind"].as_slice()),
+        (
+            "/models/model",
+            &[
+                "model_id",
+                "bcode_support",
+                "supported_by",
+                "unsupported_by",
+            ],
+        ),
+        ("/models/model/capabilities", &[]),
+        ("/models/model/reasoning", &[]),
+        ("/models/model/source", &[]),
+        (
+            "/models/model/deployments/0",
+            &["provider", "auth_mode", "api_surface", "integration"],
+        ),
+        ("/models/model/deployments/0/capabilities", &[]),
+        ("/models/model/deployments/0/reasoning", &[]),
+    ] {
+        let [local, remote, merged] =
+            [&local, &remote, &merged].map(|provider| provider.pointer(path).unwrap());
+        assert_overlaid(path, kept, local, remote, merged);
+    }
+}
+
+#[test]
+fn remote_retry_rules_replace_by_id_and_keep_the_other_local_rules() {
+    let mut merged = full_provider(false);
+    overlay_provider(&mut merged, &full_provider(true));
+    let rules = merged
+        .error_handling
+        .recoverable_error_patterns
+        .iter()
+        .map(|rule| {
+            (
+                rule.id.as_str(),
+                rule.enabled_by_default,
+                rule.r#match.code.as_deref(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rules,
+        [
+            ("shared", true, Some("remote")),
+            ("local", true, Some("local")),
+            ("remote", true, Some("remote")),
+        ]
+    );
+}
+
+#[test]
+fn values_that_a_remote_catalog_omits_stay_local() {
+    let local = full_provider(false);
+    let mut remote: ProviderCatalog = serde_json::from_value(serde_json::json!({
+        "provider_id": "local",
+        "display_name": "local",
+        "kind": "bedrock",
+        "models": { "model": {
+            "model_id": "local", "display_name": "local", "status": "stable",
+        }},
+    }))
+    .unwrap();
+    remote.models.get_mut("model").unwrap().live = Some(LiveModelMetadata::default());
+    let mut merged = local.clone();
+    overlay_provider(&mut merged, &remote);
+    // Live metadata always names the catalog that the entry was read from.
+    merged.models.get_mut("model").unwrap().live = local.models["model"].live.clone();
+    assert_eq!(merged, local);
+}

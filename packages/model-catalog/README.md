@@ -117,6 +117,10 @@ account entitlement or end-to-end runtime acceptance test.
 It supplements the embedded baseline from the existing cache without fetching or writing.
 Each cache file is limited to 16 MiB; expired, malformed, oversized and unknown-version overlays
 are ignored. Partial remote fallback lists append to, rather than replace, the embedded baseline.
+Recoverable error patterns merge by ID: a downloaded pattern replaces the embedded one with its ID
+as a whole. It must therefore be complete: without `enabled_by_default = true` it is off, and without
+a `scope` or a `match` it is ignored. In everything else, values that the download omits stay as
+embedded.
 The worker publishes xAI as curated data; only Bedrock currently has scheduled live discovery.
 
 The default refresh reads `/v1/catalog.json` with HTTP validators. For a static mirror, set
