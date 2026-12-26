@@ -84,9 +84,11 @@ impl PluginComposerContributor for FileReferenceContributor {
 }
 
 /// Register local activation only when the plugin's native registry is enabled.
+/// Also adds the `ctrl+g` scope-toggle and `ctrl+r` refresh keymap actions.
 ///
 /// # Errors
-/// Returns the registry's conflict or invalid-kind error.
+/// Returns the registry's conflict or invalid-kind error. The keymap actions are
+/// added first and remain in the registry on error.
 #[cfg(feature = "tui")]
 pub fn register_tui(
     registry: &mut bcode_plugin_sdk::tui::PluginTuiRegistry,

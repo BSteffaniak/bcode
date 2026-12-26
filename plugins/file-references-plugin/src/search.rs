@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 
 /// Plugin-owned bounded discovery policy. Workspace roots are never configurable.
+/// [`prepare`] clamps the numeric limits to fixed ranges.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -47,8 +48,9 @@ impl Default for Config {
 /// Prepare a path-only search; invocation identity comes only from the bound bridge.
 ///
 /// # Errors
-/// Rejects invalid composer requests, local grammar mismatches,
-/// or attempts to navigate outside the workspace. No workspace root is accepted.
+/// Rejects invalid composer requests, local grammar mismatches, queries over
+/// 1024 bytes, unknown scopes or actions, and attempts to navigate outside the
+/// workspace. No workspace root is accepted.
 pub fn prepare(
     request: &ComposerSearchRequest,
     config: &Config,
@@ -136,11 +138,14 @@ pub fn prepare(
 }
 
 /// Search via the invocation's nested service bridge. The filesystem plugin
-/// authorizes and discovers paths in the daemon workspace; there is no fallback.
+/// authorizes and discovers paths in the daemon workspace; there is no local
+/// fallback. A tracked search that reports a non-repository is retried once with
+/// workspace scope.
 ///
 /// # Errors
-/// Returns stable path-free diagnostics for unavailable, denied, cancelled,
-/// malformed or invalid searches. No partial invalid snapshot is published.
+/// Returns stable path-free diagnostics for invalid configuration and for
+/// unavailable, denied, cancelled, malformed or invalid searches. No partial
+/// invalid snapshot is published.
 pub fn search(
     context: &NativeServiceContext,
     request: &ComposerSearchRequest,
@@ -213,9 +218,13 @@ const fn validate_search_outcome(state: SearchPathsState) -> Result<(), &'static
 }
 
 /// Convert bounded daemon results into validated text-only edits.
+/// Candidates are ordered by ascending score, then path. An entry that cannot be
+/// encoded or presented is omitted and the snapshot is marked truncated.
 ///
 /// # Errors
-/// Rejects unavailable/cancelled and oversize responses, unsafe paths or edits.
+/// Rejects invalid requests, unavailable/cancelled responses, more entries than
+/// requested, empty, absolute, `..`-bearing or `./`-prefixed paths,
+/// unrepresentable match offsets and a snapshot that fails validation.
 pub fn snapshot(
     request: &ComposerSearchRequest,
     mut paths: SearchPathsResponse,

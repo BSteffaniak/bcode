@@ -8,7 +8,8 @@ use bcode_plugin_sdk::composer::{
 /// Build a candidate from a service-provided path, without accessing that path.
 ///
 /// # Errors
-/// Rejects invalid requests or paths, or edits exceeding composer bounds.
+/// Rejects invalid requests or paths, edits exceeding composer bounds, or a
+/// document revision that cannot be advanced.
 pub fn path_candidate(
     request: &ComposerSearchRequest,
     id: String,

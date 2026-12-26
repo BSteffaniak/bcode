@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-/// Maximum token size inspected on the input thread.
+/// Maximum size in bytes of a reference token that is activated or encoded.
 pub const MAX_TOKEN_BYTES: usize = 4096;
 
 /// An active reference and its decoded fuzzy query.
@@ -19,6 +19,8 @@ pub struct ActiveReference {
 /// References begin at start-of-input or after whitespace. Backslash escapes
 /// the next scalar; double quotes delimit paths containing whitespace. Emails,
 /// escaped triggers and references inside ordinary quoted prose do not activate.
+/// Returns `None` also for a cursor off a character boundary, text over 256 KiB,
+/// a token over [`MAX_TOKEN_BYTES`] or a misplaced quote within the reference.
 #[must_use]
 pub fn activate(text: &str, cursor: usize) -> Option<ActiveReference> {
     if !text.is_char_boundary(cursor) || text.len() > 262_144 {
