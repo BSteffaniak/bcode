@@ -4,8 +4,8 @@ The terminal application is enabled by default: build with `cargo build -p bcode
 
 With `tui` enabled, Recap's standalone executable supports two presentation paths over the same application operations:
 
-* Bare `recap` opens the terminal application only when standard input and output are terminals.
-* `recap tui` explicitly requests the terminal application and rejects unavailable terminal input/output.
+* Bare `recap` opens the terminal application only when standard input, output and error are all terminals; otherwise it prints help.
+* `recap tui` explicitly requests the terminal application and fails when any of the three is not a terminal.
 * Explicit `create`, `refine`, `export`, `inspect`, and `doctor` commands retain one-shot headless behavior, even when invoked in a terminal. They never enter alternate-screen/raw mode, prompt for missing configuration, or open a browser implicitly.
 
 ## Boundaries

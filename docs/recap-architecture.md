@@ -40,7 +40,7 @@ YouTube acquisition requires a current `yt-dlp` and a supported JavaScript runti
 
 The portable library emits renderer-neutral diagnostic events through an optional observer attached to cancellation. Events distinguish metadata, download, probing, extraction, composition, output validation, storage, and export, with monotonic timings. An actual model executor invocation and a successful revision commit are separate facts; executor invocation does not prove provider acceptance or billing. Cancellation and process admission remain shared when an observer is attached. Subprocess execution remains domain-generic; acquisition classifies bounded failed stderr into allowlisted categories and discards raw output.
 
-The standalone application retains a maximum of 128 events per operation, including explicit truncation and terminal status. Late updates cannot reopen a terminal report. `--diagnostic-report NEW_FILE.json` explicitly exports a version-one JSON report with an opaque operation ID, normalized selected provider/model/profile, tool versions, stage durations, safe acquisition HTTP/exit facts, and commit/inference observations. The destination is checked before work and written atomically without clobbering. Reports are private local files; no automatic logging, background upload, source-content retention, or report-directory growth occurs. A report-write failure preserves the underlying operation failure and commit observation.
+The standalone application retains a maximum of 128 events per operation, including explicit truncation and terminal status. Late updates cannot reopen a terminal report. `--diagnostic-report NEW_FILE.json` explicitly exports a versioned JSON report (see [report versions](#comprehensive-detailed-generation)) with an opaque operation ID, normalized selected provider/model/profile, tool versions, stage durations, safe acquisition HTTP/exit facts, and commit/inference observations. The destination is checked before work and written atomically without clobbering. Reports are private local files; no automatic logging, background upload, source-content retention, or report-directory growth occurs. A report-write failure preserves the underlying operation failure and commit observation.
 
 Reports exclude prompts, captions, source URLs, signed URLs, frames, credentials, raw executable output, and provider payloads. Failed operations show their phase, diagnostic ID and safe guidance in CLI/TUI; TUI failures have a scrollable details view retrievable with F9 after navigation. Plugin failures include phase and inference/commit observations without changing successful document response contracts. A successful save followed by failed HTML export remains a committed revision with an export failure, not a failed generation or a successful export.
 
@@ -58,7 +58,7 @@ Initial coverage audits inspect every source window. A repair-round audit may re
 
 Explicit diagnostic export uses report version 2 with a versioned count-only measurement aggregate. Version-1 consumers must not interpret missing measurements as zero usage or a successful outcome. Aggregate terminal/commit observations survive bounded event eviction. SDK invocation, provider acceptance and billing remain distinct; unavailable normalized token usage stays unknown. No request content is retained by these counters.
 
-Exhausted allowances and unsupported analysis execution fail explicitly rather than silently falling back to Standard. Intermediate analysis is operation-local; no implicit durable prompt/checkpoint cache is introduced. The existing versioned document shape and unknown-version rejection remain authoritative. Prior revisions remain unchanged until a validated successor commits.
+Exhausted allowances and unsupported analysis execution fail explicitly rather than silently falling back to Standard. Intermediate analysis belongs to its generation, whose private checkpoints under the store's `generations/` directory let it [resume](#resume-model-settings); nothing is reused across generations. The existing versioned document shape and unknown-version rejection remain authoritative. Prior revisions remain unchanged until a validated successor commits.
 
 ## Resume model settings
 
@@ -129,8 +129,8 @@ else in the first that names it.
 
 Refinement accepts compatible legacy documents, reusing immutable grounding and
 treating prior prose only as labeled context. It produces a new reviewed passage
-revision rather than pretending to preserve legacy chapter identities. No prompt/checkpoint cache or implicit source-bearing diagnostics are
-introduced. The explicitly gated live integration harness requires caller-selected
+revision rather than pretending to preserve legacy chapter identities. Like creation, it keeps
+source-bearing checkpoints only in its private generation directory, never in diagnostics. The explicitly gated live integration harness requires caller-selected
 configuration/profile and a new private output directory; it is not run by ordinary
 Cargo tests. Source-bearing acceptance artifacts require explicit consent separately
 from routine count-only diagnostics.
