@@ -36,11 +36,11 @@ Use `vox --help` for the exact installed command syntax and `vox model list` for
 
 See `examples/config.toml` and `examples/hyprland.conf`; `vox shortcuts hyprland` and `vox shortcuts sway` print compositor bindings. `examples/vox.service` is a systemd user unit; set its binary path before use. `vox transcribe input.wav` prints a WAV file's transcript to stdout without a running service. The default microphone is used unless `audio_device` names another. Start the service inside the graphical session with its Wayland, DBus, and audio environment. Do not run it as root. A service started over SSH normally lacks the required local desktop environment.
 
-Stopping `serve` with Ctrl-C or a signal leaves its socket behind, and the next `serve` fails until you remove it. After confirming no service is running, delete `$XDG_RUNTIME_DIR/vox/control-v1.sock`.
+Ctrl-C (SIGINT) and SIGTERM, which `systemctl --user stop` sends, end `serve` cleanly: it cancels current work, removes its socket and exits with status 0. If it was killed instead, the next `serve` replaces the socket it left behind. While a service runs, a second `serve` fails with `another Vox operation is active` and leaves the first untouched.
 
-If `serve` cannot initialize the model, audio or delivery, it keeps running and `vox status` reports `failed`. Fix the configuration, then restart it, removing the socket as above. Local recognition also fails to initialize when `vocabulary` is set, as in `examples/config.toml`, and the model does not support it; remove that setting for such a model.
+If `serve` cannot initialize the model, audio or delivery, it keeps running and `vox status` reports `failed`. Fix the configuration, then restart it. Local recognition also fails to initialize when `vocabulary` is set, as in `examples/config.toml`, and the model does not support it; remove that setting for such a model.
 
-While the model is loading, `vox status` reports `idle` but `vox start` and `vox toggle` fail with `another Vox operation is active`; try again once it has loaded. `vox cancel` during loading leaves the service unable to record until you restart it the same way.
+While the model is loading, `vox status` reports `idle` but `vox start` and `vox toggle` fail with `another Vox operation is active`; try again once it has loaded. `vox cancel` during loading leaves the service unable to record until you restart it.
 
 Recording stops and is transcribed automatically after `max_recording_seconds` (default 120, at most 600). `vox transcribe` rejects longer files.
 

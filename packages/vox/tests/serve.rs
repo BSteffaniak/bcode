@@ -1,0 +1,150 @@
+//! The `vox serve` process: how it ends, and how it starts after another one.
+#![cfg(target_os = "linux")]
+
+use std::fs::File;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process};
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A private runtime directory for services of one test.
+///
+/// All Vox runtimes of a user share one capture lock below `/run/user`, so only one test
+/// at a time may run services.
+struct Bench {
+    runtime: tempfile::TempDir,
+    _turn: File,
+}
+
+struct Service(Child);
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Bench {
+    /// `None` where this user cannot run a Vox service at all.
+    fn new() -> Option<Self> {
+        let turn = File::create(concat!(env!("CARGO_TARGET_TMPDIR"), "/vox-serve.lock")).unwrap();
+        rustix::fs::flock(&turn, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let user = runtime.path().metadata().unwrap().uid();
+        if user == 0 || !PathBuf::from(format!("/run/user/{user}")).is_dir() {
+            eprintln!("skipped: a Vox service needs a non-root user with a runtime directory");
+            return None;
+        }
+        Some(Self {
+            runtime,
+            _turn: turn,
+        })
+    }
+
+    fn vox(&self, verb: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vox"));
+        command
+            .arg(verb)
+            .env("XDG_RUNTIME_DIR", self.runtime.path())
+            .env("XDG_CONFIG_HOME", self.runtime.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.runtime.path().join("vox/control-v1.sock")
+    }
+
+    fn answers(&self) -> bool {
+        self.vox("status").output().unwrap().status.success()
+    }
+
+    fn start(&self) -> Service {
+        Service(self.vox("serve").spawn().unwrap())
+    }
+
+    fn start_and_wait(&self) -> Service {
+        let mut service = self.start();
+        until("the service answers", || {
+            assert_eq!(service.0.try_wait().unwrap(), None, "the service ended");
+            self.answers().then_some(())
+        });
+        service
+    }
+}
+
+fn until<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(value) = attempt() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "waited too long until {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn end_with(service: &mut Service, signal: Signal) -> ExitStatus {
+    kill_process(Pid::from_child(&service.0), signal).unwrap();
+    until("the service ends", || service.0.try_wait().unwrap())
+}
+
+#[test]
+fn signals_end_the_service_cleanly() {
+    let Some(bench) = Bench::new() else { return };
+    for signal in [Signal::TERM, Signal::INT] {
+        let mut service = bench.start_and_wait();
+        let status = end_with(&mut service, signal);
+        assert!(status.success(), "{signal:?}: {status}");
+        assert!(!bench.socket().exists(), "{signal:?} left the socket");
+    }
+}
+
+#[test]
+fn a_killed_service_starts_again() {
+    let Some(bench) = Bench::new() else { return };
+    let mut killed = bench.start_and_wait();
+    end_with(&mut killed, Signal::KILL);
+    assert!(bench.socket().exists(), "a killed service cannot clean up");
+    assert!(!bench.answers());
+    let mut service = bench.start_and_wait();
+    assert!(end_with(&mut service, Signal::TERM).success());
+}
+
+#[test]
+fn of_two_services_started_at_once_one_stays() {
+    let Some(bench) = Bench::new() else { return };
+    let mut killed = bench.start_and_wait();
+    end_with(&mut killed, Signal::KILL);
+
+    let mut services = [bench.start(), bench.start()];
+    let (loser, status) = until("one service gives up", || {
+        services
+            .iter_mut()
+            .enumerate()
+            .find_map(|(index, service)| Some((index, service.0.try_wait().unwrap()?)))
+    });
+    assert!(!status.success());
+    let winner = &mut services[1 - loser];
+    until("the other service answers", || {
+        bench.answers().then_some(())
+    });
+    assert_eq!(winner.0.try_wait().unwrap(), None);
+
+    // A later start fails as well and leaves the running service alone.
+    let inode = bench.socket().symlink_metadata().unwrap().ino();
+    let mut late = bench.start();
+    let status = until("the late service gives up", || late.0.try_wait().unwrap());
+    assert!(!status.success());
+    assert_eq!(bench.socket().symlink_metadata().unwrap().ino(), inode);
+    assert!(bench.answers());
+    assert!(end_with(winner, Signal::TERM).success());
+}

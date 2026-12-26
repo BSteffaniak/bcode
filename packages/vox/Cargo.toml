@@ -59,6 +59,7 @@ wayland-protocols-misc = { workspace = true, features = [
 x11rb = { workspace = true, features = ["xtest", "xkb"], optional = true }
 
 [dev-dependencies]
+rustix = { workspace = true, features = ["fs", "process", "std"] }
 tempfile.workspace = true
 
 [features]

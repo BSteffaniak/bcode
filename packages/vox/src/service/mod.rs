@@ -1,8 +1,9 @@
 //! Private, versioned local control IPC. No transcript or configuration crosses this boundary.
 //!
-//! Linux uses an owner-only `$XDG_RUNTIME_DIR/vox` directory. Existing endpoints are
-//! never removed on startup (including stale endpoints). There is no daemon launch,
-//! root-service mode, implicit retry, or transport fallback.
+//! Linux uses an owner-only `$XDG_RUNTIME_DIR/vox` directory, which one service at a time
+//! claims with a lock. Starting removes a socket only if nobody listens on it, as after a
+//! killed service. There is no daemon launch, root-service mode, implicit retry, or
+//! transport fallback.
 use crate::config::Config;
 use crate::contracts::{Action, Status};
 use crate::{Error, Result};
@@ -265,16 +266,21 @@ fn valid_token(token: &str) -> bool {
     token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Serve the standalone runtime in this process until an explicit shutdown.
+/// Serve the standalone runtime in this process until an explicit shutdown, SIGTERM or
+/// SIGINT.
 ///
+/// Each of these cancels current work, removes the socket and returns `Ok`. The process
+/// keeps ignoring the default action of both signals afterwards.
 /// Model and adapter initialization failures do not end serving; they appear as a
-/// failed status. A killed process leaves its socket behind.
+/// failed status. A killed process leaves its socket behind, which the next one
+/// replaces. The socket of a running service is never replaced.
 ///
 /// # Errors
-/// Fails on invalid configuration, insecure/missing runtime directories, root
-/// execution, an existing socket, unsupported platforms, runtime startup failure,
-/// or listener failure.
-/// It never removes a pre-existing socket or starts another process.
+/// Returns `Busy` if another service or Vox runtime of this user is running. Also fails
+/// on invalid configuration, insecure/missing runtime directories, root execution,
+/// something other than a socket in its place, unsupported platforms, signal handling
+/// or runtime startup failure, or listener failure.
+/// It never starts another process.
 pub fn serve(config: Config) -> Result<()> {
     #[cfg(target_os = "linux")]
     {

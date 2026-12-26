@@ -63,18 +63,73 @@ fn no_symlinked_runtime_root_and_no_relative_root() {
     assert!(directory_at(Path::new("relative"), true, uid()).is_err());
 }
 
+fn vox_directory(root: &tempfile::TempDir) -> Directory {
+    directory_at(root.path(), true, uid()).unwrap()
+}
+
 #[test]
-fn existing_live_and_stale_socket_are_never_deleted() {
+fn a_running_service_is_never_replaced() {
     let root = root();
-    let (listener, endpoint) = bind(directory_at(root.path(), true, uid()).unwrap()).unwrap();
+    let (listener, endpoint) = bind(vox_directory(&root)).unwrap();
     let path = root.path().join("vox").join(SOCKET_NAME);
     let inode = std::fs::symlink_metadata(&path).unwrap().ino();
-    assert!(bind(directory_at(root.path(), true, uid()).unwrap()).is_err());
+    assert!(matches!(bind(vox_directory(&root)), Err(Error::Busy)));
     assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), inode);
-    drop(listener);
-    assert!(bind(directory_at(root.path(), true, uid()).unwrap()).is_err());
+    drop((listener, endpoint));
+
+    // A service of an older version listens without the claim on the directory.
+    let _older = UnixListener::bind(&path).unwrap();
+    let inode = std::fs::symlink_metadata(&path).unwrap().ino();
+    assert!(matches!(bind(vox_directory(&root)), Err(Error::Busy)));
     assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), inode);
-    drop(endpoint);
+}
+
+#[test]
+fn an_abandoned_socket_is_replaced_but_no_other_file() {
+    let root = root();
+    drop(vox_directory(&root));
+    let path = root.path().join("vox").join(SOCKET_NAME);
+    drop(UnixListener::bind(&path).unwrap());
+    assert!(path.exists());
+    let (listener, endpoint) = bind(vox_directory(&root)).unwrap();
+    connect(&path).unwrap();
+    assert!(listener.accept().is_ok());
+    drop((listener, endpoint));
+
+    std::fs::write(&path, b"mine").unwrap();
+    assert!(matches!(bind(vox_directory(&root)), Err(Error::Invalid(_))));
+    assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+    std::fs::remove_file(&path).unwrap();
+    symlink(root.path().join("elsewhere"), &path).unwrap();
+    assert!(bind(vox_directory(&root)).is_err());
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+}
+
+#[test]
+fn services_starting_together_over_an_abandoned_socket_leave_one() {
+    for _ in 0..50 {
+        let root = root();
+        drop(vox_directory(&root));
+        let path = root.path().join("vox").join(SOCKET_NAME);
+        drop(UnixListener::bind(&path).unwrap());
+        let barrier = std::sync::Barrier::new(4);
+        let claims = std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        bind(vox_directory(&root))
+                    })
+                })
+                .collect();
+            starts
+                .into_iter()
+                .map(|start| start.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(claims.iter().filter(|claim| claim.is_ok()).count(), 1);
+        connect(&path).unwrap();
+    }
 }
 
 #[test]

@@ -16,6 +16,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod termination;
+use termination::Termination;
+
 const TIMEOUT: Duration = Duration::from_secs(2);
 const SOCKET_NAME: &str = "control-v1.sock";
 static CLIENT: Mutex<Option<(u32, String, u64)>> = Mutex::new(None);
@@ -357,9 +360,26 @@ impl Drop for Endpoint {
     }
 }
 
+/// Claim `directory` for one service and listen on its socket.
+///
+/// The claim is a lock on the directory, held by the returned endpoint and released by the
+/// kernel if the process dies. Only its holder removes or creates the socket, so services
+/// that start together cannot remove each other's.
+///
+/// # Errors
+/// Returns `Busy` if another service holds the claim or answers on the socket, `Invalid` if
+/// something other than a socket is in its place, or an IO error.
 fn bind(directory: Directory) -> Result<(UnixListener, Endpoint)> {
+    match rustix::fs::flock(
+        &directory.0,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    ) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => return Err(Error::Busy),
+        Err(error) => return Err(io::Error::from(error).into()),
+    }
     let path = directory.socket();
-    // bind itself is the atomic singleton claim; EADDRINUSE is not repaired.
+    remove_abandoned_socket(&path)?;
     let listener = UnixListener::bind(&path)?;
     let metadata = std::fs::symlink_metadata(&path)?;
     let endpoint = Endpoint {
@@ -368,7 +388,32 @@ fn bind(directory: Directory) -> Result<(UnixListener, Endpoint)> {
         inode: metadata.ino(),
     };
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    // A connection that is gone before it is accepted must not block the service loop.
+    listener.set_nonblocking(true)?;
     Ok((listener, endpoint))
+}
+
+/// Remove the socket that a killed service left behind. A service of an older version does not
+/// hold the claim, so a socket is only abandoned if nobody listens on it.
+fn remove_abandoned_socket(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => {}
+        Ok(_) => return Err(invalid("the Vox IPC socket path is not a socket")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    match connect(path) {
+        Ok(_) => Err(Error::Busy),
+        Err(Error::Io(error)) => match error.kind() {
+            io::ErrorKind::ConnectionRefused => Ok(std::fs::remove_file(path)?),
+            // Its last owner removed it meanwhile.
+            io::ErrorKind::NotFound => Ok(()),
+            // The listener's queue is full: it exists, but is slow to answer.
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Err(Error::Busy),
+            _ => Err(error.into()),
+        },
+        Err(error) => Err(error),
+    }
 }
 
 fn connection<H: Handler>(
@@ -386,16 +431,35 @@ fn connection<H: Handler>(
 
 pub(super) fn serve(config: Config) -> Result<()> {
     config.validate()?;
+    let termination = Termination::new()?;
     let (listener, _endpoint) = bind(directory(true)?)?;
     let handler = RuntimeHandler(crate::runtime::spawn(config)?);
     let mut dispatcher = Dispatcher::new(handler, token()?);
-    while !dispatcher.stopping {
+    let served = accept(&listener, &mut dispatcher, &termination);
+    // A signal ends the loop without a shutdown request; repeating one is harmless.
+    dispatcher.handler.0.shutdown();
+    served
+}
+
+/// Answer connections until a shutdown request or a signal.
+fn accept<H: Handler>(
+    listener: &UnixListener,
+    dispatcher: &mut Dispatcher<H>,
+    termination: &Termination,
+) -> Result<()> {
+    while !dispatcher.stopping && termination.wait_for_connection(listener)? {
         match listener.accept() {
             Ok((mut stream, _)) => {
                 // Invalid clients affect only their connection, with no input logging.
-                let _ = connection(&mut stream, &mut dispatcher, uid());
+                let _ = connection(&mut stream, dispatcher, uid());
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::ConnectionAborted
+                ) => {}
             Err(error) => return Err(error.into()),
         }
     }
