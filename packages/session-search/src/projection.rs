@@ -57,8 +57,8 @@ pub struct SearchProjectionPolicy {
     pub trace_metadata: ProjectionContentPolicy,
     /// Copy allowlisted tool artifact identity/schema metadata without opaque metadata or URIs.
     ///
-    /// When included, an artifact result produces only this metadata record, not its shell or tool
-    /// output, even if that output is also included.
+    /// When included, an artifact result produces only this metadata record, not its shell output,
+    /// tool output or error text, even if that output is also included.
     pub artifact_metadata: ProjectionContentPolicy,
 }
 

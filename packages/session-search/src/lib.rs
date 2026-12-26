@@ -198,6 +198,7 @@ pub enum SessionSearchQuery {
     Text {
         text: String,
         mode: TextMatchMode,
+        /// Fields to match; empty matches any field.
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         fields: BTreeSet<SearchField>,
     },
@@ -911,6 +912,9 @@ pub struct SessionSearchPlan {
 /// The first eligible provider for each requested content kind wins in stable plugin-ID order.
 /// Providers with disjoint requested coverage may therefore execute together, while redundant
 /// overlap is excluded. Empty content filters select one exact-capability provider.
+///
+/// Applies the default [`SessionSearchPlanPolicy`], so a request deadline under 2,000 ms selects
+/// no providers.
 #[must_use]
 pub fn plan_session_search(
     request: &SessionSearchRequest,
@@ -925,6 +929,9 @@ pub fn plan_session_search(
 }
 
 /// Build a deterministic query plan using explicit content routes.
+///
+/// Applies the default [`SessionSearchPlanPolicy`], so a request deadline under 2,000 ms selects
+/// no providers.
 #[must_use]
 pub fn plan_session_search_with_routes(
     request: &SessionSearchRequest,
@@ -1689,7 +1696,9 @@ pub enum BatchDeliveryClassification {
 pub struct ApplySearchRecordsResponse {
     pub batch_id: String,
     pub outcome: ApplyBatchOutcome,
+    /// Records applied by this delivery; zero for a duplicate.
     pub applied_records: usize,
+    /// The request's `indexed_through_sequence`, or else its final record's sequence.
     pub indexed_through_sequence: u64,
 }
 
@@ -1794,9 +1803,10 @@ pub struct SessionSearchBackfillCursor {
 
 /// Explicit daemon-owned historical backfill request.
 ///
-/// An empty session set selects a bounded catalog slice using the optional canonical summary
-/// timestamps. Providers receive only projected records through the ordinary typed ingestion
-/// operation; they never receive canonical storage access.
+/// Selects a bounded catalog slice filtered by the session set (empty matches every session) and
+/// the inclusive bounds on each summary's update time. Unknown session IDs are ignored. Providers
+/// receive only projected records through the ordinary typed ingestion operation; they never
+/// receive canonical storage access.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackfillSessionSearchRequest {
     pub provider_id: String,
@@ -1867,7 +1877,8 @@ pub struct SessionSearchBackfillSessionResult {
     pub session_id: SessionId,
     pub outcome: SessionSearchBackfillOutcome,
     /// Batches applied by this request. When the deadline interrupts ingestion, this is only 1 if
-    /// the provider checkpoint advanced and 0 otherwise.
+    /// the provider checkpoint advanced and 0 otherwise. A failed session reports 0, even if batches
+    /// were applied before the failure.
     pub batches_applied: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed_through_sequence: Option<u64>,
@@ -2155,6 +2166,8 @@ pub struct SessionSearchBackfillResponse {
 pub enum SessionSearchBackfillOperationState {
     Running,
     CancellationRequested,
+    /// The operation returned a response. An incremental backfill may still report failed or
+    /// incomplete sessions.
     Completed,
     /// A complete backfill finished with provider errors or failed or incomplete sessions.
     NeedsAttention,
