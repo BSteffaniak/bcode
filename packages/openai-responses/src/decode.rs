@@ -32,7 +32,7 @@ pub struct ReasoningItemAccumulator {
     pub encrypted_content: Option<String>,
     /// Summary parts by part index.
     pub summary: BTreeMap<u32, String>,
-    /// Raw content parts by part index.
+    /// Raw and legacy content parts by part index.
     pub content: BTreeMap<u32, String>,
     /// Whether a start event was already reported.
     pub started: bool,
@@ -55,7 +55,8 @@ impl ReasoningItemAccumulator {
 /// Resolve the output index for a reasoning event.
 ///
 /// Prefers the provider-reported `output_index`, then matches an already-tracked item by id, and
-/// finally allocates the next positional index.
+/// finally falls back to the number of tracked items. An event without an id matches the first
+/// tracked item that also has none.
 #[must_use]
 pub fn reasoning_output_index(
     event: &serde_json::Value,
@@ -280,7 +281,8 @@ pub fn reported_output_index(event: &serde_json::Value) -> u32 {
 /// Resolve the tool-call output index for an event.
 ///
 /// Prefers the provider-reported `output_index`, then matches an already-tracked call by
-/// `call_id`, and finally allocates the next positional index.
+/// `call_id`, and finally falls back to the number of tracked calls. An item without a `call_id`
+/// matches the first tracked call that has no id.
 #[must_use]
 pub fn tool_call_output_index(
     event: &serde_json::Value,
@@ -328,7 +330,13 @@ pub fn responses_output_item_text(event: &serde_json::Value) -> Option<String> {
 
 /// Apply a `function_call` output item, reporting a tool-call start once id and name are known.
 ///
-/// `resolve_tool_name` maps the provider-visible tool name back to its original name.
+/// `resolve_tool_name` maps the provider-visible tool name back to its original name. Once the call
+/// has started, argument bytes beyond those already reported are sent as a delta.
+///
+/// # Panics
+///
+/// Panics if arguments that replaced the accumulated ones are longer than the part already reported
+/// and that reported length falls inside a UTF-8 character of the replacement.
 pub fn process_responses_output_item(
     event: &serde_json::Value,
     sink: &impl ResponsesEventSink,
@@ -546,7 +554,7 @@ fn decode_error_template(message: String) -> bcode_model::ProviderError {
 /// One decoded line from a Responses SSE stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponsesStreamLine {
-    /// The line carries no payload (comment, blank line, or a non-`data:` field).
+    /// The line carries no payload (comment, blank line, or anything not starting with `data: `).
     Ignored,
     /// The stream signalled completion with the `[DONE]` sentinel.
     Done,
@@ -556,8 +564,9 @@ pub enum ResponsesStreamLine {
 
 /// Classify one already-trimmed SSE line from a Responses stream.
 ///
-/// Only `data:` lines carry payloads; everything else is [`ResponsesStreamLine::Ignored`] so
-/// callers can skip comments and framing fields without interpreting them.
+/// Only lines starting with `data: ` (including the space) carry payloads; everything else is
+/// [`ResponsesStreamLine::Ignored`] so callers can skip comments and framing fields without
+/// interpreting them.
 ///
 /// # Errors
 ///

@@ -60,9 +60,10 @@ pub fn image_data_url(image: &bcode_model::ImageContent) -> String {
 /// Project one message into a role-tagged input item with its text and image content.
 ///
 /// `input_text` selects the caller-side (`input_text`) versus model-side (`output_text`) content
-/// discriminator. A provider-neutral cache point on the message is projected onto the final
-/// cacheable caller content block. Returns an empty vector when the message carries no projectable
-/// content.
+/// discriminator for text; images are always `input_image`. When `input_text` is set, a
+/// provider-neutral cache point on the message is projected onto the `input_text` block; images
+/// never receive it, so a message without text gets no breakpoint. Returns an empty vector when the
+/// message carries no projectable content.
 #[must_use]
 pub fn responses_message(
     role: &str,
@@ -341,8 +342,9 @@ pub fn push_sanitized_responses_input_item(
 
 /// Project one message into input items, honoring provider-extension passthrough.
 ///
-/// A message carrying `ProviderExtension` blocks that decode as input items is replayed verbatim,
-/// which preserves opaque provider state such as reasoning items.
+/// When any `ProviderExtension` block of a message decodes as an input item, only those decoded
+/// items are returned and the message's other content is dropped. This preserves opaque provider
+/// state such as reasoning items.
 #[must_use]
 pub fn model_message_to_responses_input(
     message: &bcode_model::ModelMessage,
@@ -399,8 +401,12 @@ pub fn model_messages_to_responses_input(
     )
 }
 
-/// Project a message slice while retaining stable cacheable boundary content after every completed
-/// tool result. Only messages carrying a portable cache point receive breakpoint control metadata.
+/// Project a message slice like [`model_messages_to_responses_input`], optionally retaining stable
+/// cacheable boundary content after tool results.
+///
+/// When `stable_tool_cache_boundaries` is set, each tool message that carries results (and is not
+/// replayed from provider extensions) is followed by a fixed user message. That message receives a
+/// cache breakpoint only if the tool message carries a portable cache point.
 #[must_use]
 pub fn model_messages_to_responses_input_with_cache_boundaries(
     messages: &[bcode_model::ModelMessage],

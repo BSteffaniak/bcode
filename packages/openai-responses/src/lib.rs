@@ -6,7 +6,8 @@
 //!
 //! This crate owns the serialized request shapes used by the `OpenAI` Responses API
 //! (`POST /responses`) so multiple provider integrations can share one implementation of the wire
-//! format instead of duplicating it.
+//! format instead of duplicating it. It also holds the conversation projection, stream decoding, and
+//! strict JSON Schema normalization those integrations share.
 //!
 //! Pure usage decoding is also shared here: adapters select [`ResponsesUsageDialect`] while the
 //! provider runtime owns capture budgets, event publication, and transport lifetime.
@@ -18,7 +19,7 @@
 //!
 //! * authentication and credential resolution
 //! * endpoint/base-URL construction
-//! * HTTP transport, streaming, and retry interpretation
+//! * HTTP transport, response streaming, and retry interpretation
 //! * conversation-reuse and provider-state policy
 //! * any dialect-specific request shaping decisions
 //!
@@ -131,11 +132,13 @@ pub struct ResponsesRequestCapabilities {
     pub supports_reasoning_context: bool,
     /// Endpoint requires an explicit `strict` flag on tool definitions.
     ///
-    /// When `false`, tool definitions omit `strict` entirely.
+    /// When `false`, an integration may leave [`ResponsesTool::strict`] unset for tools that do
+    /// not ask for strict enforcement.
     pub requires_explicit_tool_strictness: bool,
-    /// Endpoint replays opaque provider reasoning items as conversation input.
+    /// Requests replay opaque provider reasoning items to the endpoint as conversation input.
     pub replays_provider_reasoning_items: bool,
-    /// Endpoint projects previously reused history instead of resending it.
+    /// Requests that send `previous_response_id` leave out the history the endpoint already holds
+    /// instead of resending it.
     pub projects_reused_history: bool,
 }
 
@@ -378,6 +381,8 @@ pub struct ResponsesTool {
     /// JSON schema for tool parameters.
     pub parameters: serde_json::Value,
     /// Whether the provider must enforce the schema strictly.
+    ///
+    /// `None` is not omitted from the request; it serializes as `null`.
     pub strict: Option<bool>,
 }
 
