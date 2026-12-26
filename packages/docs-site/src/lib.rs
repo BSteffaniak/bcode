@@ -10,7 +10,7 @@ use hyperchad::app::{App, AppBuilder, renderer::DefaultRenderer};
 use hyperchad_docs_site::{DocsSite, HeaderLink};
 use serde_json::json;
 
-/// Default viewport meta tag for responsive design.
+/// Default viewport meta tag content for responsive design.
 pub static VIEWPORT: LazyLock<String> =
     LazyLock::new(|| "width=device-width, initial-scale=1".to_string());
 
@@ -86,6 +86,7 @@ pub fn build_app(builder: AppBuilder) -> Result<App<DefaultRenderer>, hyperchad:
     hyperchad_docs_site::site::build_app(builder)
 }
 
+/// Return [`VIEWPORT`] as a JSON object, under the `viewport` key.
 #[must_use]
 pub fn viewport() -> serde_json::Value {
     json!({ "viewport": &*VIEWPORT })
