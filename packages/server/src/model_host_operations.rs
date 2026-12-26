@@ -330,8 +330,8 @@ impl ModelHostOperations {
     }
 
     /// Identify what the admitted profile selects: provider, model, request settings, the
-    /// provider plugin's configuration and the declared accounts. Other configuration does not
-    /// count, so that changing it keeps saved work resumable.
+    /// provider plugin's configuration and everything declared that chooses the account. Other
+    /// configuration does not count, so that changing it keeps saved work resumable.
     fn recovery_identity(&self) -> ToolInvocationServiceResolution {
         use sha2::{Digest as _, Sha256};
         let Some(selection) = self
@@ -351,6 +351,12 @@ impl ModelHostOperations {
             .chain(pool.iter().flat_map(|pool| &pool.profiles))
             .map(|name| (name, auth.profiles.get(name)))
             .collect::<BTreeMap<_, _>>();
+        // Authentication falls back to this account only when nothing else is selected.
+        let fallback_account = auth.openai.as_ref().filter(|_| {
+            selection.auth_profile.is_none()
+                && selection.auth_pool.is_none()
+                && selection.external_auth_binding.is_none()
+        });
         let provider_config = selection
             .provider_plugin_id
             .as_ref()
@@ -365,7 +371,9 @@ impl ModelHostOperations {
             "auth_profile": selection.auth_profile,
             "auth_pool": selection.auth_pool,
             "external_auth_binding": selection.external_auth_binding,
+            "pool": pool,
             "accounts": accounts,
+            "fallback_account": fallback_account,
         })) else {
             return failed("model_host_identity_unavailable");
         };
@@ -1791,24 +1799,15 @@ mod tests {
     #[test]
     fn recovery_identity_depends_only_on_what_the_profile_selects() {
         let identity = |change: &dyn Fn(&mut bcode_config::BcodeConfig)| {
-            let (host, _state) = fake_host(BTreeMap::new());
-            let mut config = host.config.clone();
-            let profile = config.model.profiles.get_mut("fixed").unwrap();
-            profile.auth_profile = Some("account".into());
-            config
-                .auth
-                .profiles
-                .insert("account".into(), bcode_config::AuthProfileConfig::default());
-            change(&mut config);
-            let host = ModelHostOperations::new(config, host.admission.clone());
-            let resolution = host.recovery_identity();
-            drop(host);
-            let ToolInvocationServiceResolution::Responded { payload } = resolution else {
-                panic!("expected an identity");
-            };
-            serde_json::from_value::<wire::RecoveryIdentity>(payload)
-                .unwrap()
-                .identity
+            changed_identity(|config| {
+                let profile = config.model.profiles.get_mut("fixed").unwrap();
+                profile.auth_profile = Some("account".into());
+                config
+                    .auth
+                    .profiles
+                    .insert("account".into(), bcode_config::AuthProfileConfig::default());
+                change(config);
+            })
         };
         let original = identity(&|_| {});
         let unrelated: [&dyn Fn(&mut bcode_config::BcodeConfig); 3] = [
@@ -1859,6 +1858,80 @@ mod tests {
         for change in selected {
             assert_ne!(identity(change), original);
         }
+    }
+
+    /// Recovery identity of the fake host with its configuration changed by `change`.
+    fn changed_identity(change: impl Fn(&mut bcode_config::BcodeConfig)) -> String {
+        let (host, _state) = fake_host(BTreeMap::new());
+        let mut config = host.config.clone();
+        change(&mut config);
+        let host = ModelHostOperations::new(config, host.admission.clone());
+        let resolution = host.recovery_identity();
+        drop(host);
+        let ToolInvocationServiceResolution::Responded { payload } = resolution else {
+            panic!("expected an identity");
+        };
+        serde_json::from_value::<wire::RecoveryIdentity>(payload)
+            .unwrap()
+            .identity
+    }
+
+    #[test]
+    fn recovery_identity_covers_the_order_and_preference_of_the_selected_pool() {
+        let identity = |profiles: [&str; 2], preferred: Option<&str>, selected: bool| {
+            changed_identity(|config| {
+                for name in ["personal", "work"] {
+                    config
+                        .auth
+                        .profiles
+                        .insert(name.into(), bcode_config::AuthProfileConfig::default());
+                }
+                config.auth.pools.insert(
+                    "pool".into(),
+                    bcode_config::AuthPoolConfig {
+                        profiles: profiles.map(str::to_owned).to_vec(),
+                        preferred_profile: preferred.map(str::to_owned),
+                        ..Default::default()
+                    },
+                );
+                let profile = config.model.profiles.get_mut("fixed").unwrap();
+                profile.auth_pool = selected.then(|| "pool".into());
+            })
+        };
+        let original = identity(["personal", "work"], None, true);
+        assert_eq!(identity(["personal", "work"], None, true), original);
+        assert_ne!(identity(["work", "personal"], None, true), original);
+        assert_ne!(identity(["personal", "work"], Some("work"), true), original);
+        assert_eq!(
+            identity(["work", "personal"], Some("work"), false),
+            identity(["personal", "work"], None, false),
+            "a pool that is not selected does not count"
+        );
+    }
+
+    #[test]
+    fn recovery_identity_covers_the_fallback_account_only_when_it_is_used() {
+        use bcode_config::AuthMode::{ApiKey, ChatGpt};
+
+        let identity = |account: &str, mode: bcode_config::AuthMode, selected: bool| {
+            changed_identity(|config| {
+                config.auth.openai = Some(bcode_config::AuthProviderConfig {
+                    backend: "sshenv".into(),
+                    mode: mode.clone(),
+                    profile: account.into(),
+                    vault: None,
+                });
+                let profile = config.model.profiles.get_mut("fixed").unwrap();
+                profile.auth_profile = selected.then(|| "account".into());
+            })
+        };
+        let original = identity("personal", ApiKey, false);
+        assert_ne!(identity("work", ApiKey, false), original);
+        assert_ne!(identity("personal", ChatGpt, false), original);
+        assert_eq!(
+            identity("personal", ApiKey, true),
+            identity("work", ChatGpt, true)
+        );
     }
 
     #[test]
