@@ -18,6 +18,9 @@ installation, or automatic mutation retry.
   registers bounded SDK MCP names and delivers `McpMessage` callbacks to the owner.
   The library itself answers MCP `initialize`, `ping`, `notifications/initialized`
   and, during control initialization, `tools/list` (with an empty list).
+  To offer tools, call `ClaudeClient::refresh_sdk_catalogs` (or
+  `refresh_sdk_catalogs_acknowledged`) after initialization so the native tool lists them
+  again, and answer the resulting `tools/list` callbacks.
   No native-observed tool is dispatched by this library.
 * `ClaudeSession::spawn_new(options, uuid)` creates with native `--session-id`;
   UUID syntax is validated and simultaneous resume is rejected before process creation.
