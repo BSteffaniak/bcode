@@ -4,7 +4,8 @@
 
 //! Optional Tantivy-backed session transcript search provider.
 //!
-//! This plugin indexes only bounded, normalized [`SessionSearchRecord`] values delivered through
+//! This plugin indexes only bounded, normalized
+//! [`SessionSearchRecord`](bcode_session_search::SessionSearchRecord) values delivered through
 //! the versioned session-search service. It never opens or understands canonical Bcode session
 //! storage.
 
@@ -401,6 +402,12 @@ impl Plugin for TantivySessionSearchPlugin {
         d.provide::<dyn SessionSearch>();
     }
 
+    /// Shut down the runtime, then release the open index; what is stored stays.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the runtime does not shut down cleanly within five seconds, leaving the index
+    /// open, or when a lock guarding the index is poisoned.
     async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
         self.runtime
             .release(Duration::from_secs(5))
@@ -449,6 +456,13 @@ fn provider_config(context: &NativeServiceContext) -> author::Result<ProviderCon
 }
 
 impl SessionSearch for TantivySessionSearchPlugin {
+    /// The provider's advertised capabilities, with content kinds taken from its settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns `unavailable` when the call did not arrive through the host, the host refuses it,
+    /// or the runtime cannot run the work, and `invalid_configuration` when the settings cannot
+    /// be read or are invalid. Every other operation of this provider can fail in these ways too.
     async fn capabilities(&self, cx: &Call) -> author::Result<contract::SessionSearchCapabilities> {
         self.run(cx, contract::OP_CAPABILITIES, |_, config, _| {
             Ok(capabilities(config).into())
@@ -456,6 +470,12 @@ impl SessionSearch for TantivySessionSearchPlugin {
         .await
     }
 
+    /// The provider's lifecycle status and coverage. With a storage root configured, this opens
+    /// the index if needed, and a failed open is reported as a degraded status, not an error.
+    ///
+    /// # Errors
+    ///
+    /// Fails only in the ways common to every operation, listed on `capabilities`.
     async fn status(&self, cx: &Call) -> author::Result<contract::SessionSearchStatus> {
         self.run(cx, contract::OP_STATUS, |provider, config, _| {
             Ok(provider.status(config).into())
@@ -463,6 +483,20 @@ impl SessionSearch for TantivySessionSearchPlugin {
         .await
     }
 
+    /// Search the index with a bounded portable query.
+    ///
+    /// # Errors
+    ///
+    /// Besides the errors common to every operation, listed on `capabilities`, returns:
+    ///
+    /// * `invalid_request` for a malformed request, or a cursor that is unreadable or belongs to
+    ///   a different query,
+    /// * `unsupported_query` when the provider's capabilities do not cover the request,
+    /// * `cancelled` when the call is cancelled,
+    /// * `invalid_configuration` when the storage root is missing or unacceptable, or the query
+    ///   targets a match field other than title or text,
+    /// * `incompatible_index` when a rebuild was interrupted or stored data is incompatible,
+    /// * `index_error` when the index cannot be opened or read, or the query cannot be parsed.
     async fn search(
         &self,
         cx: &Call,
@@ -478,6 +512,23 @@ impl SessionSearch for TantivySessionSearchPlugin {
         .await
     }
 
+    /// Apply one idempotent bounded batch of derived records. An already applied batch ID is not
+    /// applied again; the response reports a duplicate or conflicting duplicate.
+    ///
+    /// # Errors
+    ///
+    /// Besides the errors common to every operation, listed on `capabilities`, returns:
+    ///
+    /// * `invalid_request` for a malformed batch or one addressed to another provider,
+    /// * `cancelled` when the call is cancelled before the commit,
+    /// * `content_disabled` when a record's content kind is not enabled,
+    /// * `stale_generation` when the session was removed or its generation changed,
+    /// * `checkpoint_conflict` when the declared previous state differs from the retained one,
+    /// * `quota_exceeded` when the batch would take the index over its quota,
+    /// * `invalid_configuration` when the storage root is missing or unacceptable,
+    /// * `incompatible_index` when a rebuild was interrupted or stored data is incompatible,
+    /// * `index_error` when the index or provider state cannot be opened or written. The batch
+    ///   may already be committed to the index by then.
     async fn apply_batch(
         &self,
         cx: &Call,
@@ -495,6 +546,18 @@ impl SessionSearch for TantivySessionSearchPlugin {
         .await
     }
 
+    /// Remove one session's derived records, and reject later ingestion of the named generation,
+    /// or of every generation when none is named.
+    ///
+    /// # Errors
+    ///
+    /// Besides the errors common to every operation, listed on `capabilities`, returns:
+    ///
+    /// * `generation_conflict` when the retained session has a generation other than the named
+    ///   one,
+    /// * `invalid_configuration` when the storage root is missing or unacceptable,
+    /// * `incompatible_index` when a rebuild was interrupted or stored data is incompatible,
+    /// * `index_error` when the index or provider state cannot be opened or written.
     async fn remove_session(
         &self,
         cx: &Call,
@@ -506,6 +569,17 @@ impl SessionSearch for TantivySessionSearchPlugin {
         .await
     }
 
+    /// Delete the storage root and everything in it. Does nothing when no storage root is set.
+    ///
+    /// # Errors
+    ///
+    /// Besides the errors common to every operation, listed on `capabilities`, returns:
+    ///
+    /// * `confirmation_required` unless the request names this provider and carries the
+    ///   confirmation `purge-bcode.tantivy-session-search`,
+    /// * `invalid_configuration` when the storage root is unacceptable,
+    /// * `index_error` when the storage root cannot be inspected,
+    /// * `purge_failed` when it cannot be deleted.
     async fn purge(
         &self,
         cx: &Call,
@@ -517,6 +591,20 @@ impl SessionSearch for TantivySessionSearchPlugin {
         .await
     }
 
+    /// Delete everything in the storage root and create an empty index there. Records have to be
+    /// ingested again.
+    ///
+    /// # Errors
+    ///
+    /// Besides the errors common to every operation, listed on `capabilities`, returns:
+    ///
+    /// * `confirmation_required` unless the request names this provider and carries the
+    ///   confirmation `rebuild-bcode.tantivy-session-search`,
+    /// * `invalid_configuration` when the storage root is missing or unacceptable,
+    /// * `rebuild_failed` when the old data cannot be deleted or the rebuild marker cannot be
+    ///   written or removed,
+    /// * `index_error` or `incompatible_index` when the storage root cannot be inspected or the
+    ///   new index cannot be opened.
     async fn rebuild(
         &self,
         cx: &Call,
