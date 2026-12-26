@@ -121,7 +121,9 @@ impl KeymapRegistry {
     /// for later plugin registration, but never dispatched or advertised.
     ///
     /// # Errors
-    /// Rejects malformed strokes and conflicting aliases for the same stroke.
+    /// Rejects empty scopes, empty or malformed bindings, repeated spellings of one sequence
+    /// or prefix-related sequences in a scope, and registered defaults that conflict once the
+    /// new overrides apply. The previous configuration is preserved.
     pub fn configure(
         &mut self,
         overrides: BTreeMap<String, BTreeMap<String, String>>,
