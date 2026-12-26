@@ -211,7 +211,8 @@ fn config(input: &PrepareRequest, url: &Url) -> Result<String, Failure> {
 ///
 /// # Errors
 /// Returns normalized, secret-safe errors for invalid inputs, missing OIDC environment,
-/// network/rejection/bounds failures, insufficient lease budget, or unsafe/existing files.
+/// network/rejection/bounds failures, invalid responses or leases, insufficient lease budget, or
+/// unsafe/existing files.
 pub async fn prepare(input: &PrepareRequest) -> Result<PrepareResponse, &'static str> {
     let directory = private::Directory::open(Path::new(&input.directory))?;
     if let Some(workspace) = std::env::var_os("GITHUB_WORKSPACE") {

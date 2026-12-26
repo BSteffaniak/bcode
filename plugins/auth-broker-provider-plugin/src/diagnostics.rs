@@ -212,7 +212,7 @@ Some(bcode_xray::XrayCaptureAttachments::new(Vec::new())));
     }
 }
 
-/// Capture a bounded received JSON record after structural credential redaction.
+/// Capture a bounded sent or received JSON record after structural credential redaction.
 pub fn bytes(name: &str, bytes: &[u8]) {
     let Some(context) = CaptureContext::current().filter(CaptureContext::deep_capture_active)
     else {

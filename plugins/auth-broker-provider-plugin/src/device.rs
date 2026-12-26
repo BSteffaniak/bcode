@@ -75,7 +75,7 @@ pub struct Registration {
     pub daily_tokens: Option<u64>,
 }
 
-/// The broker's origin without a trailing slash. Plain HTTP is accepted on loopback only.
+/// The broker's origin without a trailing slash. Plain HTTP is accepted for `127.0.0.1` only.
 fn broker_origin(value: &str) -> Result<String, Failure> {
     let url = Url::parse(value).map_err(|_| "invalid_broker_url")?;
     let secure =
@@ -115,6 +115,7 @@ impl Device {
     /// # Errors
     /// * The broker URL or name is invalid
     /// * The file exists or cannot be written
+    /// * The system's random source fails
     pub fn create(file: &Path, broker_url: &str, name: &str) -> Result<Self, Failure> {
         if !valid_name(name) {
             return Err("invalid_device_name");
@@ -200,6 +201,8 @@ impl Device {
     ///
     /// # Errors
     /// * The broker is unreachable or does not admit this device
+    /// * The statement cannot be signed
+    /// * The broker's answer is another failure, invalid or too large
     pub async fn token(&self) -> Result<String, Failure> {
         let request = client()?
             .post(format!("{}/v1/token", self.broker_url))
@@ -216,6 +219,9 @@ impl Device {
     /// # Errors
     /// * The broker is unreachable, or this device may not use `credential`
     /// * The owner must sign in to the service again
+    /// * The credential name is invalid or unknown to the broker
+    /// * No broker token can be obtained (see [`Self::token`]), or the answer is another failure,
+    ///   invalid or too large
     pub async fn service_token(&self, credential: &str) -> Result<String, Failure> {
         if !valid_name(credential) {
             return Err("invalid_credential_name");
@@ -242,6 +248,8 @@ impl Device {
     ///
     /// # Errors
     /// * The broker is unreachable, or does not offer `credential`
+    /// * The credential name is invalid
+    /// * No broker token can be obtained (see [`Self::token`]), or the broker refuses the request
     pub async fn request(&self, credential: &str) -> Result<(), Failure> {
         if !valid_name(credential) {
             return Err("invalid_credential_name");
@@ -253,8 +261,9 @@ impl Device {
     /// Let a machine use one more credential.
     ///
     /// # Errors
-    /// * The machine or the credential is unknown
+    /// * The machine or the credential is unknown, or its name is invalid
     /// * The broker is unreachable, or this device is not an owner
+    /// * No broker token can be obtained (see [`Self::token`]), or the broker refuses the request
     pub async fn allow(&self, name: &str, credential: &str) -> Result<(), Failure> {
         if !valid_name(name) || !valid_name(credential) {
             return Err("invalid_device_or_credential_name");
@@ -267,6 +276,8 @@ impl Device {
     ///
     /// # Errors
     /// * The broker is unreachable, or this device is not an owner
+    /// * No broker token can be obtained (see [`Self::token`])
+    /// * The broker's answer is another failure, invalid or too large
     pub async fn usage(&self) -> Result<Usage, Failure> {
         #[derive(Deserialize)]
         struct Report {
@@ -297,6 +308,8 @@ impl Device {
     ///
     /// # Errors
     /// * The broker is unreachable, or this device is not an owner
+    /// * No broker token can be obtained (see [`Self::token`])
+    /// * The broker's answer is another failure, invalid or too large
     pub async fn machines(&self) -> Result<String, Failure> {
         let body = self.administer(Method::GET, "machines", None).await?;
         serde_json::from_slice::<serde_json::Value>(&body)
@@ -307,8 +320,10 @@ impl Device {
     /// Register a machine, or replace its registration.
     ///
     /// # Errors
-    /// * The registration is invalid, or names a credential the broker does not offer
+    /// * The name or registration is invalid, or names a credential the broker does not offer
     /// * The broker is unreachable, or this device is not an owner
+    /// * No broker token can be obtained (see [`Self::token`]), or the broker's answer is another
+    ///   failure
     pub async fn register(&self, name: &str, machine: &Registration) -> Result<(), Failure> {
         if !valid_name(name) {
             return Err("invalid_device_name");
@@ -321,8 +336,9 @@ impl Device {
     /// End a machine's access at once.
     ///
     /// # Errors
-    /// * The machine is unknown
+    /// * The machine is unknown, or its name is invalid
     /// * The broker is unreachable, or this device is not an owner
+    /// * No broker token can be obtained (see [`Self::token`]), or the broker refuses the request
     pub async fn remove(&self, name: &str) -> Result<(), Failure> {
         if !valid_name(name) {
             return Err("invalid_device_name");

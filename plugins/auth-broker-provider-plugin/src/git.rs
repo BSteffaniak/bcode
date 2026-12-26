@@ -49,6 +49,7 @@ fn git(home: Option<&Path>, arguments: &[&str]) -> Result<(bool, String), Failur
 /// # Errors
 /// * Git is missing, or already has other credential settings for GitHub
 /// * A path cannot be written into the settings
+/// * Git's settings cannot be read as text or added to
 pub fn connect(
     device_file: &Path,
     program: &Path,

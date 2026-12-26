@@ -170,6 +170,10 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
 
 /// Structured local handler used by the shared `bcode.cli/v1` adapter.
 /// Parsing stays caller-local; output crosses the extension as a value.
+///
+/// # Errors
+/// The future fails when `matches` do not parse as an `auth-broker` command. A failed operation
+/// is instead an outcome with exit code 1.
 pub fn invoke_structured(
     matches: clap::ArgMatches,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<CliOutcome, String>> + Send + 'static>>
@@ -359,7 +363,7 @@ async fn prepare(
     Ok(())
 }
 
-/// Portable grammar consumed by caller-local clap composition in either packaging mode.
+/// Portable declaration of `auth-broker prepare`; it describes no other operation.
 #[must_use]
 pub fn command() -> PluginCommand {
     let mut command = PluginCommand::new(
@@ -408,7 +412,8 @@ pub fn policy() -> CliCommandPolicy {
     }
 }
 
-/// Invoke the portable CLI contract without transporting clap values.
+/// Invoke the portable CLI contract without transporting clap values. Only `auth-broker prepare`
+/// without stdin is accepted.
 pub async fn invoke_portable(invocation: CliInvocation) -> CliOutcome {
     if invocation.command_name != "auth-broker.prepare"
         || invocation.command_path != ["auth-broker", "prepare"]

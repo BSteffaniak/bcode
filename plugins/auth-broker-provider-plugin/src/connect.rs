@@ -62,6 +62,7 @@ pub fn program() -> Result<PathBuf, Failure> {
 ///
 /// # Errors
 /// * A path cannot be written into the settings
+/// * The name is not a valid credential name
 pub fn claude(
     home: &Path,
     device: &Device,
@@ -94,6 +95,7 @@ pub fn claude(
 ///
 /// # Errors
 /// * A path cannot be written into the settings
+/// * The name is not a valid credential name
 pub fn codex(
     home: &Path,
     device: &Device,
@@ -227,7 +229,8 @@ impl Settings {
 ///
 /// # Errors
 /// * A tool already has another value for one of the settings, or its settings are managed elsewhere
-/// * A tool's settings cannot be read or written
+/// * A tool's settings cannot be read or written; a failed write leaves earlier tools' files changed
+/// * A TOML settings file already has some, but not all, of the settings to add
 pub fn apply(settings: &[Settings]) -> Result<(), Failure> {
     let planned: Vec<_> = settings
         .iter()

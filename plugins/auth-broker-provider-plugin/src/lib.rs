@@ -1,7 +1,9 @@
 #![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
-//! Scoped normalized text/tool model gateway client. Never handles upstream auth.
+//! Client of the owner's auth broker: a scoped normalized text/tool model provider, GitHub OIDC
+//! bootstrap, and the `auth-broker` CLI for devices, tool setup and owners. The model provider never
+//! handles upstream auth, but [`device`] and [`git`] can fetch a service's real short-lived token.
 
 mod diagnostics;
 
@@ -757,7 +759,7 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         .with_portable_cli(cli::invoke_structured)
 }
 
-/// Local-only OIDC bootstrap CLI contribution.
+/// Local-only `auth-broker` CLI contribution, with every operation of the command.
 #[must_use]
 pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
