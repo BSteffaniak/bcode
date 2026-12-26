@@ -119,8 +119,11 @@ pub fn prepare(input: &SelectionRequest) -> selection::PreparedSelection {
 
 /// Retain baseline on unavailable/malformed advice; admit whole snippets without truncation.
 ///
-/// Invalid producer envelopes admit nothing: the host must retain its original baseline. In a valid
-/// envelope, protected snippets are always admitted and do not count against the budget.
+/// Invalid producer envelopes admit nothing: the host must retain its original baseline. An envelope
+/// is invalid if its task exceeds 8192 bytes, it has more than [`selection::MAX_CANDIDATES`]
+/// candidates, IDs repeat, or any candidate, even a protected one, has a blank ID, provenance, or
+/// snippet, or one over 128, 1024, or 2048 bytes respectively. In a valid envelope, protected
+/// snippets are always admitted and do not count against the budget.
 #[must_use]
 pub fn apply(input: &ApplyRequest) -> SelectionResult {
     if !valid(&input.selection) {

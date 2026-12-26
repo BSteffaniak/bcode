@@ -51,6 +51,10 @@ fn meaningful(input: &SelectionRequest) -> bool {
 }
 
 /// Prepare plugin-owned relevance questions without performing provider work.
+///
+/// The judgement is `None` unless the task is non-blank and at most 8192 bytes, there are at most
+/// [`MAX_CANDIDATES`] candidates, each has a unique non-blank ID of at most 128 bytes and a
+/// non-blank description of at most 2048 bytes, and at least two are unprotected.
 #[must_use]
 pub fn prepare(input: &SelectionRequest) -> PreparedSelection {
     if !meaningful(input) {

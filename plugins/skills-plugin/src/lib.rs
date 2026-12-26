@@ -40,6 +40,9 @@ use bmux_tui_components::text_view::{TextViewComponent, TextViewPolicy, TextView
 
 /// The plugin's backend: serves the skill palette commands and the `skills-selection/v1` and
 /// `context-selection/v1` services.
+///
+/// Those services refuse request frames over 96 KiB and 128 KiB respectively with
+/// `invalid_request`.
 #[derive(Default)]
 pub struct SkillsPlugin;
 
