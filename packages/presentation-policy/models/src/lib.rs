@@ -35,15 +35,16 @@ pub const MAX_PLUGIN_FACT_TEXT_BYTES: usize = 256;
 pub const MAX_PLUGIN_ENUM_VALUES: usize = 16;
 /// Maximum UTF-8 bytes of one enum property value.
 pub const MAX_PLUGIN_ENUM_VALUE_BYTES: usize = 64;
-/// Maximum part-visibility or plugin-property entries in one patch.
+/// Maximum entries in any one list or map of a patch: parts, sections, plugin properties, header
+/// fields, summary sources, group bridge kinds, or revealed statuses.
 pub const MAX_PATCH_ENTRIES: usize = 64;
 /// Largest accepted preview budget, in source lines.
 pub const MAX_PREVIEW_LINES: u32 = 10_000;
-/// Largest accepted summary template, in bytes.
+/// Most bytes of a summary or header template that are used; longer templates are truncated.
 pub const MAX_SUMMARY_TEMPLATE_BYTES: usize = 256;
-/// Largest accepted blank-row spacing before or after a unit.
+/// Largest blank-row spacing before or after a unit; larger values are clamped.
 pub const MAX_SPACING: u8 = 2;
-/// Largest accepted extra indent, in columns.
+/// Largest extra indent, in columns; larger values are clamped.
 pub const MAX_INDENT: u8 = 8;
 /// Smallest run of units that may form a group: a group of one presents a single unit through
 /// its group's header.
@@ -449,7 +450,8 @@ pub enum Disclosure {
     Summary,
     /// Header only.
     Collapsed,
-    /// Not shown individually; represented by a count marker.
+    /// Not shown individually; represented by a count marker unless
+    /// [`hidden_marker`](PropertyPatch::hidden_marker) is off.
     Hidden,
 }
 
@@ -507,9 +509,10 @@ pub enum GroupBy {
     Consecutive,
     /// Consecutive invocations of the same tool.
     SameTool,
-    /// Consecutive units from the same producer.
+    /// Consecutive tool units from the same producer.
     SameProducer,
-    /// Every tool unit of a turn.
+    /// Consecutive tool units of one turn. Groups form as with
+    /// [`Consecutive`](Self::Consecutive), which never crosses turns either.
     Turn,
 }
 
@@ -726,7 +729,8 @@ pub enum SectionLabels {
 pub enum SummarySource {
     /// Producer-supplied summary.
     Plugin,
-    /// First non-blank line of the first visible body section.
+    /// First non-blank line of the unit's body; tool units look in visible output, result, and
+    /// visual sections before other visible ones.
     FirstLine,
     /// The summary template.
     Template,
@@ -812,7 +816,7 @@ pub enum Placement {
     /// In the transcript flow.
     #[default]
     Inline,
-    /// Docked outside the transcript flow.
+    /// Docked outside the transcript flow. The terminal renderer does not act on this yet.
     Docked,
 }
 
@@ -1100,7 +1104,7 @@ impl FactRange {
 ///
 /// Deserializes from a value or list of values (equality, or one of) or from
 /// a `{ gt, gte, lt, lte }` table with at least one bound (an integer range).
-/// Units without the fact never match.
+/// Units without the fact never match, except under an empty list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum FactCondition {
