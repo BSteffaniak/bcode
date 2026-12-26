@@ -23,13 +23,16 @@ pub const HISTORY_PAGE_EVENTS: usize = 200;
 #[derive(Debug, Subcommand)]
 pub enum PageCommand {
     /// Write a page as a self-contained `.html` file.
+    ///
+    /// Only the newest 4,000 session events are searched.
     Export {
         /// Page id (from a page tool result or a `page id=...` fence).
         page_id: String,
         /// Session that owns the page.
         #[arg(long)]
         session: SessionId,
-        /// Output file; defaults to `<page-id>.html` in the current directory.
+        /// Output file, overwritten if it exists; defaults to `<page-id>.html` in the current
+        /// directory.
         #[arg(long, short)]
         output: Option<PathBuf>,
     },

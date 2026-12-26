@@ -313,6 +313,8 @@ fn build_info() -> &'static bcode_build_info::BuildInfo {
 
 /// Parse CLI arguments and run the requested command.
 ///
+/// `--help`, `--version` and argument errors exit the process.
+///
 /// # Errors
 ///
 /// Returns an error when the requested command fails.
@@ -359,6 +361,8 @@ fn initialize_process_executables() -> Result<(), CliError> {
 
 /// Parse CLI arguments and run with caller-provided static bundled plugins.
 ///
+/// `--help`, `--version` and argument errors exit the process.
+///
 /// # Errors
 /// Returns an error when the requested command fails.
 ///
@@ -377,6 +381,7 @@ pub async fn run_with_static_bundled(
 /// Handles are filtered by resolved config before descriptor calls.
 /// The loader must verify embedded identity and selected source, retain activation
 /// authority, and avoid changing the process config/state context.
+/// `--help`, `--version` and argument errors exit the process.
 ///
 /// # Errors
 /// Returns startup, selection, command, extension or local presentation failure.
@@ -2936,7 +2941,7 @@ struct Cli {
     /// Do not automatically discover external credentials or suggest cached discoveries.
     #[arg(long, global = true)]
     no_credential_discovery: bool,
-    /// Force the onboarding/setup-map flow.
+    /// Run the onboarding/setup-map flow instead of the given built-in command.
     #[arg(long = "onboard", global = true)]
     onboard: bool,
     #[command(flatten)]
@@ -3018,6 +3023,9 @@ enum Commands {
         command: harness::HarnessCommand,
     },
     /// Execute one prompt headlessly with explicit trusted configuration and JSON settlement.
+    ///
+    /// Requires `--config-only`, `--profile` (given before `run`), and an absolute
+    /// `--state-root` that does not exist yet, inside an existing directory.
     Run(headless::RunOptions),
     /// Bounded non-conversational advisory judgement operations.
     Judgement {
@@ -3040,7 +3048,8 @@ enum Commands {
         remove: bool,
     },
     Onboard {
-        /// Reset onboarding progress before launching the setup map.
+        /// Delete the whole settings database, not only onboarding progress, before
+        /// launching the setup map.
         #[arg(long)]
         reset: bool,
         /// Print detected onboarding state without launching the TUI.
@@ -3049,13 +3058,13 @@ enum Commands {
         /// Print a non-interactive onboarding summary.
         #[arg(long)]
         non_interactive: bool,
-        /// Preselect a provider path for onboarding.
+        /// Print a provider hint; it is neither preselected nor configured.
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
         /// Do not launch a session after onboarding completes.
         #[arg(long)]
         skip_launch: bool,
-        /// Reopen the setup map as Settings / Control Center.
+        /// Record Settings / Control Center mode; the setup map opens unchanged.
         #[arg(long)]
         control_center: bool,
         /// Securely import one detected environment credential into sshenv.
@@ -3195,7 +3204,8 @@ enum Commands {
         /// Admit the turn at background scheduling priority.
         #[arg(long)]
         background: bool,
-        /// Print exact canonical `TurnAdmission` as JSON (terminal result with --wait).
+        /// Print exact canonical `TurnAdmission` as JSON (terminal result with --wait;
+        /// submission receipt with --follow-up or --steering).
         #[arg(long)]
         json: bool,
         /// Observe this exact turn's terminal outcome; timeout leaves work running by default.
@@ -3643,9 +3653,9 @@ enum SessionCommand {
         #[arg(long)]
         clear: bool,
     },
-    /// Read a bounded artifact byte range as JSON, including reference and availability metadata.
     /// Explicit sensitive diagnostic read of a retained canonical trace capture.
     TraceRange(TraceRangeArgs),
+    /// Read a bounded artifact byte range as JSON, including reference and availability metadata.
     ArtifactRange(ArtifactRangeArgs),
     /// List agent profiles available from the daemon for session selection.
     Agents {
@@ -4379,7 +4389,7 @@ enum SessionCommand {
     /// Forcefully terminate the verified daemon owning a session.
     KillOwner {
         session_id: SessionId,
-        /// Skip the destructive-action confirmation prompt.
+        /// Confirm forceful termination (required; there is no prompt).
         #[arg(long)]
         yes: bool,
     },
@@ -4620,10 +4630,10 @@ enum ModelCommand {
         json: bool,
     },
     Verify {
-        /// Prompt sent to each model.
+        /// Probe prompt; any value other than the default is rejected.
         #[arg(long, default_value = "say ok")]
         prompt: String,
-        /// Maximum number of models to verify after filtering.
+        /// Maximum number of models to verify after filtering (default and upper limit: 16).
         #[arg(long)]
         max_models: Option<usize>,
         /// Model id wildcard filter. Supports `*` globs.
@@ -4635,7 +4645,7 @@ enum ModelCommand {
         /// Output JSON report path.
         #[arg(long)]
         output: Option<PathBuf>,
-        /// Request timeout in seconds.
+        /// Request timeout in seconds (1 to 60).
         #[arg(long, default_value_t = 20)]
         timeout_seconds: u64,
         /// Exact model ids to probe, including models absent from discovery.
@@ -4691,7 +4701,7 @@ struct VerifyImagesArgs {
     /// Generate two nonsensitive, order-sensitive images from a reproducible seed.
     #[arg(long, conflicts_with_all = ["image", "question", "expected_answer"])]
     generated_seed: Option<u64>,
-    /// Ordered PNG, JPEG, GIF, or WebP fixtures; repeat --image (maximum eight).
+    /// Ordered PNG, JPEG, GIF, or WebP fixtures; repeat --image (maximum eight, 3 MiB total).
     #[arg(long)]
     image: Vec<PathBuf>,
     /// Question about the image; the answer must not appear in this question.
@@ -5041,7 +5051,8 @@ enum AuthResetsCommand {
 
 #[derive(Debug, Subcommand)]
 enum AuthPrimeCommand {
-    /// Prime all subscription auth profiles in a provider/auth pool.
+    /// Prime all subscription auth profiles in a provider/auth pool, stopping at the first
+    /// failure.
     Run {
         #[arg(default_value = "openai")]
         pool: String,
@@ -5057,7 +5068,8 @@ enum AuthPrimeCommand {
         /// Prime even when windows appear already active.
         #[arg(long)]
         force: bool,
-        /// Show what would be primed without sending requests.
+        /// Show what would be primed without sending priming requests; usage windows are
+        /// still refreshed from the provider.
         #[arg(long)]
         dry_run: bool,
         /// Print JSON output.
