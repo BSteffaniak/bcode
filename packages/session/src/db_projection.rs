@@ -10,8 +10,9 @@ use switchy::database::{Database, DatabaseValue, query::FilterableQuery};
 /// One current checkpointed materialized projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaterializedProjection {
-    /// Projected current session state.
+    /// Accepted submissions and their activation state.
     Submissions,
+    /// Projected current session state.
     SessionState,
     /// User-authored input history.
     InputHistory,

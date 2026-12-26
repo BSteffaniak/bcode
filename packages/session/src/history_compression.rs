@@ -25,7 +25,7 @@ pub struct HistoryCompressionPage {
     pub compressed: usize,
     /// Payload-column bytes saved, excluding database free-page reclamation.
     pub saved_bytes: u64,
-    /// Exclusive continuation position. None means no more canonical rows were found.
+    /// `start_sequence` of the next page. None means no more canonical rows were found.
     pub next_sequence: Option<u64>,
     /// Captured canonical tail for a finite sweep; retain it on subsequent page requests.
     pub through_sequence: Option<u64>,
@@ -51,6 +51,8 @@ pub async fn compress_history_page(
 }
 
 /// Compress a bounded history page with access age and per-event age checked under ownership.
+///
+/// `age` is `(now_ms, minimum_age_ms)`; `None` skips both checks.
 ///
 /// # Errors
 /// Rejects dirty registry state, unknown access evidence and the same failures as explicit

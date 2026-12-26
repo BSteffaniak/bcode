@@ -6729,7 +6729,6 @@ impl SessionSnapshot {
     }
 }
 
-/// Live text stream keys finalized by a durable native observation page.
 /// The harness generation whose transient live streams can receive no further durable segment
 /// once `operation` commits: its foreground native turn ended, or its transport is gone.
 fn external_harness_live_streams_ended(

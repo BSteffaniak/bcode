@@ -124,7 +124,8 @@ pub fn read_artifact_range(
 /// Result of explicit offline artifact maintenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactStorageOutcome {
-    /// No replacement was performed because the candidate did not save enough file bytes.
+    /// No replacement was performed because the candidate did not save enough file bytes, or the
+    /// session or artifact is younger than the requested age.
     Unchanged,
     /// The candidate was published at the original path.
     Compressed {
@@ -399,6 +400,8 @@ async fn run_cancellable_artifact_work<T: Send + 'static>(
 }
 
 /// Compress a finalized reference only if its durable access age still meets the supplied policy.
+///
+/// `age` is `(now_ms, minimum_age_ms)`; `None` skips the check.
 ///
 /// # Errors
 /// Returns an error for unknown/stale access evidence or any finalized maintenance failure.

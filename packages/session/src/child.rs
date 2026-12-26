@@ -203,12 +203,12 @@ impl SessionManager {
 
     /// Read a bounded indexed child window without loading the catalog or owning sessions.
     ///
-    /// At most `limit` child projections are inspected. The parent-local canonical checkpoint
+    /// At most `limit + 1` child IDs are read. The parent-local canonical checkpoint
     /// establishes coverage independently of pagination. Unresolved publication intents or
     /// historical/missing/damaged projection state remain incomplete until explicit maintenance.
     ///
     /// # Errors
-    /// Returns an error for an invalid work budget; individual observation failures are page issues.
+    /// Returns an error when the parent's index is unavailable, stale or malformed.
     async fn observed_child_index(
         &self,
         store: &crate::SessionStoreExecutor,

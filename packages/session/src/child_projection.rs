@@ -85,6 +85,8 @@ fn invalid() -> SessionDbError {
 
 impl SessionDb {
     /// Bounded parent-local direct-child index; returns coverage independently of pagination.
+    ///
+    /// A page holds at most 129 children, even when `limit` is larger.
     /// # Errors
     /// Fails for absent/stale checkpoints, missing schema, or malformed relationships.
     pub async fn direct_child_page(

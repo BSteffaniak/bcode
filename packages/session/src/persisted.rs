@@ -591,7 +591,7 @@ pub enum PersistedSessionEventError {
     /// Persisted JSON was malformed or incompatible with known DTOs.
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    /// Persisted event uses a future schema version not supported by this build.
+    /// Persisted event uses an older or newer schema version than this build.
     #[error(
         "unsupported persisted session event schema version {actual}; current version is {current}"
     )]

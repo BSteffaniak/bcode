@@ -2106,6 +2106,8 @@ impl SessionDb {
 
     /// Return latest runtime-work projection rows.
     ///
+    /// Returns the newest `limit` rows, oldest first; a zero `limit` returns all rows.
+    ///
     /// # Errors
     ///
     /// Returns an error if the projection query fails or a row is malformed.

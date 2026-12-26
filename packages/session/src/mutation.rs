@@ -579,7 +579,7 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error when the session does not exist or is not writable.
+    /// Returns an error when the session does not exist.
     pub async fn set_current_agent(
         &self,
         session_id: SessionId,
