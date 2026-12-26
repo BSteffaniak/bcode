@@ -7,7 +7,10 @@ fn config(label: &str) -> ResolvedPluginConfig {
         .with_state_root(PathBuf::from(format!("/test/{label}")))
         .with_secret_resolver(Arc::new(move |_, _, value| {
             assert_eq!(value, &serde_json::json!(label));
-            Ok(BTreeMap::from([("secret".to_owned(), label.clone())]))
+            Ok(BTreeMap::from([(
+                "view-test/test/secret".to_owned(),
+                label.clone(),
+            )]))
         }))
 }
 
@@ -16,7 +19,15 @@ fn lifecycle() -> i32 {
 }
 
 fn service(invocation: &mut test_backend::TestInvocation<'_>) -> ServiceResponse {
-    ServiceResponse::json(&invocation.context.config).unwrap()
+    let read = invocation
+        .context
+        .host
+        .configured_credentials([("test", "secret")]);
+    let secret = tokio::runtime::Handle::current()
+        .block_on(read)
+        .ok()
+        .and_then(|credentials| credentials.get("test", "secret").map(str::to_owned));
+    ServiceResponse::json(&(&invocation.context.config, secret)).unwrap()
 }
 
 fn runtime(concurrency: PluginConcurrencyConfig) -> PluginRuntimeHost {
@@ -64,14 +75,16 @@ async fn invoke(view: &PluginServiceConfigView) -> ServiceResponse {
     .unwrap()
 }
 
+/// The configuration the invocation was given, and the configured credential it read.
+fn observed(response: &ServiceResponse) -> (PluginConfigContext, Option<String>) {
+    serde_json::from_slice(&response.payload).unwrap()
+}
+
 fn assert_config(response: &ServiceResponse, label: &str) {
-    let context: PluginConfigContext = serde_json::from_slice(&response.payload).unwrap();
+    let (context, secret) = observed(response);
     assert_eq!(context.config, serde_json::json!(label));
     assert_eq!(context.redacted_config, serde_json::json!("redacted"));
-    assert_eq!(
-        context.secrets.get("secret").map(String::as_str),
-        Some(label)
-    );
+    assert_eq!(secret.as_deref(), Some(label));
     assert_eq!(
         context.state_root,
         Some(PathBuf::from(format!("/test/{label}")))
@@ -171,7 +184,7 @@ async fn invocation_credentials_do_not_become_view_configuration_or_leak_to_next
     let runtime = runtime(PluginConcurrencyConfig::Exclusive);
     let configured = view(&runtime, "configured");
     let bridge = PluginInvocationBridge::new(|_, _| Err("unused".to_owned())).with_credentials(
-        Arc::new(|_, _| panic!("service must not request credentials")),
+        Arc::new(|_, _| panic!("service must not select credentials")),
     );
     let response = configured
         .invoke_service_with_bridge_scoped(
@@ -184,8 +197,8 @@ async fn invocation_credentials_do_not_become_view_configuration_or_leak_to_next
         )
         .await
         .unwrap();
-    let context: PluginConfigContext = serde_json::from_slice(&response.payload).unwrap();
-    assert!(context.secrets.is_empty());
+    let (context, secret) = observed(&response);
+    assert_eq!(secret, None);
     assert_eq!(context.config, serde_json::json!("configured"));
     assert_config(&invoke(&configured).await, "configured");
     drop(configured);
@@ -238,10 +251,9 @@ async fn invocation_credential_delivery_never_receives_configuration_secrets() {
         PluginCredentialDelivery::Invocation,
     );
     let configured = view(&runtime, "configured");
-    // No resolver is offered, yet the configuration still carries no secret map.
-    let context: PluginConfigContext =
-        serde_json::from_slice(&invoke(&configured).await.payload).unwrap();
-    assert!(context.secrets.is_empty());
+    // No resolver is offered, yet the configured credentials are still refused.
+    let (context, secret) = observed(&invoke(&configured).await);
+    assert_eq!(secret, None);
     assert_eq!(context.config, serde_json::json!("configured"));
     drop(configured);
     runtime.deactivate_all().await.unwrap();

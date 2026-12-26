@@ -31,6 +31,7 @@ use bcode_harness_models::{
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::activation;
+use bcode_plugin_sdk::definition::invocation_services::ConfiguredCredentials;
 use bcode_plugin_sdk::definition::product_service_context;
 use bcode_plugin_sdk::harness::admit_harness_request;
 use bcode_plugin_sdk::{NativeServiceContext, ServiceCancellation, ServiceEventEmitter};
@@ -197,6 +198,35 @@ fn auth_contribution() -> bcode_provider_auth_models::AuthProviderContribution {
     }
 }
 
+/// Whether `instance` signs in with a key Bcode keeps.
+fn uses_key(instance: &HarnessInstance) -> bool {
+    instance.auth.custody == AuthCustodyMode::VaultManaged
+}
+
+/// Whether serving `request` hands the native process a key.
+fn needs_key(request: &HarnessRequest) -> bool {
+    match &request.kind {
+        HarnessRequestKind::Open { .. } => uses_key(&request.instance),
+        HarnessRequestKind::AuthBegin { request } => request.method_id == "api_key",
+        _ => false,
+    }
+}
+
+/// The credentials configured for `instance`'s provider, and which provider it is. A key that
+/// cannot be read is a missing one: the operation that needs it refuses.
+async fn configured_key(
+    context: &NativeServiceContext,
+    instance: &HarnessInstance,
+) -> Option<(String, ConfiguredCredentials)> {
+    let provider = instance.auth.provider_id.clone();
+    let credentials = context
+        .host
+        .configured_credentials([(provider.as_str(), "api_key")])
+        .await
+        .ok()?;
+    Some((provider, credentials))
+}
+
 fn state_unavailable() -> Error {
     Error::service("unavailable", "Codex harness state unavailable")
 }
@@ -207,13 +237,19 @@ impl CodexHarnessPlugin {
     /// Run `work` off the host's executor with the settings, credentials and cancellation of
     /// the invocation `cx` serves.
     ///
+    /// The work gets the configured key of `key_of`'s provider, when there is one: it is read
+    /// from the host here, before the work takes a thread and the plugin's state.
+    ///
     /// Work outlives an abandoned wait: a native mutation in progress is always recorded.
     async fn run<T: Send + 'static>(
         &self,
         cx: &Call,
         interface_id: &str,
         operation: &str,
-        work: impl FnOnce(&CodexHarness, &NativeServiceContext) -> author::Result<T> + Send + 'static,
+        key_of: Option<&HarnessInstance>,
+        work: impl FnOnce(&CodexHarness, &NativeServiceContext, Option<&str>) -> author::Result<T>
+        + Send
+        + 'static,
     ) -> author::Result<T> {
         let context = product_service_context(
             cx,
@@ -222,9 +258,20 @@ impl CodexHarnessPlugin {
             operation,
             ServiceEventEmitter::default(),
         )?;
+        let key = match key_of {
+            Some(instance) => configured_key(&context, instance).await,
+            None => None,
+        };
         let harness = Arc::clone(&self.harness);
         self.runtime
-            .run_blocking(move || work(&harness, &context))
+            .run_blocking(move || {
+                work(
+                    &harness,
+                    &context,
+                    key.as_ref()
+                        .and_then(|(provider, key)| key.get(provider, "api_key")),
+                )
+            })
             .await
             .map_err(|_| state_unavailable())?
     }
@@ -240,7 +287,8 @@ impl CodexHarnessPlugin {
             cx,
             bcode_harness_models::contract::INTERFACE_ID_STR,
             operation.as_str(),
-            move |harness, context| harness.serve(&request, context),
+            needs_key(&request).then_some(&request.instance.clone()),
+            move |harness, context, key| harness.serve(&request, context, key),
         )
         .await
     }
@@ -264,7 +312,12 @@ impl CodexHarnessPlugin {
             cx,
             bcode_harness_models::models_contract::INTERFACE_ID_STR,
             operation,
-            move |harness, context| harness.lock()?.serve_models(&request, context),
+            (matches!(
+                request.kind,
+                bcode_harness_models::HarnessModelsRequestKind::OpenSelected { .. }
+            ) && uses_key(&request.instance))
+            .then_some(&request.instance.clone()),
+            move |harness, context, key| harness.lock()?.serve_models(&request, context, key),
         )
         .await
     }
@@ -279,7 +332,8 @@ impl CodexHarnessPlugin {
             cx,
             bcode_harness_models::recovery_contract::INTERFACE_ID_STR,
             operation.clone().as_str(),
-            move |harness, context| {
+            None,
+            move |harness, context, _| {
                 harness
                     .lock()?
                     .recovery_evidence(operation.as_str(), request, context)
@@ -306,7 +360,8 @@ impl bcode_harness_models::candidates_contract::v1::HarnessCandidates for CodexH
             cx,
             bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
             bcode_harness_models::candidates_contract::OP_DISCOVER_CANDIDATES.as_str(),
-            move |_, _| candidates::discover_response(&request),
+            None,
+            move |_, _, _| candidates::discover_response(&request),
         )
         .await
     }
@@ -320,7 +375,8 @@ impl bcode_harness_models::candidates_contract::v1::HarnessCandidates for CodexH
             cx,
             bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
             bcode_harness_models::candidates_contract::OP_PREPARE_CANDIDATE.as_str(),
-            move |_, _| candidates::prepare_response(&request),
+            None,
+            move |_, _, _| candidates::prepare_response(&request),
         )
         .await
     }
@@ -365,7 +421,8 @@ impl bcode_harness_models::terminal_auth_contract::v1::HarnessTerminalAuth for C
             cx,
             bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR,
             bcode_harness_models::terminal_auth_contract::OP_PREPARE_LOGIN.as_str(),
-            move |_, context| terminal_auth::prepare_login(request, context),
+            None,
+            move |_, context, _| terminal_auth::prepare_login(request, context),
         )
         .await
     }
@@ -387,7 +444,8 @@ macro_rules! tool_queue_operations {
                     cx,
                     bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR,
                     stringify!($operation),
-                    move |harness, context| harness.tool_queue(request, &context.cancellation),
+                    None,
+                    move |harness, context, _| harness.tool_queue(request, &context.cancellation),
                 )
                 .await
             })+
@@ -452,11 +510,12 @@ impl CodexHarness {
         &self,
         request: &HarnessRequest,
         context: &NativeServiceContext,
+        key: Option<&str>,
     ) -> author::Result<HarnessServiceResponse> {
         if let HarnessRequestKind::Observe { request: observe } = &request.kind {
             self.wait_for_observations(&request.instance, observe, &context.cancellation);
         }
-        self.lock()?.serve(request, context)
+        self.lock()?.serve(request, context, key)
     }
 
     /// Serve one valid tool queue request.
@@ -610,6 +669,7 @@ impl PluginState {
         &mut self,
         request: &HarnessRequest,
         context: &NativeServiceContext,
+        key: Option<&str>,
     ) -> author::Result<HarnessServiceResponse> {
         if context.cancellation.is_cancelled() {
             return Err(Error::service(
@@ -617,7 +677,7 @@ impl PluginState {
                 "Codex harness invocation cancelled",
             ));
         }
-        let kind = self.handle(request, context).unwrap_or_else(|error| {
+        let kind = self.handle(request, context, key).unwrap_or_else(|error| {
             HarnessServiceResponseKind::Failure {
                 response: failure(error),
             }
@@ -641,6 +701,7 @@ impl PluginState {
         &mut self,
         request: &HarnessRequest,
         context: &NativeServiceContext,
+        key: Option<&str>,
     ) -> Result<HarnessServiceResponseKind, CodexError> {
         let instance = &request.instance;
         let configuration = config::Config::from_context(context)?;
@@ -666,7 +727,7 @@ impl PluginState {
                 })
             }
             HarnessRequestKind::Open { request: open } => {
-                self.handle_open(instance, open, context, None)
+                self.handle_open(instance, open, key, None)
             }
             HarnessRequestKind::Submit { target, submission } => {
                 Ok(HarnessServiceResponseKind::Receipt {
@@ -713,7 +774,7 @@ impl PluginState {
                     },
                 })
             }
-            kind => self.handle_auth(instance, kind, context, &configuration),
+            kind => self.handle_auth(instance, kind, key, &configuration),
         }
     }
 
@@ -721,7 +782,7 @@ impl PluginState {
         &mut self,
         instance: &HarnessInstance,
         kind: &HarnessRequestKind,
-        context: &NativeServiceContext,
+        key: Option<&str>,
         configuration: &config::Config,
     ) -> Result<HarnessServiceResponseKind, CodexError> {
         match kind {
@@ -755,10 +816,7 @@ impl PluginState {
                 self.terminal_login_step(instance, kind, auth, configuration)
             }
             HarnessRequestKind::AuthBegin { request: auth } if auth.method_id == "api_key" => {
-                let key = context
-                    .credentials()
-                    .get(&instance.auth.provider_id, "api_key")
-                    .ok_or(CodexError::Configuration)?;
+                let key = key.ok_or(CodexError::Configuration)?;
                 let status = self.auth_owner(instance, configuration)?.vault_key(key)?;
                 Ok(HarnessServiceResponseKind::AuthStep {
                     response: HarnessAuthStep {
@@ -884,7 +942,7 @@ impl PluginState {
         &mut self,
         instance: &HarnessInstance,
         open: &HarnessOpenRequest,
-        context: &NativeServiceContext,
+        key: Option<&str>,
         selection: Option<&bcode_harness_models::HarnessModelSelection>,
     ) -> Result<HarnessServiceResponseKind, CodexError> {
         if let Some(owner) = self.owners.get(&open.session_id) {
@@ -924,13 +982,8 @@ impl PluginState {
                 native_version: "unverified-app-server-v2".to_owned(),
                 generation: open.generation,
             });
-        let key = if instance.auth.custody == AuthCustodyMode::VaultManaged {
-            Some(
-                context
-                    .credentials()
-                    .get(&instance.auth.provider_id, "api_key")
-                    .ok_or(CodexError::Configuration)?,
-            )
+        let key = if uses_key(instance) {
+            Some(key.ok_or(CodexError::Configuration)?)
         } else {
             None
         };
@@ -1565,13 +1618,13 @@ mod tests {
         let cancelled = ServiceCancellation::default();
         cancelled.cancel();
         assert_eq!(
-            code(harness.serve(&inspect(), &context(cancelled))),
+            code(harness.serve(&inspect(), &context(cancelled), None)),
             "invalid_request"
         );
         // Nothing is launched after a release.
         harness.release();
         assert_eq!(
-            code(harness.serve(&inspect(), &context(ServiceCancellation::default()))),
+            code(harness.serve(&inspect(), &context(ServiceCancellation::default()), None)),
             "unavailable"
         );
     }

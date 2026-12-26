@@ -8,18 +8,29 @@ use std::sync::atomic::AtomicBool;
 const SECRET: &str = "granted-secret";
 const PROMPT: Duration = Duration::from_secs(5);
 
-/// Call `operation` of the hello example with `credentials` offered to the call.
+/// Call one operation of the hello example with `credentials` offered to the call.
 fn call<E: TypedServiceEndpoint>(
     plugin: &LoadedPlugin,
     request: &E::Request,
     credentials: &SensitiveCredentialResolver,
     cancellation: &ServiceCancellation,
 ) -> E::Response {
+    let credentials = Some(Arc::clone(credentials));
+    call_with::<E>(plugin, &plugin.config, request, credentials, cancellation)
+}
+
+fn call_with<E: TypedServiceEndpoint>(
+    plugin: &LoadedPlugin,
+    config: &ResolvedPluginConfig,
+    request: &E::Request,
+    credentials: Option<SensitiveCredentialResolver>,
+    cancellation: &ServiceCancellation,
+) -> E::Response {
     let mut events = Vec::new();
     let response = plugin
         .invoke_service_with_config(
-            &plugin.config,
-            Some(Arc::clone(credentials)),
+            config,
+            credentials,
             contract::INTERFACE_ID_STR,
             E::OPERATION,
             bcode_plugin_sdk::endpoint_request_payload::<E>(request).expect("request encodes"),
@@ -140,6 +151,63 @@ fn assert_an_ended_invocation_is_closed(plugin: &LoadedPlugin) {
     assert_eq!(asked.load(Ordering::SeqCst), 0);
 }
 
+/// The credentials a plugin's configuration names, for a plugin that takes them that way.
+fn assert_configured_credentials(plugin: &LoadedPlugin) {
+    let holding = |value: &str| {
+        let value = value.to_owned();
+        plugin
+            .config
+            .clone()
+            .with_secret_resolver(Arc::new(move |_, _, _| {
+                Ok(BTreeMap::from([
+                    ("example.hello/mine/api_key".to_owned(), value.clone()),
+                    ("example.hello/blank/api_key".to_owned(), " ".to_owned()),
+                    ("other.plugin/theirs/api_key".to_owned(), value.clone()),
+                ]))
+            }))
+    };
+    let check = |config: &ResolvedPluginConfig, provider: &str, offered| {
+        call_with::<client::CheckConfiguredCredentialEndpoint>(
+            plugin,
+            config,
+            &client::CheckConfiguredCredentialRequest {
+                provider: provider.to_owned(),
+                expected: SECRET.to_owned(),
+            },
+            offered,
+            &ServiceCancellation::default(),
+        )
+    };
+    assert_eq!(check(&holding(SECRET), "mine", None), "expected");
+    // Each call resolves the configuration it was made with.
+    assert_eq!(check(&holding("another"), "mine", None), "other");
+    assert_eq!(check(&holding(SECRET), "theirs", None), "absent");
+    assert_eq!(check(&holding(SECRET), "blank", None), "absent");
+    assert_eq!(check(&plugin.config, "mine", None), "absent");
+    assert_eq!(
+        check(&holding(&"x".repeat(16_385)), "mine", None),
+        "credential 'example.hello/mine/api_key' is too large or malformed"
+    );
+    let broken = plugin
+        .config
+        .clone()
+        .with_secret_resolver(Arc::new(|_, _, _| Err("reference is unset".to_owned())));
+    assert_eq!(check(&broken, "mine", None), "reference is unset");
+    // A broken reference fails the read, not a call that reads none.
+    call_with::<client::KeepHostEndpoint>(
+        plugin,
+        &broken,
+        &(),
+        None,
+        &ServiceCancellation::default(),
+    );
+    // A host that offers selections offers nothing beside them.
+    assert_eq!(
+        check(&holding(SECRET), "mine", Some(granting().0)),
+        "refused"
+    );
+}
+
 fn assert_invocation_services(plugin: &LoadedPlugin) {
     assert_reads_are_admitted_and_bounded(plugin);
     assert_cancellation_before_dispatch_reaches_no_host(plugin);
@@ -155,4 +223,43 @@ fn bundled_plugin_awaits_the_services_of_its_invocation() {
 #[test]
 fn dynamic_plugin_awaits_the_services_of_its_invocation() {
     assert_invocation_services(&tests::load_dynamic_hello_plugin().0);
+}
+
+/// `plugin` as one that takes the credentials its configuration names.
+fn configured(mut plugin: tests::ActivatedNativeTestPlugin) -> tests::ActivatedNativeTestPlugin {
+    let holder = "example.hello/mine/api_key";
+    let selecting = plugin
+        .0
+        .config
+        .clone()
+        .with_secret_resolver(Arc::new(|_, _, _| {
+            Ok(BTreeMap::from([(holder.to_owned(), SECRET.to_owned())]))
+        }));
+    assert_eq!(
+        call_with::<client::CheckConfiguredCredentialEndpoint>(
+            &plugin.0,
+            &selecting,
+            &client::CheckConfiguredCredentialRequest {
+                provider: "mine".to_owned(),
+                expected: SECRET.to_owned(),
+            },
+            None,
+            &ServiceCancellation::default(),
+        ),
+        "refused",
+        "invocation delivery takes no configured credential"
+    );
+    let loaded = Arc::get_mut(&mut plugin.0).expect("the plugin is not shared");
+    loaded.manifest.credential_delivery = PluginCredentialDelivery::Configuration;
+    plugin
+}
+
+#[test]
+fn bundled_plugin_reads_only_its_own_configured_credentials() {
+    assert_configured_credentials(&configured(tests::load_static_hello_plugin()).0);
+}
+
+#[test]
+fn dynamic_plugin_reads_only_its_own_configured_credentials() {
+    assert_configured_credentials(&configured(tests::load_dynamic_hello_plugin()).0);
 }

@@ -55,7 +55,6 @@ pub use bmux_plugin_sdk::TypedServiceEndpoint;
 
 pub use bcode_agent_profile::{ToolPolicyIdentity, ToolPolicyOperation, ToolPolicyPreparation};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{
     Arc, Condvar, Mutex,
@@ -1806,54 +1805,22 @@ pub struct NativeServiceContext {
     pub transient_progress_limits: TransientProgressLimits,
 }
 
-/// Semantic credentials delivered by the host for the current plugin invocation.
-///
-/// Credential lookup is scoped to the plugin identity already bound by the host. Plugin code names
-/// only the provider and canonical credential; it never constructs host storage keys or supplies a
-/// plugin owner.
-#[derive(Debug, Clone, Copy)]
-pub struct PluginCredentials<'a> {
-    plugin_id: &'a str,
-    secrets: &'a BTreeMap<String, String>,
-}
-
-impl<'a> PluginCredentials<'a> {
-    /// Return one host-delivered semantic credential.
-    #[must_use]
-    pub fn get(&self, provider_id: &str, credential_id: &str) -> Option<&'a str> {
-        semantic_credential_id(provider_id, "provider_id").ok()?;
-        semantic_credential_id(credential_id, "credential_id").ok()?;
-        self.secrets
-            .get(&format!("{}/{provider_id}/{credential_id}", self.plugin_id))
-            .map(String::as_str)
-    }
-
-    /// Require one host-delivered semantic credential.
-    ///
-    /// # Errors
-    ///
-    /// Returns a secret-safe error when either identifier is invalid or the credential was not
-    /// delivered for this invocation.
-    pub fn require(
-        &self,
-        provider_id: &str,
-        credential_id: &str,
-    ) -> Result<&'a str, PluginCredentialError> {
-        semantic_credential_id(provider_id, "provider_id")?;
-        semantic_credential_id(credential_id, "credential_id")?;
-        self.get(provider_id, credential_id)
-            .ok_or(PluginCredentialError::Unavailable)
-    }
-}
-
 /// Secret-safe semantic credential lookup failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginCredentialError {
     /// An identifier is empty, longer than 128 bytes, or has characters other than ASCII
     /// alphanumerics, `.`, `-` and `_`.
-    InvalidIdentifier { field: &'static str },
-    /// No such credential is available to this invocation.
+    InvalidIdentifier {
+        /// Which part of the name.
+        field: &'static str,
+    },
+    /// The host delivers no such credential to this invocation.
     Unavailable,
+    /// A secret reference of the plugin's configuration did not resolve.
+    Unresolved {
+        /// Which reference and why, without secret material.
+        message: String,
+    },
 }
 
 impl std::fmt::Display for PluginCredentialError {
@@ -1864,6 +1831,12 @@ impl std::fmt::Display for PluginCredentialError {
             }
             Self::Unavailable => {
                 formatter.write_str("credential is unavailable for this plugin invocation")
+            }
+            Self::Unresolved { message } => {
+                write!(
+                    formatter,
+                    "configured credential did not resolve: {message}"
+                )
             }
         }
     }
@@ -1893,9 +1866,6 @@ pub struct PluginConfigContext {
     /// Counterpart of `config` with sensitive values redacted.
     #[serde(default)]
     pub redacted_config: serde_json::Value,
-    /// Secret values keyed by `plugin_id/provider_id/credential_id`.
-    #[serde(default)]
-    pub secrets: BTreeMap<String, String>,
     /// Host-authorized root for disposable plugin-owned state.
     ///
     /// The host does not create this path. Plugins remain responsible for
@@ -1908,15 +1878,6 @@ pub struct PluginConfigContext {
 }
 
 impl PluginConfigContext {
-    /// Return semantic credentials scoped to the host-bound plugin identity.
-    #[must_use]
-    const fn credentials<'a>(&'a self, plugin_id: &'a str) -> PluginCredentials<'a> {
-        PluginCredentials {
-            plugin_id,
-            secrets: &self.secrets,
-        }
-    }
-
     /// Decode the resolved plugin config into a typed value.
     ///
     /// # Errors
@@ -1968,6 +1929,15 @@ impl PluginCredentialSelection {
         Ok(())
     }
 }
+impl definition::invocation_services::ConfiguredName {
+    /// Validate only the identifiers, never authorization.
+    /// # Errors
+    /// Rejects malformed identifiers.
+    pub fn validate(&self) -> Result<(), PluginCredentialError> {
+        semantic_credential_id(&self.provider_id, "provider_id")?;
+        semantic_credential_id(&self.credential_id, "credential_id")
+    }
+}
 /// Secret bytes never implement serde and never appear in Debug.
 pub struct SensitiveCredential(String);
 impl std::fmt::Debug for SensitiveCredential {
@@ -1998,12 +1968,6 @@ impl SensitiveCredential {
 }
 
 impl NativeServiceContext {
-    /// Return semantic credentials scoped to this host-bound plugin invocation.
-    #[must_use]
-    pub fn credentials(&self) -> PluginCredentials<'_> {
-        self.config.credentials(&self.plugin_id)
-    }
-
     /// Decode the resolved plugin config into a typed value.
     ///
     /// # Errors
@@ -2699,7 +2663,6 @@ mod tests {
         TransientProgressLimits, TransientProgressPublisher,
     };
     use serde::{Deserialize, Serialize};
-    use std::collections::BTreeMap;
     use std::ffi::c_void;
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
@@ -2983,79 +2946,10 @@ mod tests {
     }
 
     #[test]
-    fn semantic_credentials_are_owner_scoped_borrowed_and_secret_safe() {
-        let secret = "semantic-test-secret";
-        let context = super::PluginConfigContext {
-            secrets: BTreeMap::from([
-                ("example.plugin/exa/api_key".to_owned(), secret.to_owned()),
-                (
-                    "other.plugin/exa/api_key".to_owned(),
-                    "other-secret".to_owned(),
-                ),
-            ]),
-            ..super::PluginConfigContext::default()
-        };
-        let credentials = context.credentials("example.plugin");
-        let value = credentials
-            .require("exa", "api_key")
-            .expect("owned semantic credential");
-        assert_eq!(value, secret);
-        assert_eq!(
-            value.as_ptr(),
-            context.secrets["example.plugin/exa/api_key"].as_ptr()
-        );
-        assert_eq!(credentials.get("missing", "api_key"), None);
-        assert_eq!(credentials.get("exa/other", "api_key"), None);
-        assert_eq!(
-            credentials.require("exa", "missing"),
-            Err(super::PluginCredentialError::Unavailable)
-        );
-        let error = credentials
-            .require("exa/other", "api_key")
-            .expect_err("invalid provider identifier");
-        assert_eq!(
-            error,
-            super::PluginCredentialError::InvalidIdentifier {
-                field: "provider_id"
-            }
-        );
-        let encoded = format!("{error:?} {error}");
-        assert!(!encoded.contains(secret));
-        assert!(!encoded.contains("other-secret"));
-    }
-
-    #[test]
-    fn native_service_context_credentials_use_host_bound_plugin_id() {
-        let context = super::NativeServiceContext {
-            plugin_id: "example.plugin".to_owned(),
-            request: ServiceRequest {
-                interface_id: "example/v1".to_owned(),
-                operation: "run".to_owned(),
-                payload: Vec::new(),
-            },
-            config: super::PluginConfigContext {
-                secrets: BTreeMap::from([
-                    ("example.plugin/exa/api_key".to_owned(), "owned".to_owned()),
-                    ("other.plugin/exa/api_key".to_owned(), "other".to_owned()),
-                ]),
-                ..super::PluginConfigContext::default()
-            },
-            events: ServiceEventEmitter::default(),
-            cancellation: ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
-            host: crate::InvocationHostPort::default(),
-            transient_progress_limits: TransientProgressLimits::default(),
-        };
-        assert_eq!(context.credentials().get("exa", "api_key"), Some("owned"));
-        assert_ne!(context.credentials().get("exa", "api_key"), Some("other"));
-    }
-
-    #[test]
     fn plugin_config_context_round_trips_optional_state_root_and_defaults_compatibly() {
         let context = super::PluginConfigContext {
             config: serde_json::json!({"enabled": true}),
             redacted_config: serde_json::json!({"enabled": true}),
-            secrets: BTreeMap::new(),
             state_root: Some(std::path::PathBuf::from("/state/plugins/example")),
             durable_state_root: None,
         };
@@ -3066,8 +2960,7 @@ mod tests {
 
         let legacy: super::PluginConfigContext = serde_json::from_value(serde_json::json!({
             "config": null,
-            "redacted_config": null,
-            "secrets": {}
+            "redacted_config": null
         }))
         .expect("legacy config context decodes");
         assert!(legacy.state_root.is_none());

@@ -1525,7 +1525,7 @@ fn invoke_harness(
     harness: &CodexHarness,
     request: &bcode_harness_models::HarnessRequest,
 ) -> bcode_harness_models::HarnessServiceResponse {
-    harness.serve(request, &invocation()).unwrap()
+    harness.serve(request, &invocation(), None).unwrap()
 }
 
 fn invoke_tool_queue(

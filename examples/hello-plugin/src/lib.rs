@@ -32,7 +32,9 @@ use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::definition::PRODUCT_EVENT_KIND;
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::tui_visual::{self, contract as visual};
-use bcode_plugin_sdk::{InvocationHostPort, PluginCredentialSelection, activation, tool_service};
+use bcode_plugin_sdk::{
+    InvocationHostPort, PluginCredentialError, PluginCredentialSelection, activation, tool_service,
+};
 use bcode_tool::{
     ToolInvocationRequest, ToolInvocationResponse, ToolList, ToolPreparationRequest,
     ToolPreparationResponse,
@@ -228,6 +230,27 @@ impl contract::v1::ExampleHello for HelloPlugin {
         let host = service_context(cx, &contract::OP_READ_CREDENTIAL_CANCELLED)?.host;
         self.wait_cancelled(cx).await?;
         Ok(credential_delivered(&host).await)
+    }
+
+    async fn check_configured_credential(
+        &self,
+        cx: &Call,
+        provider: String,
+        expected: String,
+    ) -> author::Result<String> {
+        let host = service_context(cx, &contract::OP_CHECK_CONFIGURED_CREDENTIAL)?.host;
+        let read = host
+            .configured_credentials([(provider.as_str(), "api_key")])
+            .await;
+        Ok(match read {
+            Ok(credentials) => match credentials.get(&provider, "api_key") {
+                Some(value) if value == expected => "expected".to_owned(),
+                Some(_) => "other".to_owned(),
+                None => "absent".to_owned(),
+            },
+            Err(PluginCredentialError::Unresolved { message }) => message,
+            Err(_) => "refused".to_owned(),
+        })
     }
 
     fn keep_host(&self, cx: &Call) -> impl Future<Output = author::Result<()>> + Send {

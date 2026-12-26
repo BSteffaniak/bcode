@@ -210,12 +210,8 @@ fn oversized_owned_response_does_not_reexecute_effects() {
 #[allow(clippy::result_large_err)] // Shared SDK host callback fixes its external error type.
 fn injected_shared_host_resolves_context_and_preserves_live_ports() {
     let services = bmux_plugin_sdk::definition::PluginHostServices::new(|request| {
-        assert_eq!(
-            request.interface,
-            invocation_host::contract::INTERFACE_ID_STR
-        );
-        if request.operation == invocation_host::contract::OP_INVOCATION_CONTEXT.as_str() {
-            assert!(invocation_host::is_context_request(request.payload));
+        if request.interface == invocation_host::settings_contract::INTERFACE_ID_STR {
+            assert!(invocation_host::is_settings_request(request.payload));
             return Ok(
                 invocation_host::settings_response(&ProductInvocationSettings {
                     config: PluginConfigContext::default(),
@@ -493,7 +489,7 @@ fn selected_descriptor_advertises_frontend_contract_from_declared_factory() {
 fn dispatched_bridge_failure_reaches_the_author_as_a_bridge_error() {
     let services = bmux_plugin_sdk::definition::PluginHostServices::new(|request| {
         let operation = request.operation;
-        if operation == invocation_host::contract::OP_INVOCATION_CONTEXT.as_str() {
+        if request.interface == invocation_host::settings_contract::INTERFACE_ID_STR {
             return Ok(
                 invocation_host::settings_response(&ProductInvocationSettings {
                     config: PluginConfigContext::default(),

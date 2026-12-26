@@ -26,10 +26,12 @@ pub mod bpdl {
 pub use bpdl::invocation_host as contract;
 
 use contract::client::{
-    ExchangeEndpoint, ExchangeRequest, InvocationContextEndpoint, InvokeServiceEndpoint,
-    InvokeServiceRequest, ReceiveInputEndpoint, ReceiveInputRequest, WriteArtifactEndpoint,
-    WriteArtifactRequest,
+    ExchangeEndpoint, ExchangeRequest, InvokeServiceEndpoint, InvokeServiceRequest,
+    ReceiveInputEndpoint, ReceiveInputRequest, WriteArtifactEndpoint, WriteArtifactRequest,
 };
+
+/// Interface identity, operations and endpoints of `invocation-settings/v1`.
+pub use bpdl::invocation_settings as settings_contract;
 
 /// Interface identity, operations and endpoints of `invocation-credential/v1`.
 pub use bpdl::invocation_credential as credential_contract;
@@ -47,46 +49,73 @@ fn encode_error(error: impl std::fmt::Display) -> ServiceBridgeError {
     ServiceBridgeError::Encode(error.to_string())
 }
 
-/// The `invocation-context` request frame.
+/// The `invocation-settings` `read` request frame.
 ///
 /// # Errors
 ///
 /// Returns an error when the frame cannot be encoded.
-pub fn context_request() -> bmux_plugin_sdk::Result<Vec<u8>> {
-    crate::endpoint_request_payload::<InvocationContextEndpoint>(&())
+pub fn settings_request() -> bmux_plugin_sdk::Result<Vec<u8>> {
+    crate::endpoint_request_payload::<settings_contract::client::ReadEndpoint>(&())
 }
 
-/// Whether `payload` is the `invocation-context` request frame.
+/// Whether `payload` is the `invocation-settings` `read` request frame.
 #[must_use]
-pub fn is_context_request(payload: &[u8]) -> bool {
-    crate::decode_endpoint_request_payload::<InvocationContextEndpoint>(payload).is_ok()
+pub fn is_settings_request(payload: &[u8]) -> bool {
+    crate::decode_endpoint_request_payload::<settings_contract::client::ReadEndpoint>(payload)
+        .is_ok()
 }
 
-/// The `invocation-context` response frame carrying `settings`.
+/// The `invocation-settings` `read` response frame carrying `settings`.
 ///
 /// # Errors
 ///
-/// Returns an error when the settings cannot be encoded.
+/// Returns an error when a state root is not UTF-8 or the settings cannot be encoded.
 pub fn settings_response(settings: &ProductInvocationSettings) -> bmux_plugin_sdk::Result<Vec<u8>> {
-    let settings = contract::InvocationSettings {
-        config: serde_json::to_value(&settings.config).map_err(|error| json_error(&error))?,
-        transient_progress_limits: serde_json::to_value(settings.transient_progress_limits)
-            .map_err(|error| json_error(&error))?,
+    let root = |root: &Option<std::path::PathBuf>| {
+        root.as_ref()
+            .map(|root| {
+                root.to_str().map(str::to_owned).ok_or_else(|| {
+                    bmux_plugin_sdk::PluginError::ServiceProtocol {
+                        details: "plugin state root is not UTF-8".to_owned(),
+                    }
+                })
+            })
+            .transpose()
     };
-    response_frame(&settings)
+    let limits = settings.transient_progress_limits;
+    response_frame(&settings_contract::Settings {
+        config: settings.config.config.clone(),
+        redacted_config: settings.config.redacted_config.clone(),
+        state_root: root(&settings.config.state_root)?,
+        durable_state_root: root(&settings.config.durable_state_root)?,
+        progress_limits: settings_contract::ProgressLimits {
+            max_encoded_bytes: limits.max_encoded_bytes as u64,
+            min_interval_ms: limits.min_interval_ms,
+        },
+    })
 }
 
-/// Read the `invocation-context` response frame.
+/// Read the `invocation-settings` `read` response frame.
 ///
 /// # Errors
 ///
-/// Returns an error when `payload` is not the frame or its settings do not read back.
+/// Returns an error when `payload` is not the frame.
 pub fn decode_settings(payload: &[u8]) -> bmux_plugin_sdk::Result<ProductInvocationSettings> {
-    let settings = crate::decode_endpoint_response_payload::<InvocationContextEndpoint>(payload)?;
+    let settings = crate::decode_endpoint_response_payload::<
+        settings_contract::client::ReadEndpoint,
+    >(payload)?;
     Ok(ProductInvocationSettings {
-        config: serde_json::from_value(settings.config).map_err(|error| json_error(&error))?,
-        transient_progress_limits: serde_json::from_value(settings.transient_progress_limits)
-            .map_err(|error| json_error(&error))?,
+        config: crate::PluginConfigContext {
+            config: settings.config,
+            redacted_config: settings.redacted_config,
+            state_root: settings.state_root.map(Into::into),
+            durable_state_root: settings.durable_state_root.map(Into::into),
+        },
+        transient_progress_limits: crate::TransientProgressLimits {
+            max_encoded_bytes: usize::try_from(settings.progress_limits.max_encoded_bytes)
+                .unwrap_or(usize::MAX),
+            min_interval_ms: settings.progress_limits.min_interval_ms,
+        },
     })
 }
 
@@ -311,7 +340,7 @@ mod tests {
             let frame = outcome_response(&outcome).unwrap();
             assert_eq!(decode_outcome(&frame).unwrap(), outcome);
         }
-        assert!(is_context_request(&context_request().unwrap()));
-        assert!(!is_context_request(&[]));
+        assert!(is_settings_request(&settings_request().unwrap()));
+        assert!(!is_settings_request(&[]));
     }
 }

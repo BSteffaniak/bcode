@@ -1360,7 +1360,6 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
                 config: bcode_plugin_sdk::PluginConfigContext {
                     config: serde_json::Value::Null,
                     redacted_config: serde_json::Value::Null,
-                    secrets: BTreeMap::default(),
                     state_root: None,
                     durable_state_root: None,
                 },
@@ -1429,7 +1428,6 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
                 config: bcode_plugin_sdk::PluginConfigContext {
                     config: serde_json::Value::Null,
                     redacted_config: serde_json::Value::Null,
-                    secrets: BTreeMap::default(),
                     state_root: None,
                     durable_state_root: None,
                 },

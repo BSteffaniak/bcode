@@ -47,8 +47,8 @@ pub(super) fn context(config: Value) -> NativeServiceContext {
         },
         config: PluginConfigContext {
             config,
-            // Neither host credentials nor redacted display configuration is catalog input.
-            secrets: BTreeMap::from([("unrelated/secret".into(), "never-return-this".into())]),
+            // The redacted display configuration is no catalog input.
+            redacted_config: json!({"unrelated": "never-return-this"}),
             ..PluginConfigContext::default()
         },
         events: ServiceEventEmitter::default(),

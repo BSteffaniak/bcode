@@ -236,14 +236,14 @@ fn resolve_invocation(
     services: bmux_plugin_sdk::definition::PluginHostServices,
     cancellation: bmux_plugin_sdk::ServiceCancellation,
 ) -> Result<ProductInvocationContext, PluginError> {
-    let request = invocation_host::context_request()
+    let request = invocation_host::settings_request()
         .map_err(|_| PluginError::failed("Bcode invocation context unavailable"))?;
     let bytes = services
         .invoke(bmux_plugin_sdk::HostServiceRequest::new(
             invocation_host::CAPABILITY,
             bmux_plugin_sdk::ServiceKind::Command,
-            invocation_host::contract::INTERFACE_ID_STR,
-            invocation_host::contract::OP_INVOCATION_CONTEXT.as_str(),
+            invocation_host::settings_contract::INTERFACE_ID_STR,
+            invocation_host::settings_contract::OP_READ.as_str(),
             &request,
         ))
         .map_err(|_| PluginError::failed("Bcode invocation context unavailable"))?;

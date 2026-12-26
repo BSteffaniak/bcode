@@ -1093,24 +1093,6 @@ impl ResolvedPluginConfig {
         self.secret_resolver = Some(resolver);
         self
     }
-
-    fn resolve_secrets(
-        &self,
-        interface_id: &str,
-        operation: &str,
-    ) -> Result<BTreeMap<String, String>, PluginLoadError> {
-        self.secret_resolver.as_ref().map_or_else(
-            || Ok(BTreeMap::new()),
-            |resolver| {
-                resolver(interface_id, operation, &self.config).map_err(|message| {
-                    PluginLoadError::SecretResolution {
-                        plugin_id: String::new(),
-                        message,
-                    }
-                })
-            },
-        )
-    }
 }
 
 /// Return manifest-declared plugin command contributions with plugin ownership.
@@ -1579,32 +1561,27 @@ impl LoadedPlugin {
         )
     }
 
-    fn resolve_service_secrets(
+    /// The configured credentials one invocation may read: none for a plugin that takes
+    /// credentials only by selection, nor when the host offers it selections.
+    fn configured_credentials(
         &self,
         config: &ResolvedPluginConfig,
         interface_id: &str,
         operation: &str,
-        has_invocation_credentials: bool,
-    ) -> Result<BTreeMap<String, String>, PluginLoadError> {
-        // Credential material is never ordinary configuration for a plugin that
-        // takes credentials only through the invocation's credential service.
-        let invocation_only =
-            self.manifest.credential_delivery == PluginCredentialDelivery::Invocation;
-        if invocation_only || has_invocation_credentials {
-            Ok(BTreeMap::new())
-        } else {
-            config
-                .resolve_secrets(interface_id, operation)
-                .map_err(|error| match error {
-                    PluginLoadError::SecretResolution { message, .. } => {
-                        PluginLoadError::SecretResolution {
-                            plugin_id: self.manifest.id.clone(),
-                            message,
-                        }
-                    }
-                    other => other,
-                })
+        offers_selections: bool,
+    ) -> Option<shared_invocation_host::ConfiguredSource> {
+        if offers_selections
+            || self.manifest.credential_delivery == PluginCredentialDelivery::Invocation
+        {
+            return None;
         }
+        Some(shared_invocation_host::ConfiguredSource {
+            plugin_id: self.manifest.id.clone(),
+            interface_id: interface_id.to_owned(),
+            operation: operation.to_owned(),
+            config: config.config.clone(),
+            resolver: config.secret_resolver.clone(),
+        })
     }
 
     /// Invoke a service operation with incremental events and a generic bounded bridge.
@@ -1657,11 +1634,17 @@ impl LoadedPlugin {
     ) -> Result<ServiceResponse, PluginLoadError> {
         let interface_id = interface_id.into();
         let operation = operation.into();
-        // An offered resolver withholds the configuration secret map either way;
+        // An offered resolver withholds the configured credentials either way;
         // only a plugin declaring invocation delivery may read through it.
-        let secrets =
-            self.resolve_service_secrets(config, &interface_id, &operation, credentials.is_some())?;
-        let credentials = self.manifest.admitted_credentials(credentials);
+        let authority = shared_invocation_host::HostAuthority {
+            configured: self.configured_credentials(
+                config,
+                &interface_id,
+                &operation,
+                credentials.is_some(),
+            ),
+            credentials: self.manifest.admitted_credentials(credentials),
+        };
         let context = NativeServiceContext {
             plugin_id: self.manifest.id.clone(),
             request: ServiceRequest {
@@ -1672,7 +1655,6 @@ impl LoadedPlugin {
             config: PluginConfigContext {
                 config: config.config.clone(),
                 redacted_config: config.redacted_config.clone(),
-                secrets,
                 state_root: config.state_root.clone(),
                 durable_state_root: config.durable_state_root.clone(),
             },
@@ -1684,7 +1666,7 @@ impl LoadedPlugin {
         };
         self.invoke_shared_service(
             context,
-            credentials,
+            &authority,
             credit,
             &mut on_event,
             &mut on_bridge,
@@ -1695,7 +1677,7 @@ impl LoadedPlugin {
     fn invoke_shared_service(
         &self,
         context: NativeServiceContext,
-        credentials: Option<SensitiveCredentialResolver>,
+        authority: &shared_invocation_host::HostAuthority,
         credit: Option<bcode_plugin_sdk::EventReadiness>,
         on_event: &mut dyn FnMut(Vec<u8>),
         on_bridge: &mut dyn FnMut(
@@ -1706,7 +1688,15 @@ impl LoadedPlugin {
     ) -> Result<ServiceResponse, PluginLoadError> {
         #[cfg(test)]
         if let LoadedPluginBackend::Test(backend) = &self.backend {
-            let _ = (credentials, credit, on_bridge, cancellation);
+            let _ = (credit, on_bridge);
+            let mut context = context;
+            context.host = bcode_plugin_sdk::InvocationHostPort::serving(
+                Arc::new(shared_invocation_host::AuthorizedHost::new(
+                    authority.clone(),
+                    cancellation.clone(),
+                )),
+                cancellation.clone(),
+            );
             return Ok(backend.invoke(context, on_event));
         }
         // Both packagings are served alike: the component reaches its settings,
@@ -1751,14 +1741,13 @@ impl LoadedPlugin {
             drop(events);
             response
         };
-        let authority = shared_invocation_host::HostAuthority { credentials };
         match &self.backend {
             LoadedPluginBackend::SharedNative(instance) => install(context, None, &|context| {
                 instance.invoke(&context, authority.clone())
             }),
             LoadedPluginBackend::Shared(instance) => {
                 instance.validate_selection(&self.config, &self.manifest.id)?;
-                instance.invoke(context, &authority, |context, invocation, run| {
+                instance.invoke(context, authority, |context, invocation, run| {
                     install(context, Some(invocation), run)
                 })?
             }
@@ -1966,8 +1955,6 @@ pub enum PluginLoadError {
         plugin_id: String,
         source: AuthProviderRegistryError,
     },
-    #[error("plugin '{plugin_id}' secret resolution failed: {message}")]
-    SecretResolution { plugin_id: String, message: String },
     /// The native library could not be loaded as a plugin artifact.
     #[error("failed to load native library {path}: plugin '{plugin_id}': {details}")]
     NativeLibraryLoad {

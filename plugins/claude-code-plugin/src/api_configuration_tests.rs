@@ -232,15 +232,11 @@ async fn api_configuration_rejects_selection_mismatch_and_missing_host_grant() {
             assert!(config.credential_selection(&wrong).is_err());
         }
     }
-    // The old semantic map must not satisfy the sensitive accessor.
+    // Without a host there is no credential.
     let selection = config.credential_selection(&instance).unwrap().unwrap();
     let denied = Grant::new(&selection, false);
     let mut missing = context(&denied);
     missing.host = InvocationHostPort::default();
-    missing.config.secrets.insert(
-        format!("{}/claude-code/api_key", crate::PLUGIN_ID),
-        "unrelated-secret".into(),
-    );
     assert!(missing.host.credential(&selection).await.is_err());
     assert!(
         config

@@ -50,6 +50,10 @@ interface example-hello {
     /// host delivered it.
     command read-credential-cancelled() -> bool;
 
+    /// Read the credential configured for this plugin's `provider` from the host and compare it
+    /// with `expected`: "expected", "other", "absent", "refused", or why it did not resolve.
+    command check-configured-credential(provider: string, expected: string) -> string;
+
     /// Keep this call's host services after it ends.
     command keep-host() -> unit;
 

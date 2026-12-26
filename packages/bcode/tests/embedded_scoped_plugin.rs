@@ -246,9 +246,9 @@ fn activation_request(
     use bcode_plugin_sdk::definition::invocation_host;
     if request.capability == invocation_host::CAPABILITY
         && request.kind == bmux_plugin_sdk::ServiceKind::Command
-        && request.interface == invocation_host::contract::INTERFACE_ID_STR
-        && request.operation == invocation_host::contract::OP_INVOCATION_CONTEXT.as_str()
-        && invocation_host::is_context_request(request.payload)
+        && request.interface == invocation_host::settings_contract::INTERFACE_ID_STR
+        && request.operation == invocation_host::settings_contract::OP_READ.as_str()
+        && invocation_host::is_settings_request(request.payload)
     {
         return invocation_host::settings_response(
             &bcode_plugin_sdk::definition::ProductInvocationSettings {

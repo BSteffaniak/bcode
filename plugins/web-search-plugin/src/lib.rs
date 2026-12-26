@@ -13,6 +13,7 @@ pub(crate) mod exa;
 
 use bcode_model::{NativeWebSearchRequest, NativeWebSearchResponse};
 use bcode_model_provider_runtime::RetainedRuntime;
+use bcode_plugin_sdk::PluginCredentialError;
 use bcode_plugin_sdk::activation;
 use bcode_plugin_sdk::prelude::*;
 use bcode_provider_auth_models::{
@@ -28,6 +29,7 @@ use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::env;
 use std::time::Duration;
 use thiserror::Error;
@@ -136,27 +138,20 @@ impl activation::point::Behavior for WebSearchPlugin {
 /// context, with fallbacks to the process environment; searches and fetches run on the plugin's
 /// own provider runtime and are awaited, never blocked on, from the host's executor.
 impl bcode_tool::contract::v2::Tool for WebSearchPlugin {
-    fn list_tools(&self, cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
-        std::future::ready(
-            service_context(cx, ServiceEventEmitter::default()).map(|context| {
-                let credentials = ProviderCredentials::new(context.credentials());
-                list_tools(&context.config, &credentials)
-            }),
-        )
+    async fn list_tools(&self, cx: &Call) -> author::Result<ToolList> {
+        let context = service_context(cx, ServiceEventEmitter::default())?;
+        let credentials = ProviderCredentials::read(&context).await?;
+        Ok(list_tools(&context.config, &credentials))
     }
 
-    fn prepare_tool(
+    async fn prepare_tool(
         &self,
         cx: &Call,
         request: bcode_tool::ToolPreparationRequest,
-    ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send {
-        std::future::ready(
-            service_context(cx, ServiceEventEmitter::default()).and_then(|context| {
-                let credentials = ProviderCredentials::new(context.credentials());
-                prepare_web_tool(&request, &context.config, &credentials)
-                    .map_err(author::Error::from)
-            }),
-        )
+    ) -> author::Result<bcode_tool::ToolPreparationResponse> {
+        let context = service_context(cx, ServiceEventEmitter::default())?;
+        let credentials = ProviderCredentials::read(&context).await?;
+        prepare_web_tool(&request, &context.config, &credentials).map_err(author::Error::from)
     }
 
     async fn invoke_tool(
@@ -167,7 +162,8 @@ impl bcode_tool::contract::v2::Tool for WebSearchPlugin {
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
         let context = service_context(cx, ServiceEventEmitter::from_tool_events(events))?;
-        Ok(self.invoke_tool(&context, &request).await)
+        let credentials = ProviderCredentials::read(&context).await?;
+        Ok(self.invoke_tool(&context, credentials, &request).await)
     }
 }
 
@@ -268,6 +264,7 @@ impl WebSearchPlugin {
     async fn invoke_tool(
         &self,
         context: &NativeServiceContext,
+        credentials: ProviderCredentials,
         invocation: &ToolInvocationRequest,
     ) -> ToolInvocationResponse {
         if context.cancellation.is_cancelled() {
@@ -293,7 +290,7 @@ impl WebSearchPlugin {
             "web.search" => {
                 self.invoke_search(
                     &context.config,
-                    ProviderCredentials::new(context.credentials()),
+                    credentials,
                     &context.cancellation,
                     invocation,
                     context.events.clone(),
@@ -304,17 +301,14 @@ impl WebSearchPlugin {
             "web.fetch" => {
                 self.invoke_fetch(
                     &context.config,
-                    ProviderCredentials::new(context.credentials()),
+                    credentials,
                     &context.cancellation,
                     invocation,
                     context.events.clone(),
                 )
                 .await
             }
-            "web.status" => {
-                let credentials = ProviderCredentials::new(context.credentials());
-                invoke_status(&context.config, &credentials)
-            }
+            "web.status" => invoke_status(&context.config, &credentials),
             "web.inspect" => invoke_inspect(invocation),
             _ => ToolInvocationResponse {
                 output: format!("unsupported web tool: {}", invocation.name),
@@ -591,20 +585,41 @@ impl CredentialSource {
 
 #[derive(Clone)]
 struct ProviderCredentials {
-    keys: std::collections::BTreeMap<String, String>,
+    keys: BTreeMap<String, String>,
 }
 
 impl ProviderCredentials {
-    fn new(credentials: bcode_plugin_sdk::PluginCredentials<'_>) -> Self {
-        let keys = std::iter::once(EXA_PROVIDER_ID)
-            .chain(WEB_API_KEY_PROVIDERS.iter().map(|(id, _, _)| *id))
+    /// Read the keys configured for the plugin's providers from the host of this call.
+    async fn read(context: &NativeServiceContext) -> author::Result<Self> {
+        let providers = std::iter::once(EXA_PROVIDER_ID)
+            .chain(WEB_API_KEY_PROVIDERS.iter().map(|(id, _, _)| *id));
+        let credentials = match context
+            .host
+            .configured_credentials(providers.clone().map(|provider| (provider, "api_key")))
+            .await
+        {
+            Ok(credentials) => credentials,
+            Err(error @ PluginCredentialError::Unresolved { .. }) => {
+                return Err(author::Error::service(
+                    "credentials_unresolved",
+                    error.to_string(),
+                ));
+            }
+            // This call is given no keys. The web tools work without any.
+            Err(_) => {
+                return Ok(Self {
+                    keys: BTreeMap::new(),
+                });
+            }
+        };
+        let keys = providers
             .filter_map(|provider| {
                 credentials
                     .get(provider, "api_key")
                     .map(|value| (provider.to_owned(), value.to_owned()))
             })
             .collect();
-        Self { keys }
+        Ok(Self { keys })
     }
 
     fn key(&self, provider_id: &str) -> Option<&str> {
@@ -3051,6 +3066,9 @@ bcode_plugin_sdk::declared_plugin!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_plugin_sdk::definition::invocation_services::{
+        ConfiguredCredentials, ConfiguredName, HostAnswer,
+    };
 
     #[test]
     fn shared_definition_tracks_frontend_capability_without_packaging_feature() {
@@ -3167,35 +3185,54 @@ mod tests {
         }
     }
 
-    fn provider_credentials(
-        context: &bcode_plugin_sdk::PluginConfigContext,
-    ) -> ProviderCredentials {
-        let native_context = NativeServiceContext {
+    /// A host whose configuration holds these keys, by provider.
+    #[derive(Clone, Default)]
+    struct ConfiguredKeys(BTreeMap<String, String>);
+
+    impl bcode_plugin_sdk::InvocationHost for ConfiguredKeys {
+        fn configured_credentials(
+            &self,
+            names: Vec<ConfiguredName>,
+        ) -> HostAnswer<Result<ConfiguredCredentials, PluginCredentialError>> {
+            let mut found = ConfiguredCredentials::default();
+            for name in names {
+                assert_eq!(name.credential_id, "api_key");
+                if let Some(value) = self.0.get(&name.provider_id) {
+                    found.insert(name, value.clone()).expect("test key");
+                }
+            }
+            Box::pin(std::future::ready(Ok(found)))
+        }
+    }
+
+    fn provider_credentials(keys: &ConfiguredKeys) -> ProviderCredentials {
+        let context = NativeServiceContext {
             plugin_id: WEB_SEARCH_PLUGIN_ID.to_owned(),
             request: ServiceRequest {
                 interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
                 operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_owned(),
                 payload: Vec::new(),
             },
-            config: context.clone(),
+            config: bcode_plugin_sdk::PluginConfigContext::default(),
             events: ServiceEventEmitter::default(),
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
             bridge: ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
+            host: bcode_plugin_sdk::InvocationHostPort::serving(
+                std::sync::Arc::new(keys.clone()),
+                bcode_plugin_sdk::ServiceCancellation::default(),
+            ),
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
         };
-        ProviderCredentials::new(native_context.credentials())
+        futures::executor::block_on(ProviderCredentials::read(&context)).expect("credentials")
     }
 
-    fn plugin_context_with_exa(secret: Option<&str>) -> bcode_plugin_sdk::PluginConfigContext {
-        let mut context = bcode_plugin_sdk::PluginConfigContext::default();
-        if let Some(secret) = secret {
-            context.secrets.insert(
-                format!("{WEB_SEARCH_PLUGIN_ID}/{EXA_PROVIDER_ID}/{EXA_CREDENTIAL_ID}"),
-                secret.to_owned(),
-            );
-        }
-        context
+    fn configured_exa(secret: Option<&str>) -> ConfiguredKeys {
+        ConfiguredKeys(
+            secret
+                .map(|secret| (EXA_PROVIDER_ID.to_owned(), secret.to_owned()))
+                .into_iter()
+                .collect(),
+        )
     }
 
     #[test]
@@ -3256,12 +3293,9 @@ mod tests {
         let config = ProviderConfig {
             api_key: Some(SecretRef::Env { name: name.into() }),
         };
-        let mut context = bcode_plugin_sdk::PluginConfigContext::default();
-        context.secrets.insert(
-            format!("{WEB_SEARCH_PLUGIN_ID}/tavily/api_key"),
-            "stored-value".into(),
-        );
-        let credentials = provider_credentials(&context);
+        let mut keys = ConfiguredKeys::default();
+        keys.0.insert("tavily".into(), "stored-value".into());
+        let credentials = provider_credentials(&keys);
         assert_eq!(
             provider_key(&config, "tavily", &credentials, &["BCODE_UNUSED_KEY"]).unwrap(),
             "explicit-value"
@@ -3275,12 +3309,10 @@ mod tests {
     #[test]
     fn every_registered_web_provider_consumes_only_its_owned_key() {
         for &(provider, _, names) in WEB_API_KEY_PROVIDERS {
-            let mut context = bcode_plugin_sdk::PluginConfigContext::default();
-            context.secrets.insert(
-                format!("{WEB_SEARCH_PLUGIN_ID}/{provider}/api_key"),
-                format!("stored-{provider}"),
-            );
-            let credentials = provider_credentials(&context);
+            let mut keys = ConfiguredKeys::default();
+            keys.0
+                .insert(provider.to_owned(), format!("stored-{provider}"));
+            let credentials = provider_credentials(&keys);
             let config = WebSearchConfig::default();
             assert_eq!(
                 provider_key(&ProviderConfig::default(), provider, &credentials, names).unwrap(),
@@ -3301,12 +3333,9 @@ mod tests {
 
     #[test]
     fn saved_non_exa_provider_key_is_used_for_selection_search_and_fetch_without_env() {
-        let mut context = bcode_plugin_sdk::PluginConfigContext::default();
-        context.secrets.insert(
-            format!("{WEB_SEARCH_PLUGIN_ID}/gemini/api_key"),
-            "integrated-gemini".into(),
-        );
-        let credentials = provider_credentials(&context);
+        let mut keys = ConfiguredKeys::default();
+        keys.0.insert("gemini".into(), "integrated-gemini".into());
+        let credentials = provider_credentials(&keys);
         let config = WebSearchConfig::default();
         assert_eq!(
             search_provider(None, &config, &credentials).unwrap(),
@@ -3351,7 +3380,7 @@ mod tests {
                 .unwrap()
                 .contains("integrated-gemini")
         );
-        let other = provider_credentials(&bcode_plugin_sdk::PluginConfigContext::default());
+        let other = provider_credentials(&ConfiguredKeys::default());
         assert!(
             provider_key(
                 &config.providers.gemini,
@@ -3378,8 +3407,8 @@ mod tests {
             provider: Some(EXA_PROVIDER_ID.to_owned()),
             ..WebSearchConfig::default()
         };
-        let context = plugin_context_with_exa(Some("integrated-test-secret"));
-        let credentials = provider_credentials(&context);
+        let keys = configured_exa(Some("integrated-test-secret"));
+        let credentials = provider_credentials(&keys);
         assert_eq!(
             credentials.exa_key(&config.providers.exa).expect("Exa key"),
             "integrated-test-secret"
@@ -3419,8 +3448,8 @@ mod tests {
             },
             ..WebSearchConfig::default()
         };
-        let context = plugin_context_with_exa(Some("explicit-reference-secret"));
-        let credentials = provider_credentials(&context);
+        let keys = configured_exa(Some("explicit-reference-secret"));
+        let credentials = provider_credentials(&keys);
         let status = status_response(&config, &credentials);
         unsafe {
             std::env::remove_var("BCODE_TEST_EXA_EXPLICIT_REFERENCE");
@@ -3444,8 +3473,8 @@ mod tests {
             provider: Some(EXA_PROVIDER_ID.to_owned()),
             ..WebSearchConfig::default()
         };
-        let context = plugin_context_with_exa(None);
-        let credentials = provider_credentials(&context);
+        let keys = configured_exa(None);
+        let credentials = provider_credentials(&keys);
         let status = status_response(&config, &credentials);
         assert!(status.search.available);
         assert_eq!(
@@ -3690,8 +3719,8 @@ mod tests {
     #[test]
     fn auto_provider_uses_best_effort_fallback_by_default() {
         let _env = ExaEnvGuard::set(None);
-        let context = plugin_context_with_exa(None);
-        let credentials = provider_credentials(&context);
+        let keys = configured_exa(None);
+        let credentials = provider_credentials(&keys);
         let provider = search_provider(None, &WebSearchConfig::default(), &credentials)
             .expect("best-effort fallback should resolve");
         assert_eq!(provider, "duckduckgo_html");
@@ -3704,8 +3733,8 @@ mod tests {
             allow_best_effort_no_key: false,
             ..WebSearchConfig::default()
         };
-        let context = plugin_context_with_exa(None);
-        let credentials = provider_credentials(&context);
+        let keys = configured_exa(None);
+        let credentials = provider_credentials(&keys);
         assert!(search_provider(None, &config, &credentials).is_err());
     }
 
@@ -3715,7 +3744,7 @@ mod tests {
             search_provider(
                 Some("exa"),
                 &WebSearchConfig::default(),
-                &provider_credentials(&plugin_context_with_exa(None)),
+                &provider_credentials(&configured_exa(None)),
             )
             .expect("exa"),
             "exa"
@@ -3724,7 +3753,7 @@ mod tests {
             search_provider(
                 Some("unknown-provider"),
                 &WebSearchConfig::default(),
-                &provider_credentials(&plugin_context_with_exa(None)),
+                &provider_credentials(&configured_exa(None)),
             )
             .is_err()
         );
@@ -3733,8 +3762,8 @@ mod tests {
     #[test]
     fn auto_provider_prefers_configured_exa() {
         let config = WebSearchConfig::default();
-        let context = plugin_context_with_exa(Some("test-only"));
-        let credentials = provider_credentials(&context);
+        let keys = configured_exa(Some("test-only"));
+        let credentials = provider_credentials(&keys);
         assert_eq!(
             search_provider(None, &config, &credentials).expect("exa"),
             "exa"
@@ -3755,8 +3784,8 @@ mod tests {
             provider: Some("exa".to_string()),
             ..WebSearchConfig::default()
         };
-        let context = plugin_context_with_exa(Some("status-test-secret"));
-        let credentials = provider_credentials(&context);
+        let keys = configured_exa(Some("status-test-secret"));
+        let credentials = provider_credentials(&keys);
         let status = status_response(&config, &credentials);
         assert_eq!(status.search.provider.as_deref(), Some("exa"));
         assert!(status.search.available);
@@ -3771,8 +3800,8 @@ mod tests {
             provider: Some("exa".to_string()),
             ..WebSearchConfig::default()
         };
-        let context = plugin_context_with_exa(None);
-        let credentials = provider_credentials(&context);
+        let keys = configured_exa(None);
+        let credentials = provider_credentials(&keys);
         let status = status_response(&config, &credentials);
         assert_eq!(status.search.provider.as_deref(), Some("exa"));
         assert!(!status.search.available);
@@ -3795,8 +3824,8 @@ mod tests {
 
     #[test]
     fn explicit_perplexity_provider_is_accepted_without_credentials() {
-        let context = plugin_context_with_exa(None);
-        let credentials = provider_credentials(&context);
+        let keys = configured_exa(None);
+        let credentials = provider_credentials(&keys);
         let provider = search_provider(
             Some("perplexity"),
             &WebSearchConfig::default(),
@@ -3821,8 +3850,8 @@ mod tests {
 
     #[test]
     fn status_reports_default_search_and_fetch_capabilities() {
-        let context = plugin_context_with_exa(None);
-        let status = status_response(&WebSearchConfig::default(), &provider_credentials(&context));
+        let keys = configured_exa(None);
+        let status = status_response(&WebSearchConfig::default(), &provider_credentials(&keys));
         assert!(status.search.available);
         assert_eq!(status.search.provider.as_deref(), Some("duckduckgo_html"));
         assert_eq!(status.search.quality, "best_effort");

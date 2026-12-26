@@ -72,8 +72,9 @@ impl PluginState {
         &mut self,
         request: &HarnessModelsRequest,
         context: &NativeServiceContext,
+        key: Option<&str>,
     ) -> author::Result<HarnessModelsResponse> {
-        let result = self.invoke_models(request, context).map_err(failure);
+        let result = self.invoke_models(request, context, key).map_err(failure);
         let response = HarnessModelsResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
@@ -90,6 +91,7 @@ impl PluginState {
         &mut self,
         request: &HarnessModelsRequest,
         context: &NativeServiceContext,
+        key: Option<&str>,
     ) -> Result<HarnessModelsResponseKind, CodexError> {
         let configuration = Config::from_context(context)?;
         configuration.validate_instance(&request.instance)?;
@@ -122,7 +124,7 @@ impl PluginState {
                 })
             }
             HarnessModelsRequestKind::OpenSelected { open, selection } => {
-                let opened = self.handle_open(&request.instance, open, context, Some(selection))?;
+                let opened = self.handle_open(&request.instance, open, key, Some(selection))?;
                 let HarnessServiceResponseKind::Opened { response: binding } = opened else {
                     return Err(CodexError::Uncertain);
                 };

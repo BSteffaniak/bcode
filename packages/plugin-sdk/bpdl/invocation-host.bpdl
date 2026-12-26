@@ -13,15 +13,6 @@ capability PRODUCT = bcode.product;
 @capability(PRODUCT)
 @interface-version(1)
 interface invocation-host {
-    /// Host-resolved settings of the admitted invocation; secret-bearing, never
-    /// discovery or diagnostics.
-    record invocation-settings {
-        /// Configuration and credentials for the plugin (a `PluginConfigContext`).
-        config: json,
-        /// Host-enforced progress limits (a `TransientProgressLimits`).
-        transient_progress_limits: json,
-    }
-
     /// The outcome of one dispatched bridge operation. A bridge that fails after
     /// dispatch is a product outcome the author observes, not a port failure.
     @tag("outcome")
@@ -49,9 +40,6 @@ interface invocation-host {
         timeout_ms: u64?,
     }
 
-    /// The admitted invocation's settings.
-    command invocation-context() -> invocation-settings;
-
     /// Request a correlated external exchange (a `ToolExchangeRequest`).
     command exchange(request: json) -> host-outcome;
 
@@ -65,9 +53,44 @@ interface invocation-host {
     command write-artifact(request: json) -> host-outcome;
 }
 
+/// The admitted invocation's settings, answered from the host's memory. They carry no
+/// secret: a secret reference stays a reference, and credentials are read through
+/// `invocation-credential`.
+@capability(PRODUCT)
+@interface-version(1)
+interface invocation-settings {
+    /// Host-enforced limits of transient progress.
+    @strict
+    record progress-limits {
+        /// Largest encoded contribution envelope.
+        max_encoded_bytes: u64,
+        /// Shortest interval between two updates that do not end the progress.
+        min_interval_ms: u64,
+    }
+
+    /// The settings of one invocation.
+    @strict
+    record settings {
+        /// The plugin's resolved configuration.
+        config: json,
+        /// The configuration as diagnostics may show it.
+        redacted_config: json,
+        /// Root for disposable state the plugin owns; the host does not create it.
+        state_root: string?,
+        /// Root for durable state the plugin owns; without it nothing may be kept.
+        durable_state_root: string?,
+        /// The limits of transient progress.
+        progress_limits: progress-limits,
+    }
+
+    /// Read the settings.
+    command read() -> settings;
+}
+
 /// Exact host-admitted credentials for the admitted invocation, read one selection at a
-/// time. Only a plugin that declares invocation credential delivery is offered a resolver;
-/// the host bounds reads per invocation and answers nothing after cancellation. The
+/// time. A plugin that declares invocation credential delivery reads selections the host
+/// granted this invocation; any other plugin reads the credentials its own configuration
+/// names. The host bounds reads per invocation and answers nothing after cancellation. The
 /// material never reaches events, diagnostics or ordinary bridge responses. A read waits
 /// for the host, so it is answered on the asynchronous route only.
 @capability(PRODUCT)
@@ -103,6 +126,44 @@ interface invocation-credential {
         refused,
     }
 
+    /// One credential the plugin's own configuration names.
+    @strict
+    record configured-name {
+        /// The authentication provider the plugin declares.
+        provider_id: string,
+        /// The credential of that provider.
+        credential_id: string,
+    }
+
+    /// One credential of the plugin's own configuration.
+    @strict
+    record configured-credential {
+        /// Which one.
+        name: configured-name,
+        /// Its material.
+        @secret value: string,
+    }
+
+    /// The answer to one read of configured credentials.
+    @tag("answer")
+    variant configured-answer {
+        /// The credentials that are configured. A name without one is left out.
+        delivered {
+            /// At most one for each name asked for.
+            credentials: list<configured-credential>,
+        },
+        /// The host admits no such read. The reason is not told.
+        refused,
+        /// A secret reference of the configuration did not resolve.
+        unresolved {
+            /// Which reference and why, without secret material.
+            message: string,
+        },
+    }
+
     /// Read the credential `selection` names.
     command read(selection: credential-selection) -> credential-answer;
+
+    /// Read the credentials the plugin's configuration holds for `names`, as one read.
+    command read-configured(names: list<configured-name>) -> configured-answer;
 }

@@ -660,7 +660,6 @@ mod tests {
             config: bcode_plugin_sdk::PluginConfigContext {
                 config: serde_json::Value::Null,
                 redacted_config: serde_json::Value::Null,
-                secrets: std::collections::BTreeMap::default(),
                 state_root: None,
                 durable_state_root: None,
             },

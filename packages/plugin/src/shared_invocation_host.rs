@@ -1,5 +1,7 @@
 //! Retained exact-invocation product authority; no ambient or polling-thread binding.
-use bcode_plugin_sdk::definition::invocation_services::{self, HostAnswer};
+use bcode_plugin_sdk::definition::invocation_services::{
+    self, ConfiguredCredentials, ConfiguredName, HostAnswer,
+};
 use bcode_plugin_sdk::definition::{
     ProductHostOutcome, ProductInvocationSettings, invocation_host,
 };
@@ -11,6 +13,7 @@ use bcode_tool::{ToolArtifactWriteRequest, ToolArtifactWriteResolution};
 use bmux_plugin_sdk::HostServiceDispatch;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use zeroize::Zeroize as _;
 
 /// Credentials one invocation may ask for, answered or refused.
 const MAX_CREDENTIAL_READS: usize = 4;
@@ -30,6 +33,55 @@ pub struct Binding {
 pub struct HostAuthority {
     /// Answers the invocation's credential reads; `None` refuses them all.
     pub credentials: Option<crate::SensitiveCredentialResolver>,
+    /// Answers reads of the credentials the plugin's configuration names; `None` refuses them.
+    pub configured: Option<ConfiguredSource>,
+}
+
+/// The credentials a plugin's own configuration names, resolved when they are read.
+#[derive(Clone)]
+pub struct ConfiguredSource {
+    pub plugin_id: String,
+    pub interface_id: String,
+    pub operation: String,
+    pub config: serde_json::Value,
+    pub resolver: Option<crate::PluginSecretResolver>,
+}
+
+impl ConfiguredSource {
+    /// Resolve the plugin's secret references and keep those `names` asks for.
+    fn resolve(
+        &self,
+        names: Vec<ConfiguredName>,
+    ) -> Result<ConfiguredCredentials, PluginCredentialError> {
+        let mut found = ConfiguredCredentials::default();
+        let Some(resolver) = &self.resolver else {
+            return Ok(found);
+        };
+        let mut secrets = resolver(&self.interface_id, &self.operation, &self.config)
+            .map_err(|message| PluginCredentialError::Unresolved { message })?;
+        let mut malformed = None;
+        for name in names {
+            // The host keys them by owner, so a plugin reaches only its own.
+            let key = format!(
+                "{}/{}/{}",
+                self.plugin_id, name.provider_id, name.credential_id
+            );
+            // A blank one is no credential.
+            if let Some(value) = secrets
+                .remove(&key)
+                .filter(|value| !value.trim().is_empty())
+                && found.insert(name, value).is_err()
+            {
+                malformed = Some(format!("credential '{key}' is too large or malformed"));
+            }
+        }
+        for value in secrets.values_mut() {
+            value.zeroize();
+        }
+        malformed.map_or(Ok(found), |message| {
+            Err(PluginCredentialError::Unresolved { message })
+        })
+    }
 }
 
 /// Per-operation retained product authority. The shared loader must install this
@@ -41,10 +93,29 @@ pub struct InvocationDispatch {
 }
 
 /// The asynchronous services of one invocation, within its authority.
-struct AuthorizedHost {
+pub struct AuthorizedHost {
     authority: HostAuthority,
     credential_reads: AtomicUsize,
     cancellation: bcode_plugin_sdk::ServiceCancellation,
+}
+
+impl AuthorizedHost {
+    pub const fn new(
+        authority: HostAuthority,
+        cancellation: bcode_plugin_sdk::ServiceCancellation,
+    ) -> Self {
+        Self {
+            authority,
+            credential_reads: AtomicUsize::new(0),
+            cancellation,
+        }
+    }
+
+    /// Take one of the invocation's credential reads. Every read counts, also a refused one,
+    /// so a plugin cannot probe for credentials.
+    fn admit_credential_read(&self) -> bool {
+        self.credential_reads.fetch_add(1, Ordering::SeqCst) < MAX_CREDENTIAL_READS
+    }
 }
 
 impl bcode_plugin_sdk::InvocationHost for AuthorizedHost {
@@ -52,8 +123,8 @@ impl bcode_plugin_sdk::InvocationHost for AuthorizedHost {
         &self,
         selection: PluginCredentialSelection,
     ) -> HostAnswer<Result<SensitiveCredential, PluginCredentialError>> {
-        // Every read counts, also a refused one, so a plugin cannot probe for selections.
-        let answer = (self.credential_reads.fetch_add(1, Ordering::SeqCst) < MAX_CREDENTIAL_READS)
+        let answer = self
+            .admit_credential_read()
             .then_some(self.authority.credentials.as_ref())
             .flatten()
             .map(|resolve| resolve(selection, self.cancellation.clone()));
@@ -65,6 +136,34 @@ impl bcode_plugin_sdk::InvocationHost for AuthorizedHost {
                 .ok()
                 .filter(|_| !cancellation.is_cancelled())
                 .ok_or(PluginCredentialError::Unavailable)
+        })
+    }
+
+    fn configured_credentials(
+        &self,
+        names: Vec<ConfiguredName>,
+    ) -> HostAnswer<Result<ConfiguredCredentials, PluginCredentialError>> {
+        let source = self
+            .admit_credential_read()
+            .then(|| self.authority.configured.clone())
+            .flatten();
+        let cancellation = self.cancellation.clone();
+        Box::pin(async move {
+            let source = source.ok_or(PluginCredentialError::Unavailable)?;
+            let (answer, resolved) = tokio::sync::oneshot::channel();
+            // Resolving reads credential files, so it gets a thread of its own. It ends by
+            // itself when the invocation stops waiting for it.
+            std::thread::Builder::new()
+                .name("bcode-plugin-credentials".to_owned())
+                .spawn(move || answer.send(source.resolve(names)).is_ok())
+                .map_err(|_| PluginCredentialError::Unavailable)?;
+            let credentials = resolved
+                .await
+                .unwrap_or(Err(PluginCredentialError::Unavailable))?;
+            if cancellation.is_cancelled() {
+                return Err(PluginCredentialError::Unavailable);
+            }
+            Ok(credentials)
         })
     }
 }
@@ -92,11 +191,7 @@ impl InvocationDispatch {
         Self {
             binding,
             partial: std::sync::Mutex::new(None),
-            host: Arc::new(AuthorizedHost {
-                authority,
-                credential_reads: AtomicUsize::new(0),
-                cancellation,
-            }),
+            host: Arc::new(AuthorizedHost::new(authority, cancellation)),
         }
     }
 
@@ -117,6 +212,7 @@ impl InvocationDispatch {
             || request.capability != invocation_host::CAPABILITY
             || request.payload.len() > bcode_plugin_sdk::SERVICE_BRIDGE_MAX_REQUEST_BYTES
             || (request.interface != invocation_host::contract::INTERFACE_ID_STR
+                && request.interface != invocation_host::settings_contract::INTERFACE_ID_STR
                 && !invocation_services::serves(request.interface))
         {
             return Err(protocol("invocation host authority mismatch"));
@@ -141,7 +237,7 @@ impl HostServiceDispatch for InvocationDispatch {
         request: bmux_plugin_sdk::HostServiceRequest<'_>,
     ) -> bmux_plugin_sdk::Result<Vec<u8>> {
         let _admission = self.admit(invocation, &request)?;
-        if request.interface != invocation_host::contract::INTERFACE_ID_STR {
+        if invocation_services::serves(request.interface) {
             return Err(protocol("this invocation service is asynchronous"));
         }
         dispatch_bound(&self.binding, &self.partial, &request)
@@ -228,15 +324,17 @@ fn dispatch_bound(
     partial: &PartialArtifact,
     request: &bmux_plugin_sdk::HostServiceRequest<'_>,
 ) -> bmux_plugin_sdk::Result<Vec<u8>> {
-    if request.operation == invocation_host::contract::OP_INVOCATION_CONTEXT.as_str() {
-        if !invocation_host::is_context_request(request.payload) {
-            return Err(protocol("unexpected invocation context payload"));
+    if request.interface == invocation_host::settings_contract::INTERFACE_ID_STR {
+        if request.operation != invocation_host::settings_contract::OP_READ.as_str()
+            || !invocation_host::is_settings_request(request.payload)
+        {
+            return Err(protocol("unexpected invocation settings request"));
         }
         return invocation_host::settings_response(&ProductInvocationSettings {
             config: binding.context.config.clone(),
             transient_progress_limits: binding.context.transient_progress_limits,
         })
-        .map_err(|_| protocol("invocation context encoding failed"));
+        .map_err(|_| protocol("invocation settings encoding failed"));
     }
     let product_request =
         match invocation_host::decode_artifact_part(request.operation, request.payload) {
@@ -348,10 +446,6 @@ mod tests {
             config: bcode_plugin_sdk::PluginConfigContext {
                 config: serde_json::json!({"selected": label}),
                 redacted_config: serde_json::Value::Null,
-                secrets: std::collections::BTreeMap::from([(
-                    "private".to_string(),
-                    label.to_string(),
-                )]),
                 state_root: None,
                 durable_state_root: None,
             },
@@ -362,19 +456,19 @@ mod tests {
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
         }
     }
-    static CONTEXT_OPERATION: bmux_plugin_sdk::OperationId =
-        invocation_host::contract::OP_INVOCATION_CONTEXT;
+    static SETTINGS_OPERATION: bmux_plugin_sdk::OperationId =
+        invocation_host::settings_contract::OP_READ;
     static EXCHANGE_OPERATION: bmux_plugin_sdk::OperationId =
         invocation_host::contract::OP_EXCHANGE;
-    static CONTEXT_REQUEST: std::sync::LazyLock<Vec<u8>> =
-        std::sync::LazyLock::new(|| invocation_host::context_request().expect("context frame"));
+    static SETTINGS_REQUEST: std::sync::LazyLock<Vec<u8>> =
+        std::sync::LazyLock::new(|| invocation_host::settings_request().expect("settings frame"));
     fn request() -> bmux_plugin_sdk::HostServiceRequest<'static> {
         bmux_plugin_sdk::HostServiceRequest::new(
             invocation_host::CAPABILITY,
             bmux_plugin_sdk::ServiceKind::Command,
-            invocation_host::contract::INTERFACE_ID_STR,
-            CONTEXT_OPERATION.as_str(),
-            &CONTEXT_REQUEST,
+            invocation_host::settings_contract::INTERFACE_ID_STR,
+            SETTINGS_OPERATION.as_str(),
+            &SETTINGS_REQUEST,
         )
     }
     fn dispatch(
@@ -662,7 +756,7 @@ mod tests {
                 .expect("cross-thread callback")
                 .expect("authority");
             let settings = invocation_host::decode_settings(&response).expect("settings");
-            assert_eq!(settings.config.secrets["private"], "first");
+            assert_eq!(settings.config.config["selected"], "first");
             assert!(
                 first_dispatch.invoke(&second, request()).is_err(),
                 "same-instance sibling cannot borrow caller authority"
@@ -671,7 +765,7 @@ mod tests {
                 .invoke(&second, request())
                 .expect("independent sibling");
             let settings = invocation_host::decode_settings(&response).expect("settings");
-            assert_eq!(settings.config.secrets["private"], "second");
+            assert_eq!(settings.config.config["selected"], "second");
         });
         cancellation.cancel();
         assert!(matches!(
@@ -772,7 +866,13 @@ mod tests {
         });
         let bound = |credentials, context: bcode_plugin_sdk::NativeServiceContext| {
             let binding = dispatch(&invocation, context).binding;
-            InvocationDispatch::new(binding, HostAuthority { credentials })
+            InvocationDispatch::new(
+                binding,
+                HostAuthority {
+                    credentials,
+                    configured: None,
+                },
+            )
         };
 
         let host = bound(Some(Arc::clone(&granted)), context("first"));
