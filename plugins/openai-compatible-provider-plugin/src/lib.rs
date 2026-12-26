@@ -6652,11 +6652,11 @@ fn openai_tool_choice(
         bcode_model::ToolChoice::Required => serde_json::Value::String("required".to_string()),
         bcode_model::ToolChoice::Tool { name } if responses_shape => serde_json::json!({
             "type": "function",
-            "name": name
+            "name": wire_tool_name(name)
         }),
         bcode_model::ToolChoice::Tool { name } => serde_json::json!({
             "type": "function",
-            "function": { "name": name }
+            "function": { "name": wire_tool_name(name) }
         }),
     })
 }
@@ -16787,6 +16787,31 @@ mod tests {
             }
             _ => None,
         })
+    }
+
+    #[test]
+    fn a_chosen_tool_is_named_like_its_definition() {
+        for name in ["filesystem.read".to_string(), "x".repeat(200)] {
+            let mut request = test_request_with_tool(vec![text_message(MessageRole::User, "look")]);
+            request.tools[0].name.clone_from(&name);
+            request.tool_call_policy.choice = bcode_model::ToolChoice::Tool { name: name.clone() };
+
+            let settings =
+                test_settings(test_api_key_auth(), OpenAiCompatibleDialect::ResponsesApi);
+            let body = build_responses_request(&settings, &request, "model").unwrap();
+            assert_ne!(body["tool_choice"]["name"], name);
+            assert_eq!(body["tool_choice"]["name"], body["tools"][0]["name"]);
+
+            let settings = test_settings(
+                test_api_key_auth(),
+                OpenAiCompatibleDialect::ChatCompletions,
+            );
+            let chat = build_chat_completion_request(&settings, &request, "model").unwrap();
+            let chat = serde_json::to_value(&chat).unwrap();
+            let chosen = &chat["tool_choice"]["function"]["name"];
+            assert_eq!(chosen, &body["tool_choice"]["name"]);
+            assert_eq!(chosen, &chat["tools"][0]["function"]["name"]);
+        }
     }
 
     #[test]
