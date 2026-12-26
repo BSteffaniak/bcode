@@ -49,14 +49,14 @@ use bcode_openai_responses::{
     ReasoningItemAccumulator, ResponsesContextManagement, ResponsesEventSink, ResponsesInputItem,
     ResponsesNativeSearchBody, ResponsesReasoningOptions, ResponsesReasoningSummary,
     ResponsesRequest, ResponsesRequestCapabilities, ResponsesStreamLine, ResponsesTextFormat,
-    ResponsesTextOptions, ResponsesTool, StreamOutcome, ToolCallAccumulator,
-    classify_responses_stream_line, drain_complete_stream_lines, ensure_reasoning_activity_started,
-    image_data_url, joined_text_content, parse_tool_arguments,
-    process_responses_function_arguments_delta, process_responses_function_arguments_done,
-    process_responses_output_item, process_responses_reasoning_delta,
-    process_responses_reasoning_done, process_responses_reasoning_output_item,
-    reasoning_output_index, response_instruction_bundle, responses_event_type,
-    responses_incomplete_reason, responses_output_item_text, responses_text_delta,
+    ResponsesTextOptions, ResponsesTool, StreamLineDecoder, StreamOutcome, ToolCallAccumulator,
+    classify_responses_stream_line, ensure_reasoning_activity_started, image_data_url,
+    joined_text_content, parse_tool_arguments, process_responses_function_arguments_delta,
+    process_responses_function_arguments_done, process_responses_output_item,
+    process_responses_reasoning_delta, process_responses_reasoning_done,
+    process_responses_reasoning_output_item, reasoning_output_index, response_instruction_bundle,
+    responses_event_type, responses_incomplete_reason, responses_output_item_is_refusal,
+    responses_output_item_text, responses_text_delta, stream_decode_failed, stream_line_data,
 };
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeResponse, activation};
@@ -2329,27 +2329,35 @@ struct ChatMessageToolCallFunction {
     arguments: String,
 }
 
+// Compatible servers leave out fields, or send `null`, where OpenAI always sends a value.
 #[derive(Debug, Deserialize)]
 struct ChatCompletionChunk {
-    choices: Vec<ChatChunkChoice>,
+    #[serde(default)]
+    choices: Option<Vec<ChatChunkChoice>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ChatChunkChoice {
-    delta: ChatChunkDelta,
+    #[serde(default)]
+    delta: Option<ChatChunkDelta>,
+    #[serde(default)]
     finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ChatChunkDelta {
+    #[serde(default)]
     content: Option<String>,
     #[serde(default)]
-    tool_calls: Vec<ChatDeltaToolCall>,
+    refusal: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ChatDeltaToolCall>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ChatDeltaToolCall {
-    index: u32,
+    #[serde(default)]
+    index: Option<u32>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
@@ -2376,20 +2384,6 @@ struct ModelResponseItem {
     created: Option<i64>,
     #[serde(flatten)]
     metadata: BTreeMap<String, serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ErrorResponseBody {
-    error: Option<OpenAiErrorBody>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenAiErrorBody {
-    message: String,
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    r#type: Option<String>,
 }
 
 #[derive(Debug)]
@@ -3412,6 +3406,9 @@ async fn stream_chat_completion(request: &ModelTurnRequest, turn: &TurnState) {
         Ok(StreamOutcome::MaxTokens) => turn.push(ProviderTurnEvent::TurnFinished {
             stop_reason: StopReason::MaxTokens,
         }),
+        Ok(StreamOutcome::Refusal) => turn.push(ProviderTurnEvent::TurnFinished {
+            stop_reason: StopReason::Refusal,
+        }),
         Ok(StreamOutcome::Cancelled) => {
             turn.push(ProviderTurnEvent::Cancelled);
             turn.push(ProviderTurnEvent::TurnFinished {
@@ -4388,7 +4385,11 @@ async fn verify_stream_completion(
         }
         dialect => read_responses_stream_events(response, &turn, request, dialect).await?,
     };
-    if outcome != StreamOutcome::Finished {
+    // The probe allows only a few output tokens, so reaching that limit is an expected answer.
+    if !matches!(
+        outcome,
+        StreamOutcome::Finished | StreamOutcome::MaxTokens | StreamOutcome::Refusal
+    ) {
         return Err(provider_error(
             "verification_incomplete",
             ProviderErrorCategory::InvalidRequest,
@@ -4768,9 +4769,12 @@ async fn stream_chat_completion_inner(
     };
     model_observation::observe(request, turn, admission, &outcome);
     let classification = match &outcome {
-        Ok(StreamOutcome::Finished | StreamOutcome::ToolCall | StreamOutcome::MaxTokens) => {
-            bcode_model::ProviderAttemptOutcome::Completed
-        }
+        Ok(
+            StreamOutcome::Finished
+            | StreamOutcome::ToolCall
+            | StreamOutcome::MaxTokens
+            | StreamOutcome::Refusal,
+        ) => bcode_model::ProviderAttemptOutcome::Completed,
         Ok(StreamOutcome::Cancelled) => bcode_model::ProviderAttemptOutcome::Cancelled,
         Err(_) => bcode_model::ProviderAttemptOutcome::Failed,
     };
@@ -5334,14 +5338,17 @@ fn validate_stream_response_headers(
     Err(error)
 }
 
-fn incomplete_provider_stream_error(response: &reqwest::Response, buffer: &str) -> ProviderError {
+fn incomplete_provider_stream_error(
+    response: &reqwest::Response,
+    buffered_bytes: usize,
+) -> ProviderError {
     let mut error = provider_error(
         "incomplete_provider_stream",
         ProviderErrorCategory::Network,
         "provider response stream ended before a terminal event",
     );
     error.diagnostic_context = BTreeMap::from([
-        ("buffered_bytes".to_string(), buffer.len().to_string()),
+        ("buffered_bytes".to_string(), buffered_bytes.to_string()),
         (
             "content_type".to_string(),
             response
@@ -5364,33 +5371,56 @@ fn incomplete_provider_stream_error(response: &reqwest::Response, buffer: &str) 
     error
 }
 
+/// Outcome of the last line of a stream that ended without a line terminator.
+///
+/// `None` when that line did not end the response, which includes a line that was itself cut off.
+fn final_line_outcome(
+    result: Result<StreamOutcome, ProviderError>,
+) -> Result<Option<StreamOutcome>, ProviderError> {
+    match result {
+        Ok(outcome) => Ok(outcome.is_provider_terminal().then_some(outcome)),
+        Err(error) if error.code == "stream_decode_failed" => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 async fn read_stream_events(
     mut response: reqwest::Response,
     turn: &TurnState,
     request: &ModelTurnRequest,
 ) -> Result<StreamOutcome, ProviderError> {
-    let mut buffer = String::new();
     let name_map = projected_tool_name_map(request, OpenAiCompatibleDialect::ChatCompletions)?;
-    let mut tool_calls = BTreeMap::new();
-    let mut saw_tool_call = false;
+    let mut lines = StreamLineDecoder::default();
+    let mut stream = ChatStream::new(turn, &name_map);
     loop {
         if turn.is_cancelled() {
             return Ok(StreamOutcome::Cancelled);
         }
         tokio::select! {
             chunk = response.chunk() => {
-                let Some(chunk) = chunk.map_err(|error| stream_read_error(&error))? else {
-                    return Err(incomplete_provider_stream_error(&response, &buffer));
+                let outcome = match chunk {
+                    Ok(Some(chunk)) => {
+                        lock(&turn.timing).chunk(chunk.len());
+                        lines.push(&chunk);
+                        stream.process_lines(&mut lines)?
+                    }
+                    Ok(None) => {
+                        let buffered_bytes = lines.buffered_bytes();
+                        lines.finish();
+                        match final_line_outcome(stream.process_lines(&mut lines))? {
+                            Some(outcome) => outcome,
+                            // Not every compatible server sends `[DONE]`.
+                            None if stream.finish_reason.is_some() => stream.finish()?,
+                            None => {
+                                return Err(incomplete_provider_stream_error(
+                                    &response,
+                                    buffered_bytes,
+                                ));
+                            }
+                        }
+                    }
+                    Err(error) => return Err(stream_read_error(&error)),
                 };
-                lock(&turn.timing).chunk(chunk.len());
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-                let outcome = process_stream_buffer(
-                    &mut buffer,
-                    turn,
-                    &mut tool_calls,
-                    &mut saw_tool_call,
-                    &name_map,
-                )?;
                 if outcome.is_provider_terminal() {
                     lock(&turn.timing).stream_terminal();
                     return Ok(outcome);
@@ -5407,7 +5437,7 @@ async fn read_responses_stream_events(
     request: &ModelTurnRequest,
     dialect: OpenAiCompatibleDialect,
 ) -> Result<StreamOutcome, ProviderError> {
-    let mut buffer = String::new();
+    let mut lines = StreamLineDecoder::default();
     let name_map = projected_tool_name_map(request, dialect)?;
     let mut tool_calls = BTreeMap::new();
     let mut reasoning_items = BTreeMap::new();
@@ -5429,6 +5459,7 @@ async fn read_responses_stream_events(
             .previous_provider_response_id
             .is_some(),
         saw_assistant_text: std::cell::Cell::new(false),
+        saw_refusal: std::cell::Cell::new(false),
         completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
     };
     loop {
@@ -5437,18 +5468,28 @@ async fn read_responses_stream_events(
         }
         tokio::select! {
             chunk = response.chunk() => {
-                let Some(chunk) = chunk.map_err(|error| stream_read_error(&error))? else {
-                    return Err(incomplete_provider_stream_error(&response, &buffer));
-                };
-                lock(&turn.timing).chunk(chunk.len());
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-                let outcome = process_responses_stream_buffer(
-                    &mut buffer,
+                let chunk = chunk.map_err(|error| stream_read_error(&error))?;
+                let buffered_bytes = lines.buffered_bytes();
+                if let Some(chunk) = &chunk {
+                    lock(&turn.timing).chunk(chunk.len());
+                    lines.push(chunk);
+                } else {
+                    lines.finish();
+                }
+                let result = process_responses_stream_lines(
+                    &mut lines,
                     &processor,
                     &mut tool_calls,
                     &mut reasoning_items,
                     &mut saw_tool_call,
-                )?;
+                );
+                let outcome = if chunk.is_some() {
+                    result?
+                } else {
+                    final_line_outcome(result)?.ok_or_else(|| {
+                        incomplete_provider_stream_error(&response, buffered_bytes)
+                    })?
+                };
                 if outcome.is_provider_terminal() {
                     lock(&turn.timing).stream_terminal();
                     return Ok(outcome);
@@ -5469,17 +5510,18 @@ struct ResponsesStreamProcessor<'a> {
     previous_provider_state: OpenAiProviderState,
     uses_previous_response: bool,
     saw_assistant_text: std::cell::Cell<bool>,
+    saw_refusal: std::cell::Cell<bool>,
     completed_compaction_items: std::cell::RefCell<BTreeSet<(u32, String)>>,
 }
 
-fn process_responses_stream_buffer(
-    buffer: &mut String,
+fn process_responses_stream_lines(
+    lines: &mut StreamLineDecoder,
     processor: &ResponsesStreamProcessor<'_>,
     tool_calls: &mut BTreeMap<u32, ToolCallAccumulator>,
     reasoning_items: &mut BTreeMap<u32, ReasoningItemAccumulator>,
     saw_tool_call: &mut bool,
 ) -> Result<StreamOutcome, ProviderError> {
-    for line in drain_complete_stream_lines(buffer) {
+    while let Some(line) = lines.next_line()? {
         let outcome = process_responses_stream_line(
             &line,
             processor,
@@ -5520,16 +5562,25 @@ fn process_responses_stream_line(
     saw_tool_call: &mut bool,
 ) -> Result<StreamOutcome, ProviderError> {
     diagnostics::stream_line(line);
-    if let Some(data) = line.strip_prefix("data:")
-        && data.trim() != "[DONE]"
+    if let Some(data) = stream_line_data(line)
+        && data != "[DONE]"
     {
-        processor.sink.0.observe_usage(data.trim());
+        processor.sink.0.observe_usage(data);
     }
     let event = match classify_responses_stream_line(line)? {
         ResponsesStreamLine::Ignored => return Ok(StreamOutcome::Cancelled),
         ResponsesStreamLine::Done => {
             if *saw_tool_call {
+                finish_tool_calls(
+                    &processor.sink,
+                    tool_calls,
+                    processor.name_map,
+                    processor.dialect,
+                )?;
                 return Ok(StreamOutcome::ToolCall);
+            }
+            if processor.saw_refusal.get() {
+                return Ok(StreamOutcome::Refusal);
             }
             if !processor.saw_assistant_text.get() && reasoning_items.is_empty() {
                 return Err(empty_provider_response_error("done_marker"));
@@ -5554,6 +5605,9 @@ fn process_responses_stream_line(
     }
     match event_type {
         "response.output_text.delta" | "response.refusal.delta" => {
+            if event_type == "response.refusal.delta" {
+                processor.saw_refusal.set(true);
+            }
             if let Some(delta) = responses_text_delta(&event) {
                 processor.sink.push(ProviderTurnEvent::TextDelta {
                     text: delta.to_string(),
@@ -5646,6 +5700,9 @@ fn process_responses_stream_line(
                 saw_tool_call,
                 &|name| original_tool_name(name, processor.name_map),
             );
+            if responses_output_item_is_refusal(&event) {
+                processor.saw_refusal.set(true);
+            }
             if !processor.saw_assistant_text.get()
                 && let Some(text) = responses_output_item_text(&event)
             {
@@ -5675,6 +5732,8 @@ fn process_responses_stream_line(
                     processor.dialect,
                 )?;
                 StreamOutcome::ToolCall
+            } else if processor.saw_refusal.get() {
+                StreamOutcome::Refusal
             } else if processor.saw_assistant_text.get() || !reasoning_items.is_empty() {
                 StreamOutcome::Finished
             } else {
@@ -5719,6 +5778,10 @@ fn process_responses_stream_line(
                     push_responses_provider_state(processor, reasoning_items, tool_calls);
                 }
                 return Ok(StreamOutcome::MaxTokens);
+            }
+            if responses_incomplete_reason(&event) == "content_filter" {
+                push_content_filter_warning(processor.sink.0);
+                return Ok(StreamOutcome::Refusal);
             }
             return Err(responses_incomplete_error(&event));
         }
@@ -5861,95 +5924,183 @@ fn push_responses_provider_state(
     }
 }
 
-fn process_stream_buffer(
-    buffer: &mut String,
-    turn: &TurnState,
-    tool_calls: &mut BTreeMap<u32, ToolCallAccumulator>,
-    saw_tool_call: &mut bool,
-    name_map: &BTreeMap<String, String>,
-) -> Result<StreamOutcome, ProviderError> {
-    while let Some(position) = buffer.find('\n') {
-        let mut line = buffer[..position].to_string();
-        if line.ends_with('\r') {
-            line.pop();
-        }
-        buffer.drain(..=position);
-        let outcome = process_stream_line(&line, turn, tool_calls, saw_tool_call, name_map)?;
-        if outcome.is_provider_terminal() {
-            return Ok(outcome);
-        }
-    }
-    Ok(StreamOutcome::Cancelled)
+/// Decoding state of one streamed Chat Completions response.
+struct ChatStream<'a> {
+    turn: &'a TurnState,
+    name_map: &'a BTreeMap<String, String>,
+    tool_calls: ChatToolCalls,
+    /// The first terminal reason the server reported. The response still goes on until `[DONE]`,
+    /// because the usage follows the reason.
+    finish_reason: Option<String>,
+    saw_refusal: bool,
 }
 
-fn process_stream_line(
-    line: &str,
-    turn: &TurnState,
-    tool_calls: &mut BTreeMap<u32, ToolCallAccumulator>,
-    saw_tool_call: &mut bool,
-    name_map: &BTreeMap<String, String>,
-) -> Result<StreamOutcome, ProviderError> {
-    diagnostics::stream_line(line);
-    let Some(data) = line.strip_prefix("data: ") else {
-        return Ok(StreamOutcome::Cancelled);
-    };
-    if data == "[DONE]" {
-        return Ok(if *saw_tool_call {
-            StreamOutcome::ToolCall
-        } else {
-            StreamOutcome::Finished
-        });
-    }
-
-    // Some providers (including certain error cases on xAI/OpenAI-compatible)
-    // return error payloads as the first data chunk even on 2xx.
-    if let Ok(err_body) = serde_json::from_str::<ErrorResponseBody>(data)
-        && let Some(err) = err_body.error
-    {
-        let error_type = err.r#type.as_deref().map(str::to_string);
-        let code = err
-            .code
-            .or(err.r#type)
-            .unwrap_or_else(|| "api_error".to_string());
-        let category = category_from_openai_error(400, &code, error_type.as_deref(), &err.message);
-        return Err(provider_error(code, category, err.message));
-    }
-
-    turn.observe_usage(data);
-    let chunk = serde_json::from_str::<ChatCompletionChunk>(data).map_err(|error| {
-        provider_error(
-            "stream_decode_failed",
-            ProviderErrorCategory::ProviderInternal,
-            error.to_string(),
-        )
-    })?;
-    if let Some(usage) = turn.finish_usage(false)
-        && let Some(tokens) = usage.input_tokens
-    {
-        turn.push(ProviderTurnEvent::ExactRequestInputTokens {
-            tokens: bcode_model::ExactRequestInputTokens::new(u64::from(tokens)),
-        });
-    }
-    for choice in chunk.choices {
-        if let Some(content) = choice.delta.content
-            && !content.is_empty()
-        {
-            turn.push(ProviderTurnEvent::TextDelta { text: content });
+impl<'a> ChatStream<'a> {
+    const fn new(turn: &'a TurnState, name_map: &'a BTreeMap<String, String>) -> Self {
+        Self {
+            turn,
+            name_map,
+            tool_calls: ChatToolCalls::new(),
+            finish_reason: None,
+            saw_refusal: false,
         }
-        process_tool_call_deltas(turn, &choice.delta.tool_calls, tool_calls, name_map);
-        if let Some(finish_reason) = choice.finish_reason
-            && finish_reason == "tool_calls"
+    }
+
+    fn process_lines(
+        &mut self,
+        lines: &mut StreamLineDecoder,
+    ) -> Result<StreamOutcome, ProviderError> {
+        while let Some(line) = lines.next_line()? {
+            let outcome = self.process_line(&line)?;
+            if outcome.is_provider_terminal() {
+                return Ok(outcome);
+            }
+        }
+        Ok(StreamOutcome::Cancelled)
+    }
+
+    fn process_line(&mut self, line: &str) -> Result<StreamOutcome, ProviderError> {
+        diagnostics::stream_line(line);
+        let Some(data) = stream_line_data(line) else {
+            return Ok(StreamOutcome::Cancelled);
+        };
+        if data == "[DONE]" {
+            return self.finish();
+        }
+        let decode_error = |error: serde_json::Error| stream_decode_failed(&error.to_string());
+        let value = serde_json::from_str::<serde_json::Value>(data).map_err(decode_error)?;
+        // Some providers (including certain error cases on xAI/OpenAI-compatible)
+        // return error payloads as the first data chunk even on 2xx.
+        if let Some(error) = chat_stream_error(&value) {
+            return Err(error);
+        }
+        self.turn.observe_usage(data);
+        let chunk = serde_json::from_value::<ChatCompletionChunk>(value).map_err(decode_error)?;
+        if let Some(usage) = self.turn.finish_usage(false)
+            && let Some(tokens) = usage.input_tokens
         {
+            self.turn.push(ProviderTurnEvent::ExactRequestInputTokens {
+                tokens: bcode_model::ExactRequestInputTokens::new(u64::from(tokens)),
+            });
+        }
+        for choice in chunk.choices.unwrap_or_default() {
+            if let Some(delta) = choice.delta {
+                self.process_delta(delta);
+            }
+            if self.finish_reason.is_none() {
+                self.finish_reason = choice.finish_reason.filter(|reason| !reason.is_empty());
+            }
+        }
+        Ok(StreamOutcome::Cancelled)
+    }
+
+    fn process_delta(&mut self, delta: ChatChunkDelta) {
+        let refusal = delta.refusal.filter(|refusal| !refusal.is_empty());
+        self.saw_refusal |= refusal.is_some();
+        for text in delta.content.into_iter().chain(refusal) {
+            if !text.is_empty() {
+                self.turn.push(ProviderTurnEvent::TextDelta { text });
+            }
+        }
+        self.tool_calls.process_deltas(
+            self.turn,
+            &delta.tool_calls.unwrap_or_default(),
+            self.name_map,
+        );
+    }
+
+    /// End the response, once, with the outcome its terminal reason and content mean.
+    ///
+    /// Tool calls finish here whatever the reason is called, except where it says that the output
+    /// was cut off: such a call can look complete and still lack a part of its arguments.
+    fn finish(&mut self) -> Result<StreamOutcome, ProviderError> {
+        match self.finish_reason.as_deref() {
+            Some("length" | "max_tokens" | "model_length") => return Ok(StreamOutcome::MaxTokens),
+            Some("content_filter") => {
+                push_content_filter_warning(self.turn);
+                return Ok(StreamOutcome::Refusal);
+            }
+            Some("error") => {
+                let mut error = provider_error(
+                    "provider_generation_failed",
+                    ProviderErrorCategory::ProviderInternal,
+                    "provider ended the response with an error",
+                );
+                error.retryable = false;
+                return Err(error);
+            }
+            _ => {}
+        }
+        let tool_calls = &mut self.tool_calls.calls;
+        tool_calls.retain(|_, call| {
+            call.id.is_some() || call.name.is_some() || !call.arguments.is_empty()
+        });
+        if !tool_calls.is_empty() {
+            for call in tool_calls.values_mut() {
+                if call.id.is_none() && call.name.is_some() {
+                    call.id = Some(generated_tool_call_id()?);
+                    report_tool_call_progress(self.turn, call, self.name_map);
+                }
+            }
             finish_tool_calls(
-                &TurnEventSink(turn),
+                &TurnEventSink(self.turn),
                 tool_calls,
-                name_map,
+                self.name_map,
                 OpenAiCompatibleDialect::ChatCompletions,
             )?;
-            *saw_tool_call = true;
+            return Ok(StreamOutcome::ToolCall);
         }
+        Ok(if self.finish_reason.as_deref() == Some("tool_calls") {
+            StreamOutcome::ToolCall
+        } else if self.saw_refusal {
+            StreamOutcome::Refusal
+        } else {
+            StreamOutcome::Finished
+        })
     }
-    Ok(StreamOutcome::Cancelled)
+}
+
+fn push_content_filter_warning(turn: &TurnState) {
+    turn.push(ProviderTurnEvent::Warning {
+        message: "the provider's content filter stopped this answer; it can be incomplete"
+            .to_string(),
+    });
+}
+
+/// The error a Chat Completions stream payload reports, if it reports one.
+fn chat_stream_error(value: &serde_json::Value) -> Option<ProviderError> {
+    let error = match value.get("error") {
+        Some(serde_json::Value::String(message)) if !message.is_empty() => value.get("error"),
+        Some(serde_json::Value::Object(fields)) if !fields.is_empty() => value.get("error"),
+        _ if value.get("object").and_then(serde_json::Value::as_str) == Some("error") => {
+            Some(value)
+        }
+        _ => None,
+    }?;
+    let message = error
+        .as_str()
+        .or_else(|| error.get("message").and_then(serde_json::Value::as_str))
+        .unwrap_or("provider reported an error without a message");
+    let error_type = error.get("type").and_then(serde_json::Value::as_str);
+    // Compatible servers send the HTTP status of the failed upstream request as a number.
+    let numeric_code = error.get("code").and_then(serde_json::Value::as_u64);
+    let status = numeric_code
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|code| (400..=599).contains(code))
+        .unwrap_or(400);
+    let code = error
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .or_else(|| numeric_code.map(|code| code.to_string()))
+        .or_else(|| error_type.map(str::to_string))
+        .unwrap_or_else(|| "api_error".to_string());
+    let category = category_from_openai_error(status, &code, error_type, message);
+    Some(provider_error(
+        code,
+        category,
+        sanitize_provider_diagnostic(message),
+    ))
 }
 
 fn openai_usage_context(request: &ModelTurnRequest) -> OpenAiUsageContext {
@@ -6043,52 +6194,174 @@ fn token_usage_from_responses_event(
         .map(|usage| token_usage_from_openai_usage(usage, dialect))
 }
 
-fn process_tool_call_deltas(
-    turn: &TurnState,
-    deltas: &[ChatDeltaToolCall],
-    tool_calls: &mut BTreeMap<u32, ToolCallAccumulator>,
-    name_map: &BTreeMap<String, String>,
-) {
-    for delta in deltas {
-        let entry = tool_calls.entry(delta.index).or_default();
-        if let Some(id) = &delta.id {
-            entry.id = Some(id.clone());
-        }
-        if let Some(function) = &delta.function {
-            if let Some(name) = &function.name {
-                entry.name = Some(name.clone());
-            }
-            if !entry.started
-                && let (Some(id), Some(name)) = (&entry.id, &entry.name)
-            {
-                turn.push(ProviderTurnEvent::ToolCallStarted {
-                    call_id: id.clone(),
-                    name: original_tool_name(name, name_map),
-                });
-                entry.started = true;
-            }
-            if let Some(arguments) = &function.arguments {
-                entry.arguments.push_str(arguments);
-                if !arguments.is_empty()
-                    && let Some(call_id) = &entry.id
-                {
-                    turn.push(ProviderTurnEvent::ToolCallDelta {
-                        call_id: call_id.clone(),
-                        delta: arguments.clone(),
-                    });
-                }
-            }
-        }
-        if !entry.started
-            && let (Some(id), Some(name)) = (&entry.id, &entry.name)
-        {
-            turn.push(ProviderTurnEvent::ToolCallStarted {
-                call_id: id.clone(),
-                name: original_tool_name(name, name_map),
-            });
-            entry.started = true;
+/// The tool calls of one Chat Completions response, in the order in which they started.
+///
+/// The `index` of a delta does not identify its call by itself: some servers leave it out, and some
+/// number every parallel call 0.
+struct ChatToolCalls {
+    calls: BTreeMap<u32, ToolCallAccumulator>,
+    /// The `index` each call started with, by the key of the call.
+    indexes: BTreeMap<u32, Option<u32>>,
+}
+
+impl ChatToolCalls {
+    const fn new() -> Self {
+        Self {
+            calls: BTreeMap::new(),
+            indexes: BTreeMap::new(),
         }
     }
+
+    /// Apply the `tool_calls` array of one chunk.
+    fn process_deltas(
+        &mut self,
+        turn: &TurnState,
+        deltas: &[ChatDeltaToolCall],
+        name_map: &BTreeMap<String, String>,
+    ) {
+        let mut named_in_array = BTreeSet::new();
+        for delta in deltas {
+            let delta = ToolCallFragment::new(delta);
+            let key = self.key_for(&delta, &named_in_array);
+            if delta.name.is_some() {
+                named_in_array.insert(key);
+            }
+            let call = self.calls.entry(key).or_default();
+            // Later deltas can repeat these fields, also as empty strings; the first values stay
+            // valid because the call was already reported with them.
+            if call.id.is_none() {
+                call.id = delta.id.map(str::to_owned);
+            }
+            if call.name.is_none() {
+                call.name = delta.name.map(str::to_owned);
+            }
+            call.arguments.push_str(delta.arguments);
+            report_tool_call_progress(turn, call, name_map);
+        }
+    }
+
+    /// Key of the call `delta` belongs to, which is a new one when the delta starts a call.
+    ///
+    /// Among the calls with the same `index`, or all calls when it has none, a delta continues the
+    /// call with its id, or else the latest call.
+    fn key_for(&mut self, delta: &ToolCallFragment<'_>, named_in_array: &BTreeSet<u32>) -> u32 {
+        let candidates = || {
+            self.calls.iter().rev().filter(|(key, _)| {
+                delta.index.is_none() || self.indexes.get(key) == Some(&delta.index)
+            })
+        };
+        let same_id =
+            candidates().find(|(_, call)| delta.id.is_some() && call.id.as_deref() == delta.id);
+        let continued = same_id.or_else(|| {
+            candidates()
+                .next()
+                .filter(|(key, call)| !delta.starts_call_after(call, named_in_array.contains(key)))
+        });
+        if let Some((key, _)) = continued {
+            return *key;
+        }
+        let key = self
+            .calls
+            .last_key_value()
+            .map_or(0, |(latest, _)| latest.saturating_add(1));
+        self.indexes.insert(key, delta.index);
+        key
+    }
+}
+
+/// The parts of one tool-call delta, without empty ids and names.
+struct ToolCallFragment<'a> {
+    index: Option<u32>,
+    id: Option<&'a str>,
+    name: Option<&'a str>,
+    arguments: &'a str,
+}
+
+impl<'a> ToolCallFragment<'a> {
+    fn new(delta: &'a ChatDeltaToolCall) -> Self {
+        let function = delta.function.as_ref();
+        Self {
+            index: delta.index,
+            id: delta.id.as_deref().filter(|id| !id.is_empty()),
+            name: function
+                .and_then(|function| function.name.as_deref())
+                .filter(|name| !name.is_empty()),
+            arguments: function
+                .and_then(|function| function.arguments.as_deref())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Whether this delta starts another call instead of continuing `latest`, whose id it does not
+    /// repeat. `same_array` says that the array of this delta already named `latest`.
+    ///
+    /// Only a delta with a name can start a call. A changed id alone does not, because some servers
+    /// send a new id with every delta.
+    fn starts_call_after(&self, latest: &ToolCallAccumulator, same_array: bool) -> bool {
+        let Some(name) = self.name else {
+            return false;
+        };
+        let no_arguments = latest.arguments.trim().is_empty();
+        let complete_arguments =
+            || serde_json::from_str::<serde::de::IgnoredAny>(&latest.arguments).is_ok();
+        if same_array || latest.name.as_deref().is_some_and(|latest| latest != name) {
+            return true;
+        }
+        if self.id.is_some() && latest.id.is_some() {
+            return no_arguments || complete_arguments();
+        }
+        // The same name without another id can also be a repetition, unless the arguments of the
+        // latest call are complete and more follow.
+        latest.name.is_some()
+            && !self.arguments.trim().is_empty()
+            && !no_arguments
+            && complete_arguments()
+    }
+}
+
+/// Report the start of a call once its id and name are known, and its arguments not yet reported.
+fn report_tool_call_progress(
+    turn: &TurnState,
+    call: &mut ToolCallAccumulator,
+    name_map: &BTreeMap<String, String>,
+) {
+    let (Some(id), Some(name)) = (&call.id, &call.name) else {
+        return;
+    };
+    if !call.started {
+        turn.push(ProviderTurnEvent::ToolCallStarted {
+            call_id: id.clone(),
+            name: original_tool_name(name, name_map),
+        });
+        call.started = true;
+    }
+    if call.emitted_argument_bytes < call.arguments.len() {
+        turn.push(ProviderTurnEvent::ToolCallDelta {
+            call_id: id.clone(),
+            delta: call.arguments[call.emitted_argument_bytes..].to_owned(),
+        });
+        call.emitted_argument_bytes = call.arguments.len();
+    }
+}
+
+/// Id for a call of a server that sends none. The tool result has to name its call.
+fn generated_tool_call_id() -> Result<String, ProviderError> {
+    random_urlsafe(18)
+        .map(|random| format!("call_{random}"))
+        .map_err(|message| {
+            provider_error(
+                "tool_call_id_generation_failed",
+                ProviderErrorCategory::ProviderInternal,
+                message,
+            )
+        })
+}
+
+/// Error for a tool call that lacks a required field. The server repeats it for the same request.
+fn incomplete_tool_call_error(code: &str, message: &str) -> ProviderError {
+    let mut error = provider_error(code, ProviderErrorCategory::ProviderInternal, message);
+    error.retryable = false;
+    error
 }
 
 fn finish_tool_calls(
@@ -6099,16 +6372,14 @@ fn finish_tool_calls(
 ) -> Result<(), ProviderError> {
     for accumulator in tool_calls.values() {
         let id = accumulator.id.clone().ok_or_else(|| {
-            provider_error(
+            incomplete_tool_call_error(
                 "missing_tool_call_id",
-                ProviderErrorCategory::ProviderInternal,
                 "provider emitted a tool call without an id",
             )
         })?;
         let provider_name = accumulator.name.clone().ok_or_else(|| {
-            provider_error(
+            incomplete_tool_call_error(
                 "missing_tool_call_name",
-                ProviderErrorCategory::ProviderInternal,
                 "provider emitted a tool call without a function name",
             )
         })?;
@@ -10153,7 +10424,11 @@ fn provider_error(
 }
 
 #[cfg(test)]
+mod stream_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::stream_tests::decode_chat_chunks;
     use super::*;
 
     #[test]
@@ -12458,6 +12733,26 @@ mod tests {
                 "chat_completions",
                 "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
                 false,
+            ),
+            (
+                "chat_completions",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]",
+                true,
+            ),
+            (
+                "chat_completions",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"no marker\"},\"finish_reason\":\"stop\"}]}\n\n",
+                true,
+            ),
+            (
+                "chat_completions",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"choices\":[{\"del",
+                false,
+            ),
+            (
+                "responses_api",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\"}",
+                true,
             ),
             (
                 "chat_completions",
@@ -15693,6 +15988,7 @@ mod tests {
             previous_provider_state: OpenAiProviderState::from_request(request),
             uses_previous_response: false,
             saw_assistant_text: std::cell::Cell::new(false),
+            saw_refusal: std::cell::Cell::new(false),
             completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
         };
         let mut tool_calls = BTreeMap::new();
@@ -16649,18 +16945,13 @@ mod tests {
     #[test]
     fn chat_completion_tool_argument_delta_emits_progress_event() {
         let turn = TurnState::default();
-        let mut tool_calls = BTreeMap::new();
-        let mut saw_tool_call = false;
         let name_map = BTreeMap::new();
 
-        let outcome = process_stream_line(
-            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"filesystem_write","arguments":"{\"path\""}}]},"finish_reason":null}]}"#,
-            &turn,
-            &mut tool_calls,
-            &mut saw_tool_call,
-            &name_map,
-        )
-        .expect("stream event should process");
+        let outcome = ChatStream::new(&turn, &name_map)
+            .process_line(
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"filesystem_write","arguments":"{\"path\""}}]},"finish_reason":null}]}"#,
+            )
+            .expect("stream event should process");
 
         assert!(matches!(outcome, StreamOutcome::Cancelled));
         assert!(turn.drain().iter().any(|event| matches!(
@@ -16670,7 +16961,7 @@ mod tests {
         )));
     }
 
-    fn test_responses_stream_processor<'a>(
+    pub fn test_responses_stream_processor<'a>(
         turn: &'a TurnState,
         name_map: &'a BTreeMap<String, String>,
     ) -> ResponsesStreamProcessor<'a> {
@@ -16693,6 +16984,7 @@ mod tests {
             previous_provider_state: OpenAiProviderState::default(),
             uses_previous_response: false,
             saw_assistant_text: std::cell::Cell::new(false),
+            saw_refusal: std::cell::Cell::new(false),
             completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
         }
     }
@@ -16825,24 +17117,12 @@ mod tests {
                 BTreeMap::new(),
                 true,
             ));
-        let mut buffer = concat!(
+        let body = concat!(
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n",
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":7,\"total_tokens\":49,\"prompt_tokens_details\":{\"cached_tokens\":10,\"cache_write_tokens\":20}}}\n\n",
             "data: [DONE]\n\n",
-        )
-        .to_string();
-        let mut tool_calls = BTreeMap::new();
-        let mut saw_tool_call = false;
-        let name_map = BTreeMap::new();
-
-        let outcome = process_stream_buffer(
-            &mut buffer,
-            &turn,
-            &mut tool_calls,
-            &mut saw_tool_call,
-            &name_map,
-        )
-        .expect("stream should process");
+        );
+        let outcome = decode_chat_chunks(&turn, &[body.as_bytes()]).expect("stream should process");
 
         assert!(matches!(outcome, StreamOutcome::Finished));
         assert!(turn.drain().iter().any(|event| matches!(
@@ -16867,27 +17147,14 @@ mod tests {
                 BTreeMap::new(),
                 true,
             ));
-        let mut buffer = concat!(
+        let body = concat!(
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"filesystem_write\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":null}\n\n",
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":1,\"total_tokens\":10}}\n\n",
             "data: [DONE]\n\n",
-        )
-        .to_string();
-        let mut tool_calls = BTreeMap::new();
-        let mut saw_tool_call = false;
-        let name_map = BTreeMap::new();
-
-        let outcome = process_stream_buffer(
-            &mut buffer,
-            &turn,
-            &mut tool_calls,
-            &mut saw_tool_call,
-            &name_map,
-        )
-        .expect("stream should process");
+        );
+        let outcome = decode_chat_chunks(&turn, &[body.as_bytes()]).expect("stream should process");
 
         assert!(matches!(outcome, StreamOutcome::ToolCall));
-        assert!(saw_tool_call);
         assert!(turn.drain().iter().any(|event| matches!(
             event,
             ProviderTurnEvent::Usage { usage } if usage.input_tokens == Some(9)
@@ -16976,6 +17243,7 @@ mod tests {
             previous_provider_state: OpenAiProviderState::default(),
             uses_previous_response: false,
             saw_assistant_text: std::cell::Cell::new(false),
+            saw_refusal: std::cell::Cell::new(false),
             completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
         };
 
@@ -17054,6 +17322,7 @@ mod tests {
             previous_provider_state: OpenAiProviderState::default(),
             uses_previous_response: false,
             saw_assistant_text: std::cell::Cell::new(false),
+            saw_refusal: std::cell::Cell::new(false),
             completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
         };
         processor.saw_assistant_text.set(true);

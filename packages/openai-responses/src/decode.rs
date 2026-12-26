@@ -307,25 +307,40 @@ pub fn tool_call_output_index(
 }
 
 /// Concatenated assistant text carried by a message output item, when non-empty.
+///
+/// Includes the explanation of refusal parts, which is in their `refusal` field.
 #[must_use]
 pub fn responses_output_item_text(event: &serde_json::Value) -> Option<String> {
+    let text = message_item_parts(event)?
+        .iter()
+        .filter_map(|part| {
+            let field = match part.get("type").and_then(serde_json::Value::as_str)? {
+                "output_text" | "text" => part.get("text"),
+                "refusal" => part.get("refusal").or_else(|| part.get("text")),
+                _ => None,
+            };
+            field.and_then(serde_json::Value::as_str)
+        })
+        .collect::<String>();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether a message output item contains a refusal part.
+#[must_use]
+pub fn responses_output_item_is_refusal(event: &serde_json::Value) -> bool {
+    message_item_parts(event).is_some_and(|parts| {
+        parts
+            .iter()
+            .any(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("refusal"))
+    })
+}
+
+fn message_item_parts(event: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
     let item = event.get("item")?;
     if item.get("type").and_then(serde_json::Value::as_str) != Some("message") {
         return None;
     }
-    let text = item
-        .get("content")
-        .and_then(serde_json::Value::as_array)?
-        .iter()
-        .filter(|part| {
-            matches!(
-                part.get("type").and_then(serde_json::Value::as_str),
-                Some("output_text" | "text" | "refusal")
-            )
-        })
-        .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
-        .collect::<String>();
-    (!text.is_empty()).then_some(text)
+    item.get("content").and_then(serde_json::Value::as_array)
 }
 
 /// Apply a `function_call` output item, reporting a tool-call start once id and name are known.
@@ -554,7 +569,7 @@ fn decode_error_template(message: String) -> bcode_model::ProviderError {
 /// One decoded line from a Responses SSE stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponsesStreamLine {
-    /// The line carries no payload (comment, blank line, or anything not starting with `data: `).
+    /// The line carries no payload (comment, blank line, another field, or empty data).
     Ignored,
     /// The stream signalled completion with the `[DONE]` sentinel.
     Done,
@@ -564,17 +579,17 @@ pub enum ResponsesStreamLine {
 
 /// Classify one already-trimmed SSE line from a Responses stream.
 ///
-/// Only lines starting with `data: ` (including the space) carry payloads; everything else is
+/// Only non-empty `data:` fields carry payloads; everything else is
 /// [`ResponsesStreamLine::Ignored`] so callers can skip comments and framing fields without
 /// interpreting them.
 ///
 /// # Errors
 ///
-/// Returns a `stream_decode_failed` error when a `data:` payload is not valid JSON.
+/// Returns a non-retryable `stream_decode_failed` error when a `data:` payload is not valid JSON.
 pub fn classify_responses_stream_line(
     line: &str,
 ) -> Result<ResponsesStreamLine, bcode_model::ProviderError> {
-    let Some(data) = line.strip_prefix("data: ") else {
+    let Some(data) = stream_line_data(line) else {
         return Ok(ResponsesStreamLine::Ignored);
     };
     if data == "[DONE]" {
@@ -585,14 +600,28 @@ pub fn classify_responses_stream_line(
         .map_err(|error| stream_decode_failed(&error.to_string()))
 }
 
+/// Payload of a `data:` line, or `None` for any other line and for an empty payload.
+///
+/// The space after the colon is optional in server-sent events.
+// Option is already must-use; repository policy forbids redundant must-use attributes.
+#[allow(clippy::must_use_candidate)]
+pub fn stream_line_data(line: &str) -> Option<&str> {
+    line.strip_prefix("data:")
+        .map(str::trim)
+        .filter(|data| !data.is_empty())
+}
+
 /// Build the `stream_decode_failed` provider error.
-fn stream_decode_failed(message: &str) -> bcode_model::ProviderError {
+///
+/// It is not retryable: a server that sends a form this crate cannot decode sends it again, and
+/// each attempt can be billed.
+#[must_use]
+pub fn stream_decode_failed(message: &str) -> bcode_model::ProviderError {
     bcode_model::ProviderError {
         code: "stream_decode_failed".to_string(),
         category: bcode_model::ProviderErrorCategory::ProviderInternal,
         message: message.to_string(),
-        // Matches the provider runtime's default retryability for `ProviderInternal`.
-        retryable: true,
+        retryable: false,
         provider_message: None,
         failure: None,
         request_id: None,
@@ -602,11 +631,60 @@ fn stream_decode_failed(message: &str) -> bcode_model::ProviderError {
     }
 }
 
+/// Reassembles the lines of a byte stream that arrives in arbitrary chunks.
+///
+/// Bytes are decoded only once their line is complete, so a character or a `\r\n` terminator split
+/// between chunks survives.
+#[derive(Debug, Default)]
+pub struct StreamLineDecoder {
+    buffer: Vec<u8>,
+}
+
+impl StreamLineDecoder {
+    /// Append one network chunk.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    /// Take the next complete line, without its terminator.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable `stream_decode_failed` error when the line is not valid UTF-8.
+    pub fn next_line(&mut self) -> Result<Option<String>, bcode_model::ProviderError> {
+        let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') else {
+            return Ok(None);
+        };
+        let mut line = self.buffer.drain(..=position).collect::<Vec<_>>();
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        String::from_utf8(line)
+            .map(Some)
+            .map_err(|error| stream_decode_failed(&format!("stream was not valid UTF-8: {error}")))
+    }
+
+    /// Complete the last line when the stream ended without a terminator.
+    pub fn finish(&mut self) {
+        if !self.buffer.is_empty() {
+            self.buffer.push(b'\n');
+        }
+    }
+
+    /// Number of bytes received but not yet returned.
+    #[must_use]
+    pub const fn buffered_bytes(&self) -> usize {
+        self.buffer.len()
+    }
+}
+
 /// Split a streaming buffer into complete SSE lines, leaving any partial trailing line in place.
 ///
 /// Handles both `\n` and `\r\n` terminators and trims each yielded line, so a caller can feed
 /// arbitrarily fragmented network chunks without reimplementing framing. A UTF-8 character split
-/// between chunks must be reassembled before it is appended to `buffer`.
+/// between chunks must be reassembled before it is appended to `buffer`; [`StreamLineDecoder`] takes
+/// the bytes instead.
 pub fn drain_complete_stream_lines(buffer: &mut String) -> Vec<String> {
     let mut lines = Vec::new();
     while let Some(position) = buffer.find('\n') {
@@ -739,12 +817,65 @@ mod tests {
     }
 
     #[test]
-    fn malformed_stream_payloads_fail_with_a_retryable_decode_error() {
+    fn malformed_stream_payloads_fail_without_a_retry() {
         let error = classify_responses_stream_line("data: {not json")
             .expect_err("malformed payload must fail");
         assert_eq!(error.code, "stream_decode_failed");
-        // Matches the provider runtime's retryability for `ProviderInternal`.
-        assert!(error.retryable);
+        assert!(!error.retryable);
+    }
+
+    #[test]
+    fn data_lines_do_not_need_a_space_after_the_colon() {
+        for line in [r#"data:{"a":1}"#, r#"data: {"a":1}"#] {
+            assert_eq!(
+                classify_responses_stream_line(line).expect("data line decodes"),
+                ResponsesStreamLine::Event(serde_json::json!({"a": 1}))
+            );
+        }
+        assert_eq!(
+            classify_responses_stream_line("data:[DONE]").expect("done decodes"),
+            ResponsesStreamLine::Done
+        );
+        assert_eq!(
+            classify_responses_stream_line("data:").expect("empty data is ignored"),
+            ResponsesStreamLine::Ignored
+        );
+    }
+
+    #[test]
+    fn line_decoder_survives_a_split_at_every_byte() {
+        let text = "data: 😀 漢字\r\ndata: next\n";
+        for split in 0..=text.len() {
+            let mut decoder = StreamLineDecoder::default();
+            let mut lines = Vec::new();
+            for chunk in [&text.as_bytes()[..split], &text.as_bytes()[split..]] {
+                decoder.push(chunk);
+                while let Some(line) = decoder.next_line().expect("valid UTF-8") {
+                    lines.push(line);
+                }
+            }
+            assert_eq!(lines, ["data: 😀 漢字", "data: next"], "split at {split}");
+            assert_eq!(decoder.buffered_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn line_decoder_returns_an_unterminated_last_line_and_rejects_invalid_text() {
+        let mut decoder = StreamLineDecoder::default();
+        decoder.push(b"data: [DONE]");
+        assert_eq!(decoder.next_line().expect("incomplete line"), None);
+        decoder.finish();
+        assert_eq!(
+            decoder.next_line().expect("last line").as_deref(),
+            Some("data: [DONE]")
+        );
+        decoder.finish();
+        assert_eq!(decoder.next_line().expect("nothing left"), None);
+
+        decoder.push(b"data: \xff\n");
+        let error = decoder.next_line().expect_err("invalid UTF-8 must fail");
+        assert_eq!(error.code, "stream_decode_failed");
+        assert!(!error.retryable);
     }
 
     #[test]
@@ -903,10 +1034,11 @@ mod tests {
                 "content": [
                     {"type": "output_text", "text": "a"},
                     {"type": "reasoning_text", "text": "skipped"},
-                    {"type": "refusal", "text": "b"},
+                    {"type": "refusal", "refusal": "b"},
                 ]
             }
         });
+        assert!(responses_output_item_is_refusal(&event));
         assert_eq!(responses_output_item_text(&event).as_deref(), Some("ab"));
 
         // Non-message items and empty text yield nothing.
