@@ -92,7 +92,7 @@ impl RegisteredWorktree {
         &self.repo_root
     }
 
-    /// Return the worktree commit reported by Git, when available.
+    /// Return the abbreviated worktree commit hash reported by Git, when available.
     #[must_use]
     pub fn commit(&self) -> Option<&str> {
         self.commit.as_deref()
@@ -103,6 +103,7 @@ impl RegisteredWorktree {
 ///
 /// The returned capability carries canonical paths and can be passed across host boundaries
 /// without allowing an arbitrary existing directory to masquerade as a declared worktree.
+/// A relative `path` resolves against the process's current directory, not `cwd`.
 ///
 /// # Errors
 ///
@@ -140,7 +141,8 @@ pub fn validate_registered_worktree(
 /// `request.new_session`; the response's `session` is always `None`.
 ///
 /// Unless `request.no_setup` is set, the configured setup runs after creation (setup config
-/// files that fail to load are skipped), and `.envrc` is trusted when `direnv_allow` is on.
+/// files that fail to load are skipped), and when `direnv_allow` is on the nearest `.envrc` in
+/// the new worktree or a directory above it is trusted.
 ///
 /// # Errors
 ///
@@ -253,6 +255,7 @@ fn main_repo_root(
 /// Without `force`, refuses dirty (including ignored), unverifiable, or unreferenced
 /// work, and unfinished Git operations such as a merge, rebase, or bisect. A detached HEAD must be retained by a branch, tag, or remote-tracking ref.
 /// Retention protects the contribution; it does not assert integration or verification.
+/// A relative `path` resolves against the process's current directory, not `cwd`.
 ///
 /// # Errors
 ///
