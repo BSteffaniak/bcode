@@ -299,6 +299,20 @@ pub fn evaluate_tool_call_request(
     }
 }
 
+/// The `select-readable-paths` request frame for `paths` that `call` found.
+#[must_use]
+pub fn select_readable_paths_request(
+    call: EvaluateToolCallRequest,
+    paths: Vec<String>,
+) -> wire::client::SelectReadablePathsRequest {
+    wire::client::SelectReadablePathsRequest {
+        request: wire::SelectReadablePathsRequest {
+            call: call.into(),
+            paths,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

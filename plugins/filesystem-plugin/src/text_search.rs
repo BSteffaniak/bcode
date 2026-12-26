@@ -1,0 +1,793 @@
+//! `filesystem.grep`: search text in files.
+//!
+//! # The rule
+//!
+//! * A pattern is literal text, or with `regex` a regular expression of the Rust `regex` crate,
+//!   the dialect of `rg`. It matches within one line. In a regular expression `$` also matches
+//!   before `\r\n`, unless the pattern names `\r` itself.
+//! * The search path is searched even if it is hidden or ignored. Below it, hidden entries,
+//!   entries that Git, `.ignore` or `.rgignore` files ignore, and symlinks are left out, as
+//!   `rg` does. As in `rg`, a `glob` or a file type that selects a hidden file includes it, and
+//!   a `glob` also includes an ignored file.
+//! * Globs follow the rules of `.gitignore`, relative to the search path.
+//! * A file with a NUL byte is binary, and has no matches. Text in UTF-16 is recognized by its
+//!   byte order mark.
+//! * Results are ordered by path, component by component in byte order, and then by line.
+//! * A search ends at the first result that does not fit the limits. So a result that is not
+//!   partial is complete, except for what `skipped` counts.
+//! * Below a directory, only files that the permission rules let the call read are searched. Of
+//!   the others the result tells the number, never a name.
+//!
+//! [`files::Files`] decides which files are searched and in which order, and
+//! [`lines::search_file`] what is reported from a file.
+
+mod files;
+mod lines;
+#[cfg(test)]
+mod tests;
+
+use super::{DEFAULT_SEARCH_TIMEOUT_MS, ProgressReporter, cancelled_message, timeout_message};
+use bcode_plugin_sdk::ServiceCancellation;
+use files::{File, Files};
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
+use lines::{Found, LineOptions, Outcome};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher as _};
+use std::io::{Error, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const DEFAULT_MAX_MATCHES: usize = 100;
+/// Files are short results, so more of them are useful at once.
+const DEFAULT_MAX_FILES: usize = 1_000;
+/// Keeps a whole response below the 16,000 characters of a tool result that the model sees by
+/// default. A longer one would lose its middle after this tool has called it complete.
+const DEFAULT_MAX_BYTES: usize = 12_000;
+const MAX_MAX_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_LINE_BYTES: usize = 1_000;
+const MIN_MAX_LINE_BYTES: usize = 16;
+const MAX_CONTEXT_LINES: usize = 50;
+const FIRST_BATCH_FILES: usize = 64;
+const MAX_BATCH_FILES: usize = 4_096;
+/// Files are collected no longer than this before they are searched, and never longer than half
+/// of the time that is left. So the time ends with results, not with a list of files.
+const MAX_BATCH_TIME: Duration = Duration::from_millis(500);
+const MAX_THREADS: usize = 8;
+
+/// What a search reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Every matching line.
+    #[default]
+    Matches,
+    /// The files with a match.
+    Files,
+    /// The number of matching lines of every file with a match.
+    Count,
+}
+
+/// The arguments of `filesystem.grep`.
+#[derive(Debug, Default, Deserialize)]
+// The switches are independent of each other and named by the tool schema.
+#[allow(clippy::struct_excessive_bools)]
+pub struct GrepRequest {
+    pub path: PathBuf,
+    pub pattern: String,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub ignore_case: bool,
+    /// Ignore case unless the pattern has an uppercase letter.
+    #[serde(default)]
+    pub smart_case: bool,
+    #[serde(default)]
+    pub whole_word: bool,
+    #[serde(default)]
+    pub mode: Mode,
+    /// Lines shown on both sides of a match, unless one of the next two fields says otherwise.
+    #[serde(default)]
+    pub context: Option<usize>,
+    #[serde(default)]
+    pub before_context: Option<usize>,
+    #[serde(default)]
+    pub after_context: Option<usize>,
+    #[serde(default)]
+    pub glob: Option<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub types: Vec<String>,
+    #[serde(default)]
+    pub include_hidden: bool,
+    #[serde(default)]
+    pub include_ignored: bool,
+    /// The most results of the mode: matching lines, or files.
+    #[serde(default)]
+    pub max_matches: Option<usize>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    #[serde(default)]
+    pub max_line_bytes: Option<usize>,
+    /// The `next` of an earlier response, to go on behind its results.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// A matching line. Lines of context that two matches share are given once.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GrepMatch {
+    pub path: String,
+    pub line_number: usize,
+    pub line: String,
+    /// Set when `line` is only a part of the line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<Excerpt>,
+    /// The lines directly before `line_number`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    /// The lines directly after `line_number`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    /// Set when the farthest lines of context were left out, because the match with all of them
+    /// is longer than `max_bytes`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub context_cut: bool,
+    /// Set when a line was not UTF-8, so that U+FFFD stands for some of its bytes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub invalid_utf8: bool,
+}
+
+/// The place of a shortened line, as `filesystem.read` takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Excerpt {
+    /// Where the shown part starts in its line.
+    pub line_offset_bytes: usize,
+    /// The length of the whole line.
+    pub line_bytes: usize,
+}
+
+/// The number of matching lines in one file.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct FileCount {
+    pub path: String,
+    pub count: u64,
+}
+
+/// The results of a search. Exactly the list of the requested mode is present.
+#[derive(Debug, Default, Serialize)]
+pub struct GrepResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matches: Option<Vec<GrepMatch>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counts: Option<Vec<FileCount>>,
+    /// The sum of `counts`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    /// Always `rust`. Earlier versions could also search with a program.
+    pub backend: &'static str,
+    pub timed_out: bool,
+    /// Whether there may be more results than these.
+    pub partial: bool,
+    pub visited_entries: usize,
+    /// How many entries were not searched, by reason: `denied` is by the permission rules. An ignored directory is one entry.
+    pub skipped: BTreeMap<&'static str, usize>,
+    /// Pass this as `cursor` to go on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    pub message: Option<String>,
+}
+
+/// Tells which files a call may read, in the order given. The paths are those of the results.
+pub type Readable<'a> = dyn Fn(&[PathBuf]) -> Result<Vec<bool>, Error> + 'a;
+
+/// Search as `request` says.
+///
+/// # Errors
+///
+/// * The pattern, a glob, a file type, the lines of context or the cursor is not valid.
+/// * The search path is missing, or is neither a file nor a directory.
+/// * `readable` fails. It is not asked about a search path that is a file, because the call
+///   itself was judged by that path.
+pub fn search_text(
+    request: &GrepRequest,
+    readable: &Readable,
+    cancellation: &ServiceCancellation,
+    mut progress: Option<&mut ProgressReporter>,
+) -> Result<GrepResponse, Error> {
+    let stop = Stop {
+        started: Instant::now(),
+        timeout: Duration::from_millis(request.timeout_ms.unwrap_or(DEFAULT_SEARCH_TIMEOUT_MS)),
+        cancellation,
+    };
+    let query = Query::new(request)?;
+    let start = request
+        .cursor
+        .as_deref()
+        .map(|cursor| Position::parse(cursor, request))
+        .transpose()?;
+    let mut files = Files::new(request, start.as_ref())?;
+    let mut report = Report::new(request, start);
+    let mut batch_files = FIRST_BATCH_FILES;
+    let interrupted = loop {
+        if stop.reached() {
+            break true;
+        }
+        let mut batch = files.next_batch(batch_files, &stop.for_batch());
+        if let Err(error) = files.leave_out_denied(&mut batch.files, readable) {
+            if cancellation.is_cancelled() {
+                break true;
+            }
+            return Err(error);
+        }
+        let outcomes = search_files(files.directory(), &batch.files, &query, &stop);
+        if !report.add(batch.files, outcomes, &mut files.skipped, &stop) {
+            break report.limit.is_none();
+        }
+        if let Some(progress) = progress.as_deref_mut() {
+            progress.maybe_visited("grep", files.visited);
+        }
+        if batch.last {
+            break false;
+        }
+        report.walked_up_to(files.last_visited.as_deref());
+        batch_files = (batch_files * 2).min(MAX_BATCH_FILES);
+    };
+    if let Some(progress) = progress {
+        progress.emit(format!(
+            "grep: visited {} entries; found {}",
+            files.visited,
+            report.len()
+        ));
+    }
+    let walked = report.walked.take();
+    if let Some(path) = files.leave_out_denied_names(walked, readable) {
+        report.position = Some(Position { path, line: None });
+    }
+    Ok(report.finish(request, interrupted, &files, &stop))
+}
+
+/// When a search has to end early.
+struct Stop<'a> {
+    started: Instant,
+    timeout: Duration,
+    cancellation: &'a ServiceCancellation,
+}
+
+impl Stop<'_> {
+    fn reached(&self) -> bool {
+        self.cancellation.is_cancelled() || self.started.elapsed() >= self.timeout
+    }
+
+    /// When to end collecting files, so that time is left to search them.
+    fn for_batch(&self) -> Self {
+        let left = self.timeout.saturating_sub(self.started.elapsed());
+        Self {
+            started: Instant::now(),
+            timeout: (left / 2).min(MAX_BATCH_TIME),
+            cancellation: self.cancellation,
+        }
+    }
+}
+
+/// A compiled pattern and what to report about its matches.
+struct Query {
+    matcher: RegexMatcher,
+    /// Whether `\r\n` ends a line.
+    crlf: bool,
+    options: LineOptions,
+}
+
+impl Query {
+    fn new(request: &GrepRequest) -> Result<Self, Error> {
+        let source = if request.regex {
+            request.pattern.clone()
+        } else {
+            regex::escape(&request.pattern)
+        };
+        let ignore_case = request.ignore_case
+            || (request.smart_case && !has_uppercase(&request.pattern, request.regex));
+        let crlf = request.regex && !source.contains("\\r") && !source.contains('\r');
+        let mut builder = RegexMatcherBuilder::new();
+        builder
+            .case_insensitive(ignore_case)
+            .word(request.whole_word)
+            // `^` and `$` are the ends of a line, not of a buffer.
+            .multi_line(true)
+            .line_terminator(Some(b'\n'));
+        if crlf {
+            builder.crlf(true);
+        }
+        let matcher = builder
+            .build(&source)
+            .map_err(|error| pattern_error(request, &error))?;
+        let context = |side: Option<usize>| {
+            let lines = side.or(request.context).unwrap_or_default();
+            if lines > MAX_CONTEXT_LINES {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "grep shows at most {MAX_CONTEXT_LINES} lines of context on each side of a match, not {lines}; filesystem.read shows more of a file"
+                    ),
+                ));
+            }
+            Ok(lines)
+        };
+        let max_bytes = max_bytes(request);
+        Ok(Self {
+            matcher,
+            crlf,
+            options: LineOptions {
+                keep_lines: request.mode == Mode::Matches,
+                before: context(request.before_context)?,
+                after: context(request.after_context)?,
+                max_results: max_results(request),
+                max_bytes,
+                max_line_bytes: request
+                    .max_line_bytes
+                    .unwrap_or(DEFAULT_MAX_LINE_BYTES)
+                    .min(max_bytes)
+                    .max(MIN_MAX_LINE_BYTES),
+            },
+        })
+    }
+}
+
+fn max_results(request: &GrepRequest) -> usize {
+    let default = match request.mode {
+        Mode::Matches => DEFAULT_MAX_MATCHES,
+        Mode::Files | Mode::Count => DEFAULT_MAX_FILES,
+    };
+    request.max_matches.unwrap_or(default).max(1)
+}
+
+fn max_bytes(request: &GrepRequest) -> usize {
+    request
+        .max_bytes
+        .unwrap_or(DEFAULT_MAX_BYTES)
+        .min(MAX_MAX_BYTES)
+}
+
+/// Whether a pattern has an uppercase letter that stands for itself. Classes such as `\W` and
+/// `\p{Lu}` do not count.
+fn has_uppercase(pattern: &str, regex: bool) -> bool {
+    let mut letters = pattern.chars();
+    while let Some(letter) = letters.next() {
+        if regex && letter == '\\' {
+            if matches!(letters.next(), Some('p' | 'P')) && letters.next() == Some('{') {
+                letters.by_ref().find(|letter| *letter == '}');
+            }
+        } else if letter.is_uppercase() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Say what is wrong with a pattern, and what to do instead.
+fn pattern_error(request: &GrepRequest, error: &grep_regex::Error) -> Error {
+    let hint = if matches!(error.kind(), grep_regex::ErrorKind::NotAllowed(_)) {
+        "A pattern matches within one line. Search for one of the lines, with `context` to see those around it, or use `one|other` with `regex` to find either"
+    } else {
+        "The dialect is that of `rg`: no look-around and no backreferences. Write a special character as `\\(`, or leave out `regex` to find the text literally"
+    };
+    Error::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "invalid grep pattern {:?}: {error}\n{hint}",
+            request.pattern
+        ),
+    )
+}
+
+/// A place in the order of all results: behind `line` of `path`, or behind the whole file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Position {
+    /// Relative to the search path.
+    path: PathBuf,
+    line: Option<u64>,
+}
+
+const WHOLE_FILE: &str = "end";
+
+/// Tells the searches apart whose results a cursor can not go on with: all arguments that decide
+/// what is found, but not the limits and the context.
+fn fingerprint(request: &GrepRequest) -> String {
+    let mut hasher = DefaultHasher::new();
+    (&request.path, &request.pattern, request.mode).hash(&mut hasher);
+    (request.regex, request.ignore_case).hash(&mut hasher);
+    (request.smart_case, request.whole_word).hash(&mut hasher);
+    (&request.glob, &request.exclude, &request.types).hash(&mut hasher);
+    (request.include_hidden, request.include_ignored).hash(&mut hasher);
+    // Enough to notice a mistake. A cursor grants nothing, so nobody gains by forging one.
+    format!("{:08x}", hasher.finish() & 0xFFFF_FFFF)
+}
+
+impl Position {
+    /// Write the path with `/`, and what is not printable text in it as `%XX`.
+    fn encode(&self, request: &GrepRequest) -> String {
+        let mut text = fingerprint(request);
+        text.push(':');
+        for (index, component) in self.path.components().enumerate() {
+            if index > 0 {
+                text.push('/');
+            }
+            for chunk in component.as_os_str().as_encoded_bytes().utf8_chunks() {
+                for character in chunk.valid().chars() {
+                    if character == '%' || character.is_control() {
+                        let mut bytes = [0; 4];
+                        escape_bytes(&mut text, character.encode_utf8(&mut bytes).as_bytes());
+                    } else {
+                        text.push(character);
+                    }
+                }
+                escape_bytes(&mut text, chunk.invalid());
+            }
+        }
+        text.push(':');
+        match self.line {
+            Some(line) => text.push_str(&line.to_string()),
+            None => text.push_str(WHOLE_FILE),
+        }
+        text
+    }
+
+    fn parse(cursor: &str, request: &GrepRequest) -> Result<Self, Error> {
+        let parsed = || {
+            let (search, position) = cursor.split_once(':')?;
+            let (path, line) = position.rsplit_once(':')?;
+            let line = match line {
+                WHOLE_FILE => None,
+                line => Some(line.parse().ok()?),
+            };
+            let mut bytes = Vec::with_capacity(path.len());
+            let mut rest = path.as_bytes();
+            while let Some((&byte, after)) = rest.split_first() {
+                if byte == b'%' {
+                    let digits = std::str::from_utf8(after.get(..2)?).ok()?;
+                    bytes.push(u8::from_str_radix(digits, 16).ok()?);
+                    rest = &after[2..];
+                } else {
+                    bytes.push(byte);
+                    rest = after;
+                }
+            }
+            #[cfg(unix)]
+            let path = PathBuf::from(
+                <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes),
+            );
+            #[cfg(not(unix))]
+            let path = PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
+            (!path.as_os_str().is_empty()).then_some((search, Self { path, line }))
+        };
+        let invalid = |reason: &str| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid grep cursor {cursor:?}: {reason}"),
+            )
+        };
+        let (search, position) =
+            parsed().ok_or_else(|| invalid("pass the `next` of an earlier result unchanged"))?;
+        if search != fingerprint(request) {
+            return Err(invalid(
+                "it belongs to another search. Repeat the path, pattern, mode and filters of that search, or leave out `cursor` to begin a new one",
+            ));
+        }
+        Ok(position)
+    }
+}
+
+fn escape_bytes(text: &mut String, bytes: &[u8]) {
+    use std::fmt::Write as _;
+    for byte in bytes {
+        let _ = write!(text, "%{byte:02X}");
+    }
+}
+
+/// Search files on several threads. The outcomes have the order of the files. Those not reached
+/// before the stop are missing, and so are those behind enough results to fill the response.
+fn search_files(
+    directory: &Path,
+    files: &[File],
+    query: &Query,
+    stop: &Stop,
+) -> Vec<Option<Outcome>> {
+    let mut outcomes = files.iter().map(|_| None).collect::<Vec<_>>();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_THREADS)
+        .min(files.len());
+    let next = AtomicUsize::new(0);
+    let (results, bytes) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    // The files are taken in order, so all of these results come before the next file. This also
+    // bounds the memory for results that will not be reported.
+    let enough = || {
+        let results = results.load(Ordering::Relaxed);
+        results > query.options.max_results
+            || (results > 1 && bytes.load(Ordering::Relaxed) > query.options.max_bytes)
+    };
+    let work = || {
+        let mut searcher = query.searcher();
+        let mut done = Vec::new();
+        while !enough() {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = files.get(index) else {
+                break;
+            };
+            let Some(outcome) = lines::search_file(&mut searcher, directory, file, query, stop)
+            else {
+                break;
+            };
+            if let Outcome::Text(found) = &outcome {
+                bytes.fetch_add(found.bytes, Ordering::Relaxed);
+                results.fetch_add(
+                    if query.options.keep_lines {
+                        found.lines.len()
+                    } else {
+                        usize::from(found.count > 0)
+                    },
+                    Ordering::Relaxed,
+                );
+            }
+            done.push((index, outcome));
+        }
+        done
+    };
+    let done = if threads <= 1 {
+        work()
+    } else {
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                workers.push(scope.spawn(work));
+            }
+            let mut done = Vec::new();
+            for worker in workers {
+                match worker.join() {
+                    Ok(outcomes) => done.extend(outcomes),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            done
+        })
+    };
+    for (index, outcome) in done {
+        outcomes[index] = Some(outcome);
+    }
+    outcomes
+}
+
+/// The limit that ended a search.
+#[derive(Debug, Clone, Copy)]
+enum Limit {
+    Results,
+    Bytes,
+}
+
+/// Collects results in order until one does not fit.
+struct Report {
+    root: PathBuf,
+    mode: Mode,
+    max_results: usize,
+    max_bytes: usize,
+    bytes: usize,
+    matches: Vec<GrepMatch>,
+    files: Vec<String>,
+    counts: Vec<FileCount>,
+    limit: Option<Limit>,
+    /// How many matches have less context than was asked for.
+    context_cut: usize,
+    /// Where the search began.
+    start: Option<Position>,
+    /// Everything up to here is reported.
+    position: Option<Position>,
+    /// The last entry that was looked at, if everything up to it is reported. It lies behind
+    /// `position`, and its name may be one that must not be shown.
+    walked: Option<PathBuf>,
+}
+
+impl Report {
+    fn new(request: &GrepRequest, position: Option<Position>) -> Self {
+        Self {
+            root: request.path.clone(),
+            mode: request.mode,
+            max_results: max_results(request),
+            max_bytes: max_bytes(request),
+            bytes: 0,
+            matches: Vec::new(),
+            files: Vec::new(),
+            counts: Vec::new(),
+            limit: None,
+            context_cut: 0,
+            start: position.clone(),
+            position,
+            walked: None,
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.matches.len() + self.files.len() + self.counts.len()
+    }
+
+    /// Add the outcomes of a batch. Returns whether the search goes on.
+    fn add(
+        &mut self,
+        files: Vec<File>,
+        outcomes: Vec<Option<Outcome>>,
+        skipped: &mut files::Skipped,
+        stop: &Stop,
+    ) -> bool {
+        for (file, outcome) in files.into_iter().zip(outcomes) {
+            let Some(outcome) = outcome else {
+                // Not searched, because the results before it are more than enough.
+                if !stop.reached() {
+                    self.limit = Some(Limit::Bytes);
+                }
+                return false;
+            };
+            match outcome {
+                Outcome::Binary => skipped.binary.add(&file.path),
+                Outcome::TooLarge => skipped.too_large.add(&file.path),
+                Outcome::Unreadable(error) => skipped.unreadable.add_error(&file.path, &error),
+                Outcome::Text(found) => {
+                    if found.count > 0 && !self.add_file(&file, found) {
+                        return false;
+                    }
+                }
+            }
+            self.report_up_to(file.path, None);
+        }
+        true
+    }
+
+    fn report_up_to(&mut self, path: PathBuf, line: Option<u64>) {
+        self.position = Some(Position { path, line });
+        self.walked = None;
+    }
+
+    /// Note how far the walk got. While it passes what lies before the cursor, that is no
+    /// progress.
+    fn walked_up_to(&mut self, path: Option<&Path>) {
+        let done = self.position.as_ref().map(|done| done.path.as_path());
+        self.walked = path.filter(|path| Some(*path) > done).map(Path::to_owned);
+    }
+
+    /// Add the results of one file. Returns whether all of them fit.
+    fn add_file(&mut self, file: &File, found: Found) -> bool {
+        let path = if file.is_search_path {
+            self.root.display().to_string()
+        } else {
+            self.root.join(&file.path).display().to_string()
+        };
+        match self.mode {
+            Mode::Files => {
+                self.fits(&path) && {
+                    self.files.push(path);
+                    true
+                }
+            }
+            Mode::Count => {
+                let count = FileCount {
+                    path,
+                    count: found.count,
+                };
+                self.fits(&count) && {
+                    self.counts.push(count);
+                    true
+                }
+            }
+            Mode::Matches => {
+                let kept = u64::try_from(found.lines.len()).unwrap_or(u64::MAX);
+                for mut line in found.lines {
+                    line.path.clone_from(&path);
+                    lines::cut_context(&mut line, self.max_bytes);
+                    if !self.fits(&line) {
+                        return false;
+                    }
+                    self.report_up_to(file.path.clone(), u64::try_from(line.line_number).ok());
+                    self.context_cut += usize::from(line.context_cut);
+                    self.matches.push(line);
+                }
+                if kept < found.count {
+                    // The file was cut at one of these limits before the report could be.
+                    self.limit = Some(if self.len() >= self.max_results {
+                        Limit::Results
+                    } else {
+                        Limit::Bytes
+                    });
+                }
+                self.limit.is_none()
+            }
+        }
+    }
+
+    /// Whether another result fits. The first one always does, so that every call advances.
+    fn fits(&mut self, result: &impl Serialize) -> bool {
+        let bytes = self.bytes.saturating_add(json_len(result));
+        if self.len() >= self.max_results {
+            self.limit = Some(Limit::Results);
+        } else if self.len() > 0 && bytes > self.max_bytes {
+            self.limit = Some(Limit::Bytes);
+        }
+        self.bytes = bytes;
+        self.limit.is_none()
+    }
+
+    fn finish(
+        self,
+        request: &GrepRequest,
+        interrupted: bool,
+        files: &Files,
+        stop: &Stop,
+    ) -> GrepResponse {
+        let mut notes = Vec::new();
+        // The same place again would only repeat this search.
+        let next = self
+            .position
+            .as_ref()
+            .filter(|_| interrupted || self.limit.is_some())
+            .filter(|position| Some(*position) != self.start.as_ref())
+            .map(|position| position.encode(request));
+        if interrupted {
+            notes.push(if stop.cancellation.is_cancelled() {
+                cancelled_message("grep")
+            } else {
+                timeout_message(
+                    "grep",
+                    u64::try_from(stop.timeout.as_millis()).unwrap_or(u64::MAX),
+                )
+            });
+        }
+        match self.limit {
+            Some(Limit::Results) => notes.push(format!(
+                "grep stopped after reaching limit {}; results are partial",
+                self.max_results
+            )),
+            Some(Limit::Bytes) => notes.push(format!(
+                "grep stopped after {} bytes of results; results are partial",
+                self.max_bytes
+            )),
+            None => {}
+        }
+        if next.is_some() {
+            notes.push("pass `next` as `cursor` to go on, or narrow the search".to_owned());
+        } else if interrupted && !stop.cancellation.is_cancelled() {
+            notes.push(
+                "the time was too short to get any further: narrow the search, or set a longer `timeout_ms`"
+                    .to_owned(),
+            );
+        }
+        if self.context_cut > 0 {
+            notes.push(format!(
+                "{} matches (`context_cut`) are shown without their farthest lines of context, which do not fit into {} bytes",
+                self.context_cut, self.max_bytes
+            ));
+        }
+        notes.extend(files.skipped.message());
+        GrepResponse {
+            total: (self.mode == Mode::Count)
+                .then(|| self.counts.iter().map(|count| count.count).sum()),
+            matches: (self.mode == Mode::Matches).then_some(self.matches),
+            files: (self.mode == Mode::Files).then_some(self.files),
+            counts: (self.mode == Mode::Count).then_some(self.counts),
+            backend: "rust",
+            timed_out: interrupted,
+            partial: interrupted || self.limit.is_some() || files.skipped.may_hold_matches(),
+            visited_entries: files.visited,
+            skipped: files.skipped.counts(),
+            next,
+            message: (!notes.is_empty()).then(|| notes.join("\n")),
+        }
+    }
+}
+
+/// The length of a result in the response.
+fn json_len(result: &impl Serialize) -> usize {
+    serde_json::to_vec(result).map_or(0, |json| json.len() + 1)
+}

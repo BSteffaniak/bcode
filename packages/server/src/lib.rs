@@ -79,6 +79,8 @@ mod native_delegation_tests;
 mod page_resources;
 mod permission_mode;
 #[cfg(all(test, unix))]
+mod read_admission_tests;
+#[cfg(all(test, unix))]
 mod session_fork_tests;
 #[cfg(test)]
 mod session_notifications_tests;
@@ -1044,6 +1046,8 @@ pub struct TurnCancelState {
     judgement_observation: StdMutex<Option<judgement::TurnObservationHandle>>,
     settled_tool_observations: std::sync::atomic::AtomicUsize,
     process_admission_agents: StdMutex<BTreeMap<String, String>>,
+    /// Running calls that were admitted without judging them by the permission rules.
+    bypassed_calls: StdMutex<BTreeSet<String>>,
     /// The turn's permission bypass no longer applies: the session stepped out of bypass, or
     /// the turn was admitted in bypass before the daemon restarted.
     bypass_revoked: std::sync::atomic::AtomicBool,
@@ -31144,6 +31148,9 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             }
         };
         if self.bypasses() {
+            if let Ok(mut calls) = self.cancel_state.bypassed_calls.lock() {
+                calls.insert(request.call.id.clone());
+            }
             append_trace_event(
                 self.state,
                 self.session_id,
@@ -32918,6 +32925,7 @@ async fn resolve_server_plugin_bridge_request(
     session_id: SessionId,
     call: &bcode_model::ToolCall,
     plugin_id: &str,
+    policy_metadata: &ToolPolicyAuthorizationMetadata,
     request: ServiceBridgeRequest,
     cancel_state: &TurnCancelState,
 ) -> Result<ServiceBridgeResponse, String> {
@@ -32979,6 +32987,19 @@ async fn resolve_server_plugin_bridge_request(
                 admit_plugin_process(state, session_id, call, plugin_id, request, cancel_state)
                     .await?;
             ServiceBridgeResponse::Service(resolution)
+        }
+        ServiceBridgeRequest::InvokeService(request)
+            if request.interface_id == bcode_tool::admission::read_admission::INTERFACE_ID_STR =>
+        {
+            let admission = admit_plugin_reads(
+                state,
+                session_id,
+                call,
+                policy_metadata,
+                &request,
+                cancel_state,
+            );
+            ServiceBridgeResponse::Service(admission.await)
         }
         ServiceBridgeRequest::InvokeService(request)
             if request.interface_id == bcode_model::host_operation::contract::INTERFACE_ID_STR =>
@@ -33043,6 +33064,9 @@ impl Drop for ProcessAgentGuard<'_> {
         if let Ok(mut agents) = self.cancel.process_admission_agents.lock() {
             agents.remove(self.id);
         }
+        if let Ok(mut calls) = self.cancel.bypassed_calls.lock() {
+            calls.remove(self.id);
+        }
     }
 }
 
@@ -33102,6 +33126,82 @@ fn process_denial(decision: &EvaluateToolCallResponse, skill: &SkillToolPolicyOu
         }),
     };
     reason.unwrap_or_else(|| "literal subprocess admission denied".to_owned())
+}
+
+/// Answer which of the paths that a running call found it may read, by the rules that judged
+/// the call itself. Never prompts.
+async fn admit_plugin_reads(
+    state: &ServerState,
+    session_id: SessionId,
+    call: &bcode_model::ToolCall,
+    policy_metadata: &ToolPolicyAuthorizationMetadata,
+    request: &ToolInvocationServiceRequest,
+    cancel_state: &TurnCancelState,
+) -> ToolInvocationServiceResolution {
+    if request.invocation_id != call.id || request.route_id.is_some() || cancel_state.is_cancelled()
+    {
+        return ToolInvocationServiceResolution::Cancelled;
+    }
+    let Some(paths) = bcode_tool::read_admission_paths(request) else {
+        return ToolInvocationServiceResolution::Failed {
+            code: "invalid_request".into(),
+            message: "read admission takes a bounded list of absolute paths".into(),
+        };
+    };
+    let asked = paths.len();
+    let bypassed = cancel_state
+        .bypassed_calls
+        .lock()
+        .is_ok_and(|calls| calls.contains(&call.id));
+    // Without a policy provider there are no rules, and calls run without them too.
+    let no_rules = state
+        .plugins
+        .registry()
+        .service_registry()
+        .providers_for(bcode_agent_profile::contract::INTERFACE_ID_STR)
+        .is_none_or(BTreeSet::is_empty);
+    if bypassed || no_rules {
+        return bcode_tool::read_admission_resolution(asked, Some(vec![true; asked]));
+    }
+    let agent = cancel_state
+        .process_admission_agents
+        .lock()
+        .ok()
+        .and_then(|agents| agents.get(&call.id).cloned());
+    let Some(agent) = agent else {
+        return ToolInvocationServiceResolution::Failed {
+            code: "read_scope_unavailable".into(),
+            message: "read admission requires the original authorized tool agent".into(),
+        };
+    };
+    let cwd = state
+        .sessions
+        .session_working_directory(session_id)
+        .await
+        .ok();
+    let readable = match agent_tool_policy_request(
+        state,
+        session_id,
+        &agent,
+        call,
+        policy_metadata,
+        None,
+        cwd,
+    )
+    .await
+    {
+        Ok(evaluation) => call_agent_profile::<
+            bcode_agent_profile::contract::client::SelectReadablePathsEndpoint,
+        >(
+            state,
+            bcode_agent_profile::wire::select_readable_paths_request(evaluation, paths),
+        )
+        .await
+        .ok()
+        .map(|response| response.readable),
+        Err(_) => Some(vec![false; asked]),
+    };
+    bcode_tool::read_admission_resolution(asked, readable)
 }
 
 async fn admit_plugin_process(
@@ -33456,6 +33556,7 @@ async fn invoke_plugin_tool_transport(
                             session_id,
                             call,
                             plugin_id,
+                            policy_metadata,
                             bridge_call.request,
                             cancel_state,
                         ).await;
@@ -34593,8 +34694,9 @@ async fn evaluate_agent_tool_policy_with_metadata(
     .await
 }
 
-/// [`evaluate_agent_tool_policy_with_metadata`] for a call that runs in `cwd`.
-async fn evaluate_agent_tool_policy_in(
+/// The question that the agent policy answers about a call that runs in `cwd`, or its denial
+/// when the session's contributed agent profile does not offer the tool.
+async fn agent_tool_policy_request(
     state: &ServerState,
     session_id: SessionId,
     agent_id: &str,
@@ -34602,7 +34704,7 @@ async fn evaluate_agent_tool_policy_in(
     metadata: &ToolPolicyAuthorizationMetadata,
     policy_profile: Option<AgentPolicyProfileIdentity>,
     cwd: Option<PathBuf>,
-) -> EvaluateToolCallResponse {
+) -> Result<EvaluateToolCallRequest, Box<EvaluateToolCallResponse>> {
     let cwd = cwd.map(|path| path.display().to_string());
     let aliases = std::iter::once(call.name.clone())
         .chain(metadata.permission_category.iter().cloned())
@@ -34621,7 +34723,7 @@ async fn evaluate_agent_tool_policy_in(
     if let Some(profile) = &profile
         && !profile.tools.contains(&call.name)
     {
-        return EvaluateToolCallResponse {
+        return Err(Box::new(EvaluateToolCallResponse {
             decision: AgentDecision::Deny,
             reason: Some(format!(
                 "tool `{}` is not available to agent profile `{}`",
@@ -34633,9 +34735,9 @@ async fn evaluate_agent_tool_policy_in(
             remember_options: Vec::new(),
             never_asks: false,
             would_ask: false,
-        };
+        }));
     }
-    let request = EvaluateToolCallRequest {
+    Ok(EvaluateToolCallRequest {
         session_id,
         client_profile: profile.as_ref().map(|profile| profile.id.clone()),
         agent_id: profile.map_or_else(|| agent_id.to_string(), |profile| profile.base_agent),
@@ -34649,8 +34751,37 @@ async fn evaluate_agent_tool_policy_in(
         effective_config_toml: bcode_config::encode_effective_config(&config)
             .ok()
             .map(Box::new),
+    })
+}
+
+/// [`evaluate_agent_tool_policy_with_metadata`] for a call that runs in `cwd`.
+async fn evaluate_agent_tool_policy_in(
+    state: &ServerState,
+    session_id: SessionId,
+    agent_id: &str,
+    call: &bcode_model::ToolCall,
+    metadata: &ToolPolicyAuthorizationMetadata,
+    policy_profile: Option<AgentPolicyProfileIdentity>,
+    cwd: Option<PathBuf>,
+) -> EvaluateToolCallResponse {
+    let request = match agent_tool_policy_request(
+        state,
+        session_id,
+        agent_id,
+        call,
+        metadata,
+        policy_profile,
+        cwd,
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(denial) => return *denial,
     };
-    let never_asks = config.refuses_instead_of_asking(&request.agent_id);
+    let never_asks = state
+        .session_config(session_id)
+        .await
+        .refuses_instead_of_asking(&request.agent_id);
     call_agent_profile::<bcode_agent_profile::contract::client::EvaluateToolCallEndpoint>(
         state,
         bcode_agent_profile::wire::evaluate_tool_call_request(request),

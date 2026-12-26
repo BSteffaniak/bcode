@@ -429,8 +429,45 @@ pub fn request_layout(
         "ignore case",
         bool_text(arguments, "ignore_case"),
     );
+    if operation == "filesystem.grep" {
+        push_kv(&mut rows, "mode", text(arguments, "mode"));
+        push_kv(&mut rows, "options", search_options(arguments));
+        push_kv(&mut rows, "exclude", joined(arguments, "exclude"));
+        push_kv(&mut rows, "types", joined(arguments, "types"));
+        push_kv(&mut rows, "continues after", text(arguments, "cursor"));
+    }
     push_kv(&mut rows, "from end", bool_text(arguments, "from_end"));
     (rows, Vec::new())
+}
+
+/// The options of a search that are set, in one line.
+fn search_options(arguments: &Value) -> Option<String> {
+    let switches = [
+        ("regex", "regex"),
+        ("smart_case", "smart case"),
+        ("whole_word", "whole word"),
+        ("include_hidden", "hidden files"),
+        ("include_ignored", "ignored files"),
+    ];
+    let mut options = switches
+        .into_iter()
+        .filter(|(key, _)| arguments.get(key).and_then(Value::as_bool) == Some(true))
+        .map(|(_, name)| name.to_owned())
+        .collect::<Vec<_>>();
+    for (key, name) in [
+        ("context", "context"),
+        ("before_context", "before"),
+        ("after_context", "after"),
+    ] {
+        options.extend(number(arguments, key).map(|lines| format!("{name} {lines}")));
+    }
+    (!options.is_empty()).then(|| options.join(", "))
+}
+
+fn joined(arguments: &Value, key: &str) -> Option<String> {
+    let values = arguments.get(key)?.as_array()?;
+    let values = values.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+    (!values.is_empty()).then(|| values.join(", "))
 }
 
 #[cfg(feature = "tui")]
@@ -671,66 +708,40 @@ pub fn find_rows(
     rows
 }
 
+/// Matches shown of a search.
+const MAX_SHOWN_MATCHES: usize = 25;
+/// Lines shown of a search, with those around its matches.
+const MAX_SHOWN_MATCH_LINES: usize = 75;
+const MAX_SHOWN_MATCH_FILES: usize = 30;
+
 pub fn grep_rows(
     payload: &Value,
     width: u16,
     context: &impl crate::filesystem_portable::VisualContext,
 ) -> Vec<Line> {
-    let values = payload
-        .get("matches")
-        .and_then(Value::as_array)
-        .map_or_default(Vec::as_slice);
-    let visible = &values[..values.len().min(25)];
-    let line_number_width = visible
-        .iter()
-        .filter_map(|value| number(value, "line_number"))
-        .map(|number| number.len())
-        .max()
-        .unwrap_or(1);
-
-    let mut rows = card_header(&format!("Text matches ({})", values.len()));
-    rows.push(Line::raw(""));
-    let mut previous_path: Option<&str> = None;
-    for value in visible {
-        let path = text(value, "path").unwrap_or_default();
-        if previous_path != Some(path) {
-            if previous_path.is_some() {
-                rows.push(Line::raw(""));
-            }
-            rows.push(Line::from_spans(vec![
-                path_icon_span(path, None, "  "),
-                Span::styled(context.display_path(path), path_style()),
-            ]));
-            previous_path = Some(path);
+    let list = |key| payload.get(key).and_then(Value::as_array);
+    let mut rows = match (list("files"), list("counts")) {
+        (Some(files), _) => match_file_rows(
+            &format!("Files with matches ({})", files.len()),
+            files.iter().map(|file| (file.as_str(), None)),
+            context,
+        ),
+        (None, Some(counts)) => {
+            let total = number(payload, "total").unwrap_or_default();
+            match_file_rows(
+                &format!("Match counts ({total} in {} files)", counts.len()),
+                counts
+                    .iter()
+                    .map(|file| (text(file, "path"), number(file, "count"))),
+                context,
+            )
         }
-
-        let line_number = number(value, "line_number").unwrap_or_default();
-        if let Some(line) = text(value, "line") {
-            let prefix = format!("  {line_number:>line_number_width$} │ ");
-            let theme = context.theme();
-            let mut options = SourcePreviewOptions::new(path, width)
-                .max_lines(1)
-                .line_prefix(
-                    &prefix,
-                    theme.map_or_else(muted, |theme| theme.source.gutter),
-                )
-                .source_style(theme.map_or_else(Style::new, |theme| theme.source.source))
-                .truncated_message(
-                    "    … preview truncated",
-                    theme.map_or_else(muted, |theme| theme.source.truncated),
-                );
-            if let Some(theme) = theme {
-                options = options.syntax_palette(syntax_palette(theme.syntax));
-            }
-            rows.extend(preview_lines_with_options(line, &options));
-        }
-    }
-    if values.len() > 25 {
-        rows.push(Line::from_spans(vec![Span::styled(
-            format!("  … {} more matches", values.len() - 25),
-            muted(),
-        )]));
-    }
+        (None, None) => match_rows(
+            list("matches").map_or_default(Vec::as_slice),
+            width,
+            context,
+        ),
+    };
 
     let has_status = text(payload, "backend").is_some()
         || payload.get("partial").and_then(Value::as_bool) == Some(true)
@@ -746,6 +757,189 @@ pub fn grep_rows(
         }
     }
     rows
+}
+
+/// The files that a search found, each with the number of its matches if that is known.
+fn match_file_rows<'a>(
+    title: &str,
+    files: impl ExactSizeIterator<Item = (Option<&'a str>, Option<String>)>,
+    context: &impl crate::filesystem_portable::VisualContext,
+) -> Vec<Line> {
+    let mut rows = card_header(title);
+    rows.push(Line::raw(""));
+    let hidden = files.len().saturating_sub(MAX_SHOWN_MATCH_FILES);
+    for (path, count) in files.take(MAX_SHOWN_MATCH_FILES) {
+        let path = path.unwrap_or_default();
+        let mut spans = vec![
+            path_icon_span(path, None, "  "),
+            Span::styled(context.display_path(path), path_style()),
+        ];
+        spans.extend(count.map(|count| Span::styled(format!("  {count}"), muted())));
+        rows.push(Line::from_spans(spans));
+    }
+    if hidden > 0 {
+        rows.push(Line::from_spans(vec![Span::styled(
+            format!("  … {hidden} more files"),
+            muted(),
+        )]));
+    }
+    rows
+}
+
+/// A line of a file in the result of a search.
+struct MatchLine<'a> {
+    number: u64,
+    text: &'a str,
+    /// Whether the start of the line is left out.
+    cut: bool,
+    /// Whether it is only near a match.
+    is_context: bool,
+}
+
+/// The lines of a match, in the order of the file.
+fn match_lines(found: &Value) -> Vec<MatchLine<'_>> {
+    let side = |key| {
+        let lines = found.get(key).and_then(Value::as_array);
+        lines
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+    };
+    let near = |number, text| MatchLine {
+        number,
+        text,
+        cut: false,
+        is_context: true,
+    };
+    let line_number = found
+        .get("line_number")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let before = side("before");
+    let first = line_number.saturating_sub(u64::try_from(before.len()).unwrap_or(u64::MAX));
+    let mut lines = (first..)
+        .zip(before)
+        .map(|(number, text)| near(number, text))
+        .collect::<Vec<_>>();
+    lines.extend(text(found, "line").map(|line| {
+        MatchLine {
+            number: line_number,
+            text: line,
+            cut: found
+                .pointer("/excerpt/line_offset_bytes")
+                .and_then(Value::as_u64)
+                .is_some_and(|offset| offset > 0),
+            is_context: false,
+        }
+    }));
+    lines.extend(
+        (line_number.saturating_add(1)..)
+            .zip(side("after"))
+            .map(|(number, text)| near(number, text)),
+    );
+    lines
+}
+
+fn match_rows(
+    values: &[Value],
+    width: u16,
+    context: &impl crate::filesystem_portable::VisualContext,
+) -> Vec<Line> {
+    let mut shown_lines = 0;
+    let visible = values
+        .iter()
+        .take(MAX_SHOWN_MATCHES)
+        .map(|value| (value, match_lines(value)))
+        .take_while(|(_, lines)| {
+            // The first match is shown however many lines it has: a search bounds them.
+            let fits = shown_lines == 0 || shown_lines + lines.len() <= MAX_SHOWN_MATCH_LINES;
+            shown_lines += lines.len();
+            fits
+        })
+        .collect::<Vec<_>>();
+    let line_number_width = visible
+        .iter()
+        .flat_map(|(_, lines)| lines)
+        .map(|line| line.number.to_string().len())
+        .max()
+        .unwrap_or(1);
+    // Only a search with context has gaps worth showing.
+    let has_context = visible
+        .iter()
+        .any(|(_, lines)| lines.iter().any(|line| line.is_context));
+
+    let mut rows = card_header(&format!("Text matches ({})", values.len()));
+    rows.push(Line::raw(""));
+    let mut previous: Option<(&str, u64)> = None;
+    for (value, lines) in &visible {
+        let path = text(value, "path").unwrap_or_default();
+        let first = lines.first().map_or(0, |line| line.number);
+        match previous {
+            Some((previous_path, last)) if previous_path == path => {
+                if has_context && first > last.saturating_add(1) {
+                    rows.push(Line::from_spans(vec![Span::styled(
+                        format!("  {:>line_number_width$}", "⋮"),
+                        muted(),
+                    )]));
+                }
+            }
+            _ => {
+                if previous.is_some() {
+                    rows.push(Line::raw(""));
+                }
+                rows.push(Line::from_spans(vec![
+                    path_icon_span(path, None, "  "),
+                    Span::styled(context.display_path(path), path_style()),
+                ]));
+            }
+        }
+        previous = Some((path, lines.last().map_or(0, |line| line.number)));
+        for line in lines {
+            rows.extend(match_line_rows(
+                path,
+                line,
+                line_number_width,
+                width,
+                context,
+            ));
+        }
+    }
+    if values.len() > visible.len() {
+        rows.push(Line::from_spans(vec![Span::styled(
+            format!("  … {} more matches", values.len() - visible.len()),
+            muted(),
+        )]));
+    }
+    rows
+}
+
+fn match_line_rows(
+    path: &str,
+    line: &MatchLine<'_>,
+    line_number_width: usize,
+    width: u16,
+    context: &impl crate::filesystem_portable::VisualContext,
+) -> Vec<Line> {
+    let border = if line.is_context { '┆' } else { '│' };
+    let cut = if line.cut { "…" } else { "" };
+    let prefix = format!("  {:>line_number_width$} {border} {cut}", line.number);
+    let theme = context.theme();
+    let mut options = SourcePreviewOptions::new(path, width)
+        .max_lines(1)
+        .line_prefix(
+            &prefix,
+            theme.map_or_else(muted, |theme| theme.source.gutter),
+        )
+        .source_style(theme.map_or_else(Style::new, |theme| theme.source.source))
+        .truncated_message(
+            "    … preview truncated",
+            theme.map_or_else(muted, |theme| theme.source.truncated),
+        );
+    if let Some(theme) = theme {
+        options = options.syntax_palette(syntax_palette(theme.syntax));
+    }
+    preview_lines_with_options(line.text, &options)
 }
 
 pub fn metadata_rows(
@@ -1717,6 +1911,110 @@ mod tests {
         );
         assert!(rendered.find("backend").unwrap() > rendered.find("fn main").unwrap());
         assert!(!rendered.contains("partial:"), "{rendered}");
+    }
+
+    fn grep_card(payload: &Value) -> String {
+        let rows = bcode_plugin_sdk::tui::PluginTuiVisualAdapter::rows(
+            &FilesystemTuiVisualAdapter::default(),
+            "bcode.filesystem.grep",
+            payload,
+            &bcode_plugin_sdk::tui::PluginTuiVisualRenderContext::new(
+                80,
+                bcode_plugin_sdk::tui::PluginTuiDiffLayout::Auto { breakpoint: 120 },
+                None,
+            ),
+        );
+        rows.iter().map(line_text).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn grep_context_is_numbered_and_gaps_are_marked() {
+        let rendered = grep_card(&serde_json::json!({
+            "matches": [
+                {"path": "a.txt", "line_number": 9, "line": "nine",
+                 "before": ["seven", "eight"], "after": ["ten"]},
+                {"path": "a.txt", "line_number": 11, "line": "eleven"},
+                {"path": "a.txt", "line_number": 20, "line": "twenty", "before": ["nineteen"],
+                 "excerpt": {"line_offset_bytes": 5, "line_bytes": 90}}
+            ],
+            "partial": false
+        }));
+        let start = rendered.find("   7 ┆ seven").expect("first line");
+        assert_eq!(
+            rendered[start..]
+                .lines()
+                .map(str::trim_end)
+                .collect::<Vec<_>>(),
+            [
+                "   7 ┆ seven",
+                "   8 ┆ eight",
+                "   9 │ nine",
+                "  10 ┆ ten",
+                "  11 │ eleven",
+                "   ⋮",
+                "  19 ┆ nineteen",
+                "  20 │ …twenty",
+            ],
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn grep_context_keeps_the_card_bounded() {
+        let near = vec!["near"; 10];
+        let found = serde_json::json!({
+            "path": "a.txt", "line_number": 100, "line": "x", "before": near, "after": near
+        });
+        let rendered = grep_card(&serde_json::json!({ "matches": vec![found; 20] }));
+        assert!(rendered.contains("Text matches (20)"), "{rendered}");
+        assert!(rendered.contains("… 17 more matches"), "{rendered}");
+    }
+
+    #[test]
+    fn renders_grep_files_and_counts() {
+        let files = grep_card(&serde_json::json!({
+            "files": (0..32).map(|index| format!("file-{index}.rs")).collect::<Vec<_>>(),
+            "backend": "rg", "partial": true, "message": "not searched: 1 binary (a.bin)"
+        }));
+        assert!(files.contains("Files with matches (32)"), "{files}");
+        assert!(
+            files.contains("file-29.rs") && !files.contains("file-30.rs"),
+            "{files}"
+        );
+        assert!(files.contains("… 2 more files"), "{files}");
+        assert!(
+            files.contains("partial: yes") && files.contains("a.bin"),
+            "{files}"
+        );
+        let counts = grep_card(&serde_json::json!({
+            "counts": [{"path": "a.rs", "count": 7}, {"path": "b.rs", "count": 5}], "total": 12
+        }));
+        assert!(counts.contains("Match counts (12 in 2 files)"), "{counts}");
+        assert!(counts.contains("a.rs  7"), "{counts}");
+    }
+
+    #[test]
+    fn a_search_request_shows_its_mode_and_options() {
+        let rows = request_layout(
+            &serde_json::json!({
+                "operation": "filesystem.grep", "path": "src", "pattern": "a|b", "regex": true,
+                "whole_word": false, "context": 2, "mode": "count", "exclude": ["*.md", "gen"]
+            }),
+            &bcode_plugin_sdk::tui::PluginTuiVisualRenderContext::new(
+                80,
+                bcode_plugin_sdk::tui::PluginTuiDiffLayout::Auto { breakpoint: 120 },
+                None,
+            ),
+        )
+        .0;
+        let rendered = rows.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        for expected in [
+            "mode: count",
+            "options: regex, context 2",
+            "exclude: *.md, gen",
+        ] {
+            assert!(rendered.contains(expected), "{rendered}");
+        }
     }
 
     #[test]

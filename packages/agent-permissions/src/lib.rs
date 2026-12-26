@@ -117,6 +117,22 @@ impl PermissionPolicy for AgentPermissionPolicy {
             Ok(self.runtime_decision(request, evaluation))
         })
     }
+
+    fn readable_paths<'a>(
+        &'a self,
+        request: &'a RuntimePermissionRequest,
+        paths: &'a [String],
+    ) -> bcode_agent_runtime::RuntimeFuture<'a, Option<Vec<bool>>> {
+        Box::pin(async move {
+            let call = runtime_permission_request_to_profile_request(request, &self.cwd)?;
+            Ok(Some(bcode_agent_policy::readable_paths(
+                &self.config,
+                &call,
+                &self.cwd,
+                paths,
+            )))
+        })
+    }
 }
 
 impl AgentPermissionPolicy {

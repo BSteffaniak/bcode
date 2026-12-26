@@ -15,16 +15,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+use text_search::{GrepMatch, GrepRequest, GrepResponse};
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
 const DEFAULT_SEARCH_TIMEOUT_MS: u64 = 30_000;
-const DEFAULT_GREP_MAX_MATCHES: usize = 100;
 const DEFAULT_FIND_MAX_RESULTS: usize = 1_000;
 const DEFAULT_LIST_MAX_ENTRIES: usize = 1_000;
-const MAX_EXTERNAL_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_RUST_GREP_FILE_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(unix)]
 const TERMINATION_GRACE_MS: u64 = 500;
 const DEFAULT_READ_MAX_LINES: usize = 1_000;
@@ -156,12 +154,6 @@ impl ProgressReporter {
     }
 }
 
-#[derive(Default)]
-struct ProgressSummary {
-    matches: usize,
-    bytes_scanned: u64,
-}
-
 #[derive(Debug, Deserialize)]
 struct ReadRequest {
     path: PathBuf,
@@ -239,37 +231,6 @@ struct FindRequest {
 #[derive(Debug, Serialize)]
 struct FindResponse {
     paths: Vec<String>,
-    backend: String,
-    timed_out: bool,
-    partial: bool,
-    visited_entries: usize,
-    message: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GrepRequest {
-    path: PathBuf,
-    pattern: String,
-    #[serde(default)]
-    glob: Option<String>,
-    #[serde(default)]
-    ignore_case: bool,
-    #[serde(default)]
-    max_matches: Option<usize>,
-    #[serde(default)]
-    timeout_ms: Option<u64>,
-}
-
-#[derive(Debug, Serialize)]
-struct GrepMatch {
-    path: String,
-    line_number: usize,
-    line: String,
-}
-
-#[derive(Debug, Serialize)]
-struct GrepResponse {
-    matches: Vec<GrepMatch>,
     backend: String,
     timed_out: bool,
     partial: bool,
@@ -724,16 +685,30 @@ fn find_tool_definition() -> ToolDefinition {
 fn grep_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "filesystem.grep".to_string(),
-        description: "Search UTF-8 files for a literal text pattern".to_string(),
+        description: "Search text in a file or below a directory. `pattern` is literal unless `regex` is set. Mode `files` lists the files with a match, `count` their numbers of matching lines, and `matches` (the default) shows the lines, with `context` those around them. Hidden and Git-ignored files are left out unless a glob or option includes them. If `partial` is true there may be more: with `next`, pass it as `cursor` and leave the other arguments unchanged; without it, `message` says why. `skipped` counts what was not searched. A match with `excerpt` is a part of a long line; filesystem.read shows the rest (`offset`: line_number, `line_offset_bytes`).".to_string(),
         input_schema: json!({
             "type": "object",
             "required": ["path", "pattern"],
             "properties": {
-                "path": { "type": "string" },
-                "pattern": { "type": "string" },
-                "glob": { "type": "string" },
+                "path": { "type": "string", "description": "File or directory" },
+                "pattern": { "type": "string", "description": "Matches within one line" },
+                "regex": { "type": "boolean", "description": "The pattern is a regular expression in Rust syntax, as in rg: `a|b`, `\\bfn\\s+\\w+`; no look-around or backreferences" },
                 "ignore_case": { "type": "boolean" },
-                "max_matches": { "type": "integer", "minimum": 1 },
+                "smart_case": { "type": "boolean", "description": "Ignore case unless the pattern has an uppercase letter" },
+                "whole_word": { "type": "boolean" },
+                "mode": { "type": "string", "enum": ["matches", "files", "count"] },
+                "context": { "type": "integer", "minimum": 0, "maximum": 50, "description": "Lines to show before and after each match" },
+                "before_context": { "type": "integer", "minimum": 0, "maximum": 50 },
+                "after_context": { "type": "integer", "minimum": 0, "maximum": 50 },
+                "glob": { "type": "string", "description": "Only files that match, by .gitignore rules relative to path: `*.rs`, `*.{ts,tsx}`, `src/**/*.md`" },
+                "exclude": { "type": "array", "items": { "type": "string" }, "description": "Globs of files and directories to leave out" },
+                "types": { "type": "array", "items": { "type": "string" }, "description": "Only files of these types, by the names of rg: rust, py, ts, …" },
+                "include_hidden": { "type": "boolean" },
+                "include_ignored": { "type": "boolean" },
+                "max_matches": { "type": "integer", "minimum": 1, "description": "Most lines (default 100), or files in the other modes (default 1000)" },
+                "max_bytes": { "type": "integer", "minimum": 1, "description": "Most bytes of results (default 12000, which fits one tool result)" },
+                "max_line_bytes": { "type": "integer", "minimum": 16, "description": "Longer lines are cut around the match (default 1000)" },
+                "cursor": { "type": "string", "description": "The `next` of the previous result" },
                 "timeout_ms": { "type": "integer", "minimum": 1 }
             }
         }),
@@ -909,8 +884,7 @@ async fn invoke_tool(
         "filesystem.grep" => tool_grep(
             arguments,
             None,
-            &context.cancellation,
-            &context.events,
+            context,
             &request.tool_call_id,
         ),
         "filesystem.stat" => tool_stat(arguments, None, &request.tool_call_id),
@@ -1445,6 +1419,7 @@ fn grep_artifact(
                 path: path.display().to_string(),
                 line_number: index.saturating_add(1),
                 line: line.to_string(),
+                ..GrepMatch::default()
             });
             if matches.len() >= max_matches {
                 break;
@@ -1864,10 +1839,16 @@ fn tool_find(
 fn tool_grep(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    events: &ServiceEventEmitter,
+    context: &NativeServiceContext,
     tool_call_id: &str,
 ) -> ToolInvocationResponse {
+    let (events, cancellation) = (&context.events, &context.cancellation);
+    let asked = std::cell::Cell::new(0);
+    let readable = |paths: &[PathBuf]| {
+        asked.set(asked.get() + 1);
+        let request_id = format!("filesystem-grep-{}", asked.get());
+        bcode_plugin_sdk::read_admission::readable(&context.bridge, tool_call_id, &request_id, paths)
+    };
     let result = serde_json::from_value::<GrepRequest>(arguments)
         .map(|mut request| {
             request.path = resolve_session_path(cwd, &request.path);
@@ -1876,7 +1857,7 @@ fn tool_grep(
         .and_then(|request| {
             let mut progress = ProgressReporter::new(events.clone(), tool_call_id.to_string());
             progress.emit(format!("grep: searching for {}", request.pattern));
-            grep_files_with_cancellation(&request, cancellation.clone(), Some(&mut progress))
+            text_search::search_text(&request, &readable, cancellation, Some(&mut progress))
                 .map_err(serde_json::Error::io)
         });
     if let Ok(response) = &result
@@ -1884,7 +1865,14 @@ fn tool_grep(
     {
         emit_grep_context_candidates(response, tool_call_id, events);
     }
-    json_tool_response_with_artifact(
+    // Without indentation, so that `max_bytes` bounds what the model gets.
+    let result = result.and_then(|response| {
+        Ok((
+            serde_json::to_string(&response)?,
+            serde_json::to_value(&response)?,
+        ))
+    });
+    json_tool_response(
         result,
         tool_call_id,
         "grep",
@@ -1901,6 +1889,7 @@ fn grep_context_candidates(
     response
         .matches
         .iter()
+        .flatten()
         .take(32)
         .enumerate()
         .filter_map(|(index, found)| {
@@ -1960,20 +1949,19 @@ mod judgement_context_producer_tests {
 
     fn response(lines: &[&str]) -> GrepResponse {
         GrepResponse {
-            matches: lines
-                .iter()
-                .enumerate()
-                .map(|(index, line)| GrepMatch {
-                    path: "/confined/parser.rs".into(),
-                    line_number: index + 1,
-                    line: (*line).into(),
-                })
-                .collect(),
-            backend: "rust".into(),
-            timed_out: false,
-            partial: false,
-            visited_entries: 1,
-            message: None,
+            matches: Some(
+                lines
+                    .iter()
+                    .enumerate()
+                    .map(|(index, line)| GrepMatch {
+                        path: "/confined/parser.rs".into(),
+                        line_number: index + 1,
+                        line: (*line).into(),
+                        ..GrepMatch::default()
+                    })
+                    .collect(),
+            ),
+            ..GrepResponse::default()
         }
     }
 
@@ -2019,7 +2007,7 @@ mod judgement_context_producer_tests {
             let candidate: bcode_session_models::JudgementContextCandidate =
                 serde_json::from_value(contribution.payload).unwrap();
             assert!(candidate.is_valid());
-            assert_eq!(candidate.snippet, found.matches[index].line);
+            assert_eq!(candidate.snippet, found.matches.as_ref().unwrap()[index].line);
             assert_eq!(
                 candidate.provenance,
                 format!(
@@ -2285,243 +2273,13 @@ impl Listing {
     }
 }
 
-fn grep_files_with_cancellation(
-    request: &GrepRequest,
-    cancellation: bcode_plugin_sdk::ServiceCancellation,
-    progress: Option<&mut ProgressReporter>,
-) -> Result<GrepResponse, std::io::Error> {
-    let max_matches = request.max_matches.unwrap_or(DEFAULT_GREP_MAX_MATCHES);
-    if let Some(response) = grep_files_with_rg(request, max_matches)? {
-        return Ok(response);
-    }
-    grep_files_with_rust(request, max_matches, cancellation, progress)
-}
-
-fn grep_files_with_rust(
-    request: &GrepRequest,
-    max_matches: usize,
-    cancellation: bcode_plugin_sdk::ServiceCancellation,
-    mut progress: Option<&mut ProgressReporter>,
-) -> Result<GrepResponse, std::io::Error> {
-    let mut budget = SearchBudget::new(request.timeout_ms, cancellation);
-    let mut matches = Vec::new();
-    let mut summary = ProgressSummary::default();
-    collect_grep_matches(
-        &request.path,
-        request,
-        max_matches,
-        &mut budget,
-        &mut matches,
-        &mut summary,
-        progress.as_deref_mut(),
-    )?;
-    if let Some(progress) = progress {
-        progress.emit(format!(
-            "grep: visited {} entries; matched {}; scanned {} bytes",
-            budget.visited_entries, summary.matches, summary.bytes_scanned
-        ));
-    }
-    let partial = budget.timed_out || matches.len() >= max_matches;
-    Ok(GrepResponse {
-        matches,
-        backend: "rust".to_string(),
-        timed_out: budget.timed_out,
-        partial,
-        visited_entries: budget.visited_entries,
-        message: budget.interruption("grep"),
-    })
-}
-
-fn collect_grep_matches(
-    path: &Path,
-    request: &GrepRequest,
-    max_matches: usize,
-    budget: &mut SearchBudget,
-    matches: &mut Vec<GrepMatch>,
-    summary: &mut ProgressSummary,
-    mut progress: Option<&mut ProgressReporter>,
-) -> Result<(), std::io::Error> {
-    if matches.len() >= max_matches || !budget.check() {
-        return Ok(());
-    }
-    if path.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            if matches.len() >= max_matches || !budget.visit() {
-                break;
-            }
-            if let Some(progress) = progress.as_deref_mut() {
-                progress.maybe_visited("grep", budget.visited_entries);
-            }
-            collect_grep_matches(
-                &entry?.path(),
-                request,
-                max_matches,
-                budget,
-                matches,
-                summary,
-                progress.as_deref_mut(),
-            )?;
-        }
-        return Ok(());
-    }
-    if !path.is_file() || !path_matches_optional_glob(path, request.glob.as_deref()) {
-        return Ok(());
-    }
-    let metadata = std::fs::metadata(path)?;
-    if metadata.len() > MAX_RUST_GREP_FILE_BYTES {
-        return Ok(());
-    }
-    summary.bytes_scanned = summary.bytes_scanned.saturating_add(metadata.len());
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return Ok(());
-    };
-    let needle = if request.ignore_case {
-        request.pattern.to_lowercase()
-    } else {
-        request.pattern.clone()
-    };
-    for (line_index, line) in contents.lines().enumerate() {
-        if matches.len() >= max_matches || !budget.check() {
-            break;
-        }
-        let haystack = if request.ignore_case {
-            line.to_lowercase()
-        } else {
-            line.to_string()
-        };
-        if haystack.contains(&needle) {
-            matches.push(GrepMatch {
-                path: path.display().to_string(),
-                line_number: line_index.saturating_add(1),
-                line: line.to_string(),
-            });
-            summary.matches = summary.matches.saturating_add(1);
-            if let Some(progress) = progress.as_deref_mut()
-                && summary.matches.is_multiple_of(25)
-            {
-                progress.emit(format!("grep: matched {} lines", summary.matches));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// The end of an external command and what its output was read into.
-struct ExternalCommandOutput<Stdout = String, Stderr = String> {
+struct ExternalCommandOutput<Stdout, Stderr> {
     stdout: Stdout,
     stderr: Stderr,
     exit_code: Option<i32>,
     timed_out: bool,
     cancelled: bool,
-}
-
-fn grep_files_with_rg(
-    request: &GrepRequest,
-    max_matches: usize,
-) -> Result<Option<GrepResponse>, std::io::Error> {
-    if !command_exists("rg") {
-        return Ok(None);
-    }
-    let mut command = Command::new("rg");
-    configure_command_for_timeout(&mut command);
-    command
-        .arg("--json")
-        .arg("--color")
-        .arg("never")
-        .arg("--fixed-strings")
-        .arg("--line-number");
-    if request.ignore_case {
-        command.arg("--ignore-case");
-    }
-    if let Some(glob) = &request.glob {
-        command.arg("--glob").arg(glob);
-    }
-    // `--` ends the options: a pattern may start with a minus.
-    command.arg("--").arg(&request.pattern).arg(&request.path);
-    let output = run_external_command(command, request.timeout_ms)?;
-    if output.exit_code == Some(127) {
-        return Ok(None);
-    }
-    let mut matches = parse_rg_json_matches(&output.stdout, max_matches);
-    let limit_reached = matches.len() >= max_matches;
-    if matches.len() > max_matches {
-        matches.truncate(max_matches);
-    }
-    let partial = output.timed_out || limit_reached;
-    Ok(Some(GrepResponse {
-        matches,
-        backend: "rg".to_string(),
-        timed_out: output.timed_out,
-        partial,
-        visited_entries: 0,
-        message: external_message("grep", &output, partial, max_matches, request.timeout_ms),
-    }))
-}
-
-fn parse_rg_json_matches(output: &str, max_matches: usize) -> Vec<GrepMatch> {
-    let mut matches = Vec::new();
-    for line in output.lines() {
-        if matches.len() >= max_matches {
-            break;
-        }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if value.get("type").and_then(serde_json::Value::as_str) != Some("match") {
-            continue;
-        }
-        let Some(data) = value.get("data") else {
-            continue;
-        };
-        let path = data
-            .get("path")
-            .and_then(|path| path.get("text"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let line_number = data
-            .get("line_number")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|line| usize::try_from(line).ok())
-            .unwrap_or_default();
-        let line = data
-            .get("lines")
-            .and_then(|lines| lines.get("text"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .trim_end_matches(['\r', '\n'])
-            .to_string();
-        matches.push(GrepMatch {
-            path,
-            line_number,
-            line,
-        });
-    }
-    matches
-}
-
-fn external_message(
-    kind: &str,
-    output: &ExternalCommandOutput,
-    partial: bool,
-    max_results: usize,
-    timeout_ms: Option<u64>,
-) -> Option<String> {
-    if output.timed_out {
-        return Some(timeout_message(
-            kind,
-            timeout_ms.unwrap_or(DEFAULT_SEARCH_TIMEOUT_MS),
-        ));
-    }
-    if partial {
-        return Some(format!(
-            "{kind} stopped after reaching limit {max_results}; results are partial"
-        ));
-    }
-    if !output.stderr.trim().is_empty() {
-        return Some(output.stderr.trim().to_string());
-    }
-    None
 }
 
 fn command_exists(command: &str) -> bool {
@@ -2531,19 +2289,6 @@ fn command_exists(command: &str) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok()
-}
-
-fn run_external_command(
-    command: Command,
-    timeout_ms: Option<u64>,
-) -> Result<ExternalCommandOutput, std::io::Error> {
-    run_external_command_with(
-        command,
-        timeout_ms,
-        &bcode_plugin_sdk::ServiceCancellation::default(),
-        |stdout| read_limited(stdout, MAX_EXTERNAL_OUTPUT_BYTES),
-        |stderr| read_limited(stderr, MAX_EXTERNAL_OUTPUT_BYTES),
-    )
 }
 
 /// Run a command until it exits, its timeout passes, or the call is cancelled, while the two
@@ -2687,16 +2432,6 @@ fn send_signal_to_process_group(process_group_id: i32, signal: i32) -> Result<()
     Err(error)
 }
 
-fn read_limited<R>(mut reader: R, max_bytes: usize) -> Result<String, std::io::Error>
-where
-    R: Read,
-{
-    let mut bytes = Vec::new();
-    let limit = u64::try_from(max_bytes).map_err(std::io::Error::other)?;
-    reader.by_ref().take(limit).read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
 fn join_reader<T>(
     handle: std::thread::JoinHandle<Result<T, std::io::Error>>,
 ) -> Result<T, std::io::Error> {
@@ -2729,40 +2464,6 @@ fn stat_path(request: &StatRequest) -> Result<StatResponse, std::io::Error> {
         }),
         Err(error) => Err(error),
     }
-}
-
-fn path_matches_optional_glob(path: &Path, glob: Option<&str>) -> bool {
-    glob.is_none_or(|glob| {
-        path.file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|file_name| simple_glob_matches(glob, file_name))
-            || simple_glob_matches(glob, &path.to_string_lossy())
-    })
-}
-
-fn simple_glob_matches(pattern: &str, value: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let mut remainder = value;
-    let mut first = true;
-    for part in pattern.split('*') {
-        if part.is_empty() {
-            continue;
-        }
-        if first && !pattern.starts_with('*') {
-            let Some(next) = remainder.strip_prefix(part) else {
-                return false;
-            };
-            remainder = next;
-        } else if let Some(index) = remainder.find(part) {
-            remainder = &remainder[index + part.len()..];
-        } else {
-            return false;
-        }
-        first = false;
-    }
-    pattern.ends_with('*') || remainder.is_empty()
 }
 
 fn write_file_inner(path: &std::path::Path, contents: &str) -> Result<usize, std::io::Error> {
@@ -2882,11 +2583,28 @@ fn json_tool_response_with_artifact<T>(
 where
     T: Serialize,
 {
-    match result.and_then(|value| {
-        let payload = serde_json::to_value(&value)?;
-        let output = serde_json::to_string_pretty(&value)?;
-        Ok((output, payload))
-    }) {
+    json_tool_response(
+        result.and_then(|value| {
+            let payload = serde_json::to_value(&value)?;
+            let output = serde_json::to_string_pretty(&value)?;
+            Ok((output, payload))
+        }),
+        tool_call_id,
+        artifact_suffix,
+        schema,
+        title,
+    )
+}
+
+/// Answer with the text for the model and the payload of the artifact.
+fn json_tool_response(
+    result: Result<(String, serde_json::Value), serde_json::Error>,
+    tool_call_id: &str,
+    artifact_suffix: &str,
+    schema: &str,
+    title: &str,
+) -> ToolInvocationResponse {
+    match result {
         Ok((output, payload)) => ToolInvocationResponse {
             output,
             is_error: false,
@@ -4026,38 +3744,6 @@ mod tests {
     }
 
     #[test]
-    fn rust_grep_enforces_timeout() {
-        let root = temp_dir("grep-timeout");
-        std::fs::write(root.join("file.txt"), "needle\n").expect("write file");
-
-        let response = grep_files_with_rust(
-            &GrepRequest {
-                path: root.clone(),
-                pattern: "needle".to_string(),
-                glob: None,
-                ignore_case: false,
-                max_matches: Some(10),
-                timeout_ms: Some(0),
-            },
-            10,
-            bcode_plugin_sdk::ServiceCancellation::default(),
-            None,
-        )
-        .expect("grep response");
-
-        assert_eq!(response.backend, "rust");
-        assert!(response.timed_out);
-        assert!(response.partial);
-        assert!(
-            response
-                .message
-                .as_deref()
-                .is_some_and(|message| message.contains("timed out"))
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn read_text_supports_offset_and_limit() {
         let root = temp_dir("read-offset-limit");
         let file = root.join("file.txt");
@@ -4300,25 +3986,6 @@ mod tests {
     }
 
     #[test]
-    fn grep_accepts_a_pattern_that_starts_with_a_minus() {
-        let root = temp_dir("grep-minus");
-        std::fs::write(root.join("points.txt"), "x = -2.5\n").expect("file");
-        let request = GrepRequest {
-            path: root.clone(),
-            pattern: "-2.5".to_string(),
-            glob: None,
-            ignore_case: false,
-            max_matches: Some(10),
-            timeout_ms: None,
-        };
-        let response = grep_files_with_rg(&request, 10)
-            .expect("grep")
-            .expect("`rg` is not usable, so this backend is untested; install ripgrep");
-        assert_eq!(response.matches.len(), 1, "{:?}", response.message);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn artifact_grep_searches_literal_matches() {
         let root = temp_dir("artifact-grep");
         let file = root.join("artifact.txt");
@@ -4416,7 +4083,14 @@ mod tests {
             .arg("sh -c 'trap \"\" HUP TERM; sleep 5' | cat");
         let started = Instant::now();
 
-        let output = run_external_command(command, Some(100)).expect("external output");
+        let output = run_external_command_with(
+            command,
+            Some(100),
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+            |mut stdout| std::io::copy(&mut stdout, &mut std::io::sink()),
+            |mut stderr| std::io::copy(&mut stderr, &mut std::io::sink()),
+        )
+        .expect("external output");
 
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(output.timed_out);

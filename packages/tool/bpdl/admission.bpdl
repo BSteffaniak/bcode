@@ -7,6 +7,7 @@ plugin bcode.tool_admission version 1;
 
 capability PROCESS_ADMISSION = bcode.tool_admission.process;
 capability WEB_ADMISSION = bcode.tool_admission.web;
+capability READ_ADMISSION = bcode.tool_admission.read;
 
 /// Caller-bound per-spawn authorization for normalized literal process facts.
 @capability(PROCESS_ADMISSION)
@@ -43,4 +44,24 @@ interface web-admission {
     /// Admit one normalized URL before opening a connection to it: `https`, with a
     /// host and no credentials.
     command authorize(url: string) -> unit;
+}
+
+/// Read admission for the paths a running call finds below what it named. The
+/// call itself was authorized for its own arguments only, so a tool that walks
+/// a directory asks here before it returns anything of what it found there. It
+/// is an answer, never a prompt.
+@capability(READ_ADMISSION)
+@interface-version(1)
+interface read-admission {
+    /// The answers for one batch of paths.
+    record read-selection {
+        /// Whether the call may read each path, in the order asked.
+        readable: list<bool>,
+    }
+
+    /// Say which of these absolute paths the call may read. A path that a rule
+    /// denies is refused, and so is one that a rule asks about, unless the call
+    /// was already approved under that rule for a directory above the path. A
+    /// host refuses a batch of more than 4096 paths.
+    command select(paths: list<string>) -> read-selection;
 }

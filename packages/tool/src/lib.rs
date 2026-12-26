@@ -63,6 +63,49 @@ pub use bpdl::tool as contract;
 pub mod admission {
     include!(concat!(env!("OUT_DIR"), "/admission.rs"));
 }
+
+/// The most paths a host answers for in one `read-admission/v1` request.
+pub const READ_ADMISSION_MAX_PATHS: usize = 4_096;
+
+/// The paths a `read-admission/v1` request asks for, or `None` when it is not one that a host
+/// answers: another operation, too many paths, or a path that is not absolute.
+#[must_use]
+pub fn read_admission_paths(request: &ToolInvocationServiceRequest) -> Option<Vec<String>> {
+    use admission::read_admission;
+    if request.interface_id != read_admission::INTERFACE_ID_STR
+        || request.operation != read_admission::OP_SELECT.as_str()
+    {
+        return None;
+    }
+    let read_admission::client::SelectRequest { paths } =
+        serde_json::from_value(request.payload.clone()).ok()?;
+    (paths.len() <= READ_ADMISSION_MAX_PATHS
+        && paths
+            .iter()
+            .all(|path| std::path::Path::new(path).is_absolute()))
+    .then_some(paths)
+}
+
+/// The resolution that answers a `read-admission/v1` request for `asked` paths. An answer that
+/// does not cover each of them is a failure.
+#[must_use]
+pub fn read_admission_resolution(
+    asked: usize,
+    readable: Option<Vec<bool>>,
+) -> ToolInvocationServiceResolution {
+    readable
+        .filter(|readable| readable.len() == asked)
+        .and_then(|readable| {
+            serde_json::to_value(admission::read_admission::ReadSelection { readable }).ok()
+        })
+        .map_or_else(
+            || ToolInvocationServiceResolution::Failed {
+                code: "read_admission_unavailable".to_owned(),
+                message: "the permission policy did not say which paths may be read".to_owned(),
+            },
+            |payload| ToolInvocationServiceResolution::Responded { payload },
+        )
+}
 pub use bpdl::tool::{
     ImageContent, ImageMetadata, ImageRefContent, ToolArtifact, ToolArtifactRef,
     ToolAuthorizationFact, ToolDefinition, ToolDiscoveryPolicy, ToolHostContextEntry,

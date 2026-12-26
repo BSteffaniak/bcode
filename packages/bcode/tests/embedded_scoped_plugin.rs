@@ -1472,3 +1472,63 @@ async fn static_and_dynamic_shell_adapters_share_scheduler_semantics() {
     assert_reentrant_shell_batch_overlaps(static_shell_runtime()).await;
     assert_reentrant_shell_batch_overlaps(dynamic_shell_runtime()).await;
 }
+
+/// The SDK answers a plugin that asks which files it found it may read, by the agent's policy.
+#[tokio::test]
+async fn embedded_filesystem_search_follows_the_read_rules_of_the_agent() {
+    use bcode::{Action, AgentConfig, PermissionConfig};
+    let root = tempfile::tempdir().expect("search root");
+    std::fs::create_dir(root.path().join("secret")).expect("directory");
+    for file in ["a.txt", "secret/b.txt"] {
+        std::fs::write(root.path().join(file), "needle").expect("file");
+    }
+    let builder = || {
+        Agent::builder()
+            .cwd(root.path())
+            .plugin_runtime(dynamic_plugin_runtime("filesystem", "bcode.filesystem"))
+            .plugin_tool(
+                ToolDefinition {
+                    name: "filesystem.grep".to_owned(),
+                    description: "search".to_owned(),
+                    input_schema: serde_json::json!({}),
+                },
+                "bcode.filesystem",
+            )
+    };
+    let search = async |agent: Agent| {
+        let call = ToolCall {
+            id: "search".to_owned(),
+            name: "filesystem.grep".to_owned(),
+            arguments: serde_json::json!({"path": ".", "pattern": "needle", "mode": "files"}),
+        };
+        let output = agent.execute_tool_call(&call).await.expect("search");
+        output.invocation
+    };
+    let config = AgentConfig {
+        permission: PermissionConfig {
+            read: std::collections::BTreeMap::from([("**/secret/**".to_owned(), Action::Deny)]),
+            external_directory: Action::Deny,
+            ..PermissionConfig::default()
+        },
+        ..AgentConfig::default()
+    };
+    let result = search(builder().agent_config(config).build()).await;
+    assert!(!result.is_error, "{}", result.output);
+    let result: serde_json::Value = serde_json::from_str(&result.output).expect("JSON");
+    assert_eq!(result["files"].as_array().expect("files").len(), 1);
+    assert_eq!(result["skipped"], serde_json::json!({"denied": 1}));
+    // An application that authorizes calls itself has to answer itself. Without an answer the
+    // directory is not searched.
+    let result = search(
+        builder()
+            .authorization_coordinator(Arc::new(AllowAuthorization))
+            .build(),
+    )
+    .await;
+    assert!(result.is_error);
+    assert!(
+        result.output.contains("read-admission/v1"),
+        "{}",
+        result.output
+    );
+}

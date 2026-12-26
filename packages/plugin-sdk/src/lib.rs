@@ -30,6 +30,7 @@ pub mod milestones;
 pub mod model_provider_service;
 pub mod notifications;
 pub mod prompt_contribution;
+pub mod read_admission;
 pub mod session_derivation;
 pub mod settled_turn;
 pub mod tool_service;
