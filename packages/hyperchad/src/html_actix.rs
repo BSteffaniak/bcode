@@ -98,21 +98,23 @@ pub static VIEWPORT: LazyLock<String> =
 
 /// Build the guarded local browser launch URL for an HTML/Actix backend.
 ///
-/// `access_token` is inserted unencoded. `initial_session_id` only sets the live event scope;
-/// it does not select the session shown at `/`.
+/// `access_token` is inserted unencoded. The URL opens `initial_session_id`, or without one the
+/// most recently updated session.
 #[must_use]
 pub fn build_launch_url(
     address: std::net::SocketAddr,
     access_token: &str,
     initial_session_id: Option<bcode_session_models::SessionId>,
 ) -> String {
-    let query = initial_session_id.map_or_else(
-        || format!("token={access_token}"),
+    use bcode_hyperchad_ui::context::PresentationContext as _;
+
+    let target = initial_session_id.map_or_else(
+        || format!("/?token={access_token}"),
         |session_id| {
-            format!("token={access_token}&hyperchad-event-scope={access_token}:{session_id}")
+            HtmlActixPresentationContext::new(access_token.into()).session_target(session_id)
         },
     );
-    format!("http://{address}/?{query}")
+    format!("http://{address}{target}")
 }
 
 /// Validate a requested HTML/Actix renderer bind address.
