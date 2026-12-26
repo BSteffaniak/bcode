@@ -172,24 +172,75 @@ pub fn parameter_operand(expr: &ParameterExpr) -> Result<Option<&str>, ()> {
     scalar(parameter).then_some(operand).ok_or(())
 }
 
-pub fn operands<'a>(pieces: &'a [WordPieceWithSource], out: &mut Vec<&'a str>) {
+/// The text of a parameter expansion that the shell expands in turn.
+pub struct Operand<'a> {
+    pub text: &'a str,
+    /// Whether `'` and `"` in the text are plain characters or do not end the quoting around it.
+    pub quoted: bool,
+}
+
+/// Collect the operands in a word, whose own text is `quoted` in double quotes or a
+/// here-document.
+pub fn operands<'a>(pieces: &'a [WordPieceWithSource], quoted: bool, out: &mut Vec<Operand<'a>>) {
     for piece in pieces {
         match &piece.piece {
             WordPiece::ParameterExpansion(expr) => {
-                if let Ok(Some(operand)) = parameter_operand(expr) {
-                    out.push(operand);
+                if let Ok(Some(text)) = parameter_operand(expr) {
+                    // Quotes in a pattern quote, whatever is around the expansion.
+                    let quoted = quoted && !removes_pattern(expr);
+                    out.push(Operand { text, quoted });
                 }
             }
             WordPiece::DoubleQuotedSequence(nested)
-            | WordPiece::GettextDoubleQuotedSequence(nested) => operands(nested, out),
+            | WordPiece::GettextDoubleQuotedSequence(nested) => operands(nested, true, out),
             _ => {}
         }
     }
 }
 
+const fn removes_pattern(expr: &ParameterExpr) -> bool {
+    matches!(
+        expr,
+        ParameterExpr::RemoveSmallestSuffixPattern { .. }
+            | ParameterExpr::RemoveLargestSuffixPattern { .. }
+            | ParameterExpr::RemoveSmallestPrefixPattern { .. }
+            | ParameterExpr::RemoveLargestPrefixPattern { .. }
+    )
+}
+
+/// Whether the parser and the shell can disagree on where a quoted operand ends. The parser
+/// takes `'` as a quote there and skips what it encloses; the shell can read a `}` or `"` in it.
+pub fn uncertain_end(pieces: &[WordPieceWithSource]) -> bool {
+    let has = |wanted: &[char]| {
+        pieces.iter().any(|piece| match &piece.piece {
+            WordPiece::Text(text) => text.contains(wanted),
+            _ => false,
+        })
+    };
+    has(&['\'']) && has(&['}', '"'])
+}
+
+/// Whether a `$` stands before text that begins an expansion which the parser did not
+/// recognize, such as `${name@P}` or a `$` and its `(` on two lines joined by a backslash.
+fn unrecognized_expansion(pieces: &[WordPieceWithSource]) -> bool {
+    pieces.windows(2).any(|pair| {
+        matches!(&pair[0].piece, WordPiece::Text(text) if text.ends_with('$'))
+            && match &pair[1].piece {
+                WordPiece::Text(text) => {
+                    text.starts_with(['{', '(', '[']) || text.starts_with("\\\n")
+                }
+                WordPiece::EscapeSequence(text) => text == "\\\n",
+                _ => false,
+            }
+    })
+}
+
 /// Complex parameter/arithmetic expansions can contain executable source. Until recursively
 /// analyzed, report them as unsupported rather than granting broad-policy authorization.
 pub fn unsupported(pieces: &[WordPieceWithSource]) -> bool {
+    if unrecognized_expansion(pieces) {
+        return true;
+    }
     pieces.iter().any(|piece| match &piece.piece {
         WordPiece::ParameterExpansion(ParameterExpr::Parameter {
             parameter,

@@ -5,6 +5,8 @@
 //! Bounded POSIX shell command analysis behind Bcode-owned contracts.
 
 mod argument_shape;
+mod expansions;
+mod nested_shell;
 
 use bcode_shell_command_analysis_models::{
     SHELL_ANALYSIS_SCHEMA_VERSION, ShellAnalysis, ShellAnalysisCompleteness,
@@ -21,9 +23,12 @@ use std::io::Cursor;
 
 /// Analyze one complete shell program.
 ///
-/// In a command without an executable, substitutions inside an arithmetic or unsupported parameter
-/// expansion in an assignment value, as in `x=$(($(cmd)))`, are skipped without an error, and the
-/// result can still be [complete](ShellAnalysisCompleteness::Complete).
+/// Every word that the shell expands is visited: arguments, assignment values and subscripts, loop
+/// values, `case` subjects and patterns, redirection targets, the bodies of here-documents with an
+/// unquoted delimiter, and the operands of parameter expansions. So is the fixed script of `sh -c`
+/// and the like, also behind `env`, `command`, `exec` or `busybox`. The commands found there are
+/// extracted like any other. What is not visited is an error or makes the result
+/// [incomplete](ShellAnalysisCompleteness::Incomplete).
 ///
 /// # Errors
 ///
@@ -31,8 +36,9 @@ use std::io::Cursor;
 ///
 /// * the request schema is unsupported;
 /// * the source exceeds its configured byte limit;
-/// * shell syntax is invalid, including inside a command substitution;
-/// * an analyzed word cannot be parsed, or contains an arithmetic expansion or an unsupported
+/// * shell syntax is invalid, including inside a command substitution (in the script of a nested
+///   shell it makes the result incomplete instead);
+/// * a visited word cannot be parsed, or contains an arithmetic expansion or an unsupported
 ///   form of parameter expansion;
 /// * a parameter expansion operand is reached at or beyond the nesting depth limit (limits
 ///   exceeded elsewhere during traversal mark the result incomplete instead); or
@@ -296,6 +302,7 @@ impl<'a> Adapter<'a> {
                 if let Some(redirects) = redirects {
                     for redirect in &redirects.0 {
                         self.redirection(redirect, None)?;
+                        self.redirection_expansions(redirect, None, context, depth)?;
                     }
                 }
                 Ok(())
@@ -346,14 +353,21 @@ impl<'a> Adapter<'a> {
                 self.compound_list(&command.list, context, depth)?;
             }
             ast::CompoundCommand::ForClause(command) => {
+                for value in command.values.iter().flatten() {
+                    self.expansions(&value.value, false, None, context, depth)?;
+                }
                 context.relation = ShellCommandRelation::Nested;
                 context.loop_depth = context.loop_depth.saturating_add(1);
                 self.compound_list(&command.body.list, context, depth)?;
             }
             ast::CompoundCommand::CaseClause(command) => {
+                self.expansions(&command.value.value, false, None, context, depth)?;
                 context.relation = ShellCommandRelation::Nested;
                 context.conditional = true;
                 for item in &command.cases {
+                    for pattern in &item.patterns {
+                        self.expansions(&pattern.value, false, None, context, depth)?;
+                    }
                     if let Some(list) = &item.cmd {
                         self.compound_list(list, context, depth)?;
                     }
@@ -450,7 +464,7 @@ impl<'a> Adapter<'a> {
         let source = self.source_slice(span)?.trim().to_owned();
         let executable_word = self.word(executable)?;
         let executable_dynamic = matches!(executable_word, ShellWord::Dynamic { .. });
-        if executable_dynamic {
+        if executable_dynamic || self.is_ansi_c_quoted(executable) {
             self.incomplete
                 .push(ShellIncompleteReason::DynamicExecutable {
                     span: executable_word.span(),
@@ -485,9 +499,9 @@ impl<'a> Adapter<'a> {
             match_candidates,
         });
         self.redirections.extend(redirects);
-        self.word_substitutions(executable, Some(id), context, depth)?;
+        self.expansions(&executable.value, false, Some(id), context, depth)?;
         self.command_item_substitutions(command, Some(id), context, depth)?;
-        Ok(())
+        self.nested_shell(command, executable, id, context, depth)
     }
 
     fn command_item_substitutions(
@@ -505,14 +519,16 @@ impl<'a> Adapter<'a> {
         {
             match item {
                 ast::CommandPrefixOrSuffixItem::Word(word) => {
-                    self.word_substitutions(word, id, context, depth)?;
+                    self.expansions(&word.value, false, id, context, depth)?;
                 }
                 ast::CommandPrefixOrSuffixItem::AssignmentWord(assignment, _) => {
-                    if let ast::AssignmentValue::Scalar(word) = &assignment.value {
-                        self.word_substitutions(word, id, context, depth)?;
-                    }
+                    self.assignment_expansions(assignment, id, context, depth)?;
                 }
-                _ => {}
+                ast::CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
+                    self.redirection_expansions(redirect, id, context, depth)?;
+                }
+                // Marked unsupported where it is converted.
+                ast::CommandPrefixOrSuffixItem::ProcessSubstitution(_, _) => {}
             }
         }
         Ok(())
@@ -667,89 +683,6 @@ impl<'a> Adapter<'a> {
         }
     }
 
-    fn word_substitutions(
-        &mut self,
-        word: &ast::Word,
-        parent_id: Option<ShellCommandId>,
-        context: WalkContext,
-        depth: u16,
-    ) -> Result<(), ShellAnalysisError> {
-        let pieces = word::parse(&word.value, &self.options).map_err(|word_error| {
-            error(
-                self.request.dialect,
-                ShellAnalysisErrorKind::Parser,
-                word_error.to_string(),
-            )
-        })?;
-        let mut scripts = Vec::new();
-        collect_substitutions(&pieces, &mut scripts);
-        let mut operands = Vec::new();
-        argument_shape::operands(&pieces, &mut operands);
-        for operand in operands {
-            if depth >= self.request.limits.max_nesting_depth {
-                return Err(error(
-                    self.request.dialect,
-                    ShellAnalysisErrorKind::Parser,
-                    "nested parameter expansion analysis limit exceeded".to_owned(),
-                ));
-            }
-            let nested = ast::Word {
-                value: operand.to_owned(),
-                loc: word.loc.clone(),
-            };
-            self.word(&nested)?;
-            self.word_substitutions(&nested, parent_id, context, depth.saturating_add(1))?;
-        }
-        for script in scripts {
-            if context.substitution_depth >= self.request.limits.max_substitutions {
-                self.incomplete.push(ShellIncompleteReason::LimitExceeded {
-                    limit: ShellAnalysisLimitKind::Substitutions,
-                    maximum: u32::from(self.request.limits.max_substitutions),
-                });
-                continue;
-            }
-            let nested = Parser::new(Cursor::new(script.as_bytes()), &self.options)
-                .parse_program()
-                .map_err(|parse_error| {
-                    error(
-                        self.request.dialect,
-                        ShellAnalysisErrorKind::Syntax,
-                        format!("invalid command substitution: {parse_error}"),
-                    )
-                })?;
-            let before = self.commands.len();
-            let nested_request = bcode_shell_command_analysis_models::ShellAnalysisRequest {
-                schema_version: self.request.schema_version,
-                source: script,
-                dialect: self.request.dialect,
-                limits: self.request.limits,
-            };
-            let mut nested_adapter = Adapter::new(&nested_request, self.options.clone());
-            let nested_context = WalkContext {
-                relation: ShellCommandRelation::CommandSubstitution,
-                parent_id,
-                conditional: context.conditional,
-                background: context.background,
-                loop_depth: context.loop_depth,
-                substitution_depth: context.substitution_depth.saturating_add(1),
-            };
-            for list in &nested.complete_commands {
-                nested_adapter.compound_list(list, nested_context, depth.saturating_add(1))?;
-            }
-            for mut command in nested_adapter.commands {
-                command.id = ShellCommandId(
-                    u32::try_from(before + command.id.0 as usize).unwrap_or(u32::MAX),
-                );
-                command.parent_id = parent_id;
-                self.commands.push(command);
-            }
-            self.redirections.extend(nested_adapter.redirections);
-            self.incomplete.extend(nested_adapter.incomplete);
-            self.diagnostics.extend(nested_adapter.diagnostics);
-        }
-        Ok(())
-    }
-
     fn redirection(
         &mut self,
         redirect: &ast::IoRedirect,
@@ -811,18 +744,7 @@ impl<'a> Adapter<'a> {
                 let target_span = target_word.span();
                 Ok(ShellRedirection {
                     command_id,
-                    kind: match kind {
-                        ast::IoFileRedirectKind::Read => ShellRedirectionKind::Input,
-                        ast::IoFileRedirectKind::Write | ast::IoFileRedirectKind::Clobber => {
-                            ShellRedirectionKind::OutputTruncate
-                        }
-                        ast::IoFileRedirectKind::Append => ShellRedirectionKind::OutputAppend,
-                        ast::IoFileRedirectKind::ReadAndWrite => ShellRedirectionKind::InputOutput,
-                        ast::IoFileRedirectKind::DuplicateInput
-                        | ast::IoFileRedirectKind::DuplicateOutput => {
-                            ShellRedirectionKind::Duplicate
-                        }
-                    },
+                    kind: file_redirection_kind(kind, static_path.as_deref()),
                     source_fd: owned_fd(*fd),
                     target: target_word,
                     static_path,
@@ -1002,6 +924,35 @@ fn static_word_value(word: &ShellWord) -> Option<&str> {
     }
 }
 
+fn file_redirection_kind(
+    kind: &ast::IoFileRedirectKind,
+    target: Option<&str>,
+) -> ShellRedirectionKind {
+    match kind {
+        ast::IoFileRedirectKind::Read => ShellRedirectionKind::Input,
+        ast::IoFileRedirectKind::Write | ast::IoFileRedirectKind::Clobber => {
+            ShellRedirectionKind::OutputTruncate
+        }
+        ast::IoFileRedirectKind::Append => ShellRedirectionKind::OutputAppend,
+        ast::IoFileRedirectKind::ReadAndWrite => ShellRedirectionKind::InputOutput,
+        // `>&word` writes the file `word` unless the word names a descriptor.
+        ast::IoFileRedirectKind::DuplicateOutput
+            if target.is_some_and(|word| !is_descriptor(word)) =>
+        {
+            ShellRedirectionKind::OutputTruncate
+        }
+        ast::IoFileRedirectKind::DuplicateInput | ast::IoFileRedirectKind::DuplicateOutput => {
+            ShellRedirectionKind::Duplicate
+        }
+    }
+}
+
+/// Whether the word after `>&` names a descriptor: digits, a closing `-`, or both.
+fn is_descriptor(word: &str) -> bool {
+    let digits = word.strip_suffix('-').unwrap_or(word);
+    !word.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn owned_fd(fd: Option<i32>) -> Option<ShellFileDescriptor> {
     fd.and_then(|fd| u16::try_from(fd).ok())
         .map(ShellFileDescriptor)
@@ -1059,28 +1010,6 @@ fn collect_expansions(
                 expansions.push(ShellExpansionKind::Command);
             }
             WordPiece::ArithmeticExpression(_) => expansions.push(ShellExpansionKind::Arithmetic),
-        }
-    }
-}
-
-fn collect_substitutions(pieces: &[word::WordPieceWithSource], substitutions: &mut Vec<String>) {
-    for piece in pieces {
-        match &piece.piece {
-            WordPiece::CommandSubstitution(script)
-            | WordPiece::BackquotedCommandSubstitution(script) => {
-                substitutions.push(script.clone());
-            }
-            WordPiece::DoubleQuotedSequence(nested)
-            | WordPiece::GettextDoubleQuotedSequence(nested) => {
-                collect_substitutions(nested, substitutions);
-            }
-            WordPiece::Text(_)
-            | WordPiece::SingleQuotedText(_)
-            | WordPiece::AnsiCQuotedText(_)
-            | WordPiece::TildeExpansion(_)
-            | WordPiece::ParameterExpansion(_)
-            | WordPiece::EscapeSequence(_)
-            | WordPiece::ArithmeticExpression(_) => {}
         }
     }
 }
