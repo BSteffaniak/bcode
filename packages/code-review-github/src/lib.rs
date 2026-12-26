@@ -1330,8 +1330,9 @@ pub fn fetch_pull(
 /// `refs/bcode-review/pull/<number>/{head,base}`, returning them in `targets` order.
 ///
 /// A commit the provider reported (`head_oid`, `base_oid`) that already exists locally is pointed
-/// at directly, without the network; the rest arrive in one `git fetch` from `remote` with every
-/// refspec, so a stack costs at most one fetch however many layers it has.
+/// at directly, without the network. The rest are fetched as `remote` has them now, which can
+/// differ from the reported commits, in one `git fetch` with every refspec, so a stack costs at
+/// most one fetch however many layers it has.
 ///
 /// # Errors
 ///
