@@ -5,22 +5,37 @@ minutes = 45
 needs = "src"
 only_docs = true
 prompt = '''
-Make the documentation of the Rust package `{package}` in `{path}` accurate and complete.
+Review the documentation of the Rust package `{package}` in `{path}` against its code, and correct what
+would mislead or fail somebody who uses the package.
 
-Read the code before you judge its documentation. For what other packages can use, make sure that:
+Read the code before you judge its documentation, and check every claim. Change something only for one of
+these reasons:
 
-* every module, type, trait, function, method, constant and field that a reader cannot understand from
-  its name alone has a documentation comment that says what it is for,
-* functions that return `Result` have an `# Errors` section that says when they fail, and those that
-  can panic have `# Panics`; unsafe ones have `# Safety`,
-* what the documentation claims is what the code does.
+* It is wrong: the code does something else, or what it names is gone or has another name.
+* It contradicts other documentation of the package.
+* It leaves out what a caller would get wrong without it, such as a limit, a side effect, a unit, what
+  `None` or an empty value means, or input that is ignored without an error.
+* Something that other packages can use has no documentation, and its name and type do not explain it.
+* A public function that returns `Result` has no `# Errors`, one that can panic in use has no
+  `# Panics`, or an unsafe one has no `# Safety`.
+
+Before you keep a change, name to yourself what a reader of the old text would do wrong. If there is
+nothing, undo it. In particular these are no reasons:
+
+* A summary that is true but does not list every case. `# Errors` names the kinds of failure that a
+  caller can tell apart or prevent, not each step that can fail.
+* Rare details of the implementation that no caller notices or should rely on.
+* Wording, order, length or style that could be better.
+
+Most packages were reviewed before. Finding nothing to change is a good and common result, but only
+after you checked: a wrong claim that you overlook is as bad as a needless change.
 
 Begin each with a paragraph of one short sentence, and say more in further ones. Put the names of code
 in backticks, or in links where they resolve.
 
-Correct what is wrong first; that matters most. Leave alone what is correct: do not rephrase it, and
-do not restate names or types in other words. Private items need documentation only where the present
-one is wrong. Do not add code examples.
+Change as few words as the correction needs, and shorten where you can. Do not restate names or types in
+other words. Private items need documentation only where the present one is wrong. Do not add code
+examples.
 
 Change nothing but lines that begin with `///` or `//!`, in `{path}/src`. Code, attributes and other
 comments must stay exactly as they are; a change to them discards all your work. Only the layout may
