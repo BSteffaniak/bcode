@@ -11,6 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -214,6 +215,9 @@ pub fn probe_version(launch: &Launch) -> Result<String, AcpError> {
 /// Run a short-lived `agy` subcommand (such as `--version` or `models`) with bounded stdout/stderr
 /// and a hard timeout.
 ///
+/// The timeout covers the output too: a process that `agy` started may hold the pipes open after
+/// `agy` itself ended. Such a run fails, and its reader threads end when the pipes close.
+///
 /// # Errors
 /// * Returns `Disconnected` on spawn/timeout/non-zero exit, or `Bounds` if stdout is oversized.
 /// * Returns `Configuration` for an invalid launch specification, or `Protocol` if stdout is not
@@ -223,49 +227,50 @@ pub fn probe_version(launch: &Launch) -> Result<String, AcpError> {
 /// * Panics if a pipe reader thread cannot be created, or if `launch.timeout` is too large to
 ///   add to the current instant.
 pub fn run_bounded_cli(launch: &Launch, args: &[&str]) -> Result<String, AcpError> {
-    let mut cmd = launch.base_command()?;
-    cmd.args(args)
+    let mut command = launch.base_command()?;
+    command.args(args);
+    run_bounded(launch, command)
+}
+
+fn run_bounded(launch: &Launch, mut command: Command) -> Result<String, AcpError> {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|_| AcpError::Disconnected)?;
+    let mut child = command.spawn().map_err(|_| AcpError::Disconnected)?;
     let stdout = child.stdout.take().ok_or(AcpError::Disconnected)?;
     let stderr = child.stderr.take().ok_or(AcpError::Disconnected)?;
 
-    let out_handle = std::thread::spawn(move || read_bounded_bytes(stdout, 256 * 1024));
-    let err_handle = std::thread::spawn(move || read_bounded_bytes(stderr, MAX_STDERR_BYTES));
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = out_tx.send(read_bounded_bytes(stdout, 256 * 1024));
+    });
+    std::thread::spawn(move || read_bounded_bytes(stderr, MAX_STDERR_BYTES));
 
     let deadline = launch.clock.now() + launch.timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => {
-                if launch.clock.now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    return Err(AcpError::Disconnected);
-                }
+            Ok(None) if launch.clock.now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => {
+            Ok(None) | Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
                 return Err(AcpError::Disconnected);
             }
         }
     };
-    let out_bytes = out_handle
-        .join()
-        .map_err(|_| AcpError::Disconnected)?
-        .map_err(|()| AcpError::Bounds)?;
-    let _ = err_handle.join();
     if !status.success() {
         return Err(AcpError::Disconnected);
     }
+    let out_bytes = loop {
+        match out_rx.recv_timeout(CLOCK_SLICE) {
+            Ok(output) => break output.map_err(|()| AcpError::Bounds)?,
+            Err(RecvTimeoutError::Timeout) if launch.clock.now() < deadline => {}
+            Err(_) => return Err(AcpError::Disconnected),
+        }
+    };
     String::from_utf8(out_bytes).map_err(|_| AcpError::Protocol)
 }
 

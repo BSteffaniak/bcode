@@ -2,6 +2,7 @@
 """Deterministic fake `agy` CLI + ACP stdio server for offline harness tests."""
 import json
 import os
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -277,6 +278,15 @@ def main():
     args = sys.argv[1:]
     if args == ["--version"]:
         print("1.5.15")
+        return 0
+    if args and args[0].startswith("hold-pipe"):
+        # A program that outlives this one and keeps its output open.
+        held = subprocess.Popen(["sleep", "600"])
+        with open("held.pid.new", "w") as pid:
+            pid.write(str(held.pid))
+        os.rename("held.pid.new", "held.pid")
+        if args[0] == "hold-pipe-and-hang":
+            held.wait()
         return 0
     if args == ["models"]:
         print("Fetching available models...")

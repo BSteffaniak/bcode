@@ -1381,3 +1381,34 @@ fn is_running(pid: &str) -> bool {
         .expect("ps")
         .success()
 }
+
+/// The time limit covers the output, which a process that `agy` started can keep open.
+#[test]
+fn a_program_that_keeps_the_output_open_does_not_outlast_the_time_limit() {
+    for command in ["hold-pipe", "hold-pipe-and-hang"] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock = HeldClock::new();
+        let launch = test_launch_with(tmp.path(), &clock);
+        let run = std::thread::spawn({
+            let launch = launch.clone();
+            move || run_bounded_cli(&launch, &[command])
+        });
+        let held = tmp.path().join("held.pid");
+        let started = Instant::now();
+        while !held.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{command} did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        clock.advance(launch.timeout);
+        assert_eq!(run.join().expect("run"), Err(AcpError::Disconnected));
+        let pid = std::fs::read_to_string(held).expect("held pid");
+        assert!(is_running(&pid), "{command}: the run waited for the output");
+        std::process::Command::new("kill")
+            .arg(&pid)
+            .status()
+            .expect("kill");
+    }
+}
