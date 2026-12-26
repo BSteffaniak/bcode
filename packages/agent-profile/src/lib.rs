@@ -164,7 +164,7 @@ impl ToolPolicyPreparation {
     }
 }
 
-/// Tool-owner-produced metadata consumed only by the agent policy adapter.
+/// Tool-owner-produced metadata that agent, skill and turn tool policies evaluate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPolicyAuthorizationMetadata {
     /// Whether the owner requires explicit permission absent a stronger policy decision.
@@ -371,9 +371,11 @@ pub struct ShellPolicyDiagnostic {
     pub dialect: bcode_shell_command_analysis_models::ShellDialect,
     /// Match candidate evaluated against policy.
     pub match_candidate: String,
-    /// Winning policy rule or explicit missing-rule marker.
+    /// Winning command rule, `<missing-rule>` when none matches, or `redirection:<path>` for a
+    /// redirection.
     pub matched_rule: String,
-    /// Configured rule action, distinct from final authorization.
+    /// Action of the winning rule, or the fallback action when none matches; distinct from final
+    /// authorization.
     pub rule_action: Option<AgentDecision>,
     /// `definite` or `possible`; possible restrictions conservatively retain their action.
     pub match_certainty: Option<String>,

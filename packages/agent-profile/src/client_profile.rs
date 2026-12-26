@@ -38,6 +38,9 @@ pub struct ClientAgentProfile {
     #[serde(default)]
     pub description: String,
     /// Agent whose tools and permission policy this profile narrows, such as `build`.
+    ///
+    /// Registration accepts an unknown agent, for which the default agents plugin applies the
+    /// `build` policy.
     pub base_agent: String,
     /// Instructions appended to the base agent's instructions.
     #[serde(default)]
