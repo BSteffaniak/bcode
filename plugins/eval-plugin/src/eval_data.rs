@@ -541,7 +541,7 @@ fn len_as_f64(len: usize) -> f64 {
     f64::from(u32::try_from(len).unwrap_or(u32::MAX))
 }
 
-/// Format a compact number.
+/// Format a compact number, rounded to a whole number below 1,000.
 #[must_use]
 pub fn format_number(value: f64) -> String {
     if value >= 1_000_000.0 {

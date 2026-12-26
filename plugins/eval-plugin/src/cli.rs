@@ -119,6 +119,8 @@ enum EvalCommand {
         #[arg(long, default_value = "target/bcode-evals/runs")]
         output_root: PathBuf,
         /// Optional explicit run id.
+        ///
+        /// Reusing one overwrites the earlier run's results and starts from its leftover workspaces.
         #[arg(long)]
         run_id: Option<String>,
         /// Record live diagnostics using exact-daemon bootstrap before submission.
