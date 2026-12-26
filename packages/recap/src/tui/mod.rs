@@ -245,13 +245,9 @@ impl App {
         if self.active.is_some() {
             return Update::none();
         }
-        if let Request::RefineAndExport(value) = &request
-            && let Some(document) = &self.document
-        {
-            self.resume_id = Some(bcode_recap::generation::refinement_id(
-                &value.id,
-                document.revision.saturating_add(1),
-            ));
+        if matches!(&request, Request::RefineAndExport(_)) {
+            // The engine chooses the ID; a failure reads it back.
+            self.resume_id = None;
         }
         if let Request::CreateAndExport(value) = &mut request {
             if value.id.is_none() {
@@ -743,6 +739,14 @@ impl App {
                 self.status = "Opened exported HTML in the system viewer".into();
             }
             Err(error) => {
+                if self.resume_id.is_none()
+                    && let Some(document) = &self.document
+                {
+                    self.resume_id = bcode_recap::generation::Journal::unfinished_refinement(
+                        &self.options.store,
+                        document,
+                    );
+                }
                 self.failure_lines = error
                     .split(" · ")
                     .map(|part| {

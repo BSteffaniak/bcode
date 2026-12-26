@@ -262,8 +262,16 @@ pub async fn run(
     });
     result.map_err(|error| {
         let report = observer.report();
+        let resume = (operation == "recap.refine")
+            .then(|| engine.store.load(id).ok())
+            .flatten()
+            .and_then(|document| {
+                bcode_recap::generation::Journal::unfinished_refinement(&store_root, &document)
+            })
+            .map(|id| format!("; resume with id {id}"))
+            .unwrap_or_default();
         format!(
-            "{error}; diagnostic {}; phase {:?}; model executor invoked={}; revision committed={}",
+            "{error}{resume}; diagnostic {}; phase {:?}; model executor invoked={}; revision committed={}",
             report.operation_id,
             report.phase(),
             report.inference_started(),

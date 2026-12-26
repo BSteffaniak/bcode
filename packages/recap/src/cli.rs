@@ -61,7 +61,8 @@ enum Command {
 
 #[derive(Debug, Clone, Args)]
 pub struct Resume {
-    /// Generation ID: the document ID, or `DOCUMENT_ID-rNEXT_REVISION` for a refinement.
+    /// Generation ID: the document ID, or `DOCUMENT_ID-rNEXT_REVISION` for a refinement, with
+    /// `.2`, `.3` and so on for further attempts with another focus or model.
     #[arg(value_parser = generation_id)]
     pub id: String,
     /// Approve repeating unresolved calls; provider work or billing may have occurred.
@@ -553,13 +554,26 @@ async fn run(arguments: Cli, cancel: &Cancellation) -> Result<(), CliError> {
         Some(Command::Refine(value)) => {
             application::check_output_destination(&value.id, &value.output)?;
             let output = value.output.clone();
+            let id = value.id.clone();
             let outcome = application::execute(
                 &options,
                 application::Request::Refine(value),
                 cancel,
                 &mut progress,
             )
-            .await?;
+            .await
+            .inspect_err(|_| {
+                if let Ok(document) = store.load(&id)
+                    && let Some(id) = bcode_recap::generation::Journal::unfinished_refinement(
+                        store.generation_root(),
+                        &document,
+                    )
+                {
+                    eprintln!(
+                        "Unfinished refinement {id} is saved · resume with: recap resume {id}"
+                    );
+                }
+            })?;
             finish_generation(&store, outcome, &output)
         }
         Some(Command::Doctor(value)) => {

@@ -543,20 +543,32 @@ impl Engine<'_> {
     ) -> Result<RecapDocument, EngineError> {
         check_cancelled(cancel)?;
         let previous = self.store.load(id)?;
-        let request = GenerateRequest {
-            id: crate::generation::refinement_id(id, previous.revision.saturating_add(1)),
+        let mut request = GenerateRequest {
+            id: String::new(),
             source_id: id.into(),
             source_title: "Recap refinement".into(),
             input: SourceInput::Local(PathBuf::new()),
             transcript: None,
             intent,
         };
-        // A checkpoint binds the revision to this intent, so check the pictures before it.
-        if crate::generation::Journal::inspect(self.store.generation_root(), &request.id).is_err() {
+        let new = crate::generation::Journal::assign_refinement_id(
+            self.store.generation_root(),
+            &mut request,
+            previous.revision.saturating_add(1),
+            self.executor.recovery_identity().as_deref(),
+            &self.preparation()?,
+        )?;
+        // Check the pictures before anything is saved.
+        if new {
             self.refinement_images(&previous, request.intent.depth)?;
         }
         self.refine_checkpointed(&request, previous, cancel, progress, false)
             .await
+    }
+
+    /// Fingerprint of the source and media policy that a generation is bound to.
+    fn preparation(&self) -> Result<String, crate::generation::Error> {
+        crate::generation::digest(&format!("recap-engine-v2:{:?}", self.options))
     }
 
     /// Read every source frame, and the illustrations that still fit.
@@ -646,8 +658,7 @@ impl Engine<'_> {
         progress: &mut (dyn FnMut(Stage) + Send),
         retry_uncertain: bool,
     ) -> Result<RecapDocument, EngineError> {
-        let preparation =
-            crate::generation::digest(&format!("recap-engine-v2:{:?}", self.options))?;
+        let preparation = self.preparation()?;
         let journal = crate::generation::Journal::open_kind(
             self.store.generation_root(),
             request,

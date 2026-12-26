@@ -24,7 +24,7 @@ use bcode_recap::{
     editorial::{ChapterGroup, EditionPlan},
     engine::{Engine, EngineError, EngineOptions, Stage},
     export::ExportBudget,
-    generation::{Journal, refinement_id},
+    generation::{Journal, refinement_attempt_id, refinement_id},
     media::{InspectionBudget, MediaBudget, MediaTools},
     model::{
         AnalysisFuture, ImageAsset, ModelError, ModelExecutor, ModelFuture, ModelRequest,
@@ -314,6 +314,37 @@ async fn refines_twice_and_resumes_an_interrupted_refinement_of_the_longest_id()
             .await
             .unwrap_err();
         let generation = refinement_id(&id, 3);
+        assert_eq!(
+            Journal::unfinished_refinement(store.generation_root(), &second),
+            Some(generation.clone())
+        );
+        // Another focus gets its own attempt, and leaves the first one resumable.
+        for _ in 0..2 {
+            let cancel = Cancellation::default();
+            engine
+                .refine(&id, intent(depth, "Other"), &cancel, &mut |stage| {
+                    if stage == Stage::Composition {
+                        cancel.cancel();
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                Journal::unfinished_refinement(store.generation_root(), &second),
+                Some(refinement_attempt_id(&id, 3, 2)),
+                "the same focus continues its attempt"
+            );
+        }
+        // Refining with the first focus continues the first attempt.
+        engine
+            .refine(
+                &id,
+                intent(depth, "Two"),
+                &Cancellation::default(),
+                &mut |_| {},
+            )
+            .await
+            .unwrap_err();
         assert_eq!(
             Journal::latest(store.generation_root()).unwrap(),
             generation

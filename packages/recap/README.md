@@ -80,7 +80,10 @@ Resume with `recap --store /path/to/store resume GENERATION_ID`, the TUI Resume
 control (to choose a generation, first enter `resume:GENERATION_ID` in the source field;
 `Enter` there starts a new generation instead), or `recap.resume` in Bcode.
 Saved model settings are restored; pass model options only to override them. Refinement generation IDs are
-`DOCUMENT_ID-rNEXT_REVISION`. Recovery rejects incompatible model identities,
+`DOCUMENT_ID-rNEXT_REVISION`. Refining again with the same focus and model continues an
+interrupted refinement. With another focus or model it starts a further attempt, whose ID ends
+in `.2`, `.3` and so on; the interrupted one stays resumable until a refinement is committed.
+A failed `recap refine` prints the ID to resume. Recovery rejects incompatible model identities,
 changed requests/policies, damaged checkpoints and concurrent owners. Completed
 exact requests are reused; unfinished requests are not assumed to have failed.
 `--retry-uncertain` explicitly permits repeating such requests and may incur

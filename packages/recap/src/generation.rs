@@ -100,17 +100,33 @@ pub fn identity(value: &str) -> String {
 pub fn refinement_id(document: &str, revision: u64) -> String {
     format!("{document}-r{revision}")
 }
-/// Whether `id` can name a generation: a document ID, or one extended by [`refinement_id`],
-/// which can therefore be longer than a document ID.
+/// Name an attempt to refine `document` into `revision`, counted from one.
+///
+/// The first is the [`refinement_id`]. Further ones have a suffix with a dot, which no document ID
+/// contains.
+#[must_use]
+pub fn refinement_attempt_id(document: &str, revision: u64, attempt: u32) -> String {
+    let first = refinement_id(document, revision);
+    if attempt <= 1 {
+        first
+    } else {
+        format!("{first}.{attempt}")
+    }
+}
+/// Whether `id` can name a generation: a document ID, or one extended by
+/// [`refinement_attempt_id`], which can therefore be longer than a document ID.
 #[must_use]
 pub fn is_generation_id(id: &str) -> bool {
     let valid = |id| crate::contracts::validate_id(id).is_ok();
     valid(id)
         || id.rsplit_once("-r").is_some_and(|(document, revision)| {
+            let (revision, attempt) = revision.split_once('.').unwrap_or((revision, "1"));
             valid(document)
-                && revision
-                    .parse::<u64>()
-                    .is_ok_and(|number| refinement_id(document, number) == id)
+                && revision.parse::<u64>().is_ok_and(|revision| {
+                    attempt.parse::<u32>().is_ok_and(|attempt| {
+                        refinement_attempt_id(document, revision, attempt) == id
+                    })
+                })
         })
 }
 fn directory(path: &Path) -> Result<PathBuf> {
@@ -278,6 +294,70 @@ impl Journal {
             writes: Mutex::new(()),
         })
     }
+    /// Give a refinement into `revision` its ID, and tell whether that generation is a new one.
+    ///
+    /// An attempt saved with the same request, policy and model continues. An attempt with others
+    /// stays resumable under its own ID, and `request` gets the next free one.
+    /// # Errors
+    /// Rejects damaged headers, and another attempt that still runs.
+    pub(crate) fn assign_refinement_id(
+        store: &Path,
+        request: &mut GenerateRequest,
+        revision: u64,
+        executor: Option<&str>,
+        preparation: &str,
+    ) -> Result<bool> {
+        let mut attempt = 1;
+        loop {
+            request.id = refinement_attempt_id(&request.source_id, revision, attempt);
+            let root = store.join("generations").join(&request.id);
+            if root
+                .symlink_metadata()
+                .is_ok_and(|metadata| !metadata.is_dir())
+            {
+                return Err(Error::Invalid("unsafe checkpoint directory"));
+            }
+            let Some(status) = record::<Status>(&root, "status.json")? else {
+                return Ok(true);
+            };
+            if status.version != 1 {
+                return Err(Error::Invalid("unsupported checkpoint version"));
+            }
+            if status.kind == Kind::Refine {
+                if executor.is_some()
+                    && status.executor.as_deref() == executor
+                    && status.preparation == preparation
+                    && digest(&status.request)? == digest(request)?
+                {
+                    return Ok(false);
+                }
+                let lease = OpenOptions::new().write(true).open(root.join("owner"))?;
+                lease.try_lock().map_err(|_| Error::Busy)?;
+            }
+            attempt = attempt
+                .checked_add(1)
+                .ok_or(Error::Invalid("too many refinement attempts"))?;
+        }
+    }
+    /// The most recently opened generation, if it is an unfinished refinement of `document`.
+    #[must_use]
+    pub fn unfinished_refinement(
+        store: &Path,
+        document: &crate::contracts::RecapDocument,
+    ) -> Option<String> {
+        let id = Self::latest(store).ok()?;
+        let status = Self::inspect(store, &id).ok()?;
+        let next = refinement_id(&document.id, document.revision.saturating_add(1));
+        let refines_next = id
+            .strip_prefix(&next)
+            .is_some_and(|attempt| attempt.is_empty() || attempt.starts_with('.'));
+        (status.kind == Kind::Refine
+            && status.request.source_id == document.id
+            && status.published.is_none()
+            && refines_next)
+            .then_some(id)
+    }
+
     /// Read the most recently opened generation identity without executing or repairing anything.
     /// # Errors
     /// Rejects missing or invalid derived pointers; it does not substitute another generation.
@@ -654,6 +734,7 @@ mod tests {
             refinement_id(&longest, 2),
             refinement_id(&longest, u64::MAX),
             refinement_id("a-r2", 3),
+            refinement_attempt_id(&longest, 2, 2),
         ] {
             assert!(is_generation_id(&id), "{id}");
         }
@@ -662,6 +743,9 @@ mod tests {
             format!("{longest}-r"),
             format!("{longest}-r+2"),
             format!("{longest}-r02"),
+            format!("{longest}-r2.1"),
+            format!("{longest}-r2.02"),
+            "a.2".to_owned(),
             refinement_id("../escape", 2),
         ] {
             assert!(!is_generation_id(&id), "{id}");
