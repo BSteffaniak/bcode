@@ -1018,7 +1018,7 @@ pub type PluginSecretResolver = Arc<
 /// Resolved per-plugin host configuration.
 #[derive(Clone)]
 pub struct ResolvedPluginConfig {
-    /// Unredacted configuration, which the `Debug` output includes.
+    /// Unredacted configuration.
     pub config: serde_json::Value,
     /// Form of `config` for diagnostics, with credential-looking values redacted.
     pub redacted_config: serde_json::Value,
@@ -1031,17 +1031,17 @@ pub struct ResolvedPluginConfig {
     secret_resolver: Option<PluginSecretResolver>,
 }
 
+/// Leaves out both forms of the configuration: `redacted_config` recognizes credentials only by
+/// their key.
 impl std::fmt::Debug for ResolvedPluginConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ResolvedPluginConfig")
-            .field("config", &self.config)
-            .field("redacted_config", &self.redacted_config)
             .field("state_root", &self.state_root)
             .field("durable_state_root", &self.durable_state_root)
             .field("has_shared_activation", &self.shared_activation.is_some())
             .field("has_secret_resolver", &self.secret_resolver.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

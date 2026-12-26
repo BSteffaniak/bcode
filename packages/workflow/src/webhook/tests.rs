@@ -185,3 +185,14 @@ async fn only_requests_with_the_token_are_admitted_once_per_delivery() {
     );
     listener.stop().await;
 }
+
+#[test]
+fn debug_output_leaves_the_token_out() {
+    let config = WebhookConfig {
+        token: Some("marker-value".into()),
+        ..config()
+    };
+    let printed = format!("{config:?}");
+    assert!(!printed.contains("marker-value"), "{printed}");
+    assert!(printed.contains("[REDACTED]"), "{printed}");
+}

@@ -332,7 +332,7 @@ fn write_report(
     Ok(())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct OpenAiApiKeyVerifier {
     http: reqwest::Client,
     base_url: String,
@@ -396,7 +396,7 @@ impl ModelVerifier for OpenAiApiKeyVerifier {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ChatGptSubscriptionVerifier {
     http: reqwest::Client,
     endpoint: String,
@@ -459,7 +459,7 @@ impl ModelVerifier for ChatGptSubscriptionVerifier {
 /// deliberately different from the `v1/responses` path used elsewhere. It also has no
 /// control-plane model listing for this surface, so discovery returns nothing and verification runs
 /// against catalog membership.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct BedrockMantleVerifier {
     http: reqwest::Client,
     endpoint: String,

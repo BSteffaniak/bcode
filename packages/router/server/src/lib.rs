@@ -98,7 +98,7 @@ struct RuntimeRoutingState {
     last_refresh_error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct AppState {
     config: Arc<BrouterConfig>,
     /// Replaced as a whole by a refresh, so a request keeps what it started with.

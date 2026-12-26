@@ -1689,7 +1689,7 @@ fn semantic_credential_id(value: &str, field: &'static str) -> Result<(), Plugin
 }
 
 /// Resolved plugin configuration delivered by the host.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginConfigContext {
     /// Resolved plugin config; null when the host provided none.
     #[serde(default)]
@@ -1709,6 +1709,17 @@ pub struct PluginConfigContext {
     /// Optional host-authorized durable plugin storage; absent hosts cannot persist registrations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_state_root: Option<std::path::PathBuf>,
+}
+
+/// Leaves out both forms of the configuration, since either can hold a credential.
+impl std::fmt::Debug for PluginConfigContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PluginConfigContext")
+            .field("state_root", &self.state_root)
+            .field("durable_state_root", &self.durable_state_root)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PluginConfigContext {

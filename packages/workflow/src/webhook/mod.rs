@@ -53,7 +53,7 @@ const FORWARDED_HEADERS: [&str; 3] = ["user-agent", "x-github-event", "x-github-
 
 /// How the listener is configured, as the workflow host reads it from its plugin
 /// configuration (`[plugins.config."<workflow plugin>".webhook]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WebhookConfig {
     /// Run the listener. Off by default.
@@ -71,6 +71,20 @@ pub struct WebhookConfig {
     /// Extra request headers to forward to the delivery, besides `content-type`, `user-agent`
     /// and the GitHub event headers. Token headers are never forwarded.
     pub forward_headers: Vec<String>,
+}
+
+impl std::fmt::Debug for WebhookConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WebhookConfig")
+            .field("enabled", &self.enabled)
+            .field("bind", &self.bind)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_env", &self.token_env)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("forward_headers", &self.forward_headers)
+            .finish()
+    }
 }
 
 impl Default for WebhookConfig {

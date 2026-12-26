@@ -1498,7 +1498,7 @@ const OPENAI_CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const OPENAI_CODEX_SCOPE: &str = "openid profile email offline_access";
 const OPENAI_CODEX_OAUTH_PORT: u16 = 1455;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct OpenAiOauthTokenResponse {
     access_token: String,
     #[serde(default)]

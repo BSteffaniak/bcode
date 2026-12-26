@@ -264,7 +264,7 @@ struct OpenAiDeviceTokenResponse {
     code_verifier: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct OpenAiAuthTokenResponse {
     access_token: String,
     #[serde(default)]
@@ -2169,7 +2169,7 @@ struct AuthDiagnostics {
     detail: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum AuthSettings {
     Missing,
     ApiKey(String),
@@ -2180,6 +2180,17 @@ enum AuthSettings {
         account_id: Option<String>,
         profile: Option<String>,
     },
+}
+
+/// Names the kind of sign-in only; the rest is secret or personal.
+impl std::fmt::Debug for AuthSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Missing => "Missing",
+            Self::ApiKey(_) => "ApiKey([REDACTED])",
+            Self::ChatGpt { .. } => "ChatGpt([REDACTED])",
+        })
+    }
 }
 
 impl AuthSettings {
@@ -9401,7 +9412,7 @@ fn saved_chatgpt_auth_settings(saved: &SavedOpenAiAuth) -> (AuthSettings, AuthDi
     )
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct OpenAiOauthTokenResponse {
     access_token: String,
     #[serde(default)]
@@ -9410,6 +9421,15 @@ struct OpenAiOauthTokenResponse {
     refresh_token: Option<String>,
     #[serde(default)]
     expires_in: Option<u64>,
+}
+
+/// Prints no field, since they hold the tokens.
+impl std::fmt::Debug for OpenAiOauthTokenResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenAiOauthTokenResponse")
+            .finish_non_exhaustive()
+    }
 }
 
 impl OpenAiCompatibleProviderPlugin {

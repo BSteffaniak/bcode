@@ -36,7 +36,7 @@ const OPENAI_CODEX_API_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/r
 const TOKEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const BROUTER_PREFIX: &str = "BROUTER_OPENAI";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CodexAuth {
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -46,7 +46,7 @@ pub struct CodexAuth {
     pub vault: PathBuf,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct OpenAiOauthTokenResponse {
     access_token: String,
     #[serde(default)]
@@ -55,6 +55,15 @@ struct OpenAiOauthTokenResponse {
     refresh_token: Option<String>,
     #[serde(default)]
     expires_in: Option<u64>,
+}
+
+/// Prints no field, since they hold the tokens.
+impl std::fmt::Debug for OpenAiOauthTokenResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenAiOauthTokenResponse")
+            .finish_non_exhaustive()
+    }
 }
 
 pub async fn chat_completions(

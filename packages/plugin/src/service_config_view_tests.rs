@@ -243,3 +243,17 @@ async fn invocation_credential_delivery_never_receives_configuration_secrets() {
     runtime.deactivate_all().await.unwrap();
     drop(runtime);
 }
+
+#[test]
+fn debug_output_leaves_the_configuration_out() {
+    let config = serde_json::json!({ "address": "https://user:marker-value@host.test" });
+    let resolved = ResolvedPluginConfig::new(config.clone(), config.clone());
+    let context = bcode_plugin_sdk::PluginConfigContext {
+        config: config.clone(),
+        redacted_config: config,
+        ..bcode_plugin_sdk::PluginConfigContext::default()
+    };
+    for printed in [format!("{resolved:?}"), format!("{context:#?}")] {
+        assert!(!printed.contains("marker-value"), "{printed}");
+    }
+}
