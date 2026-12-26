@@ -59,7 +59,7 @@ pub struct Access {
 pub enum RenewError {
     /// The upstream could not be reached or did not answer usefully. Retried after a delay.
     Unavailable,
-    /// The upstream refused the login itself. Only signing in again can help.
+    /// The login or key is missing, invalid or refused. The owner must sign in again or correct it.
     SignInRequired,
 }
 
@@ -71,7 +71,7 @@ pub enum AccessError {
         /// Suggested delay before the next attempt.
         retry_after_seconds: u64,
     },
-    /// The owner must sign in to the upstream again.
+    /// The owner must sign in to the upstream again, or correct the key or its configuration.
     SignInRequired,
     /// The upstream refused a newly issued token, so the refusal is not about expiry.
     Refused,
@@ -80,7 +80,7 @@ pub enum AccessError {
 /// A renewal in progress.
 pub type Renewal = Pin<Box<dyn Future<Output = Result<AccessToken, RenewError>> + Send>>;
 
-/// Exchanges the login's refresh token for new access.
+/// Gets new access for a login, such as by exchanging its refresh token or reading a stored key.
 ///
 /// An implementation must store a rotated refresh token durably before it returns the new access
 /// token, and must bound its own network calls: [`SharedAccess`] never cancels a renewal, because
@@ -157,7 +157,7 @@ impl SharedAccess {
     /// # Errors
     /// * [`AccessError::Unavailable`] when no usable token remains (expired, about to expire or
     ///   refused) and no renewal has produced one within the time a client waits
-    /// * [`AccessError::SignInRequired`] when the upstream refused the login
+    /// * [`AccessError::SignInRequired`] when no usable token remains and renewing needs the owner
     ///
     /// # Panics
     /// When it has to start or wait for a renewal outside a Tokio runtime with time enabled.

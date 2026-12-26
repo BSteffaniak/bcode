@@ -300,7 +300,7 @@ impl Relay {
         self.machines.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The machine making a request, when it may use `credential`.
+    /// The machine or owner making a request, when it may use `credential`.
     fn machine(&self, headers: &HeaderMap, credential: &str) -> Result<String, Denied> {
         let token = machine_token(headers).ok_or(Denied::Unauthenticated)?;
         let now = (self.clock)();
