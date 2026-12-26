@@ -182,8 +182,7 @@ impl bcode_command::contract::v1::Commands for RecapPlugin {
         let names = commands()
             .into_iter()
             .find(|command| command.id == request.command_id)
-            .map(|command| command.arguments)
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |command| command.arguments)
             .into_iter()
             .map(|argument| argument.name)
             .collect::<Vec<_>>();

@@ -1801,8 +1801,9 @@ mod tests {
                 .insert("account".into(), bcode_config::AuthProfileConfig::default());
             change(&mut config);
             let host = ModelHostOperations::new(config, host.admission.clone());
-            let ToolInvocationServiceResolution::Responded { payload } = host.recovery_identity()
-            else {
+            let resolution = host.recovery_identity();
+            drop(host);
+            let ToolInvocationServiceResolution::Responded { payload } = resolution else {
                 panic!("expected an identity");
             };
             serde_json::from_value::<wire::RecoveryIdentity>(payload)

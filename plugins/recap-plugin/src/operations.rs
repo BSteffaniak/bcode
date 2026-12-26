@@ -270,8 +270,7 @@ pub async fn run(
             .and_then(|document| {
                 bcode_recap::generation::Journal::unfinished_refinement(&store_root, &document)
             })
-            .map(|id| format!("; resume with id {id}"))
-            .unwrap_or_default();
+            .map_or_else(String::new, |id| format!("; resume with id {id}"));
         format!(
             "{error}{resume}; diagnostic {}; phase {:?}; model executor invoked={}; revision committed={}",
             report.operation_id,
@@ -392,14 +391,14 @@ pub fn command_arguments(
     };
     let mut rest = text.trim_start();
     while !rest.is_empty() {
-        let named = rest.split_once('=').and_then(|(name, value)| {
+        let pair = rest.split_once('=').and_then(|(name, value)| {
             names
                 .iter()
                 .find(|known| *known == name)
                 .map(|name| (name, value))
         });
-        let (name, value) = match named {
-            Some(named) => named,
+        let (name, value) = match pair {
+            Some(pair) => pair,
             None => (
                 names
                     .iter()
@@ -566,8 +565,8 @@ mod tests {
         for wrong in ["a b c d", "a id=b", "a b 'open"] {
             assert!(parse(wrong).is_err(), "{wrong}");
         }
-        let named = std::collections::BTreeMap::from([("id".to_owned(), "two words".to_owned())]);
-        assert_eq!(super::command_arguments(named.clone(), &names), Ok(named));
+        let given = std::collections::BTreeMap::from([("id".to_owned(), "two words".to_owned())]);
+        assert_eq!(super::command_arguments(given.clone(), &names), Ok(given));
     }
 
     #[test]

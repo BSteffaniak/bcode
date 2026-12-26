@@ -562,18 +562,7 @@ async fn run(arguments: Cli, cancel: &Cancellation) -> Result<(), CliError> {
                 &mut progress,
             )
             .await
-            .inspect_err(|_| {
-                if let Ok(document) = store.load(&id)
-                    && let Some(id) = bcode_recap::generation::Journal::unfinished_refinement(
-                        store.generation_root(),
-                        &document,
-                    )
-                {
-                    eprintln!(
-                        "Unfinished refinement {id} is saved · resume with: recap resume {id}"
-                    );
-                }
-            })?;
+            .inspect_err(|_| report_unfinished_refinement(&store, &id))?;
             finish_generation(&store, outcome, &output)
         }
         Some(Command::Doctor(value)) => {
@@ -602,6 +591,18 @@ async fn run(arguments: Cli, cancel: &Cancellation) -> Result<(), CliError> {
         None => Err(CliError::Action(
             "interactive routing was not initialized".into(),
         )),
+    }
+}
+
+/// Name the interrupted refinement of a document, so that it can be resumed.
+fn report_unfinished_refinement(store: &DocumentStore, id: &str) {
+    if let Ok(document) = store.load(id)
+        && let Some(id) = bcode_recap::generation::Journal::unfinished_refinement(
+            store.generation_root(),
+            &document,
+        )
+    {
+        eprintln!("Unfinished refinement {id} is saved · resume with: recap resume {id}");
     }
 }
 
