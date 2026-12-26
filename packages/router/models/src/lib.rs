@@ -307,8 +307,9 @@ pub struct ExcludedCandidate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingRule {
     pub name: String,
-    /// The rule requires the lowercased prompt to contain at least one of these
-    /// substrings, unless the list is empty. The substrings are not lowercased.
+    /// The rule requires the lowercased latest user message (all messages if it
+    /// has no text) to contain at least one of these substrings, unless the list
+    /// is empty. The substrings are not lowercased.
     pub when_contains: Vec<String>,
     /// When set, the rule only matches prompts with this intent.
     pub intent: Option<PromptIntent>,
@@ -448,7 +449,9 @@ pub use brouter_provider_models::ProviderId;
 pub struct JudgeConfig {
     /// Judge model tried first; other configured models serve as fallbacks.
     pub model: ModelId,
-    /// Provider whose models are tried first as fallbacks.
+    /// Provider whose models are tried first as fallbacks. It also serves
+    /// [`Self::model`] if that is not a configured model; `None` then means
+    /// `local`.
     pub provider: Option<ProviderId>,
     /// Replaces the built-in judge system prompt.
     pub system_prompt: Option<String>,
