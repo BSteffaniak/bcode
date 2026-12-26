@@ -481,7 +481,8 @@ impl Visitor for Sanitizer {
 /// Removes `<base>` and refresh `<meta>`, drops URL attributes with disallowed schemes
 /// (`javascript:`, `file:`, `data:` navigation, ...), and normalizes page-relative URLs
 /// (other than in `srcset`) so they resolve against the page origin. Scripts and event
-/// handlers are kept: whether they run is the script policy's decision.
+/// handlers are kept: whether they run is the script policy's decision. `srcset` is split at
+/// every comma, which breaks a `data:` URL in it.
 #[must_use]
 pub fn sanitize(html: &str) -> (String, SanitizeReport) {
     let mut sanitizer = Sanitizer {

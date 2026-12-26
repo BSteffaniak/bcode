@@ -130,11 +130,13 @@ fn hosts(policy: &PagePolicy) -> String {
 ///   `<base>` and form submission.
 /// * Images, media, fonts and styles load from the page origin and `data:` URLs, plus the
 ///   policy's allowed hosts (every `http` and `https` host when it allows the network but
-///   lists none). Images may also be `blob:` URLs.
+///   lists none). Images may also be `blob:` URLs. A listed host with characters other than
+///   ASCII letters, digits, `.`, `-`, `*` and `:` is ignored.
 /// * Scripts run only when `policy.js` is on. `host_script_hashes` (`sha256-...`) admit the
 ///   host's own scripts (live update) even when page scripts are off. Scripts and styles may
-///   also come from `data:` URLs (how a self-contained export carries the page's assets);
-///   inline scripts and styles are already admitted. With `policy.js` on, scripts also load
+///   also come from `data:` URLs (how a self-contained export carries the page's assets).
+///   Inline styles are admitted, and with `policy.js` on inline scripts, but browsers block
+///   those when `host_script_hashes` is not empty. With `policy.js` on, scripts also load
 ///   from the page origin and the allowed hosts.
 /// * Connections are admitted only when a script may run: to the page origin, and with
 ///   `policy.js` on also to the allowed hosts.
@@ -176,7 +178,8 @@ pub fn script_hash(body: &str) -> String {
 /// matching `policy`: one self-contained `.html` document.
 ///
 /// Assets are inlined by [`html::inline_assets`], which leaves `srcset` as written and
-/// currently drops what an existing `<head>` held.
+/// currently drops what an existing `<head>` held. `bc-*` elements are not expanded
+/// ([`html::link_bridge`] does that).
 #[must_use]
 pub fn export_html(
     html: &str,
@@ -246,7 +249,7 @@ pub fn page_ref(
 
 /// A [`PageRef`] of sanitized `html` with `assets` inlined and `libraries` referenced by path
 /// (renderers load them by digest). The inline bound applies to the HTML with its inlined
-/// assets only.
+/// assets only. [`PageRef::library_artifact`] is left `None` for the caller to set.
 #[must_use]
 pub fn page_ref_with_libraries(
     page_id: PageId,

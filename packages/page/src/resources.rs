@@ -918,6 +918,9 @@ pub fn asset_path(url: &Url) -> String {
 /// or does not match its `integrity` is reported in [`Localized::issues`] and stays as it was.
 /// What fetched stylesheets reference is inlined into them when it is on the stylesheet's
 /// origin and `rules` do not deny it.
+///
+/// `approved` is matched against [`ResourceRef::url`] as [`discover`] returns it, and `rules`
+/// do not filter it.
 #[must_use]
 pub fn localize(
     html: &str,

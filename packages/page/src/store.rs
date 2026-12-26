@@ -48,7 +48,8 @@ pub enum PageStoreError {
     /// A stored record could not be decoded.
     #[error("page record is corrupt: {0}")]
     Corrupt(String),
-    /// The page does not exist.
+    /// The page does not exist. [`PageStore`] does not return this: its reads answer a missing
+    /// page with `None` or an empty list.
     #[error("page {0} does not exist")]
     NotFound(String),
     /// A resource bound was exceeded.
@@ -387,6 +388,9 @@ impl PageStore {
 
     /// Append a new version: sanitize the HTML, store assets, write the record.
     ///
+    /// A record that exceeds twice [`MAX_PAGE_HTML_BYTES`] once sanitized and encoded as JSON
+    /// is still written, but [`Self::get`] rejects it.
+    ///
     /// # Errors
     ///
     /// Returns an error when the HTML, an asset or the number of new assets exceeds its bound,
@@ -486,7 +490,8 @@ impl PageStore {
     /// The renderable [`PageRef`] of a stored version.
     ///
     /// Library assets ([`crate::is_library_asset`]) are referenced by digest, not inlined;
-    /// every other asset is inlined.
+    /// every other asset is inlined. [`PageRef::library_artifact`] is left `None` for the
+    /// caller to set.
     ///
     /// # Errors
     ///
@@ -564,7 +569,8 @@ impl PageStore {
     }
 
     /// The renderable [`PageRef`] of a stored version with every asset inlined (libraries
-    /// too): the form a page carries when no artifact serves its libraries (fence pages).
+    /// too, which then count toward [`crate::MAX_INLINE_RENDER_BYTES`]): the form for when no
+    /// artifact serves its libraries.
     ///
     /// # Errors
     ///
@@ -606,7 +612,8 @@ impl PageStore {
         format!("pages/assets/{}", digest.0)
     }
 
-    /// A self-contained `.html` export of a stored version.
+    /// A self-contained `.html` export of a stored version, made by [`crate::export_html`]
+    /// (which leaves `bc-*` elements unexpanded).
     ///
     /// # Errors
     ///

@@ -1,8 +1,9 @@
 //! Ready-made visual components for agent HTML: declarative `bc-*` elements the host expands
 //! into plain HTML that the [base stylesheet](crate::style) draws.
 //!
-//! They render the same in the terminal, a browser view and an export, need no script, and
-//! degrade to readable text where styles are missing.
+//! They need no script and degrade to readable text where styles are missing. The HTML of a
+//! [`PageRef`](crate::models::PageRef) has them expanded; [`crate::export_html`] neither
+//! expands them nor adds the stylesheet.
 //!
 //! * `<bc-flow>`: boxes and arrows. Children `<bc-node title="Parser" edge="parses">detail
 //!   </bc-node>`, in order; `edge` labels the arrow into a node; `direction="down"` stacks

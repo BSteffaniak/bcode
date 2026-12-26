@@ -431,7 +431,8 @@ pub fn stylesheet(palette: &PagePalette) -> String {
 /// The stylesheet of a page read in a browser in either color scheme.
 ///
 /// `light` applies by default and `dark` under `prefers-color-scheme: dark`, each with its own
-/// text and background; of diagrams drawn in both ([`schemed_diagram`]) the reader's shows.
+/// text and background (neutral ones where the palette names none); of diagrams drawn in both
+/// ([`schemed_diagram`]) the reader's shows.
 #[must_use]
 pub fn browser_stylesheet(light: &PagePalette, dark: &PagePalette) -> String {
     let mut out = String::with_capacity(8 * 1024);

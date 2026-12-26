@@ -16,7 +16,8 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 pub struct PageFence {
     /// Byte range of the whole fenced block (opening fence through closing fence line).
     pub range: Range<usize>,
-    /// Page identity: the fence's `id=`, or a content-derived inline identity.
+    /// Page identity: the fence's `id=` when it is a valid page id, else a content-derived
+    /// inline identity.
     pub page_id: PageId,
     /// Whether the identity came from the fence (`id=`).
     pub explicit_id: bool,
