@@ -45978,6 +45978,42 @@ library = "test"
         let _ = std::fs::remove_file(path);
     }
 
+    #[tokio::test]
+    async fn deleting_a_session_removes_its_stored_provider_state() {
+        let directory = tempfile::tempdir().expect("state directory");
+        let path = directory.path().join("provider-state.json");
+        let mut state = test_server_state(SessionManager::default());
+        state.provider_state = Mutex::new(ProviderStateStore::load(path.clone()));
+        let deleted = session_operations::create(&state, None, test_working_directory())
+            .await
+            .expect("create session");
+        let kept = session_operations::create(&state, None, test_working_directory())
+            .await
+            .expect("create session");
+        {
+            let mut store = state.provider_state.lock().await;
+            for (key, session) in [("deleted", deleted.id), ("kept", kept.id)] {
+                store.records.insert(
+                    key.to_string(),
+                    ProviderStateRecord {
+                        session_id: Some(session),
+                        provider_state: Some(serde_json::json!({"thinking": key})),
+                        ..ProviderStateRecord::default()
+                    },
+                );
+            }
+            store.save();
+        }
+
+        session_operations::delete(&state, deleted.id)
+            .await
+            .expect("delete session");
+
+        let stored = ProviderStateStore::load(path);
+        assert_eq!(stored.records.keys().collect::<Vec<_>>(), ["kept"]);
+        drop(state);
+    }
+
     #[test]
     fn provider_state_invalidation_removes_only_target_session_records() {
         let first_session = SessionId::new();

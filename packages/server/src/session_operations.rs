@@ -2325,6 +2325,8 @@ pub async fn delete(
         return Err(DeleteSessionError::Busy(session_id));
     }
     let session = state.sessions.delete_session(session_id).await?;
+    // Provider state may hold readable reasoning of the session outside its transcript.
+    state.invalidate_session_continuations(session_id).await;
     let generation = super::session_search::generation_fingerprint(&session);
     super::session_search::remove_session_from_providers(state, session_id, Some(generation)).await;
     state
