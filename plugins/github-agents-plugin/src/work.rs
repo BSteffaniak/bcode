@@ -22,6 +22,9 @@ pub struct Report {
     pub state: State,
     /// What the agent says, or why it did not get done.
     pub note: String,
+    /// Problems the agent noticed that were not for it to change.
+    #[serde(default)]
+    pub elsewhere: Vec<String>,
     /// What the use would cost as an API.
     pub cost: f64,
     /// The changes.
@@ -85,6 +88,7 @@ impl Work<'_> {
                             if has_secret(&report.note) {
                                 "(withheld: it has a credential)".clone_into(&mut report.note);
                             }
+                            report.elsewhere.retain(|problem| !has_secret(problem));
                             if report.state == State::Left {
                                 lock(&stopped).get_or_insert_with(|| report.note.clone());
                             }
@@ -160,7 +164,11 @@ impl Work<'_> {
                             State::Changed
                         },
                         part,
-                        note: message,
+                        note: within(&message, "summary")
+                            .unwrap_or(&message)
+                            .trim()
+                            .to_owned(),
+                        elsewhere: elsewhere(&message),
                         cost: spent,
                         patch,
                         unfinished,
@@ -201,9 +209,15 @@ impl Work<'_> {
             );
         }
         prompt.push_str(
-            "\nWork alone: nobody can answer questions, and commands cannot be run. End with one to \
-             three short sentences on what you changed and why, for the pull request, or with \
-             `No changes needed.`\n",
+            "\nWork alone: nobody can answer questions, and commands cannot be run.\n\n\
+             You may come across problems that are not for you to change, such as a defect in the \
+             code or an outdated document. Report them at the end. Do not work them into what you \
+             write, unless its readers need the warning.\n\n\
+             End with exactly this, which goes into the pull request:\n\n\
+             <summary>\nOne to three short sentences on what you changed and why, or `No changes \
+             needed.` Say nothing about yourself, how you worked or what you could not run.\n\
+             </summary>\n<elsewhere>\n* Each problem you noticed elsewhere, on one line that names \
+             the file. Leave this empty without any.\n</elsewhere>\n",
         );
         prompt
     }
@@ -285,6 +299,22 @@ impl Work<'_> {
     }
 }
 
+/// What an agent wrote between these tags.
+fn within<'text>(message: &'text str, tag: &str) -> Option<&'text str> {
+    let (_, rest) = message.rsplit_once(&format!("<{tag}>"))?;
+    rest.split_once(&format!("</{tag}>")).map(|(text, _)| text)
+}
+
+fn elsewhere(message: &str) -> Vec<String> {
+    within(message, "elsewhere")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(['*', '-']))
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
 fn has_secret(text: &str) -> bool {
     SIGN_INS
         .iter()
@@ -301,6 +331,7 @@ const fn ended(part: Part, state: State, note: String) -> Report {
         part,
         state,
         note,
+        elsewhere: Vec::new(),
         cost: 0.0,
         patch: String::new(),
         unfinished: false,

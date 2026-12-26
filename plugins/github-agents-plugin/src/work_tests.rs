@@ -22,7 +22,7 @@ fn fake() -> Fake {
 request=$(cat)
 say() { printf '{"is_error":%s,"result":"%s","total_cost_usd":0.25}' "$1" "$2"; }
 case $request in
-*"work on good"*) echo '/// A.' >good/src/new; cat good/src/lib.rs >>good/src/new; mv good/src/new good/src/lib.rs; say false "Said @what it does." ;;
+*"work on good"*) echo '/// A.' >good/src/new; cat good/src/lib.rs >>good/src/new; mv good/src/new good/src/lib.rs; say false "Now I sum up.<summary>Said @what it does.</summary><elsewhere>\\n* \`b.md\` is @old.\\n</elsewhere>" ;;
 *"work on code"*) echo 'fn b() {}' >>code/src/lib.rs; say false "Did more." ;;
 *"work on stray"*) echo x >stray/other; echo x >>good/src/lib.rs; say false "Strayed." ;;
 *"work on same"*) say false "No changes needed." ;;
@@ -108,7 +108,7 @@ fn only_what_the_job_allows_gets_into_the_commits() {
     let root = fake.root.path();
     let own = git(root, &["status", "--porcelain"]).expect("status");
     assert_eq!(own, "", "the agents work elsewhere");
-    let commits = finish::commit(root, "docs", &job(), &mut reports, false).expect("commits");
+    let (commits, _) = finish::commit(root, "docs", &job(), &mut reports, false).expect("commits");
     assert_eq!(commits, 1);
     let message = git(root, &["log", "-1", "--format=%B"]).expect("message");
     assert!(message.starts_with("docs(good): x\n"), "{message}");
@@ -122,6 +122,9 @@ fn only_what_the_job_allows_gets_into_the_commits() {
         "{text}"
     );
     assert!(!text.contains("@what"), "nobody is notified: {text}");
+    assert!(!text.contains("sum up"), "{text}");
+    let (_, noticed) = text.split_once("### Noticed elsewhere").expect("section");
+    assert!(noticed.contains("* `b.md` is @\u{200b}old.\n"), "{text}");
 }
 
 #[test]

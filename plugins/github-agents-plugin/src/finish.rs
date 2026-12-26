@@ -5,7 +5,7 @@ use crate::{
     plan::{BASE, JOB, LEFT},
     work::{Report, State},
 };
-use std::{fmt::Write as _, path::Path};
+use std::{collections::BTreeSet, fmt::Write as _, path::Path};
 
 /// The reports below this directory, by part.
 pub fn reports(directory: &Path) -> Result<Vec<Report>, String> {
@@ -41,6 +41,7 @@ pub fn add_missing(reports: &mut Vec<Report>, planned: &[Vec<Part>]) {
                 part: part.clone(),
                 state: State::Left,
                 note: "Its runner ended early.".to_owned(),
+                elsewhere: Vec::new(),
                 cost: 0.0,
                 patch: String::new(),
                 unfinished: false,
@@ -49,15 +50,17 @@ pub fn add_missing(reports: &mut Vec<Report>, planned: &[Vec<Part>]) {
     }
 }
 
-/// Commits each part's changes. A part whose changes do not apply becomes a failed one. The
-/// commits tell the next run what this one covered, unless a user `picked` its parts.
+/// Commits each part's changes and returns their number. A part whose changes do not apply becomes
+/// a failed one. The commits tell the next run what this one covered, unless a user `picked` its
+/// parts. The pull request needs the same words, which are returned too, because it may be all
+/// that is left of the commits once it is merged.
 pub fn commit(
     root: &Path,
     name: &str,
     job: &Job,
     reports: &mut [Report],
     picked: bool,
-) -> Result<usize, String> {
+) -> Result<(usize, String), String> {
     let base = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
     let changed: Vec<_> = (0..reports.len())
         .filter(|index| reports[*index].state == State::Changed)
@@ -69,10 +72,10 @@ pub fn commit(
             let _ = writeln!(text, "{LEFT} {}", report.part.name);
             text
         });
-    let covered = if picked {
-        String::new()
+    let record = if picked {
+        format!("{JOB} {name}\n")
     } else {
-        format!("{BASE} {base}\n{left}")
+        format!("{JOB} {name}\n{BASE} {base}\n{left}")
     };
     let mut commits = 0;
     for index in changed {
@@ -84,7 +87,7 @@ pub fn commit(
             continue;
         }
         let message = format!(
-            "{}\n\n{}\n\n{JOB} {name}\n{covered}",
+            "{}\n\n{}\n\n{record}",
             report.part.fill(&job.commit),
             plain(&report.note),
         );
@@ -104,7 +107,7 @@ pub fn commit(
         )?;
         commits += 1;
     }
-    Ok(commits)
+    Ok((commits, record))
 }
 
 /// What a run did, for its summary and the pull request.
@@ -146,6 +149,21 @@ pub fn describe(reports: &[Report], verified: Option<bool>) -> String {
                 break;
             }
             let _ = writeln!(text, "* `{}`: {}", report.part.name, plain(&report.note));
+        }
+    }
+    let noticed: BTreeSet<_> = reports
+        .iter()
+        .flat_map(|report| &report.elsewhere)
+        .map(|problem| plain(problem))
+        .collect();
+    if !noticed.is_empty() {
+        text.push_str("\n### Noticed elsewhere\n\nNobody has changed or confirmed these.\n\n");
+        for problem in noticed {
+            if text.len() > 58_000 {
+                text.push_str("* and more\n");
+                break;
+            }
+            let _ = writeln!(text, "* {problem}");
         }
     }
     let cost: f64 = reports.iter().map(|report| report.cost).sum();

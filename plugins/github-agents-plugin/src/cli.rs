@@ -194,7 +194,7 @@ fn execute(command: Operation) -> Result<(), String> {
         Operation::Verify { job: name, reports } => {
             let job = Job::load(&root, &name)?;
             let mut reports = finish::reports(&reports)?;
-            let commits = finish::commit(&root, &name, &job, &mut reports, false)?;
+            let (commits, _) = finish::commit(&root, &name, &job, &mut reports, false)?;
             let Some(command) = job.verify.as_ref().filter(|_| commits > 0) else {
                 return Ok(());
             };
@@ -284,7 +284,7 @@ fn finish_run(
             serde_json::from_str(planned).map_err(|error| format!("--planned: {error}"))?;
         finish::add_missing(&mut reports, &planned);
     }
-    let commits = finish::commit(root, name, &job, &mut reports, run.picked)?;
+    let (commits, record) = finish::commit(root, name, &job, &mut reports, run.picked)?;
     let verified = match run.verified {
         Some("passed") => Some(true),
         Some("failed") => Some(false),
@@ -293,7 +293,14 @@ fn finish_run(
     let mut text = finish::describe(&reports, verified);
     if commits > 0 {
         let base = finish::default_branch(root, repository)?;
-        let address = finish::publish(root, repository, &base, branch, &job.title, &text)?;
+        let address = finish::publish(
+            root,
+            repository,
+            &base,
+            branch,
+            &job.title,
+            &format!("{text}\n{record}"),
+        )?;
         println!("{address}");
         text = format!("[{}]({address})\n\n{text}", job.title);
     }
