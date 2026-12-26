@@ -198,7 +198,7 @@ mod shared_definition_tests {
     }
 }
 
-/// Component capabilities retained by the same shared plugin instance.
+/// CLI and TUI registrations of the plugin's frontend component.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
