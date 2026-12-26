@@ -91,10 +91,20 @@ pub enum CallbackRequest {
 /// rejects the callback with an error and is accepted for every request kind.
 #[derive(Clone, Debug)]
 pub enum CallbackResponse {
-    Allow { updated_input: Value },
-    Deny { message: String, interrupt: bool },
-    Hook { output: Value },
-    Mcp { response: Value },
+    Allow {
+        updated_input: Value,
+    },
+    Deny {
+        message: String,
+        interrupt: bool,
+    },
+    Hook {
+        output: Value,
+    },
+    /// The whole JSON-RPC response, with the `id` of the message it answers.
+    Mcp {
+        response: Value,
+    },
     Error,
 }
 impl CallbackResponse {

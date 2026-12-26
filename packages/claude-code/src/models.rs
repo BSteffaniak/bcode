@@ -182,7 +182,8 @@ impl ClaudeClient {
     /// admissible (no active turn, unanswered callback or queued send), and only for a key
     /// in the init-advertised `models` snapshot. The acknowledgment is the correlated native
     /// control response; it is not proof that a later turn used the model. A rejected or
-    /// ambiguous switch is reported, never retried, and does not terminate the session.
+    /// unanswered switch is reported, never retried, and does not terminate the session; a
+    /// failed or timed-out write does.
     /// # Errors
     /// `InvalidConfiguration` when not control-ready, while a turn is active or for an
     /// unadvertised key; native rejection or a mismatched effective model as `Protocol`;
