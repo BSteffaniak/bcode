@@ -90,6 +90,9 @@ fn record_select_timing(
 }
 
 /// A database decorator that records stable operation metadata without SQL or values.
+///
+/// Transactions and savepoints opened through it are observed too, except for a transaction's
+/// cascade-target and dependent lookups, which are forwarded without being recorded.
 #[derive(Debug)]
 pub struct ObservedDatabase {
     inner: Arc<Box<dyn Database>>,
@@ -130,6 +133,10 @@ struct ObservedSavepoint {
 
 impl ObservedDatabase {
     /// Wrap a database with centralized observability.
+    ///
+    /// Measurements go to `metrics`; nothing is recorded while it is disabled. `role` and `backend`
+    /// label the operation metrics, but not the `database.physical.*` duration histograms. Use
+    /// fixed, low-cardinality names for both, never user data.
     #[must_use]
     pub fn new(
         inner: Box<dyn Database>,
