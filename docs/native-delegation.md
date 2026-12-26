@@ -440,8 +440,8 @@ host's projection of a tool result into model context, so no child is cut from t
 child keeps its `session_id`, `title`, `status`, `failure` and pending prompts (compacted when
 several children are listed: shorter titles and failures, at most three pending entries with
 shorter previews and a `pending_omitted` count). When even that would not fit, every child is
-reduced step by step, down to its `session_id`, `status` and number of pending prompts, but none is
-left out. Latest results share the remaining budget,
+reduced step by step, down to its `session_id`, `status` and first pending prompt's `request_id` and
+`kind`, which `harness.respond` needs, but none is left out. Latest results share the remaining budget,
 shorter ones first; a shortened result keeps its beginning and end and sets
 `latest_result_truncated`, and `harness.result` returns the longer text.
 

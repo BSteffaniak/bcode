@@ -855,13 +855,14 @@ enum Detail {
     Brief,
     /// Status, short title, and the failure or what the first pending prompt asks.
     Minimal,
-    /// As [`Self::Minimal`], but `harness.result` has the ID that answering the prompt needs.
-    Unidentified,
-    /// Identity, status and the number of pending prompts.
+    /// Identity, status and, of the first pending prompt, only what answering it needs.
     Status,
 }
 
 /// One child's entry without its result.
+///
+/// At every level a waiting child keeps the ID and kind of its first pending prompt, which
+/// `harness.respond` needs.
 fn child_entry(child: &NativeChildSummary, allowance: usize, detail: Detail) -> Value {
     let mut child = child.clone();
     let title_cap = WAIT_TITLE_BYTES.min(allowance / 6).max(24);
@@ -876,8 +877,7 @@ fn child_entry(child: &NativeChildSummary, allowance: usize, detail: Detail) -> 
         .into_iter()
         .take(match detail {
             Detail::Shared => WAIT_PENDING,
-            Detail::Brief | Detail::Minimal | Detail::Unidentified => 1,
-            Detail::Status => 0,
+            Detail::Brief | Detail::Minimal | Detail::Status => 1,
         })
         .map(|pending| compact_pending(pending, pending_cap))
         .collect();
@@ -899,16 +899,15 @@ fn child_entry(child: &NativeChildSummary, allowance: usize, detail: Detail) -> 
     if detail == Detail::Status {
         child.title = None;
         child.failure = None;
+        for pending in &mut child.pending {
+            pending.tool_name = None;
+            pending.prompt = None;
+            pending.arguments_preview = None;
+            pending.request_schema = None;
+        }
     }
     let shown = child.pending.len();
     let mut entry = serde_json::to_value(&child).unwrap_or(Value::Null);
-    if detail == Detail::Unidentified
-        && let Some(pending) = entry.get_mut("pending").and_then(Value::as_array_mut)
-    {
-        for pending in pending.iter_mut().filter_map(Value::as_object_mut) {
-            pending.remove("request_id");
-        }
-    }
     if pending > shown {
         entry["pending_omitted"] = json!(pending - shown);
     }
@@ -935,7 +934,6 @@ fn fit_children(mut children: Vec<NativeChildSummary>, budget: usize) -> Vec<Val
             Detail::Shared,
             Detail::Brief,
             Detail::Minimal,
-            Detail::Unidentified,
             Detail::Status,
         ] {
             entries = children
@@ -1480,37 +1478,74 @@ mod tests {
     }
 
     #[test]
-    fn a_list_too_long_for_request_ids_still_says_what_is_asked() {
-        let children = (0..4)
+    fn listed_questions_are_answered_with_only_what_the_list_showed() {
+        let form = json!({"questions": [{
+            "question": format!("Which port? {}", "说明 ".repeat(200)),
+            "options": [{"label": "8080", "value": "a"}],
+        }]});
+        let children = (0..bcode_session_models::delegation::MAX_DELEGATION_BATCH)
             .map(|index| {
                 let mut child = long_summary(index);
-                child.latest_result = None;
+                child.status = NativeChildStatus::NeedsAttention;
+                child.working_directory = Some(format!("/work/{}", "d".repeat(300)).into());
                 child.pending = vec![NativePendingInteraction {
                     request_id: uuid::Uuid::new_v4().to_string(),
-                    kind: bcode_session_models::delegation::NativePendingKind::Permission,
-                    tool_name: None,
-                    prompt: None,
-                    arguments_preview: Some("make".into()),
+                    kind: bcode_session_models::delegation::NativePendingKind::Question,
+                    tool_name: Some("bcode.question".into()),
+                    prompt: form["questions"][0]["question"].as_str().map(str::to_owned),
+                    arguments_preview: None,
                     policy_reason: None,
                     resources: Vec::new(),
-                    request_schema: None,
-                    request_json: None,
+                    request_schema: Some(QUESTION_SCHEMA.into()),
+                    request_json: Some(form.to_string()),
                 }];
                 child
             })
             .collect::<Vec<_>>();
-        // The caps on texts have their smallest value in lists this short.
-        let size = |detail| {
-            let entries = children.iter().map(|child| child_entry(child, 0, detail));
-            Value::Array(entries.collect()).to_string().len()
+        let known = children.clone();
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(move |_| Ok(json!({"children": known, "timed_out": false}))),
         };
-        let with_ids = size(Detail::Minimal);
-        assert!(size(Detail::Unidentified) < with_ids);
-        for (budget, identified) in [(with_ids, true), (with_ids - 1, false)] {
-            for entry in fit_children(children.clone(), budget) {
-                assert_eq!(entry["pending"][0]["arguments_preview"], "make");
-                assert_eq!(entry["pending"][0]["request_id"].is_string(), identified);
-            }
+        let ids = children
+            .iter()
+            .map(|child| child.session_id.to_string())
+            .collect();
+        let listed = wait(
+            &recorder,
+            &WaitInput {
+                session_ids: ids,
+                until: NativeWaitUntil::Any,
+                timeout_seconds: Some(1),
+            },
+        );
+        assert!(listed.output.to_string().len() <= WAIT_OUTPUT_BUDGET_BYTES);
+        let entries = listed.output["children"].as_array().unwrap();
+        assert_eq!(entries.len(), children.len());
+        // However little room a longer list leaves, each entry can still be answered.
+        let crowded = fit_children(children.clone(), 0);
+        for (index, entry) in entries.iter().chain(&crowded).enumerate() {
+            let child = children[index % children.len()].clone();
+            let pending = &entry["pending"][0];
+            assert_eq!(pending["kind"], "question");
+            let recorder = Recorder {
+                calls: RefCell::default(),
+                reply: Box::new(move |_| Ok(json!({"children": [child]}))),
+            };
+            let answer = json!({
+                "session_id": entry["session_id"],
+                "request_id": pending["request_id"],
+                "answer": "9090",
+            });
+            respond(&recorder, &serde_json::from_value(answer).unwrap()).unwrap();
+            let calls = recorder.calls.borrow();
+            let request = &calls.last().unwrap().1["request"];
+            assert_eq!(request["session_id"], entry["session_id"]);
+            assert_eq!(request["request_id"], pending["request_id"]);
+            assert_eq!(
+                serde_json::from_str::<Value>(request["response_json"].as_str().unwrap()).unwrap(),
+                json!({"status": "answered", "questions": [{"question_index": 0, "custom": "9090"}]})
+            );
         }
     }
 
