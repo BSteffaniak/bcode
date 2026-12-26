@@ -116,6 +116,9 @@ pub struct ChatMessage {
     /// `assistant` and `tool`, and reject other roles. They send `system` and
     /// `developer` messages as instructions ahead of the conversation.
     pub role: String,
+    /// A message without it, as an assistant turn that only calls tools, is read like one with
+    /// `null`.
+    #[serde(default)]
     pub content: MessageContent,
     /// Not forwarded by the Anthropic and Codex adapters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,7 +137,7 @@ pub struct ChatMessage {
 }
 
 /// OpenAI-compatible chat message content.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum MessageContent {
     Text(String),
@@ -144,7 +147,8 @@ pub enum MessageContent {
     /// other parts. The Anthropic one also takes that API's own `image` and
     /// `document` blocks and `cache_control` markers.
     Parts(Vec<Value>),
-    /// Explicit `null`, as on assistant turns that only call tools.
+    /// `null` or left out, as on assistant turns that only call tools.
+    #[default]
     Null,
 }
 
@@ -382,6 +386,24 @@ mod tests {
         );
         let serialized = serde_json::to_value(request).expect("request should serialize");
         assert_eq!(serialized["parallel_tool_calls"], json!(false));
+    }
+
+    #[test]
+    fn a_message_may_leave_out_its_content() {
+        let call = json!({"id": "c", "type": "function", "function": {"name": "f"}});
+        let mut message = json!({"role": "assistant", "tool_calls": [call]});
+        let left_out: ChatMessage =
+            serde_json::from_value(message.clone()).expect("message should deserialize");
+        message["content"] = json!(null);
+        let null: ChatMessage =
+            serde_json::from_value(message.clone()).expect("message should deserialize");
+
+        assert_eq!(left_out.content, MessageContent::Null);
+        assert_eq!(left_out, null);
+        assert_eq!(
+            serde_json::to_value(left_out).expect("message should serialize"),
+            message
+        );
     }
 
     #[test]
