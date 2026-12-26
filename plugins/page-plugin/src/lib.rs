@@ -4,17 +4,20 @@
 
 //! Agent-authored HTML pages.
 //!
-//! * Tools `page_create`, `page_update` (full replacement or a patch by element id) and
-//!   `page_open` (inline, panel, browser or file) write versioned pages to the session's page
-//!   store and return a [`bcode_page_models::PAGE_ARTIFACT_SCHEMA`] artifact whose metadata is
-//!   the renderable [`PageRef`]. Model-visible output is a short, bounded confirmation with
-//!   the page's fallback text.
+//! * Tools `page_create` and `page_update` (full replacement or a patch by element id) write
+//!   versioned pages to the session's page store; `page_open` (inline, panel, browser or file)
+//!   shows a stored version. Each returns a [`bcode_page_models::PAGE_ARTIFACT_SCHEMA`]
+//!   artifact whose metadata is the renderable [`PageRef`]. Model-visible output is a short,
+//!   bounded confirmation with the page's fallback text.
 //! * External resources the HTML references by absolute URL (scripts, stylesheets, images,
-//!   media) are fetched when a page is written, after the `[page] sources` policy and the
-//!   tool approval allow them (preparation reports the URLs as web operations), and stored as
-//!   page assets ([`bcode_page::resources`]). The result reports what was not fetched.
+//!   media) are fetched when a page is written, as the `[page] sources` policy allows, and
+//!   stored as page assets ([`bcode_page::resources`]). URLs the policy asks about need the
+//!   tool approval first (preparation reports them as web operations), unless the page store
+//!   already holds them. The result reports what was not fetched.
 //! * Service `page/v1` ([`contract`]) serves a page on its own localhost origin for the
-//!   browser view ([`serve`]).
+//!   browser view ([`serve`]), stores the `page` fences of assistant messages and handles
+//!   their external resources, and hands over messages sent by pages it served for the client.
+//! * Prompt contributions tell the model when and how to show answers as pages.
 //! * The TUI adapter (feature `tui`) renders the artifact's header and embeds the page; the
 //!   host lays it out with `bmux_html_view`. Without this plugin the artifact shows its
 //!   generic fallback (title and fallback text).
@@ -1197,7 +1200,8 @@ fn tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Component capabilities retained by the same shared plugin instance.
+/// The plugin's product registrations: its TUI registry (`page_tui_registry`) with feature
+/// `tui`, otherwise none.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     #[cfg(feature = "tui")]

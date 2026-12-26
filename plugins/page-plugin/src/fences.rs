@@ -174,7 +174,7 @@ fn fetch_into_version(
 ///
 /// # Errors
 ///
-/// Returns an error when the artifact root is invalid or the store cannot be written.
+/// Returns an error when the artifact root is invalid or the store cannot be read or written.
 pub fn observe_message(
     fetcher: &dyn Fetcher,
     config: &PluginPageConfig,
@@ -260,7 +260,8 @@ pub fn observe_message(
 ///
 /// # Errors
 ///
-/// Returns an error when the artifact root is invalid or the store cannot be read or written.
+/// Returns an error when the artifact root or page id is invalid or the store cannot be read
+/// or written.
 pub fn resolve(
     fetcher: &dyn Fetcher,
     config: &PluginPageConfig,
@@ -331,7 +332,7 @@ pub fn resolve(
 ///
 /// # Errors
 ///
-/// Returns an error when the artifact root is invalid or the store cannot be read.
+/// Returns an error when the artifact root or page id is invalid or the store cannot be read.
 pub fn pending(request: &FenceResourcesRequest) -> Result<PendingFenceResources, String> {
     let store = store_of(&request.artifact_root)?;
     Ok(store

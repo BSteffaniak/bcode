@@ -1,7 +1,8 @@
 //! The browser view: pages served on per-page localhost origins.
 //!
 //! * **Origin isolation.** Every served page gets its own loopback listener (its own port,
-//!   so its own origin); pages never share cookies, storage or script access.
+//!   so its own origin); pages share no storage or script access. Browsers do not separate
+//!   cookies by port; the server itself sets none.
 //! * **Capability URL.** Paths start with `/t/<token>/`; the token is 32 random bytes, kept
 //!   per page and compared in constant time. Requests without it get `404`.
 //! * **DNS rebinding.** The `Host` header must name the loopback listener itself.
@@ -12,7 +13,8 @@
 //! * **Live update.** `/t/<token>/pages/<id>/events` is a Server-Sent Events stream that
 //!   announces each new version; the open document navigates to it.
 //! * **Bridge.** Pages that may run scripts get `window.bcode.send(value)`: a shim (admitted
-//!   by its hash) posts the value to `/t/<token>/pages/<id>/bridge` on the page's own origin.
+//!   by its hash) posts the value to `/t/<token>/pages/<id>/<version>/bridge` on the page's
+//!   own origin.
 //!   Posts need the token, the loopback `Host`, a matching `Origin` when one is sent, and a
 //!   bounded JSON body; they queue (boundedly) until the client takes them
 //!   ([`PageServer::take_messages`]) and delivers them to the session.
@@ -54,7 +56,8 @@ pub struct ServedVersion {
 }
 
 impl ServedVersion {
-    /// A version of a self-contained [`PageRef`] rendering, if it carries HTML.
+    /// A version of the [`PageRef`] rendering `page`, if it carries HTML. It has no separate
+    /// assets, so libraries `page` references instead of inlining are not served.
     #[must_use]
     pub fn of_page_ref(page: &PageRef, policy: PagePolicy) -> Option<Self> {
         Some(Self {
@@ -113,9 +116,10 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 }
 
 impl PageServer {
-    /// Serve `version` as version `number` (or the next local version when `None`) of page
-    /// `page_id` in `scope`, starting its origin on first use. Returns the capability URL of
-    /// the version. Re-serving identical content returns the existing version's URL.
+    /// Serve `version` as version `number` of page `page_id` in `scope`, replacing one already
+    /// served under that number, and start the page's origin on first use. When `number` is
+    /// `None`, a served version with the same digest keeps its number; otherwise the next
+    /// local number is used. Returns the capability URL of the version.
     ///
     /// # Errors
     ///
