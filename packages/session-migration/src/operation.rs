@@ -226,6 +226,10 @@ impl SessionMigrationOperations {
     }
 
     /// Start detached work or join the reusable operation for the same session.
+    ///
+    /// # Panics
+    ///
+    /// Panics if new work must be started outside a Tokio runtime.
     pub async fn start_or_join<F, Fut>(
         &self,
         initial: SessionOpenOperationSnapshot,
@@ -241,6 +245,10 @@ impl SessionMigrationOperations {
     /// Start or join shared work and report whether this caller supplied the admitted runner.
     ///
     /// A joined caller must not cancel work owned by the admitted caller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if new work must be started outside a Tokio runtime.
     pub async fn start_or_join_with_admission<F, Fut>(
         &self,
         initial: SessionOpenOperationSnapshot,

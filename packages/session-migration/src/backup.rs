@@ -148,6 +148,7 @@ pub struct MigrationSourceEvidence<E> {
     pub classification_error: Option<E>,
 }
 
+/// A complete request to create, or reuse, a retained migration backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationBackupRequest {
     /// Canonical sessions storage root.
@@ -182,7 +183,8 @@ pub struct RetainedMigrationBackupDiagnosis {
 /// Discover the newest retained migration backup for one session without mutation.
 ///
 /// Malformed manifests and directories for other sessions are ignored. Discovery reads only
-/// bounded manifest sidecars and never opens or hashes retained databases.
+/// manifest sidecars, without an entry or size limit, and never opens or hashes retained
+/// databases.
 ///
 /// # Errors
 ///
@@ -237,7 +239,8 @@ pub fn latest_retained_migration_backup(
 pub struct RetainedMigrationBackupInventory {
     /// Matching manifests, including historical manifests accepted by diagnosis policy.
     pub backups: Vec<RetainedMigrationBackupDiagnosis>,
-    /// False if entry/manifest limits or unverifiable matching entries prevented full discovery.
+    /// False if entry/manifest limits or unverifiable entries (symlinks, or directories with a
+    /// missing or invalid manifest) prevented full discovery.
     pub complete: bool,
     /// Directory entries inspected, including unrelated sessions.
     pub inspected_entries: usize,
@@ -248,7 +251,8 @@ pub struct RetainedMigrationBackupInventory {
 /// The entry budget bounds filesystem work globally, not just matching sessions. Malformed or
 /// oversized manifests are preserved and make the result incomplete. No path is deleted.
 /// # Errors
-/// Returns an error if the backup directory cannot be enumerated.
+/// Returns an error if the backup directory cannot be enumerated, or an entry's type or a
+/// manifest cannot be read.
 pub fn retained_migration_backups(
     sessions_root: &Path,
     session_id: SessionId,
@@ -427,6 +431,8 @@ fn required_file_evidence(
 
 /// Create a retained physical backup using the canonical session-backup layout and manifest.
 ///
+/// An existing backup that matches the request and still verifies against the source is reused.
+///
 /// # Errors
 ///
 /// Returns an error if the clock is invalid, manifest serialization fails, the source cannot be
@@ -439,9 +445,12 @@ pub async fn create_retained_migration_backup(
 }
 
 /// Optional platform-owned capacity check, invoked after reuse verification and before copying.
+///
+/// Receives the backup size in bytes, whether copying is required, and a path on which to check
+/// capacity.
 pub type BackupSpacePreflight = Arc<dyn Fn(u64, bool, &Path) -> std::io::Result<()> + Send + Sync>;
 
-/// Create or reuse a verified backup, checking platform capacity only when copying is required.
+/// Create or reuse a verified backup, telling the preflight check whether copying is required.
 ///
 /// # Errors
 /// Returns backup errors or a capacity-preflight failure without beginning migration.

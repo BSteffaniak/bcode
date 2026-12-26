@@ -11,6 +11,7 @@ use serde::Deserialize;
 use crate::classification::{HistoricalDecode, HistoricalEventMetadata};
 use crate::execution::HistoricalSessionEventError;
 
+/// Stable outer shape of a persisted session event, with its kind left undecoded.
 #[derive(Debug, Deserialize)]
 pub struct HistoricalEnvelope {
     schema_version: u16,
@@ -157,8 +158,10 @@ impl HistoricalEnvelope {
     /// This is historical decoding policy, not native protocol interpretation.
     ///
     /// # Errors
-    /// Returns an error if the historical kind envelope is malformed or contains a
-    /// recovery or observation variant introduced after its declared schema.
+    /// Returns an error if the historical kind envelope is malformed, the schema is the reserved
+    /// schema 56, the kind is an unpublished interaction or continuation family, or the payload
+    /// uses a recovery, observation, harness, account-reference, delegation, permission-mode or
+    /// host-decision shape that its declared schema does not support.
     pub fn validate_observation_compatibility(&self) -> Result<(), HistoricalSessionEventError> {
         let (event_kind, payload) = source_kind(self)?;
         if self.schema_version == 56 {
@@ -427,7 +430,8 @@ fn carries_always_ask_permission_mode(payload: &serde_json::Value) -> bool {
     })
 }
 
-/// Frozen codecs for released tool-result and context-usage event families.
+/// Frozen codecs for released tool-result, context-usage, execution-session and schema-28 event
+/// families.
 pub mod historical_event_families {
     use super::{
         HistoricalDecode, HistoricalEnvelope, HistoricalEventMetadata, HistoricalSessionEventError,

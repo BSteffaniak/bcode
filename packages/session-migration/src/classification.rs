@@ -2,7 +2,7 @@
 
 use bcode_session_models::SessionEvent;
 
-/// Source identity retained for one converted historical event.
+/// Source identity retained for one converted or retired historical event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoricalEventMetadata {
     /// Durable event schema that produced the source payload.

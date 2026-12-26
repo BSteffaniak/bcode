@@ -68,7 +68,7 @@ pub enum HistoricalStorageRelocation {
 /// Historical-root inspection or recovery failure.
 #[derive(Debug, Error)]
 pub enum HistoricalStorageError<E> {
-    /// Filesystem discovery or cleanup failed.
+    /// Filesystem discovery failed.
     #[error("historical session storage I/O failed: {0}")]
     Io(#[from] std::io::Error),
     /// Owner coordination or atomic relocation failed.
@@ -166,7 +166,8 @@ pub fn inspect_accidental_epoch_session_root<E>(
 ///
 /// # Errors
 ///
-/// Returns an error when directory discovery, coordination, relocation, or cleanup fails.
+/// Returns an error when directory discovery, coordination, or relocation fails. Failure to
+/// remove emptied historical directories is ignored.
 pub fn recover_accidental_epoch_session_root<E>(
     state_dir: &Path,
     mut relocate: impl FnMut(SessionId, &Path, &Path) -> Result<HistoricalStorageRelocation, E>,

@@ -40,6 +40,7 @@ pub fn validate_released_fixture_coverage(
     }
 }
 
+/// One complete treatment row for a released persisted event kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleasedEventTreatmentRow {
     /// Stable serde event-kind name.
@@ -167,13 +168,14 @@ pub enum MigrationPlanError {
         /// Current writer epoch supported by this build.
         current_writer_epoch: u32,
     },
-    /// The source belongs to an unpublished, reserved writer contract.
+    /// The source or requested target is an unpublished, reserved writer contract.
     #[error("session writer epoch {writer_epoch} is reserved and unsupported")]
     ReservedWriter {
         /// Reserved writer observed in storage.
         writer_epoch: u32,
     },
-    /// The migration graph has no edge from a required writer epoch.
+    /// The migration graph has no usable edge from a required writer epoch: none is registered,
+    /// or it overshoots the target or lands on a reserved epoch.
     #[error(
         "no session migration step from writer epoch {writer_epoch} to target epoch {target_writer_epoch}"
     )]
@@ -216,7 +218,8 @@ impl MigrationPlanService {
 ///
 /// # Errors
 ///
-/// Returns an error for future sources, missing edges, or non-monotonic steps.
+/// Returns an error for a reserved source or target, future sources, missing or unusable edges,
+/// or non-monotonic steps.
 pub fn plan_writer_epoch_migration_with_registry(
     source_writer_epoch: u32,
     target_writer_epoch: u32,
@@ -271,8 +274,8 @@ pub fn plan_writer_epoch_migration_with_registry(
 ///
 /// # Errors
 ///
-/// Returns an error when the source is newer than this build, a required edge is not registered,
-/// or a registered edge is non-monotonic.
+/// Returns an error when the source is reserved or newer than this build, a required edge is not
+/// registered or usable, or a registered edge is non-monotonic.
 pub fn plan_writer_epoch_migration(
     source_writer_epoch: u32,
 ) -> Result<MigrationPlan, MigrationPlanError> {

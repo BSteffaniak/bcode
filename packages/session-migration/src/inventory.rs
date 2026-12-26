@@ -151,7 +151,8 @@ pub enum ReleasedFixtureInventoryError {
     /// Manifest and fixture-directory paths differ.
     #[error("released fixture manifest paths do not match fixture directory")]
     PathInventoryMismatch,
-    /// A fixture declares no source writer epochs.
+    /// A migratable fixture declares no source writer epochs, or a fixture claims lifecycle
+    /// matrix ownership without lifecycle writer epochs.
     #[error("released fixture {} declares no source writer epochs", .0.display())]
     MissingWriterEpoch(PathBuf),
     /// A fixture references an unreleased writer epoch.
@@ -184,6 +185,7 @@ pub enum ReleasedFixtureInventoryError {
         /// Non-session migration identifier.
         migration_id: String,
     },
+    /// A fixture declares an event schema that is neither current nor released.
     #[error("released fixture {} references unknown event schema {event_schema}", path.display())]
     UnsupportedEventSchema {
         /// Fixture path.
@@ -399,8 +401,10 @@ fn validate_exact_fixture_coverage_unique(
 ///
 /// # Errors
 ///
-/// Returns an error for malformed manifests, missing/extra fixture files, duplicate paths, or
-/// references to unknown writer epochs or event schemas.
+/// Returns an error when the manifest or fixture directory cannot be read, the manifest is
+/// malformed, empty or of an unsupported version, fixture files are missing or extra, paths or
+/// coverage claims are duplicated, a fixture references something absent from released inventory,
+/// or its declarations are inconsistent with each other.
 #[allow(clippy::too_many_lines)]
 pub fn load_released_fixture_manifest(
     fixture_root: &Path,
@@ -850,7 +854,8 @@ pub struct ReleasedFixtureCoverageGaps {
     pub event_schemas: BTreeSet<u16>,
     /// Released event variants absent from all fixtures.
     pub event_kinds: BTreeSet<String>,
-    /// Released historical event families absent from permanent payload fixtures.
+    /// Released historical event families absent from all fixtures. Computed like
+    /// `event_kinds`, without regard to whether a fixture carries historical payloads.
     pub historical_store_event_kinds: BTreeSet<String>,
     /// Preserved per-session authoritative records absent from all fixtures.
     pub authoritative_records: BTreeSet<String>,
@@ -1232,6 +1237,8 @@ pub fn released_fixture_coverage_gaps(
     }
 }
 
+/// Return how many times each source writer epoch is declared by fixtures, counting both direct
+/// and lifecycle-matrix declarations.
 #[must_use]
 pub fn released_fixture_writer_coverage(
     manifest: &ReleasedFixtureManifest,
@@ -1421,6 +1428,11 @@ pub struct ReleasedEventVariantDescriptor {
 
 impl ReleasedEventVariantDescriptor {
     /// Return whether this event kind was persisted by the supplied released schema.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `kind` has no declared schema range, as with a caller-built descriptor for a
+    /// kind outside the released inventory.
     #[must_use]
     pub fn supports_schema(self, schema: u16) -> bool {
         let (first, last) = released_event_schema_range(self.kind);
@@ -1455,8 +1467,11 @@ pub fn classify_event_kind_schema(kind: &str, schema: u16) -> ReleasedEventKindC
 /// Classification for a scalar persisted event envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleasedEventKindClassification {
+    /// A currently persisted kind at the current schema.
     Current,
+    /// A pair found in the released persistence inventory.
     ReleasedHistorical,
+    /// Neither of the above, including never-released schemas and unpublished families.
     Unknown,
 }
 
@@ -1566,8 +1581,8 @@ fn released_event_schema_range(kind: &str) -> (u16, u16) {
 
 /// Persisted event variants represented by the current schema and historical adapters.
 ///
-/// Historical schema-28 variants are listed with explicit conversion/inert treatment. All other
-/// variants are current-equivalent and remain subject to per-schema fixture completion.
+/// Each entry declares whether its family is current-equivalent, explicitly converted, or kept as
+/// inert history.
 pub const RELEASED_EVENT_VARIANTS: &[ReleasedEventVariantDescriptor] = &[
     ReleasedEventVariantDescriptor {
         kind: "agent_changed",
@@ -1943,6 +1958,7 @@ pub enum ReleasedMigrationTreatment {
     GlobalOnly,
 }
 
+/// One released migration-ledger identity and its treatment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleasedMigrationDescriptor {
     /// Stable durable migration identity.
@@ -2249,6 +2265,7 @@ pub const RELEASED_HISTORICAL_ROOTS: &[ReleasedRootDescriptor] = &[ReleasedRootD
     treatment: ReleasedRootTreatment::RelocateToCanonical,
 }];
 
+/// Names of all released persisted tables, including global-domain ones, in sorted order.
 pub const RELEASED_PERSISTED_TABLES: &[&str] = &[
     "artifact_references",
     "composer_drafts",
@@ -2286,6 +2303,7 @@ pub struct MigrationStepDescriptor {
     pub target_writer_epoch: u32,
 }
 
+/// Registry of writer transitions used to plan migrations. Entries are not in epoch order.
 pub const MIGRATION_STEPS: [MigrationStepDescriptor; 29] = [
     MigrationStepDescriptor {
         id: "session-writer-epoch-30-to-31",

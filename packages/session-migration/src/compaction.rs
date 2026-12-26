@@ -27,7 +27,7 @@ pub fn is_character_compaction(packing: &str) -> bool {
     packing.starts_with("legacy-chars-v1")
 }
 
-/// Convert one bounded historical manifest. The frozen field ordering is part of its digest.
+/// One fragment of historical source. The frozen field ordering is part of its chunk's digest.
 #[derive(Serialize)]
 struct Fragment<'a> {
     sequence: Option<u64>,
@@ -41,7 +41,8 @@ struct Fragment<'a> {
 /// Reconstruct the retired v1 fragment manifest from canonical source, validating every digest.
 ///
 /// # Errors
-/// Rejects unknown packing, malformed manifests/cursors, source changes, or oversized input.
+/// Rejects invalid JSON, unknown format or packing, malformed manifests/cursors, source changes,
+/// invalid or overflowing request reservations, or oversized input.
 #[allow(clippy::too_many_lines)] // One bounded frozen source reconstruction and verification.
 pub fn convert_character_compaction(
     payload: &str,

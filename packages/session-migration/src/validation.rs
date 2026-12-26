@@ -84,8 +84,8 @@ pub enum MigrationTargetValidationError {
 ///
 /// # Errors
 ///
-/// Returns an error when any required current projection is absent, stale, incompatible, or when
-/// compatibility state remains unresolved.
+/// Returns an error when the target has a canonical tail and any required current projection,
+/// including model context, is absent, stale, or incompatible.
 pub fn validate_migration_target(
     target: &MigrationTargetValidation,
 ) -> Result<(), MigrationTargetValidationError> {
@@ -153,6 +153,7 @@ pub fn completed_migration_ids(
         .collect()
 }
 
+/// Target and source ledger identifiers to compare.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationLedgerFacts {
     /// Ordered migration identifiers known to the current target schema.
@@ -301,8 +302,8 @@ pub fn validate_migration_ledger(
 ///
 /// # Errors
 ///
-/// Returns an error for unknown or non-contiguous ledgers, inconsistent current contracts, and
-/// unsupported writer epochs.
+/// Returns an error for incomplete, unknown or non-contiguous ledgers, inconsistent current
+/// contracts, unsupported contract schemas, and unsupported writer epochs.
 pub fn classify_target_storage(
     facts: &bcode_session_migration_target::StorageCompatibilityFacts,
 ) -> Result<
@@ -378,7 +379,8 @@ pub struct StorageContractRow {
 pub enum SourceStorageCompatibility {
     /// The source implements the complete current contract.
     Current { writer_epoch: u64 },
-    /// The source is a released historical store with a migration path.
+    /// The source needs migration: it has a released historical writer, or its ledger is not yet
+    /// current.
     ReleasedHistorical { writer_epoch: u64 },
 }
 
@@ -464,6 +466,7 @@ pub fn classify_source_storage(
     }
 }
 
+/// How a writer epoch relates to this build's migration policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriterEpochCompatibility {
     /// The store already uses the current writer epoch.
@@ -544,6 +547,7 @@ pub struct MigrationClassificationEvidence {
     pub retired_known_events: BTreeMap<String, u64>,
 }
 
+/// Canonical history facts for one side, source or target, of a migration receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionMigrationCanonicalReceiptEvidence {
     /// Canonical event count.

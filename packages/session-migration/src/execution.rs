@@ -136,6 +136,7 @@ impl AuthoritativeMigrationState {
     }
 }
 
+/// One source event after normalization, with the audit facts about how it was obtained.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedCanonicalEvent {
     /// Current event ready for canonical replacement and projector ingestion.
@@ -152,8 +153,8 @@ pub struct NormalizedCanonicalEvent {
 ///
 /// # Errors
 ///
-/// Returns an error when the source writer epoch has no released migration plan or receipt
-/// invariants are inconsistent.
+/// Returns an error when the source writer epoch does not fit in `u32` or has no migration path
+/// to the current writer.
 pub fn build_target_receipt(
     facts: bcode_session_migration_target::MigrationReceiptFacts,
 ) -> Result<bcode_session_migration_target::MigrationReceipt, String> {
@@ -234,8 +235,9 @@ pub fn normalize_canonical_row(
 /// then ingest the canonical projectors once before normalizing the next row.
 ///
 /// # Errors
-/// Returns an error for an unsupported writer, malformed source event, or invalid
-/// typed harness operation. It never retries using a different source epoch.
+/// Returns an error for an unsupported writer, malformed source event, invalid
+/// typed harness operation, or content that requires a newer writer epoch or event schema
+/// than the source has. It never retries using a different source epoch.
 pub fn normalize_canonical_row_for_writer_epoch(
     row: &bcode_session_migration_target::CanonicalRow,
     source_writer_epoch: u32,
@@ -335,13 +337,15 @@ fn validate_recovery_writer(
 
 /// Normalize one canonical payload into the final current representation.
 ///
-/// `decode_current` must be the strict current persistence decoder. Historical adapters are used
-/// only after that decoder rejects the payload. The resulting event schema is always the supplied
-/// current schema.
+/// `decode_current` must be the strict current persistence decoder. It runs once the envelope
+/// passes compatibility checks, and the payload's declared schema and kind then decide whether
+/// its result is used or a historical adapter applies. The resulting event schema is always the
+/// supplied current schema.
 ///
 /// # Errors
 ///
-/// Returns an error when historical decoding fails.
+/// Returns an error when the supplied current schema is the reserved schema 56, the envelope is
+/// malformed, the source schema or kind is unsupported, or the payload cannot be decoded.
 pub fn normalize_canonical_event(
     payload: &str,
     current_schema: u16,
@@ -411,8 +415,8 @@ fn historical_conversion_counts<'a>(
 
 /// Decode one canonical payload for writable migration.
 ///
-/// `decode_current` must be the strict current persistence decoder. Historical
-/// adapters are consulted only after that decoder rejects the payload.
+/// `decode_current` must be the strict current persistence decoder. The payload's
+/// declared schema and kind decide whether its result or a historical adapter is used.
 ///
 /// # Errors
 ///

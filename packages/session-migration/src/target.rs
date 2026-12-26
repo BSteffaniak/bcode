@@ -17,7 +17,8 @@ pub enum MigrationTargetExecutionError<E> {
 ///
 /// # Errors
 ///
-/// Returns an error when any current projection is absent, stale, incompatible, or unresolved.
+/// Returns an error when the target has a canonical tail and any current projection, including
+/// model context, is absent, stale, or incompatible.
 pub fn validate_strict_target(
     validation: &StrictValidation,
 ) -> Result<(), crate::MigrationTargetValidationError> {

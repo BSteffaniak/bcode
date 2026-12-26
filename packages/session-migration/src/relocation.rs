@@ -20,7 +20,9 @@
 //!
 //! Relocation is **crash-safe and idempotent, but not resumable**: an interrupted copy restarts
 //! from zero rather than continuing, because treating partially copied canonical bytes as
-//! authoritative would be unsafe. Abandoned staging is reclaimed by an explicit prune operation,
+//! authoritative would be unsafe. Crash safety here covers process death: copied files are not
+//! synced to disk before the source is unlinked, so power loss is not covered. Abandoned staging
+//! is reclaimed by an explicit prune operation,
 //! which distinguishes a live relocation from dead debris using an advisory lock rather than a
 //! timing heuristic.
 //!
@@ -54,7 +56,7 @@ const RELOCATION_JOURNAL_FILE: &str = "relocation-journal.json";
 
 /// File name of the advisory liveness lock inside a staging directory.
 ///
-/// Held for the lifetime of an in-flight relocation. The operating system releases an advisory
+/// Held from staging setup until just before publication. The operating system releases an advisory
 /// file lock when the holding process dies, so a prune operation that *acquires* this lock knows
 /// the previous owner is gone, while contention means a relocation is genuinely still running.
 /// That is a real liveness signal rather than a timing heuristic.
@@ -85,7 +87,8 @@ pub struct SessionRelocationEntry {
     pub session_id: SessionId,
     /// Total canonical bytes to copy.
     pub canonical_bytes: u64,
-    /// Whether this session carries artifacts pinned by absolute recorded URIs.
+    /// Whether the source has an artifact directory for this session, treated as pinned by
+    /// absolute recorded URIs.
     ///
     /// Absolute `file://` URIs already recorded in canonical history cannot be rewritten
     /// (`Event history is canonical`), so relocation copies pinned artifact bytes to the
@@ -141,11 +144,12 @@ impl SessionRelocationPlan {
 /// Outcome of one applied relocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRelocationReport {
-    /// Sessions whose canonical storage now lives in the destination.
+    /// Sessions whose fenced relocation finished without error. This includes any skipped because
+    /// the destination appeared after planning, whose source is left in place.
     pub relocated: Vec<SessionId>,
     /// Sessions skipped, with their reason.
     pub blocked: Vec<SessionRelocationEntry>,
-    /// Sessions whose pinned artifacts were copied and retained at the source.
+    /// Sessions in `relocated` that were planned with pinned artifacts, which stay at the source.
     pub retained_pinned_artifacts: Vec<SessionId>,
 }
 
@@ -164,9 +168,9 @@ pub struct SessionRelocationJournal {
     pub schema_version: u32,
     /// Session being relocated.
     pub session_id: SessionId,
-    /// Absolute source sessions root.
+    /// Source sessions root, as supplied by the caller.
     pub source_root: PathBuf,
-    /// Absolute destination sessions root.
+    /// Destination sessions root, as supplied by the caller.
     pub destination_root: PathBuf,
     /// Stage reached before the process last stopped.
     pub stage: SessionRelocationStage,
@@ -334,13 +338,14 @@ pub fn plan_session_relocation<E>(
 /// `apply` reports its own relocation failure through the returned outcome rather than through
 /// the caller's error type, so the fence closure only has to decide ownership.
 ///
-/// Derived state is not carried across: catalogs, projections, and search indexes are rebuilt at
-/// the destination rather than copied (`Derived state is disposable`). Leases and locks are
-/// per-root coordination state and are never copied.
+/// Only each session's directory and artifact directory are copied, so per-root derived state
+/// such as catalogs and search indexes is not carried across (`Derived state is disposable`).
+/// Per-root leases and locks are not copied either.
 ///
 /// # Errors
 ///
-/// Returns an error when discovery, copy, verification, publish, unlink, or fencing fails.
+/// Returns an error when the roots are identical, or discovery, copy, verification, publish,
+/// unlink, or fencing fails. Sessions relocated before the failure stay relocated.
 pub fn relocate_sessions<E, F>(
     source_root: &Path,
     destination_root: &Path,
@@ -737,9 +742,13 @@ impl RelocationStagingReport {
 /// reported as live rather than pruned. With `apply` false this mutates nothing, matching the
 /// inventory-then-apply shape of other explicit maintenance operations (`Repair is explicit`).
 ///
+/// The lock does not cover a whole relocation: before it is taken, and between its release and
+/// publication, a running relocation's staging directory can be seen as abandoned.
+///
 /// # Errors
 ///
-/// Returns an error when the destination root cannot be enumerated or a prune fails.
+/// Returns an error when the destination root cannot be enumerated, a lock probe fails, or a
+/// prune fails.
 pub fn prune_relocation_staging(
     destination_root: &Path,
     apply: bool,

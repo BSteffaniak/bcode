@@ -73,7 +73,8 @@ impl SessionDiagnosisClassification {
     }
 }
 
-/// Inputs required to classify one store without embedding database implementation types.
+/// Format compatibility of one store, as input to [`classify_session_diagnosis`] without
+/// embedding database implementation types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionDiagnosisCompatibility {
     /// Current writer/ledger format.
