@@ -22,7 +22,8 @@ pub struct PoolMigration {
 }
 
 impl PoolMigration {
-    /// Pool identities consolidated by this plan (never account secrets).
+    /// All pool identities in the resulting shared policy, including those already there (never
+    /// account secrets).
     #[must_use]
     pub fn pools(&self) -> &[String] {
         &self.pools

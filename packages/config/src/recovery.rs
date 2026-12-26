@@ -200,7 +200,8 @@ impl ConfigSourceAuthority {
     /// file is accepted when its parent directory canonicalizes inside the root; the file
     /// itself may be a symlink, read like the daemon's own selected sources. The daemon
     /// still reads every source itself and requires the supplied configuration to match.
-    /// A root that cannot be canonicalized grants nothing.
+    /// A root that cannot be canonicalized grants nothing, nor does any root on an authority
+    /// from [`Self::capture`].
     #[must_use]
     pub fn with_explicit_source_root(mut self, root: &Path) -> Self {
         self.explicit_root = root

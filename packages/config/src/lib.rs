@@ -2801,7 +2801,7 @@ impl StreamingLiveModeConfig {
         }
     }
 
-    /// The TOML value.
+    /// The TOML value, without quotes.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -2839,7 +2839,7 @@ impl StreamingKindLiveConfig {
         }
     }
 
-    /// The TOML value.
+    /// The TOML value, without quotes.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -2874,7 +2874,7 @@ impl StreamingKindSmoothConfig {
         }
     }
 
-    /// The TOML value.
+    /// The TOML value, with quotes around `inherit`.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {

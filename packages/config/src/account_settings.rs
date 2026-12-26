@@ -59,7 +59,7 @@ pub struct DefaultRoute {
 /// Configuration identity excludes mutable account preferences and secrets in external custody.
 ///
 /// # Errors
-/// Fails if the effective configuration cannot be serialized.
+/// Fails if a configuration source path is not valid UTF-8.
 pub fn configuration_key(
     launch: &super::ConfigLaunchContext,
     context: Option<&str>,
