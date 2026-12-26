@@ -1689,7 +1689,7 @@ pub struct SkillsConfig {
     #[serde(default = "default_skill_preview_chars")]
     pub preview_max_chars: std::num::NonZeroUsize,
     /// Whether symlinks are followed while discovering skill files.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub follow_symlinks: bool,
     /// Additional skill source paths.
     #[config_doc(nested)]
@@ -1754,7 +1754,7 @@ pub enum SkillAutoActivateMode {
 }
 
 /// Skill model policy enforcement configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "model_policy")]
 pub struct SkillModelPolicyConfig {
     /// Whether manual model changes may override active required-skill models.
@@ -1772,6 +1772,18 @@ pub struct SkillModelPolicyConfig {
     /// Per-skill model policy overrides by skill ID.
     #[serde(default)]
     pub skill: BTreeMap<String, SkillModelPolicyOverrideConfig>,
+}
+
+impl Default for SkillModelPolicyConfig {
+    fn default() -> Self {
+        Self {
+            required_override: SkillRequiredModelOverride::default(),
+            required_unresolved: SkillUnresolvedModelBehavior::default(),
+            preferred_unresolved: default_preferred_unresolved_model_behavior(),
+            provider_fallback: Vec::new(),
+            skill: BTreeMap::new(),
+        }
+    }
 }
 
 /// Per-skill model policy override configuration.
@@ -3481,7 +3493,7 @@ pub enum TuiAccentTransitionMode {
 #[config_doc(section = "thinking")]
 pub struct TuiThinkingConfig {
     /// Whether provider-exposed reasoning should be shown in the TUI.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub show: bool,
     /// How provider-exposed reasoning should be rendered.
     #[serde(default)]
@@ -13069,6 +13081,36 @@ mode = "chatgpt"
         );
 
         restore_provider_env(previous_env);
+    }
+
+    /// Every table of the defaults, as its path.
+    fn tables(value: &toml::Value, path: &mut Vec<String>, found: &mut Vec<Vec<String>>) {
+        for (key, value) in value.as_table().into_iter().flatten() {
+            if value.is_table() {
+                path.push(key.clone());
+                found.push(path.clone());
+                tables(value, path, found);
+                path.pop();
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_that_omits_everything_keeps_the_defaults() {
+        let defaults = toml::Value::try_from(BcodeConfig::default()).expect("defaults");
+        let mut found = Vec::new();
+        tables(&defaults, &mut Vec::new(), &mut found);
+        assert!(found.contains(&vec!["skills".to_owned()]));
+        let changed: Vec<_> = found
+            .into_iter()
+            .map(|path| format!("[{}]", path.join(".")))
+            .filter(|table| {
+                let config: BcodeConfig = toml::from_str(table)
+                    .unwrap_or_else(|error| panic!("{table} should parse: {error}"));
+                toml::Value::try_from(config).expect("configuration") != defaults
+            })
+            .collect();
+        assert_eq!(changed, Vec::<String>::new());
     }
 
     #[test]
