@@ -523,8 +523,8 @@ mod v2_plugin_visuals {
     }
 }
 
-/// Markdown contribution activation scenarios in [`markdown`]. Link opening and
-/// destination copy use the driver's test opener, which records destinations.
+/// Markdown contribution activation scenarios in [`markdown`]. Link opening uses the host's
+/// test opener, which records destinations, and destination copy the driver's clipboard.
 mod v2_markdown {
     super::transcript_scenarios! { super::v2::V2Driver; in markdown;
         md_details_click_toggles_the_block,

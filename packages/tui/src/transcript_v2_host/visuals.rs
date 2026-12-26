@@ -8,7 +8,7 @@
 //! * Scheduling ([`TranscriptV2Host::schedule_markdown_visuals`]) runs at the end of every
 //!   update and after every committed frame. Candidates are the slots of the last prepared
 //!   frame's visible units whose reserved rows intersect the viewport, then the slots of up to
-//!   [`PREFETCH_UNITS`] resident units on each side (bounded prefetch), in document order.
+//!   [`PREFETCH_UNITS`] resident units on each side (bounded prefetch), those below first.
 //! * Work is bounded per lane (Mermaid, images) by the D2 shape: one active request plus one
 //!   replaceable pending request. A newer candidate replaces the pending one; the pending
 //!   request starts when the active one completes. An active request whose unit leaves the
@@ -21,9 +21,10 @@
 //!   redirect-validating, decode-limited). The host only shares their handles.
 //! * A completion is installed only on an exact match ([`TranscriptV2Host::complete_markdown_visual`]):
 //!   it must be the lane's active request, its unit must still be resident at the same layout
-//!   revision and its slot must still exist with the same contribution id and source key. A
-//!   result that cannot be installed still enters the bounded result cache, so the next
-//!   schedule installs it without work.
+//!   revision and its slot must still exist with the same contribution id and source key. An
+//!   active request's result that cannot be installed still enters the bounded result cache,
+//!   so the next schedule installs it without work. A streaming page's result is never cached,
+//!   but is also installed for a later update of its stream.
 //! * Acceptance is a unit revision: the accepted state is part of the render configuration
 //!   (`MarkdownOptions::visuals`), the owning unit's fingerprint changes and exactly that unit
 //!   is re-projected. Ready images become BMUX image placements that the Markdown body
@@ -32,7 +33,7 @@
 //!   network policy cannot show) become notice rows with the host's fallback text.
 //! * Accepted visuals of units that left the resident window are dropped.
 //!
-//! Without terminal image support no work starts: Mermaid diagrams keep their highlighted,
+//! Without terminal image support only pages start work: Mermaid diagrams keep their highlighted,
 //! source-backed code block and images show the "unsupported" notice. Remote images show
 //! the "network disabled" notice unless `[tui.markdown] network_images` is set.
 
@@ -395,7 +396,7 @@ pub struct VisualCompletion {
     pub lane: VisualLane,
     /// The request.
     pub request: VisualRequest,
-    /// Decoded pixels, or a readable diagnostic.
+    /// Worker output, or a readable diagnostic.
     pub result: VisualResult,
 }
 

@@ -8,14 +8,16 @@
 //!   scheme, and rasterizes its image islands when the terminal shows images. Engine panics
 //!   are caught by the engine and reported as error snapshots; the host panic hook keeps
 //!   their messages out of the terminal.
-//! * **Focus.** A click on a page block, or `tui.control.focus_next` on a transcript-focused
-//!   unit that holds a page, focuses the page. While focused, `tui.control.focus_next` /
-//!   `focus_previous` move through its links, `tui.control.submit` follows the focused link,
-//!   `o` opens the page in a browser, `p` opens the panel and `tui.control.cancel` returns.
-//!   Transcript scroll keys keep scrolling; any other key releases the page.
+//! * **Focus.** A click on a page's link or on a control of a live page, or
+//!   `tui.control.focus_next` on a transcript-focused unit that holds a page, focuses the page.
+//!   While focused, `tui.control.focus_next` / `focus_previous` move through its links,
+//!   `tui.control.submit` follows the focused link, `o` opens the page in a browser, `p` opens
+//!   the panel and `tui.control.cancel` returns. Transcript scroll keys keep scrolling; any
+//!   other key releases the page. A live page receives the other keys instead, including
+//!   scroll keys that it uses itself.
 //! * **Links.** HTTP(S) links open through the host's safe activation boundary;
-//!   `bcode://open?file=<path>` opens a file under the working directory the same way;
-//!   everything else is inert.
+//!   `bcode://open?file=<path>` and citations that name a file open a file under the working
+//!   directory the same way; everything else is inert.
 //! * **Panel.** `p` paints the page over the transcript viewport from its accepted snapshot,
 //!   scrollable with the `visual` scope's up/down/page/home/end keys.
 //! * **Open.** `o` queues a [`PageOpenRequest`] the host shell executes outside input

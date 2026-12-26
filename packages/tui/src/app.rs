@@ -1787,7 +1787,7 @@ impl BmuxApp {
         }
     }
 
-    /// Loaded expanded frontier roots, used for bounded rotating refresh.
+    /// Loaded expanded frontier roots, used for the activity watch scope.
     #[must_use]
     pub fn expanded_monitor_sessions(&self) -> Vec<SessionId> {
         self.child_expanded
@@ -1846,7 +1846,9 @@ impl BmuxApp {
         }
     }
 
-    /// Expand selected coordinator and request only its direct-child frontier.
+    /// Expand the selected coordinator, or collapse it when it is already expanded.
+    ///
+    /// Returns the expanded session, whose direct children the caller requests.
     pub fn expand_monitor_selected(&mut self) -> Option<SessionId> {
         let session_id = self.selected_monitor_session()?;
         let summary = self

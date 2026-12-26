@@ -202,10 +202,10 @@ impl TranscriptV2Host {
         self.take_history_effects()
     }
 
-    /// Apply the host shell's streaming-presentation policy (`[tui] streaming`, the streaming
-    /// configurator's override or reset) to the engine, which paces live text with it exactly
-    /// as the host shell's `SessionView` does (D13). An unchanged policy is a no-op; switching to immediate
-    /// presentation shows pending text in this update.
+    /// Apply the host shell's streaming-presentation policy (`[presentation.streaming]`, the
+    /// streaming configurator's override or reset) to the engine, which paces live text with it
+    /// exactly as the host shell's `SessionView` does (D13). An unchanged policy is a no-op;
+    /// switching to immediate presentation shows pending text in this update.
     pub fn sync_streaming_policy(
         &mut self,
         policy: bcode_session_view_models::StreamingPresentationPolicy,

@@ -502,7 +502,7 @@ pub struct RoutedTuiVisual {
     pub target: Option<String>,
     /// Ordered, validated named sections.
     pub sections: Vec<RoutedTuiSection>,
-    /// Page the adapter embeds after its rows (native adapters only).
+    /// Page the adapter embeds after its rows.
     pub page: Option<bcode_session_view_models::pages::PageRef>,
 }
 

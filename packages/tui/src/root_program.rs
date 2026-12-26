@@ -1,7 +1,7 @@
 //! Bcode-owned root runtime message and model contracts.
 //!
-//! These types establish the application boundary before orchestration migrates from the existing
-//! chat loop. BMUX treats messages and model state as opaque application data.
+//! These types establish the application boundary: the chat runs through this runtime, and BMUX
+//! treats messages and model state as opaque application data.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -5987,7 +5987,7 @@ fn transcript_v2_visual_policy(
 
 /// Chat actions that require model/provider/plugin execution and stay disabled in managed
 /// conversations. Host navigation (palette, sessions, search, monitor) remains available,
-/// and the agent cycle selects native permission modes instead.
+/// and the agent cycle selects a Bcode agent, which the native agent follows.
 fn managed_blocked_chat_action(action: &str) -> bool {
     matches!(
         action,

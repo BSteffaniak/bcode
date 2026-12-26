@@ -9,8 +9,9 @@
 //! No BMUX runtime loop runs. Effects queued by an update or a commit are collected afterwards:
 //! the V2 host's history effects (`LoadTranscriptV2History`) become pending scenario requests,
 //! answered from the scripted session through the host's production history executor (against
-//! a daemon double over the scripted response) and delivered as their effect results; every other
-//! effect is dropped (there is no daemon). The attach `Tail` window is answered with the setup's resident seed.
+//! a daemon double over the scripted response) and delivered as their effect results; the newest
+//! submission and slash command wait for the scenario's answer; every other effect is dropped
+//! (there is no daemon). The attach `Tail` window is answered with the setup's resident seed.
 //!
 //! Time is scenario time: the host clock is scripted ([`TranscriptV2Host::set_scripted_now`]),
 //! so every input, timer and frame the V2 host reduces uses it, and `advance_clock` delivers the

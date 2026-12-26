@@ -1,6 +1,6 @@
-//! Host-shell effects the application drivers answer as the daemon would: message submissions
-//! and builtin slash commands. Both drivers keep the newest of each when their update queues
-//! it and deliver its result through the root model's effect-completion path.
+//! Host-shell effects the application driver answers as the daemon would: message submissions
+//! and builtin slash commands. The driver keeps the newest of each when its update queues
+//! it and delivers its result through the root model's effect-completion path.
 
 use std::future::Future as _;
 

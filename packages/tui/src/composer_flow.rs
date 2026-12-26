@@ -226,9 +226,10 @@ impl NativeComposerTurn {
     }
 }
 
-/// Steering while a native turn runs is never converted into a follow-up. Without an
-/// observed turn ID the steer still goes to the client, which refuses it before delivery with
-/// the harness's own reason (it may be unable to steer at all).
+/// Steering while a native turn runs is not converted into a follow-up here. Without an
+/// observed turn ID the steer still goes to the client, which queues ordinary input for the
+/// next native turn and refuses explicit steering before delivery with the harness's own
+/// reason (it may be unable to steer at all).
 fn managed_placement(
     chat: &ActiveChat,
     requested: bcode_ipc::PromptPlacement,

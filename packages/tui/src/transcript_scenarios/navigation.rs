@@ -271,7 +271,6 @@ fn enter_tail_space<D: TranscriptScenarioDriver>(
     settle(scenario)
 }
 
-/// Following session whose newest item is a user prompt, ready for a streamed response.
 /// Hold a new reply's or submission's top instead of following the latest content (the
 /// theme's `follow = "reply"`).
 fn hold_replies<D: TranscriptScenarioDriver>(mut scenario: Scenario<D>) -> Scenario<D> {
@@ -279,6 +278,7 @@ fn hold_replies<D: TranscriptScenarioDriver>(mut scenario: Scenario<D>) -> Scena
     scenario
 }
 
+/// Following session whose newest item is a user prompt, ready for a streamed response.
 fn prompt_last<D: TranscriptScenarioDriver>(turns: usize) -> Scenario<D> {
     let mut session = ScenarioSession::with_turns(turns, 2);
     session.push_user(1);

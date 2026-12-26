@@ -143,8 +143,8 @@ impl AttentionWatch {
         indicator_changed
     }
 
-    /// When the next poll should start, or `None` while one is in flight or nothing is
-    /// enabled.
+    /// When the next poll may start, or `None` when nothing is enabled. While one is in
+    /// flight, that is when it times out.
     #[must_use]
     pub fn next_poll_at(&self) -> Option<Instant> {
         if !self.config.any_enabled() {

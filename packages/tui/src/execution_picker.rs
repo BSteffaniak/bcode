@@ -20,7 +20,7 @@ pub enum SwitcherExit {
     Chose(Box<Choice>),
     /// Open native tool setup.
     Setup,
-    /// Leave without choosing or changing anything.
+    /// Leave without choosing a model.
     Close,
 }
 

@@ -523,7 +523,7 @@ fn deliver_delta(scenario: &mut Scenario<V2Driver>, text: &str) {
         )));
 }
 
-/// D13: with the host shell's paced policy (`[tui] streaming`), V2 shows live text
+/// D13: with the host shell's paced policy (`[presentation.streaming]`), V2 shows live text
 /// progressively on its own timer until all of it is visible; the streaming configurator's
 /// reset to immediate presentation shows pending text at once.
 #[tokio::test]

@@ -58,7 +58,7 @@ impl InputHistory {
         &self.entries
     }
 
-    /// Push a committed user message and reset navigation state.
+    /// Push a committed user message without ending active history navigation.
     pub fn push_committed(&mut self, sequence: u64, timestamp_ms: u64, text: &str) {
         if text.trim().is_empty() || !self.sequences.insert(sequence) {
             return;

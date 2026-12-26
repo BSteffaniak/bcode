@@ -1,9 +1,9 @@
 //! Managed (external harness) chat controls.
 //!
 //! Pure TUI policy for managed conversations: which host commands remain available, which
-//! slash commands are forwarded to the native harness as text, the native permission-mode
-//! cycle, adapters that present `SessionView` pending external interactions through the
-//! existing permission dialog and question surface, and retained response identities.
+//! slash commands are forwarded to the native harness as text, the native permission mode of
+//! each Bcode agent, adapters that present `SessionView` pending external interactions through
+//! the existing permission dialog and question surface, and retained response identities.
 //!
 //! Nothing here executes a Bcode tool or grants native authority. Responses are typed
 //! `HarnessResponseValue`s that the managed application re-admits under generation checks.

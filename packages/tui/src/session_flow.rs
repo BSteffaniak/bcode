@@ -128,8 +128,8 @@ impl ActiveChat {
 
     /// Append a renderer-neutral durable presentation note when a session is active.
     ///
-    /// Without an active canonical session, this falls back to an explicitly ephemeral
-    /// notice owned by the current TUI presentation context.
+    /// Without an active canonical session, or in a managed conversation, this falls back to an
+    /// explicitly ephemeral notice owned by the current TUI presentation context.
     pub fn append_durable_presentation_note(
         &mut self,
         source_id: impl Into<String>,

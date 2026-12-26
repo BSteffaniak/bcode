@@ -11,7 +11,7 @@ use super::app::BmuxApp;
 pub enum TuiDaemonIssue {
     /// The daemon transport is unavailable or could not be started.
     Unavailable,
-    /// The daemon accepted work but did not respond in time.
+    /// The daemon did not start, accept a connection or respond in time.
     Timeout,
     /// The daemon speaks an incompatible protocol version.
     StaleOrIncompatible,
