@@ -2,7 +2,8 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! skills command palette plugin for Bcode.
+//! Skills plugin for Bcode: command palette entries and their terminal surfaces, the `skill`
+//! command line, and advisory selection of skills, tools, and context.
 
 pub mod context_selection;
 pub mod selection;
@@ -37,7 +38,8 @@ use bmux_tui::text::{Line, Span};
 use bmux_tui_components::pane::{Pane, PaneComponent, PaneState, PaneStyles};
 use bmux_tui_components::text_view::{TextViewComponent, TextViewPolicy, TextViewStyles};
 
-/// skills command plugin.
+/// The plugin's backend: serves the skill palette commands and the `skills-selection/v1` and
+/// `context-selection/v1` services.
 #[derive(Default)]
 pub struct SkillsPlugin;
 
@@ -305,6 +307,8 @@ bcode_plugin_sdk::declared_plugin!(
     frontend = product_registrations(),
 );
 
+/// Build the terminal registry: the `skills.list` and `skills.active` surfaces that the palette
+/// commands open, and the `skills.close` keymap action.
 #[must_use]
 pub fn skills_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
     let mut registry = bcode_plugin_sdk::tui::PluginTuiRegistry::default();

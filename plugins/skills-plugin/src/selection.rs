@@ -105,6 +105,7 @@ pub fn prepare(input: &SelectionRequest) -> PreparedSelection {
 }
 
 /// Apply complete valid advice, promoting confident usefulness while retaining baseline remainder.
+/// Protected candidates keep their positions.
 #[must_use]
 pub fn apply(input: &ApplyRequest) -> SelectionResult {
     let baseline = || SelectionResult {

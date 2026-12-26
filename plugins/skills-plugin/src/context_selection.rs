@@ -119,6 +119,7 @@ pub fn prepare(input: &SelectionRequest) -> selection::PreparedSelection {
 
 /// Retain baseline on unavailable/malformed advice; admit whole snippets without truncation.
 /// Invalid producer envelopes admit nothing: the host must retain its original baseline.
+/// In a valid envelope, protected snippets are always admitted and do not count against the budget.
 #[must_use]
 pub fn apply(input: &ApplyRequest) -> SelectionResult {
     if !valid(&input.selection) {

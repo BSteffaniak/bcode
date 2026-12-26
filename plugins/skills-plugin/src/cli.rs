@@ -1,4 +1,4 @@
-//! Statically bundled skills CLI contribution.
+//! Skills CLI contribution, for either packaging mode.
 
 use bcode_client::BcodeClient;
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
