@@ -38573,6 +38573,7 @@ mod tests {
     }
 
     include!("session_operations/submission_tests.rs");
+    mod bedrock_thinking;
     mod judgement_quality;
     mod provider_retry;
     mod tool_argument_repetition;

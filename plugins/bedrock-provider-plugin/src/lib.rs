@@ -8,6 +8,7 @@ mod converse_diagnostics;
 mod diagnostics;
 
 mod cli;
+mod thinking_replay;
 mod usage;
 #[cfg(test)]
 use bcode_model::TokenUsage;
@@ -24,10 +25,10 @@ use aws_sdk_bedrockruntime::types::{
     ContentBlock as BedrockContentBlock, ContentBlockDelta, ContentBlockStart, ConversationRole,
     ConverseStreamOutput, ImageBlock, ImageFormat, ImageSource, InferenceConfiguration,
     JsonSchemaDefinition, Message as BedrockMessage, OutputConfig, OutputFormat,
-    OutputFormatStructure, OutputFormatType, ReasoningContentBlockDelta, ResponseStream,
-    SpecificToolChoice, StopReason as BedrockStopReason, SystemContentBlock, Tool,
-    ToolChoice as BedrockToolChoice, ToolConfiguration, ToolInputSchema, ToolResultBlock,
-    ToolResultContentBlock, ToolResultStatus, ToolSpecification, ToolUseBlock,
+    OutputFormatStructure, OutputFormatType, ReasoningContentBlock, ReasoningContentBlockDelta,
+    ReasoningTextBlock, ResponseStream, SpecificToolChoice, StopReason as BedrockStopReason,
+    SystemContentBlock, Tool, ToolChoice as BedrockToolChoice, ToolConfiguration, ToolInputSchema,
+    ToolResultBlock, ToolResultContentBlock, ToolResultStatus, ToolSpecification, ToolUseBlock,
 };
 use aws_smithy_types::Blob;
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
@@ -54,6 +55,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use thinking_replay::{ReplayRefusal, ThinkingRecorder, ThinkingSurface};
 
 const PROVIDER_ID: &str = "bcode.bedrock";
 /// Catalog provider id for Bedrock models, as used in
@@ -305,7 +307,9 @@ impl ModelProvider for BedrockProviderPlugin {
     }
 
     async fn models(&self, _cx: &Call, request: ModelListRequest) -> author::Result<ModelList> {
-        Ok(self.model_list(&request).await)
+        let mut list = self.model_list(&request).await;
+        declare_thinking_replay(&mut list.models, request.selected_model_id.as_deref());
+        Ok(list)
     }
 
     async fn validate_config(
@@ -482,17 +486,17 @@ fn validate_bedrock_request(
             "Bedrock model metadata does not guarantee parallel tool-call generation",
         ));
     }
-    if request.conversation_reuse.mode.is_enabled()
-        || request
-            .conversation_reuse
-            .previous_provider_response_id
-            .is_some()
-        || request.conversation_reuse.provider_state.is_some()
+    // Opaque provider state carries signed thinking; see `thinking_replay`. A surface that has no
+    // use for it ignores it.
+    if request
+        .conversation_reuse
+        .previous_provider_response_id
+        .is_some()
     {
         return Err(provider_error(
             "bedrock_conversation_reuse_unsupported",
             ProviderErrorCategory::UnsupportedFeature,
-            "Bedrock provider-native conversation reuse is not supported by this adapter",
+            "Bedrock cannot continue from a previous provider response id",
         ));
     }
     if !request.provider_context.request.is_empty() {
@@ -688,19 +692,51 @@ async fn stream_bedrock_turn_attempt(
     let responses_surface = route == EffectiveBedrockRoute::OpenAiResponses;
     validate_bedrock_request(request, responses_surface)?;
     let selection = resolve_turn_model_selection(request, &settings, turn, &discovery).await?;
-    let name_map = bedrock_tool_name_map(&request.tools);
     if responses_surface {
+        let name_map = bedrock_tool_name_map(&request.tools);
         return stream_mantle_openai_turn(request, &settings, &selection, turn, name_map).await;
     }
-    if route == EffectiveBedrockRoute::AnthropicMessages {
-        return stream_mantle_anthropic_turn(request, &settings, &selection, turn, name_map).await;
+    let outcome =
+        stream_claude_surface_turn(request, route, &settings, &selection, turn, &discovery).await;
+    let Err(error) = &outcome else {
+        return outcome;
+    };
+    let Some(refusal) = thinking_replay::refusal(request, &selection.model_ids, error) else {
+        return outcome;
+    };
+    // The host rebuilds every later request from the stored state, so discarding it first makes
+    // sure that no retry or later round repeats the refused replay.
+    turn.push(thinking_replay::discarded_state());
+    if refusal == ReplayRefusal::DuringStream {
+        return outcome;
     }
-    let client = bedrock_client(&settings).await;
+    turn.push(ProviderTurnEvent::Warning {
+        message: "Bedrock refused a request with earlier thinking; retrying without it".to_string(),
+    });
+    let mut request = request.clone();
+    request.conversation_reuse.provider_state = None;
+    stream_claude_surface_turn(&request, route, &settings, &selection, turn, &discovery).await
+}
+
+/// Stream one turn over Converse or Anthropic Messages, the surfaces that replay thinking.
+async fn stream_claude_surface_turn(
+    request: &ModelTurnRequest,
+    route: EffectiveBedrockRoute,
+    settings: &Settings,
+    selection: &ModelSelection,
+    turn: &TurnState,
+    discovery: &Arc<Mutex<DiscoveryCache>>,
+) -> Result<StreamOutcome, ProviderError> {
+    let name_map = bedrock_tool_name_map(&request.tools);
+    if route == EffectiveBedrockRoute::AnthropicMessages {
+        return stream_mantle_anthropic_turn(request, settings, selection, turn, name_map).await;
+    }
+    let client = bedrock_client(settings).await;
     if request.provider_context.api_surface == Some(bcode_model::ModelApiSurface::Messages) {
         return stream_bedrock_messages_turn(
             request,
             &client,
-            &selection,
+            selection,
             settings.region.as_deref(),
             turn,
             name_map,
@@ -708,7 +744,7 @@ async fn stream_bedrock_turn_attempt(
         .await;
     }
     stream_bedrock_converse_turn(
-        request, &client, &settings, &selection, turn, &discovery, name_map,
+        request, &client, settings, selection, turn, discovery, name_map,
     )
     .await
 }
@@ -775,7 +811,13 @@ async fn stream_bedrock_converse_turn(
                     "received_response",
                     &converse_diagnostics::ResponseRecord::default(),
                 );
-                return read_bedrock_stream(response.stream, turn, name_map.clone()).await;
+                return read_bedrock_stream(
+                    response.stream,
+                    turn,
+                    name_map.clone(),
+                    ThinkingRecorder::new(request, ThinkingSurface::Converse, model_id),
+                )
+                .await;
             }
             Err(error) => {
                 let error = bedrock_sdk_error(&error);
@@ -889,6 +931,7 @@ async fn stream_mantle_anthropic_turn(
             synthetic.clone(),
             provider_request.prompt_cache.ttl_seconds,
             model_id,
+            ThinkingRecorder::new(request, ThinkingSurface::Messages, model_id),
         )
         .await;
     }
@@ -1773,6 +1816,11 @@ async fn mantle_status_error(response: reqwest::Response) -> ProviderError {
     };
     let mut error = provider_error("bedrock_mantle_http_error", category, message);
     error.request_id = request_id;
+    error.sources.push(ProviderErrorSource {
+        source: "http_status".to_string(),
+        code: Some(status.as_u16().to_string()),
+        message: None,
+    });
     error.retry = retry_hint_from_body(&body).map(Box::new);
     error
 }
@@ -1884,6 +1932,7 @@ async fn read_mantle_anthropic_stream(
     synthetic: Option<SyntheticStructuredOutput>,
     cache_ttl_seconds: Option<u64>,
     model_id: &str,
+    thinking: ThinkingRecorder,
 ) -> Result<StreamOutcome, ProviderError> {
     let mut decoder = MantleSseDecoder::default();
     let mut accumulator = AnthropicMessagesAccumulator::new_with_pricing_context(
@@ -1892,6 +1941,7 @@ async fn read_mantle_anthropic_stream(
         cache_ttl_seconds,
         Some(bcode_model::model_billing_scope_from_effective_id(model_id)),
     );
+    accumulator.thinking = thinking;
     loop {
         if turn.is_cancelled() {
             return Ok(StreamOutcome::Cancelled);
@@ -2057,6 +2107,7 @@ async fn send_bedrock_messages_request(
         synthetic,
         request.prompt_cache.ttl_seconds,
         model_id,
+        ThinkingRecorder::new(request, ThinkingSurface::Messages, model_id),
     )
     .await
 }
@@ -2234,6 +2285,7 @@ async fn read_anthropic_messages_stream(
     synthetic: Option<SyntheticStructuredOutput>,
     cache_ttl_seconds: Option<u64>,
     model_id: &str,
+    thinking: ThinkingRecorder,
 ) -> Result<StreamOutcome, ProviderError> {
     let mut accumulator = AnthropicMessagesAccumulator::new_with_pricing_context(
         name_map,
@@ -2241,6 +2293,7 @@ async fn read_anthropic_messages_stream(
         cache_ttl_seconds,
         Some(bcode_model::model_billing_scope_from_effective_id(model_id)),
     );
+    accumulator.thinking = thinking;
     loop {
         if turn.is_cancelled() {
             return Ok(StreamOutcome::Cancelled);
@@ -2320,6 +2373,7 @@ struct AnthropicMessagesAccumulator {
     ///
     /// These carry opaque evidence only and must never produce a readable part.
     redacted_reasoning_blocks: BTreeSet<u32>,
+    thinking: ThinkingRecorder,
     saw_tool_call: bool,
     synthetic_output_emitted: bool,
     synthetic_call_indexes: BTreeSet<u32>,
@@ -2378,6 +2432,7 @@ impl AnthropicMessagesAccumulator {
             tool_calls: BTreeMap::new(),
             reasoning_blocks: BTreeMap::new(),
             redacted_reasoning_blocks: BTreeSet::new(),
+            thinking: ThinkingRecorder::default(),
             saw_tool_call: false,
             synthetic_output_emitted: false,
             synthetic_call_indexes: BTreeSet::new(),
@@ -2476,6 +2531,7 @@ impl AnthropicMessagesAccumulator {
                     self.synthetic_call_indexes.insert(index);
                 } else {
                     self.saw_tool_call = true;
+                    self.thinking.tool_use(index, &id);
                     turn.push(ProviderTurnEvent::ToolCallStarted {
                         call_id: id.clone(),
                         name: original_tool_name(&name, &self.name_map),
@@ -2499,10 +2555,21 @@ impl AnthropicMessagesAccumulator {
                         order: index,
                     },
                 });
-                if block_type == "redacted_thinking" {
+                let field = |name| {
+                    block
+                        .get(name)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                };
+                if block_type == "thinking" {
+                    self.thinking
+                        .thinking(index, field("thinking"), field("signature"));
+                } else {
+                    self.thinking.redacted(index, field("data"));
                     // Redacted thinking never streams a `thinking_delta`, so without opaque
                     // evidence the activity would finish with no parts and no explanation.
-                    // Only the fact of redaction is recorded; provider bytes never leave here.
+                    // Only the fact of redaction is reported; the bytes go to the private
+                    // provider state alone.
                     self.redacted_reasoning_blocks.insert(index);
                     turn.push(ProviderTurnEvent::ReasoningActivity {
                         event: bcode_session_models::ReasoningActivityEvent::OpaqueObserved {
@@ -2533,6 +2600,7 @@ impl AnthropicMessagesAccumulator {
                     .and_then(serde_json::Value::as_str)
                     .filter(|text| !text.is_empty())
                 {
+                    self.thinking.text(index, text);
                     turn.push(ProviderTurnEvent::TextDelta {
                         text: text.to_string(),
                     });
@@ -2564,6 +2632,7 @@ impl AnthropicMessagesAccumulator {
                     .and_then(serde_json::Value::as_str)
                     .filter(|text| !text.is_empty())
                 {
+                    self.thinking.thinking(index, text, "");
                     self.reasoning_blocks
                         .entry(index)
                         .or_default()
@@ -2579,6 +2648,12 @@ impl AnthropicMessagesAccumulator {
                             text: text.to_string(),
                         },
                     });
+                }
+            }
+            Some("signature_delta") => {
+                if let Some(signature) = delta.get("signature").and_then(serde_json::Value::as_str)
+                {
+                    self.thinking.thinking(index, "", signature);
                 }
             }
             _ => {}
@@ -2672,6 +2747,9 @@ impl AnthropicMessagesAccumulator {
         }
         for call in calls {
             turn.push(ProviderTurnEvent::ToolCallFinished { call });
+        }
+        if let Some(state) = self.thinking.finish() {
+            turn.push(state);
         }
         Ok(())
     }
@@ -2836,8 +2914,10 @@ async fn read_bedrock_stream(
     >,
     turn: &TurnState,
     name_map: BTreeMap<String, String>,
+    thinking: ThinkingRecorder,
 ) -> Result<StreamOutcome, ProviderError> {
     let mut accumulator = StreamAccumulator::new(name_map);
+    accumulator.thinking = thinking;
     loop {
         if turn.is_cancelled() {
             return Ok(StreamOutcome::Cancelled);
@@ -2866,12 +2946,18 @@ async fn read_bedrock_stream(
     }
 }
 
+/// Order of a Converse content block. The service numbers the blocks of a message from zero.
+fn converse_block_order(content_block_index: i32) -> u32 {
+    u32::try_from(content_block_index).unwrap_or_default()
+}
+
 #[derive(Debug)]
 struct StreamAccumulator {
     tool_calls: BTreeMap<i32, ToolCallAccumulator>,
     saw_tool_call: bool,
     stop_reason: Option<StopReason>,
     reasoning_blocks: BTreeMap<i32, String>,
+    thinking: ThinkingRecorder,
     name_map: BTreeMap<String, String>,
     saw_message_stop: bool,
     usage: bcode_model_provider_runtime::UsageRecorder<'static>,
@@ -2884,6 +2970,7 @@ impl StreamAccumulator {
             saw_tool_call: false,
             stop_reason: None,
             reasoning_blocks: BTreeMap::new(),
+            thinking: ThinkingRecorder::default(),
             name_map,
             saw_message_stop: false,
             usage: bcode_model_provider_runtime::UsageRecorder::new(
@@ -2910,6 +2997,10 @@ impl StreamAccumulator {
                     entry.id = Some(tool_use.tool_use_id().to_string());
                     entry.name = Some(tool_use.name().to_string());
                     self.saw_tool_call = true;
+                    self.thinking.tool_use(
+                        converse_block_order(event.content_block_index()),
+                        tool_use.tool_use_id(),
+                    );
                     turn.push(ProviderTurnEvent::ToolCallStarted {
                         call_id: tool_use.tool_use_id().to_string(),
                         name: original_tool_name(tool_use.name(), &self.name_map),
@@ -2918,6 +3009,8 @@ impl StreamAccumulator {
             }
             ConverseStreamOutput::ContentBlockDelta(event) => match event.delta() {
                 Some(ContentBlockDelta::Text(text)) if !text.is_empty() => {
+                    self.thinking
+                        .text(converse_block_order(event.content_block_index()), text);
                     turn.push(ProviderTurnEvent::TextDelta { text: text.clone() });
                 }
                 Some(ContentBlockDelta::ToolUse(delta)) => {
@@ -2958,6 +3051,9 @@ impl StreamAccumulator {
                 // from a truncated round. Calls stay unfinished so the host has them reissued.
                 if self.saw_tool_call && !matches!(self.stop_reason, Some(StopReason::MaxTokens)) {
                     self.finish_tool_calls(turn)?;
+                    if let Some(state) = self.thinking.finish() {
+                        turn.push(state);
+                    }
                 }
                 // `messageStop` is not the last Converse event: the trailing `metadata` event
                 // carries `usage`, which is the only source of provider-exact request input
@@ -2976,7 +3072,7 @@ impl StreamAccumulator {
         delta: &ReasoningContentBlockDelta,
         turn: &TurnState,
     ) {
-        let part_order = u32::try_from(content_block_index).unwrap_or_default();
+        let part_order = converse_block_order(content_block_index);
         let activity_id = format!("bedrock-reasoning-{content_block_index}");
         let part_id = format!("raw-{part_order}");
         let started = self.reasoning_blocks.contains_key(&content_block_index);
@@ -2991,7 +3087,11 @@ impl StreamAccumulator {
             });
         }
         match delta {
+            ReasoningContentBlockDelta::Signature(signature) => {
+                self.thinking.thinking(part_order, "", signature);
+            }
             ReasoningContentBlockDelta::Text(text) if !text.is_empty() => {
+                self.thinking.thinking(part_order, text, "");
                 self.reasoning_blocks
                     .entry(content_block_index)
                     .or_default()
@@ -3008,7 +3108,8 @@ impl StreamAccumulator {
                     },
                 });
             }
-            ReasoningContentBlockDelta::RedactedContent(_) => {
+            ReasoningContentBlockDelta::RedactedContent(content) => {
+                self.thinking.redacted_bytes(part_order, content.as_ref());
                 turn.push(ProviderTurnEvent::ReasoningActivity {
                     event: bcode_session_models::ReasoningActivityEvent::OpaqueObserved {
                         activity_id,
@@ -3022,7 +3123,7 @@ impl StreamAccumulator {
 
     fn finish_reasoning(&mut self, turn: &TurnState) {
         for (content_block_index, text) in std::mem::take(&mut self.reasoning_blocks) {
-            let part_order = u32::try_from(content_block_index).unwrap_or_default();
+            let part_order = converse_block_order(content_block_index);
             let activity_id = format!("bedrock-reasoning-{content_block_index}");
             if !text.is_empty() {
                 turn.push(ProviderTurnEvent::ReasoningActivity {
@@ -3258,6 +3359,8 @@ fn build_anthropic_messages_request_value(
     model_id: &str,
     region: Option<&str>,
 ) -> Result<serde_json::Map<String, serde_json::Value>, ProviderError> {
+    let request = thinking_replay::prepare(request, ThinkingSurface::Messages, model_id);
+    let request = request.as_ref();
     let mut body = serde_json::Map::new();
     body.insert(
         "anthropic_version".to_string(),
@@ -3503,7 +3606,12 @@ fn anthropic_content_blocks(
                     );
                 }
             }
-            ContentBlock::ProviderExtension { .. } | ContentBlock::Text { .. } => {}
+            ContentBlock::ProviderExtension { .. } => {
+                if let Some(thinking) = thinking_replay::thinking_block(block) {
+                    blocks.push(serde_json::json!(thinking));
+                }
+            }
+            ContentBlock::Text { .. } => {}
         }
     }
     Ok(blocks)
@@ -3535,8 +3643,8 @@ fn anthropic_tool_choice(request: &ModelTurnRequest) -> Result<serde_json::Value
 ///
 /// Newer Claude generations (Opus 4.8 and the Mythos preview line) default to `omitted`, which
 /// redacts thinking content and returns only opaque continuation state. Bcode always asks for
-/// readable thinking so reasoning presentation has content to show. The adapter drops the
-/// signature either way, so thinking is not replayed on later turns.
+/// readable thinking so reasoning presentation has content to show. The signature is the same either
+/// way; [`thinking_replay`] returns it with the tool results.
 ///
 /// This applies to the adaptive thinking shape only. Budget-thinking models reject the field with
 /// `thinking.enabled.display: Extra inputs are not permitted` (verified against
@@ -3730,6 +3838,8 @@ fn build_converse_request(
     model_id: String,
     region: Option<&str>,
 ) -> Result<BedrockConverseRequest, ProviderError> {
+    let request = thinking_replay::prepare(request, ThinkingSurface::Converse, &model_id);
+    let request = request.as_ref();
     let thinking_display = anthropic_thinking_display(region, &model_id);
     let mut output_config = bedrock_output_config(request)?;
     let mut additional_model_request_fields =
@@ -3940,9 +4050,16 @@ fn bedrock_content_blocks(
     message: &ModelMessage,
 ) -> Result<Vec<BedrockContentBlock>, ProviderError> {
     let mut blocks = Vec::new();
-    let text = joined_text_content(message);
-    if !text.is_empty() {
-        blocks.push(BedrockContentBlock::Text(text));
+    // Signed thinking must keep its place among the other blocks, so such a message is not joined.
+    let keeps_order = message
+        .content
+        .iter()
+        .any(|block| thinking_replay::thinking_block(block).is_some());
+    if !keeps_order {
+        let text = joined_text_content(message);
+        if !text.is_empty() {
+            blocks.push(BedrockContentBlock::Text(text));
+        }
     }
     for image in message_image_blocks(message) {
         blocks.push(BedrockContentBlock::Image(bedrock_image_block(image)?));
@@ -4005,12 +4122,47 @@ fn bedrock_content_blocks(
             ContentBlock::CachePoint { .. } => {
                 blocks.push(BedrockContentBlock::CachePoint(default_cache_point()));
             }
-            ContentBlock::Text { .. }
-            | ContentBlock::Image { .. }
-            | ContentBlock::ProviderExtension { .. } => {}
+            ContentBlock::Text { text } if keeps_order && !text.is_empty() => {
+                blocks.push(BedrockContentBlock::Text(text.clone()));
+            }
+            ContentBlock::ProviderExtension { .. } => {
+                if let Some(thinking) = thinking_replay::thinking_block(block) {
+                    blocks.push(converse_thinking_block(thinking)?);
+                }
+            }
+            ContentBlock::Text { .. } | ContentBlock::Image { .. } => {}
         }
     }
     Ok(blocks)
+}
+
+fn converse_thinking_block(
+    block: thinking_replay::Block,
+) -> Result<BedrockContentBlock, ProviderError> {
+    let reasoning = match block {
+        thinking_replay::Block::Thinking {
+            thinking,
+            signature,
+        } => ReasoningContentBlock::ReasoningText(
+            ReasoningTextBlock::builder()
+                .text(thinking)
+                .signature(signature)
+                .build()
+                .map_err(|error| build_error(&error))?,
+        ),
+        thinking_replay::Block::RedactedThinking { data } => {
+            ReasoningContentBlock::RedactedContent(Blob::new(
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|error| build_error(&error))?,
+            ))
+        }
+        thinking_replay::Block::Text { text } => return Ok(BedrockContentBlock::Text(text)),
+        thinking_replay::Block::ToolUse { .. } => {
+            return Err(build_error("a tool call is not a thinking block"));
+        }
+    };
+    Ok(BedrockContentBlock::ReasoningContent(reasoning))
 }
 
 fn message_image_blocks(
@@ -4990,6 +5142,28 @@ fn bedrock_model_capabilities() -> BTreeSet<ModelCapability> {
     ]
     .into_iter()
     .collect()
+}
+
+/// Declare opaque provider state for the models that may return signed Claude thinking, so the host
+/// stores the state of [`thinking_replay`] and sends it back.
+///
+/// The catalog cannot declare it. A selected Claude model that is known only to the catalog is
+/// therefore listed here as well.
+fn declare_thinking_replay(models: &mut Vec<ModelInfo>, selected_model_id: Option<&str>) {
+    if let Some(selected) = selected_model_id
+        && thinking_replay::may_be_claude(selected)
+        && !models.iter().any(|model| model.model_id == selected)
+    {
+        models.extend(model_infos_from_ids(&[selected.to_owned()], None));
+    }
+    for model in models {
+        if thinking_replay::may_be_claude(&model.model_id) {
+            bcode_model::insert_sorted_unique(
+                &mut model.cache.capabilities,
+                bcode_model::ModelCacheCapability::ProviderState,
+            );
+        }
+    }
 }
 
 fn apply_cached_pricing(
@@ -11836,6 +12010,9 @@ mod tests {
 
         request.provider_context.request.clear();
         request.conversation_reuse.mode = bcode_model::ConversationReuseMode::Auto;
+        request.conversation_reuse.provider_state = Some(serde_json::json!({}));
+        validate_bedrock_request(&request, false).expect("opaque provider state is accepted");
+        request.conversation_reuse.previous_provider_response_id = Some("response".to_string());
         let error = validate_bedrock_request(&request, false).expect_err("reuse must fail");
         assert_eq!(error.code, "bedrock_conversation_reuse_unsupported");
     }

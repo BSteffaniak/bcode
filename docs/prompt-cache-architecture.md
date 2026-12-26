@@ -212,6 +212,30 @@ Retained items are bounded per conversation (`MAX_RETAINED_REASONING_ITEMS`,
 bound at once, so the resulting prefix break happens rarely instead of on every later response.
 The state remains provider-private: the host stores and returns it without interpreting it.
 
+## Claude thinking replay on Bedrock
+
+Claude expects the thinking of a response that called tools back together with the tool results,
+signed and unchanged. The Bedrock plugin keeps it in its opaque `provider_state`, on Converse and
+on the Anthropic Messages surface: for every response with tool calls the exact order of thinking,
+redacted thinking, text and calls. The next request rebuilds that response as one assistant message.
+
+A round is replayed completely or not at all. It is left out when its calls or text are no longer
+in the transcript as recorded, or when the effective model or wire surface differs. Final answers
+without a tool call are not kept, because the API does not need their thinking. Earlier tool rounds
+keep their thinking in later turns, so that the request prefix does not change.
+
+With a thinking budget the API refuses to continue a tool loop that lost its first thinking block.
+Such a request goes out without thinking. Adaptive thinking has no such rule.
+
+If Bedrock refuses a request with replayed thinking as invalid, the plugin discards all recorded
+thinking of the conversation, since the refusal does not say which round it means. When nothing was
+streamed yet, it sends the request once more without that thinking, under the rule above. A refusal
+inside the stream ends the attempt. A refused replay is never sent again.
+
+Retained rounds are bounded per conversation (`MAX_RETAINED_ROUNDS`, `MAX_RETAINED_BYTES`) and
+evicted in bulk as above, except the round that began the open tool loop. Setting
+`model.conversation_reuse.mode = "off"` keeps the host from storing any of this.
+
 ## Related documents
 
 * `docs/model-provider-contract.md` — conformance and capability truthfulness

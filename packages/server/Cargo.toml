@@ -90,6 +90,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 bcode_atlas_tui = { workspace = true }
+bcode_bedrock_provider_plugin = { workspace = true }
 bcode_bundled_plugins = { workspace = true, features = [
     "static-bundled-antigravity-harness-plugin",
     "static-bundled-claude-code-plugin",

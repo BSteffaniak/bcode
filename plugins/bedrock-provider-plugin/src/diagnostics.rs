@@ -49,6 +49,11 @@ fn redact(value: &mut Value) {
             {
                 *value = Value::String("[REDACTED]".into());
             }
+            if fields.get("type").and_then(Value::as_str) == Some("redacted_thinking")
+                && let Some(data) = fields.get_mut("data")
+            {
+                *data = Value::String("[REDACTED]".into());
+            }
             for (key, value) in fields {
                 let key = key.to_ascii_lowercase().replace(['-', '_'], "");
                 if matches!(
@@ -87,6 +92,7 @@ fn redact(value: &mut Value) {
                         | "providerprivatedata"
                         | "provideropaque"
                         | "providermetadata"
+                        | "providerstate"
                         | "diagnosticcontext"
                         | "error"
                         | "providermessage"
@@ -459,7 +465,9 @@ mod tests {
                 {"type":"provider_metadata", "key":"optimization", "value":"private"},
                 {"type":"provider_extension", "value":{"arbitrary":"private"}},
                 {"type":"tool_call", "value":{"answer":42}},
-                {"redactedContent":"private", "thought_signature":"private"}
+                {"redactedContent":"private", "thought_signature":"private"},
+                {"type":"redacted_thinking", "data":"private"},
+                {"provider_state":{"rounds":["private"]}}
             ],
             "usage":{"input_tokens":7}, "provider_metadata":{"arbitrary":"private"}
         });
