@@ -42,10 +42,15 @@ impl Bucket {
             "the address must be that of the bucket, such as https://ACCOUNT.r2.cloudflarestorage.com/BUCKET",
         )?;
         let region = region.unwrap_or_else(|| usual_region(host));
-        let [key_id, secret] = [key_id, secret].map(|text| text.trim().to_owned());
+        let [region, key_id, secret] = [region, key_id, secret].map(|text| text.trim().to_owned());
         let whole =
             |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_graphic());
-        if !whole(&key_id) || !whole(&secret) || !whole(&region) {
+        if !whole(&region) {
+            return Err(
+                "the region must be the service's name for it, such as eu-west-1".to_owned(),
+            );
+        }
+        if !whole(&key_id) || !whole(&secret) {
             return Err("this is not an access key".to_owned());
         }
         Ok(Self {
@@ -456,6 +461,24 @@ mod tests {
         ] {
             assert!(bucket(address).is_err(), "{address}");
         }
+    }
+
+    #[test]
+    fn a_wrong_region_is_not_blamed_on_the_key() {
+        let new = |region: &str, key_id: &str| {
+            let address = "https://box.s3.amazonaws.com";
+            Bucket::new(address, Some(region.into()), key_id.into(), "secret".into())
+        };
+        for region in ["", " ", "eu west 1"] {
+            let error = new(region, "id").expect_err("region");
+            assert!(error.contains("region"), "{error}");
+        }
+        let error = new("eu-west-1", "").expect_err("key");
+        assert!(error.contains("access key"), "{error}");
+        assert_eq!(
+            new(" eu-west-1\n", "id").expect("bucket").region,
+            "eu-west-1"
+        );
     }
 
     /// A service on this computer that gives each request to `answer`, one connection at a time.
