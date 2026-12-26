@@ -115,7 +115,8 @@ const fn scalar(parameter: &Parameter) -> bool {
 }
 
 /// Return the recursively expandable operand of supported POSIX scalar parameter operators.
-/// Errors mean unsupported syntax; `Ok(None)` means no operand.
+/// Errors mean unsupported syntax or a plain parameter such as `$name`; `Ok(None)` means
+/// no operand.
 pub fn parameter_operand(expr: &ParameterExpr) -> Result<Option<&str>, ()> {
     let (parameter, operand) = match expr {
         ParameterExpr::UseDefaultValues {
