@@ -400,6 +400,18 @@ pub fn template_line(
     Line::from_spans(spans)
 }
 
+/// Replace control characters with spaces byte-for-byte, so byte offsets into the original
+/// text stay valid (A15).
+pub(super) fn sanitize(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let replaced = c.is_control();
+            let count = if replaced { c.len_utf8() } else { 1 };
+            std::iter::repeat_n(if replaced { ' ' } else { c }, count)
+        })
+        .collect()
+}
+
 /// A styled span (re-exported convenience for producers).
 #[must_use]
 pub fn span(text: impl Into<String>, style: Style) -> Span {
