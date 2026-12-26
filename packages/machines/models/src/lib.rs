@@ -3,6 +3,8 @@
 #![allow(clippy::multiple_crate_versions)]
 
 //! The contract between Bcode's machine commands and the services machines run on.
+//!
+//! It also holds a separate contract, [`store`], for services that keep files for machines.
 
 /// The contract generated from `bpdl/machine-provider.bpdl`.
 #[allow(
