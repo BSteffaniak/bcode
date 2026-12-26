@@ -1,3 +1,6 @@
+//! PDF document plugin: the `document.extract` and `document.status` tools, direct text
+//! extraction for other packages, and page rasterization in [`raster`].
+
 #![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
@@ -355,6 +358,13 @@ impl DocumentPlugin {
     }
 }
 
+/// Input to PDF text extraction, built by deserializing its fields `url`, `path`, `max_bytes`
+/// and `timeout_ms`, all optional.
+///
+/// Exactly one of `url` (`http://` or `https://`) and `path` must be nonempty. `max_bytes`
+/// defaults to 20 MiB and is clamped to between 1 byte and 100 MiB; it limits the returned text
+/// and also cuts off a downloaded PDF before it is parsed. `timeout_ms` applies only to the
+/// download and defaults to 30 seconds.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ExtractRequest {
     #[serde(default)]
@@ -369,12 +379,23 @@ pub struct ExtractRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExtractResponse {
+    /// The requested URL (not the one reached after redirects) or the local path.
     pub source: String,
+    /// Always `application/pdf`.
     pub content_type: String,
+    /// Always `document_extraction`.
     pub artifact_kind: String,
+    /// The extracted text, cut after `max_bytes` bytes. A character split by the cut becomes
+    /// U+FFFD, which can leave the text slightly longer than the limit.
     pub text: String,
+    /// Whether the extracted text was longer than `max_bytes`. It does not report a download
+    /// that was cut off.
     pub truncated: bool,
+    /// The backend whose text was kept: `native` or `pdftotext`.
     pub extractor: String,
+    /// Why that backend's text was kept, when there is a reason to report: it scored higher than
+    /// the other's, native extraction failed, or native text was very short and `pdftotext` was
+    /// not available.
     pub fallback_used: Option<String>,
 }
 
@@ -419,8 +440,10 @@ enum DocumentError {
 ///
 /// # Errors
 ///
-/// Returns an error when the runtime cannot start, the path is not a readable PDF, native and
-/// fallback extraction fail, or extraction exceeds configured bounds.
+/// Returns an error when the runtime or scratch directory cannot be created, the path is empty or
+/// lacks a `.pdf` extension, `pdftotext` is installed but fails (even if native extraction
+/// succeeded), or native extraction fails and `pdftotext` is not available. Text over 20 MiB is
+/// truncated, not an error.
 pub fn extract_document_path(path: &Path) -> Result<ExtractResponse, String> {
     let runtime = ProviderRuntime::new().map_err(|error| error.to_string())?;
     runtime
@@ -441,8 +464,14 @@ pub fn extract_document_path(path: &Path) -> Result<ExtractResponse, String> {
 ///
 /// # Errors
 ///
-/// Returns an error for an invalid source, download or I/O failure, unsupported input, extraction
-/// failure, timeout, or configured size-limit violation.
+/// Returns an error for an invalid source, download failure or timeout, I/O failure, input without
+/// a `.pdf` extension (for a URL, no `.pdf` in the address reached after redirects), or extraction
+/// failure, including a failing installed `pdftotext`. Exceeding `max_bytes` is not itself an
+/// error, and the HTTP status is not checked.
+///
+/// # Panics
+///
+/// For a URL source, panics if not polled within a Tokio runtime that has I/O and time enabled.
 pub async fn extract_document(request: ExtractRequest) -> Result<ExtractResponse, String> {
     extract_async(request, None)
         .await
@@ -891,6 +920,8 @@ bcode_plugin_sdk::declared_plugin!(
     frontend = product_registrations(),
 );
 
+/// Terminal UI registry with the adapter that renders the request, extraction result and status
+/// cards declared in the plugin manifest.
 #[cfg(feature = "tui")]
 #[must_use]
 pub fn document_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {

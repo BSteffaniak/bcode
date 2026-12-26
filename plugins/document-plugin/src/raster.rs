@@ -12,9 +12,13 @@ use std::{
 /// and image files are removed when the operation finishes. Callers must obtain
 /// authorization before transmitting the returned private image to a provider.
 ///
+/// `page` counts from 1. The result is a PNG scaled so that its longer side is
+/// 1600 pixels. The call blocks, and polls `cancelled` while the rasterizer runs.
+///
 /// # Errors
 /// Returns an error for invalid limits, missing Poppler, cancellation, timeout,
-/// invalid PDFs, missing pages, or oversized output.
+/// invalid PDFs, missing pages, temporary-file I/O failure, or output that is
+/// oversized or not a PNG.
 pub fn rasterize_pdf_page(
     pdf: &[u8],
     page: u16,
