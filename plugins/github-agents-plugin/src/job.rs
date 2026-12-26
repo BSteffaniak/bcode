@@ -1,4 +1,5 @@
 //! What agents do: a job of the repository, or one that comes with Bcode.
+use crate::git::run;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 use std::path::Path;
@@ -133,17 +134,34 @@ fn bundled(name: &str) -> Option<Result<toml::Table, String>> {
     Some(toml::from_str(text).map_err(|error| error.to_string()))
 }
 
-/// Whether two versions of a Rust file differ in documentation comments and blank lines alone.
-pub fn only_docs_differ(before: &str, after: &str) -> bool {
-    fn code(text: &str) -> impl Iterator<Item = &str> {
-        text.lines().map(str::trim_end).filter(|line| {
+/// Whether two versions of a Rust file differ in documentation comments and layout alone. A comment
+/// on a part of a declaration can make rustfmt spread that over several lines, so versions that look
+/// different are compared once more as rustfmt, set up as in the directory, writes them without
+/// their documentation.
+pub fn only_docs_differ(directory: &Path, before: &str, after: &str) -> bool {
+    let (before, after) = (code(before), code(after));
+    let formatted = |text: &str| {
+        let arguments = ["--edition", "2024", "--emit", "stdout"];
+        run(directory, "rustfmt", &arguments, Some(text)).ok()
+    };
+    before == after
+        || formatted(&before)
+            .zip(formatted(&after))
+            .is_some_and(|(before, after)| before == after)
+}
+
+/// The lines that are neither blank nor documentation.
+fn code(text: &str) -> String {
+    text.lines()
+        .map(str::trim_end)
+        .filter(|line| {
             let line = line.trim_start();
             let doc =
                 line.starts_with("//!") || (line.starts_with("///") && !line.starts_with("////"));
             !doc && !line.is_empty()
         })
-    }
-    code(before).eq(code(after))
+        .flat_map(|line| [line, "\n"])
+        .collect()
 }
 
 #[cfg(test)]
@@ -186,16 +204,33 @@ mod tests {
 
     #[test]
     fn code_and_ordinary_comments_are_not_documentation() {
+        let here = Path::new(".");
         let before = "// why\nfn a() {}\n";
         assert!(only_docs_differ(
+            here,
             before,
             "//! Mod.\n\n// why\n/// Does.\nfn a() {}\n"
         ));
-        assert!(!only_docs_differ(before, "/// Does.\nfn a() {}\n"));
-        assert!(!only_docs_differ(before, "// why\nfn a() { b() }\n"));
+        assert!(!only_docs_differ(here, before, "/// Does.\nfn a() {}\n"));
+        assert!(!only_docs_differ(here, before, "// why\nfn a() { b() }\n"));
         assert!(!only_docs_differ(
+            here,
             before,
             "// why\n//// not docs\nfn a() {}\n"
         ));
+    }
+
+    #[test]
+    fn documentation_may_need_another_layout() {
+        let here = Path::new(".");
+        let before = "enum E {\n    A { x: &'static str },\n}\nconst B: &str = \"a b\";\n";
+        let after = "enum E {\n    A {\n        /// X.\n        x: &'static str,\n    },\n}\n\
+                     const B: &str = \"a b\";\n";
+        assert!(only_docs_differ(here, before, after));
+        let other = after.replace("a b", "a  b");
+        assert!(
+            !only_docs_differ(here, before, &other),
+            "text is not layout"
+        );
     }
 }

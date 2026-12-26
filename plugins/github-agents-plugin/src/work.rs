@@ -262,7 +262,7 @@ impl Work<'_> {
                 };
                 if !before
                     .zip(after)
-                    .is_some_and(|(before, after)| only_docs_differ(&before, &after))
+                    .is_some_and(|(before, after)| only_docs_differ(checkout, &before, &after))
                 {
                     return Err(format!(
                         "{file}: something other than documentation comments changed"

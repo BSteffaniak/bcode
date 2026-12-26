@@ -20,8 +20,9 @@ do not restate names or types in other words. Private items need documentation o
 one is wrong. Do not add code examples.
 
 Change nothing but lines that begin with `///` or `//!`, in `{path}/src`. Code, attributes and other
-comments must stay exactly as they are; a change to them discards all your work. Follow the style of
-the code around, and wrap lines as it does.
+comments must stay exactly as they are; a change to them discards all your work. Only the layout may
+change, where documenting the parts of a declaration on one line makes rustfmt spread it over several.
+Follow the style of the code around, and wrap lines as it does.
 '''
 title = "Rustdoc accuracy"
 verify = "cargo doc --workspace --no-deps --locked"
