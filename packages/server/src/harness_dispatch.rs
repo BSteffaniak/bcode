@@ -172,7 +172,8 @@ pub trait ManagedSessionBackend: Send + Sync {
     /// whether one was sent (or retired), so the caller can look again promptly.
     ///
     /// # Errors
-    /// The default never fails. Implementations fail when the input cannot be read or sent.
+    /// The default never fails. Implementations fail when the queue cannot be read or updated,
+    /// not when sending fails.
     fn release_queued_input<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -186,7 +187,8 @@ pub trait ManagedSessionBackend: Send + Sync {
     /// user. Returns whether any was answered.
     ///
     /// # Errors
-    /// The default never fails. Implementations fail when an answer cannot be delivered.
+    /// The default never fails. Implementations fail when the session's state cannot be read; an
+    /// approval whose answer cannot be delivered stays with the user.
     fn apply_agent_policy<'a>(
         &'a self,
         caller: &'a ManagedCaller,

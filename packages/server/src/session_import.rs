@@ -833,7 +833,9 @@ pub async fn import_external_session(
     Ok((session.id, importable.warnings))
 }
 
-/// Why importing a named file failed. Codes are stable; nothing was imported on failure.
+/// Why importing a named file failed.
+///
+/// Codes are stable. After `session_import_failed` a partly imported session can remain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportFileError {
     /// Stable failure code.

@@ -56,7 +56,10 @@ pub struct XrayHttpConfig {
     /// Exact serialized browser origins; empty denies all Origin-bearing requests.
     /// Only HTTP loopback origins are permitted. No wildcards, `null`, or credentials.
     pub allowed_origins: BTreeSet<String>,
-    /// Shared request/stream admission bound (1..=128), not a raw TCP socket cap.
+    /// Observation streams admitted at once (1..=128).
+    ///
+    /// Other requests have a fixed limit of their own. Open sockets are capped at four more
+    /// than this.
     pub max_connections: usize,
     /// Optional consumer-requested cutoff, followed by engine finalization.
     /// `None` (the default) keeps subscriptions hot across idle periods and turns,
