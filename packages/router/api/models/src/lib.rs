@@ -13,7 +13,9 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
-    /// Disable provider-level extended thinking when possible.
+    /// Request no provider-level extended thinking.
+    ///
+    /// Upstreams are sent no effort, so their default applies.
     #[serde(alias = "off")]
     None,
     /// Minimal provider-level thinking.
@@ -41,24 +43,34 @@ impl ReasoningEffort {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChatCompletionRequest {
     /// Configured model id, or a routing selector such as `brouter/auto`,
-    /// `group:<name>`, or `profile:<name>`.
+    /// `group:<name>`, or `profile:<name>`. An unknown group or profile name is
+    /// ignored.
     pub model: String,
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
+    /// The Anthropic adapter drops it when it enables extended thinking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
+    /// The Anthropic adapter defaults it to 1024 and raises it to fit a
+    /// thinking budget; the Codex adapter ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// When `None`, brouter's server may set it from its routing decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
+    /// The Anthropic adapter ignores tools; the Codex adapter keeps only
+    /// function tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<Value>>,
+    /// Ignored by the Anthropic and Codex adapters; the latter always sends
+    /// `auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<Value>,
+    /// Ignored by the Anthropic and Codex adapters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<Value>,
     /// Free-form request metadata, from which brouter reads routing hints and
@@ -68,6 +80,8 @@ pub struct ChatCompletionRequest {
     /// Top-level fields without a dedicated field here. They are forwarded to
     /// OpenAI-compatible upstreams unless the provider is configured to omit
     /// them; the Anthropic and Codex adapters do not forward them wholesale.
+    /// brouter's server overwrites `service_tier` if its routing decision has
+    /// one.
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -83,12 +97,17 @@ impl ChatCompletionRequest {
 /// A single chat message.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMessage {
+    /// The Anthropic adapter drops messages whose role is not `system`, `user`,
+    /// or `assistant`, including `developer` and `tool`.
     pub role: String,
     pub content: MessageContent,
+    /// Not forwarded by the Anthropic and Codex adapters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Not forwarded by the Anthropic adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<Value>>,
+    /// The Codex adapter drops a `tool` message without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     /// Provider-specific fields that aren't part of the canonical schema
@@ -105,6 +124,8 @@ pub struct ChatMessage {
 pub enum MessageContent {
     Text(String),
     /// Array of raw content-part objects, such as text or image parts.
+    ///
+    /// The Codex adapter forwards only their text.
     Parts(Vec<Value>),
     /// Explicit `null`, as on assistant turns that only call tools.
     Null,
