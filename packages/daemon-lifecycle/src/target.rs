@@ -22,7 +22,8 @@ pub enum DaemonTargetError {
         "no uniquely verified running daemon matches the explicit target; start the selected Bcode artifact with the selected state and configuration"
     )]
     Unavailable,
-    /// The serving daemon does not match the verified target and compatibility contract.
+    /// The serving daemon does not match the verified target and compatibility contract, or the
+    /// verified executable has since changed or become unreadable.
     #[error(
         "serving daemon identity, state or storage compatibility does not match the explicit target"
     )]
@@ -68,7 +69,8 @@ impl DaemonTarget {
     ///
     /// # Errors
     /// Rejects invalid paths/digests, changed executable bytes, unsupported identity output,
-    /// incomplete/ambiguous discovery, unavailable daemons and incompatible live status.
+    /// incomplete/ambiguous discovery, unavailable daemons, incompatible live status and an
+    /// artifact registered only under another IPC protocol version.
     pub async fn verify(
         executable: PathBuf,
         expected_sha256: String,
@@ -202,7 +204,8 @@ impl DaemonTarget {
     /// Validate every live connection against the selected artifact and current portable
     /// protocol/storage contract. A new process instance is allowed only with identical facts.
     /// # Errors
-    /// Rejects mismatched or missing identities, future/older protocol and storage contracts.
+    /// Rejects mismatched or missing identities, future/older protocol and storage contracts, and
+    /// changed or unreadable executable bytes.
     pub fn verify_status(&self, status: &DaemonStatus) -> Result<(), DaemonTargetError> {
         self.verify_executable()?;
         if status.namespace != self.namespace

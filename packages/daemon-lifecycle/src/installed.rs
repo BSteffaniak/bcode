@@ -118,8 +118,8 @@ pub enum InstalledDaemonStartError {
 ///
 /// * [`InstalledDaemonStartError::Spawn`] when the executable cannot run.
 /// * [`InstalledDaemonStartError::Timeout`] when the command does not finish in `timeout`.
-/// * [`InstalledDaemonStartError::Failed`] when it exits unsuccessfully; carries its error
-///   output.
+/// * [`InstalledDaemonStartError::Failed`] when it exits unsuccessfully (carries its error
+///   output, or its exit status if there is none) or waiting for it fails.
 pub async fn start_installed_daemon(
     executable: &Path,
     timeout: Duration,

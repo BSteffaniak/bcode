@@ -12,9 +12,13 @@ pub use bcode_ipc::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeExecutionAuthority {
+    /// The instance still holds its execution lifetime lock.
     Live,
+    /// The instance's published lifetime lock has been released.
     Released,
+    /// No lifetime evidence was found for the instance.
     Missing,
+    /// The evidence is unsupported, does not match the instance or cannot be checked.
     Unverifiable,
 }
 

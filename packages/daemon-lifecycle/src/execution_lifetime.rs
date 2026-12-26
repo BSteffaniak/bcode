@@ -94,15 +94,12 @@ fn admission_file(root: &Path) -> io::Result<File> {
 }
 
 impl ExecutionMaintenance {
-    /// Fence startup and execution in this state location during offline maintenance.
-    ///
-    /// # Errors
-    /// Rejects active upgraded execution owners, unsafe paths and IO failures.
     /// Publish a released maintenance coordinator after a fenced offline transfer.
     /// The caller must retain this exclusive guard until the store transaction commits.
     ///
     /// # Errors
-    /// Rejects reused identities, unsupported paths or persistence failures.
+    /// Rejects a `root` other than the fenced one, missing or reused identities, unsupported
+    /// paths or persistence failures.
     pub fn publish_coordinator(&self, root: &Path, record: &DaemonRecord) -> io::Result<()> {
         if root.canonicalize()? != self.root {
             return Err(invalid());
@@ -117,7 +114,8 @@ impl ExecutionMaintenance {
     /// are never removed.
     ///
     /// # Errors
-    /// Rejects a symlinked/non-directory image root and reports filesystem failures.
+    /// Rejects a symlinked/non-directory image root, fails while the image lock is held or cannot
+    /// be taken, and reports filesystem failures.
     pub fn remove_daemon_images(&self) -> io::Result<()> {
         let _image_guard = super::try_acquire_daemon_image_cleanup_lock(&self.root)
             .map_err(|_| invalid())?
@@ -210,7 +208,8 @@ impl ExecutionLifetime {
     /// Publish a new instance's durable execution lifetime before admitting any work.
     ///
     /// # Errors
-    /// Returns an error for missing identity, reused instance IDs, unsafe paths or IO failure.
+    /// Returns an error for active offline maintenance, missing identity, reused instance IDs,
+    /// unsafe paths or IO failure.
     pub fn begin(root: &Path, record: &DaemonRecord) -> io::Result<Self> {
         let execution_admission = admission_file(root)?;
         execution_admission

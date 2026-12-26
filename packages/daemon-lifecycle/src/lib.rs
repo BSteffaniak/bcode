@@ -2,7 +2,7 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! Daemon lifecycle registry and cleanup models.
+//! Daemon lifecycle: registry records, startup, cached executable images and cleanup.
 
 pub mod application;
 
@@ -64,10 +64,10 @@ pub const BCODE_EXECUTABLE_DIGEST_ENV: &str = "BCODE_EXECUTABLE_DIGEST";
 /// longer matches a current daemon and is treated as foreign rather than local.
 pub const DAEMON_RECORD_SCHEMA_VERSION: u32 = 5;
 
-/// Errors returned by daemon lifecycle registry operations.
+/// Errors returned by daemon lifecycle registry and daemon image operations.
 #[derive(Debug, Error)]
 pub enum DaemonLifecycleError {
-    /// Registry I/O failed.
+    /// Registry, executable, image or lock I/O failed, or a daemon target was refused.
     #[error("daemon registry I/O error at {}: {source}", path.display())]
     Io {
         /// Path associated with the failed operation.
@@ -75,7 +75,7 @@ pub enum DaemonLifecycleError {
         /// Original I/O error.
         source: std::io::Error,
     },
-    /// Registry serialization failed.
+    /// JSON serialization or deserialization of a record or image metadata failed.
     #[error("daemon registry serialization error: {0}")]
     Serialize(#[from] serde_json::Error),
     /// System time was before the Unix epoch.
@@ -153,12 +153,11 @@ pub struct DaemonRecord {
     /// Durable session-storage writer epoch supported by this daemon, when known.
     #[serde(default)]
     pub storage_writer_epoch: Option<u32>,
-    /// Identity of the durable state location this daemon serves.
+    /// Identity of the runtime scope (state root and config directory) this daemon serves.
     ///
-    /// Records already live under the state location they describe, so this is
-    /// corroborating evidence rather than the routing key. It lets classification
-    /// surface a record copied or inherited from another location instead of
-    /// silently treating it as local.
+    /// It is part of the registry file name, so daemons with different scopes keep
+    /// separate records. A record whose scope is not this process's, such as one
+    /// copied or inherited from another location, is never contacted.
     #[serde(default)]
     pub state_location_id: Option<String>,
     /// Process identifier, when available.
@@ -174,7 +173,7 @@ pub struct DaemonRecord {
     pub executable_digest: Option<String>,
     /// Daemon start time in Unix milliseconds.
     pub started_at_unix_ms: u64,
-    /// Last registry write/update time in Unix milliseconds.
+    /// Time the record was built, in Unix milliseconds; this crate does not refresh it.
     pub last_seen_unix_ms: u64,
     /// Random per-process identity token.
     pub instance_id: String,
@@ -185,7 +184,8 @@ impl DaemonRecord {
     ///
     /// # Errors
     ///
-    /// Returns an error when the system clock is before the Unix epoch.
+    /// Returns an error when `executable_path` cannot be opened or read, or the system clock
+    /// is before the Unix epoch.
     pub fn current(
         endpoint: &IpcEndpoint,
         log_path: PathBuf,
@@ -329,7 +329,8 @@ pub fn read_records(state_dir: &Path) -> Vec<(PathBuf, DaemonRecord)> {
 ///
 /// # Errors
 /// Returns a secret-safe IO error for missing/unsafe registry roots, unknown entry types, invalid
-/// records, duplicate namespaces/instances, or exhausted entry/record-byte budgets.
+/// records, duplicate namespace/scope pairs or instances, exhausted entry/record-byte budgets, or
+/// an `entry_budget` of zero or above 4096.
 pub fn read_records_strict(
     state_dir: &Path,
     entry_budget: usize,
@@ -446,7 +447,7 @@ fn remove_record_if_instance_removed(
 /// # Errors
 ///
 /// Returns an error when reading or removing the registry file fails for reasons
-/// other than not found.
+/// other than not found, or when its contents are not a decodable record.
 pub fn remove_record_if_instance(
     path: &Path,
     instance_id: &str,
@@ -494,13 +495,13 @@ pub enum DaemonRecordClassification {
     CurrentHealthy,
     /// Historical daemon responded with the exact persisted identity.
     HistoricalExactResponsive,
-    /// Endpoint could not be decoded with the current protocol, but independent process evidence
-    /// exactly identifies the historical daemon.
+    /// Endpoint accepted a connection but gave no usable handshake response, while independent
+    /// process evidence exactly identifies the recorded daemon.
     HistoricalProcessVerifiedProtocolUnsupported,
     /// An endpoint responded, but its identity does not match this record.
     ResponsiveIdentityMismatch,
-    /// Endpoint is unreachable and positive process evidence proves the recorded process is gone
-    /// or replaced.
+    /// Positive process evidence proves the recorded process is gone or replaced, and its
+    /// endpoint is unreachable or, for a target that may not be contacted, was not tried.
     UnreachableStale,
     /// Evidence is incomplete or ambiguous; callers must preserve the record.
     Unverifiable,
@@ -611,7 +612,8 @@ fn process_identity_evidence(record: &DaemonRecord) -> ProcessIdentityEvidence {
 ///
 /// # Errors
 /// Rejects foreign artifacts, executable bytes, state locations, and unsupported endpoints
-/// before opening any transport connection.
+/// before opening any transport connection. Also fails when the current executable cannot be
+/// opened or hashed.
 pub fn pinned_daemon_endpoint(record: &DaemonRecord) -> Result<IpcEndpoint, DaemonLifecycleError> {
     let digest = initialize_artifact_bootstrap()?.digest()?;
     if record.artifact_id.as_ref() != Some(&bcode_ipc::ArtifactId::current())
@@ -640,6 +642,10 @@ pub fn pinned_daemon_endpoint(record: &DaemonRecord) -> Result<IpcEndpoint, Daem
 }
 
 /// Classify one daemon record without mutating registry or endpoint state.
+///
+/// A record that [`pinned_daemon_endpoint`] rejects is never contacted, so it is only ever
+/// [`DaemonRecordClassification::UnreachableStale`] or
+/// [`DaemonRecordClassification::Unverifiable`].
 pub async fn classify_daemon_record(record: &DaemonRecord) -> DaemonRecordClassification {
     if pinned_daemon_endpoint(record).is_err() {
         // Foreign endpoints must never be contacted, even for liveness probes.
@@ -718,7 +724,8 @@ pub async fn classified_records(
 ///
 /// # Errors
 ///
-/// Returns an error if the registry directory cannot be read.
+/// Returns an error if the registry directory or a record file in it cannot be read. A missing
+/// directory is not an error.
 pub async fn namespace_has_live_or_ambiguous_evidence(
     state_dir: &Path,
     identity: &str,
@@ -767,8 +774,9 @@ pub async fn namespace_has_live_or_ambiguous_evidence(
 /// Return daemon registry records whose IPC endpoints currently respond and whose server identity
 /// matches the persisted instance record.
 ///
-/// Stale, malformed, or endpoint-reused records are excluded. This function does not mutate
-/// registry files.
+/// Stale, malformed, or endpoint-reused records are excluded, as are records that
+/// [`pinned_daemon_endpoint`] rejects, whether or not their daemons are running. This function
+/// does not mutate registry files.
 pub async fn live_records(state_dir: &Path) -> Vec<(PathBuf, DaemonRecord)> {
     let mut live = Vec::new();
     for (path, record) in read_records(state_dir) {
@@ -785,7 +793,8 @@ fn storage_writer_is_incompatible(record: &DaemonRecord, storage_writer_epoch: u
 
 /// Return live daemons that do not advertise `storage_writer_epoch`.
 ///
-/// Legacy records with no writer epoch are incompatible by default.
+/// Legacy records with no writer epoch are incompatible by default. Records that
+/// [`pinned_daemon_endpoint`] rejects cannot be verified as live, so they are never returned.
 pub async fn incompatible_storage_writer_records(
     state_dir: &Path,
     storage_writer_epoch: u32,
@@ -852,7 +861,9 @@ static ARTIFACT_BOOTSTRAP_INITIALIZATION: Mutex<()> = Mutex::new(());
 ///
 /// # Errors
 ///
-/// Returns an error when the current executable cannot be located or opened.
+/// Returns an error when the current executable cannot be located or opened, when a build
+/// without an embedded identity cannot be hashed or does not match an identity already resolved,
+/// or when the initialization lock is poisoned.
 pub fn initialize_artifact_bootstrap() -> Result<&'static ArtifactBootstrap, DaemonLifecycleError> {
     if let Some(bootstrap) = ARTIFACT_BOOTSTRAP.get() {
         return Ok(bootstrap);
@@ -968,7 +979,7 @@ impl ArtifactBootstrap {
         }
     }
 
-    /// Return the exact embedded artifact identity.
+    /// Return the exact artifact identity: embedded, or else derived from the executable digest.
     #[must_use]
     pub const fn artifact_id(&self) -> &bcode_ipc::ArtifactId {
         &self.artifact_id
@@ -1327,7 +1338,7 @@ impl PinnedBcodeExecutable {
         &self.digest
     }
 
-    /// Return the embedded process artifact identity.
+    /// Return the process artifact identity.
     #[must_use]
     pub fn artifact_id(&self) -> bcode_ipc::ArtifactId {
         bcode_ipc::ArtifactId::current()
@@ -1839,7 +1850,8 @@ fn retained_daemon_image_paths(
 ///
 /// # Errors
 ///
-/// Returns an error when reading registry evidence or removing image directories fails.
+/// Returns an error when taking the image lock, reading registry evidence, identifying the
+/// current executable or removing image directories fails.
 pub fn cleanup_stale_daemon_images(state_dir: &Path) -> Result<usize, DaemonLifecycleError> {
     cleanup_stale_daemon_images_retaining_artifacts(state_dir, &std::collections::BTreeSet::new())
 }
@@ -1857,7 +1869,8 @@ pub fn cleanup_stale_daemon_images(state_dir: &Path) -> Result<usize, DaemonLife
 ///
 /// # Errors
 ///
-/// Returns an error when reading registry evidence or removing image directories fails.
+/// Returns an error when taking the image lock, reading registry evidence, identifying the
+/// current executable or removing image directories fails.
 pub fn cleanup_stale_daemon_images_retaining_artifacts(
     state_dir: &Path,
     retained_artifact_ids: &std::collections::BTreeSet<String>,
@@ -3233,7 +3246,7 @@ impl EnsureDaemonOptions {
 /// Error returned when daemon process startup fails.
 #[derive(Debug, Error)]
 pub enum DaemonStartError {
-    /// Daemon lifecycle registry cleanup failed.
+    /// A daemon lifecycle operation failed.
     #[error("daemon lifecycle error: {0}")]
     Lifecycle(#[from] DaemonLifecycleError),
     /// Daemon process I/O failed.
@@ -3272,7 +3285,8 @@ pub enum DaemonStartError {
         /// Recent daemon log excerpt.
         recent_log: String,
     },
-    /// Daemon readiness was transient and failed a follow-up health check.
+    /// The daemon sent its readiness notification, but no handshake verified it before the
+    /// deadline.
     #[error(
         "daemon became ready but failed a follow-up health check; log: {log_path}\ntry `bcode server run` to see startup failures in the foreground\n\n{recent_log}"
     )]
@@ -3283,6 +3297,8 @@ pub enum DaemonStartError {
         recent_log: String,
     },
     /// A live process occupies the target endpoint but did not complete a compatible handshake.
+    /// This crate does not currently return it; its startup reports that case as
+    /// [`Self::StartTimeout`].
     #[error(
         "daemon endpoint {endpoint} is occupied by a live process that did not become ready; refusing to start a competing daemon"
     )]
@@ -3372,6 +3388,8 @@ fn diagnostic_startup_id() -> u128 {
 ///
 /// Uses the normal startup fence and image retention guard. Preparation is explicit
 /// so installer/build time can absorb first-execution OS validation without weakening it.
+/// Returns without preparing anything if a matching daemon answers while the startup lock is
+/// held elsewhere.
 ///
 /// # Errors
 /// Returns normal lifecycle errors or a failed cached-image identity probe.
@@ -3403,8 +3421,8 @@ pub async fn prepare_daemon_image(endpoint: &IpcEndpoint) -> Result<(), DaemonSt
 ///
 /// # Errors
 ///
-/// Returns an error when stale-record cleanup fails, spawning the daemon fails,
-/// or the daemon does not pass bounded readiness checks.
+/// Returns an error when startup coordination, stale endpoint cleanup, image preparation or
+/// spawning the daemon fails, or the daemon does not pass bounded readiness checks.
 pub async fn ensure_daemon_running(options: &EnsureDaemonOptions) -> Result<(), DaemonStartError> {
     ensure_daemon_running_with_budget(options, DEFAULT_STARTUP_BUDGET).await
 }
@@ -3633,8 +3651,8 @@ async fn daemon_child_has_a_new_session_and_process_group() {
 ///
 /// # Errors
 ///
-/// Returns an error when stale endpoint cleanup fails, the callback fails, or the daemon does not
-/// pass bounded readiness checks.
+/// Returns an error when startup coordination or stale endpoint cleanup fails, the callback
+/// fails, or the daemon does not pass bounded readiness checks.
 pub async fn ensure_daemon_running_in_process(
     options: &EnsureDaemonOptions,
     start: impl FnMut() -> Result<(), DaemonStartError>,
@@ -3755,6 +3773,9 @@ where
 ///
 /// Durable work fenced to an artifact can only be recovered by launching a daemon of exactly that
 /// identity. When no cached image remains, that work is unrecoverable rather than merely deferred.
+///
+/// This only checks that the artifact's image directory has some entry. It does not verify an
+/// image, and a leftover file such as the publication lock also counts.
 #[must_use]
 pub fn artifact_image_is_available(state_dir: &Path, artifact_id: &str) -> bool {
     let namespace = state_dir.join("daemon-images").join(artifact_id);
@@ -3803,7 +3824,8 @@ fn print_daemon_status(options: &EnsureDaemonOptions, status: &str) {
     }
 }
 
-/// Return the default daemon log path for the current namespace.
+/// Return the default daemon log path: `BCODE_DAEMON_LOG` when set, else a file for the
+/// current namespace under the default state directory.
 #[must_use]
 pub fn default_daemon_log_path() -> PathBuf {
     std::env::var_os("BCODE_DAEMON_LOG").map_or_else(
