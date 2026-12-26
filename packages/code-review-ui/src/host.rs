@@ -1699,23 +1699,7 @@ impl ReviewHost for StandaloneHost {
     }
 
     fn open_external(&self, url: &str) -> Result<(), HostError> {
-        let mut command = if cfg!(target_os = "macos") {
-            std::process::Command::new("open")
-        } else if cfg!(windows) {
-            let mut command = std::process::Command::new("cmd");
-            command.args(["/C", "start", ""]);
-            command
-        } else {
-            std::process::Command::new("xdg-open")
-        };
-        command
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(drop)
-            .map_err(|error| HostError::failed(error.to_string()))
+        open::that_detached(url).map_err(|error| HostError::failed(error.to_string()))
     }
 
     fn spawn(&self, task: HostTask) {

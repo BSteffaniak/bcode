@@ -43,30 +43,58 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), HostError> {
     Err(HostError::failed("no clipboard command is available"))
 }
 
-/// Open `url` with the platform's opener (`open`, `start` or `xdg-open`) without waiting.
-///
-/// On Windows the URL passes through `cmd`, which can run parts of it as commands (after `&`,
-/// for example), so do not pass untrusted URLs.
+/// Open `url` with the platform's opener without waiting for the application. No command
+/// interpreter reads the URL.
 ///
 /// # Errors
 ///
-/// * [`HostError`] when the opener cannot start.
+/// * [`HostError`] when the opener cannot start or fails at once.
 pub fn open_url(url: &str) -> Result<(), HostError> {
-    let mut command = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/C", "start", ""]);
-        command
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    command
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(drop)
+    open::that_detached(url)
         .map_err(|error| HostError::failed(format!("cannot open {url}: {error}")))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// The URL the test's child process opens.
+    const URL: &str = "BCODE_TEST_OPEN_URL";
+
+    /// The test runs itself in a child whose only opener records its arguments.
+    #[test]
+    fn the_opener_gets_the_url_as_one_argument() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(url) = std::env::var(URL) {
+            open_url(&url).expect("opened");
+            return;
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        let opener = directory.path().join("xdg-open");
+        std::fs::write(
+            &opener,
+            "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$1\" > \"$0.out\"\n",
+        )
+        .expect("opener");
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        for url in [
+            "https://example.test/pull/1",
+            "https://example.test/?a=1&b=2|c;d^e%20\"f\" $(g) `h` 'i'",
+        ] {
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "desktop::tests::the_opener_gets_the_url_as_one_argument",
+                ])
+                .env("PATH", directory.path())
+                .env(URL, url)
+                .status()
+                .expect("child");
+            assert!(status.success());
+            assert_eq!(
+                std::fs::read_to_string(directory.path().join("xdg-open.out")).expect("arguments"),
+                format!("1\n{url}\n")
+            );
+        }
+    }
 }

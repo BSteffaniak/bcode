@@ -33,28 +33,12 @@ pub trait GitUiHost: Send + Sync {
     }
 
     /// Open a web page (such as a pull request) in the user's browser, without suspending the
-    /// UI. The default runs the platform opener (`open`, `xdg-open`, `start`).
+    /// UI. The default asks the platform's opener, never a command interpreter.
     ///
     /// # Errors
     /// Returns a description when the opener cannot be started.
     fn open_url(&self, url: &str) -> Result<(), String> {
-        let mut command = if cfg!(target_os = "macos") {
-            std::process::Command::new("open")
-        } else if cfg!(windows) {
-            let mut command = std::process::Command::new("cmd");
-            command.args(["/C", "start", ""]);
-            command
-        } else {
-            std::process::Command::new("xdg-open")
-        };
-        command
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(drop)
-            .map_err(|error| error.to_string())
+        open::that_detached(url).map_err(|error| error.to_string())
     }
 }
 
@@ -63,3 +47,48 @@ pub trait GitUiHost: Send + Sync {
 pub struct StandaloneHost;
 
 impl GitUiHost for StandaloneHost {}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// The URL the test's child process opens.
+    const URL: &str = "BCODE_TEST_OPEN_URL";
+
+    /// The test runs itself in a child whose only opener records its arguments.
+    #[test]
+    fn the_opener_gets_the_url_as_one_argument() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(url) = std::env::var(URL) {
+            StandaloneHost.open_url(&url).expect("opened");
+            return;
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        let opener = directory.path().join("xdg-open");
+        std::fs::write(
+            &opener,
+            "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$1\" > \"$0.out\"\n",
+        )
+        .expect("opener");
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        for url in [
+            "https://example.test/pull/1",
+            "https://example.test/?a=1&b=2|c;d^e%20\"f\" $(g) `h` 'i'",
+        ] {
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "host::tests::the_opener_gets_the_url_as_one_argument",
+                ])
+                .env("PATH", directory.path())
+                .env(URL, url)
+                .status()
+                .expect("child");
+            assert!(status.success());
+            assert_eq!(
+                std::fs::read_to_string(directory.path().join("xdg-open.out")).expect("arguments"),
+                format!("1\n{url}\n")
+            );
+        }
+    }
+}

@@ -75,6 +75,7 @@ bmux_tui_runtime = { workspace = true, features = [
     "terminal-io",
 ] }
 clap = { workspace = true, features = ["derive", "std"] }
+open = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

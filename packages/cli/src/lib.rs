@@ -55,7 +55,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -11921,19 +11920,7 @@ fn plugin_selection_for_config(
 
 /// Launch the platform browser; reports whether the launcher started.
 fn open_browser(url: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    let command = ("open", vec![url]);
-    #[cfg(target_os = "windows")]
-    let command = ("cmd", vec!["/C", "start", url]);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let command = ("xdg-open", vec![url]);
-    Command::new(command.0)
-        .args(command.1)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
+    open::that_detached(url).is_ok()
 }
 
 fn list_plugins(roots: &[std::path::PathBuf], json: bool) -> Result<(), CliError> {

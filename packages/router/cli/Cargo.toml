@@ -32,6 +32,7 @@ brouter_server = { workspace = true }
 brouter_telemetry = { workspace = true }
 brouter_telemetry_models = { workspace = true }
 clap = { workspace = true, features = ["derive", "help", "std", "usage"] }
+open = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 rpassword = { workspace = true }
