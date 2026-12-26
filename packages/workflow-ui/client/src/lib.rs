@@ -102,7 +102,8 @@ pub fn service_error(code: &str, message: impl Into<String>) -> HostError {
 }
 
 /// This process's model selection as a recipe a run can act with after this process exits;
-/// with `offer_on_terminal`, first offering to save an environment-variable credential.
+/// with `offer_on_terminal`, first offering to save an environment-variable credential (see
+/// [`LaunchSelection::ClientOnTerminal`] for what that runs and changes).
 ///
 /// # Errors
 ///
@@ -258,7 +259,7 @@ impl WorkflowClient {
         .await
     }
 
-    /// Write a definition.
+    /// Write a definition, replacing the file if it exists.
     ///
     /// # Errors
     ///
@@ -380,6 +381,9 @@ impl WorkflowClient {
 
     /// Retry a run or task in a new run.
     ///
+    /// The new run repeats the whole definition with the same input, even for a task target,
+    /// and has no pre-approved tools.
+    ///
     /// # Errors
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
@@ -467,7 +471,8 @@ pub type OpenInbox = Arc<dyn Fn() -> HostFuture<()> + Send + Sync>;
 /// Options of a [`ServiceHost`].
 #[derive(Clone, Default)]
 pub struct ServiceHostOptions {
-    /// The workspace catalogs are discovered from and runs start in. Must be absolute.
+    /// The workspace catalogs are discovered from and runs start in. Must be absolute. With
+    /// `None`, no current workspace is searched, and saving a definition needs an absolute path.
     pub workspace: Option<PathBuf>,
     /// The session runs started here belong to.
     pub session: Option<String>,
@@ -497,7 +502,8 @@ pub enum LaunchSelection {
     Client,
     /// As [`LaunchSelection::Client`], first offering on the terminal to save a credential the
     /// selection reads from an environment variable. Only for hosts that do not draw on the
-    /// terminal.
+    /// terminal. Accepting runs this process's executable as `auth import --selected`, so it
+    /// must be `bcode`, and switches the remembered model selection to the saved profile.
     ClientOnTerminal,
 }
 
@@ -672,7 +678,8 @@ impl ServiceHost {
     /// current directory), and restyling when it changes ([`appearance`]). For hosts that draw
     /// on a terminal of their own; a host inside bcode presents the theme bcode gives it. The
     /// appearance is resolved when the UI starts ([`WorkflowUiHost::connect_redraw`]), so
-    /// commands that print need not read themes.
+    /// commands that print need not read themes. Problems found while reading it are not
+    /// reported.
     #[must_use]
     pub fn with_bcode_appearance(self) -> Self {
         *self

@@ -4,9 +4,10 @@
 //! that permission or question. The workflow UI and command line read the same pending
 //! requests through the same daemon operations the inbox uses (`list_permissions`,
 //! `list_pending_tool_exchanges`), build them with the inbox's own item builders
-//! ([`session_requests`], so they carry the inbox's ids, summaries and commands), and decide permissions through the permission
-//! owner exactly as `bcode inbox approve|deny` does. Nothing here grants authority: the owner
-//! decides whether the decision is accepted.
+//! ([`session_requests`], so they carry the inbox's ids and summaries, and its commands except
+//! the one that opens the run), and decide permissions through the permission owner exactly as
+//! `bcode inbox approve|deny` does. Nothing here grants authority: the owner decides whether the
+//! decision is accepted.
 
 use async_trait::async_trait;
 use bcode_client::BcodeClient;
@@ -25,7 +26,8 @@ pub trait PersonRequests: Send + Sync + 'static {
     /// * [`HostError`] when the daemon cannot list them.
     async fn pending(&self, session_id: &str) -> Result<Vec<PersonRequest>, HostError>;
 
-    /// Approve (optionally remembering) or deny `permission_id` through its owner. Returns
+    /// Approve or deny `permission_id` through its owner. `remember` asks it to remember either
+    /// decision, which only a request with [`PersonRequest::can_remember`] allows. Returns
     /// whether this call resolved it.
     ///
     /// # Errors
