@@ -30,6 +30,8 @@ pub mod bpdl {
 /// (serving, fence promotion and resources, library ranges, bridge messages). A page crosses
 /// it as its artifact metadata JSON ([`PageRef`]) and a page identity as a string, which
 /// readers validate into a [`PageId`].
+///
+/// `serve` does not load [`PageRef::libraries`]; inline them into the HTML first.
 pub use bpdl::page as contract;
 pub use bpdl::page::{
     FenceResourcesRequest, FenceResourcesUpdate, LibraryRange, ObserveMessageRequest,
@@ -222,7 +224,8 @@ pub enum StoragePolicy {
     /// In memory for the life of the rendering.
     #[default]
     Memory,
-    /// Persisted with the page.
+    /// Persisted in the session's page store by the terminal renderer, unless it exceeds the
+    /// engine's storage bound; the browser view ignores this.
     Persisted,
 }
 
@@ -237,7 +240,8 @@ pub enum PageOpen {
     Inline,
     /// In a panel over the transcript.
     Panel,
-    /// In a web browser through the local page origin.
+    /// In a web browser through the local page origin, or as [`Self::File`] when
+    /// `[page] browser` is `file`.
     Browser,
     /// As a self-contained `.html` file.
     File,
