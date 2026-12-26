@@ -13,7 +13,7 @@ const NOT_FOUND: &str = "machine_not_found";
 /// Keeps these identifiers apart from other providers'.
 const ID_PREFIX: &str = "ssh-";
 
-/// Runs as `sh -c REACH ssh -t|-T ADDRESS [COMMAND]`. The command arrives as letters and digits
+/// Runs as `sh -c REACH ssh -t|-T ADDRESS [COMMAND]`. The command arrives as Base64 text
 /// inside quotes that every login shell reads alike, and a POSIX shell runs it.
 const REACH: &str = r#"if [ $# -lt 3 ]; then exec "$0" "$1" -- "$2"; fi
 command=$(printf %s "$3" | base64 | tr -d '\n')
