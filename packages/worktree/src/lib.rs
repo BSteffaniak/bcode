@@ -43,7 +43,8 @@ pub enum WorktreeError {
 ///
 /// # Errors
 ///
-/// Returns an error when repository discovery or worktree listing fails.
+/// Returns an error when repository discovery or worktree listing fails, or the current
+/// worktree directory cannot be determined.
 pub fn list_worktrees(cwd: &Path) -> Result<WorktreeListResponse, WorktreeError> {
     let repo = discover_repo(cwd)?;
     let current_worktree = get_workdir(&repo)?;
@@ -105,8 +106,8 @@ impl RegisteredWorktree {
 ///
 /// # Errors
 ///
-/// Returns an error when repository discovery/listing fails, `path` cannot be canonicalized, or
-/// it is not registered with the discovered repository.
+/// Returns an error when repository discovery/listing fails, `path` or the repository root cannot
+/// be canonicalized, or `path` is not registered with the discovered repository.
 pub fn validate_registered_worktree(
     cwd: &Path,
     path: &Path,
@@ -134,10 +135,21 @@ pub fn validate_registered_worktree(
 
 /// Create a worktree using Bcode defaults and configuration.
 ///
+/// The repository is discovered from `cwd`, and a relative `request.path` resolves against its
+/// main worktree. This function does not act on `request.cwd`, `request.attach_session_id` or
+/// `request.new_session`; the response's `session` is always `None`.
+///
+/// Unless `request.no_setup` is set, the configured setup runs after creation (setup config
+/// files that fail to load are skipped), and `.envrc` is trusted when `direnv_allow` is on.
+///
 /// # Errors
 ///
-/// Returns an error when the request is invalid, git worktree creation fails,
-/// or automatic setup fails.
+/// Returns an error when the request is invalid, repository inspection fails, no unique name is
+/// free, the starting commit or source checkout cannot be resolved, or git worktree creation
+/// fails.
+///
+/// An error is also returned when reading the new checkout's `HEAD`, automatic setup, or
+/// `direnv allow` fails. These happen after creation, and the new worktree is not removed.
 pub fn create_worktree(
     config: &BcodeConfig,
     request: &WorktreeCreateRequest,
@@ -239,13 +251,14 @@ fn main_repo_root(
 /// Remove a registered worktree without deleting its branch.
 ///
 /// Without `force`, refuses dirty (including ignored), unverifiable, or unreferenced
-/// work. A detached HEAD must be retained by a branch, tag, or remote-tracking ref.
+/// work, and unfinished Git operations such as a merge, rebase, or bisect. A detached HEAD must be retained by a branch, tag, or remote-tracking ref.
 /// Retention protects the contribution; it does not assert integration or verification.
 ///
 /// # Errors
 ///
-/// Returns an error when repository discovery or removal fails, the target is the
-/// main worktree, or safe removal cannot be established without explicit force.
+/// Returns an error when repository discovery, listing, or removal fails, the target is not
+/// a registered worktree or is the main worktree, or safe removal cannot be established
+/// without explicit force.
 pub fn remove_worktree(
     cwd: &Path,
     path: &Path,
@@ -298,7 +311,7 @@ pub fn remove_worktree(
     })
 }
 
-/// Most suffixes tried for a unique name.
+/// Highest suffix tried for a unique name.
 const MAX_NAME_SUFFIX: u32 = 1000;
 
 /// `slug`, or the first `slug-N` whose derived path and branch are both free.
