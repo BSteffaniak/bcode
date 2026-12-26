@@ -199,6 +199,39 @@ pub async fn prepare(
     Ok(())
 }
 
+/// Have the machine's Bcode begin anew with settings that were just sent.
+///
+/// A running daemon reads settings for each new session, but keeps the plugins and the environment
+/// that it started with, and refuses sessions whose settings name other plugins. An idle one is
+/// stopped here, and starts by itself when it is needed. One that has work is left alone.
+pub async fn use_new_settings(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    let answer = remote(provider, machine, &login(STOP_IDLE), &[]).await?;
+    if let Some(reason) = not_restarted(&answer) {
+        eprintln!(
+            "{0}: Bcode there was not restarted ({reason}). New sessions use the new settings, \
+             except for environment variables, but it refuses them if the set of plugins changed. \
+             Repeat `bcode machine sync {0}` when its work is done.",
+            machine.name
+        );
+    }
+    Ok(())
+}
+
+const NOT_RESTARTED: &str = "--- bcode was not restarted: ";
+
+/// Why Bcode went on, in the answer of [`STOP_IDLE`].
+fn not_restarted(answer: &str) -> Option<&str> {
+    answer
+        .lines()
+        .find_map(|line| line.strip_prefix(NOT_RESTARTED))
+}
+
+/// Only when there is no daemon to stop, a failure means nothing: no socket, or nobody behind it.
+const STOP_IDLE: &str = r#"said=$(bcode server stop-if-idle --wait 2>&1) || case "$said" in
+*'(os error 2)'* | *'(os error 111)'* | *'(os error 61)'*) ;;
+*) echo "--- bcode was not restarted: $(echo "$said" | head -n 1)" ;;
+esac"#;
+
 /// Take the sign-ins that setup gave the machine off it, so that it can be copied. Copied
 /// configuration and files stay, with any keys written in them.
 pub async fn sign_out(
@@ -322,6 +355,19 @@ mod tests {
             let nested = login(&format!("printf %s {}", quote(word)));
             assert_eq!(shell(&nested), word);
         }
+    }
+
+    #[test]
+    fn a_daemon_that_goes_on_is_told_from_one_that_is_not_there() {
+        let answer = |bcode: &str| shell(&format!("bcode() {{ {bcode}; }}\n{STOP_IDLE}"));
+        let busy = answer("echo 'daemon_busy: daemon has active work' >&2; return 1");
+        assert_eq!(
+            not_restarted(&busy),
+            Some("daemon_busy: daemon has active work")
+        );
+        let absent = "echo 'No such file or directory (os error 2)' >&2; return 1";
+        assert_eq!(not_restarted(&answer(absent)), None);
+        assert_eq!(not_restarted(&answer("echo 'idle server stopping'")), None);
     }
 
     #[test]

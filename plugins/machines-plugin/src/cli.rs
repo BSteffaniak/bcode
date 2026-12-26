@@ -409,7 +409,8 @@ async fn run(command: Operation) -> Result<(), String> {
             }
             record.claude = claude.or(record.claude);
             let wares = Wares::read(&settings, provider, record, false).await?;
-            wares.set_up(provider, &machine).await
+            wares.set_up(provider, &machine).await?;
+            setup::use_new_settings(provider, &machine).await
         }
         Operation::Sync { name, all: _ } => sync(&providers, &settings, name.as_deref()).await,
         // Handled above: they need neither providers nor a daemon.
@@ -530,11 +531,15 @@ impl Wares {
         let before = record::load(&provider.info.provider_id, machine);
         // A computer the user already had is left alone, unless it has something to give back.
         let untouched = before.is_none_or(|before| before.sent == self.record.sent);
-        if !(provider.info.existing && self.share.is_empty() && untouched) {
+        let shares = !(provider.info.existing && self.share.is_empty() && untouched);
+        if shares {
             self.share.send(provider, machine, replace).await?;
         }
         if let Some(sign_in) = &self.sign_in {
             claude::apply(provider, machine, sign_in).await?;
+        }
+        if shares {
+            setup::use_new_settings(provider, machine).await?;
         }
         record::save(&provider.info.provider_id, machine, &self.record)
     }

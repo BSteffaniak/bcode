@@ -83,6 +83,11 @@ your credentials again, and keeps an edited `bcode.toml` as `bcode.toml.replaced
 it for every running machine you set up from this computer. Only `bcode machine setup NAME` copies the
 [`files`](#configuration) you list again and repeats your `setup` script.
 
+New sessions there use what was sent. For that, Bcode on the machine is restarted when it has nothing
+to do. While an agent works, it is left alone and you are told: new sessions then have the new
+settings, except for environment variables, and are refused if the set of plugins changed. Repeat
+`sync` when the work is done.
+
 ### Instructions
 
 Every agent on a machine can be told what you want of agents there, without you repeating it in each
