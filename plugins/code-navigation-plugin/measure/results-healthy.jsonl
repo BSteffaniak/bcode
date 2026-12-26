@@ -1,0 +1,14 @@
+{"bytes":278,"for_example":["  30: error: `OUT_DIR` not set, build scripts may have failed to run","  30: error: `OUT_DIR` not set, build scripts may have failed to run"],"mib":2200,"ms":9886.9,"path":"packages/agent-profile/src/lib.rs","problems":3}
+{"bytes":78,"for_example":[],"mib":3758,"ms":8543.4,"path":"packages/client/src/harness.rs","problems":0}
+{"bytes":78,"for_example":[],"mib":3758,"ms":74.2,"path":"packages/config/src/permissions.rs","problems":0}
+{"bytes":78,"for_example":[],"mib":3759,"ms":74.7,"path":"packages/path-display/src/lib.rs","problems":0}
+{"bytes":78,"for_example":[],"mib":3759,"ms":46.9,"path":"packages/plugin-sdk/src/tool_service.rs","problems":0}
+{"bytes":78,"for_example":[],"mib":5960,"ms":12005.8,"path":"packages/server/src/permission_mode.rs","problems":0}
+{"bytes":485,"for_example":["  47: error: `OUT_DIR` not set, build scripts may have failed to run","  47: error: `OUT_DIR` not set, build scripts may have failed to run"],"mib":5961,"ms":88.3,"path":"packages/tool/src/lib.rs","problems":6}
+{"bytes":78,"for_example":[],"mib":5972,"ms":223.1,"path":"plugins/document-plugin/src/lib.rs","problems":0}
+{"bytes":78,"for_example":[],"mib":5973,"ms":199.0,"path":"plugins/git-plugin/src/lib.rs","problems":0}
+{"bytes":78,"for_example":[],"mib":5976,"ms":242.4,"path":"plugins/ocr-plugin/src/lib.rs","problems":0}
+{"bytes":10198,"for_example":["  1: error: Could not resolve \"react\", but found it in a package.json. Deno expects the node_modules/ directory to be up to date. Did you forget to run `deno install`?","  1: error: Could not resolve \"react/jsx-runtime\", but found it in a package.json. Deno expects the node_modules/ directory to be up to date. Did you forget to run `deno install`?"],"mib":369,"ms":1892.8,"path":"packages/xray/web/src/App.tsx","problems":101}
+{"bytes":78,"for_example":[],"mib":371,"ms":32.3,"path":"packages/xray/web/src/api.ts","problems":0}
+{"bytes":78,"for_example":[],"mib":361,"ms":78.7,"path":"packages/xray/web/src/core/client.ts","problems":0}
+{"bytes":78,"for_example":[],"mib":366,"ms":49.1,"path":"packages/xray/web/src/core/store.ts","problems":0}

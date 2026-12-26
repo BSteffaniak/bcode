@@ -38,6 +38,7 @@ members = [
     "packages/page",
     "packages/page/models",
     "packages/page/engine",
+    "plugins/code-navigation-plugin",
     "plugins/ocr-plugin",
     "plugins/question-plugin",
     "plugins/bedrock-provider-plugin",
