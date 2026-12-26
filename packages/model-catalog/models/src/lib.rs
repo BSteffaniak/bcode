@@ -53,7 +53,8 @@ pub struct CatalogDocument {
     pub schema_version: String,
     /// Catalog revision, normally a git SHA or release identifier.
     pub catalog_revision: String,
-    /// Generation timestamp, encoded as RFC 3339 text.
+    /// Generation timestamp, encoded as RFC 3339 text. `1970-01-01T00:00:00Z` means that the
+    /// generator was given no time.
     pub generated_at: String,
     /// Providers keyed by stable provider id.
     #[serde(default)]
@@ -288,7 +289,8 @@ pub struct ModelCatalogEntry {
     /// Serving deployments with target-specific operational metadata.
     #[serde(default)]
     pub deployments: Vec<ModelDeployment>,
-    /// Live provider metadata overlaid from generated snapshots.
+    /// Live provider metadata overlaid from generated snapshots. A remote catalog overlay also sets
+    /// this, so its presence alone does not mean that the provider listed the model.
     #[serde(default)]
     pub live: Option<LiveModelMetadata>,
     /// Metadata source/verification data.

@@ -19,7 +19,8 @@ pub struct EvidenceScope {
     pub target: ModelSupportTarget,
     /// Digest of normalized serving endpoint (including routing path).
     pub endpoint_fingerprint: String,
-    /// Digest of stable authenticated account identity, not rotating credentials.
+    /// Digest of the authenticated account identity, or of the credential when the provider
+    /// integration knows no account identity. One account can then have several fingerprints.
     pub account_fingerprint: String,
 }
 

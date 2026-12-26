@@ -14,7 +14,8 @@ pub struct LiveCatalogSnapshot {
     pub schema_version: String,
     /// Provider id this snapshot describes.
     pub provider_id: String,
-    /// Generation timestamp, encoded as RFC 3339 text.
+    /// Generation timestamp, encoded as RFC 3339 text. `1970-01-01T00:00:00Z` means that the
+    /// generator was given no time.
     pub generated_at: String,
     /// Optional expiry timestamp, encoded as RFC 3339 text. Catalog merging does not enforce it.
     #[serde(default)]
@@ -62,7 +63,8 @@ pub struct LiveModel {
     /// Regions where this model was observed.
     #[serde(default)]
     pub regions: BTreeSet<String>,
-    /// Capability metadata returned or inferred from explicit provider API fields.
+    /// Capability metadata returned by the provider API or assumed by the discovery source. A
+    /// `false` flag does not mean unsupported.
     #[serde(default)]
     pub capabilities: CatalogCapabilities,
     /// Model context window in tokens, when returned by the provider API.
@@ -91,7 +93,7 @@ pub struct LiveModelMetadata {
     /// Regions where this model was observed.
     #[serde(default)]
     pub regions: BTreeSet<String>,
-    /// Last time this model was seen in a provider snapshot.
+    /// `generated_at` of the last provider snapshot that listed this model.
     #[serde(default)]
     pub last_seen_at: Option<String>,
     /// Live snapshot/provider source label. A `remote_` prefix marks data from a remote overlay.
