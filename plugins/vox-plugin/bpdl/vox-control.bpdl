@@ -19,12 +19,14 @@ interface vox-actions {
         toggle,
         /// Cancel current work.
         cancel,
+        /// Deliver a text once more of which nothing was delivered.
+        retry,
     }
 
     /// Acceptance is not a claim of transcription or delivery completion.
     @strict
     record action-response {
-        /// The local runtime accepted the action. Never retry automatically.
+        /// The local runtime accepted the action. Never repeat it automatically.
         accepted: bool,
     }
 

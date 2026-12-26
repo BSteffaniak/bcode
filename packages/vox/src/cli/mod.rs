@@ -48,6 +48,8 @@ enum Command {
     Toggle,
     /// Cancel active recording or processing without delivering its text.
     Cancel,
+    /// Deliver a refused text once more, if nothing of it was delivered yet.
+    Retry,
     /// Read service state; never includes transcript text.
     Status {
         /// Poll for state changes until interrupted (250 ms interval).
@@ -180,6 +182,9 @@ pub fn diagnostic(error: &Error) -> Cow<'static, str> {
             "required capability is not supported by this build or platform; run vox doctor"
         }
         Error::Partial(_) => "text delivery stopped after a part (no automatic retry)",
+        Error::NothingToRetry => {
+            "no text to retry: only a text of which nothing was delivered is kept, for a few minutes and until the next start or cancel"
+        }
         Error::Busy => "another Vox operation is active",
         Error::Cancelled => "operation cancelled",
         Error::Io(_) => "local IO failed; check files, permissions and the running Vox service",
@@ -203,6 +208,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Stop => control(Action::Stop, cli.json),
         Command::Toggle => control(Action::Toggle, cli.json),
         Command::Cancel => control(Action::Cancel, cli.json),
+        Command::Retry => control(Action::Retry, cli.json),
         Command::Status { watch } => status(watch, cli.json),
         Command::Transcribe(args) => {
             // Options replace settings, so only the result is validated.

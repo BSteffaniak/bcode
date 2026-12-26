@@ -20,6 +20,11 @@
 //! prevents sink entry; cancellation after it is cooperative via the sink token.
 //! No state mutex is held across sink calls, so shutdown cannot block on delivery.
 //!
+//! A text of which the sink refused to deliver anything is kept in memory: for
+//! `Action::Retry`, which delivers it once more, or `Handle::take_final_text`. It is dropped
+//! then, by the next start or cancel, and after `RETRY_LIMIT` in any case. A text that the
+//! sink can never deliver is not kept.
+//!
 //! A failed load leaves both workers running. The next start loads again.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -34,6 +39,10 @@ use crate::contracts::{
 
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_SAMPLE_RATE: u32 = 192_000;
+/// How long a text of which nothing was delivered is kept, including time in suspend.
+const RETRY_LIMIT: Duration = Duration::from_mins(5);
+/// Waiting itself does not notice a suspend, so look at least this often whether the time is over.
+const RETRY_LIMIT_CHECK: Duration = Duration::from_secs(10);
 
 // Host results are retained by the runtime, not sent through an external sink.
 // Fail closed if a future refactor accidentally routes host text here.
@@ -110,6 +119,7 @@ where
 }
 
 mod singleton;
+mod uptime;
 
 /// The rest of a load: slow, and run while the microphone may already record.
 type LoadEngine = Box<dyn FnOnce() -> Result<Engine>>;
@@ -246,15 +256,15 @@ where
                     Err(error) => shared.load_failed(&error),
                 }
             }
-            Work::Recognize(job) => {
+            Work::Finish(job) => {
+                let operation = job.operation;
                 let outcome = guarded(|| {
-                    engine.as_mut().map_or_else(
-                        || Err(panicked()),
-                        |engine| engine.recognize_and_deliver(shared, &job),
-                    )
+                    engine
+                        .as_mut()
+                        .map_or_else(|| Err(panicked()), |engine| engine.finish(shared, job))
                 });
                 let broken = outcome.is_none();
-                shared.complete(job.operation, outcome.unwrap_or_else(|| Err(panicked())));
+                shared.complete(operation, outcome.unwrap_or_else(|| Err(panicked())));
                 if broken {
                     guarded(|| engine = None);
                     shared.engine_broke();
@@ -399,12 +409,54 @@ fn record(shared: &Shared, claim: &mut Claim) -> Result<Option<Recording>> {
 }
 
 impl Engine {
-    fn recognize_and_deliver(&mut self, shared: &Shared, job: &Job) -> Result<Option<String>> {
+    /// Bring a job to its end: recognize it if it is a recording, and deliver the text.
+    fn finish(&mut self, shared: &Shared, job: Job) -> Result<Option<String>> {
         let Job {
             operation,
             cancel,
-            recording,
+            content,
         } = job;
+        let text = match content {
+            Content::Recording(recording) => self.recognize(&recording, &cancel)?,
+            Content::Text(text) => {
+                self.sink.before_retry(&cancel);
+                Some(text)
+            }
+        };
+        let Some(text) = text else {
+            return Ok(None);
+        };
+        shared.start_delivery(operation)?;
+        cancel.check()?;
+        if self.config.delivery == DeliveryMode::Host {
+            return Ok(Some(text));
+        }
+        // Exactly one attempt; error may mean partial delivery. Never retry unasked.
+        self.sink
+            .deliver(&text, &cancel)
+            .map_err(|error| match error {
+                // The contract of `TextSink`: a message without any of the text.
+                Error::Unsupported(reason) => {
+                    shared.keep_text(operation, text);
+                    self.refused(&reason)
+                }
+                // This text can never be delivered, so there is no use in keeping it.
+                Error::Invalid(reason) => self.refused(&reason),
+                Error::Partial(reason) => Error::Backend(format!(
+                    "only a part of the text was delivered; not retried: {reason}"
+                )),
+                _ => failure_error("text delivery failed; output may be partial; not retried"),
+            })?;
+        cancel.check()?;
+        Ok(None)
+    }
+
+    /// The final text of a recording. `None` without speech or words.
+    fn recognize(
+        &mut self,
+        recording: &Recording,
+        cancel: &Cancellation,
+    ) -> Result<Option<String>> {
         cancel.check()?;
         let speech = self
             .gate
@@ -429,29 +481,7 @@ impl Engine {
         if text.trim().is_empty() {
             return Ok(None);
         }
-        shared.start_delivery(*operation)?;
-        cancel.check()?;
-        if self.config.delivery == DeliveryMode::Host {
-            return Ok(Some(text));
-        }
-        // Exactly one attempt; error may mean partial delivery. Never retry.
-        self.sink
-            .deliver(&text, cancel)
-            .map_err(|error| match error {
-                // The contract of `TextSink`: a message without any of the text.
-                Error::Unsupported(reason) => {
-                    shared.keep_text(*operation, text);
-                    self.refused(&reason)
-                }
-                // This text can never be delivered, so there is no use in keeping it.
-                Error::Invalid(reason) => self.refused(&reason),
-                Error::Partial(reason) => Error::Backend(format!(
-                    "only a part of the text was delivered; not retried: {reason}"
-                )),
-                _ => failure_error("text delivery failed; output may be partial; not retried"),
-            })?;
-        cancel.check()?;
-        Ok(None)
+        Ok(Some(text))
     }
 
     fn refused(&self, reason: &str) -> Error {
@@ -514,12 +544,15 @@ impl Handle {
     /// Stop/toggle request finalization asynchronously. Cancellation immediately
     /// masks all later results, including failures, from the cancelled generation, and the
     /// next start is accepted at once. A start after a failed load loads again.
-    /// A new start or a cancel discards any unconsumed host result.
+    /// A new start or a cancel discards any unconsumed host result and any kept text.
+    ///
+    /// Retry delivers a text once more of which the sink refused to deliver anything, as a new
+    /// operation. The text is then no longer kept, unless nothing is delivered again.
     ///
     /// # Errors
-    /// Returns `Busy` for a start (including a toggle that resolves to start) while another
-    /// operation is neither finished nor cancelled, or a safe error after shutdown or when
-    /// IDs exhaust.
+    /// Returns `Busy` for a start (including a toggle that resolves to start) or a retry while
+    /// another operation is neither finished nor cancelled, `NothingToRetry` for a retry
+    /// without a kept text, or a safe error after shutdown or when IDs exhaust.
     pub fn action(&self, action: Action) -> Result<Status> {
         let shared = &self.controller.shared;
         let mut state = shared.lock();
@@ -540,17 +573,14 @@ impl Handle {
                 if state.active.is_some() {
                     return Err(Error::Busy);
                 }
-                let operation = state
-                    .generation
-                    .checked_add(1)
-                    .ok_or_else(|| failure_error("operation identifier exhausted"))?;
-                state.generation = operation;
+                let operation = state.next_operation()?;
                 if state.adapters == Adapters::Failed {
                     state.adapters = Adapters::Wanted;
                     state.load += 1;
                     state.microphone = None;
                 }
                 state.final_text = None;
+                state.kept = None;
                 state.active = Some(Active {
                     operation,
                     cancel: Cancellation::new(),
@@ -570,11 +600,37 @@ impl Handle {
                 // Loading goes on: the next start needs the adapters as well.
                 state.discard_active();
                 state.final_text = None;
+                state.kept = None;
                 state.status = Status::Idle;
+            }
+            Action::Retry => {
+                if state.active.is_some() {
+                    return Err(Error::Busy);
+                }
+                state.drop_expired();
+                if state.kept.is_none() {
+                    return Err(Error::NothingToRetry);
+                }
+                let operation = state.next_operation()?;
+                let cancel = Cancellation::new();
+                state.active = Some(Active {
+                    operation,
+                    cancel: cancel.clone(),
+                    stop: true,
+                    // There is nothing to record.
+                    claimed: true,
+                    started: Instant::now(),
+                });
+                state.job = state.kept.take().map(|kept| Job {
+                    operation,
+                    cancel,
+                    content: Content::Text(kept.text.text),
+                });
+                state.status = Status::Delivering { operation };
             }
             Action::Toggle => unreachable!("toggle is normalized above"),
         }
-        let status = state.status.clone();
+        let status = state.visible_status();
         drop(state);
         shared.changed.notify_all();
         Ok(status)
@@ -583,12 +639,13 @@ impl Handle {
     /// Return an immediate redacted state snapshot without waiting on inference.
     #[must_use]
     pub fn status(&self) -> Status {
-        self.controller.shared.lock().status.clone()
+        self.controller.shared.lock().visible_status()
     }
 
     /// Consume the sole retained text: the result of host delivery, or in other delivery modes
     /// a text that the sink refused to deliver now, though it might later. The status is then `Failed` with
-    /// the reason. Never log it or insert it unasked: the user may have dictated again.
+    /// the reason, and once taken, the text cannot be retried. Never log it or insert it
+    /// unasked.
     ///
     /// `None` means no text is retained; silent or blank recordings produce none.
     #[expect(
@@ -596,7 +653,10 @@ impl Handle {
         reason = "Option is already must-use; this method consumes retained output rather than observing it"
     )]
     pub fn take_final_text(&self) -> Option<FinalText> {
-        self.controller.shared.lock().final_text.take()
+        let mut state = self.controller.shared.lock();
+        state.drop_expired();
+        let kept = state.kept.take().map(|kept| kept.text);
+        state.final_text.take().or(kept)
     }
 
     /// Request shutdown and cancel pending work for every clone. This never joins
@@ -635,16 +695,30 @@ struct Claim {
     load: u64,
 }
 
-/// A finished recording for the engine.
+/// Work for the engine.
 struct Job {
     operation: u64,
     cancel: Cancellation,
-    recording: Recording,
+    content: Content,
+}
+
+enum Content {
+    /// A finished recording.
+    Recording(Recording),
+    /// A kept text to deliver once more.
+    Text(String),
+}
+
+/// A text of which nothing was delivered.
+struct Kept {
+    text: FinalText,
+    /// On the clock of [`uptime::now`].
+    until: Duration,
 }
 
 enum Work {
     Load,
-    Recognize(Job),
+    Finish(Job),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -664,6 +738,8 @@ struct State {
     generation: u64,
     active: Option<Active>,
     final_text: Option<FinalText>,
+    /// Only while the status is `Failed` because of it.
+    kept: Option<Kept>,
     adapters: Adapters,
     /// Number of the current load.
     load: u64,
@@ -678,6 +754,39 @@ struct State {
 }
 
 impl State {
+    fn next_operation(&mut self) -> Result<u64> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| failure_error("operation identifier exhausted"))?;
+        Ok(self.generation)
+    }
+
+    fn drop_expired(&mut self) {
+        if self
+            .kept
+            .as_ref()
+            .is_some_and(|kept| uptime::now() >= kept.until)
+        {
+            self.kept = None;
+        }
+    }
+
+    /// The status for others: a failure also tells how to retry while that is possible.
+    fn visible_status(&mut self) -> Status {
+        self.drop_expired();
+        match &self.status {
+            Status::Failed { message } if self.kept.is_some() => Status::Failed {
+                message: format!(
+                    "{message}; to retry within {} minutes, run `vox retry` from a shortcut while \
+                     the target field is focused, or `sleep 3; vox retry` and focus it meanwhile",
+                    RETRY_LIMIT.as_secs() / 60
+                ),
+            },
+            status => status.clone(),
+        }
+    }
+
     /// Cancel the active operation, if any, and forget it: nothing of it is published later.
     fn discard_active(&mut self) {
         if let Some(active) = self.active.take() {
@@ -714,7 +823,8 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Wait until `take` finds something. `None` after shutdown.
+    /// Wait until `take` finds something. `None` after shutdown. Meanwhile drops a kept text
+    /// when its time is over, whether or not anybody asks for it.
     fn wait_for<T>(&self, mut take: impl FnMut(&mut State) -> Option<T>) -> Option<T> {
         let mut state = self.lock();
         loop {
@@ -724,10 +834,18 @@ impl Shared {
             if let Some(found) = take(&mut state) {
                 return Some(found);
             }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.drop_expired();
+            state = if let Some(kept) = &state.kept {
+                let remaining = kept.until.saturating_sub(uptime::now());
+                self.changed
+                    .wait_timeout(state, remaining.min(RETRY_LIMIT_CHECK))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+            } else {
+                self.changed
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
         }
     }
 
@@ -736,6 +854,7 @@ impl Shared {
         state.shutdown = true;
         state.discard_active();
         state.final_text = None;
+        state.kept = None;
         state.status = Status::Idle;
         drop(state);
         self.changed.notify_all();
@@ -792,7 +911,7 @@ impl Shared {
                 state.adapters = Adapters::Loading;
                 Some(Work::Load)
             }
-            Adapters::Ready => state.job.take().map(Work::Recognize),
+            Adapters::Ready => state.job.take().map(Work::Finish),
             Adapters::Loading | Adapters::Failed => None,
         })
     }
@@ -854,7 +973,7 @@ impl Shared {
         state.job = Some(Job {
             operation,
             cancel,
-            recording,
+            content: Content::Recording(recording),
         });
         state.status = Status::Transcribing { operation };
         drop(state);
@@ -872,11 +991,14 @@ impl Shared {
         Ok(())
     }
 
-    /// Keep a text that the sink refused, for whoever embeds the runtime. In memory only.
+    /// Keep a text that the sink refused, in memory only.
     fn keep_text(&self, operation: u64, text: String) {
         let mut state = self.lock();
         if state.is_active(operation) {
-            state.final_text = Some(FinalText { operation, text });
+            state.kept = Some(Kept {
+                text: FinalText { operation, text },
+                until: uptime::now() + RETRY_LIMIT,
+            });
         }
     }
 
@@ -887,27 +1009,29 @@ impl Shared {
             return;
         }
         state.active = None;
-        let failure = match outcome {
+        let failed = match outcome {
             Ok(text) => {
                 state.final_text = text.map(|text| FinalText { operation, text });
                 state.status = Status::Idle;
-                None
+                false
             }
             // Only messages by the runtime reach this point: every adapter error is replaced
             // at the call boundary above, where some keep the reason of a refused delivery.
-            Err(Error::Backend(message)) => Some(message),
-            Err(_) => Some(
-                "dictation failed; check configured audio, model, and delivery capabilities".into(),
-            ),
+            Err(error) => {
+                let message = if let Error::Backend(message) = error {
+                    message
+                } else {
+                    "dictation failed; check configured audio, model, and delivery capabilities"
+                        .into()
+                };
+                state.status = Status::Failed { message };
+                true
+            }
         };
-        if let Some(message) = &failure {
-            state.status = Status::Failed {
-                message: message.clone(),
-            };
-        }
+        let status = state.visible_status();
         drop(state);
         self.changed.notify_all();
-        if let Some(message) = failure {
+        if failed && let Status::Failed { message } = status {
             (self.report)(&message);
         }
     }

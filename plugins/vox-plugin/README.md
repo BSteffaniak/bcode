@@ -46,7 +46,8 @@ transcribed once the model has loaded. If loading fails, the status line shows t
 reason, and the next start or toggle reads the configuration and loads again.
 Until then another process can dictate. Recording also ends at
 `max_recording_seconds` (default 120). The final text is inserted into the
-composer and is not submitted.
+composer and is not submitted. No text is refused on the way there, so there is no
+command to retry: `vox retry` is for the typing of the standalone service.
 
 ## Host wiring
 

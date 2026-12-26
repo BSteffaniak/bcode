@@ -127,6 +127,16 @@ fn signals_end_the_service_cleanly() {
 }
 
 #[test]
+fn a_retry_without_a_text_tells_that_there_is_none() {
+    let Some(bench) = Bench::new() else { return };
+    let _service = bench.start_and_wait();
+    let output = bench.vox("retry").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let told = String::from_utf8(output.stderr).unwrap();
+    assert!(told.contains("no text to retry"), "{told}");
+}
+
+#[test]
 fn a_killed_service_starts_again() {
     let Some(bench) = Bench::new() else { return };
     let mut killed = bench.start_and_wait();

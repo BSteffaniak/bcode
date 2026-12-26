@@ -24,7 +24,8 @@ capture and local recognition need the separate `vox-native-dictation` feature.
   `result<status-response { local_frontend, status: status? }, vox-failure>`. Acceptance does
   **not** mean successful transcription or delivery. Requests must be the generated clients' checked
   frames; unknown operations fail closed and input is bounded at 4096 bytes. Never retry mutations
-  automatically.
+  automatically. The action `retry` is for a runtime that types, such as the standalone service; it
+  is no user command, because the TUI takes every text itself.
 
 ## Dictation in the TUI
 

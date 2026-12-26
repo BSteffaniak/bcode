@@ -91,6 +91,7 @@ fn safe_error(error: &Error) -> String {
         Error::Configuration(_) => return format!("Vox: {error}"),
         Error::Busy => "Vox is busy",
         Error::Cancelled => "Vox operation cancelled",
+        Error::NothingToRetry => "Vox has no text to retry",
         Error::Invalid(_) => "Vox refused invalid input",
         Error::Connection(_) => "Vox service or runtime directory is unsafe",
         Error::Unsupported(_) => "Vox local capability is unavailable",

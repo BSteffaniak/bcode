@@ -258,6 +258,20 @@ mod with_a_runtime {
     }
 
     #[test]
+    fn a_retry_without_a_kept_text_says_so_and_changes_nothing() {
+        let handle = Stage::default().spawn(Config::default());
+        let mut server = Dispatcher::new(RuntimeHandler(handle), INSTANCE.into());
+        let response = server.dispatch(&action_request(1, Action::Retry));
+        assert_eq!(response.result, Err(Failure::NothingToRetry));
+        assert!(matches!(
+            Failure::NothingToRetry.into_error(),
+            Error::NothingToRetry
+        ));
+        let status = server.dispatch(&request(Command::Status)).result;
+        assert_eq!(status, Ok(Status::Idle));
+    }
+
+    #[test]
     fn a_failed_load_can_be_read_retried_and_shut_down() {
         let stage = Stage::default();
         stage.with(|script| {

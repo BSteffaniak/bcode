@@ -60,11 +60,12 @@ fn status(response: &ServiceResponse) -> StatusResponse {
         .unwrap()
         .unwrap()
 }
-const ACTIONS: [service::Action; 4] = [
+const ACTIONS: [service::Action; 5] = [
     service::Action::Start,
     service::Action::Stop,
     service::Action::Toggle,
     service::Action::Cancel,
+    service::Action::Retry,
 ];
 
 #[test]
@@ -92,7 +93,13 @@ fn bound_frontend_consumes_each_user_action_once() {
     }
     assert_eq!(
         *observed.borrow(),
-        [Action::Start, Action::Stop, Action::Toggle, Action::Cancel]
+        [
+            Action::Start,
+            Action::Stop,
+            Action::Toggle,
+            Action::Cancel,
+            Action::Retry
+        ]
     );
 }
 
@@ -140,6 +147,7 @@ fn only_configuration_errors_are_called_invalid_configuration() {
         ),
         (Error::Connection, "service_connection_failed"),
         (Error::Invalid, "invalid_input"),
+        (|_| Error::NothingToRetry, "nothing_to_retry"),
     ] {
         let mut failing = Failing(error);
         let action = service::action(service::Action::Start, Some(&mut failing)).unwrap_err();

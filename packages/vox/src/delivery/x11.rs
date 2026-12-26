@@ -23,6 +23,9 @@ use x11rb::utils::RawFdContainer;
 use super::{KeyEvents, before_output, key_chord, prepare};
 use crate::contracts::{Cancellation, Error, Result, TextSink};
 
+/// How long a retry waits for held keys.
+const RELEASE_LIMIT: Duration = Duration::from_secs(2);
+
 pub(super) struct X11Sink {
     multiline: bool,
 }
@@ -41,6 +44,15 @@ impl TextSink for X11Sink {
                 error
             }
         })
+    }
+
+    /// The keys of the shortcut or command that asks for the retry are often still held. A first
+    /// delivery does not wait: the user may do something else then, and its text is kept.
+    fn before_retry(&mut self, cancel: &Cancellation) {
+        // `deliver` tells what is wrong with the connection.
+        if let Ok(connection) = connect(cancel) {
+            wait_for_release(RELEASE_LIMIT, cancel, || is_key_held(&connection));
+        }
     }
 }
 impl X11Sink {
@@ -81,6 +93,27 @@ impl X11Sink {
             key_chord(&mut session, chord, cancel)?;
         }
         cancel.check()
+    }
+}
+
+fn is_key_held(connection: &RustConnection<BoundedStream>) -> Result<bool> {
+    let held = connection
+        .query_keymap()
+        .map_err(|_| failure())?
+        .reply()
+        .map_err(|_| failure())?;
+    Ok(held.keys.iter().any(|value| *value != 0))
+}
+
+/// Return once no key is held, or this cannot be told, and after `limit` or a cancel at last.
+fn wait_for_release(
+    limit: Duration,
+    cancel: &Cancellation,
+    mut is_held: impl FnMut() -> Result<bool>,
+) {
+    let deadline = Instant::now() + limit;
+    while !cancel.is_cancelled() && Instant::now() < deadline && is_held().unwrap_or(false) {
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -332,13 +365,7 @@ impl Session {
         // Fail rather than turn literal text into a user's held-key chord.
         // A physical key may still change between this query and injection;
         // X11 cannot provide an atomic text-only injection guarantee.
-        let held = self
-            .connection
-            .query_keymap()
-            .map_err(|_| failure())?
-            .reply()
-            .map_err(|_| failure())?;
-        if held.keys.iter().any(|value| *value != 0) {
+        if is_key_held(&self.connection)? {
             return Err(Error::Unsupported("a key is held down".into()));
         }
         let state = self
@@ -668,6 +695,32 @@ mod tests {
             assert_eq!(chords[&keysym(shifted)], [8, code]);
         }
         assert!(!chords.contains_key(&keysym('+')));
+    }
+
+    #[test]
+    fn a_retry_waits_for_the_release_of_keys_but_not_forever() {
+        let long = Duration::from_secs(60);
+        let cancel = Cancellation::new();
+        let mut looks = 0;
+        wait_for_release(long, &cancel, || {
+            looks += 1;
+            Ok(looks < 3)
+        });
+        assert_eq!(looks, 3, "until the release");
+
+        wait_for_release(Duration::from_millis(30), &cancel, || Ok(true));
+
+        let mut looks = 0;
+        wait_for_release(long, &cancel, || {
+            looks += 1;
+            Err(failure())
+        });
+        assert_eq!(looks, 1, "a failed connection ends it");
+
+        wait_for_release(long, &cancel, || {
+            cancel.cancel();
+            Ok(true)
+        });
     }
 
     #[test]

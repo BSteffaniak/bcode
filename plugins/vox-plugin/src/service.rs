@@ -71,6 +71,7 @@ const fn runtime_failure(error: &Error) -> Failure {
             "service_connection_failed",
             "The local Vox service or its runtime directory is unsafe, or it answered wrongly",
         ),
+        Error::NothingToRetry => ("nothing_to_retry", "Vox has no text to retry"),
         Error::Invalid(_) => ("invalid_input", "Vox refused invalid input"),
         Error::Unsupported(_) => ("unsupported", "Vox local capability is unavailable"),
         Error::Partial(_) | Error::Io(_) | Error::Backend(_) => (
@@ -86,6 +87,7 @@ const fn runtime_action(action: Action) -> bcode_vox::contracts::Action {
         Action::Stop => bcode_vox::contracts::Action::Stop,
         Action::Toggle => bcode_vox::contracts::Action::Toggle,
         Action::Cancel => bcode_vox::contracts::Action::Cancel,
+        Action::Retry => bcode_vox::contracts::Action::Retry,
     }
 }
 

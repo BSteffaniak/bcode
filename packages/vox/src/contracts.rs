@@ -25,6 +25,9 @@ pub enum Error {
     /// Delivery stopped after a part of the text, for this reason.
     #[error("delivered only in part: {0}")]
     Partial(String),
+    /// No text is kept that could be delivered once more.
+    #[error("no text to retry")]
+    NothingToRetry,
     /// Another operation owns the resource.
     #[error("Vox is busy")]
     Busy,
@@ -168,6 +171,10 @@ pub trait TextSink: Send {
     /// transport errors; any of them may follow partial delivery.
     /// Callers must not retry automatically.
     fn deliver(&mut self, text: &str, cancel: &Cancellation) -> Result<()>;
+
+    /// Wait briefly for what the user's request to retry may itself hold up, such as the keys
+    /// of a shortcut. Called only before a retry; `deliver` then refuses as always.
+    fn before_retry(&mut self, _cancel: &Cancellation) {}
 }
 /// Generic control action.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -181,6 +188,8 @@ pub enum Action {
     Toggle,
     /// Cancel current work.
     Cancel,
+    /// Deliver a text once more of which nothing was delivered.
+    Retry,
 }
 /// Portable runtime state.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

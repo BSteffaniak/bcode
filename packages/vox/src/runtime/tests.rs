@@ -19,6 +19,12 @@ struct Counts {
     drops: AtomicUsize,
     recognition: AtomicUsize,
     delivery: AtomicUsize,
+    /// Texts that a sink accepted.
+    delivered: Mutex<Vec<String>>,
+    /// How often a sink was told of a retry.
+    retries: AtomicUsize,
+    /// What the sink does from now on, instead of what it was made for.
+    sink: Mutex<Option<SinkBehavior>>,
     duration: AtomicUsize,
 }
 
@@ -108,15 +114,33 @@ impl TextProcessor for FakeProcessor {
 
 struct FakeSink(Arc<Counts>, SinkBehavior);
 impl TextSink for FakeSink {
-    fn deliver(&mut self, _: &str, _: &Cancellation) -> Result<()> {
+    fn deliver(&mut self, text: &str, cancel: &Cancellation) -> Result<()> {
+        // Release the lock before the sink waits, and count only then: a test that sees the count
+        // changes the behavior.
+        let behavior = self.0.sink.lock().unwrap().unwrap_or(self.1);
         self.0.delivery.fetch_add(1, Ordering::SeqCst);
-        match self.1 {
-            SinkBehavior::Success => Ok(()),
+        match behavior {
+            SinkBehavior::Success => {
+                self.0.delivered.lock().unwrap().push(text.into());
+                Ok(())
+            }
             SinkBehavior::Failure => Err(failure_error("SECRET TRANSCRIPT AND CREDENTIAL")),
             SinkBehavior::Refusal => Err(Error::Unsupported("Caps Lock is on".into())),
             SinkBehavior::Impossible => Err(Error::Invalid("a line break".into())),
             SinkBehavior::Partial => Err(Error::Partial("a key is held".into())),
+            SinkBehavior::RefusalAfterCancel => {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !cancel.is_cancelled() {
+                    assert!(Instant::now() < deadline, "nobody cancelled");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(Error::Unsupported("Caps Lock is on".into()))
+            }
         }
+    }
+
+    fn before_retry(&mut self, _: &Cancellation) {
+        self.0.retries.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -135,6 +159,7 @@ enum SinkBehavior {
     Refusal,
     Impossible,
     Partial,
+    RefusalAfterCancel,
 }
 
 fn fixture(
@@ -331,41 +356,170 @@ fn dictate_into(mode: DeliveryMode, sink: SinkBehavior) -> (Fixture, String) {
     (f, message)
 }
 
-#[test]
-fn a_refused_text_is_kept_for_the_host_and_its_reason_told() {
-    let (f, message) = dictate_into(DeliveryMode::Typing, SinkBehavior::Refusal);
-    assert!(message.starts_with("nothing was typed"), "{message}");
-    assert!(message.ends_with(": Caps Lock is on"), "{message}");
-    let text = f.handle.take_final_text().expect("the text is not lost");
-    assert_eq!(text.text, "private final words!");
+const HINT: &str = "`vox retry`";
+
+fn failure_message(handle: &Handle) -> String {
+    let Status::Failed { message } = handle.status() else {
+        panic!("expected failed status")
+    };
+    assert!(!message.contains("private"), "{message}");
+    message
+}
+
+fn assert_nothing_to_retry(f: &Fixture) {
+    let deliveries = f.counts.delivery.load(Ordering::SeqCst);
+    assert!(matches!(
+        f.handle.action(Action::Retry),
+        Err(Error::NothingToRetry)
+    ));
+    assert_eq!(f.counts.delivery.load(Ordering::SeqCst), deliveries);
     assert!(f.handle.take_final_text().is_none());
+}
+
+/// Retry with a sink that now behaves like this.
+fn retry(f: &Fixture, sink: SinkBehavior) {
+    *f.counts.sink.lock().unwrap() = Some(sink);
+    let status = f.handle.action(Action::Retry).expect("accepted");
+    assert!(matches!(status, Status::Delivering { .. }), "{status:?}");
+    settled(&f.handle);
+}
+
+#[test]
+fn a_refused_text_can_be_retried_until_it_is_delivered() {
+    let (f, message) = dictate_into(DeliveryMode::Typing, SinkBehavior::Refusal);
+    assert!(
+        message.starts_with("nothing was typed: Caps Lock is on; "),
+        "{message}"
+    );
+    assert!(message.contains(HINT), "{message}");
+    // A first delivery never waits for the user.
+    assert_eq!(f.counts.retries.load(Ordering::SeqCst), 0);
+
+    retry(&f, SinkBehavior::Refusal);
+    assert_eq!(failure_message(&f.handle), message, "refused again");
+
+    retry(&f, SinkBehavior::Success);
+    assert_eq!(f.handle.status(), Status::Idle);
+    assert_eq!(
+        *f.counts.delivered.lock().unwrap(),
+        ["private final words!"]
+    );
+    assert_eq!(f.counts.retries.load(Ordering::SeqCst), 2);
+    assert_eq!(f.counts.recognition.load(Ordering::SeqCst), 1);
+    assert_eq!(f.counts.starts.load(Ordering::SeqCst), 1);
+    assert_nothing_to_retry(&f);
 
     let (_, message) = dictate_into(DeliveryMode::Stdout, SinkBehavior::Refusal);
     assert!(message.starts_with("nothing was delivered"), "{message}");
 }
 
 #[test]
-fn a_kept_text_is_discarded_by_the_next_start_and_by_a_cancel() {
-    for action in [Action::Start, Action::Cancel] {
+fn a_text_of_which_a_part_may_be_delivered_is_never_retried() {
+    for sink in [SinkBehavior::Partial, SinkBehavior::Failure] {
+        let (f, message) = dictate_into(DeliveryMode::Typing, sink);
+        assert!(!message.contains(HINT), "{message}");
+        assert_nothing_to_retry(&f);
+
         let (f, _) = dictate_into(DeliveryMode::Typing, SinkBehavior::Refusal);
-        f.handle.action(action).expect("accepted");
-        assert!(f.handle.take_final_text().is_none(), "{action:?}");
+        retry(&f, sink);
+        assert!(!failure_message(&f.handle).contains(HINT));
+        assert_nothing_to_retry(&f);
     }
+    let (_, message) = dictate_into(DeliveryMode::Typing, SinkBehavior::Partial);
+    assert!(message.starts_with("only a part"), "{message}");
+    assert!(message.ends_with(": a key is held"), "{message}");
 }
 
 #[test]
 fn a_text_that_can_never_be_delivered_is_not_kept() {
     let (f, message) = dictate_into(DeliveryMode::Typing, SinkBehavior::Impossible);
     assert_eq!(message, "nothing was typed: a line break");
-    assert!(f.handle.take_final_text().is_none());
+    assert_nothing_to_retry(&f);
 }
 
 #[test]
-fn a_partly_delivered_text_is_not_kept() {
-    let (f, message) = dictate_into(DeliveryMode::Typing, SinkBehavior::Partial);
-    assert!(message.starts_with("only a part"), "{message}");
-    assert!(message.ends_with(": a key is held"), "{message}");
-    assert!(f.handle.take_final_text().is_none());
+fn a_cancel_during_a_retry_drops_the_text() {
+    let (f, _) = dictate_into(DeliveryMode::Typing, SinkBehavior::Refusal);
+    *f.counts.sink.lock().unwrap() = Some(SinkBehavior::RefusalAfterCancel);
+    f.handle.action(Action::Retry).expect("accepted");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while f.counts.delivery.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "the retry does not deliver");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(matches!(f.handle.action(Action::Retry), Err(Error::Busy)));
+    *f.counts.sink.lock().unwrap() = Some(SinkBehavior::Success);
+    f.handle.action(Action::Cancel).expect("accepted");
+    assert_eq!(f.handle.status(), Status::Idle);
+    assert_nothing_to_retry(&f);
+    // The next dictation is delivered after the refusal of the cancelled retry returned.
+    start_and_stop(&f.handle);
+    settled(&f.handle);
+    assert_eq!(f.handle.status(), Status::Idle);
+    assert_eq!(f.counts.delivered.lock().unwrap().len(), 1);
+    assert_nothing_to_retry(&f);
+}
+
+#[test]
+fn a_kept_text_expires_without_being_asked_for() {
+    let (f, _) = dictate_into(DeliveryMode::Typing, SinkBehavior::Refusal);
+    let shared = &f.handle.controller.shared;
+    let until = shared.lock().kept.as_ref().unwrap().until;
+    assert!(until <= uptime::now() + RETRY_LIMIT, "{until:?}");
+    shared.lock().kept.as_mut().unwrap().until = uptime::now() + Duration::from_millis(20);
+    shared.changed.notify_all();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    // Not through the handle: asking for the status drops an expired text as well.
+    while shared.lock().kept.is_some() {
+        assert!(Instant::now() < deadline, "the text did not expire");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        failure_message(&f.handle),
+        "nothing was typed: Caps Lock is on"
+    );
+    assert_nothing_to_retry(&f);
+}
+
+#[test]
+fn an_expired_text_is_not_retried_even_before_it_is_dropped() {
+    let (f, _) = dictate_into(DeliveryMode::Typing, SinkBehavior::Refusal);
+    f.handle
+        .controller
+        .shared
+        .lock()
+        .kept
+        .as_mut()
+        .unwrap()
+        .until = uptime::now();
+    assert_nothing_to_retry(&f);
+}
+
+#[test]
+fn a_cancel_a_start_and_a_shutdown_drop_a_kept_text() {
+    let (f, _) = dictate_into(DeliveryMode::Typing, SinkBehavior::Refusal);
+    f.handle.action(Action::Cancel).expect("accepted");
+    assert_eq!(f.handle.status(), Status::Idle);
+    assert_nothing_to_retry(&f);
+
+    let (f, _) = dictate_into(DeliveryMode::Typing, SinkBehavior::Refusal);
+    f.handle.action(Action::Start).expect("accepted");
+    assert!(matches!(f.handle.action(Action::Retry), Err(Error::Busy)));
+    f.handle.action(Action::Cancel).expect("accepted");
+    assert_nothing_to_retry(&f);
+
+    let (f, _) = dictate_into(DeliveryMode::Typing, SinkBehavior::Refusal);
+    f.handle.shutdown();
+    assert!(f.handle.controller.shared.lock().kept.is_none());
+}
+
+#[test]
+fn a_host_that_takes_a_kept_text_ends_the_offer_to_retry() {
+    let (f, _) = dictate_into(DeliveryMode::Typing, SinkBehavior::Refusal);
+    let text = f.handle.take_final_text().expect("the text is kept");
+    assert_eq!(text.text, "private final words!");
+    assert!(!failure_message(&f.handle).contains(HINT));
+    assert_nothing_to_retry(&f);
 }
 
 #[test]

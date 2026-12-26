@@ -69,6 +69,7 @@ enum Failure {
     Expired,
     Busy,
     Cancelled,
+    NothingToRetry,
     Backend,
 }
 
@@ -78,6 +79,7 @@ impl Failure {
         match self {
             Self::Busy => Error::Busy,
             Self::Cancelled => Error::Cancelled,
+            Self::NothingToRetry => Error::NothingToRetry,
             Self::Version => Error::Unsupported("Vox IPC version mismatch".into()),
             Self::Identity => {
                 Error::Connection("mutation identity does not match this service".into())
@@ -98,6 +100,7 @@ fn safe_result(result: Result<Status>) -> std::result::Result<Status, Failure> {
     result.map_err(|error| match error {
         Error::Busy => Failure::Busy,
         Error::Cancelled => Failure::Cancelled,
+        Error::NothingToRetry => Failure::NothingToRetry,
         _ => Failure::Backend,
     })
 }

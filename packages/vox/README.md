@@ -29,6 +29,7 @@ vox start
 vox stop
 vox toggle
 vox cancel
+vox retry
 vox status --json
 ```
 
@@ -56,7 +57,17 @@ Typing targets whichever field is focused when recognition finishes. It never si
 
 No focus restoration or automatic Enter/submit. External typing defaults to single-line text; with `multiline = true` it rejects text containing line breaks instead of typing them. Bracketed paste is not a global desktop API: Bcode and cooperating terminal hosts should use semantic insertion instead. A failed delivery may have partially typed text and is never automatically replayed.
 
-If delivery is refused, `vox status` and the stderr of `serve` tell the reason, and whether nothing or only a part was typed. The text itself never appears there. A text of which nothing was typed stays in the memory of the process until the next start or cancel, unless it can never be typed, for an application that embeds the library (`Handle::take_final_text`). The `vox` commands cannot retrieve it: remove the reason and dictate again.
+If delivery is refused, `vox status` and the stderr of `serve` tell the reason, and whether nothing or only a part was typed. The text itself never appears there.
+
+If nothing was typed, `vox retry` types the text once more, into the field that is focused then. Remove the reason and run it from a shortcut while the target field is focused. In a terminal it would type into that terminal, so run `sleep 3; vox retry` there and focus the target meanwhile. For X11 with i3, for example:
+
+```
+bindsym --release Mod4+Shift+r exec --no-startup-id vox retry
+```
+
+X11 typing then waits up to two seconds until the keys of the shortcut are released. `vox shortcuts` offers no such binding for Wayland compositors: held modifiers can turn the typed characters into their shortcuts, and most refusals there are lasting ones.
+
+If nothing is typed again, you can repeat it. The text stays in the memory of the service only. It is dropped once it was typed, also if only a part arrived, by the next start or cancel, and after five minutes, which include time in suspend on Linux; then `vox retry` fails with `no text to retry`. A text that can never be typed, such as one with line breaks and `multiline = true`, is not kept. An application that embeds the library can use `Action::Retry` or take the text with `Handle::take_final_text`.
 
 ## Privacy and lifetime
 

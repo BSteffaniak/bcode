@@ -18,6 +18,7 @@ vox start
 vox stop
 vox toggle
 vox cancel
+vox retry
 vox status --watch --json
 vox --config /absolute/config.toml transcribe input.wav
 vox transcribe input.wav --model /absolute/model.gguf --json
@@ -31,8 +32,9 @@ clients never start a service implicitly. A service reads its configuration
 at startup, and again for the first start after a failed one;
 client `--config` does not reconfigure an existing service. Stop means stop the
 recording and process/deliver it, not terminate the service. Cancel discards the
-active operation. Each action is submitted once, never automatically retried after
-an ambiguous transport error. Service shutdown remains available to embedding
+active operation. Retry delivers a text once more of which nothing was delivered;
+the status and stderr name the command while there is one. Each action is
+submitted once, never automatically retried after an ambiguous transport error. Service shutdown remains available to embedding
 callers through the public service API; there is no CLI command for it.
 
 An explicit config must exist. Otherwise the CLI reads

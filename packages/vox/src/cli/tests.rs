@@ -3,7 +3,7 @@ use crate::contracts::{RecognitionOptions, Recognizer};
 
 #[test]
 fn parses_actions_json_and_watch_in_either_global_flag_position() {
-    for verb in ["start", "stop", "toggle", "cancel", "serve"] {
+    for verb in ["start", "stop", "toggle", "cancel", "retry", "serve"] {
         assert!(Cli::try_parse_from(["vox", verb, "--json"]).is_ok());
         assert!(Cli::try_parse_from(["vox", "--json", verb]).is_ok());
     }
