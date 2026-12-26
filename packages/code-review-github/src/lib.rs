@@ -488,6 +488,27 @@ impl Repository {
     }
 }
 
+/// Whether two identifiers (`owner/name`, or `host/owner/name` for GitHub Enterprise) name the
+/// same repository; GitHub ignores case in them. `false` when either is not an identifier.
+#[must_use]
+pub fn same_repository(one: &str, other: &str) -> bool {
+    match (parse_repository(one), parse_repository(other)) {
+        (Some(one), Some(other)) => {
+            one.host == other.host
+                && one.owner.eq_ignore_ascii_case(&other.owner)
+                && one.name.eq_ignore_ascii_case(&other.name)
+        }
+        _ => false,
+    }
+}
+
+/// The identifier (`owner/name`, or `host/owner/name` for GitHub Enterprise) of the repository
+/// with web address `url`.
+#[must_use]
+pub fn repository_of_url(url: &str) -> Option<String> {
+    RepositoryRef::from_remote_url(url).map(|repository| Repository(repository).display())
+}
+
 fn parse_repository(identifier: &str) -> Option<RepositoryRef> {
     let parts: Vec<&str> = identifier.trim().trim_matches('/').split('/').collect();
     let valid = |part: &&str| {

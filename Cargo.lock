@@ -2844,6 +2844,7 @@ dependencies = [
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

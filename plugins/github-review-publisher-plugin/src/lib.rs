@@ -10,7 +10,9 @@
 //! (`review-importer/v1`, which reads the provider's `pulls-activity`), and
 //! the review-source provider (`review-source/v1`) itself.
 
-use bcode_code_review_github::{GitHubReviewSource, review_draft};
+use bcode_code_review_github::{
+    GitHubReviewSource, repository_of_url, review_draft, same_repository,
+};
 use bcode_code_review_models::{
     DraftAnchor, ExternalAnchorMappingStatus, ExternalPublishReviewRequest,
     ExternalReviewAnchorMapping, ExternalReviewComment, ExternalReviewIdentity,
@@ -52,9 +54,10 @@ bcode_code_review_provider::review_source_provider!(GitHubReviewPublisherPlugin,
 
 /// `review-publisher/v1`: submits through the provider's `review-submit`.
 ///
-/// Pass option values as strings, such as `"123"` or `"false"`. Other JSON types are ignored
-/// without an error, except that `fallback_unmapped_to_summary` also takes a boolean. So a numeric
-/// `pull_request` can publish to another pull request: the bundle's, or else the detected one.
+/// Option values are strings, such as `"123"` or `"false"`; `pull_request` is also taken as a
+/// number, and the `fallback_*` options as booleans. A `repository` other than the reviewed or
+/// checked out one needs a `pull_request`. A value of any other type is refused before
+/// anything is sent. An absent or empty option means its default.
 ///
 /// With `fallback_file_comments_to_summary` off, `preview` still succeeds for file or context
 /// comments that make `submit` fail.
@@ -92,7 +95,7 @@ impl review_publisher_contract::v1::ReviewPublisher for GitHubReviewPublisherPlu
 
 /// `review-importer/v1`: reads the provider's `pulls-activity`, read-only.
 ///
-/// A `repository` or `pull_request` option that is not a string is ignored without an error.
+/// `pull_request` is a string or a number, and `repository` a string; other types are refused.
 impl review_importer_contract::v1::ReviewImporter for GitHubReviewPublisherPlugin {
     fn manifest(
         &self,
@@ -122,7 +125,7 @@ fn github_importer_manifest() -> ReviewImporterManifest {
             "type": "object",
             "properties": {
                 "repository": { "type": "string", "description": "GitHub repository, owner/repo. Defaults to gh repo view, then origin remote." },
-                "pull_request": { "type": "string", "description": "Pull request number. Defaults to gh pr view, then branch patterns like pr/123." }
+                "pull_request": { "type": "string", "description": "Pull request number, as a text or a number. Defaults to gh pr view, then branch patterns like pr/123." }
             }
         }),
     }
@@ -137,7 +140,7 @@ fn import_for_request(
         request.pull_request.as_ref(),
     )?;
     let repository = options.resolve_repository()?;
-    let number = options.resolve_pull_request()?;
+    let number = options.resolve_pull_request(&repository)?;
     let activity = GitHubReviewSource.get_activity(&ReviewSourcePullsActivityRequest {
         repo_path: request.repo_root.clone(),
         repository: Some(repository.value),
@@ -327,7 +330,7 @@ fn github_manifest() -> ReviewPublisherManifest {
             "type": "object",
             "properties": {
                 "repository": { "type": "string", "description": "GitHub repository, owner/repo. Defaults to gh repo view, then origin remote." },
-                "pull_request": { "type": "string", "description": "Pull request number. Defaults to gh pr view, then branch patterns like pr/123." },
+                "pull_request": { "type": "string", "description": "Pull request number, as a text or a number. Defaults to gh pr view, then branch patterns like pr/123." },
                 "submit_event": { "type": "string", "description": "GitHub review event", "default": "COMMENT", "enum": ["COMMENT", "REQUEST_CHANGES", "APPROVE"] },
                 "summary": { "type": "string", "description": "Optional review summary body" },
                 "fallback_file_comments_to_summary": { "type": "boolean", "description": "Summarize file/context comments instead of failing inline submit", "default": true },
@@ -374,7 +377,7 @@ fn preview_for_request(
 ) -> Result<PublishReviewPreviewResponse, GitHubPublisherError> {
     let options = GitHubPublishOptions::from_json(&request.options, &request.bundle)?;
     let repository = options.resolve_repository()?;
-    let pull_request = options.resolve_pull_request()?;
+    let pull_request = options.resolve_pull_request(&repository)?;
     let draft = review_draft(&request.bundle);
     let provider = GitHubReviewSource.preview_review(&submit_request(
         &options,
@@ -429,7 +432,7 @@ fn submit_for_request(
 ) -> Result<PublishReviewResponse, GitHubPublisherError> {
     let options = GitHubPublishOptions::from_json(&request.options, &request.bundle)?;
     let repository = options.resolve_repository()?;
-    let pull_request = options.resolve_pull_request()?;
+    let pull_request = options.resolve_pull_request(&repository)?;
     let draft = review_draft(&request.bundle);
     if !draft.summarized.is_empty() && !options.fallback_file_comments_to_summary {
         return Err(GitHubPublisherError::UnmappableComments(draft.summarized));
@@ -453,13 +456,22 @@ fn submit_for_request(
 }
 
 /// Repository and pull request from the options, else from the request's pull request target
-/// when it belongs to this provider. Options always win.
+/// when it belongs to this provider. Options always win, so one that cannot be read is an error:
+/// falling back would name another pull request.
+///
+/// A number belongs to its repository: when the options name another repository than the target's,
+/// they must name the pull request too.
 fn target_options(
     value: &serde_json::Value,
     target: Option<&bcode_code_review_models::ReviewPullRequestTarget>,
 ) -> Result<(Option<String>, Option<u64>), GitHubPublisherError> {
     let target = target.filter(|target| target.provider == bcode_code_review_github::PROVIDER_ID);
-    let repository = string_option(value, "repository")
+    if !value.is_null() && !value.is_object() {
+        return Err(GitHubPublisherError::InvalidOption(
+            "options must be an object".to_string(),
+        ));
+    }
+    let repository = string_option(value, "repository")?
         .or_else(|| target.map(|target| target.repository.clone()));
     if repository
         .as_ref()
@@ -469,14 +481,16 @@ fn target_options(
             "repository must be owner/repo".to_string(),
         ));
     }
-    let pull_request = string_option(value, "pull_request")
-        .map(|pull_request| {
-            pull_request
-                .parse::<u64>()
-                .map_err(|error| GitHubPublisherError::InvalidOption(error.to_string()))
-        })
-        .transpose()?
-        .or_else(|| target.map(|target| target.number));
+    let pull_request = match (pull_request_option(value)?, target, &repository) {
+        (Some(number), _, _) => Some(number),
+        (None, Some(target), Some(repository)) => {
+            if !same_repository(repository, &target.repository) {
+                return Err(GitHubPublisherError::UnnamedPullRequest(repository.clone()));
+            }
+            Some(target.number)
+        }
+        (None, _, _) => None,
+    };
     Ok((repository, pull_request))
 }
 
@@ -501,7 +515,7 @@ impl GitHubPublishOptions {
             std::path::Path::new(&bundle.repo_root),
             bundle.pull_request.as_ref(),
         )?;
-        let submit_event = string_option(value, "submit_event")
+        let submit_event = string_option(value, "submit_event")?
             .unwrap_or_else(|| DEFAULT_SUBMIT_EVENT.to_string())
             .to_uppercase();
         if !matches!(
@@ -513,11 +527,11 @@ impl GitHubPublishOptions {
             ));
         }
         options.submit_event = submit_event;
-        options.summary = string_option(value, "summary");
+        options.summary = string_option(value, "summary")?;
         options.fallback_file_comments_to_summary =
-            string_option(value, "fallback_file_comments_to_summary")
-                .is_none_or(|value| matches_bool_true(&value));
-        options.fallback_unmapped_to_summary = bool_option(value, "fallback_unmapped_to_summary");
+            bool_option(value, "fallback_file_comments_to_summary")?.unwrap_or(true);
+        options.fallback_unmapped_to_summary =
+            bool_option(value, "fallback_unmapped_to_summary")?.unwrap_or(false);
         Ok(options)
     }
 
@@ -552,19 +566,18 @@ impl GitHubPublishOptions {
         if let Some(repository) = &self.repository {
             return Ok(ResolvedValue::new(repository.clone(), "options"));
         }
+        self.checkout_repository()
+    }
+
+    /// The repository of the local checkout.
+    fn checkout_repository(&self) -> Result<ResolvedValue<String>, GitHubPublisherError> {
+        // The address, since a name alone does not tell GitHub Enterprise from github.com.
         if let Some(repository) = gh_output(
-            &[
-                "repo",
-                "view",
-                "--json",
-                "nameWithOwner",
-                "-q",
-                ".nameWithOwner",
-            ],
+            &["repo", "view", "--json", "url", "-q", ".url"],
             &self.repo_root,
         )
         .ok()
-        .filter(|value| !value.is_empty())
+        .and_then(|url| repository_of_url(&url))
         {
             return Ok(ResolvedValue::new(repository, "gh repo view"));
         }
@@ -574,9 +587,24 @@ impl GitHubPublishOptions {
             .ok_or(GitHubPublisherError::MissingRepository)
     }
 
-    fn resolve_pull_request(&self) -> Result<ResolvedValue<u64>, GitHubPublisherError> {
+    /// The pull request in `repository` (from [`Self::resolve_repository`]): the one named, else
+    /// the local checkout's when it is a checkout of `repository`.
+    fn resolve_pull_request(
+        &self,
+        repository: &ResolvedValue<String>,
+    ) -> Result<ResolvedValue<u64>, GitHubPublisherError> {
         if let Some(pull_request) = self.pull_request {
             return Ok(ResolvedValue::new(pull_request, "options"));
+        }
+        // A repository that was not named is the checkout's already.
+        if self.repository.is_some()
+            && !self
+                .checkout_repository()
+                .is_ok_and(|checkout| same_repository(&checkout.value, &repository.value))
+        {
+            return Err(GitHubPublisherError::UnnamedPullRequest(
+                repository.value.clone(),
+            ));
         }
         if let Some(pull_request) = gh_output(
             &["pr", "view", "--json", "number", "-q", ".number"],
@@ -663,9 +691,12 @@ fn parse_github_remote_url(remote: &str) -> Option<String> {
 }
 
 fn owner_repo_from_path(path: &str) -> Option<String> {
-    let mut parts = path.split('/');
-    let owner = parts.next()?.trim();
-    let repo = parts.next()?.trim();
+    let (owner, repo) = path.trim_end_matches('/').split_once('/')?;
+    // GitHub has no nested groups: a longer path names no repository.
+    if repo.contains('/') {
+        return None;
+    }
+    let (owner, repo) = (owner.trim(), repo.trim());
     (!owner.is_empty() && !repo.is_empty()).then(|| format!("{owner}/{repo}"))
 }
 
@@ -678,24 +709,56 @@ fn parse_pull_request_from_branch(branch: &str) -> Option<u64> {
         .and_then(|value| value.parse().ok())
 }
 
-fn string_option(value: &serde_json::Value, key: &'static str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+/// Option `key` as a text; `None` when it is absent or empty.
+fn string_option(
+    value: &serde_json::Value,
+    key: &'static str,
+) -> Result<Option<String>, GitHubPublisherError> {
+    match value.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::String(text)) => {
+            Ok(Some(text.clone()).filter(|text| !text.is_empty()))
+        }
+        Some(other) => Err(invalid_option(key, "a text", other)),
+    }
 }
 
-const fn matches_bool_true(value: &str) -> bool {
-    value.eq_ignore_ascii_case("true")
+/// The `pull_request` option: a number, or a text that holds one.
+fn pull_request_option(value: &serde_json::Value) -> Result<Option<u64>, GitHubPublisherError> {
+    const KEY: &str = "pull_request";
+    let number = match value.get(KEY) {
+        None => return Ok(None),
+        Some(serde_json::Value::String(text)) if text.is_empty() => return Ok(None),
+        Some(serde_json::Value::String(text)) => text.parse().ok(),
+        Some(other) => other.as_u64(),
+    };
+    number
+        .filter(|number| *number > 0)
+        .map(Some)
+        .ok_or_else(|| invalid_option(KEY, "a pull request number", &value[KEY]))
 }
 
-fn bool_option(value: &serde_json::Value, key: &'static str) -> bool {
-    value.get(key).is_some_and(|value| {
-        value
-            .as_bool()
-            .unwrap_or_else(|| value.as_str().is_some_and(matches_bool_true))
-    })
+/// Option `key` as a boolean or its name; `None` when it is absent or empty.
+fn bool_option(
+    value: &serde_json::Value,
+    key: &'static str,
+) -> Result<Option<bool>, GitHubPublisherError> {
+    match value.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
+        Some(serde_json::Value::String(text)) if text.is_empty() => Ok(None),
+        Some(serde_json::Value::String(text)) if text.eq_ignore_ascii_case("true") => {
+            Ok(Some(true))
+        }
+        Some(serde_json::Value::String(text)) if text.eq_ignore_ascii_case("false") => {
+            Ok(Some(false))
+        }
+        Some(other) => Err(invalid_option(key, "true or false", other)),
+    }
+}
+
+fn invalid_option(key: &str, expected: &str, value: &serde_json::Value) -> GitHubPublisherError {
+    GitHubPublisherError::InvalidOption(format!("{key} must be {expected}, not {value}"))
 }
 
 #[derive(Debug, Error)]
@@ -708,6 +771,11 @@ enum GitHubPublisherError {
         "missing GitHub pull request; pass pull_request option or run from a PR branch with gh/git configured"
     )]
     MissingPullRequest,
+    #[error(
+        "no pull request named in {0}; pass the pull_request option (the number of the reviewed or \
+         checked out pull request belongs to another repository)"
+    )]
+    UnnamedPullRequest(String),
     #[error("invalid option: {0}")]
     InvalidOption(String),
     #[error("command failed to start: {0}")]
@@ -771,6 +839,288 @@ mod tests {
         assert_eq!(options.pull_request, Some(123));
         assert_eq!(options.submit_event, DEFAULT_SUBMIT_EVENT);
         assert_eq!(options.verdict(), ReviewVerdict::Comment);
+    }
+
+    /// A bundle of pull request 42, with a thread that belongs in the summary.
+    fn targeted_bundle() -> ReviewBundle {
+        let mut summary_only = review_thread(bundle_line(ReviewLineKind::Context, None, Some(7)));
+        summary_only.summary_only = true;
+        ReviewBundle {
+            pull_request: Some(bcode_code_review_models::ReviewPullRequestTarget {
+                provider: bcode_code_review_github::PROVIDER_ID.to_string(),
+                repository: "owner/stacked".to_string(),
+                number: 42,
+            }),
+            threads: vec![summary_only],
+            ..empty_bundle()
+        }
+    }
+
+    #[test]
+    fn a_number_and_a_text_both_name_the_pull_request() {
+        for named in [serde_json::json!(7), serde_json::json!("7")] {
+            let options = GitHubPublishOptions::from_json(
+                &serde_json::json!({ "pull_request": named }),
+                &targeted_bundle(),
+            )
+            .expect("options");
+            assert_eq!(options.pull_request, Some(7), "{named}");
+        }
+        for unnamed in [
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!({ "pull_request": "", "repository": "" }),
+        ] {
+            let options =
+                GitHubPublishOptions::from_json(&unnamed, &targeted_bundle()).expect("options");
+            assert_eq!(options.pull_request, Some(42), "{unnamed}");
+            assert_eq!(options.repository.as_deref(), Some("owner/stacked"));
+        }
+    }
+
+    #[test]
+    fn fallbacks_take_booleans_and_their_names() {
+        let read = |value: serde_json::Value| {
+            let options = GitHubPublishOptions::from_json(
+                &serde_json::json!({
+                    "fallback_file_comments_to_summary": value,
+                    "fallback_unmapped_to_summary": value,
+                }),
+                &empty_bundle(),
+            )
+            .expect("options");
+            (
+                options.fallback_file_comments_to_summary,
+                options.fallback_unmapped_to_summary,
+            )
+        };
+        assert_eq!(read(serde_json::json!(false)), (false, false));
+        assert_eq!(read(serde_json::json!("False")), (false, false));
+        assert_eq!(read(serde_json::json!(true)), (true, true));
+        assert_eq!(read(serde_json::json!("true")), (true, true));
+        assert_eq!(read(serde_json::json!("")), (true, false), "the defaults");
+    }
+
+    /// Run the calling test, `name`, again in a process that finds the stand-in for `gh` and no
+    /// token: every request goes to the stand-in, none to GitHub. Returns whether this is that
+    /// process.
+    fn with_stand_in_gh(name: &str) -> bool {
+        const MARK: &str = "BCODE_TEST_STAND_IN_GH";
+        if env::var_os(MARK).is_some() {
+            return true;
+        }
+        let bin = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../packages/forge/tests/fixtures/bin"
+        );
+        let path = env::var("PATH").unwrap_or_default();
+        let output = Command::new(env::current_exe().expect("test binary"))
+            .args([&format!("tests::{name}"), "--exact", "--nocapture"])
+            .env(MARK, "1")
+            .env("PATH", format!("{bin}:{path}"))
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .output()
+            .expect("run the test again");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// The pull request that `options` name in a checkout (`setup` has its directory) of
+    /// `github.com/owner/repo`, on the branch of pull request 9, for a review without a target.
+    fn checked_out(
+        options: &serde_json::Value,
+        setup: impl FnOnce(&Path),
+    ) -> Result<(String, u64), GitHubPublisherError> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for args in [
+            &["init", "--quiet", "--initial-branch=pr/9"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/owner/repo.git",
+            ],
+        ] {
+            command_output("git", args, dir.path()).expect("git");
+        }
+        std::fs::create_dir(dir.path().join("answers")).expect("answers");
+        setup(dir.path());
+        let options = GitHubPublishOptions::for_import(options, dir.path(), None)?;
+        let repository = options.resolve_repository()?;
+        let number = options.resolve_pull_request(&repository)?;
+        Ok((repository.value, number.value))
+    }
+
+    #[test]
+    fn another_repository_does_not_take_the_reviewed_pull_requests_number() {
+        let read = |repository: &str, number: Option<u64>| {
+            let mut options = serde_json::json!({ "repository": repository });
+            if let Some(number) = number {
+                options["pull_request"] = serde_json::json!(number);
+            }
+            GitHubPublishOptions::from_json(&options, &targeted_bundle())
+                .map(|options| options.pull_request)
+        };
+        for other in ["owner/other", "ghe.example.com/owner/stacked"] {
+            let error = read(other, None).expect_err(other);
+            assert!(
+                matches!(error, GitHubPublisherError::UnnamedPullRequest(_)),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("pull_request"), "{error}");
+            assert_eq!(read(other, Some(7)).expect("named"), Some(7));
+        }
+        for same in ["owner/stacked", "Owner/Stacked", "github.com/owner/stacked"] {
+            assert_eq!(read(same, None).expect("the target's"), Some(42), "{same}");
+        }
+    }
+
+    #[test]
+    fn another_repository_does_not_take_the_checkouts_pull_request() {
+        if !with_stand_in_gh("another_repository_does_not_take_the_checkouts_pull_request") {
+            return;
+        }
+        let repository = |name: &str| serde_json::json!({ "repository": name });
+        let refused = |outcome: Result<(String, u64), GitHubPublisherError>| {
+            assert!(
+                matches!(outcome, Err(GitHubPublisherError::UnnamedPullRequest(_))),
+                "{outcome:?}"
+            );
+        };
+        // From the branch's name.
+        assert_eq!(
+            checked_out(&serde_json::json!({}), |_| {}).expect("detected"),
+            ("owner/repo".to_string(), 9)
+        );
+        assert_eq!(
+            checked_out(&repository("Owner/repo"), |_| {})
+                .expect("same")
+                .1,
+            9
+        );
+        refused(checked_out(&repository("owner/other"), |_| {}));
+        // From `gh pr view`, in a checkout of an Enterprise repository of the same name.
+        let enterprise = |dir: &Path| {
+            std::fs::write(
+                dir.join("answers/repo-view"),
+                "https://ghe.example.com/owner/repo\n",
+            )
+            .expect("repository");
+            std::fs::write(dir.join("answers/pr-view"), "5\n").expect("pull request");
+        };
+        assert_eq!(
+            checked_out(&serde_json::json!({}), enterprise).expect("detected"),
+            ("ghe.example.com/owner/repo".to_string(), 5)
+        );
+        refused(checked_out(&repository("owner/repo"), enterprise));
+    }
+
+    /// Submit [`targeted_bundle`] with `options` in a new directory where the stand-in for `gh`
+    /// prints `answers`; the outcome, and what each request held.
+    fn submit(
+        options: serde_json::Value,
+        answers: &[serde_json::Value],
+    ) -> (
+        Result<PublishReviewResponse, GitHubPublisherError>,
+        Vec<serde_json::Value>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("answers")).expect("answers");
+        for (index, answer) in answers.iter().enumerate() {
+            std::fs::write(
+                dir.path().join(format!("answers/{}.out", index + 1)),
+                answer.to_string(),
+            )
+            .expect("answer");
+        }
+        let request = ExternalPublishReviewRequest {
+            bundle: ReviewBundle {
+                repo_root: dir.path().display().to_string(),
+                ..targeted_bundle()
+            },
+            options,
+        };
+        let outcome = submit_for_request(&request);
+        let sent = (1..)
+            .map_while(|call| std::fs::read(dir.path().join(format!("calls/{call}/input"))).ok())
+            .map(|input| serde_json::from_slice(&input).expect("request"))
+            .collect();
+        (outcome, sent)
+    }
+
+    #[test]
+    fn a_review_goes_to_the_pull_request_named_by_a_number() {
+        if !with_stand_in_gh("a_review_goes_to_the_pull_request_named_by_a_number") {
+            return;
+        }
+        let answers = [
+            serde_json::json!({ "data": { "repository": { "pullRequest":
+                { "id": "PR7", "headRefOid": "abc" } } } }),
+            serde_json::json!({ "data": { "addPullRequestReview": { "pullRequestReview":
+                { "id": "R1", "url": "https://github.test/r1" } } } }),
+        ];
+        let (outcome, sent) = submit(serde_json::json!({ "pull_request": 7 }), &answers);
+        assert_eq!(
+            outcome.expect("submitted").output.as_deref(),
+            Some("https://github.test/r1")
+        );
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["variables"]["number"], 7);
+        assert_eq!(sent[1]["variables"]["input"]["pullRequestId"], "PR7");
+    }
+
+    #[test]
+    fn options_of_another_type_are_refused_before_anything_is_sent() {
+        if !with_stand_in_gh("options_of_another_type_are_refused_before_anything_is_sent") {
+            return;
+        }
+        let mut refused = vec![serde_json::json!([]), serde_json::json!("7")];
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(7.5),
+            serde_json::json!(-7),
+            serde_json::json!(0),
+            serde_json::json!([7]),
+            serde_json::json!({ "number": 7 }),
+            serde_json::json!("seven"),
+        ] {
+            refused.push(serde_json::json!({ "pull_request": value }));
+        }
+        for key in [
+            "repository",
+            "submit_event",
+            "summary",
+            "fallback_file_comments_to_summary",
+            "fallback_unmapped_to_summary",
+        ] {
+            refused.push(serde_json::json!({ key: 7 }));
+            refused.push(serde_json::json!({ key: ["owner/repo"] }));
+        }
+        for options in refused {
+            let (outcome, sent) = submit(options.clone(), &[]);
+            assert!(
+                matches!(outcome, Err(GitHubPublisherError::InvalidOption(_))),
+                "{options}: {outcome:?}"
+            );
+            assert_eq!(sent, [] as [serde_json::Value; 0], "{options}");
+        }
+        // Turned off by a boolean, the fallback no longer takes the bundle's summary thread.
+        let (outcome, sent) = submit(
+            serde_json::json!({ "fallback_file_comments_to_summary": false }),
+            &[],
+        );
+        assert!(
+            matches!(outcome, Err(GitHubPublisherError::UnmappableComments(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(sent, [] as [serde_json::Value; 0]);
     }
 
     #[test]
@@ -1079,6 +1429,14 @@ mod tests {
         assert_eq!(
             parse_github_remote_url("https://github.com/owner/repo.git").as_deref(),
             Some("owner/repo")
+        );
+        assert_eq!(
+            parse_github_remote_url("https://github.com/owner/repo/").as_deref(),
+            Some("owner/repo")
+        );
+        assert_eq!(
+            parse_github_remote_url("https://github.com/group/owner/repo.git"),
+            None
         );
     }
 

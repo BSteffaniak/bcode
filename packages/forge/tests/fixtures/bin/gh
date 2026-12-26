@@ -2,8 +2,13 @@
 # A stand-in for `gh` in tests. It never uses the network.
 #
 # It is signed in to nothing. The n-th `gh api` call in a directory is recorded in `calls/<n>`
-# (`args` and `input`) and prints `answers/<n>.out`, or fails with `answers/<n>.err`.
+# (`args` and `input`) and prints `answers/<n>.out`, or fails with `answers/<n>.err`. Any other
+# command, such as `gh repo view`, prints `answers/repo-view` when there is one.
 if [ "$1" != api ]; then
+    if [ -f "answers/$1-$2" ]; then
+        cat "answers/$1-$2"
+        exit
+    fi
     echo "You are not logged into any GitHub hosts. To log in, run: gh auth login" >&2
     exit 1
 fi
