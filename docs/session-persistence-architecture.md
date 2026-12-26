@@ -388,9 +388,19 @@ history and does not rewrite the accepted text, turn target, ordering, or permis
 recovery is not permission to repeat an interrupted tool with an unverifiable outcome
 or reopen an authoritative terminal turn.
 
+### Turns lost with their daemon
+
+The next daemon ends the turns a stopped daemon was running, without waiting for a client and
+without running their input again: they finish with an error whose message says that the daemon
+stopped. Work recorded as active identifies such a turn. Activating input and recording the start
+of its work are separate appends, so a daemon can also stop between them. An activated queue head
+followed by no event that could belong to its turn never started, and it ends the same way. Later
+input then runs. The check holds the turn admission lock and leaves a turn alone that is starting
+in this daemon.
+
 ### Explicitly ending an interrupted interactive turn
 
-An activated submission with no matching live turn remains a FIFO blocker. It cannot be
+Any other activated submission with no matching live turn remains a FIFO blocker. It cannot be
 resumed as new input or removed with `cancel-pending`: either would conceal possible effects.
 After inspecting its history, use `/queue end-interrupted` in the TUI (or the command palette), or
 `bcode cancel SESSION_ID --turn-id TURN_ID` with the exact turn ID from the oldest activated

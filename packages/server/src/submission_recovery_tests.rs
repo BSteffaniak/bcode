@@ -1810,3 +1810,173 @@ async fn a_turn_that_only_waited_is_not_reported_as_failed_after_a_restart() {
     }
     state.request_shutdown();
 }
+
+/// Activated input whose daemon stopped before it recorded any work, with later input behind it,
+/// `before` recorded ahead of the activation and `events` since. Returns the session and the turn the input was to start.
+async fn activated_without_work(
+    state: &Arc<ServerState>,
+    directory: &std::path::Path,
+    before: Vec<SessionEventKind>,
+    events: Vec<SessionEventKind>,
+) -> (SessionId, String) {
+    let session = state
+        .sessions
+        .create_session(None, directory.to_owned())
+        .await
+        .unwrap()
+        .id;
+    let first = pending(state, session, "lost", false).await;
+    for event in before {
+        state.sessions.append_event(session, event).await.unwrap();
+    }
+    state
+        .sessions
+        .activate_submission(session, first.receipt.submission_id)
+        .await
+        .unwrap();
+    pending(state, session, "later", false).await;
+    for event in events {
+        state.sessions.append_event(session, event).await.unwrap();
+    }
+    (session, first.submission.target.turn_id().0.clone())
+}
+
+async fn finished_turns(
+    state: &ServerState,
+    session: SessionId,
+) -> Vec<(String, crate::ModelTurnOutcome, Option<String>)> {
+    state
+        .sessions
+        .session_history(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            SessionEventKind::ModelTurnFinished {
+                turn_id,
+                outcome,
+                message,
+            } => Some((turn_id, outcome, message)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A daemon that stopped between activating input and starting its turn leaves no work behind.
+/// The next one ends the turn as interrupted, once, and later input is no longer held back.
+#[tokio::test]
+async fn input_activated_right_before_a_crash_ends_as_interrupted() {
+    let directory = tempfile::tempdir().unwrap();
+    let sessions = SessionManager::persistent(directory.path().join("sessions")).unwrap();
+    let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
+    let renamed = SessionEventKind::SessionRenamed {
+        name: Some("renamed meanwhile".into()),
+    };
+    let suggested = SessionEventKind::SkillSuggested {
+        skill_id: bcode_skill_models::SkillId::new("review"),
+        reason: Some("matched keyword 'review'".into()),
+        suggested_at_ms: 1,
+    };
+    let since = vec![renamed, suggested];
+    let (session, turn) = activated_without_work(&state, directory.path(), Vec::new(), since).await;
+    for _ in 0..2 {
+        crate::recover_abandoned_session_runtime_work(&state, session)
+            .await
+            .unwrap();
+        let finished = finished_turns(&state, session).await;
+        let [(turn_id, outcome, Some(message))] = finished.as_slice() else {
+            panic!("one end with a message: {finished:?}");
+        };
+        assert_eq!(turn_id, &turn);
+        assert_eq!(*outcome, crate::ModelTurnOutcome::Error);
+        assert!(bcode_session_models::is_interrupted_turn_message(message));
+    }
+    let oldest = status(&state, session).await.unwrap().oldest.unwrap();
+    assert_eq!(oldest.submission.text, "original later");
+    assert_eq!(oldest.status, SubmissionStatus::Pending);
+    state.request_shutdown();
+}
+
+/// Ending the other work a stopped daemon left records events after the activation. They do not
+/// keep the turn that never started from ending in the same recovery.
+#[tokio::test]
+async fn a_turn_that_never_started_ends_beside_other_lost_work() {
+    let directory = tempfile::tempdir().unwrap();
+    let sessions = SessionManager::persistent(directory.path().join("sessions")).unwrap();
+    let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
+    let earlier = bcode_session_models::WorkId::new("workflow_earlier");
+    let started = SessionEventKind::RuntimeWorkStarted {
+        work_id: earlier.clone(),
+        kind: bcode_session_models::RuntimeWorkKind::Workflow,
+        label: "an earlier workflow".into(),
+        parent_work_id: None,
+        started_at_ms: Some(1),
+        cancellable: true,
+        tool_call_id: None,
+        plugin_id: None,
+        service_interface: None,
+        operation: None,
+    };
+    let (session, turn) =
+        activated_without_work(&state, directory.path(), vec![started], Vec::new()).await;
+    crate::recover_abandoned_session_runtime_work(&state, session)
+        .await
+        .unwrap();
+    let history = state.sessions.session_history(session).await.unwrap();
+    assert!(history.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::RuntimeWorkFinished { work_id, .. } if *work_id == earlier
+    )));
+    let finished = finished_turns(&state, session).await;
+    let [(turn_id, outcome, _)] = finished.as_slice() else {
+        panic!("one end: {finished:?}");
+    };
+    assert_eq!(turn_id, &turn);
+    assert_eq!(*outcome, crate::ModelTurnOutcome::Error);
+    assert_eq!(
+        status(&state, session)
+            .await
+            .unwrap()
+            .oldest
+            .unwrap()
+            .status,
+        SubmissionStatus::Pending
+    );
+    state.request_shutdown();
+}
+
+/// Input whose turn did start, or is just starting in this daemon, is not taken for lost.
+#[tokio::test]
+async fn activated_input_that_may_have_started_is_left_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let sessions = SessionManager::persistent(directory.path().join("sessions")).unwrap();
+    let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
+
+    let started = SessionEventKind::ModelTurnStarted {
+        turn_id: "turn-lost".into(),
+    };
+    let (session, _) =
+        activated_without_work(&state, directory.path(), Vec::new(), vec![started]).await;
+    crate::recover_abandoned_session_runtime_work(&state, session)
+        .await
+        .unwrap();
+    assert_eq!(finished_turns(&state, session).await, []);
+
+    let (session, _) =
+        activated_without_work(&state, directory.path(), Vec::new(), Vec::new()).await;
+    let runtime = crate::session_runtime_handle(&state, session).await;
+    crate::set_runtime_phase(
+        &runtime.phase,
+        crate::SessionRuntimePhase::PreparingModelRequest,
+    )
+    .await;
+    crate::recover_abandoned_session_runtime_work(&state, session)
+        .await
+        .unwrap();
+    assert_eq!(finished_turns(&state, session).await, []);
+    assert_eq!(
+        status(&state, session).await.unwrap().blocker,
+        Some(SubmissionQueueBlocker::InterruptedTurn)
+    );
+    state.request_shutdown();
+}

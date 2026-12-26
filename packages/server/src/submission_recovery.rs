@@ -413,7 +413,7 @@ pub async fn end_interrupted_turn(
     session_id: SessionId,
     turn_id: &str,
 ) -> Result<bool, super::ServerError> {
-    let ended = end_orphaned_turn(state, session_id, turn_id, false).await?;
+    let ended = end_orphaned_turn(state, session_id, turn_id, Ending::Explicit).await?;
     if ended {
         // Wake the actor so the next FIFO item can run.
         let _handle = live_submission_runtime(state, session_id).await;
@@ -489,14 +489,165 @@ pub async fn end_waiting_turn(
     {
         return Ok(false);
     }
-    end_orphaned_turn(state, session_id, turn_id, true).await
+    end_orphaned_turn(state, session_id, turn_id, Ending::OnlyWaited).await
+}
+
+/// Events read after an activation, at most, to tell whether its turn started.
+const UNSTARTED_TAIL_EVENTS: usize = 256;
+
+/// End the interrupted queue head when its daemon stopped between activating it and recording
+/// the start of its turn. No work is recorded for such a turn, so recovering abandoned work does
+/// not find it, yet it holds back all later input. Its model was never asked and no tool ran, so
+/// it ends as interrupted, like a turn lost later; its input is not run again. False leaves
+/// everything as it is, also when the turn is just starting in this daemon.
+///
+/// # Errors
+/// Returns storage, ownership, concurrent-change, and incomplete-evidence errors.
+pub async fn end_unstarted_turn(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+) -> Result<bool, super::ServerError> {
+    let queue = state.sessions.submission_queue_status(session_id).await?;
+    let Some(record) = queue.oldest else {
+        return Ok(false);
+    };
+    // Steering joins a turn, and an execution recovers its own input. Input a workflow step
+    // queued is included: the step waits for its turn to end, like any other client.
+    if !matches!(record.submission.target, SubmissionTarget::OwnTurn { .. })
+        || record.submission.admission.execution.correlation.is_some()
+    {
+        return Ok(false);
+    }
+    let generation = state
+        .sessions
+        .current_session_generation(session_id)
+        .await?;
+    if !never_started(state, session_id, &record, generation).await? {
+        return Ok(false);
+    }
+    let turn_id = &record.submission.target.turn_id().0;
+    end_orphaned_turn(state, session_id, turn_id, Ending::NeverStarted).await
+}
+
+/// Whether nothing recorded up to `generation` since the activation of `record` can belong to
+/// its turn.
+async fn never_started(
+    state: &ServerState,
+    session_id: SessionId,
+    record: &SubmissionRecord,
+    generation: u64,
+) -> Result<bool, super::ServerError> {
+    let SubmissionStatus::Activated {
+        conversation_sequence,
+        ..
+    } = record.status
+    else {
+        return Ok(false);
+    };
+    if generation <= conversation_sequence {
+        return Ok(true);
+    }
+    let after = conversation_sequence.saturating_add(1);
+    let tail = state
+        .sessions
+        .session_events_range(session_id, after, generation, UNSTARTED_TAIL_EVENTS)
+        .await?;
+    let turn_id = &record.submission.target.turn_id().0;
+    Ok(tail
+        .last()
+        .is_some_and(|event| event.sequence == generation)
+        && tail
+            .iter()
+            .all(|event| leaves_turn_unstarted(&event.kind, turn_id)))
+}
+
+/// Whether an event after an activation leaves open that the activated turn never started.
+/// Anything not listed leaves the turn for its user to decide.
+fn leaves_turn_unstarted(kind: &bcode_session_models::SessionEventKind, turn_id: &str) -> bool {
+    use bcode_session_models::SessionEventKind;
+    match kind {
+        SessionEventKind::ClientAttached { .. }
+        | SessionEventKind::ClientDetached { .. }
+        | SessionEventKind::SubmissionAccepted { .. }
+        | SessionEventKind::SubmissionPendingCancelled { .. }
+        | SessionEventKind::SubmissionContextObserved { .. }
+        | SessionEventKind::SubmissionRecoveryAuthorized { .. }
+        | SessionEventKind::SessionRenamed { .. }
+        | SessionEventKind::AutomaticTitleUpdated { .. }
+        | SessionEventKind::SystemMessage { .. }
+        | SessionEventKind::PluginStatusNote { .. }
+        | SessionEventKind::DelegationQueueChanged { .. }
+        | SessionEventKind::OutcomeLedgerChanged { .. }
+        // Recorded for the activated input itself, before its turn starts.
+        | SessionEventKind::SkillSuggested { .. }
+        // Work and tools of the activated turn record their start first, which is not listed, so
+        // these ended earlier ones. Recovery itself records them.
+        | SessionEventKind::ToolInvocationResultRecorded { .. } => true,
+        SessionEventKind::RuntimeWorkFinished { work_id, .. } => {
+            work_id.to_string() != format!("model_{turn_id}")
+        }
+        SessionEventKind::ModelTurnFinished {
+            turn_id: finished, ..
+        } => finished != turn_id,
+        _ => false,
+    }
+}
+
+/// Why an orphaned turn is ended, which decides its recorded outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// Its user gave it up: cancelled.
+    Explicit,
+    /// It had answered and only waited for other work: completed.
+    OnlyWaited,
+    /// Its daemon stopped before it started: failed as interrupted.
+    NeverStarted,
+}
+
+impl Ending {
+    /// Whether a queue head held up by `blocker` can be ended this way.
+    const fn applies_to(self, blocker: Option<SubmissionQueueBlocker>) -> bool {
+        match blocker {
+            Some(SubmissionQueueBlocker::InterruptedTurn) => true,
+            Some(SubmissionQueueBlocker::WorkflowAuthorityRequired) => {
+                matches!(self, Self::NeverStarted)
+            }
+            _ => false,
+        }
+    }
+
+    /// Put the outcome into the event that ends the turn, which says cancelled.
+    fn record_in(self, terminal: &mut bcode_session_models::SessionEventKind) {
+        let bcode_session_models::SessionEventKind::ModelTurnFinished {
+            turn_id,
+            outcome,
+            message,
+        } = terminal
+        else {
+            return;
+        };
+        match self {
+            Self::Explicit => {}
+            Self::OnlyWaited => {
+                *outcome = bcode_session_models::ModelTurnOutcome::Completed;
+                *message = None;
+            }
+            Self::NeverStarted => {
+                *outcome = bcode_session_models::ModelTurnOutcome::Error;
+                *message = Some(format!(
+                    "{}: model turn {turn_id}",
+                    bcode_session_models::INTERRUPTED_TURN_MESSAGE
+                ));
+            }
+        }
+    }
 }
 
 async fn end_orphaned_turn(
     state: &Arc<ServerState>,
     session_id: SessionId,
     turn_id: &str,
-    completed: bool,
+    ending: Ending,
 ) -> Result<bool, super::ServerError> {
     use bcode_session_models::SessionEventKind;
 
@@ -515,9 +666,7 @@ async fn end_orphaned_turn(
     let Some(record) = observed.oldest else {
         return Ok(false);
     };
-    if observed.blocker != Some(SubmissionQueueBlocker::InterruptedTurn)
-        || record.submission.target.turn_id().0 != turn_id
-    {
+    if !ending.applies_to(observed.blocker) || record.submission.target.turn_id().0 != turn_id {
         return Ok(false);
     }
     if state
@@ -544,10 +693,13 @@ async fn end_orphaned_turn(
         .cloned()
         && (runtime.current_turn.lock().await.is_some()
             || runtime.phase.lock().await.has_active_work()
-            || runtime
-                .queued_followups
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 0)
+            // Later input may already wait for this turn. Only a turn that started can itself
+            // be scheduled to continue.
+            || (ending != Ending::NeverStarted
+                && runtime
+                    .queued_followups
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > 0))
     {
         return Err(super::ServerError::OperationUnauthorized(
             "turn execution is live or scheduled; retry after it settles".into(),
@@ -567,14 +719,15 @@ async fn end_orphaned_turn(
     {
         return Ok(false);
     }
-    let mut events = interrupted_terminal_events(state, session_id, turn_id, generation).await?;
-    if completed
-        && let Some(SessionEventKind::ModelTurnFinished {
-            outcome, message, ..
-        }) = events.last_mut()
+    // Looked at again under the locks. The events below are saved only at this generation.
+    if ending == Ending::NeverStarted
+        && !never_started(state, session_id, &record, generation).await?
     {
-        *outcome = bcode_session_models::ModelTurnOutcome::Completed;
-        *message = None;
+        return Ok(false);
+    }
+    let mut events = interrupted_terminal_events(state, session_id, turn_id, generation).await?;
+    if let Some(terminal) = events.last_mut() {
+        ending.record_in(terminal);
     }
     let mut expected_generation = generation;
     for kind in events {

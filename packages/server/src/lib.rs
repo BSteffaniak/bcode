@@ -5833,7 +5833,12 @@ async fn recover_abandoned_session_runtime_work_inner(
             child = parent;
         }
     }
-    finish_abandoned_runtime_work(state, session_id, active, &owned_tree, &work_ids).await
+    finish_abandoned_runtime_work(state, session_id, active, &owned_tree, &work_ids).await?;
+    // A daemon that stopped right after activating input left no work to find above.
+    if let Err(error) = submission_recovery::end_unstarted_turn(state, session_id).await {
+        tracing::warn!(%session_id, %error, "a turn that never started was not ended");
+    }
+    Ok(())
 }
 
 /// Finish the saved active work no owner holds: re-admit an abandoned top-level model turn when
