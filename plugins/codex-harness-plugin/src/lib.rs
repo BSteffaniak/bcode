@@ -1448,15 +1448,14 @@ pub(crate) fn capabilities() -> HarnessCapabilities {
             "Exact generation callback; file approval requires retained bounded native diff; root/network/additional-permission grants declined",
         ),
         questions: constrained(
-            "One question per callback; multiple-question responses unsupported",
+            "The questions of one callback are asked one after another; secret input unsupported",
         ),
         assistance: constrained(
             "Explicit bcode_parent_assistance native dynamic tool only; host authorizes response",
         ),
         interrupt: constrained("Requires retained active turn; acknowledgment is not settlement"),
-        authoritative_settlement: constrained(
-            "Exact correlated successful native turn, verified multi_agent=false and no gap; never assignment acceptance",
-        ),
+        // Native turn completion does not end background terminals, so no `Settlement` is emitted.
+        authoritative_settlement: unsupported(),
         background_continuation: unsupported(),
         authentication: constrained(
             "Native browser/device; scoped vault key requires verified ephemeral mode; no remote verification",
@@ -1496,6 +1495,10 @@ mod tests {
         );
         assert_eq!(
             declared.background_continuation.support,
+            HarnessSupportLevel::Unsupported
+        );
+        assert_eq!(
+            declared.authoritative_settlement.support,
             HarnessSupportLevel::Unsupported
         );
     }

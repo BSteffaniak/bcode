@@ -204,10 +204,9 @@ it starts, even if the browser flow is later abandoned.
 * `cargo test -p bcode_codex_harness_plugin` — unit tests and an offline fake app-server
   (`tests/fixtures/app_server.py`) covering admission, steering, retries, callbacks,
   lifecycle, live/segmented transcript, overflow and auth.
-* `tests/native_subscription.rs` (`#[ignore]`) — one real first turn through the session API.
-  It requires `BCODE_NATIVE_CODEX_HOME`, is pinned to one machine's Codex `0.164.0` path and
-  hash, and still expects a later `NextTurn` to be refused, contrary to
-  [turn admission](#turn-admission).
+* `tests/native_subscription.rs` (`#[ignore]`) — two real turns through the session API.
+  It requires `BCODE_NATIVE_CODEX_HOME` and is pinned to one machine's Codex `0.164.0` path and
+  hash.
 * `packages/bcode/tests/harness_codex_acceptance.rs` (`#[ignore]`) — daemon journey: selected
   model, approval, later turn, model switch, restart, recovery and resumed context:
 
