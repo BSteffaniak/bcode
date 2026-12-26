@@ -104,7 +104,7 @@ Running, queued, permission wait, input wait, idle, failed, interrupted, and unk
 
 **Settled** means the latest recorded turn completed with no newer pending work. It is not assignment acceptance. A later turn, queue entry, or request for input takes precedence. A released scheduler alone is neither evidence of failure nor proof of completion.
 
-Own-session evidence counts do not claim subtree totals. A recorded outcome may remain available even when live counts are incomplete. Missing evidence, event gaps and unobserved descendants can still cause partial coverage; a degraded child does not invalidate healthy siblings. Activity pages are timestamped observations, not durable subscriptions or reconnect checkpoints. Monitoring installs no scheduler and acquires no execution authority.
+Own-session evidence counts do not claim subtree totals. A permission or a question that a tool call of the session waits on shows as `permission_wait` or `input_wait` even when the observed events have a gap. A recorded outcome may remain available even when live counts are incomplete. Missing evidence, event gaps and unobserved descendants can still cause partial coverage; a degraded child does not invalidate healthy siblings. Activity pages are timestamped observations, not durable subscriptions or reconnect checkpoints. Monitoring installs no scheduler and acquires no execution authority.
 
 ## Activity watches
 

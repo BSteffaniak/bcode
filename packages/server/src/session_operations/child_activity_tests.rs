@@ -609,3 +609,87 @@ async fn staged_child_prefix_supports_owned_running_then_idle_without_a_schedule
     drop(ownership);
     drop(state);
 }
+
+/// The lifecycle stream of a session can have a gap: its harness was opened outside of the
+/// stream, or this daemon took the session over later. What waits for the user is still known.
+#[tokio::test]
+async fn a_pending_request_shows_without_a_complete_lifecycle_stream() {
+    use bcode_session_models::{ToolExchangeRequest, ToolExchangeResponsePolicy};
+    let state = std::sync::Arc::new(crate::tests::test_server_state(
+        bcode_session::SessionManager::default(),
+    ));
+    let session = state
+        .sessions
+        .create_session(None, std::env::current_dir().unwrap())
+        .await
+        .unwrap()
+        .id;
+    state.activity_observations.lock().await.drain(1024);
+    state.activity_observations.lock().await.release(session);
+    let states = async || {
+        activities_by_id(&state, &[(session, None)], false, &mut Vec::new())
+            .await
+            .remove(0)
+    };
+    assert_eq!(states().await.states, [SessionActivityState::Unknown]);
+
+    let call = bcode_model::ToolCall {
+        id: "call".into(),
+        name: "worktree_create".into(),
+        arguments: serde_json::json!({}),
+    };
+    let cancel = crate::TurnCancelState::default();
+    let mut asking = Box::pin(crate::request_tool_permission(
+        &state,
+        session,
+        &call,
+        "worktree_create",
+        "bcode.worktree",
+        &cancel,
+        crate::PermissionPolicyContext::default(),
+    ));
+    let permission = loop {
+        tokio::select! { biased;
+            answer = &mut asking => panic!("nobody answered yet: {answer}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+        }
+        if let Some(pending) = crate::interaction_operations::list_permissions(&state)
+            .await
+            .pop()
+        {
+            break pending;
+        }
+    };
+    let waiting = states().await;
+    assert_eq!(waiting.states, [SessionActivityState::PermissionWait]);
+    assert_eq!(waiting.evidence.unwrap().permission_waits, 1);
+    assert!(
+        crate::interaction_operations::resolve_permission(
+            &state,
+            &permission.permission_id,
+            true,
+            false,
+        )
+        .await
+    );
+    assert!(asking.await);
+    assert_eq!(states().await.states, [SessionActivityState::Unknown]);
+
+    crate::interaction_operations::register_pending_tool_exchange(
+        &state,
+        session,
+        &ToolExchangeRequest {
+            invocation_id: "call".into(),
+            exchange_id: "question".into(),
+            producer_id: "test".into(),
+            schema: "test.request".into(),
+            schema_version: 1,
+            payload: serde_json::Value::Null,
+            response_policy: ToolExchangeResponsePolicy::Required,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(states().await.states, [SessionActivityState::InputWait]);
+    drop(state);
+}

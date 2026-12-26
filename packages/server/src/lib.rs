@@ -531,7 +531,7 @@ pub struct ServerState {
     session_model_selection_origins: Mutex<BTreeMap<SessionId, SessionModelSelectionOrigin>>,
     required_skill_model_overrides:
         Mutex<BTreeMap<(SessionId, SkillId), RequiredSkillModelOverride>>,
-    pending_permissions: Mutex<interaction_operations::PendingPermissions>,
+    pending_permissions: ActivityMutex<interaction_operations::PendingPermissions>,
     recovered_permissions: Mutex<BTreeMap<String, bcode_session::InvocationRecoveryCheckpoint>>,
     /// The state itself, for work that outlives the call that starts it (fence resources).
     shared_self: std::sync::OnceLock<std::sync::Weak<Self>>,
@@ -1932,7 +1932,7 @@ impl ServerState {
             runtime_recovery_locks: Mutex::default(),
             runtime_work: RuntimeWorkManager::with_metrics_observed(
                 init.metrics.clone(),
-                activity_changes,
+                activity_changes.clone(),
             ),
             model_checks: Mutex::default(),
             session_observations: session_observation::SessionObservationRegistry::default(),
@@ -1942,7 +1942,10 @@ impl ServerState {
             session_model_selections: Mutex::default(),
             session_model_selection_origins: Mutex::default(),
             required_skill_model_overrides: Mutex::default(),
-            pending_permissions: Mutex::default(),
+            pending_permissions: ActivityMutex::observed(
+                interaction_operations::PendingPermissions::default(),
+                activity_changes,
+            ),
             recovered_permissions: Mutex::default(),
             shared_self: std::sync::OnceLock::new(),
             pending_permission_batches: Arc::new(StdMutex::default()),

@@ -1431,7 +1431,10 @@ pub async fn register_pending_permission(
         .or_else(|| pending.summary.interaction_route.clone());
     // Canonical append notifies subscribers. Fence immediate list/resolve calls until
     // persistence and registration complete, without exposing an unpersisted request.
-    let mut permissions = state.pending_permissions.lock().await;
+    let mut permissions = state
+        .pending_permissions
+        .lock_for(pending.summary.session_id)
+        .await;
     let Some(event) =
         append_permission_requested_event(state, pending.summary.session_id, event).await
     else {
@@ -1464,6 +1467,18 @@ fn notify_interaction_destination(
     permission: &bcode_session_models::PermissionSummary,
 ) {
     notify_route_destination(state, permission.interaction_route.as_ref());
+}
+
+/// [`notify_interaction_destination`] for an exchange, and for the activity of its session. No
+/// invocation waits on a background exchange, so that one does not concern the activity.
+fn notify_exchange_destination(state: &ServerState, exchange: &PendingToolExchangeSummary) {
+    if !exchange.background {
+        state
+            .activity_changes
+            .for_session(exchange.session_id)
+            .notify();
+    }
+    notify_route_destination(state, exchange.interaction_route.as_ref());
 }
 
 fn notify_route_destination(
@@ -1564,6 +1579,26 @@ pub async fn list_permissions(state: &ServerState) -> Vec<bcode_session_models::
         .collect::<Vec<_>>();
     permissions.sort_by(|left, right| left.permission_id.cmp(&right.permission_id));
     permissions
+}
+
+/// How many permissions and tool questions the session's agent waits for right now.
+///
+/// Background interactions are not counted: no invocation waits on them.
+pub async fn waiting_counts(state: &ServerState, session_id: SessionId) -> (u32, u32) {
+    let count = |waiting: usize| u32::try_from(waiting).unwrap_or(u32::MAX);
+    let permissions = state
+        .pending_permissions
+        .lock()
+        .await
+        .values()
+        .filter(|permission| permission.summary.session_id == session_id)
+        .count();
+    let exchanges = invocation_exchanges(state)
+        .await
+        .iter()
+        .filter(|exchange| exchange.session_id == session_id)
+        .count();
+    (count(permissions), count(exchanges))
 }
 
 /// Inspect a bounded, indexed session page or one complete batch.
@@ -1898,7 +1933,7 @@ async fn resolve_permissions_conditional_owned(
 async fn complete_conditional_batch(
     state: &ServerState,
     request: &bcode_session_models::ConditionalPermissionDecision,
-    mut pending: tokio::sync::MutexGuard<'_, PendingPermissions>,
+    mut pending: crate::activity_changes::ActivityGuard<'_, PendingPermissions>,
     mut decision: Option<tokio::sync::MutexGuard<'_, Option<bool>>>,
     batch: &PendingPermissionBatch,
 ) -> bcode_session_models::ConditionalPermissionResult {
@@ -2900,6 +2935,7 @@ async fn register_exchange_after_checkpoint(
             "exchange_id": request.exchange_id, "durable": durable,
         }),
     );
+    state.activity_changes.for_session(session_id).notify();
     notify_route_destination(state, route.as_ref());
     if route.is_some() {
         crate::child_outcome_notifications::waiting_on_user(state, session_id);
@@ -2965,7 +3001,7 @@ pub async fn drop_background_exchanges(state: &ServerState, session_id: SessionI
     }
     drop(controllers);
     for (_, pending) in dropped {
-        notify_route_destination(state, pending.summary.interaction_route.as_ref());
+        notify_exchange_destination(state, &pending.summary);
     }
 }
 
@@ -2982,6 +3018,18 @@ pub async fn resolve_exchanges_without_consumers(state: &Arc<ServerState>) {
     .await;
 }
 
+/// The pending exchanges that an invocation waits for.
+async fn invocation_exchanges(state: &ServerState) -> Vec<PendingToolExchangeSummary> {
+    state
+        .pending_tool_exchanges
+        .lock()
+        .await
+        .values()
+        .filter(|exchange| exchange.background.is_none())
+        .map(|exchange| exchange.summary.clone())
+        .collect()
+}
+
 async fn resolve_exchanges_with_retention<F, Fut>(state: &Arc<ServerState>, retention: F)
 where
     F: Fn(PendingToolExchangeSummary) -> Fut,
@@ -2994,14 +3042,7 @@ where
 {
     // Discovery runs outside all lifecycle/client/pending locks. Recheck current
     // connected capabilities at commit so a detached caller never confers authority.
-    let candidates = state
-        .pending_tool_exchanges
-        .lock()
-        .await
-        .values()
-        .filter(|exchange| exchange.background.is_none())
-        .map(|exchange| exchange.summary.clone())
-        .collect::<Vec<_>>();
+    let candidates = invocation_exchanges(state).await;
     let mut durable_retained = BTreeMap::new();
     for candidate in &candidates {
         let proof = retention(candidate.clone()).await;
@@ -3092,6 +3133,7 @@ where
             }),
         );
         exchange.notify.notify_waiters();
+        notify_exchange_destination(state, &exchange.summary);
     }
     drop(controllers);
 }
@@ -3199,7 +3241,7 @@ pub async fn cancel_session_tool_exchanges(state: &ServerState, session_id: Sess
         );
         drop(resolution);
         pending.notify.notify_waiters();
-        notify_route_destination(state, pending.summary.interaction_route.as_ref());
+        notify_exchange_destination(state, &pending.summary);
     }
     crate::xray_tools::exchanges_cleaned(state, session_id, removed_count);
     observation.finish("completed");
@@ -3230,7 +3272,7 @@ pub async fn abort_tool_exchange(
         );
         *pending.resolution.lock().await = Some(resolution.clone());
         pending.notify.notify_waiters();
-        notify_route_destination(state, pending.summary.interaction_route.as_ref());
+        notify_exchange_destination(state, &pending.summary);
     }
     drop(controllers);
     resolution
@@ -3276,7 +3318,7 @@ pub async fn complete_tool_exchange_under_controller_lock(
     );
     *request.resolution.lock().await = Some(resolution);
     request.notify.notify_waiters();
-    notify_route_destination(state, request.summary.interaction_route.as_ref());
+    notify_exchange_destination(state, &request.summary);
     true
 }
 

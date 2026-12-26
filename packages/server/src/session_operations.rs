@@ -2558,6 +2558,28 @@ pub async fn activities_by_id(
     activities
 }
 
+/// Add what waits for the user's answer. The registries know it even where the observed stream
+/// has a gap.
+async fn add_waiting(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+    states: &mut Vec<SessionActivityState>,
+    evidence: &mut bcode_session_models::SessionActivityEvidence,
+) {
+    let (permissions, questions) =
+        super::interaction_operations::waiting_counts(state, session_id).await;
+    evidence.permission_waits = evidence.permission_waits.max(permissions);
+    evidence.input_waits = evidence.input_waits.max(questions);
+    for (waiting, status) in [
+        (permissions, SessionActivityState::PermissionWait),
+        (questions, SessionActivityState::InputWait),
+    ] {
+        if waiting > 0 && !states.contains(&status) {
+            states.push(status);
+        }
+    }
+}
+
 async fn resolved_activity_by_id(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
@@ -2637,6 +2659,7 @@ async fn resolved_activity_by_id(
             states.push(status);
         }
     }
+    add_waiting(state, session_id, &mut states, &mut evidence).await;
     if !evidence.counts_complete {
         // A released session can have a verified outcome but no local stream.
         // Do not excuse gaps in a stream we actually observed or work overflows.
