@@ -2106,7 +2106,10 @@ impl OpenAiCompatibleDialect {
 fn responses_request_capabilities(settings: &Settings) -> ResponsesRequestCapabilities {
     let mut capabilities = settings.dialect.responses_request_capabilities();
     // xAI speaks the public dialect but refuses `instructions` next to `previous_response_id`.
-    if catalog_provider_id(settings) == Some("xai") {
+    // The endpoint decides, whatever catalog its models are looked up in.
+    if discovery::is_xai_provider(Some(&settings.base_url), None)
+        || catalog_provider_id(settings) == Some("xai")
+    {
         capabilities.accepts_instructions_with_previous_response_id = false;
     }
     capabilities
@@ -16795,6 +16798,27 @@ mod tests {
             }
             _ => None,
         })
+    }
+
+    #[test]
+    fn xai_endpoints_refuse_continued_instructions_with_any_catalog() {
+        for (base_url, catalog, accepted) in [
+            ("https://api.x.ai/v1", None, false),
+            ("https://api.x.ai/v1", Some("openai"), false),
+            ("https://proxy.test/v1", Some("xai"), false),
+            (DEFAULT_BASE_URL, Some("openai"), true),
+        ] {
+            let mut settings =
+                test_settings(test_api_key_auth(), OpenAiCompatibleDialect::ResponsesApi);
+            settings.base_url = base_url.to_string();
+            settings.catalog_provider_id = catalog.map(ToOwned::to_owned);
+            assert_eq!(
+                responses_request_capabilities(&settings)
+                    .accepts_instructions_with_previous_response_id,
+                accepted,
+                "{base_url} with catalog {catalog:?}"
+            );
+        }
     }
 
     #[test]
