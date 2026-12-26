@@ -348,8 +348,9 @@ pub enum FeedUpdate {
     Gap,
     /// The marker changed (owner, owning, busy).
     Marker(Box<ActivityMarker>),
-    /// The marker or an event record cannot be shown by this build. Following can go on, and
-    /// this may be delivered again.
+    /// The marker or an event record cannot be shown by this build. Following can go on after an
+    /// event record. While the marker is unreadable, no new events are read, and
+    /// [`FeedFollower::next`] returns this again without waiting.
     Unreadable(FeedUnreadable),
 }
 
