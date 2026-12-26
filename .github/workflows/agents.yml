@@ -44,7 +44,7 @@ on:
         type: string
         default: latest
       setup:
-        description: Shell commands that prepare the check of the whole repository
+        description: Shell commands that prepare a runner for the job's checks, such as installing packages
         type: string
         default: ""
     secrets:
@@ -146,6 +146,9 @@ jobs:
       any: ${{ steps.plan.outputs.any }}
       groups: ${{ steps.plan.outputs.groups }}
       verify: ${{ steps.plan.outputs.verify }}
+      check: ${{ steps.plan.outputs.check }}
+      hide: ${{ steps.plan.outputs.confidential == 'true' && !github.event.repository.private }}
+      readers: ${{ steps.readers.outputs.keys }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -174,6 +177,27 @@ jobs:
             set -- --parts "$PACKAGES"
           fi
           bcode github-agents plan "$JOB" --runners "$RUNNERS" --per-runner "$PER_RUNNER" "$@"
+      # Everyone can read the runs of a public repository. What such a job finds and does not fix is
+      # encrypted for the one who started the run.
+      - name: Get the keys of who may read what stays unfixed
+        id: readers
+        if: >-
+          steps.plan.outputs.any == 'true' && steps.plan.outputs.confidential == 'true' &&
+          !github.event.repository.private
+        env:
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          keys=$(curl --fail --silent --show-error --globoff "https://github.com/$ACTOR.keys" |
+            grep -E '^ssh-(ed25519|rsa) ' || true)
+          if [ -z "$keys" ]; then
+            echo "::error::This job may find problems that not everyone should read. To encrypt them for $ACTOR, add an ed25519 or RSA key at https://github.com/settings/keys"
+            exit 1
+          fi
+          {
+            echo "keys<<END"
+            echo "$keys"
+            echo END
+          } >>"$GITHUB_OUTPUT"
 
   # Agents run here. This job can change nothing on GitHub.
   work:
@@ -201,6 +225,16 @@ jobs:
           echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
       - name: Install Claude Code
         run: npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+      - name: Install age
+        if: needs.plan.outputs.hide == 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q age
+      - name: Prepare
+        if: inputs.setup != '' && needs.plan.outputs.check == 'true'
+        env:
+          SETUP: ${{ inputs.setup }}
+        run: bash -euo pipefail -c "$SETUP"
       - name: Work
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.claude-code-oauth-token }}
@@ -210,6 +244,8 @@ jobs:
           MODEL: ${{ inputs.model }}
           GUIDANCE: ${{ inputs.guidance }}
           AT_ONCE: ${{ inputs.at-once }}
+          HIDE: ${{ needs.plan.outputs.hide }}
+          READERS: ${{ needs.plan.outputs.readers }}
         run: |
           [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
           [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
@@ -217,8 +253,12 @@ jobs:
             echo "::error::Neither claude-code-oauth-token nor anthropic-api-key is set"
             exit 1
           fi
+          if [ "$HIDE" != false ]; then
+            echo "$READERS" >"$RUNNER_TEMP/readers"
+            set -- --readers "$RUNNER_TEMP/readers"
+          fi
           bcode github-agents work "$JOB" --parts "$PARTS" --reports "$RUNNER_TEMP/reports" \
-            --at-once "$AT_ONCE" --model "$MODEL" --guidance "$GUIDANCE"
+            --at-once "$AT_ONCE" --model "$MODEL" --guidance "$GUIDANCE" "$@"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

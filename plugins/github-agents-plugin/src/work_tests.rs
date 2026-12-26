@@ -1,5 +1,5 @@
 use super::*;
-use crate::finish;
+use crate::finish::{self, Verified};
 use std::{os::unix::fs::PermissionsExt as _, time::Duration};
 
 /// A repository with five packages, and an agent that does something else in each.
@@ -26,6 +26,13 @@ case $request in
 *"work on code"*) echo 'fn b() {}' >>code/src/lib.rs; say false "Did more." ;;
 *"work on stray"*) echo x >stray/other; echo x >>good/src/lib.rs; say false "Strayed." ;;
 *"work on same"*) say false "No changes needed." ;;
+*"tests of good"*) printf '\n#[cfg(test)]\nmod tests {}\n' >>good/src/lib.rs; echo x >good/tests; say false "Tested." ;;
+*"tests of code"*) echo 'fn b() {}' >>code/src/lib.rs; say false "Did more." ;;
+*"fix in good, broken"*"said about the changes then"*"half of it"*) echo '// whole' >good/src/lib.rs; say false "<summary>All of it.</summary>" ;;
+*"fix in good, broken"*) echo '// half' >good/src/lib.rs; say false "<summary>Only half of it.</summary>" ;;
+*"fix in good"*) echo '// fixed' >>good/src/lib.rs; say false "<summary>Fixed one.</summary><elsewhere>\\n* Hole in x.rs.\\n</elsewhere>" ;;
+*"fix in code"*) echo '// refused' >>code/src/lib.rs; say false "<summary>Hole.</summary>" ;;
+*"fix in same"*) say false "<summary>Left the hole.</summary><elsewhere>\\n* Hole in y.rs.\\n</elsewhere>" ;;
 *"work on slow"*) printf '/// A.\nfn a() {}\n' >slow/src/lib.rs; exec sleep 100000 ;;
 *"work on limit"*) say true "You've hit your session limit" ;;
 esac
@@ -69,6 +76,17 @@ fn job() -> Job {
 
 fn work(fake: &Fake, names: &[&str], at_once: usize) -> Vec<Report> {
     let reports = tempfile::tempdir().expect("reports");
+    work_on(fake, &job(), names, at_once, None, reports.path())
+}
+
+fn work_on(
+    fake: &Fake,
+    job: &Job,
+    names: &[&str],
+    at_once: usize,
+    readers: Option<Readers>,
+    reports: &Path,
+) -> Vec<Report> {
     let parts = names
         .iter()
         .map(|name| Part {
@@ -78,13 +96,14 @@ fn work(fake: &Fake, names: &[&str], at_once: usize) -> Vec<Report> {
         .collect();
     Work {
         root: fake.root.path(),
-        job: &job(),
+        job,
         agents: &fake.agents,
         guidance: "",
+        readers,
     }
-    .run(parts, at_once, reports.path())
+    .run(parts, at_once, reports)
     .expect("work");
-    finish::reports(reports.path()).expect("reports")
+    finish::reports(reports).expect("reports")
 }
 
 #[test]
@@ -116,7 +135,7 @@ fn only_what_the_job_allows_gets_into_the_commits() {
     assert!(message.contains("\nAgent-Left: code\n"), "{message}");
     let files = git(root, &["show", "--name-only", "--format="]).expect("files");
     assert_eq!(files.trim(), "good/src/lib.rs");
-    let text = finish::describe(&reports, Some(true));
+    let text = finish::describe(&reports, Some(&Verified::Passed), "get");
     assert!(
         text.starts_with("1 changed, 2 needed no change, 1 failed, 0 left"),
         "{text}"
@@ -135,7 +154,7 @@ fn a_limit_leaves_the_rest_for_later() {
         reports.iter().all(|report| report.state == State::Left),
         "{reports:?}"
     );
-    let text = finish::describe(&reports, None);
+    let text = finish::describe(&reports, None, "get");
     assert!(text.contains("session limit"), "{text}");
 }
 
@@ -174,4 +193,190 @@ fn the_parts_of_a_runner_that_ended_early_are_left() {
     assert_eq!(reports.len(), 2);
     assert_eq!(reports[1].part, part("same"));
     assert_eq!(reports[1].state, State::Left);
+}
+
+#[test]
+fn a_job_for_tests_leaves_the_product_alone() {
+    let fake = fake();
+    let job = toml::from_str(
+        "title = 'T'\ncommit = 'x'\nprompt = 'tests of {package}'\nedits = ['src/**', 'tests/**']\n\
+         only_tests = true\n",
+    )
+    .expect("job");
+    let place = tempfile::tempdir().expect("reports");
+    let reports = work_on(&fake, &job, &["good", "code"], 2, None, place.path());
+    assert_eq!(reports[0].state, State::Failed, "{reports:?}");
+    assert!(reports[0].note.contains("other than tests"), "{reports:?}");
+    assert_eq!(reports[1].state, State::Changed, "{reports:?}");
+}
+
+fn fixes(check: &str, prompt: &str) -> Job {
+    toml::from_str(&format!(
+        "title = 'T'\ncommit = 'x'\nprompt = 'fix in {{package}}{prompt}'\nedits = ['src/**']\n\
+         check = {check}\nconfidential = true\n"
+    ))
+    .expect("job")
+}
+
+#[test]
+fn a_repair_gets_one_chance_and_is_told_what_was_done() {
+    let fake = fake();
+    let place = tempfile::tempdir().expect("reports");
+    let job = fixes("['true', '! grep half {path}/src/lib.rs']", ", broken");
+    let reports = work_on(&fake, &job, &["good"], 1, None, place.path());
+    assert_eq!(reports[0].state, State::Changed, "{reports:?}");
+    assert_eq!(reports[0].note, "All of it.");
+}
+
+#[test]
+fn a_check_that_failed_before_discards_nothing_and_is_named() {
+    let fake = fake();
+    let place = tempfile::tempdir().expect("reports");
+    let reports = work_on(
+        &fake,
+        &fixes("'false'", ""),
+        &["good"],
+        1,
+        None,
+        place.path(),
+    );
+    assert_eq!(reports[0].state, State::Changed, "{reports:?}");
+    let text = finish::describe(
+        &reports,
+        Some(&Verified::FailedBefore(String::new())),
+        "get",
+    );
+    assert!(text.contains("**Not checked by `false`**"), "{text}");
+    assert!(text.contains("* Hole in x.rs."), "all can be said: {text}");
+    let own = git(fake.root.path(), &["worktree", "list"]).expect("list");
+    assert_eq!(own.lines().count(), 1, "no checkout is left: {own}");
+}
+
+#[test]
+fn what_stays_unfixed_is_told_only_to_those_who_may_read_it() {
+    let fake = fake();
+    let place = tempfile::tempdir().expect("reports");
+    let program = fake.root.path().join("age");
+    // Stands for encryption: it moves each letter to the next.
+    std::fs::write(
+        &program,
+        "#!/bin/sh\n[ -s \"$3\" ] || exit 1\ntr 'a-z' 'b-za' >\"$5\"\n",
+    )
+    .expect("age");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    std::fs::write(fake.root.path().join(".git/info/exclude"), "age\nkeys\n").expect("file");
+    let keys = fake.root.path().join("keys");
+    std::fs::write(&keys, "ssh-ed25519 A\n").expect("keys");
+    let job = fixes("'! grep -r refused .'", "");
+    let readers = Some(Readers { program, keys });
+    let reports = work_on(
+        &fake,
+        &job,
+        &["good", "code", "same"],
+        1,
+        readers,
+        place.path(),
+    );
+    let states: Vec<_> = reports.iter().map(|report| report.state).collect();
+    assert_eq!(states, [State::Failed, State::Changed, State::Unchanged]);
+    let open: String = ["good", "code", "same"]
+        .iter()
+        .map(|name| {
+            std::fs::read_to_string(place.path().join(format!("{name}.json"))).expect("report")
+        })
+        .collect();
+    assert!(open.contains("Fixed one."), "{open}");
+    for hidden in ["Hole", "hole", "refused"] {
+        assert!(!open.contains(hidden), "{hidden}: {open}");
+    }
+    for (name, hidden) in [
+        ("good", "Hole in x.rs."),
+        ("code", "+// refused"),
+        ("same", "Hole in y.rs."),
+    ] {
+        let sealed =
+            std::fs::read_to_string(place.path().join(format!("{name}.age"))).expect("sealed");
+        let back: String = sealed
+            .chars()
+            .map(|letter| match letter {
+                'a' => 'z',
+                'b'..='z' => char::from(letter as u8 - 1),
+                _ => letter,
+            })
+            .collect();
+        assert!(back.contains(hidden), "{back}");
+    }
+    let text = finish::describe(&reports, None, "gh run download 7 --repo a/b");
+    assert!(text.contains("### Found and not fixed"), "{text}");
+    assert!(
+        text.contains("gh run download 7 --repo a/b --pattern"),
+        "{text}"
+    );
+}
+
+#[test]
+fn only_a_part_that_was_tidy_is_tidied() {
+    let fake = fake();
+    let patch = |tidy: &str| {
+        let mut job = fixes("[]", "");
+        job.tidy = Some(tidy.to_owned());
+        let place = tempfile::tempdir().expect("reports");
+        work_on(&fake, &job, &["good"], 1, None, place.path())
+            .remove(0)
+            .patch
+    };
+    let tidied = patch("sed -i.b 's/fixed/tidied/' good/src/lib.rs; rm good/src/lib.rs.b");
+    assert!(tidied.contains("+// tidied"), "{tidied}");
+    let untidy = patch("echo x >>good/src/lib.rs");
+    assert!(untidy.contains("+// fixed"), "{untidy}");
+    assert!(!untidy.contains("+x"), "{untidy}");
+}
+
+#[test]
+fn a_check_of_everything_that_failed_before_blames_nobody() {
+    let fake = fake();
+    let root = fake.root.path();
+    let mut reports = work(&fake, &["good"], 1);
+    let before = git(root, &["rev-parse", "HEAD"]).expect("commit");
+    let apply = |reports: &mut [Report]| {
+        git(root, &["checkout", "--quiet", "--detach", before.trim()]).expect("checkout");
+        finish::commit(root, "docs", &job(), reports, false).expect("commits");
+    };
+    let new = "for word in $(cat good/src/lib.rs); do echo \"test $word ... FAILED\"; done; false";
+    for (command, found, said) in [
+        (
+            "grep -q A. good/src/lib.rs",
+            Verified::Passed,
+            "was checked with these changes",
+        ),
+        (
+            "seq 90; ! grep A. good/src/lib.rs",
+            Verified::Failed(format!(
+                "[…]\n{}\n/// A.",
+                (62..=90)
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )),
+            "because of these changes.** Without them it succeeds.\n\n~~~text\n[…]\n62\n",
+        ),
+        (
+            "false",
+            Verified::FailedBefore(String::new()),
+            "fails without these changes too",
+        ),
+        (
+            new,
+            Verified::FailedBefore("test /// ... FAILED\ntest A. ... FAILED".to_owned()),
+            "Only with them it also says:\n\n~~~text\ntest /// ... FAILED\n",
+        ),
+    ] {
+        apply(&mut reports);
+        assert_eq!(
+            finish::verify(root, command, before.trim()).as_ref(),
+            Ok(&found)
+        );
+        let text = finish::describe(&reports, Some(&found), "get");
+        assert!(text.contains(said), "{text}");
+    }
 }

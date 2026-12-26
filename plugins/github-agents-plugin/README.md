@@ -64,6 +64,17 @@ first run takes some minutes longer for it. Later ones of the same repository us
 Bcode's source changes. `init` writes this, because the latest release does not have this plugin yet.
 Once one has it, `latest` or the tag of a release saves the build.
 
+### What the checks need
+
+A job's checks can compile the packages and run their tests. Name what that needs beyond GitHub's Ubuntu runner in `setup`:
+
+```yaml
+      setup: sudo apt-get update -q && sudo apt-get install -y -q libasound2-dev
+```
+
+It has to install onto the runner: files that it adds to the checkout are not there for the checks after
+each agent.
+
 ## What a run does
 
 1. **Plan** selects the packages that changed since the job's last merged run and those it did not
@@ -71,11 +82,17 @@ Once one has it, `latest` or the tag of a release saves the build.
    covered. When nothing needed a change there are no commits, and the next run looks again.
 2. **Work** runs several agents on each runner, each in a checkout of its own. They can read and edit
    files and nothing else: they run no commands and hold no right to change anything on GitHub.
-   Changes outside of what the job allows are dropped. When the job's check fails, the agent gets one
-   chance to repair it.
-3. **Check** runs the job's check of the whole repository once, with all changes.
+   Changes outside of what the job allows are dropped. The job's checks follow. When one fails, the
+   agent gets one chance to repair it.
+3. **Check** runs the job's check of the whole repository once, with all changes. If it fails, it runs
+   again without them, and the pull request says whether the changes are the reason and what failed.
 4. **Finish** commits each package's changes and opens the pull request, which lists what each agent
    did, what failed and what is left.
+
+The checks of a runner take turns in one checkout, so that each has the whole machine and uses what
+those before it built. A check that fails is repeated without the agent's changes. If it fails then too,
+the changes are kept, and the pull request says which check could not judge them. Only tests and compiler
+errors that are new count against an agent. What was built is removed when the disk is nearly full.
 
 When the sign-in's limit is reached, the agents that have finished keep their work and the other
 packages are left for the next run.
@@ -88,7 +105,18 @@ packages are left for the next run.
 | `model` | Claude model |
 | `runners`, `per-runner`, `at-once` | 10 runners at most, 8 packages for each, 4 agents at once |
 | `bcode` | Bcode to use: `latest`, which is the default, a release, or a branch, tag or full commit |
-| `setup` | shell commands that install what the check of the whole repository needs |
+| `setup` | shell commands that install what the job's checks need |
+
+## Security problems that stay unfixed
+
+A run on a public repository can be read by everyone: its pull request, log and reports. What a job
+with `confidential = true` finds and does not fix is therefore not in them. The pull request says that there is
+something, and the details are encrypted with [age](https://age-encryption.org) for the one who started
+the run, with the ed25519 or RSA keys of their GitHub account. The pull request has the commands to
+read it, which work for seven days. A run stops before any agent begins if there is no such key. On a
+private repository the pull request says everything.
+
+A fix shows what was wrong as soon as its pull request is open, so merge and release it soon.
 
 ## Your own jobs
 
@@ -108,19 +136,26 @@ needs = "CHANGELOG.md"                     # only packages with this file
 root = true                                # the repository as a whole, too
 edits = ["CHANGELOG.md"]                   # what may change, below the package's directory
 model = "sonnet"                           # Claude model, unless the run names one
-check = "npx markdownlint {path}/CHANGELOG.md"   # after each agent
+tidy = "npx prettier --write {path}/CHANGELOG.md"   # formats what an agent wrote
+check = "npx markdownlint {path}/CHANGELOG.md"   # after each agent; a list for several commands
+check_minutes = 30                         # for one of these commands
 verify = "cargo test --workspace"          # once, with all changes
 minutes = 20                               # for one agent
 prompt = "Bring CHANGELOG.md of {package} in {path} up to date with the code."
 ```
 
 `only_docs = true` accepts changes to Rust's `///` and `//!` comments alone, so that a run cannot
-change what the code does. Packages are those of the Cargo workspace; one in the repository's root
-directory counts only as part of the repository as a whole (`root = true`).
-That part is named `repository`, and the `readme` job has it. It never counts as changed: once a run's
-commits are merged, a later run takes it only with `all`, when `packages` names it, or when the last
-merged run left it or failed at it.
+change what the code does. `only_tests = true` accepts changes below a package's `tests` directory, and
+in other Rust files to what has `#[cfg(test)]`, with the files of modules that are declared so.
+`confidential = true` treats what stays unfixed as described above.
 
-`check` runs in the workflow job that has the sign-in, but without it in its environment; `verify` runs
-in a job that is not given it. Only let people you trust start these workflows and change the files they
-read.
+`tidy` is left out for a package that it would change before the agent begins. Packages are those of the
+Cargo workspace; one in the repository's root directory counts only as part of the repository as a whole
+(`root = true`). That part is named `repository`, and the `readme` job has it. It never counts as changed:
+once a run's commits are merged, a later run takes it only with `all`, when `packages` names it, or when
+the last merged run left it or failed at it.
+
+`check` and `setup` run in the workflow job that has the sign-in, but without it in their environment;
+`verify` runs in a job that is not given it. A check that runs tests runs what an agent wrote, on the
+same machine as the sign-in, which is no protection against code that looks for it. Only let people you
+trust start these workflows and change the files they read.

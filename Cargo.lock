@@ -2806,6 +2806,7 @@ dependencies = [
  "bmux_plugin_sdk",
  "clap",
  "globset",
+ "proc-macro2",
  "rpassword",
  "serde",
  "serde_json",

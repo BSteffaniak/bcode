@@ -1,11 +1,13 @@
 //! Turning reports into commits and a pull request.
 use crate::{
+    check::{Failure, new_failures, shell},
     git::{git, output, run},
     job::{Job, Part},
     plan::{BASE, JOB, LEFT},
     work::{Report, State},
 };
-use std::{collections::BTreeSet, fmt::Write as _, path::Path};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, fmt::Write as _, path::Path, time::Duration};
 
 /// The reports below this directory, by part.
 pub fn reports(directory: &Path) -> Result<Vec<Report>, String> {
@@ -42,6 +44,8 @@ pub fn add_missing(reports: &mut Vec<Report>, planned: &[Vec<Part>]) {
                 state: State::Left,
                 note: "Its runner ended early.".to_owned(),
                 elsewhere: Vec::new(),
+                unchecked: Vec::new(),
+                withheld: false,
                 cost: 0.0,
                 patch: String::new(),
                 unfinished: false,
@@ -110,8 +114,9 @@ pub fn commit(
     Ok((commits, record))
 }
 
-/// What a run did, for its summary and the pull request.
-pub fn describe(reports: &[Report], verified: Option<bool>) -> String {
+/// What a run did, for its summary and the pull request. `verified` is what `verify` found, and
+/// `download` the command that gets the reports.
+pub fn describe(reports: &[Report], verified: Option<&Verified>, download: &str) -> String {
     let count = |state| {
         reports
             .iter()
@@ -126,10 +131,26 @@ pub fn describe(reports: &[Report], verified: Option<bool>) -> String {
         count(State::Left),
     );
     match verified {
-        Some(true) => text.push_str("\nThe whole repository was checked with these changes.\n"),
-        Some(false) => text.push_str(
-            "\n**The check of the whole repository failed with these changes.** See the run.\n",
-        ),
+        Some(Verified::Passed) => {
+            text.push_str("\nThe whole repository was checked with these changes.\n");
+        }
+        Some(Verified::Failed(what)) => {
+            let _ = write!(
+                text,
+                "\n**The check of the whole repository fails because of these changes.** Without them \
+                 it succeeds.\n\n{}",
+                block(what)
+            );
+        }
+        Some(Verified::FailedBefore(new)) => {
+            text.push_str(
+                "\nThe check of the whole repository fails without these changes too, so it says \
+                 little about them.\n",
+            );
+            if !new.is_empty() {
+                let _ = write!(text, "Only with them it also says:\n\n{}", block(new));
+            }
+        }
         None => {}
     }
     let sections = [
@@ -148,8 +169,25 @@ pub fn describe(reports: &[Report], verified: Option<bool>) -> String {
                 text.push_str("* and more\n");
                 break;
             }
-            let _ = writeln!(text, "* `{}`: {}", report.part.name, plain(&report.note));
+            let _ = write!(text, "* `{}`: {}", report.part.name, plain(&report.note));
+            for command in &report.unchecked {
+                let _ = write!(
+                    text,
+                    " **Not checked by `{command}`**, which fails without this too."
+                );
+            }
+            text.push('\n');
         }
+    }
+    if reports.iter().any(|report| report.withheld) {
+        let _ = write!(
+            text,
+            "\n### Found and not fixed\n\nThere is something that these changes do not fix. Everyone \
+             can read this page, so it says no more. The one who started the run can read it for seven \
+             days, with [age](https://age-encryption.org) and the SSH key of their GitHub account:\n\n\
+             ```sh\n{download} --pattern 'reports-*' --dir reports\n\
+             find reports -name '*.age' -exec age --decrypt --identity ~/.ssh/id_ed25519 {{}} \\;\n```\n"
+        );
     }
     let noticed: BTreeSet<_> = reports
         .iter()
@@ -171,6 +209,12 @@ pub fn describe(reports: &[Report], verified: Option<bool>) -> String {
         let _ = write!(text, "\nThis use would cost ${cost:.2} at API prices.\n");
     }
     text
+}
+
+/// A program's words as they are.
+fn block(output: &str) -> String {
+    let text: String = output.replace("~~~", "~ ~ ~").chars().take(6000).collect();
+    format!("~~~text\n{text}\n~~~\n")
 }
 
 /// An agent's words on one line, which notify nobody.
@@ -235,15 +279,45 @@ pub fn publish(
     }
 }
 
-/// Runs the job's check of the whole repository.
-pub fn verify(root: &Path, command: &str) -> Result<bool, String> {
-    std::process::Command::new("bash")
-        .args(["-c", command])
-        .current_dir(root)
-        .status()
-        .map(|status| status.success())
-        .map_err(|error| error.to_string())
+/// What the check of the whole repository found. The workflow carries it from job to job.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Verified {
+    /// It succeeds with the changes.
+    Passed,
+    /// It fails because of them, with this.
+    Failed(String),
+    /// It fails without them too. These failures are new, if any.
+    FailedBefore(String),
 }
+
+/// Runs the job's check of the whole repository, and if it fails once more on the commit `before`
+/// the changes, which is checked out then. What the first run built is used again.
+pub fn verify(root: &Path, command: &str, before: &str) -> Result<Verified, String> {
+    let fails = || -> Result<Option<Failure>, String> {
+        let failure = shell(root, command, VERIFY_TIME)?;
+        if let Some(failure) = &failure {
+            println!("{}", failure.output());
+        }
+        Ok(failure)
+    };
+    println!("Running `{command}` with the changes.");
+    let Some(failure) = fails()? else {
+        return Ok(Verified::Passed);
+    };
+    println!("\nIt fails. Running it without the changes.");
+    git(
+        root,
+        &["checkout", "--quiet", "--force", "--detach", before],
+    )?;
+    Ok(fails()?.map_or_else(
+        || Verified::Failed(failure.gist()),
+        |known| Verified::FailedBefore(new_failures(&known, &failure).join("\n")),
+    ))
+}
+
+/// Time for one run of that check. A job of a workflow ends after six hours.
+const VERIFY_TIME: Duration = Duration::from_mins(160);
 
 /// The branch that pull requests of this checkout go to.
 pub fn default_branch(root: &Path, repository: &str) -> Result<String, String> {

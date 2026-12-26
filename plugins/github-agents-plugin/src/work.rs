@@ -1,16 +1,19 @@
 //! Running the agents of one runner, several at once, each in a checkout of its own.
 use crate::{
     agent::{Agents, Outcome, SIGN_INS},
+    check::{Checks, shell},
     git::git,
     job::{Job, Part, only_docs_differ},
+    only_tests::{is_test_module, only_tests_differ},
+    seal::Readers,
 };
 use globset::GlobSet;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     path::Path,
-    process::Command,
     sync::{Mutex, PoisonError},
+    time::Duration,
 };
 
 /// What came of one part.
@@ -25,9 +28,15 @@ pub struct Report {
     /// Problems the agent noticed that were not for it to change.
     #[serde(default)]
     pub elsewhere: Vec<String>,
+    /// Checks that say nothing about the changes, because they fail without them too.
+    #[serde(default)]
+    pub unchecked: Vec<String>,
+    /// Whether it found something unfixed that is in an encrypted file instead.
+    #[serde(default)]
+    pub withheld: bool,
     /// What the use would cost as an API.
     pub cost: f64,
-    /// The changes.
+    /// The changes, also those that are not acceptable.
     #[serde(default)]
     pub patch: String,
     /// Whether the agent ran out of time, so that the next run looks at the part again.
@@ -59,6 +68,22 @@ pub struct Work<'run> {
     pub agents: &'run Agents,
     /// What the one who started the run asks for besides.
     pub guidance: &'run str,
+    /// Who may read what a confidential job finds and does not fix, when others see the reports too.
+    pub readers: Option<Readers>,
+}
+
+/// What the agents of a run take turns with.
+struct Shared {
+    /// Git's own bookkeeping of checkouts is not made for several at once.
+    git: Mutex<()>,
+    /// One check at a time uses the whole machine. None if the job has no checks.
+    checks: Option<Mutex<Checks>>,
+}
+
+/// Changes that the job accepts.
+struct Accepted {
+    patch: String,
+    unchecked: Vec<String>,
 }
 
 impl Work<'_> {
@@ -67,12 +92,24 @@ impl Work<'_> {
         let editable = self.job.editable()?;
         std::fs::create_dir_all(reports).map_err(|error| error.to_string())?;
         let checkouts = tempfile::tempdir().map_err(|error| error.to_string())?;
+        if let Some(readers) = self.confidential_to() {
+            // Better now than after the work.
+            readers.seal("", &checkouts.path().join("sealed"))?;
+        }
+        let checked = checkouts.path().join("checks");
+        let shared = Shared {
+            git: Mutex::new(()),
+            checks: if self.job.check.is_empty() {
+                None
+            } else {
+                let time = Duration::from_secs(self.job.check_minutes * 60);
+                Some(Mutex::new(Checks::new(self.root, checked.clone(), time)?))
+            },
+        };
         let queue = Mutex::new(parts.into_iter().enumerate().collect::<VecDeque<_>>());
         let stopped = Mutex::new(None::<String>);
-        // Git's own bookkeeping of checkouts is not made for several at once.
-        let git_lock = Mutex::new(());
         let next = || lock(&queue).pop_front();
-        std::thread::scope(|scope| {
+        let done = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..at_once.max(1))
                 .map(|_| {
                     scope.spawn(|| {
@@ -83,12 +120,13 @@ impl Work<'_> {
                             } else {
                                 println!("{}: begins", part.name);
                                 let checkout = checkouts.path().join(index.to_string());
-                                self.part(part, &checkout, &editable, &git_lock)
+                                self.part(part, &checkout, &editable, &shared)
                             };
                             if has_secret(&report.note) {
                                 "(withheld: it has a credential)".clone_into(&mut report.note);
                             }
                             report.elsewhere.retain(|problem| !has_secret(problem));
+                            self.withhold(&mut report, reports);
                             if report.state == State::Left {
                                 lock(&stopped).get_or_insert_with(|| report.note.clone());
                             }
@@ -105,19 +143,58 @@ impl Work<'_> {
             workers
                 .into_iter()
                 .try_for_each(|worker| worker.join().map_err(|_| "a worker failed".to_owned())?)
-        })
+        });
+        if shared.checks.is_some() {
+            let place = checked.display().to_string();
+            let _ = git(self.root, &["worktree", "remove", "--force", &place]);
+        }
+        done
     }
 
-    fn part(
-        &self,
-        part: Part,
-        checkout: &Path,
-        editable: &GlobSet,
-        git_lock: &Mutex<()>,
-    ) -> Report {
+    /// Who alone may read what stays unfixed, if not everyone may.
+    fn confidential_to(&self) -> Option<&Readers> {
+        self.readers.as_ref().filter(|_| self.job.confidential)
+    }
+
+    /// Moves what tells of an unfixed problem from a report that everyone can read into an encrypted
+    /// file beside it.
+    fn withhold(&self, report: &mut Report, reports: &Path) {
+        let Some(readers) = self.confidential_to() else {
+            return;
+        };
+        let mut details: String = report
+            .elsewhere
+            .drain(..)
+            .flat_map(|problem| ["* ".to_owned(), problem, "\n".to_owned()])
+            .collect();
+        match report.state {
+            // These changes repair something, which is as bad as before without them.
+            State::Failed if !report.patch.is_empty() => {
+                details = format!("{details}\n{}\n\n{}", report.note, report.patch);
+                "Its changes were not accepted.".clone_into(&mut report.note);
+                report.patch.clear();
+            }
+            State::Unchanged if !details.is_empty() => {
+                details = format!("{details}\n{}\n", report.note);
+                "No changes.".clone_into(&mut report.note);
+            }
+            _ => {}
+        }
+        if details.is_empty() {
+            return;
+        }
+        report.withheld = true;
+        let file = reports.join(format!("{}.age", report.part.name));
+        let text = format!("{}\n\n{details}", report.part.name);
+        if let Err(error) = readers.seal(&text, &file) {
+            println!("::error::What the agent found cannot be encrypted and is lost. {error}");
+        }
+    }
+
+    fn part(&self, part: Part, checkout: &Path, editable: &GlobSet, shared: &Shared) -> Report {
         let place = checkout.display().to_string();
         let made = {
-            let _one = lock(git_lock);
+            let _one = lock(&shared.git);
             git(
                 self.root,
                 &["worktree", "add", "--detach", "--quiet", &place, "HEAD"],
@@ -126,13 +203,20 @@ impl Work<'_> {
         if let Err(error) = made {
             return ended(part, State::Failed, error);
         }
-        let report = self.agent(part, checkout, editable);
-        let _one = lock(git_lock);
+        let report = self.agent(part, checkout, editable, shared);
+        let _one = lock(&shared.git);
         let _ = git(self.root, &["worktree", "remove", "--force", &place]);
         report
     }
 
-    fn agent(&self, part: Part, checkout: &Path, editable: &GlobSet) -> Report {
+    fn agent(&self, part: Part, checkout: &Path, editable: &GlobSet, shared: &Shared) -> Report {
+        // Files that were not tidy before would change beside those of the agent.
+        let tidy = self
+            .job
+            .tidy
+            .as_ref()
+            .map(|command| part.fill(command))
+            .filter(|command| is_tidy(checkout, command));
         let prompt = self.prompt(&part);
         let mut request = prompt.clone();
         let mut spent = 0.0;
@@ -153,8 +237,12 @@ impl Work<'_> {
                 Outcome::Failed(reason) => return ended(part, State::Failed, reason),
                 Outcome::Stopped(reason) => return ended(part, State::Left, reason),
             };
-            match self.accept(&part, checkout, editable) {
-                Ok(patch) => {
+            if let Some(command) = &tidy {
+                // It can fail for the same reason as a check, which tells the agent.
+                let _ = shell(checkout, command, TIDY_TIME);
+            }
+            match self.accept(&part, checkout, editable, shared) {
+                Ok(Accepted { patch, unchecked }) => {
                     return Report {
                         state: if patch.is_empty() && unfinished {
                             State::Failed
@@ -169,6 +257,8 @@ impl Work<'_> {
                             .trim()
                             .to_owned(),
                         elsewhere: elsewhere(&message),
+                        unchecked,
+                        withheld: false,
                         cost: spent,
                         patch,
                         unfinished,
@@ -176,15 +266,32 @@ impl Work<'_> {
                 }
                 Err(problem) if repairs > 0 => {
                     repairs -= 1;
-                    println!("{}: to be repaired. {problem}", part.name);
+                    // Everyone can read the log.
+                    let shown = if self.confidential_to().is_some() {
+                        ""
+                    } else {
+                        &problem
+                    };
+                    println!("{}: to be repaired. {shown}", part.name);
                     request = format!(
                         "{prompt}\n\nThis was done already, and its changes are in the files. They \
-                         cannot be accepted yet. Repair this and keep the rest:\n\n{problem}\n"
+                         cannot be accepted yet. Repair this and keep the rest:\n\n{problem}\n\n\
+                         This is what was said about the changes then. End with a complete text in \
+                         its place, which keeps what is still true:\n\n{message}\n"
                     );
                 }
                 Err(problem) => {
+                    let patch = git(checkout, &["add", "--all"])
+                        .and_then(|_| git(checkout, &["diff", "--cached", "--binary", "HEAD"]))
+                        .unwrap_or_default();
                     return Report {
                         cost: spent,
+                        elsewhere: elsewhere(&message),
+                        patch: if has_secret(&patch) {
+                            String::new()
+                        } else {
+                            patch
+                        },
                         ..ended(part, State::Failed, problem)
                     };
                 }
@@ -208,22 +315,36 @@ impl Work<'_> {
                 self.guidance.trim()
             );
         }
-        prompt.push_str(
-            "\nWork alone: nobody can answer questions, and commands cannot be run.\n\n\
-             You may come across problems that are not for you to change, such as a defect in the \
+        prompt
+            .push_str("\nWork alone: nobody can answer questions, and commands cannot be run.\n\n");
+        prompt.push_str(if self.job.confidential {
+            "Report at the end the security problems that stay unfixed, and no other defects. Only \
+             maintainers can read that part, but everyone can read the summary: name an unfixed \
+             problem nowhere else.\n\n"
+        } else {
+            "You may come across problems that are not for you to change, such as a defect in the \
              code or an outdated document. Report them at the end. Do not work them into what you \
-             write, unless its readers need the warning.\n\n\
-             End with exactly this, which goes into the pull request:\n\n\
+             write, unless its readers need the warning. Everyone may read what you report: of a \
+             security hole, say only that the package needs a security review.\n\n"
+        });
+        prompt.push_str(
+            "End with exactly this, which goes into the pull request:\n\n\
              <summary>\nOne to three short sentences on what you changed and why, or `No changes \
              needed.` Say nothing about yourself, how you worked or what you could not run.\n\
-             </summary>\n<elsewhere>\n* Each problem you noticed elsewhere, on one line that names \
-             the file. Leave this empty without any.\n</elsewhere>\n",
+             </summary>\n<elsewhere>\n* Each problem to report, on one line that names the file. Leave \
+             this empty without any.\n</elsewhere>\n",
         );
         prompt
     }
 
     /// The agent's changes as a patch, once they are what the job allows.
-    fn accept(&self, part: &Part, checkout: &Path, editable: &GlobSet) -> Result<String, String> {
+    fn accept(
+        &self,
+        part: &Part,
+        checkout: &Path,
+        editable: &GlobSet,
+        shared: &Shared,
+    ) -> Result<Accepted, String> {
         let status = git(
             checkout,
             &[
@@ -253,50 +374,90 @@ impl Work<'_> {
                 } else {
                     git(checkout, &["checkout", "--quiet", "HEAD", "--", file])?;
                 }
-            } else if self.job.only_docs {
-                let after = std::fs::read_to_string(checkout.join(file)).ok();
-                let before = if new {
-                    None
-                } else {
-                    git(checkout, &["show", &format!("HEAD:{file}")]).ok()
-                };
-                if !before
-                    .zip(after)
-                    .is_some_and(|(before, after)| only_docs_differ(checkout, &before, &after))
-                {
-                    return Err(format!(
-                        "{file}: something other than documentation comments changed"
-                    ));
-                }
+                continue;
+            }
+            let after = std::fs::read_to_string(checkout.join(file)).ok();
+            let before = if new {
+                None
+            } else {
+                git(checkout, &["show", &format!("HEAD:{file}")]).ok()
+            };
+            if self.job.only_docs
+                && !before
+                    .as_ref()
+                    .zip(after.as_ref())
+                    .is_some_and(|(before, after)| only_docs_differ(checkout, before, after))
+            {
+                return Err(format!(
+                    "{file}: something other than documentation comments changed"
+                ));
+            }
+            if self.job.only_tests && !self.is_test(part, checkout, file, before, after) {
+                return Err(format!(
+                    "{file}: something other than tests changed. Tests belong below `tests`, or in \
+                     `src` into what has `#[cfg(test)]`, such as a module. A new file in `src` needs a \
+                     `#[cfg(test)] mod` that declares it"
+                ));
             }
         }
         git(checkout, &["add", "--all"])?;
         let patch = git(checkout, &["diff", "--cached", "--binary", "HEAD"])?;
         if patch.is_empty() {
-            return Ok(patch);
+            return Ok(Accepted {
+                patch,
+                unchecked: Vec::new(),
+            });
         }
         // An agent can read its own sign-in, and everyone can read a pull request.
         if has_secret(&patch) {
             return Err("the changes contain a credential".to_owned());
         }
-        if let Some(check) = &self.job.check {
-            let mut command = Command::new("bash");
-            command
-                .args(["-c", &part.fill(check)])
-                .current_dir(checkout);
-            for name in SIGN_INS {
-                command.env_remove(name);
-            }
-            let output = command.output().map_err(|error| error.to_string())?;
-            if !output.status.success() {
-                let text = [output.stdout, output.stderr].concat();
-                let text = String::from_utf8_lossy(&text);
-                let end: String = text.chars().take(4000).collect();
-                return Err(format!("`{}` fails:\n{end}", part.fill(check)));
-            }
-        }
-        Ok(patch)
+        let commands: Vec<_> = self
+            .job
+            .check
+            .iter()
+            .map(|command| part.fill(command))
+            .collect();
+        let unchecked = match &shared.checks {
+            Some(checks) => lock(checks).run(&patch, &commands)?,
+            None => Vec::new(),
+        };
+        Ok(Accepted { patch, unchecked })
     }
+
+    /// Whether nothing but tests differs between these versions of a file.
+    fn is_test(
+        &self,
+        part: &Part,
+        checkout: &Path,
+        file: &str,
+        before: Option<String>,
+        after: Option<String>,
+    ) -> bool {
+        let path = file
+            .strip_prefix(&part.path)
+            .map_or(file, |file| file.trim_start_matches('/'));
+        let new = before.is_none();
+        path.starts_with("tests/")
+            || only_tests_differ(&before.unwrap_or_default(), &after.unwrap_or_default())
+            // What was declared before the agent came cannot be the product by its doing.
+            || is_test_module(&self.root.join(&part.path), path)
+            || (new && is_test_module(&checkout.join(&part.path), path))
+    }
+}
+
+/// Time for the command that tidies up.
+const TIDY_TIME: Duration = Duration::from_secs(300);
+
+/// Whether the command has nothing to change in this checkout.
+fn is_tidy(checkout: &Path, command: &str) -> bool {
+    let works = matches!(shell(checkout, command, TIDY_TIME), Ok(None));
+    let same = git(checkout, &["status", "--porcelain"]).is_ok_and(|status| status.is_empty());
+    if !same {
+        let _ = git(checkout, &["reset", "--quiet", "--hard"]);
+        let _ = git(checkout, &["clean", "--quiet", "--force", "-d"]);
+    }
+    works && same
 }
 
 /// What an agent wrote between these tags.
@@ -332,6 +493,8 @@ const fn ended(part: Part, state: State, note: String) -> Report {
         state,
         note,
         elsewhere: Vec::new(),
+        unchecked: Vec::new(),
+        withheld: false,
         cost: 0.0,
         patch: String::new(),
         unfinished: false,

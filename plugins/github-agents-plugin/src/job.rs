@@ -1,7 +1,7 @@
 //! What agents do: a job of the repository, or one that comes with Bcode.
 use crate::git::run;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::path::Path;
 
 /// Where a repository describes its jobs.
@@ -15,6 +15,7 @@ const BUNDLED: [(&str, &str); 2] = [
 /// One job, done for each part of a repository by an agent of its own.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // Each is a setting that says something of its own.
 pub struct Job {
     /// Title of the pull request.
     pub title: String,
@@ -33,8 +34,23 @@ pub struct Job {
     /// Whether nothing but Rust's documentation comments may change.
     #[serde(default)]
     pub only_docs: bool,
-    /// Command that has to succeed after each agent. It gets one chance to repair what fails.
-    pub check: Option<String>,
+    /// Whether nothing but tests may change: files below `tests`, and in `src` what is only compiled
+    /// for tests.
+    #[serde(default)]
+    pub only_tests: bool,
+    /// Command that puts files into their usual layout after each agent, such as a formatter. It is
+    /// not used on a part that it would change already before the agent begins.
+    pub tidy: Option<String>,
+    /// Commands that have to succeed after each agent, unless they fail without its changes too. It
+    /// gets one chance to repair what fails.
+    #[serde(default, deserialize_with = "one_or_more")]
+    pub check: Vec<String>,
+    /// Minutes that one of these commands may take.
+    #[serde(default = "default_check_minutes")]
+    pub check_minutes: u64,
+    /// Whether what the agents find and do not fix is kept from the public.
+    #[serde(default)]
+    pub confidential: bool,
     /// Command that checks the whole repository once, with everyone's changes.
     pub verify: Option<String>,
     /// First line of each commit.
@@ -48,6 +64,23 @@ pub struct Job {
 
 const fn default_minutes() -> u64 {
     20
+}
+
+const fn default_check_minutes() -> u64 {
+    30
+}
+
+fn one_or_more<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Commands {
+        One(String),
+        More(Vec<String>),
+    }
+    Ok(match Commands::deserialize(deserializer)? {
+        Commands::One(command) => vec![command],
+        Commands::More(commands) => commands,
+    })
 }
 
 /// One part of the repository.
@@ -80,10 +113,7 @@ impl Job {
     /// The repository's job of this name, else the bundled one. A repository's job that names a
     /// bundled one in `extends` only has to say what differs.
     pub fn load(root: &Path, name: &str) -> Result<Self, String> {
-        if !name
-            .chars()
-            .all(|letter| letter.is_ascii_alphanumeric() || "-_".contains(letter))
-        {
+        if !is_name(name) {
             return Err(format!("`{name}` cannot be the name of a job"));
         }
         let path = root.join(DIRECTORY).join(format!("{name}.toml"));
@@ -114,6 +144,15 @@ impl Job {
         Ok(job)
     }
 
+    /// Whether it may change what the code does, so that other jobs have to look at it again.
+    pub fn changes_code(&self) -> bool {
+        !self.only_docs
+            && !self.only_tests
+            && self
+                .editable()
+                .is_ok_and(|editable| editable.is_match("src/lib.rs"))
+    }
+
     /// The files an agent may change.
     pub fn editable(&self) -> Result<GlobSet, String> {
         let mut set = GlobSetBuilder::new();
@@ -132,6 +171,12 @@ impl Job {
 fn bundled(name: &str) -> Option<Result<toml::Table, String>> {
     let (_, text) = BUNDLED.iter().find(|(bundled, _)| *bundled == name)?;
     Some(toml::from_str(text).map_err(|error| error.to_string()))
+}
+
+/// Whether a job can have this name.
+pub fn is_name(text: &str) -> bool {
+    text.chars()
+        .all(|letter| letter.is_ascii_alphanumeric() || "-_".contains(letter))
 }
 
 /// Whether two versions of a Rust file differ in documentation comments and layout alone. A comment

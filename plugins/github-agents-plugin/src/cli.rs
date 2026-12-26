@@ -2,10 +2,12 @@
 //! them.
 use crate::{
     agent::Agents,
-    finish,
+    finish::{self, Verified},
+    git::git,
     init::{self, Changes, SignIn},
     job::{Job, Part},
     plan::{self, Selection},
+    seal::Readers,
     work::{State, Work},
 };
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
@@ -81,6 +83,10 @@ enum Operation {
         /// What to observe besides, for this run.
         #[arg(long, default_value = "")]
         guidance: String,
+        /// File with the SSH public keys of those who may read what a confidential job finds and does
+        /// not fix. It is encrypted for them with `age`. Without this the reports say it openly.
+        #[arg(long)]
+        readers: Option<PathBuf>,
         /// Claude Code's program.
         #[arg(long, default_value = "claude")]
         claude: PathBuf,
@@ -103,10 +109,13 @@ enum Operation {
         /// The repository, as OWNER/REPOSITORY.
         #[arg(long, env = "GITHUB_REPOSITORY")]
         repository: String,
+        /// The workflow run that has the reports.
+        #[arg(long, env = "GITHUB_RUN_ID", default_value = "")]
+        run: String,
         /// Name of the new branch.
         #[arg(long)]
         branch: String,
-        /// What `verify` found: `passed` or `failed`.
+        /// What `verify` found, as it wrote it.
         #[arg(long)]
         verified: Option<String>,
         /// What `plan` gave the runners, to notice the parts of those that ended early.
@@ -124,6 +133,7 @@ struct Run<'run> {
     verified: Option<&'run str>,
     planned: Option<&'run str>,
     picked: bool,
+    id: &'run str,
 }
 
 /// The command contribution for statically linked hosts.
@@ -173,6 +183,7 @@ fn execute(command: Operation) -> Result<(), String> {
             at_once,
             model,
             guidance,
+            readers,
             claude,
         } => {
             let job = Job::load(&root, &job)?;
@@ -190,28 +201,40 @@ fn execute(command: Operation) -> Result<(), String> {
                 job: &job,
                 agents: &agents,
                 guidance: &guidance,
+                readers: readers.map(|keys| Readers {
+                    program: "age".into(),
+                    keys,
+                }),
             }
             .run(parts, at_once, &reports)
         }
         Operation::Verify { job: name, reports } => {
             let job = Job::load(&root, &name)?;
             let mut reports = finish::reports(&reports)?;
+            let before = git(&root, &["rev-parse", "HEAD"])?.trim().to_owned();
             let (commits, _) = finish::commit(&root, &name, &job, &mut reports, false)?;
             let Some(command) = job.verify.as_ref().filter(|_| commits > 0) else {
                 return Ok(());
             };
-            let passed = finish::verify(&root, command)?;
-            tell("verified", if passed { "passed" } else { "failed" })?;
-            if passed {
-                Ok(())
-            } else {
-                Err(format!("`{command}` fails with the changes"))
+            let found = finish::verify(&root, command, &before)?;
+            tell(
+                "verified",
+                &serde_json::to_string(&found).map_err(|error| error.to_string())?,
+            )?;
+            match found {
+                Verified::Failed(_) => Err(format!("`{command}` fails because of the changes")),
+                Verified::FailedBefore(_) => {
+                    println!("::warning::The check fails without the changes too.");
+                    Ok(())
+                }
+                Verified::Passed => Ok(()),
             }
         }
         Operation::Finish {
             job: name,
             reports,
             repository,
+            run,
             branch,
             verified,
             planned,
@@ -226,6 +249,7 @@ fn execute(command: Operation) -> Result<(), String> {
                 verified: verified.as_deref(),
                 planned: planned.as_deref(),
                 picked,
+                id: &run,
             },
         ),
     }
@@ -262,14 +286,9 @@ fn plan_run(
         "groups",
         &serde_json::to_string(&groups).map_err(|error| error.to_string())?,
     )?;
-    tell(
-        "verify",
-        if job.verify.is_some() {
-            "true"
-        } else {
-            "false"
-        },
-    )
+    tell("verify", &job.verify.is_some().to_string())?;
+    tell("check", &(!job.check.is_empty()).to_string())?;
+    tell("confidential", &job.confidential.to_string())
 }
 
 fn finish_run(
@@ -287,12 +306,17 @@ fn finish_run(
         finish::add_missing(&mut reports, &planned);
     }
     let (commits, record) = finish::commit(root, name, &job, &mut reports, run.picked)?;
-    let verified = match run.verified {
-        Some("passed") => Some(true),
-        Some("failed") => Some(false),
-        _ => None,
-    };
-    let mut text = finish::describe(&reports, verified);
+    let verified: Option<Verified> = run
+        .verified
+        .filter(|text| !text.is_empty())
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| format!("--verified: {error}"))?;
+    let mut text = finish::describe(
+        &reports,
+        verified.as_ref(),
+        &format!("gh run download {} --repo {repository}", run.id),
+    );
     if commits > 0 {
         let base = finish::default_branch(root, repository)?;
         let address = finish::publish(

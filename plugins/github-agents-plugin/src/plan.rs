@@ -1,7 +1,7 @@
 //! Selecting the parts of a repository and spreading them over runners.
 use crate::{
     git::{git, output},
-    job::{Job, Part},
+    job::{self, Job, Part},
 };
 use serde::Deserialize;
 use std::{collections::BTreeSet, path::Path};
@@ -20,7 +20,8 @@ pub enum Selection {
     /// Every one.
     All,
     /// Those that changed since the job's last commits, and those not done then. All, if there are
-    /// no such commits. The repository as a whole never counts as changed.
+    /// no such commits. Commits of the job itself do not count, nor those of jobs that leave the
+    /// code as it is. The repository as a whole never counts as changed.
     Changed,
 }
 
@@ -50,17 +51,26 @@ pub fn select(
             let Some(last) = last_run(root, name)? else {
                 return Ok(all);
             };
-            let files = git(
-                root,
-                &[
-                    "log",
-                    "--invert-grep",
-                    &format!("--grep=^{JOB} "),
-                    "--name-only",
-                    "--format=",
-                    &format!("{}..HEAD", last.base),
-                ],
-            )?;
+            let since = format!("{}..HEAD", last.base);
+            let mut arguments = vec![
+                "log".to_owned(),
+                "--name-only".to_owned(),
+                "--format=".to_owned(),
+                "--invert-grep".to_owned(),
+                format!("--grep=^{JOB} {name}$"),
+            ];
+            let messages = git(root, &["log", "--format=%B", &since])?;
+            let others: BTreeSet<_> = messages
+                .lines()
+                .filter_map(|line| line.strip_prefix(JOB))
+                .map(str::trim)
+                .filter(|other| job::is_name(other))
+                .filter(|other| !Job::load(root, other).is_ok_and(|job| job.changes_code()))
+                .collect();
+            arguments.extend(others.iter().map(|other| format!("--grep=^{JOB} {other}$")));
+            arguments.push(since);
+            let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
+            let files = git(root, &arguments)?;
             let changed: BTreeSet<&str> = files
                 .lines()
                 .filter_map(|file| owner(&all, file))
@@ -275,6 +285,9 @@ mod tests {
             ["two"],
             "its own changes do not count"
         );
+        std::fs::write(root.join("one/README.md"), "One.\n").expect("file");
+        commit(root, &format!("docs of another job\n\n{JOB} readme"));
+        assert_eq!(names(root, &Selection::Changed), ["two"]);
         std::fs::write(root.join("one/models/src/lib.rs"), "pub fn b() {}\n").expect("file");
         commit(root, "code");
         std::fs::write(root.join("one/src/lib.rs"), "/// B.\npub fn a() {}\n").expect("file");

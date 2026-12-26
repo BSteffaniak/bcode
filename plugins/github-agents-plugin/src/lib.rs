@@ -9,12 +9,15 @@
 //! those changes. `finish` commits the patches and opens the pull request.
 
 mod agent;
+mod check;
 mod cli;
 mod finish;
 mod git;
 mod init;
 mod job;
+mod only_tests;
 mod plan;
+mod seal;
 mod work;
 
 use bmux_plugin_sdk::author::{Declarations, Plugin};
