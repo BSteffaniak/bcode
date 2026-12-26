@@ -180,14 +180,14 @@ struct Observation {
 
 /// Verify inline replay and optionally retained image context through public provider operations.
 ///
-/// At most five turns are started. The stored first turn requests only an acknowledgement, so
-/// the later visual answer cannot be obtained from a previous assistant answer. The inline
+/// At most five turns are started. The first turn with images requests only an acknowledgement,
+/// so the later visual answer cannot be obtained from a previous assistant answer. The inline
 /// baseline uses the same acknowledgement history and question as the optimized follow-up.
 ///
 /// # Errors
 ///
 /// Returns a normalized error for invalid inputs, invocation failures, stream violations,
-/// timeouts, bounds exceeded, or unsuccessful cleanup. No provider error text is propagated.
+/// timeouts, or exceeded bounds. No provider error text is propagated.
 pub fn run_image_verification<I: BlockingModelProviderInvoker>(
     invoker: &mut I,
     options: &ImageVerificationOptions,

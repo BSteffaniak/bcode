@@ -68,6 +68,8 @@ impl ProviderDiagnostics {
     ///
     /// The closure must select body fields only, never headers, authentication, configuration,
     /// unrestricted errors, or transport objects. A capture failure never fails provider work.
+    /// A payload type with a zero schema version, or a format that is empty or over 128 bytes, is
+    /// ignored.
     pub fn payload<P: ProviderDiagnosticPayload>(&self, build: impl FnOnce() -> P) {
         if P::SCHEMA_VERSION == 0 || P::FORMAT.is_empty() || P::FORMAT.len() > 128 {
             return;

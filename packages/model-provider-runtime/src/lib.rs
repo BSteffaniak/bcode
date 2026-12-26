@@ -14,6 +14,9 @@ pub use turn_stream::forward_turn;
 
 /// Shared recovery decision for a normalized provider failure before output commitment.
 /// Caller must prove no partial output/tool effects and relinquished provider ownership.
+///
+/// `attempt` counts retries from 1. Returns the delay before that retry, or `None` when the
+/// failure must not be retried or the delay would exceed `max_delay`.
 #[must_use]
 pub fn normalized_retry_delay(
     error: &bcode_model::ProviderError,
@@ -505,7 +508,7 @@ pub enum StreamOutcome {
 /// Allocates stable monotonic positions for flat semantic provider events.
 ///
 /// A provider queues flat events internally and positions them with one allocator per
-/// [`bcode_model::contract::OP_RUN_TURN.as_str()`] stream as it forwards them to the host.
+/// [`bcode_model::contract::OP_RUN_TURN`] stream as it forwards them to the host.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderOutputPositionAllocator {
     next_position: u64,
@@ -517,7 +520,8 @@ pub struct ProviderOutputPositionAllocator {
 impl ProviderOutputPositionAllocator {
     /// Convert a flat semantic event to a positioned output envelope.
     ///
-    /// Already-positioned and non-semantic lifecycle events pass through unchanged.
+    /// Already-positioned and non-semantic lifecycle events pass through unchanged, as does
+    /// `ReasoningDelta`, which has no positioned form.
     #[must_use]
     pub fn position(&mut self, event: ProviderTurnEvent) -> ProviderTurnEvent {
         match event {
@@ -618,7 +622,6 @@ impl ProviderOutputPositionAllocator {
     }
 }
 
-/// Queued event/cancellation state for one provider turn.
 #[cfg(test)]
 mod attempt_timing_transport_tests {
     use super::*;
@@ -754,6 +757,7 @@ impl TurnState {
     ///
     /// Events published after `TurnFinished` are ignored, even after the terminal
     /// event has been drained. Terminal publication does not acknowledge worker release.
+    /// `AttemptTiming` and `OriginalUsage` events are dropped unless enabled first.
     pub fn push(&self, event: ProviderTurnEvent) {
         if let Some(events) = self.captured(&event) {
             for event in events {
@@ -1171,6 +1175,9 @@ fn truncate_diagnostic(message: &str) -> String {
 }
 
 /// Build a normalized provider error.
+///
+/// It is marked retryable for the network, timeout, rate-limit, provider-internal and overloaded
+/// categories. `message` is stored as given, without sanitizing.
 #[must_use]
 pub fn provider_error(
     code: impl Into<String>,
@@ -1698,6 +1705,12 @@ impl ProviderRuntime {
     /// * Returns [`ProviderRuntimeError::RuntimeThreadWait`] on a provider worker.
     /// * Returns [`ProviderRuntimeError::ShutdownTimeout`] if teardown exceeds `timeout`.
     /// * Returns [`ProviderRuntimeError::ShutdownFailed`] if teardown is not acknowledged.
+    /// * Returns [`ProviderRuntimeError::ThreadSpawn`] if the thread that keeps the time outside
+    ///   Tokio cannot be created.
+    ///
+    /// # Panics
+    ///
+    /// Panics if teardown is still pending when polled on a Tokio runtime without a time driver.
     pub fn shutdown_async(
         &self,
         timeout: Duration,
@@ -2081,9 +2094,11 @@ pub enum ProviderRuntimeError {
     ThreadSpawn(std::io::Error),
     /// Runtime thread exited before reporting startup success or failure.
     StartupDropped,
-    /// A scheduled operation did not return a result before the runtime stopped.
+    /// A scheduled operation ended without returning a result: it panicked, was cancelled, or
+    /// the runtime stopped first.
     TaskDropped,
-    /// A synchronous wait was requested from the runtime's own worker thread.
+    /// A blocking or shutdown wait was requested from the runtime's worker or one of its
+    /// blocking workers.
     RuntimeThreadWait,
     /// Work was rejected because shutdown has already been requested.
     ShuttingDown,
@@ -2116,6 +2131,7 @@ impl std::error::Error for ProviderRuntimeError {}
 /// Request for a single provider model turn.
 #[derive(Debug, Clone)]
 pub struct SingleTurnRequest {
+    /// Plugin to route the turn to; `None` lets the invoker select its default.
     pub provider_plugin_id: Option<String>,
     pub model_id: String,
     pub provider_context: bcode_model::ProviderRequestContext,
@@ -2123,6 +2139,7 @@ pub struct SingleTurnRequest {
     pub system_prompt: Option<String>,
     pub parameters: bcode_model::ModelParameters,
     pub metadata: BTreeMap<String, String>,
+    /// How long the provider call may run before it is cancelled.
     pub timeout: Duration,
 }
 
@@ -2130,24 +2147,32 @@ pub struct SingleTurnRequest {
 #[derive(Debug, Clone)]
 pub struct SingleTurnResult {
     pub status: SingleTurnStatus,
+    /// The streamed text deltas, concatenated; possibly partial when the turn did not finish.
     pub text: String,
+    /// Local elapsed time of the whole turn.
     pub latency_ms: u128,
+    /// The last error event the provider streamed.
     pub error: Option<bcode_model::ProviderError>,
 }
 
 /// Status of a single provider model turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SingleTurnStatus {
+    /// None of the other statuses applied. This does not imply a normal end of turn: the model
+    /// may, for example, have exhausted its output tokens.
     Finished,
+    /// The provider reported cancellation.
     Cancelled,
+    /// The timeout elapsed; takes precedence over the other statuses.
     Timeout,
+    /// The provider streamed an error event.
     ProviderError,
 }
 
 /// Blocking provider invoker used by the reusable single-turn executor and conformance suites.
 pub trait BlockingModelProviderInvoker {
-    /// Serve one complete turn through the provider's push-streamed [`bcode_model::contract::OP_RUN_TURN.as_str()`]
-    /// call.
+    /// Serve one complete turn through the provider's push-streamed
+    /// [`bcode_model::contract::OP_RUN_TURN`] call.
     ///
     /// Implementations deliver each [`bcode_model::ProviderTurnEvent`] to `on_event` in the order
     /// the provider emitted it, and return the provider's terminal
@@ -2255,6 +2280,10 @@ pub struct BoundedTurn {
 /// `on_event` sees each streamed event in order; a cancelled call emits no more, and its response
 /// reports the turn's final billing. Returning [`std::ops::ControlFlow::Break`] cancels the streaming call.
 /// When `timeout` elapses first, the call is cancelled the same way and the result reports it.
+///
+/// # Panics
+///
+/// Panics if the thread that enforces `timeout` cannot be spawned.
 pub fn run_turn_with_timeout<I>(
     invoker: &mut I,
     provider_plugin_id: Option<&str>,
@@ -2284,8 +2313,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns an error when provider service invocation fails before a provider turn can be
-/// represented as a model result.
+/// Returns the invoker's error when its `run_turn` call fails, even if events were already
+/// streamed or the timeout elapsed. Streamed provider errors are reported in the result.
 pub fn run_single_turn_blocking<I>(
     invoker: &mut I,
     request: SingleTurnRequest,

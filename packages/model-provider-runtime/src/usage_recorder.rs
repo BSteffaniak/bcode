@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 /// The result of inspecting a protocol frame before typed decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageObservation {
-    /// No billing report was present.
+    /// No billing report was present, or the recorder had already published.
     Absent,
     /// A billing report was retained.
     Captured,
@@ -210,6 +210,7 @@ impl<'a> UsageRecorder<'a> {
     ///
     /// Returns an error for missing or unsupported protocol data. Capture completeness is separate:
     /// valid normalized facts may remain available when retaining the raw report exceeded policy.
+    /// While the evidence is not complete, output and total token counts are withheld.
     pub fn normalized(&self) -> Result<TokenUsage, String> {
         if self.normalization_failed {
             return Err("usage normalization failed".into());
@@ -219,8 +220,9 @@ impl<'a> UsageRecorder<'a> {
         Ok(usage)
     }
 
-    /// Publish original evidence before normalized usage, exactly once. An interrupted outcome
+    /// Publish original evidence before normalized usage, at most once. An interrupted outcome
     /// cannot infer final output from an initial zero. Returns normalization even with capture off.
+    /// Pass `complete` when the attempt ran to its end; a complete usage source also counts.
     pub fn finish(
         &mut self,
         complete: bool,
@@ -264,7 +266,8 @@ impl<'a> UsageRecorder<'a> {
         self.capture_enabled = enabled;
     }
 
-    /// Report whether a complete upstream usage source was observed.
+    /// Report whether the evidence is complete: a complete upstream usage source was observed, or
+    /// [`Self::finish`] published it as complete.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.original.complete
@@ -297,7 +300,8 @@ impl<F: Fn(ProviderTurnEvent)> std::ops::DerefMut for ScopedUsageRecorder<'_, F>
 ///
 /// # Errors
 ///
-/// Returns an error for unsupported API shape, foreign evidence or failed normalization.
+/// Returns an error for unsupported API shape, more than one decoder for it, invalid, foreign or
+/// incompletely captured evidence, or failed normalization.
 pub fn normalize_registered_usage(
     provider: &str,
     decoders: &[&dyn UsageDecoder],

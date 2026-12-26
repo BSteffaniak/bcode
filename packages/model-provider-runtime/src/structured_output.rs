@@ -4,7 +4,7 @@
 //! and (in strict mode) require every property. [`StructuredOutputWireEncoding`] maps a canonical
 //! schema onto a wire schema that every such dialect can express, and decodes provider values back
 //! into the canonical representation. [`StructuredOutputCapture`] holds streamed wire text until
-//! the turn ends so only canonical output reaches the host.
+//! the turn ends so that a normally finished turn delivers only canonical output to the host.
 use bcode_model::{ProviderError, ProviderErrorCategory, ProviderTurnEvent, StopReason};
 use serde_json::Value;
 
@@ -124,7 +124,8 @@ impl StructuredOutputWireEncoding {
 ///
 /// Providers publish text deltas as usual; the turn state routes them here while a capture is
 /// installed. On a normal end of turn the complete wire text is decoded and published as one
-/// canonical text delta. Wire fragments never reach the host.
+/// canonical text delta. Fragments are never forwarded as they stream; see [`Self::finish`] for
+/// other turn ends.
 #[derive(Debug, Clone)]
 pub struct StructuredOutputCapture {
     encoding: StructuredOutputWireEncoding,
@@ -169,7 +170,8 @@ impl StructuredOutputCapture {
     /// * `TurnFinished(EndTurn)`: the decoded canonical text followed by `event`, or an
     ///   `invalid_structured_output` error followed by `TurnFinished(Error)` when decoding fails.
     /// * Any other `TurnFinished`: the captured text unchanged (if any) followed by `event`, so
-    ///   tool-call, refusal, truncation and error rounds keep their text.
+    ///   tool-call, refusal, truncation and error rounds keep their text. Text beyond
+    ///   [`MAX_STRUCTURED_OUTPUT_WIRE_BYTES`] is discarded entirely.
     /// * `Cancelled`: only `event`; partial wire text is discarded.
     #[must_use]
     pub fn finish(self, event: ProviderTurnEvent) -> Vec<ProviderTurnEvent> {

@@ -7,7 +7,8 @@ use bcode_session_models::OriginalUsage;
 ///
 /// # Errors
 ///
-/// Rejects foreign provider attribution or malformed/unbounded evidence.
+/// Rejects foreign provider attribution, an API shape differing from the evidence already in
+/// `target`, or malformed/unbounded evidence.
 pub fn receive_original_usage(
     provider: &str,
     target: &mut Option<OriginalUsage>,

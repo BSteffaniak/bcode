@@ -1,7 +1,7 @@
 //! Deterministic conformance checks for [`bcode_model::contract::INTERFACE_ID_STR`] adapters.
 //!
 //! The suite uses only the public typed provider operations, and serves every turn through the
-//! push-streamed [`bcode_model::contract::OP_RUN_TURN.as_str()`] call. Provider authors can therefore run
+//! push-streamed [`bcode_model::contract::OP_RUN_TURN`] call. Provider authors can therefore run
 //! it against an in-process adapter, a loaded native plugin, or a transport proxy by implementing
 //! [`BlockingModelProviderInvoker`]. It intentionally does not depend on Bcode's TUI, daemon, or
 //! bundled provider implementations.
@@ -79,7 +79,8 @@ pub struct ProviderConformanceCase {
 pub enum ProviderConformanceOutcome {
     /// The behavior was exercised successfully.
     Passed,
-    /// The behavior is not advertised by both the provider and selected model.
+    /// The behavior is not advertised: by the provider or the selected model, or, for native web
+    /// search and cancellation, by the provider.
     Skipped { reason: String },
 }
 
@@ -202,8 +203,9 @@ impl ProviderEventValidator {
     /// # Errors
     ///
     /// Returns a contract violation if the stream did not start and terminate cleanly, left a
-    /// tool call incomplete, omitted usage, or used a terminal reason inconsistent with prior
-    /// normalized error/cancellation events.
+    /// tool call or reasoning activity incomplete, omitted usage, used a terminal reason
+    /// inconsistent with prior normalized error/cancellation events, or stopped for a tool call
+    /// without completing one.
     pub fn finish(&self) -> Result<ProviderEventSummary, ProviderConformanceError> {
         if !self.started {
             return violation(BASE_TURN, "event stream omitted TurnStarted");
@@ -701,7 +703,7 @@ pub struct ProviderEventSummary {
     pub stop_reason: StopReason,
     /// Number of non-empty text deltas.
     pub text_events: usize,
-    /// Number of non-empty reasoning deltas.
+    /// Number of reasoning deltas and reasoning activity events, lifecycle events included.
     pub reasoning_events: usize,
     /// Number of coherent usage events.
     pub usage_events: usize,
@@ -717,8 +719,9 @@ pub struct ProviderEventSummary {
 ///
 /// The supplied context must point at a deterministic test endpoint or account: this function may
 /// make model requests. The suite always validates discovery, configuration, one streaming turn,
-/// lifecycle cleanup, and normalized usage. It additionally checks tool calling, structured JSON,
-/// and cancellation when those capabilities are advertised.
+/// lifecycle cleanup, and normalized usage. It additionally checks tool calling (including
+/// optional and parallel calls), prompt caching, native web search, structured JSON, and
+/// cancellation when those capabilities are advertised.
 ///
 /// # Errors
 ///

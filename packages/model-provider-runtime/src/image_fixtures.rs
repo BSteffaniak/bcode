@@ -14,7 +14,7 @@ pub struct GeneratedImageFixture {
     pub expected_answer: String,
 }
 
-/// Generate two images, each containing two distinctly colored vertical panels.
+/// Generate two images, each containing two vertical panels whose colors may match.
 ///
 /// The seed selects one of 1,296 possible ordered four-panel combinations. It is a
 /// reproducibility input, not a secret or a cryptographic randomness source. A no-image control

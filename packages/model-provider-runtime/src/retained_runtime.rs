@@ -79,6 +79,10 @@ impl RetainedRuntime {
     /// # Errors
     ///
     /// Returns the errors of [`ProviderRuntime::shutdown_async`]; none when no runtime started.
+    ///
+    /// # Panics
+    ///
+    /// Panics as [`ProviderRuntime::shutdown_async`] does.
     pub async fn release(&self, timeout: Duration) -> Result<(), ProviderRuntimeError> {
         *self.released.lock().unwrap_or_else(PoisonError::into_inner) = true;
         match self.runtime.get() {
@@ -90,13 +94,19 @@ impl RetainedRuntime {
     /// Run `work`, which ends what the plugin's operations left behind, on a started runtime,
     /// then [`Self::release`] it.
     ///
-    /// No runtime is started for it: a plugin that never ran an operation left nothing behind,
-    /// and an earlier release already ran its work.
+    /// No runtime is started for it: a plugin that never ran an operation left nothing behind.
+    /// After an earlier release has requested shutdown, `work` is not run. `timeout` bounds only
+    /// the release, not `work`.
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::run_blocking`] and [`Self::release`]. The runtime is
-    /// released even when `work` panicked.
+    /// Returns the errors of [`Self::run_blocking`], except
+    /// [`ProviderRuntimeError::ShuttingDown`], and of [`Self::release`]. The runtime is released
+    /// even when `work` panicked.
+    ///
+    /// # Panics
+    ///
+    /// Panics as [`Self::release`] does.
     pub async fn release_after(
         &self,
         work: impl FnOnce() + Send + 'static,
