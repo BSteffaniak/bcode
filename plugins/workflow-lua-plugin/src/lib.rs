@@ -26,7 +26,9 @@
 //! `pairs` order can differ between reruns, so it must not order unkeyed `wf` calls or lists
 //! passed to any `wf` call. [`ScriptLimits::max_stack_bytes`] is not enforced.
 //!
-//! An empty table a script creates becomes the JSON object `{}`, not an empty list.
+//! An empty table a script creates becomes the JSON object `{}`, not an empty list. JSON `null`
+//! becomes `nil`, so `ipairs` and `#` can miss elements of a list that holds one, such as the
+//! outputs of `wf.all`.
 
 mod lua;
 mod plugin;
