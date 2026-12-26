@@ -3984,6 +3984,10 @@ pub fn set_baseline(
 /// without a baseline or a limited metric that one side lacks, is named in the diagnostics and
 /// keeps the report from passing.
 ///
+/// The limits come from the suite snapshot in the `output_dir` that the candidate's manifest
+/// records. When it cannot be read there, such as after the run was moved, the default limits apply
+/// without a diagnostic.
+///
 /// # Errors
 ///
 /// Returns an error when inputs cannot be read or parsed.
