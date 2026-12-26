@@ -13,6 +13,8 @@ cargo run --offline --locked -p bcode_models_site -- catalog --output dist
 `catalog` reads only the build checkout's `packages/model-catalog/catalog` sources. It skips
 HyperChad startup, network discovery, remote caches and `BCODE_MODEL_CATALOG_LIVE_DIR`.
 Use `gen --output dist` instead for the full site with optional live snapshots.
+To include them, set `BCODE_MODEL_CATALOG_LIVE_DIR` to the directory holding the
+snapshot `.json` files; `gen` has no `--live` flag.
 
 The canonical catalog writer emits `dist/v1/catalog.json` (the curated
 `CatalogDocument` used by the worker for `/api/v1/catalog`), `providers.json`,
