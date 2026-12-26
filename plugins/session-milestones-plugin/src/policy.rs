@@ -86,7 +86,9 @@ pub fn prompt(context: &Context, max_input_tokens: u32) -> Result<(String, Strin
 /// Strictly decode and validate model text; no fence extraction, repair or follow-up call.
 ///
 /// # Errors
-/// Returns a secret-safe error for oversized, malformed, unknown or invalid output.
+/// Returns a secret-safe error for output over 8192 bytes, malformed or unknown output, and a
+/// header or description that is empty, has surrounding whitespace or control characters
+/// (including newlines), or exceeds 120 or 1200 characters respectively.
 pub fn validate(text: &str) -> Result<Generated, String> {
     if text.len() > 8_192 {
         return Err("milestone output exceeds byte limit".into());
