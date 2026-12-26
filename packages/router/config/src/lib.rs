@@ -144,6 +144,9 @@ pub fn load_config(path: &Path) -> Result<BrouterConfig, ConfigError> {
 }
 
 /// Applies provider presets, environment auto-detection, and default policies.
+///
+/// Adding a provider from the environment also turns
+/// `router.metadata.refresh_on_startup` on, even if it was configured as false.
 pub fn apply_default_config(config: &mut BrouterConfig) {
     apply_provider_presets(config);
     apply_env_provider_autodetection(config);
@@ -491,7 +494,7 @@ pub enum ConfigWarning {
         model_id: String,
         capability: String,
     },
-    /// Neither the model's configuration nor its fallback catalog entry lists the
+    /// Neither the model's `capabilities` nor its fallback catalog entry lists the
     /// chat or embeddings capability.
     ModelMissingChatCapability {
         model_id: String,
@@ -1112,6 +1115,10 @@ pub const fn context_policy(config: &BrouterConfig) -> ContextPolicy {
 /// The result also holds the built-in `balanced`, `cheap`, `fast`, `strong`,
 /// `local`, and `conserve_quota` profiles. A configured profile with the same name
 /// replaces the built-in one.
+///
+/// Unrecognized objective names become `balanced`. Unrecognized capability names
+/// are dropped, so an `allow` or `deny` selector left with no condition matches
+/// every model.
 #[must_use]
 pub fn routing_profiles(
     config: &BrouterConfig,
@@ -1249,6 +1256,9 @@ fn deny_selector_config(deny: &brouter_config_models::DenyRuleConfig) -> Candida
 }
 
 /// Converts configured router rules into runtime routing rules.
+///
+/// Unrecognized intent and capability names are dropped, and unrecognized objective
+/// names become `balanced`.
 #[must_use]
 pub fn routing_rules(config: &BrouterConfig) -> Vec<RoutingRule> {
     config
