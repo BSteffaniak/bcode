@@ -1,5 +1,6 @@
 //! `feedback.*` model tools. Every tool acts as an agent ([`Actor::Agent`], or an agent
-//! reporter for `feedback.report`), and those that return whole items redact them.
+//! reporter for `feedback.report`), except `feedback.record`, whose items count as the
+//! person's. Those that return whole items redact them.
 
 use std::collections::BTreeSet;
 

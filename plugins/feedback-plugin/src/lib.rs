@@ -7,8 +7,9 @@
 //! * `feedback/v1` serves typed store operations to clients such as `bcode feedback`
 //!   and `bcode-feedback`, acting as [`bcode_feedback_models::Actor::User`], except that triage,
 //!   agent notes, resolving and report settling act as [`bcode_feedback_models::Actor::Agent`].
-//! * `tool/v2` gives every session `feedback.*` tools acting as [`bcode_feedback_models::Actor::Agent`]. Tool
-//!   output redacts sensitive facet values.
+//! * `tool/v2` gives every session `feedback.*` tools acting as [`bcode_feedback_models::Actor::Agent`],
+//!   except that items from `feedback.record` count as the person's. Tool output redacts
+//!   sensitive facet values.
 //!
 //! * While active in the daemon, a dispatcher delivers queued triage requests to the
 //!   intake session ([`bcode_feedback_client::worker`]), so items whose submitting

@@ -2,8 +2,9 @@
 //!
 //! Search lists one short summary per match; `feedback.get` reads an item in full. A page
 //! that would not fit [`MAX_OUTPUT_CHARS`] ends at an item boundary, and its continuation
-//! cursor resumes right after the last listed item, so paging reaches every match exactly
-//! once and no match is dropped from the middle by later clipping.
+//! cursor resumes right after the last listed item, so newest-first paging reaches every match
+//! exactly once and no match is dropped from the middle by later clipping. Other orders page by
+//! offset through a bounded number of items, and can repeat or miss one that moves meanwhile.
 
 use bcode_feedback_models::{
     FeedbackItem, FeedbackPage, FeedbackQuery, FeedbackStatus, ListOrder, Severity,
