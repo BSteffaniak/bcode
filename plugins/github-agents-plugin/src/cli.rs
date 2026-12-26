@@ -37,7 +37,7 @@ enum Operation {
         /// Jobs to have a workflow for.
         #[arg(long, value_delimiter = ',', default_values = ["readme", "rustdoc"])]
         jobs: Vec<String>,
-        /// Sign in with this, in place of what is there, instead of asking. May be repeated.
+        /// Sign in with this, replacing only its own secret, without the list. May be repeated.
         #[arg(long, value_enum)]
         sign_in: Vec<SignIn>,
         /// Sign out of this. May be repeated.

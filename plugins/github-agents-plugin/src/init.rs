@@ -67,7 +67,7 @@ struct Secret {
 /// What to change without asking.
 #[derive(Debug, Default)]
 pub struct Changes {
-    /// Sign in with these, in place of what is there.
+    /// Sign in with these, each replacing only its own secret.
     pub sign_in: Vec<SignIn>,
     /// Sign out of these.
     pub sign_out: Vec<SignIn>,
