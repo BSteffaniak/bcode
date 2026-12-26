@@ -2121,13 +2121,11 @@ async fn fetch_plain_async(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(ToString::to_string);
-    let body = response.bytes().await?;
+    let (body, truncated) = read_body_prefix(response, max_bytes).await?;
     if let Some(progress) = &progress {
         progress.emit(format!("fetch: received {} bytes", body.len()));
     }
-    let truncated = body.len() > max_bytes;
-    let bytes = &body[..body.len().min(max_bytes)];
-    let raw = String::from_utf8_lossy(bytes);
+    let raw = String::from_utf8_lossy(&body);
     let (title, text, markdown) = if content_type
         .as_deref()
         .is_some_and(|value| value.to_ascii_lowercase().contains("html"))
@@ -2184,12 +2182,11 @@ async fn fetch_jina_reader_async(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(ToString::to_string);
-    let body = response.bytes().await?;
+    let (body, truncated) = read_body_prefix(response, max_bytes).await?;
     if let Some(progress) = progress {
         progress.emit(format!("fetch: received {} bytes", body.len()));
     }
-    let truncated = body.len() > max_bytes;
-    let text = String::from_utf8_lossy(&body[..body.len().min(max_bytes)]).to_string();
+    let text = String::from_utf8_lossy(&body).to_string();
     if let Some(failure) = reader_reported_failure(&text) {
         return Err(WebError::InvalidRequest(failure));
     }
@@ -2916,6 +2913,24 @@ fn secret_header(value: &str) -> Result<HeaderValue, WebError> {
     })?;
     header.set_sensitive(true);
     Ok(header)
+}
+
+/// Read at most `max_bytes` of a body, and whether there was more. The rest is never received,
+/// so the server does not decide how much memory a fetch takes.
+async fn read_body_prefix(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), WebError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = max_bytes - body.len();
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, false))
 }
 
 /// The body of a successful response to a request made with `api_key`.
@@ -4003,6 +4018,38 @@ mod tests {
     fn validate_url_rejects_non_http_urls() {
         assert!(validate_url("file:///etc/passwd").is_err());
         assert!(validate_url("https://example.com").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_body_is_received_only_up_to_the_byte_limit() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut buffer = [0_u8; 8 * 1024];
+            let _ = socket.read(&mut buffer);
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000000000\r\n\r\n0123456789");
+            // The rest of the body never comes; wait until the client hangs up.
+            let _ = socket.read(&mut buffer);
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client");
+        let response = client
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .expect("response");
+        let (body, truncated) = read_body_prefix(response, 4)
+            .await
+            .expect("the first bytes suffice");
+        assert_eq!(body, b"0123");
+        assert!(truncated);
     }
 
     #[test]
