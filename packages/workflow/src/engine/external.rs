@@ -184,6 +184,7 @@ pub async fn spawn_tasks(
             effect_open: None,
             retry: task.retry.or_else(|| owned.run.policy.retry.clone()),
             attempt: 0,
+            failures: Vec::new(),
             output_schema: task.output,
             timeout_ms: task.timeout_ms,
             timed_out: false,

@@ -575,7 +575,20 @@ async fn retries_apply_only_to_transient_failures(backend: Backend) {
     );
     clock.advance(100);
     engine.run_until_idle().await.expect("attempt 2");
-    assert_eq!(task_by_step(&engine, &run, "flaky").await.attempt, 2);
+    let flaky = task_by_step(&engine, &run, "flaky").await;
+    assert_eq!(flaky.attempt, 2);
+    let failures: Vec<_> = flaky
+        .failures
+        .iter()
+        .map(|failure| (failure.attempt, failure.error.code.as_str(), failure.at))
+        .collect();
+    assert_eq!(
+        failures,
+        [
+            (0, "test_failure", START),
+            (1, "test_failure", START.plus_millis(100))
+        ]
+    );
     clock.advance(200);
     engine.run_until_idle().await.expect("attempt 3");
     assert_eq!(result_of(&engine, &run).await, json!({ "attempt": 2 }));

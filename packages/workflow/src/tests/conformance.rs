@@ -42,6 +42,7 @@ pub(super) fn task(run: &RunId, id: u64, owner: Option<u64>) -> TaskRecord {
         effect_open: None,
         retry: None,
         attempt: 0,
+        failures: Vec::new(),
         output_schema: None,
         timeout_ms: None,
         timed_out: false,

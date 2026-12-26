@@ -63,6 +63,7 @@ fn root_task(
         effect_open: None,
         retry: None,
         attempt: 0,
+        failures: Vec::new(),
         output_schema: workflow.output.clone(),
         timeout_ms: None,
         timed_out: false,

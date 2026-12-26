@@ -1198,6 +1198,12 @@ async fn an_attempt_after_the_last_retry_keeps_the_child_and_its_turn() {
     );
     let task = step_task(&done, "review");
     assert_eq!(task.record.attempt, 1, "the first attempt ran out of tries");
+    let failed: Vec<u32> = task
+        .failures
+        .iter()
+        .map(|failure| failure.attempt)
+        .collect();
+    assert_eq!(failed, [0], "the view shows the attempt that failed");
     let state = fixture.sessions.recorded();
     assert_eq!(state.spawns.len(), 15);
     assert!(

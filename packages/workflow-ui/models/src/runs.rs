@@ -2,16 +2,26 @@
 
 use serde_json::{Value, json};
 
-use crate::workflow::{StepKey, TaskId, TaskRecord};
+use crate::workflow::{AttemptFailure, StepKey, TaskId, TaskOutcome, TaskRecord};
 use crate::{Gate, PersonWait, RunSnapshot, TaskDetail};
 
 impl TaskDetail {
-    /// A task with nothing beyond its record.
+    /// A task with what its record tells: its failures, including the one that ended it.
     #[must_use]
-    pub const fn new(record: TaskRecord) -> Self {
+    pub fn new(record: TaskRecord) -> Self {
+        let mut failures = record.failures.clone();
+        if let Some(TaskOutcome::Failed { error } | TaskOutcome::Faulted { error }) =
+            record.terminal_outcome()
+        {
+            failures.push(AttemptFailure {
+                attempt: record.attempt,
+                error: error.clone(),
+                at: record.ended_at.unwrap_or(record.created_at),
+            });
+        }
         Self {
             record,
-            failures: Vec::new(),
+            failures,
             child_session: None,
             waiting_on: None,
         }

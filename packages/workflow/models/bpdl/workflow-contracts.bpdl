@@ -900,6 +900,9 @@ interface workflow-model {
         retry: retry-policy?,
         /// Retries used so far.
         @default attempt: u32,
+        /// The last attempts that failed and were retried, oldest first. The final failure is the
+        /// task's outcome. For display; it never affects the task.
+        @default failures: list<attempt-failure>,
         /// Schema a `completed` result must match; a result that does not is a terminal
         /// `output_schema_violation` failure.
         output_schema: schema?,
@@ -926,6 +929,16 @@ interface workflow-model {
         /// Write counter; the first stored version is `1`. Storage refuses a write whose revision
         /// does not follow the stored one.
         revision: u64,
+    }
+
+    /// A failed attempt of a task.
+    record attempt-failure {
+        /// The attempt that failed (0 for the first).
+        attempt: u32,
+        /// Why, without its structured detail.
+        error: task-error,
+        /// When.
+        at: timestamp,
     }
 
     /// Retry policy for transient failures.

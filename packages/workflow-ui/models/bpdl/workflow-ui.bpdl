@@ -237,23 +237,13 @@ interface workflow-ui-model {
     record task-detail {
         /// The durable record.
         record: model.task-record,
-        /// Earlier attempts that failed, oldest first.
-        @default failures: list<attempt-failure>,
+        /// Attempts that failed, oldest first: the retried ones, then the one that ended the task.
+        @default failures: list<model.attempt-failure>,
         /// The child session an agent step runs in.
         child_session: string?,
         /// What the agent step's session waited on a person for when the step last looked, while
         /// the task is live. An observation for display; it never affects the task's status.
         waiting_on: person-wait?,
-    }
-
-    /// A failed attempt of a task.
-    record attempt-failure {
-        /// The attempt that failed (0 for the first).
-        attempt: u32,
-        /// Why.
-        error: model.task-error,
-        /// When.
-        at: model.timestamp,
     }
 
     /// A task waiting for a signal.

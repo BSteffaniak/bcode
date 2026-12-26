@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_workflow_models::{
-    CommitAuthor, CommitRecord, FailureClass, TaskError, TaskId, TaskOutcome, TaskRecord,
-    TaskState, Timestamp,
+    AttemptFailure, CommitAuthor, CommitRecord, FailureClass, TaskError, TaskId, TaskOutcome,
+    TaskRecord, TaskState, Timestamp,
 };
 use futures::FutureExt as _;
 
@@ -32,6 +32,9 @@ use crate::runtime::{AbortSignal, NextState, PhaseError, RuntimeError, TaskRunti
 /// Commits read per poll while watching for abort requests.
 const ABORT_WATCH_PAGE: usize = 256;
 use crate::storage::{Authority, CommitBatch, CommitOutcome};
+
+/// How many retried failures a task's record keeps.
+const MAX_KEPT_FAILURES: usize = 16;
 
 /// A reserved task and the kind that runs it.
 pub struct Invocation {
@@ -270,7 +273,7 @@ async fn stopped(runtime: &mut TaskRuntime, error: RuntimeError) -> Step {
 }
 
 /// Write the scheduler's own state for the task, bypassing the run-mode abort gate.
-async fn write(runtime: &mut TaskRuntime, next: NextState, attempt: Option<u32>) {
+async fn write(runtime: &mut TaskRuntime, next: NextState, retried: Option<AttemptFailure>) {
     for _ in 0..4 {
         if !matches!(runtime.record.state, TaskState::Running { .. }) {
             return;
@@ -295,12 +298,12 @@ async fn write(runtime: &mut TaskRuntime, next: NextState, attempt: Option<u32>)
         else {
             return;
         };
-        if let Some(attempt) = attempt {
-            record.attempt = attempt;
+        if let Some(failure) = &retried {
+            note_retry(&mut record, failure);
             if let Some(bcode_workflow_models::CommitRecord::Task(first)) =
                 batch.records.first_mut()
             {
-                first.attempt = attempt;
+                note_retry(first, failure);
             }
         }
         match runtime.core.commit(batch).await {
@@ -350,6 +353,14 @@ async fn fault(runtime: &mut TaskRuntime, code: &str, message: String) {
     write(runtime, NextState::Finish(outcome), None).await;
 }
 
+/// Count the retry after `failure`, keeping it with the latest ones before it.
+fn note_retry(record: &mut TaskRecord, failure: &AttemptFailure) {
+    record.attempt = failure.attempt + 1;
+    record.failures.push(failure.clone());
+    let excess = record.failures.len().saturating_sub(MAX_KEPT_FAILURES);
+    record.failures.drain(..excess);
+}
+
 async fn fail(runtime: &mut TaskRuntime, error: TaskError) {
     let attempt = runtime.record.attempt + 1;
     let retry = runtime
@@ -360,7 +371,16 @@ async fn fail(runtime: &mut TaskRuntime, error: TaskError) {
         .map(|policy| policy.backoff_ms(attempt));
     if let Some(backoff) = retry {
         let checkpoint = runtime.checkpoint().clone();
-        let until: Timestamp = runtime.core.clock.now().plus_millis(backoff);
+        let now = runtime.core.clock.now();
+        let until: Timestamp = now.plus_millis(backoff);
+        let failure = AttemptFailure {
+            attempt: runtime.record.attempt,
+            error: TaskError {
+                detail: None,
+                ..error
+            },
+            at: now,
+        };
         write(
             runtime,
             NextState::Sleep {
@@ -368,7 +388,7 @@ async fn fail(runtime: &mut TaskRuntime, error: TaskError) {
                 signals: Vec::new(),
                 checkpoint,
             },
-            Some(attempt),
+            Some(failure),
         )
         .await;
     } else {

@@ -222,6 +222,7 @@ impl Tx<'_> {
             effect_open: None,
             retry: spec.retry,
             attempt: 0,
+            failures: Vec::new(),
             output_schema: spec.output_schema,
             timeout_ms: spec.timeout_ms,
             timed_out: false,

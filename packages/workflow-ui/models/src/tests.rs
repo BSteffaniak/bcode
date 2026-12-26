@@ -1,10 +1,12 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::workflow::{
     Catalog, CatalogEntry, DiscoveryRoot, Format, PackageExport, Readiness, RootKind, RunId,
     SignalKey, Step, StepKey, StepKind, TaskId, TemplateSource, WaitStep, Workflow,
 };
-use crate::{AbortTarget, CatalogSnapshot, FeedState, SignalTarget, TaskTarget, approval_value};
+use crate::{
+    AbortTarget, CatalogSnapshot, FeedState, SignalTarget, TaskDetail, TaskTarget, approval_value,
+};
 
 fn workflow() -> Workflow {
     Workflow::new(
@@ -243,4 +245,43 @@ fn a_followed_run_reports_steps_as_they_block_and_continue() {
         crate::blocked_lines("b", PersonWait::Input, &[]),
         ["⚠ b needs an answer: run `bcode inbox` to see and resolve it"]
     );
+}
+
+#[test]
+fn a_task_lists_its_retried_failures_and_the_one_that_ended_it() {
+    let failure = |attempt: u32| {
+        json!({
+            "attempt": attempt,
+            "error": {"class": "transient", "code": format!("lost-{attempt}"), "message": "gone"},
+            "at": 10 + attempt,
+        })
+    };
+    let record = |state: Value| {
+        serde_json::from_value(json!({
+            "run_id": "r1", "id": 2, "kind": "agent", "version": 1, "input": null,
+            "state": state, "attempt": 2, "failures": [failure(0), failure(1)],
+            "created_at": 1, "ended_at": 30, "revision": 9,
+        }))
+        .expect("a task record")
+    };
+    let shown = |detail: &TaskDetail| -> Vec<(u32, String, u64)> {
+        detail
+            .failures
+            .iter()
+            .map(|failure| (failure.attempt, failure.error.code.clone(), failure.at.0))
+            .collect()
+    };
+    let retried = [(0, "lost-0".to_owned(), 10), (1, "lost-1".to_owned(), 11)];
+    let running = TaskDetail::new(record(json!({"status": "running", "checkpoint": null})));
+    assert_eq!(shown(&running), retried);
+
+    let ended = TaskDetail::new(record(json!({
+        "status": "terminal",
+        "outcome": {
+            "status": "failed",
+            "error": {"class": "terminal", "code": "refused", "message": "no"},
+        },
+    })));
+    assert_eq!(shown(&ended)[..2], retried);
+    assert_eq!(shown(&ended)[2..], [(2, "refused".to_owned(), 30)]);
 }

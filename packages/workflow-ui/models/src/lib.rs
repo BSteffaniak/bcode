@@ -53,7 +53,7 @@ pub mod bpdl {
 /// The data the UI and its hosts exchange, generated from the `workflow-ui-model` interface;
 /// this crate adds their constructors and accessors.
 pub use bpdl::workflow_ui_model::{
-    AbortTarget, AgentApprovals, ApprovalLikelihood, ApprovalPreview, ApprovalTool, AttemptFailure,
+    AbortTarget, AgentApprovals, ApprovalLikelihood, ApprovalPreview, ApprovalTool,
     CatalogSnapshot, Gate, GateKind, PersonWait, PreviewApprovalsRequest, RetryTarget, RunList,
     RunSnapshot, RunSummary, SessionActivity, SessionGlance, SessionMessage, SessionRole,
     SignalTarget, TaskDetail, TaskTarget,

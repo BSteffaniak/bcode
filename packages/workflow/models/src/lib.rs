@@ -59,13 +59,14 @@ mod trigger;
 /// The data model clients read, generated from the `workflow-model` interface of
 /// `bpdl/workflow-contracts.bpdl`; this crate adds their constructors and accessors.
 pub use bpdl::workflow_model::{
-    Catalog, CatalogEntry, CatalogPackage, ClusterKind, Commit, CommitAuthor, CommitRecord,
-    DefinitionRef, Diagnostic, DiscoveryRoot, DocumentRecord, DocumentScope, EdgeKind,
-    GraphCluster, GraphEdge, GraphNode, JoinPolicy, Lease, NodeStatus, OutputRecord, OutputRef,
-    PackageExport, PackageMember, PlanEdit, PlanOp, Readiness, RetryPolicy, RootKind, RunGraph,
-    RunStatus, Severity, SignalDelivery, SignalKey, SignalRecord, SignalState, SourceLocation,
-    TaskError, TaskOutcome, TaskRecord, TaskState, TaskTree, TaskTreeNode, TemplateSource,
-    TriggerEventOutcome, TriggerEventSummary, TriggerHealth, TriggerStatus, WakeReason,
+    AttemptFailure, Catalog, CatalogEntry, CatalogPackage, ClusterKind, Commit, CommitAuthor,
+    CommitRecord, DefinitionRef, Diagnostic, DiscoveryRoot, DocumentRecord, DocumentScope,
+    EdgeKind, GraphCluster, GraphEdge, GraphNode, JoinPolicy, Lease, NodeStatus, OutputRecord,
+    OutputRef, PackageExport, PackageMember, PlanEdit, PlanOp, Readiness, RetryPolicy, RootKind,
+    RunGraph, RunStatus, Severity, SignalDelivery, SignalKey, SignalRecord, SignalState,
+    SourceLocation, TaskError, TaskOutcome, TaskRecord, TaskState, TaskTree, TaskTreeNode,
+    TemplateSource, TriggerEventOutcome, TriggerEventSummary, TriggerHealth, TriggerStatus,
+    WakeReason,
 };
 pub use catalog::{
     PACKAGE_MANIFEST_STEM, PackageLock, PackageManifest, Template, WORKFLOW_FILE_INFIX,
