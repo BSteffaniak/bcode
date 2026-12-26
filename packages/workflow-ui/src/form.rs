@@ -203,7 +203,8 @@ impl FormModel {
                 let default = property
                     .get("default")
                     .map_or_else(String::new, |d| match d {
-                        Value::String(text) => text.clone(),
+                        // A JSON field takes JSON, where a text has quotes.
+                        Value::String(text) if kind != FieldKind::Json => text.clone(),
                         other => other.to_string(),
                     });
                 let mut field = Field::new(name.clone(), name.clone(), kind, &default);
@@ -330,6 +331,23 @@ mod tests {
         assert_eq!(ids, ["branch", "count", "dry"]);
         assert!(form.fields[0].required);
         assert_eq!(form.fields[1].text(), "2");
+    }
+
+    #[test]
+    fn a_text_default_is_a_value_its_field_accepts() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "any": {"default": "all \"of\" it"},
+                "name": {"type": "string", "default": "main"},
+                "limit": {"type": ["string", "null"], "default": "none"}
+            }
+        });
+        let mut form = FormModel::from_schema("Launch", Some(&schema));
+        assert_eq!(
+            form.value(),
+            Some(json!({"any": "all \"of\" it", "name": "main", "limit": "none"}))
+        );
     }
 
     #[test]
