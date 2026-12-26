@@ -243,6 +243,8 @@ fn colorful(color: Rgb, settings: &ContrastSettings, strength: f64) -> Rgb {
 
 /// Apply background tint, richness and vibrance to `theme` (see the module documentation).
 /// Settings that leave colors exact change nothing.
+///
+/// Unlike [`super::apply_contrast`], this does not update the theme's `fingerprint`.
 pub fn apply_color(theme: &mut ResolvedThemeDefinition, settings: &ContrastSettings) {
     if settings.color_is_exact() {
         return;

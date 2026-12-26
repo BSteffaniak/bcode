@@ -536,7 +536,7 @@ pub struct PaletteRoleColor {
 pub struct ResolvedThemeDefinition {
     /// Requested base id.
     pub id: String,
-    /// Resolved display name.
+    /// Display name of the last applied layer that sets one, so an overlay's replaces the base's.
     pub display_name: String,
     /// Palette values after reference resolution.
     pub palette: BTreeMap<String, Color>,
@@ -550,7 +550,8 @@ pub struct ResolvedThemeDefinition {
     pub chrome: TuiChrome,
     /// Opaque chrome sections for other renderers, keyed by renderer.
     pub renderer_chrome: BTreeMap<String, toml::Value>,
-    /// Structural presentation rule layers, one per contributing theme, in order.
+    /// Structural presentation rule layers, in order. A theme whose variant patch also sets
+    /// rules contributes two with the same source.
     pub presentation: Vec<RuleLayer>,
     /// Roles filled by seed derivation rather than authored values.
     pub derived_roles: Vec<String>,

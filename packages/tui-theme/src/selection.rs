@@ -50,7 +50,7 @@ pub fn resolve_discovered(
 /// 1. host layers: the [`LayerSource::Host`] layers among `theme_layers`
 ///    (for example the chrome density layer), in their given order;
 /// 2. `plugin_layers`, the plugin manifest defaults, in their given order;
-/// 3. the remaining `theme_layers` (one per contributing theme or profile);
+/// 3. the remaining `theme_layers` (themes and profiles), in their given order;
 /// 4. declarative configuration, `config_rules`;
 /// 5. interactive user state, `user_rules`.
 ///

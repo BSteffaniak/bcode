@@ -479,7 +479,8 @@ impl AppearanceSources {
 ///
 /// A background thread reloads the sources whenever their files change (checked every
 /// `interval`) and resolves them again, as it does when the terminal reports a different
-/// background, and hands each new resolution to the program. Dropping it stops the thread.
+/// background, and hands each new resolution to the program. Dropping it stops the thread and
+/// waits for a running `load` or `apply`, so do not drop it while holding a lock they take.
 #[derive(Debug)]
 pub struct AppearanceWatcher {
     messages: std::sync::mpsc::Sender<WatchMessage>,

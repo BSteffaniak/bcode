@@ -467,7 +467,7 @@ impl<'de> Deserialize<'de> for ChromeList {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityPlacement {
-    /// As the status line's first segment.
+    /// As the status line's [`StatusSegment::Activity`].
     #[default]
     Status,
     /// On its own row above the composer, present only while busy.
@@ -475,6 +475,8 @@ pub enum ActivityPlacement {
 }
 
 /// Activity presentation.
+///
+/// The status line ([`ActivityPlacement::Status`]) ignores `spinner`, `verbs` and `shimmer`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ActivityChrome {
     /// Where activity is shown.
