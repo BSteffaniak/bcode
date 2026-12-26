@@ -19,9 +19,10 @@
 //! * [`WatchRunsRequest`] and [`WatchCatalogRequest`] wait until the run list or catalog
 //!   revision differs from `after_revision` and return the new value.
 //!
-//! A watch returns at its deadline with nothing new (`snapshot: None`); the caller asks again
-//! with the same cursor. Waits are clamped to [`MAX_WATCH_WAIT_MS`] so that a client's request
-//! timeout and daemon shutdown are never held up by a watch.
+//! A watch returns at its deadline with nothing new (`snapshot: None`, or `list: None` for the
+//! run list); the caller asks again with the same cursor. Waits are clamped to
+//! [`MAX_WATCH_WAIT_MS`] so that a client's request timeout and daemon shutdown are never held
+//! up by a watch.
 //!
 //! Payload types come from `bcode_workflow_models` (durable records; definitions travel as
 //! their canonical JSON) and `bcode_workflow_ui_models` (snapshots and control targets),
@@ -94,11 +95,12 @@ pub mod error {
     /// The request was understood and refused: an invalid definition or input, an unknown
     /// target, a plan edit touching started work.
     pub const REJECTED: &str = "rejected";
-    /// The named run, definition or binding does not exist.
+    /// The named run, task, definition, binding or file does not exist.
     pub const NOT_FOUND: &str = "not_found";
     /// The operation needs the run's lease, which another daemon holds.
     pub const NOT_OWNER: &str = "not_owner";
-    /// The engine is not running in this process (it is starting, stopping or disabled).
+    /// The engine is not running in this process (it is starting, stopped, disabled or failed
+    /// to start).
     pub const UNAVAILABLE: &str = "unavailable";
     /// The operation is not part of this interface.
     pub const UNSUPPORTED_OPERATION: &str = "unsupported_operation";

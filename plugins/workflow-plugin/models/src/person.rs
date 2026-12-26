@@ -4,7 +4,9 @@
 //! inbox as that permission or question. Clients that follow a run (the workflow UI, `bcode
 //! workflows watch`, `bcode goal`) read the session's pending requests through the daemon's
 //! `list_permissions` and `list_pending_tool_exchanges` and convert them here, with the inbox's
-//! own item builders, so they show the same ids, summaries and commands as `bcode inbox`.
+//! own item builders, so they show the same ids and summaries as `bcode inbox`. [`session_requests`]
+//! gives the builders no workflow context, so its commands lack the inbox's one for opening the
+//! run.
 
 use bcode_inbox_plugin_models::{AttentionAction, AttentionItem, AttentionSource};
 use bcode_session_models::{PendingToolExchangeSummary, PermissionSummary};
