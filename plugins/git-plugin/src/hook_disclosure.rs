@@ -28,7 +28,8 @@ and check `git rev-parse HEAD` or `git reflog` for the final state.";
 const PROBE_BUDGET: Duration = Duration::from_millis(1_000);
 /// Most bytes kept from one probe's output.
 const MAX_PROBE_OUTPUT_BYTES: usize = 4_096;
-/// Most bytes of a displayed path or configuration origin.
+/// Most bytes of a displayed path or configuration origin, not counting the `…` that marks a
+/// cut.
 const MAX_DISPLAY_BYTES: usize = 400;
 /// Most directory entries examined for hooks.
 const MAX_SCANNED_ENTRIES: usize = 512;
@@ -108,7 +109,8 @@ fn compose(facts: &str, hooks: &[String]) -> String {
 }
 
 /// Names of executable, non-sample regular files in `hooks_dir`, sorted. Names that are not
-/// printable UTF-8 are skipped.
+/// printable UTF-8, start with `.` or exceed 128 bytes are skipped, and only the first
+/// [`MAX_SCANNED_ENTRIES`] directory entries are examined.
 fn active_hooks(hooks_dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(hooks_dir) else {
         return Vec::new();
@@ -154,7 +156,8 @@ fn display_path(path: &Path, home: Option<&Path>) -> String {
     bounded(&shown)
 }
 
-/// `text` without control characters, cut at [`MAX_DISPLAY_BYTES`].
+/// `text` with control characters replaced by `?`, cut at [`MAX_DISPLAY_BYTES`] and then
+/// marked with `…`.
 fn bounded(text: &str) -> String {
     let clean = text
         .chars()

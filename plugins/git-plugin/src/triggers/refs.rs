@@ -1,7 +1,7 @@
 //! `git.ref`: refs matching globs were created, moved or deleted.
 //!
-//! The cursor is the matching refs and their commits as of the last admitted event, plus the
-//! number of events admitted so far. Each changed ref is its own event, in ref-name order, and
+//! The cursor is the matching refs and the objects they point at (for an annotated tag, the tag
+//! object) as of the last admitted event, plus the number of events admitted so far. Each changed ref is its own event, in ref-name order, and
 //! carries the cursor with that one change applied.
 
 use std::collections::BTreeMap;
@@ -38,7 +38,7 @@ struct Cursor {
     refs: BTreeMap<String, String>,
 }
 
-/// The matching refs and their commits.
+/// The matching refs and the objects they point at.
 fn snapshot(repo: &Repository, config: &Config) -> Result<BTreeMap<String, String>, PollError> {
     let matcher = globs(&config.refs)?;
     let listing = repo

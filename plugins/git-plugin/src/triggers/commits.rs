@@ -33,7 +33,8 @@ fn full_ref(branch: &str) -> String {
     }
 }
 
-/// The commit the branch points at, `None` while it does not exist.
+/// The commit the branch points at, `None` while it does not exist. A name that is no ref but
+/// has refs beneath it (`foo` with `foo/bar`) yields the first of those instead.
 fn tip(repo: &Repository, branch: &str) -> Result<Option<String>, PollError> {
     let listing =
         repo.runner()

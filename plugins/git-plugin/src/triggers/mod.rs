@@ -4,8 +4,9 @@
 //! The plugin keeps nothing durable. Every poll reads the repository's current state, compares
 //! it with the binding's cursor (which the engine stores and advances atomically with each
 //! admitted run) and returns the events in between, each carrying the cursor after it. Event
-//! identities derive from the cursor position and the change, so a poll repeated from the same
-//! cursor produces the same events.
+//! identities derive from the commit (`git.commit`), from the cursor position, ref and new
+//! object (`git.ref`) or from the cursor position alone (`fs.change`), so a poll repeated from
+//! the same cursor over an unchanged repository produces the same events.
 //!
 //! When nothing changed, a poll waits for live change detection on the repository (the same
 //! watcher that keeps `bcode git` current) up to the wait the engine grants, then looks again.
@@ -182,7 +183,8 @@ fn repo_of(request: &TriggerPollRequest) -> Result<String, PollError> {
         .ok_or_else(|| PollError::Config(format!("{} needs a repo", request.kind)))
 }
 
-/// The events of `request`'s trigger since its cursor, waiting for a change as long as it allows.
+/// The events of `request`'s trigger since its cursor, waiting for a change as long as it allows,
+/// up to [`MAX_WAIT`].
 ///
 /// # Errors
 /// Returns the binding's configuration error or the failure to read the repository.

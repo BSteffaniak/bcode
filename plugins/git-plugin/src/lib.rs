@@ -1,3 +1,7 @@
+//! The `bcode.git` plugin: Git clone tools, workflow triggers on repository changes and
+//! disclosure of the user's Git hooks. The `tui` feature adds the clone cards, and `git-ui` the
+//! interactive `bcode git` client.
+
 #![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
@@ -32,6 +36,8 @@ const GIT_CLONE_RESULT_SCHEMA: &str = "bcode.git.clone_result";
 
 /// Git access plugin: repository tools, and the `git.ref`, `git.commit` and `fs.change`
 /// workflow trigger kinds.
+///
+/// It also contributes the disclosure of the user's configured Git hooks to the system prompt.
 #[derive(Debug, Default)]
 pub struct GitPlugin {
     watchers: triggers::Watchers,
@@ -688,6 +694,8 @@ bcode_plugin_sdk::declared_plugin!(
     frontend = product_registrations(),
 );
 
+/// Return the TUI visual adapters that draw the clone request and result cards, for bundled
+/// hosts.
 #[cfg(feature = "tui")]
 #[must_use]
 pub fn git_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {

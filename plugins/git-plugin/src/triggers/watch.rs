@@ -1,4 +1,4 @@
-//! Live change detection for trigger polls: one watcher per repository, shared by every
+//! Live change detection for trigger polls: one watcher per worktree, shared by every
 //! binding on it, built on `bcode_git_live`.
 
 use std::collections::BTreeMap;
@@ -11,10 +11,10 @@ use bcode_git_live::scan::ScannerKind;
 use bcode_git_live::source::SourceKind;
 use bcode_git_live::{EngineConfig, Hub};
 
-/// A watcher nobody polled for this long is stopped.
+/// A watcher nobody polled for this long is stopped at the next [`Watchers::watch`].
 const IDLE: Duration = Duration::from_secs(600);
 
-/// Counts change reports for one repository and wakes polls waiting for the next one.
+/// Counts change reports for one worktree and wakes polls waiting for the next one.
 #[derive(Debug, Default)]
 pub struct Changes {
     generation: Mutex<u64>,
@@ -79,8 +79,8 @@ impl std::fmt::Debug for Watchers {
 }
 
 impl Watchers {
-    /// The change counter of `repo`'s worktree, starting a watcher on first use. Watchers
-    /// unused for a while are stopped.
+    /// The change counter of `repo`'s worktree, starting a watcher on first use. Each call also
+    /// stops the watchers unused for a while.
     pub fn watch(&self, repo: &Repository) -> Arc<Changes> {
         let mut watches = self.watches.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
