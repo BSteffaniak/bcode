@@ -270,7 +270,9 @@ rubato = { version = "5.0.1", default-features = false, features = [
     "fft_resampler",
 ] }
 rustix = { version = "1.1.5", default-features = false }
-transcribe-cpp = { version = "=0.4.1", default-features = false }
+# The library refuses to run with a native part of another version, so pin both.
+transcribe-cpp = { version = "=0.4.2", default-features = false }
+transcribe-cpp-sys = { version = "=0.4.2", default-features = false }
 wayland-client = { version = "0.31.15", default-features = false }
 wayland-protocols = { version = "0.32.13", default-features = false }
 wayland-protocols-misc = { version = "0.3.12", default-features = false }

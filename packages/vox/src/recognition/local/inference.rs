@@ -10,6 +10,8 @@ use transcribe_cpp::{
     Backend, CancelToken, Capabilities, Feature, Model, ModelOptions, Role, RunOptions, Session,
     TimestampKind,
 };
+// Only a dependency so that `Cargo.toml` can pin its version to that of `transcribe_cpp`.
+use transcribe_cpp_sys as _;
 
 use crate::{
     Error, Result,

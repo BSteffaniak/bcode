@@ -45,6 +45,7 @@ tokio = { workspace = true, features = [
 ] }
 toml = { workspace = true, features = ["display"] }
 transcribe-cpp = { workspace = true, optional = true }
+transcribe-cpp-sys = { workspace = true, optional = true }
 unicode-segmentation.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -67,7 +68,7 @@ clipboard = []
 default = []
 fail-on-warnings = []
 linux-desktop = ["native-audio", "local-inference", "wayland", "x11"]
-local-inference = ["dep:transcribe-cpp"]
+local-inference = ["dep:transcribe-cpp", "dep:transcribe-cpp-sys"]
 metal = ["local-inference", "transcribe-cpp/metal"]
 native-audio = ["dep:cpal"]
 vulkan = ["local-inference", "transcribe-cpp/vulkan"]
