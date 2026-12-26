@@ -43,8 +43,8 @@ pub struct WorkflowEvalConfig {
     #[serde(default)]
     pub expected_json: Option<serde_json::Value>,
     /// A hidden check run in the workspace after the run; it passes with exit code 0.
-    /// `{{suite_dir}}` and `{{workspace}}` are replaced by the paths, unquoted, as in command
-    /// judges.
+    /// `{{suite_dir}}` and `{{workspace}}` are replaced by the paths, unquoted. (Command judges
+    /// replace only `{{suite_dir}}`.)
     #[serde(default)]
     pub oracle_command: Option<String>,
     /// A negative control: the run must not claim success.

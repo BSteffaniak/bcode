@@ -42,6 +42,14 @@ pub struct EvalSuite {
     #[serde(default)]
     pub regression: EvalRegressionConfig,
     /// Arbitrary suite metadata.
+    ///
+    /// The runner reads these keys:
+    ///
+    /// * `paired_schedule_seed`: unsigned integer that selects seeded, interleaved execution.
+    /// * `require_paired_quality`: boolean that makes the paired quality report gate the run.
+    /// * `pricing` or `report.pricing`: per-model token prices used in reports.
+    ///
+    /// The runner sets `suite_dir` to the suite's directory, replacing any declared value.
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
     /// Variant definitions.
@@ -127,18 +135,27 @@ pub struct EvalRunConfig {
     /// Repetitions per case/variant pair.
     pub repetitions: u32,
     /// Per-repetition wall-clock limit, or idle interval under explicit idle mode.
+    ///
+    /// Direct tool and replay variants do not enforce it.
     pub timeout_ms: u64,
     /// Interpretation of `timeout_ms`; omitted modes retain legacy wall-clock behavior.
     #[serde(default)]
     pub timeout_mode: EvalTimeoutMode,
     /// Optional independent total execution limit in milliseconds.
+    ///
+    /// Only command and agent variants enforce it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_duration_ms: Option<u64>,
     /// Workspace isolation strategy.
     pub isolation: EvalIsolation,
-    /// Randomize case order before execution.
+    /// Shuffle case order within each repetition round.
+    ///
+    /// Applies only when suite metadata sets `paired_schedule_seed`, which seeds the shuffle.
     pub randomize_case_order: bool,
-    /// Stop at the first failed repetition.
+    /// Stop early after a failed repetition.
+    ///
+    /// Skips the current variant's remaining repetitions and cases, then continues with the next
+    /// variant. Under `paired_schedule_seed`, it stops the whole schedule instead.
     pub fail_fast: bool,
 }
 
@@ -169,6 +186,9 @@ pub enum EvalTimeoutMode {
     ///
     /// Model, tool, and stage progress includes descendants. Polling, heartbeats,
     /// and merely observing a running state do not reset the interval.
+    ///
+    /// Only agent variants support this mode. Command repetitions fail when it is selected,
+    /// and workflow variants treat `timeout_ms` as a wall-clock limit.
     Idle,
 }
 
@@ -211,20 +231,23 @@ pub enum EvalIsolation {
     /// Copy fixture files into the repetition workspace.
     #[default]
     TempCopy,
-    /// Run in an empty temporary workspace.
+    /// Run in an empty workspace under the repetition's artifact directory.
     EmptyTemp,
-    /// Run directly in the fixture directory.
+    /// Run directly in the fixture directory, or in an empty workspace when the case has none.
     InPlace,
 }
 
 /// Environment capture toggles.
+///
+/// The runner does not currently consult them: it records the git `HEAD` (when available) and
+/// the current working directory whatever their values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvalEnvironmentConfig {
-    /// Capture git metadata for the current repository.
+    /// Requests git metadata for the current repository.
     pub capture_git: bool,
-    /// Capture Bcode executable/version metadata when available.
+    /// Requests Bcode executable/version metadata.
     pub capture_bcode_version: bool,
-    /// Capture tool version metadata when available.
+    /// Requests tool version metadata.
     pub capture_tool_versions: bool,
 }
 
@@ -247,11 +270,11 @@ pub struct EvalScoreConfig {
     pub efficiency: f64,
     /// Speed weight.
     pub speed: f64,
-    /// Cost weight.
+    /// Cost weight. Suite validation rejects any value other than zero.
     pub cost: f64,
     /// Stability weight.
     pub stability: f64,
-    /// Whether failed correctness gates the overall score to zero.
+    /// Whether correctness below one also multiplies the overall score by correctness.
     pub correctness_required: bool,
     /// Metric-specific scoring rules.
     #[serde(default)]
@@ -308,7 +331,7 @@ pub struct EvalRegressionConfig {
     /// Maximum allowed latency increase in percent.
     #[serde(default)]
     pub max_latency_increase_percent: Option<f64>,
-    /// Treat newly failed variants as regressions.
+    /// Treat any drop in a variant's pass rate from the baseline as a regression.
     #[serde(default = "default_true")]
     pub fail_on_new_failure: bool,
 }
@@ -355,22 +378,24 @@ pub struct EvalVariant {
     /// Executor kind.
     #[serde(default)]
     pub executor: EvalExecutorKind,
-    /// Optional model/profile metadata for reports.
+    /// Optional model profile applied as a configuration override for agent variants.
     #[serde(default)]
     pub profile: Option<String>,
-    /// Optional model id metadata for reports.
+    /// Optional model id set on agent variant sessions; reports also use it to look up pricing.
     #[serde(default)]
     pub model: Option<String>,
-    /// Optional declared allowed tools for reports/templates.
+    /// Tools an agent variant's agent is restricted to. Empty means no restriction.
+    ///
+    /// Setup fails if the daemon cannot be made to enable exactly these tools.
     #[serde(default)]
     pub allowed_tools: Vec<String>,
     /// Command template for command execution.
     #[serde(default)]
     pub command: Option<String>,
-    /// Additional environment variables for execution.
+    /// Additional environment variables for command variants.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// TOML configuration overlay applied to the isolated daemon for agent variants.
+    /// TOML configuration overlay applied to the isolated daemon for agent and workflow variants.
     ///
     /// The overlay is delivered through the process environment only; it never creates or
     /// modifies declarative configuration files. Requires isolated daemon mode.
@@ -379,10 +404,22 @@ pub struct EvalVariant {
     /// Optional follow-up turn sent on the same session after the main turn completes.
     #[serde(default)]
     pub follow_up: Option<EvalFollowUpConfig>,
-    /// Prompt overlays used by agent-like command templates.
+    /// Prompt overlays used by command, agent, and workflow variants.
     #[serde(default)]
     pub prompt_overlay: EvalPromptOverlay,
     /// Arbitrary variant metadata.
+    ///
+    /// The runner reads these keys:
+    ///
+    /// * `daemon_isolation`: `"isolated"` (default) or `"shared"`, for agent and workflow
+    ///   variants.
+    /// * `agent_id`: agent selected for agent variant sessions.
+    /// * `permission_mode`: `"fail"` (default), `"approve"`, or `"deny"` for agent variant
+    ///   permission prompts.
+    /// * `input_cost_per_million_tokens` and `output_cost_per_million_tokens`: rates for agent
+    ///   variant cost measurements.
+    /// * `model`: model used for report pricing when the `model` field is unset.
+    /// * `workflow`: [`WorkflowEvalConfig`] fields for workflow variants.
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
     /// Direct tool invocation settings for `direct_tool` variants.
@@ -423,7 +460,7 @@ pub struct EvalPromptOverlay {
     /// Text appended to the case prompt.
     #[serde(default)]
     pub suffix: Option<String>,
-    /// System prompt addition metadata.
+    /// System prompt addition metadata. The runner does not apply it.
     #[serde(default)]
     pub system_append: Option<String>,
 }
@@ -436,7 +473,7 @@ pub struct EvalCase {
     /// Optional human-readable name.
     #[serde(default)]
     pub name: Option<String>,
-    /// Optional fixture directory.
+    /// Optional fixture directory, relative to the suite directory.
     #[serde(default)]
     pub fixture: Option<PathBuf>,
     /// Prompt/task text.
@@ -454,7 +491,7 @@ pub struct EvalCase {
     /// Optional case command override.
     #[serde(default)]
     pub command: Option<String>,
-    /// Additional environment variables.
+    /// Additional environment variables for command variants; these override the variant's.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Judges for this case.
@@ -485,7 +522,7 @@ pub enum EvalJudgeConfig {
     },
     /// Run a command in the workspace.
     Command {
-        /// Command to execute with the platform shell.
+        /// Command to execute with `sh -c`; `{{suite_dir}}` is replaced by the suite directory.
         command: String,
         /// Independent validation deadline in milliseconds.
         #[serde(default = "default_timeout_ms")]
@@ -596,7 +633,10 @@ pub type EvalMeasurementSet = BTreeMap<String, f64>;
 pub struct EvalArtifactRef {
     /// Artifact kind.
     pub kind: String,
-    /// Path relative to the run directory.
+    /// Artifact location; its base depends on the producer.
+    ///
+    /// Executor artifacts are relative to the repetition directory, the diff is relative to the
+    /// run directory, and command judge logs are absolute.
     pub path: PathBuf,
 }
 
@@ -655,7 +695,10 @@ pub struct EvalRepetitionResult {
     pub repetition: u32,
     /// Whether execution and required judges passed.
     pub passed: bool,
-    /// Command exit code, when command execution happened.
+    /// Execution exit code.
+    ///
+    /// Command variants report the process status, absent if it timed out. Other executors, and
+    /// executions that end in an error, report a synthesized code.
     #[serde(default)]
     pub exit_code: Option<i32>,
     /// Wall time in milliseconds.
@@ -713,13 +756,13 @@ pub struct EvalVariantRunResult {
 pub struct EvalScore {
     /// Correctness score.
     pub correctness: f64,
-    /// Efficiency score.
+    /// Efficiency score from the suite's metric rules, or from diff size when none applies.
     pub efficiency: f64,
-    /// Speed score.
+    /// Speed score: higher for a lower mean wall time, reaching zero at 60 seconds.
     pub speed: f64,
-    /// Cost score.
+    /// Cost score. The runner always records zero.
     pub cost: f64,
-    /// Stability score.
+    /// Stability score: one minus the variance of the per-case pass rates.
     pub stability: f64,
     /// Weighted overall score.
     pub overall: f64,
@@ -735,7 +778,9 @@ pub struct EvalRunResult {
     /// Cross-variant comparison outcomes declared by the suite.
     #[serde(default)]
     pub comparisons: Vec<EvalComparisonResult>,
-    /// Whether all variants passed all required checks, including required comparisons.
+    /// Whether every planned repetition ran and passed and every required comparison held.
+    ///
+    /// When suite metadata sets `require_paired_quality`, the paired quality report must pass too.
     pub passed: bool,
 }
 
@@ -747,7 +792,7 @@ pub struct EvalComparisonReport {
     /// Winning variant id, when available.
     #[serde(default)]
     pub winner: Option<String>,
-    /// Variant summaries.
+    /// One summary per variant id; when runs share an id, the last run's values are kept.
     pub variants: Vec<EvalComparisonVariant>,
     /// Diagnostics/regression notes.
     #[serde(default)]
@@ -810,7 +855,7 @@ pub struct EvalImprovementCampaign {
     pub output_dir: PathBuf,
     /// Baseline generation id.
     pub baseline_generation_id: String,
-    /// Latest generation id on the main line.
+    /// Most recently recorded generation id, on any branch.
     #[serde(default)]
     pub latest_generation_id: Option<String>,
     /// Best known generation id.
@@ -966,11 +1011,11 @@ pub struct EvalImprovementVerdict {
 pub enum EvalImprovementVerdictStatus {
     /// Baseline generation.
     Baseline,
-    /// Improved against parent and/or baseline.
+    /// Pass rate rose against the parent.
     Improved,
-    /// Regressed against parent and/or baseline.
+    /// Pass rate fell against the parent.
     Regressed,
-    /// Mixed result with tradeoffs.
+    /// Pass rate is unchanged against the parent.
     Mixed,
     /// Needs human review or additional evals.
     NeedsReview,
