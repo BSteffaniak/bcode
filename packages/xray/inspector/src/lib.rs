@@ -69,7 +69,7 @@ pub struct LaunchOptions {
     pub port: u16,
     /// Exact browser-facing IP, required for wildcard binding, in the address family of `host`.
     pub advertise_host: Option<std::net::IpAddr>,
-    /// Optional browser pairing; localhost access is open by default.
+    /// Optional browser pairing; access is open by default, even on a non-loopback `host`.
     pub pairing: PairingMode,
 }
 impl Default for LaunchOptions {
