@@ -369,7 +369,8 @@ impl GuideStatus {
         }
     }
 
-    /// The status named `kind` (with `message` for a failure); `None` for an unknown name.
+    /// The status named `kind` (with `message` for a failed or incomplete one); `None` for an
+    /// unknown name.
     #[must_use]
     pub fn parse(kind: &str, message: Option<String>) -> Option<Self> {
         Some(match kind {
@@ -509,7 +510,8 @@ impl GenerationState {
         ))
     }
 
-    /// The areas' tokens split by how they were served.
+    /// The areas' tokens split by how they were served. An area whose split is not known adds
+    /// nothing.
     #[must_use]
     pub fn usage(&self) -> AreaTokens {
         self.areas
@@ -926,11 +928,12 @@ pub enum CitationRelation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Verification {
-    /// The quoted text is at the cited lines.
+    /// The quoted text is at the cited lines, or closely matches them
+    /// ([`GUIDE_CITE_SNAPPED`]).
     Verified {
         /// When checked, in milliseconds since the Unix epoch.
         at_ms: u64,
-        /// The range the model gave, when the quote was found elsewhere and the range moved.
+        /// The range the model gave, when the range moved.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         adjusted_from: Option<ReviewLineInterval>,
     },
@@ -1269,7 +1272,7 @@ pub struct CitationProblem {
 pub enum CitationCheckStatus {
     /// The quote is at the cited lines.
     Verified,
-    /// The quote was found once elsewhere; the range moved to it.
+    /// The range moved: to the quote, found once elsewhere, or to a close match of it.
     Adjusted,
     /// No quote; kept unverified.
     Unverified,

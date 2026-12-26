@@ -299,6 +299,7 @@ pub fn listing_truncated_message(label: &str, total: u32, shown: u32) -> String 
 
 impl ReviewWorktreeFileMarks {
     /// Whether the file changed since `HEAD`: new, renamed, binary content, or marked lines.
+    /// `false` for [`Self::missing`] and [`Self::too_large`] files, which are not compared.
     #[must_use]
     pub const fn is_changed(&self) -> bool {
         self.untracked

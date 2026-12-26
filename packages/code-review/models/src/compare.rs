@@ -176,7 +176,8 @@ impl FileSince {
 }
 
 impl LayerDelta {
-    /// How `path` changed: unchanged when not listed.
+    /// How `path` changed: unchanged when not listed, so also for every path of a
+    /// [`DeltaKind::NewToYou`] or [`DeltaKind::Unavailable`] delta, which list no files.
     #[must_use]
     pub fn file(&self, path: &str) -> FileSince {
         self.files

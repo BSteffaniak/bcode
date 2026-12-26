@@ -83,9 +83,10 @@ impl RevisionRef {
 /// Ordered description of a selected-commit source and, when requested, its exact aggregate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitSeriesResolution {
-    /// Members in series order; each has a part position and its commit as head.
+    /// Members in selection order; each has a part position and its commit as head.
     pub members: Vec<ResolvedSource>,
-    /// Exact combined diff, with no part position. Absent if not requested or unavailable.
+    /// Exact combined diff, with no part position. Absent if unavailable, or if not requested
+    /// for a selection that is not contiguous.
     pub combined: Option<ResolvedSource>,
     /// Why an exact combined diff could not be produced, when known.
     pub unavailable: Option<String>,

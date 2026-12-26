@@ -661,7 +661,7 @@ pub struct ReviewPanelAssignmentRequest {
     /// Stable identity of this review round.
     pub round_id: String,
     pub snapshot: ReviewRepositorySnapshot,
-    /// Reviewer identities in deterministic panel order.
+    /// Reviewer identities in strictly ascending order.
     pub reviewer_ids: Vec<String>,
     /// Repository-relative paths every reviewer is limited to; empty means the full snapshot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -813,6 +813,8 @@ pub enum ReviewFindingDisposition {
 }
 
 /// Exact optional repository source range for one finding.
+///
+/// Lines and columns start at 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewSourceRange {
