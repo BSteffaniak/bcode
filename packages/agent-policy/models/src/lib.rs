@@ -29,6 +29,7 @@ pub struct AgentConfig {
     #[serde(default)]
     pub accent: Option<String>,
     /// Per-tool enablement keyed by exact model-callable tool ID. Missing entries inherit the host default.
+    /// An executable that a tool runs without a shell needs its own `process.<name>` entry.
     #[config_doc(map_key = "<tool-id>")]
     #[serde(default)]
     pub tools: BTreeMap<String, bool>,
@@ -40,8 +41,8 @@ pub struct AgentConfig {
 
 /// Permission configuration for an agent.
 ///
-/// Agent `tools` maps must use exact model-callable tool IDs such as
-/// `shell.run` or plugin-defined IDs. Permission categories are separate rule
+/// Agent `tools` maps must use exact IDs such as `shell.run`, plugin-defined IDs
+/// or `process.<name>`. Permission categories are separate rule
 /// buckets used by plugin policy metadata:
 ///
 /// * `tools` — actions keyed by exact tool ID.
@@ -109,6 +110,7 @@ pub struct PermissionConfig {
     pub web: BTreeMap<String, Action>,
     /// Action governing file read and write paths resolving outside the session working
     /// directory; shell commands are not checked. `allow` leaves the decision to other rules.
+    /// `ask` prompts even for a single path that a path rule denies.
     #[serde(default = "default_external_directory_action")]
     pub external_directory: Action,
 }
