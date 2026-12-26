@@ -51,6 +51,9 @@ struct Multiplexed {
 /// connection with the negotiated budget. Without it, or after that connection is lost, each
 /// watch uses its own dedicated connection within today's limits. Projection windows always
 /// use dedicated session watchers.
+///
+/// Negotiation uses only [`BudgetRequest::activity_targets`]; the other requested budgets are
+/// ignored.
 #[derive(Debug, Clone)]
 pub struct ClientDataSource {
     client: BcodeClient,

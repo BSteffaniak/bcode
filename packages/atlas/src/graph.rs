@@ -1,7 +1,8 @@
 //! The world graph: every session Atlas currently knows about and the data loaded for it.
 //!
 //! The graph grows incrementally from catalog pages, direct-child pages, spawn notifications
-//! and activity observations. Children are discovered lazily, one level and one page at a
+//! and direct summary reads; activity, glances and other data for sessions that are not
+//! resident are ignored. Children are discovered lazily, one level and one page at a
 //! time. Memory is bounded by [`GraphLimits`]: once the graph holds more sessions than its
 //! limit, the least recently touched sessions that are neither protected nor parents of
 //! resident children are evicted. Eviction forgets only derived, re-loadable data; node
@@ -22,7 +23,8 @@ use crate::source::{SessionGlance, SubtreeProbe};
 /// Memory bounds for the world graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphLimits {
-    /// Maximum resident sessions.
+    /// Resident sessions to evict down to; protected sessions and parents of resident
+    /// children can exceed it.
     pub max_sessions: usize,
     /// Maximum milestones retained per session outline.
     pub max_outline_milestones: usize,
@@ -203,7 +205,8 @@ pub enum WorldUpdate {
         child: Option<Box<SessionSummary>>,
         /// Child session.
         child_id: SessionId,
-        /// Canonical parent event sequence of the spawn, for inline placement.
+        /// Canonical parent event sequence of the spawn, for inline placement. Discarded when
+        /// the child is not resident and `child` is `None`.
         anchor: Option<u64>,
     },
     /// One session's summary was read directly (for example the session a renderer opened),

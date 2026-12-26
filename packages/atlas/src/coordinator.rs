@@ -190,7 +190,7 @@ pub struct CoordinatorConfig {
     pub scope: SessionDiscoveryScope,
     /// Catalog filter.
     pub query: SessionCatalogQuery,
-    /// Catalog page size.
+    /// Catalog page size (clamped to 1..=source maximum).
     pub catalog_page: usize,
     /// Child page size (clamped to 1..=source maximum).
     pub child_page: usize,
@@ -358,7 +358,9 @@ impl Coordinator {
     }
 
     /// Report that a window follow ended on its own (for example, its connection dropped).
-    /// It is reopened by a later reconciliation after the retry delay.
+    /// It is reopened by a later reconciliation after the retry delay, if still wanted. An
+    /// [`AtlasDriver`](crate::driver::AtlasDriver) keeps the old window until a new one
+    /// replaces it or [`Command::CloseWindow`] is submitted.
     ///
     /// # Panics
     ///

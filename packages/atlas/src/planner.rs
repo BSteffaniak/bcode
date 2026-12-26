@@ -66,9 +66,10 @@ pub struct ResidencyBudgets {
     pub windows: usize,
     /// Sessions whose activity is watched.
     pub activity_targets: usize,
-    /// Sessions with card data resident.
+    /// Glance-tier grants; sessions granted higher tiers load card data too.
     pub glance: usize,
-    /// Sessions with milestones resident.
+    /// Outline-tier grants; sessions kept at a higher tier but shown at the outline band load
+    /// milestones too.
     pub outline: usize,
     /// Transcript items resident across all window follows.
     pub resident_transcript_items: usize,

@@ -9,7 +9,7 @@
 //! `atlas-tui`, or any other renderer) decides how to draw it and owns the camera.
 //!
 //! * [`graph::WorldGraph`]: sessions known so far, built incrementally from catalog pages,
-//!   child pages, spawn notifications and activity observations, with bounded memory.
+//!   child pages, spawn notifications and direct summary reads, with bounded memory.
 //! * [`grouping`]: zone grouping strategies and view filters.
 //! * [`layout::LayoutEngine`]: stable auto-arrangement, pins and sizes, and the child
 //!   placement policies, producing frames and transforms in world units.

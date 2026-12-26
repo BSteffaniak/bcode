@@ -98,6 +98,9 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 /// An in-memory [`AtlasDataSource`].
+///
+/// Catalog scope and filters are ignored. So is [`SessionMilestoneQuery::newest_first`]:
+/// milestone pages are always read from the start, in publication order.
 #[derive(Debug, Clone, Default)]
 pub struct FakeDataSource {
     state: Arc<Mutex<State>>,
@@ -146,7 +149,8 @@ impl FakeDataSource {
         });
     }
 
-    /// Report a session's state as damaged (`Some(reason)`) or readable again (`None`).
+    /// Report a session's state as damaged (`Some(reason)`) or readable again (`None`) in
+    /// glance batches.
     pub fn set_damaged(&self, session: SessionId, reason: Option<&str>) {
         self.change(|state| match reason {
             Some(reason) => {
