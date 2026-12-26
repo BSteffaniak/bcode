@@ -54,6 +54,8 @@ A host implements `InvocationHost`; an operation it leaves out has the answer of
 without that service (no artifact store, closed input, no compatible consumer). Awaiting an
 answer never blocks the thread that polls the plugin. Cancellation ends a wait with the
 outcome `cancelled`; whether an artifact was stored or a question shown by then is not known.
+A cancelled credential read instead fails with `PluginCredentialError::Unavailable`, as a refused
+one does.
 
 `ServiceBridge::request` blocks its caller until the host answers, so call it from a thread of
 your own. A response exceeding its bound never causes the side effect to be retried. One call
@@ -116,7 +118,7 @@ only from the `Frontend` component, under capability `bcode.product`, kind `Comm
 interface `bcode.product-plugin/v1`. A frontend component never runs backend activation or
 service operations. TUI construction is a factory,
 not one global registry shared by hosts. CLI/TUI features remain independent of
-`static-bundled`; an rlib can supply either static or dynamic packaging.
+packaging; an rlib can supply either static or dynamic packaging.
 
 Portable CLI describe/classify use `bcode_command::cli` contracts and the original
 local parser. `with_portable_cli` attaches a handler returning `CliOutcome` with
@@ -130,7 +132,7 @@ Controllers and composer contributors can be attached to this same registration
 value with `with_interactions(factory)` / `with_composer(factory)`. The selected
 native `BcodePluginService` exposes these registries plus
 `frontend_registry_factory()` for B3's existing local frontend loader.
-`interaction_operation` and the portable `bcode.interaction-resources/v1` operation
+`interaction_operation` and the portable `interaction-resources/v1` operation
 share one per-instance controller map, with typed requests/responses, UUID handles,
 expected-revision checks, terminal-state rejection, explicit destruction and a
 configurable open-controller policy. Response failure never allows replaying an
@@ -198,7 +200,7 @@ retains as base64.
 
 Plain input carries the revision the host displayed. Version 3 answers input that
 names a superseded revision with `Response::Stale { revision }` (nothing applied)
-instead of silently consuming it, and the host re-delivers the same input once
+instead of silently consuming it, and the host re-delivers the same input
 against the current revision, in order with later input. Re-delivery is bounded;
 exhaustion closes the surface with a typed `InputDeliveryFailure` outcome rather
 than dropping the input. Fenced operations that reference a displayed snapshot,
@@ -267,7 +269,8 @@ Every call is a Command on capability `bcode.product.host-session` and interface
 `product-host-session/v1` (declared in `bpdl/product-host-session.bpdl`), whose operation
 is the request's own (`negotiate`, `begin-job`, `start`, `observe`, ..., `list-operations`)
 carrying that operation's checked request frame; the outcome is the operation's response
-frame (`host_session::wire`). `negotiate()` answers the host's `SessionBudget`. Product
+frame (`host_session::wire`). The `negotiate` operation answers the host's `SessionBudget`;
+the adapter's `negotiate()` returns the bound `ProductHostSessionClient`. Product
 payloads cross as base64. Request and outcome budgets bound these exact frames, plus the
 16-byte record header for outcomes: a frame is encoded (its fields are already bounded by
 validation or the producer's reservation) and measured before admission. Product UUIDs
@@ -279,17 +282,17 @@ async delays, not a blocking poll or busyloop. `recover(id)` never begins work;
 `transport_ids`/`transport_request` expose bounded local recovery evidence.
 `acknowledge_transport(id)` accepts only its retained transport receipt and never
 sends product Acknowledge implicitly. Verified negotiation is the sole automatic
-transport ack: after storing the verified budget, receipt 1 is
+transport ack: after storing the verified budget, transport ID 1 is
 acknowledged; failed ack is retained for exact retry. Its outcome reservation is
 reclaimed but a 512-byte metadata tombstone and one slot remain until owner release.
 Budgets with fewer than two slots fail closed rather than pretending to support
 product requests. Other terminal replies stay cached and fully charged so explicit
 transport ack cannot make a known response disappear from author recovery.
 
-Exact serialized request length (including identifier escaping, envelope tags and
-byte-array expansion) is counted before allocating its output buffer. Both retained
-request copies, worst-case outcome/header and metadata are charged before encoding
-or `begin`; exhaustion admits no host call. Original caller-owned input allocations
+The exact length of the encoded request frame (including identifier escaping and
+base64 expansion) is what counts against the request budget. Both retained
+request copies, worst-case outcome/header and metadata are charged before
+`begin`; exhaustion admits no host call. Original caller-owned input allocations
 remain subject to caller input bounds, not magically bounded by this adapter.
 The generic16-byte header is included in outcome capacity. Conflicting known
 BeginJob/Start request identities reject before a new transport admission; actual
