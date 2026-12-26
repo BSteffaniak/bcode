@@ -1,7 +1,7 @@
 //! Generic standalone startup for registered plugin TUI surfaces.
 //!
-//! Any plugin that declares a TUI surface kind in its manifest and registers a factory for it
-//! can be opened as a full-screen startup surface: the host loads the plugin runtime once,
+//! Any bundled plugin that declares a TUI surface kind in its manifest and registers a factory
+//! for it can be opened as a full-screen startup surface: the host loads the plugin runtime once,
 //! finds the plugin that owns the surface kind, opens the surface with the caller's options,
 //! and runs it until it closes. Nothing here knows what a surface does.
 

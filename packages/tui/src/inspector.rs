@@ -30,7 +30,7 @@ const MAX_PENDING_DEFAULTS: usize = 32;
 /// Bytes kept of one rendered fact or property value, at most; longer values are cut
 /// and gain an ellipsis. Values are bounded for work, never measured for layout.
 const MAX_VALUE_BYTES: usize = 256;
-/// Fact and property rows in one report, at most each.
+/// Fact rows in one report, at most.
 const MAX_REPORT_ROWS: usize = 256;
 
 /// Interactive per-tool default rules awaiting persistence.

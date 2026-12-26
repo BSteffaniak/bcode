@@ -29,6 +29,9 @@ pub enum TerminalRecoveryAction {
 ///
 /// Screens borrow its writer sequentially and await input shutdown before returning.
 /// Dropping the shell restores the terminal, including on errors.
+///
+/// After [`Self::run_setup`], [`Self::run_chat`] or [`Self::run_plugin_surface`] returns an
+/// error, or a screen fails, the shell opens no further screen; call [`Self::finish`].
 pub struct TerminalShell {
     // Declared before the terminal guard: loaded plugin frontends are released before the
     // terminal is restored.
@@ -110,6 +113,8 @@ impl TerminalShell {
 
     /// Select compatible executable frontend artifacts for the next chat startup.
     /// Admission failure never substitutes daemon code or a bundled implementation.
+    /// It covers one chat screen: a later one in this shell, such as after switching sessions,
+    /// fails with `frontend_selection_consumed` unless a frontend is selected again.
     pub fn set_selected_frontend(&mut self, startup: crate::plugin_tui::SelectedFrontendStartup) {
         self.explicit_frontend_selected = true;
         self.selected_frontend = Some(Box::new(startup));
@@ -276,6 +281,7 @@ impl TerminalShell {
     /// Attach the exact canonical managed session without constructing a model client.
     /// The caller retains the sealed connection for managed controls and must consume
     /// its filtered stream; no raw transport or model submission route is returned.
+    /// An exit request does not cancel the attachment; check [`Self::stop_requested`].
     /// # Errors
     /// Returns terminal, canonical binding, bounded projection or attach errors.
     pub async fn prepare_managed_chat(

@@ -510,6 +510,9 @@ fn bundled_interaction_adapter(
 
 /// Open a plugin-owned surface full screen on startup, without first running the main UI.
 ///
+/// `eval-run-viewer` reads only the `run` option and `metrics-dashboard` only `metrics_path`;
+/// `eval-run-picker` ignores all options.
+///
 /// # Errors
 ///
 /// Returns I/O or plugin service errors, including a missing or relative `repo_path` and a
@@ -696,6 +699,8 @@ pub async fn run_eval_viewer_picker(repo_path: std::path::PathBuf) -> Result<(),
 }
 
 /// Run the persisted metrics dashboard TUI.
+///
+/// When `metrics_path` is `None`, reads `metrics/events.jsonl` in the Bcode state directory.
 ///
 /// # Errors
 ///

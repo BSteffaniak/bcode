@@ -97,8 +97,8 @@ impl DynamicFrontendAdapter {
         Ok(())
     }
 
-    /// Transfer admitted rich views to the presentation's terminal output lifecycle.
-    /// Take retained views constructed by this adapter.
+    /// Return the retained views constructed by this adapter, for the presentation's terminal
+    /// output lifecycle. The adapter keeps them, so a later call returns them again.
     ///
     /// # Errors
     /// Returns an error if the retained-view lock is poisoned.

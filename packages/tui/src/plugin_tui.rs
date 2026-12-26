@@ -866,13 +866,15 @@ impl PluginTuiPresentation {
         }
     }
 
-    /// Create presentation state around a loaded plugin host.
+    /// Create presentation state around a loaded plugin host, without native frontend
+    /// registries.
     #[must_use]
     pub fn new(host: PluginHost) -> Self {
         Self::with_config(host, bcode_config::TuiVisualAdapterConfig::default())
     }
 
-    /// Create presentation state with explicit adapter preferences.
+    /// Create presentation state with explicit adapter preferences, without native frontend
+    /// registries.
     #[must_use]
     pub fn with_config(
         host: PluginHost,
@@ -886,7 +888,7 @@ impl PluginTuiPresentation {
     }
 
     /// Create production presentation state around an isolated plugin runtime.
-    /// Frontend registries come from the selected components' shared definitions.
+    /// It has no frontend registries; [`Self::with_selected_frontends`] admits selected ones.
     #[must_use]
     pub fn with_runtime_config(
         runtime: PluginRuntimeHost,
@@ -914,7 +916,8 @@ impl PluginTuiPresentation {
         )
     }
 
-    /// Create presentation state around a shared loaded plugin host.
+    /// Create presentation state around a shared loaded plugin host, without native frontend
+    /// registries.
     #[must_use]
     pub fn from_shared(host: Arc<PluginHost>) -> Self {
         Self::from_backend(
@@ -1319,6 +1322,7 @@ impl PluginTuiPresentation {
     }
 
     /// Deliver secret-free host configuration without replacing retained registries or replay state.
+    /// Returns `Ok(false)` when the configuration was already in effect.
     ///
     /// # Errors
     /// Rejects invalid envelopes, unavailable local state, or adapter rejection. An adapter error
@@ -2005,6 +2009,9 @@ impl PluginTuiPresentation {
 
     /// Deliver opaque artifact bytes to the retained adapter selected by generic routing metadata.
     ///
+    /// Returns `false` when the chunk was not taken: no route accepts it, the native adapter
+    /// declines it, or it cannot be queued for a dynamic adapter.
+    ///
     /// # Errors
     ///
     /// Returns an error when the owning adapter rejects the chunk.
@@ -2464,8 +2471,8 @@ pub async fn open_canonical_interaction_surface(
 ///
 /// # Errors
 ///
-/// Returns an error when the plugin is not loaded, has no native TUI registry, or the surface
-/// factory fails to open the surface.
+/// Returns an error when the plugin is not loaded, has no native TUI registry, does not declare
+/// the surface kind, or the surface factory fails to open the surface.
 pub async fn open_plugin_tui_surface(
     runtime: &PluginRuntimeHost,
     plugin_id: &str,

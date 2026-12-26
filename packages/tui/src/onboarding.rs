@@ -231,7 +231,8 @@ impl OnboardingShell {
         self.pending_confirmation.is_some()
     }
 
-    /// Set the resolved allowance for presenting automatic credential discoveries.
+    /// Set the resolved allowance for presenting automatic credential discoveries; `false`
+    /// until set.
     pub const fn set_credential_discovery_enabled(&mut self, enabled: bool) {
         self.credential_discovery_enabled = enabled;
     }
@@ -356,6 +357,8 @@ impl OnboardingShell {
     }
 
     /// Handle a high-level onboarding input action.
+    ///
+    /// Confirming a pending apply also writes the draft's providers to the user configuration.
     ///
     /// # Errors
     ///
@@ -772,7 +775,8 @@ impl OnboardingShell {
         }
     }
 
-    /// Run a non-interactive first-run walkthrough smoke test.
+    /// Run a non-interactive first-run walkthrough smoke test, which records a section visit
+    /// in `store`.
     ///
     /// # Errors
     ///

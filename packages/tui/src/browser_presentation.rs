@@ -27,7 +27,8 @@ pub const fn reasoning_policy(
     }
 }
 
-/// Resolve the same theme and effective bindings used by the native shell.
+/// Resolve the same theme and effective bindings used by the native shell, leaving out plugin
+/// contributors and streaming settings (see [`export_with_plugins`]).
 ///
 /// # Errors
 /// Returns invalid configuration or a policy exceeding the browser contract's

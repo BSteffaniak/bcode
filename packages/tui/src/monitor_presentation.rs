@@ -36,7 +36,8 @@ pub struct MonitorRow {
 }
 
 impl MonitorRow {
-    /// Bounded tree prefix; BMUX measures this same prefix for chevron hits.
+    /// Bounded tree prefix; painting omits it for roots and shortens or omits it in narrow
+    /// areas.
     #[must_use]
     pub fn connector_prefix(&self) -> String {
         let mut prefix = String::new();
@@ -56,6 +57,9 @@ impl MonitorRow {
 }
 
 /// Typed bounded panel contents. No fetching or execution authority is implied.
+///
+/// The painters do not show `parent_title`, `overview`, `freshness` or `coverage`, nor the text
+/// of `error`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorPresentation {
     /// Attached parent title.

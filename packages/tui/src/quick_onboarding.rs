@@ -502,7 +502,8 @@ pub async fn run_quick_onboarding(
 /// The input reader is fully stopped before another screen can borrow the shell.
 ///
 /// # Errors
-/// Returns configuration, program, or terminal errors without closing the shell.
+/// Returns configuration, program, or terminal errors without closing the shell; after a
+/// failed screen it opens no further one.
 pub async fn run_quick_onboarding_in_shell(
     shell: &mut crate::TerminalShell,
     input: QuickOnboardingInput,
@@ -513,7 +514,8 @@ pub async fn run_quick_onboarding_in_shell(
 /// Select an execution backend without offering provider enrollment.
 /// Selection is caller-owned; this screen never discovers, prepares, or starts execution.
 /// # Errors
-/// Returns configuration or terminal errors without closing the caller's shell.
+/// Returns configuration or terminal errors without closing the caller's shell; after a failed
+/// screen it opens no further one.
 pub async fn run_backend_selection_in_shell(
     shell: &mut crate::TerminalShell,
     input: QuickOnboardingInput,

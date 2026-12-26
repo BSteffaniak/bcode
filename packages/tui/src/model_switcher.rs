@@ -569,7 +569,7 @@ impl ModelSwitcher {
         }
     }
 
-    /// Insert pasted text into the search.
+    /// Insert the first line of pasted text into the search.
     pub fn paste(&mut self, text: &str) -> Outcome {
         let single_line = text.lines().next().unwrap_or_default();
         TextInputControl::new(&self.input_policy)
