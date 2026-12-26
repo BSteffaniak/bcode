@@ -73,6 +73,8 @@ enum ProxyCommand {
     /// `brouter` next to this executable, or else on `PATH`, is started after a debug build.
     Up {
         /// Path to the brouter TOML config passed to the backend.
+        ///
+        /// If it does not exist, brouter silently uses another config location or its defaults.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Port for the brouter backend to listen on.
