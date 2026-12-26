@@ -300,6 +300,8 @@ pub struct SubmitArgs {
     #[arg(long)]
     pub json: bool,
     /// The feedback; read from stdin when absent.
+    ///
+    /// Give options before it: after its first word they become part of the text.
     #[arg(trailing_var_arg = true)]
     pub text: Vec<String>,
 }

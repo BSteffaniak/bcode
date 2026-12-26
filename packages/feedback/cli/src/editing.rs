@@ -35,6 +35,8 @@ pub struct EditArgs {
     #[arg(long)]
     pub json: bool,
     /// The new text; read from stdin when piped, otherwise opened in $VISUAL or $EDITOR.
+    ///
+    /// Give options before it: after its first word they become part of the text.
     #[arg(trailing_var_arg = true)]
     pub text: Vec<String>,
 }
@@ -88,6 +90,8 @@ pub struct NoteArgs {
     #[arg(long)]
     pub json: bool,
     /// The note; read from stdin when absent.
+    ///
+    /// Give options before it: after its first word they become part of the note.
     #[arg(trailing_var_arg = true)]
     pub text: Vec<String>,
 }
@@ -109,6 +113,8 @@ pub struct AnswerArgs {
     pub json: bool,
     /// The answer. When absent in a terminal, the unanswered questions are shown and asked one
     /// at a time; when stdin is piped, the answer is read from it.
+    ///
+    /// Give options before it: after its first word they become part of the answer.
     #[arg(trailing_var_arg = true)]
     pub text: Vec<String>,
 }
