@@ -1032,7 +1032,7 @@ impl ThreadStyles {
 const CARD_CONTRAST: f64 = 1.12;
 
 /// A thread card's fill: the canvas stepped toward the text color just far enough to tell
-/// apart ([`CARD_CONTRAST`]), the opposite way from the desk between files.
+/// apart ([`CARD_CONTRAST`]).
 fn card_fill(tiers: &Tiers) -> Option<Style> {
     let (Some(Color::Rgb(r, g, b)), Some(Color::Rgb(tr, tg, tb))) =
         (tiers.canvas.bg, tiers.text.fg)

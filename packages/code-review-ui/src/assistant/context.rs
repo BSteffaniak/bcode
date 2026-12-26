@@ -197,8 +197,8 @@ pub struct StackView {
 pub struct LayerView {
     /// Pull request number.
     pub number: u64,
-    /// `changed`, `rebased_only`, `unchanged`, `new_to_you`, `with_rebase`, `unavailable`, or
-    /// `computing`.
+    /// `changed`, `rebased_only`, `unchanged`, `new_to_you`, `with_rebase`, `unavailable`,
+    /// `computing`, or `not_compared`.
     pub state: String,
     /// Head of the baseline version, when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -223,7 +223,7 @@ pub struct LayerView {
 pub struct FileDelta {
     /// Path.
     pub path: String,
-    /// `changed`, `new`, `dropped`, `unchanged`, `unknown`.
+    /// `changed`, `new`, `dropped`, `unchanged`, `replay_conflict`, `unknown`.
     pub since: String,
     /// Lines added since.
     pub added: u32,
@@ -270,7 +270,7 @@ pub struct PushView {
     pub summary: String,
 }
 
-/// The review's active comparison.
+/// The review's comparison.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ComparisonView {
     /// The baseline: `off`, `last_looked`, `previous_push`, `ago=<duration>`,
@@ -300,11 +300,11 @@ pub struct ComparisonView {
 pub struct FileView {
     /// Path.
     pub path: String,
-    /// Source it belongs to.
+    /// Selector of the group it belongs to (the source id, unless its source is a series).
     pub source_id: String,
     /// Status (`added`, `modified`, …).
     pub status: String,
-    /// Viewed state (`yes`, `no`, `changed since viewed`).
+    /// Viewed state (`yes` or `no`).
     pub viewed: String,
     /// How it changed since the baseline, under a comparison.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -414,9 +414,7 @@ pub struct ReviewView {
     pub scope_id: String,
     /// Title.
     pub title: String,
-    /// Kind (`stack`, `stack_step_through`, `whole_stack`, `pull_request`, `branch`, `current_branch`,
-    /// `range`, `commits`, `commit`, `last_commit`, `working_tree`, `staged`, `unstaged`,
-    /// `files`, `mixed`, `loading`).
+    /// Kind, as [`bcode_code_review::assistant::manage::review_kind`] names it.
     pub kind: String,
     /// Sources.
     pub sources: Listed<SourceView>,
@@ -429,7 +427,8 @@ pub struct ReviewView {
     /// The stack, for step-through reviews.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack: Option<StackView>,
-    /// The comparison, while one is active.
+    /// The comparison, while one is active or the review has pull request layers (then with
+    /// the baseline `off` when none is).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comparison: Option<ComparisonView>,
     /// Files of the review, and files viewed.

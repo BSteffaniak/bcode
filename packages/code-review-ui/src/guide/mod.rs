@@ -13,8 +13,9 @@
 //!   cited code outside the review.
 //! * [`html_body`]: HTML section bodies laid out off the draw path for the panel.
 //!
-//! The guide is read here, never written: guides are written through the review plugin's
-//! `code_review.guide.*` tools.
+//! The guide is read here, never written: agents write it through the review plugin's
+//! `code_review.guide.*` tools or as pages, and the review screen attaches those pages, starts
+//! and forks versions, and saves the reviewer's changes.
 
 pub mod card;
 pub mod fanout;

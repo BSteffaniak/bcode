@@ -1,9 +1,10 @@
 //! The review assistant's agent profile and the tools the app provides.
 //!
 //! * **Profile.** `bcode.code-review.assistant` ("Review assistant") is contributed by the app's
-//!   tool provider connection, based on Bcode's `build` agent and restrict-only: its tool
-//!   selection is the union of the enabled [`Category`] tool lists plus `extra`, intersected by
-//!   Bcode with what `build` exposes; every call is still decided by `build`'s permission rules.
+//!   tool provider connection, based on Bcode's `build` agent (or `assistant.base_agent`) and
+//!   restrict-only: its tool selection is the union of the enabled [`Category`] tool lists plus
+//!   `extra`, intersected by Bcode with what that agent exposes; every call is still decided by
+//!   that agent's permission rules.
 //! * **Categories.** Configured under `[plugins.config."bcode.code_review".assistant.tools]`,
 //!   every one on by default: review reads, review writes, guides, publish, navigation, file
 //!   reads, file writes, shell. A category set to `false` removes its tools; an unknown key or a non-boolean

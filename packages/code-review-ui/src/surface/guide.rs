@@ -145,7 +145,7 @@ impl std::fmt::Debug for LayoutHost {
 pub(super) enum Prefer {
     /// This guide.
     Guide(String),
-    /// The newest whole-review guide (one just started without an id).
+    /// The most recently changed guide (one just started without an id).
     Newest,
 }
 

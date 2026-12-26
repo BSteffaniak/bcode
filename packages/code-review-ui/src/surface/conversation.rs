@@ -10,8 +10,8 @@
 //! * **Remote threads** in the document, placed on the code the review shows.
 //! * **Freshness from signals**: opening, focus, the viewer's own changes, the refresh button,
 //!   and provider watches. Reads are merged and spaced by the configured gap.
-//! * **Writes**: replies, resolution, conversation comments, each optimistic and rolled back with
-//!   the provider's typed error when it fails.
+//! * **Writes**: replies, resolution, conversation comments. Resolution is optimistic and rolled
+//!   back when it fails; a failure of any shows the provider's typed error.
 
 use super::super::conversation::{
     self as conv, Arrival, Change, Changed, LayerLink, Next, ProviderInfo, PullKey,

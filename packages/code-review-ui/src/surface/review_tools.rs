@@ -91,7 +91,7 @@ impl ReviewSurface {
         self.link.take_requests()
     }
 
-    /// The review another review should replace on screen (a folder of the file panel
+    /// The review that should replace this one on screen (a folder of the file panel
     /// reviewed as it is now), asked for since the last call.
     pub const fn take_start_request(&mut self) -> Option<crate::entry::Entry> {
         self.leaving.start.take()
