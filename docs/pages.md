@@ -82,7 +82,7 @@ harnesses (Claude Code, Codex, Antigravity) receive the same guidance through
 |---|---|
 | `page_create` | Creates a page: `html`, optional `page_id`, `title`, `assets` (relative path → base64 and media type), `policy` (`js`, `network_hosts`, `storage`, `open`). |
 | `page_update` | Publishes a new version of a page this session wrote: replace `html`, or `patch` one element by its `id` attribute (the element and its content are replaced). Open browser views update live. Pages belong to the session that wrote them; for another session's page (a parent's or a sub-agent's) the error says so and suggests `page_create` with the same `page_id`. |
-| `page_open` | Shows a page `inline`, in a `panel`, in the `browser`, or as an exported `file`. Browser and file ask for permission first. |
+| `page_open` | Shows a page `inline`, in a `panel`, in the `browser`, or as an exported `file`; without a `target`, where the page's `open` policy says. The place is decided before the call runs: browser and file ask for permission first, whichever of the two named them, and the question says where the page opens. |
 
 Tool results carry a `bcode.page` artifact whose metadata is the renderable page reference
 (sanitized, assets inlined) and a short, bounded model-visible confirmation with the page's
@@ -218,13 +218,22 @@ In the terminal the QuickJS engine runs DOM, events, timers, `requestAnimationFr
   written ([External resources](#external-resources)); the terminal itself never fetches at
   runtime. `fetch()` and `XMLHttpRequest` from page scripts are off in the terminal and limited
   to the page's `network_hosts` in the browser view.
-* **`window.bcode.send(value)`** hands a value back to the conversation: it arrives as a user
-  message of the session, labelled `[page <id> sent]`, through the normal submission path (it
-  queues behind a running turn). A submitted `<form>` that no script handles arrives the same way
-  as `[page <id> form submitted]` with its field names and values. Only calls made by the user's
-  own input (a click, a key, a submit) are delivered; messages scripts send on their own (timers,
-  on load) and script navigation are dropped with a notice. Messages are bounded (16 KiB each, a
-  few per interaction). Presentation never authorizes anything.
+* **`window.bcode.send(value)`** proposes a message to the conversation. A page never sends one:
+  the host shows the proposed text outside the page, labelled `[page <id> sent]`, and the reader
+  sends, edits or discards it there.
+  * In the terminal the text goes into the composer when that is empty and nobody has typed for a
+    second. A draft is never touched; further messages wait until the composer is empty again.
+  * `bcode web` shows it in a panel below the transcript, with *Put it into the composer* (only an
+    empty one) and *Discard*.
+  * A served page's message waits for a terminal that shows its session ([Browser view](#browser-view)).
+  * A submitted `<form>` that no script handles proposes `[page <id> form submitted]` with its field
+    names and values, in the terminal.
+  * In a browser `send` answers a promise: `true` once the host took the proposal, `false` when it
+    refused it. It does not tell whether the reader sent the message.
+  * Calls without recent input of the user (timers, on load) are dropped, so that a page does not
+    propose all the time. That limits noise; it is not what protects the session.
+  * Messages are bounded (16 KiB each, a few per interaction), and characters a reader cannot see
+    (control, bidirectional and tag characters) are left out.
 * **Links and navigation** a user activates follow the link policy below; script navigation
   (`location.href = …`) is treated as a link only when the user's input caused it.
 * **`localStorage`** lives as long as the page is shown, or, with `policy.storage = "persisted"`,
@@ -357,8 +366,8 @@ same page engine as transcript pages, in the review app's guide panel:
   presents with the image presenter there); elsewhere they show their alt text or caption.
 * What the reviewer's input activates acts like the panel: a citation shows its lines in the
   diff, a file link goes to the file, web links open in the browser, and `bcode.send` or a
-  submitted form becomes a message to the review assistant. Activations a script requests on its
-  own are dropped with a notice.
+  submitted form puts its message into the empty input of the review assistant, where the
+  reviewer sends or deletes it. Activations a script requests on its own are dropped with a notice.
 * `Guide: Open in browser` serves the whole guide with its scripts allowed as `[page] js` says.
 
 ## Pages attached to a review
@@ -377,28 +386,47 @@ links.
 browser places a sandboxed `<iframe>` (scripts only as the page policy allows, no same-origin
 access, no network beyond the policy) exactly over those rows, from the presented frame's
 geometry, clipped to the transcript viewport. The frame reports its document height (a reporter
-script admitted by its hash) and the block reserves that many rows (at most 400), re-anchoring
-like any other visual. `bcode.send` in a frame needs the user's activation; its message fills the
-empty composer and is submitted through the normal path (a draft in the composer is never
-replaced).
+script of the host's) and the block reserves that many rows (at most 400), re-anchoring
+like any other visual.
+
+* What a page proposes with `bcode.send`, and the address of a web, `mailto:` or `tel:` link
+  the reader clicks, appear in a panel outside the frame, one after the other
+  ([above](#scripts-and-the-bcode-bridge)). A link there can be opened half a second after it appears.
+* The client's own policy (`frame-src 'none'`) keeps a frame from navigating to an address, and a
+  frame that loads a second time is removed.
 
 ## Browser view
 
 `o` (and `page_open` with `browser`) serves the page from the page plugin inside the daemon:
 
-* Each page gets its own loopback listener, so its own origin.
-* The URL carries a 256-bit capability token (`/t/<token>/pages/<id>/<version>/`); requests
-  without it, or with a `Host` other than the listener's loopback address, are refused.
-* Responses carry a strict Content Security Policy derived from the page policy: nothing loads
-  except from the page origin and `data:` URLs, scripts run only when the page allows them,
-  network access is denied unless allowed, no frames, plugins, `<base>` or form submission. The
-  host's live-update script is admitted by its hash, so pages update in place over Server-Sent
-  Events when a new version is published.
-* Pages that may run scripts get the same `window.bcode.send(value)`: a shim (admitted by its
-  hash) posts to `…/<version>/bridge` on the page's own origin. Posts need the capability token,
-  the loopback `Host`, a matching `Origin` and a bounded JSON body; they queue (at most 32 per
-  page) until the terminal that served the page collects them (once a second) and delivers them
-  like messages from pages in the terminal.
+* The browser opens a small host page, which shows the page in a sandboxed frame. Both have their own
+  loopback listeners, so their own origins, and pages share no origin with each other. Pages belong
+  to their session: two sessions' pages with the same id are two pages.
+* The URLs carry 256-bit capability tokens (`/t/<token>/pages/<id>/<version>/`), one for the host page
+  and another for the page, which never learns the first; requests without them, or with a `Host`
+  other than the listener's loopback address, are refused.
+* Responses carry a strict Content Security Policy derived from the page policy: the page's document
+  loads only from the page origin, `data:` URLs and the allowed hosts, scripts run only when the page
+  allows them, `fetch()`, `XMLHttpRequest` and the like reach only the page origin and the allowed
+  hosts, and there are no frames, plugins, `<base>` or form submission. Pages update in place over
+  Server-Sent Events when a new version is published. No page can register a service worker.
+* The frame opens no windows and cannot navigate the tab, and the host page's `frame-src` keeps it on
+  the page's origin. A page handles its forms with its own scripts; none is sent to an address. A web,
+  `mailto:` or `tel:` link the reader clicks is shown by the host page, for the reader to open. What is
+  shown stays until the reader closes it, and further links wait.
+* `window.bcode.send(value)` asks the host page, which posts the message to its own
+  `…/<version>/bridge`. Posts need the host page's token, the loopback `Host`, its `Origin` and a
+  bounded JSON body.
+* Messages queue (at most 32 per page) for the session that owns the page. A terminal showing
+  that session collects them, once a second while one of its pages is served, and shows them to the
+  reader like messages from pages in the terminal. Without such a terminal they wait until one opens
+  the session, or the daemon stops. `bcode web` does not collect them. A page of no session (a review
+  guide) cannot propose any.
+
+What remains, here and in `bcode web`: a Content Security Policy does not cover every way to the
+network. A page whose scripts run may still send data over WebRTC and in DNS lookups that browsers make ahead of time (the page
+server asks them not to), and a link the reader opens carries whatever the page put into its address. Turn
+scripts off (`[page] js = "off"`) for pages that must not reach the network at all.
 
 With `[page] browser = "file"`, or when the page plugin is unavailable, `o` writes a
 self-contained export to the temporary directory and opens it.
@@ -410,7 +438,15 @@ bcode page export <page-id> --session <session-id> [--output report.html]
 ```
 
 Writes the newest rendering of the page found in the session's recent history as one
-self-contained `.html` file with a Content Security Policy `<meta>` matching its policy.
+self-contained `.html` file with a Content Security Policy `<meta>` matching its policy. The file
+holds the whole page: its head, its assets (also those in `srcset` and SVG images) as `data:`
+URLs, and its `bc-*` components as plain HTML.
+
+An exported file has no host around it. Its policy keeps it from loading or fetching from hosts
+the policy does not allow, but with scripts on it does not keep a script from opening an address in the file's tab,
+and so from sending what the page holds there; WebRTC and early DNS lookups are open as in the browser
+view. With `js = "off"` only a link the reader clicks leaves the file. `bcode.send` does not exist in
+exports.
 
 ## Configuration
 

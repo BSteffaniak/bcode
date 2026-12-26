@@ -679,7 +679,8 @@ written through the plugin tools.
     diff exactly as clicking its citation row does; a file link goes to the file in the review;
     web links open through the safe opener. A body with scripts, buttons or form fields takes the
     click (and then keys, `tab` focus moves and paste until `esc`), and what the click activates
-    acts the same way; `bcode.send` and submitted forms become a message to the review assistant.
+    acts the same way; `bcode.send` and submitted forms fill the empty input of the review
+    assistant, for the reviewer to send.
     Hit regions and clicks come from the rendering's snapshot. A part entry scrolls the page to
     its part once. Builds without page rendering (the `html-pages` feature of `bcode`, which
     enables the review app's) show the body's text.

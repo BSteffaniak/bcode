@@ -56,7 +56,9 @@ trusted `globalThis.bcodeTuiConfig.allowedBackendOrigins` before bootstrap. The
 backend independently needs explicit CORS policy (repeatable
 `bcode web --allow-browser-origin ORIGIN`). A backend origin must use HTTPS
 unless its host is `localhost`, `127.0.0.1` or `[::1]`. Never accept a URL-owned
-allowlist. `src/browser-session.js` exports `mountBrowserSession` for hosts.
+allowlist. `src/browser-session.js` exports `mountBrowserSession` for hosts. A host document
+should carry the Content Security Policy `frame-src 'none'`, as `browser/index.html` does: pages show in
+`srcdoc` frames, which it allows, and it keeps them from navigating to an address.
 
 ## Capability and evidence matrix
 

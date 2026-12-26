@@ -241,8 +241,8 @@ HTML in markdown through `bmux_html` when a page policy allows it.
 
 ### Bridge (`bcode` object and `bc-*` elements)
 
-These are the same in the TUI engine and the browser. In the browser, a shim posts messages to the
-server.
+These are the same in the TUI engine and the browser. In the browser, a shim asks the host around the
+page's frame.
 
 * **Elements.** `bc-cite` (a review citation, with `ref` or `file`/`lines`/`side`), `bc-file`
   (a file and line link), `bc-diff` (a live diff excerpt rendered by the host), and `bc-thread`
@@ -250,8 +250,8 @@ server.
   as their text.
 * **Links.** `bcode://` link targets map to host actions such as opening a file, jumping to a diff
   line, focusing a guide section or starting a draft comment.
-* **API.** `bcode.send(value)` submits a message or tool result to the owning session (forms).
-  Through this, a page can ask the user questions with rich UI.
+* **API.** `bcode.send(value)` proposes a message to the owning session (forms). Only the reader sends
+  it. Through this, a page can ask the user questions with rich UI.
 * **Authorization.** Bridge actions go through the same permission policy as the equivalent host
   action. Presentation never authorizes anything.
 
@@ -260,7 +260,9 @@ server.
 * **Served pages.** The bcode server serves `/<page-origin>/pages/<id>/<version>/` on localhost.
   Each page has its own origin (a per-page subdomain of `localhost`, or a separate port), with a
   strict CSP that matches the page's `PagePolicy`. JS runs only when the policy allows it, and
-  network access is denied unless the page allows it. The URL carries a capability token.
+  loads and requests reach only the hosts the page's policy allows. A host page with its own origin and
+  token holds the page in a sandboxed frame, which cannot leave the page. The URL carries a capability
+  token. [Pages](pages.md#browser-view) says what a policy does not cover.
   Content updates live over SSE when the page changes.
 * **Export.** `page export` writes a self-contained file.
 * **Choosing the view.** Config sets defaults (`[page] browser = "server" | "file"` and
@@ -371,8 +373,8 @@ TUI adapter), message segments in session view, page blocks in the transcript, t
   pages yet.
 * **The browser view is served by the page plugin inside the daemon**, not by the server crate:
   one loopback listener per page (a per-port origin), a capability token in the path, `Host`
-  checks against DNS rebinding, CSP from the page policy, SSE live update admitted by script
-  hash. The TUI asks the plugin through the `page/v1` service and falls back to a file
+  checks against DNS rebinding, CSP from the page policy, SSE live update (admitted by script
+  hash while page scripts are off). The TUI asks the plugin through the `page/v1` service and falls back to a file
   export when the plugin is disabled or `[page] browser = "file"`.
 * **Fence promotion runs in the page plugin.** The server feeds each completed assistant message
   with fences to the plugin (`observe-message` on `page/v1`) off the publishing path; the
@@ -425,14 +427,14 @@ adapter contract version 6). Deviations from the plan above:
 * **One live job at a time.** Input and ticks for terminal pages run as one bounded job outside
   drawing (dispatch, tick, drain activations, lay out what changed); the next job starts when it
   finishes. Ticks are at most about 30 a second and only for visible scripted pages.
-* **Bridge delivery is a user message.** `bcode.send(value)` and unhandled form submissions
-  become a user message of the session (`[page <id> sent]` / `form submitted`), staged through the
-  normal submission path rather than a tool result, so they need no new permission: they carry
-  exactly what the user's own input produced. Only activations caused by the user's input act;
-  activations scripts request on their own are dropped with a notice. In the browser view, the
-  server cannot observe user activation: posts are token- and origin-checked, bounded and
-  queued, and the terminal that served the page polls them (`take-messages` on `page/v1`)
-  and delivers them the same way.
+* **The bridge proposes; the reader sends.** `bcode.send(value)` and unhandled form submissions
+  become the text of a user message (`[page <id> sent]` / `form submitted`) that the host shows outside
+  the page. A page's content may come from anywhere and a message steers an agent with tools, so no
+  page can submit one: the terminal fills an empty composer without submitting, `bcode web` shows a
+  panel, and a draft is never replaced. Activations scripts request on their own are dropped with a
+  notice, which only limits noise. A served page asks its host page, whose posts are token- and
+  origin-checked, bounded and queued for the session that owns the page. A terminal showing that
+  session polls them (`take-messages` on `page/v1`) and shows them the same way.
 * **Persisted `localStorage`** is written by the terminal under the session's page store
   (`pages/storage/<page-id>.json`) for pages whose policy asks for it, like clipboard images
   pasted into a session; memory storage lives as long as the document.
@@ -501,8 +503,8 @@ Deviations from the plan above:
   BMUX's image presenter (directly to stdout, cells and images in one flush); elsewhere it keeps
   the asynchronous cell presenter and images show their alt text.
 * **Guide activations.** A citation a section's script or link activates drives the diff, file
-  and web links act like the panel's, and `bcode.send` / form submissions become a message to
-  the review assistant (the guide's writer), not a tool result.
+  and web links act like the panel's, and `bcode.send` / form submissions fill the empty
+  input of the review assistant (the guide's writer), where the reviewer sends them.
 * **Citations outside a review.** Pages shown outside a review render `bc-cite` and `bc-file`
   as `bcode://` links. In the transcript, a citation naming a file opens that file through the
   file-link opener; a citation naming only a guide citation id says it belongs to a review
@@ -510,8 +512,9 @@ Deviations from the plan above:
 * **`bcode web` frames are measured by the browser.** A page block reserves the height its
   frame reports (at most 400 rows) and paints nothing under the frame; frames are sandboxed
   without same-origin access and their documents carry the page's Content Security Policy plus
-  the height reporter and bridge admitted by hash. `bcode.send` there needs the user's
-  activation and fills the empty composer, which is then submitted; a draft is never replaced.
+  the height reporter and, with scripts on, the bridge. The client's `frame-src` and the removal of a
+  frame that loads twice keep a frame on its page. What `bcode.send` proposes appears in a panel, from
+  which the reader puts it into the empty composer; a draft is never replaced.
 
 ## Risks
 
