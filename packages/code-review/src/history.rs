@@ -11,7 +11,8 @@
 //!   delta, down to per-file summaries and line marks.
 //! * [`looks`] chooses each layer's "since you last looked" baseline from the looks recorded as
 //!   the reviewer works.
-//! * [`compare`] turns two points in that history into review sources.
+//! * [`compare`] replays a version's own change on another fork point, so two points in that
+//!   history can be compared with the rebase taken out.
 //!
 //! The git work is batched: one existence check, one history walk, one `merge-tree --stdin`, and
 //! one tree lookup per timeline, however many layers and versions.

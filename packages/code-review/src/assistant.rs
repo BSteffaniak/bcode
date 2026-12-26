@@ -1381,7 +1381,8 @@ impl<'a> ReviewTools<'a> {
     /// # Errors
     ///
     /// * [`AssistantError::NotFound`] when the file is not in the review.
-    /// * [`AssistantError::Invalid`] for a source that shows files rather than a diff.
+    /// * [`AssistantError::Invalid`] for a source that shows files rather than a diff, or a
+    ///   path that occurs in multiple groups without a `source` that picks one.
     /// * [`AssistantError::Data`] when the repository cannot be read.
     pub fn file_diff(
         &mut self,
@@ -1442,6 +1443,8 @@ impl<'a> ReviewTools<'a> {
     /// # Errors
     ///
     /// * [`AssistantError::NotFound`] when the file is not in the review or has no such side.
+    /// * [`AssistantError::Invalid`] for a path that occurs in multiple groups without a
+    ///   `source` that picks one.
     /// * [`AssistantError::Data`] when the repository cannot be read.
     pub fn file_content(
         &mut self,
@@ -1703,7 +1706,8 @@ impl<'a> ReviewTools<'a> {
     /// # Errors
     ///
     /// * [`AssistantError::NotFound`] when the file or a line is not in the review.
-    /// * [`AssistantError::Invalid`] for an empty or reversed range.
+    /// * [`AssistantError::Invalid`] for an empty or reversed range, or a path that occurs in
+    ///   multiple groups without a source that picks one.
     /// * [`AssistantError::Data`] when the repository cannot be read.
     pub fn anchor(
         &mut self,

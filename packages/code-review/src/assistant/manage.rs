@@ -229,8 +229,8 @@ pub struct ViewedReport {
 
 impl ReviewTools<'_> {
     /// Saved reviews of the repository at `repo_path`, most recently updated first: archived ones
-    /// too with `include_archived`, only those whose title, kind, source labels or pull request
-    /// numbers contain `query` (case-insensitive) when given.
+    /// too with `include_archived`, only those whose title, kind or source labels contain `query`
+    /// (case-insensitive) or with a pull request numbered `query` when given.
     ///
     /// # Errors
     ///

@@ -315,7 +315,8 @@ impl ReviewTools<'_> {
     /// # Errors
     ///
     /// * [`AssistantError::Invalid`] for an empty query, a symbol that is not an identifier, an
-    ///   invalid regular expression, or a path pattern leaving the repository.
+    ///   invalid regular expression, a path pattern leaving the repository, or an ambiguous
+    ///   source.
     /// * [`AssistantError::NotFound`] for an unknown source.
     /// * [`AssistantError::Data`] when the repository cannot be read.
     pub fn search_code(
@@ -363,8 +364,9 @@ impl ReviewTools<'_> {
     /// # Errors
     ///
     /// * [`AssistantError::NotFound`] when the file is not in the review.
-    /// * [`AssistantError::Invalid`] for a source that shows files rather than a diff, or a
-    ///   reversed range.
+    /// * [`AssistantError::Invalid`] for a source that shows files rather than a diff, a
+    ///   reversed range, or a path that occurs in multiple groups without a `source` that picks
+    ///   one.
     /// * [`AssistantError::Data`] when the repository cannot be read.
     pub fn diff_hunks(
         &self,
@@ -443,7 +445,8 @@ impl ReviewTools<'_> {
     ///
     /// # Errors
     ///
-    /// * [`AssistantError::Invalid`] for an empty path.
+    /// * [`AssistantError::Invalid`] for an empty path, an ambiguous source, or, without a
+    ///   `source`, a path that occurs in multiple groups.
     /// * [`AssistantError::NotFound`] for an unknown source.
     /// * [`AssistantError::Data`] when the repository cannot be read.
     pub fn related_files(

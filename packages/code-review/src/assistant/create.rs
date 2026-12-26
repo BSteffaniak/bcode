@@ -108,8 +108,10 @@ pub struct Plan {
 ///
 /// # Errors
 ///
-/// * [`AssistantError::Invalid`] for an unknown kind, a missing field, an unparsable pull
-///   request address, or a directory outside every repository.
+/// * [`AssistantError::Invalid`] for no sources or too many, an unknown kind, a missing field,
+///   a path selector that cannot be used, an unparsable pull request address, no `repository`
+///   when the origin remote names none, or a `directory` that does not exist or is outside every
+///   repository.
 pub fn plan(
     working_directory: &Path,
     directory: Option<&str>,

@@ -307,8 +307,8 @@ impl ProviderRegistry {
 /// layer, trusted as `freshness` says.
 ///
 /// [`Freshness::Confirmed`] confirms one older than the registry's freshness window with
-/// [`confirm_stack`] (and remembers the answer). `None` when no stack is remembered or confirming
-/// it showed the stack changed shape: the caller resolves it.
+/// [`confirm_stack`] (and remembers the answer). `None` when no stack is remembered, or
+/// [`confirm_stack`] did not confirm it: the caller resolves it.
 #[must_use]
 pub fn remembered_stack(
     registry: &ProviderRegistry,
@@ -335,8 +335,9 @@ pub fn remembered_stack(
 /// Titles and commits are refreshed. `None` when the stack changed shape and must be resolved
 /// again: a layer is no longer open or its branches changed, or the pull requests on top of it are
 /// not the ones it had (a layer was opened on top). Also `None` when the provider cannot get pull
-/// requests by number, or fails. A stack cut at a layer limit has pull requests above its top, so
-/// it is resolved again each time it is confirmed.
+/// requests by number, or fails, and for a stack that is not rooted at the default branch or
+/// whose layers are not each based on the one below. A stack cut at a layer limit has pull
+/// requests above its top, so it is resolved again each time it is confirmed.
 #[must_use]
 pub fn confirm_stack(
     route: &ProviderRoute,

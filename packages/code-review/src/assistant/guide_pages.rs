@@ -239,6 +239,8 @@ impl ReviewTools<'_> {
     ///
     /// * [`AssistantError::Store`] / [`AssistantError::Data`] when guide state or the
     ///   repository cannot be read or written.
+    /// * [`AssistantError::Invalid`] when the attachment lock cannot be taken, or the rebuilt
+    ///   version cannot be stored.
     pub fn attach_page(
         &self,
         review: &OpenReview,
@@ -496,6 +498,7 @@ impl ReviewTools<'_> {
     /// # Errors
     ///
     /// * [`AssistantError::Store`] when guide state cannot be read or written.
+    /// * [`AssistantError::Invalid`] when the attachment lock cannot be taken.
     pub fn complete_pages(
         &self,
         review: &OpenReview,

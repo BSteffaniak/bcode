@@ -10,11 +10,12 @@
 //! Entries are text under a kind and a key:
 //!
 //! * content-addressed answers that never change ([`CacheKind::MergeBase`],
-//!   [`CacheKind::Index`], and the comparison kinds [`CacheKind::Replay`], [`CacheKind::Delta`],
-//!   [`CacheKind::Marks`], and guide [`CacheKind::Freshness`]): keyed by commit ids, so they
-//!   need no invalidation;
-//! * provider facts ([`CacheKind::Pull`], [`CacheKind::Stack`]): suggestions shown at once and
-//!   confirmed with the provider afterwards, with when they were written.
+//!   [`CacheKind::Index`], [`CacheKind::Hunks`], and the comparison kinds [`CacheKind::Replay`],
+//!   [`CacheKind::Delta`], [`CacheKind::Marks`], and guide [`CacheKind::Freshness`]): keyed by
+//!   commit ids, so they need no invalidation;
+//! * provider facts and contributor answers ([`CacheKind::Pull`], [`CacheKind::Stack`],
+//!   [`CacheKind::Activity`], [`CacheKind::Discovery`]): suggestions shown at once and
+//!   confirmed afterwards, with when they were written.
 //!
 //! One worker thread per cache owns the connection; calls send it requests. Each review app and
 //! the daemon has its own worker, and the workers take turns at the file (see `crate::access`):

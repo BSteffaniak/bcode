@@ -171,8 +171,8 @@ impl ReviewData {
     ///
     /// # Errors
     ///
-    /// * [`DataError::InvalidRequest`] for invalid object ids, an empty stack, or more than
-    ///   the maximum number of layers.
+    /// * [`DataError::InvalidRequest`] for an invalid repository path, invalid object ids, an
+    ///   empty stack, or more than the maximum number of layers.
     /// * [`DataError::PathRejected`] for unconfined paths.
     /// * [`DataError::TooLarge`] when the file exceeds the attribution line bound.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
@@ -218,7 +218,8 @@ impl ReviewData {
     ///
     /// # Errors
     ///
-    /// * [`DataError::InvalidRequest`] for too many paths or an unsupported revision pair.
+    /// * [`DataError::InvalidRequest`] for an invalid repository path, too many paths, or an
+    ///   unsupported revision pair.
     /// * [`DataError::PathRejected`] for unconfined paths.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
     pub fn patch_ids_get(
@@ -391,7 +392,8 @@ impl ReviewData {
     ///
     /// # Errors
     ///
-    /// * [`DataError::InvalidRequest`] for browse sources or invalid revisions.
+    /// * [`DataError::InvalidRequest`] for an invalid repository path, browse sources, or
+    ///   invalid revisions.
     /// * [`DataError::PathRejected`] for unconfined paths.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
     pub fn file_hunks_get(
@@ -406,6 +408,7 @@ impl ReviewData {
     ///
     /// # Errors
     ///
+    /// * [`DataError::InvalidRequest`] when the repository path is invalid.
     /// * [`DataError::NotFound`] when the object or path does not exist.
     /// * [`DataError::PathRejected`] for unconfined paths.
     /// * [`DataError::TooLarge`] for blobs above the size bound.
@@ -422,6 +425,7 @@ impl ReviewData {
     ///
     /// # Errors
     ///
+    /// * [`DataError::InvalidRequest`] for an invalid repository path.
     /// * [`DataError::InvalidRequest`] / [`DataError::CursorStale`] for bad cursors.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
     pub fn refs_search(
@@ -436,7 +440,7 @@ impl ReviewData {
     ///
     /// # Errors
     ///
-    /// * [`DataError::InvalidRequest`] for invalid revisions or cursors.
+    /// * [`DataError::InvalidRequest`] for an invalid repository path, revisions, or cursors.
     /// * [`DataError::NotFound`] when the start revision does not exist.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
     pub fn commits_page(
@@ -451,6 +455,7 @@ impl ReviewData {
     ///
     /// # Errors
     ///
+    /// * [`DataError::InvalidRequest`] for an invalid repository path.
     /// * [`DataError::InvalidRequest`] / [`DataError::CursorStale`] for bad cursors.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
     pub fn files_search(
@@ -467,6 +472,7 @@ impl ReviewData {
     ///
     /// * [`DataError::PathRejected`] for an unconfined folder.
     /// * [`DataError::NotFound`] for a folder without files.
+    /// * [`DataError::InvalidRequest`] for an invalid repository path.
     /// * [`DataError::InvalidRequest`] / [`DataError::CursorStale`] for bad cursors.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
     pub fn paths_list(
@@ -481,6 +487,7 @@ impl ReviewData {
     ///
     /// # Errors
     ///
+    /// * [`DataError::InvalidRequest`] for an invalid repository path.
     /// * [`DataError::PathRejected`] / [`DataError::InvalidRequest`] for a bad glob.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
     pub fn paths_search(
@@ -496,8 +503,8 @@ impl ReviewData {
     /// # Errors
     ///
     /// * [`DataError::PathRejected`] for unconfined paths or globs.
-    /// * [`DataError::InvalidRequest`] for too many selectors, a bad glob, or an excluded glob
-    ///   or range.
+    /// * [`DataError::InvalidRequest`] for an invalid repository path, too many selectors, a bad
+    ///   glob, or an excluded glob or range.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
     pub fn paths_resolve(
         &self,
@@ -512,6 +519,7 @@ impl ReviewData {
     ///
     /// # Errors
     ///
+    /// * [`DataError::InvalidRequest`] when the repository path is invalid.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
     pub fn paths_find(
         &self,
@@ -525,7 +533,7 @@ impl ReviewData {
     ///
     /// # Errors
     ///
-    /// * [`DataError::InvalidRequest`] for too many paths.
+    /// * [`DataError::InvalidRequest`] for an invalid repository path or too many paths.
     /// * [`DataError::PathRejected`] for unconfined paths.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
     pub fn worktree_marks(

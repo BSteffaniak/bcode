@@ -117,7 +117,8 @@ impl Discovery {
     /// The chain through `seed` as the links describe it, bottom first: down through each
     /// branch's parent until a branch without one (the trunk), then up while exactly one branch
     /// is stacked on the current one. Contributors that disagree about a branch's parent end the
-    /// chain there. Empty when no link names `seed`; at most [`MAX_HINTS`] layers.
+    /// chain there. Empty when the links give `seed` no single parent; at most [`MAX_HINTS`]
+    /// layers.
     #[must_use]
     pub fn provisional_chain(&self, seed: &str) -> Vec<ProvisionalLayer> {
         let mut parents: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -327,9 +328,10 @@ fn refs_digest(repo_path: &Path, namespaces: &[String]) -> Option<String> {
 
 /// Resolve the stack containing pull request `number` through `route` with discovery.
 ///
-/// A stack `registry` remembers with `number` as a layer is returned, confirmed with the provider
-/// first when it is not fresh (see [`remembered_stack`]). Otherwise the contributors are asked about its head
-/// branch (`head_branch`, else looked up by number when any contributor is registered); their
+/// When `repository` is given, a stack `registry` remembers with `number` as a layer is returned,
+/// confirmed with the provider first when it is not fresh (see [`remembered_stack`]). Otherwise
+/// the contributors are asked about its head branch (`head_branch`, else the one the provider
+/// last reported, else looked up by number when any contributor is registered); their
 /// hints go with the resolution and their warnings onto the stack, which is remembered. Without
 /// contributors this is [`resolve_stack`].
 ///

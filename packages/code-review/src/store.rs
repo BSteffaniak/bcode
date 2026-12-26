@@ -140,15 +140,18 @@ pub struct CodeReviewConfig {
 ///
 /// Every method returns a [`StoreError`]:
 ///
-/// * [`StoreError::InvalidRequest`] when the repository path is relative, not a directory, or
-///   not inside a git worktree, or when a request names records that cannot be combined.
+/// * [`StoreError::InvalidRequest`] when the repository path is relative or not a directory, or
+///   when a request names records that cannot be combined.
 /// * [`StoreError::Connection`], [`StoreError::Database`], [`StoreError::Migration`],
 ///   [`StoreError::Json`], or [`StoreError::MissingColumn`] when the state database cannot be
 ///   opened, migrated, queried, or decoded.
 /// * [`StoreError::Busy`] when other callers kept the state database for
 ///   longer than a call waits for its turn.
 /// * [`StoreError::Io`] when the state directory or its lock file cannot be created.
+/// * [`StoreError::Git`] when the repository path is not inside a git worktree.
 /// * [`StoreError::Git`] or [`StoreError::Parse`] for operations that read the repository.
+/// * [`StoreError::WorkspaceDeleted`] when a change to a saved review finds it deleted.
+/// * [`StoreError::Conflict`] when a workspace write keeps losing to other writers.
 /// * [`StoreError::UnsupportedPublisher`] for an unknown publisher id.
 /// * [`StoreError::RevisionConflict`] when a guided-review write names a revision its record no
 ///   longer has.
@@ -261,7 +264,8 @@ store_operations! {
     /// One workspace by id.
     get_workspace(GetReviewWorkspaceRequest) -> GetReviewWorkspaceResponse
         => get_review_workspace_for_request;
-    /// Replace a stored workspace.
+    /// Store a workspace: with a `base`, merge what it changed from `base` into the stored one;
+    /// without, replace or create it.
     update_workspace(UpdateReviewWorkspaceRequest) -> UpdateReviewWorkspaceResponse
         => update_review_workspace_for_request;
     /// Archive a workspace.
@@ -462,9 +466,13 @@ pub fn create_review(request: &CreateReviewRequest) -> Result<ReviewSummary, Sto
 ///
 /// # Errors
 ///
-/// * [`StoreError::InvalidRequest`] for an invalid repository path, an unconfined path, or a
-///   file above the size bound.
+/// * [`StoreError::InvalidRequest`] for an invalid repository path, an unconfined path, or
+///   content that is not UTF-8.
+/// * [`StoreError::Git`] when the path is not inside a git worktree.
 /// * [`StoreError::Io`] when the file cannot be read.
+///
+/// A binary file, or one above the size bound, is not an error: the response has no content and
+/// says why it is unavailable.
 pub fn repository_file(
     request: &RepositoryFileRequest,
 ) -> Result<RepositoryFileResponse, StoreError> {
@@ -501,6 +509,8 @@ pub fn preview_bundle(
 /// # Errors
 ///
 /// * [`StoreError::UnsupportedPublisher`] for an unknown publisher id.
+/// * [`StoreError::InvalidRequest`] when the export's output path leaves the repository, is a
+///   symbolic link, or is not a file.
 /// * [`StoreError::Io`] or [`StoreError::Json`] when the export cannot be written.
 pub fn submit_bundle(
     request: &bcode_code_review_models::PublishBundleRequest,

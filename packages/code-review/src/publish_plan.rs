@@ -7,8 +7,9 @@
 //!   layer source publishes its threads to its own pull request; a whole-stack source maps each
 //!   line comment through `stack-attribution` to the layer that introduced (or removed)
 //!   its line and publishes it to that layer's pull request at the line's number in the layer's
-//!   own diff. A comment no single layer accounts for (a context line, or a range across
-//!   layers) falls back to the top pull request's review summary, as do review-level comments.
+//!   own diff. A range that does not map onto one layer as a whole is narrowed to its last line.
+//!   A comment whose line no layer accounts for (such as a context line) falls back to the top
+//!   pull request's review summary, as do review-level comments.
 //! * Every other thread, and every thread for other publishers, goes into one bundle for the
 //!   publisher's default target.
 //!
@@ -376,9 +377,10 @@ fn review_level_target(
 
 /// Map a whole-stack line anchor onto the layer that introduced (or removed) its lines.
 ///
-/// Returns the layer's number and the anchor in that layer's own diff; `None` when no single
-/// layer accounts for the anchored lines (or the service did not report the layer's line
-/// numbers).
+/// Returns the layer's number and the anchor in that layer's own diff. When the whole range does
+/// not map onto one layer, the anchor is narrowed to its last line. `None` when the anchor is not
+/// on lines, or no layer accounts for that last line (or the service did not report the layer's
+/// line numbers).
 #[must_use]
 pub fn map_to_layer(
     anchor: &DraftAnchor,
