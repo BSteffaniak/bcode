@@ -7,8 +7,10 @@
 //! An application offers it to `bcode_session_bridge_runtime` with [`embedded`] (as
 //! `RuntimeOptions::embedded`). The first attach registers the application as its process's
 //! embedded daemon host ([`EmbeddedDaemonHost`]). From then on, whenever a Bcode client in
-//! this build needs its daemon and none answers, the daemon starts here instead of as a
+//! this process needs its daemon and none answers, the daemon starts here instead of as a
 //! process, on the host's runtime, whose threads are named [`DAEMON_THREAD_PREFIX`].
+//! The daemon keeps the first attach's `RuntimeOptions::app` and `private_env`; later values
+//! do not change them.
 //!
 //! The application talks to it exactly as to an installed Bcode: through the session bridge,
 //! served in-process over an in-memory pipe.
@@ -45,7 +47,8 @@ pub fn running() -> bool {
 
 /// Stop the embedded Bcode, if this process hosts one, waiting up to `wait` for it to release
 /// its sessions and plugins. This is final: the embedded Bcode cannot be started again in this
-/// process.
+/// process. A later attach still succeeds, but requests that need the daemon fail unless one
+/// outside this process answers.
 ///
 /// # Panics
 ///
