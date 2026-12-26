@@ -12,7 +12,7 @@ fn default_delivery_flattens_all_newlines_without_command_keys() {
     );
     assert!(matches!(
         prepare("a\nb", true, true),
-        Err(Error::Unsupported(_))
+        Err(Error::Invalid(_))
     ));
 }
 
@@ -143,6 +143,13 @@ fn partial_write_is_not_replayed_or_leaked_in_the_error() {
     assert_eq!(output.flushes, 0);
     assert!(!error.to_string().contains("sensitive backend diagnostic"));
     assert!(!error.to_string().contains("secret transcript"));
+}
+
+#[test]
+fn a_failure_before_the_first_event_says_that_nothing_was_delivered() {
+    let failed = Error::Backend("roundtrip timed out; delivery may be partial".into());
+    assert!(matches!(before_output(failed), Error::Unsupported(_)));
+    assert!(matches!(before_output(Error::Cancelled), Error::Cancelled));
 }
 
 struct Keys {

@@ -106,14 +106,16 @@ impl TextProcessor for FakeProcessor {
     }
 }
 
-struct FakeSink(Arc<Counts>, bool);
+struct FakeSink(Arc<Counts>, SinkBehavior);
 impl TextSink for FakeSink {
     fn deliver(&mut self, _: &str, _: &Cancellation) -> Result<()> {
         self.0.delivery.fetch_add(1, Ordering::SeqCst);
-        if self.1 {
-            Err(failure_error("SECRET TRANSCRIPT AND CREDENTIAL"))
-        } else {
-            Ok(())
+        match self.1 {
+            SinkBehavior::Success => Ok(()),
+            SinkBehavior::Failure => Err(failure_error("SECRET TRANSCRIPT AND CREDENTIAL")),
+            SinkBehavior::Refusal => Err(Error::Unsupported("Caps Lock is on".into())),
+            SinkBehavior::Impossible => Err(Error::Invalid("a line break".into())),
+            SinkBehavior::Partial => Err(Error::Partial("a key is held".into())),
         }
     }
 }
@@ -130,6 +132,9 @@ enum SinkBehavior {
     #[default]
     Success,
     Failure,
+    Refusal,
+    Impossible,
+    Partial,
 }
 
 fn fixture(
@@ -169,10 +174,7 @@ fn fixture_with_limit(
         }),
         Box::new(FakeGate(speech)),
         Box::new(FakeProcessor),
-        Box::new(FakeSink(
-            Arc::clone(&counts),
-            matches!(sink, SinkBehavior::Failure),
-        )),
+        Box::new(FakeSink(Arc::clone(&counts), sink)),
     );
     Fixture {
         handle: runtime.into_handle().expect("spawn fake worker"),
@@ -314,6 +316,55 @@ fn failed_delivery_is_attempted_once_and_errors_are_redacted() {
     assert_eq!(f.counts.delivery.load(Ordering::SeqCst), 1);
     f.handle.action(Action::Stop).expect("idempotent stop");
     assert_eq!(f.counts.delivery.load(Ordering::SeqCst), 1);
+    assert!(f.handle.take_final_text().is_none());
+}
+
+fn dictate_into(mode: DeliveryMode, sink: SinkBehavior) -> (Fixture, String) {
+    let f = fixture(mode, true, false, sink, false);
+    start_and_stop(&f.handle);
+    settled(&f.handle);
+    let Status::Failed { message } = f.handle.status() else {
+        panic!("expected failed status")
+    };
+    assert!(!message.contains("private"), "{message}");
+    assert_eq!(f.counts.delivery.load(Ordering::SeqCst), 1);
+    (f, message)
+}
+
+#[test]
+fn a_refused_text_is_kept_for_the_host_and_its_reason_told() {
+    let (f, message) = dictate_into(DeliveryMode::Typing, SinkBehavior::Refusal);
+    assert!(message.starts_with("nothing was typed"), "{message}");
+    assert!(message.ends_with(": Caps Lock is on"), "{message}");
+    let text = f.handle.take_final_text().expect("the text is not lost");
+    assert_eq!(text.text, "private final words!");
+    assert!(f.handle.take_final_text().is_none());
+
+    let (_, message) = dictate_into(DeliveryMode::Stdout, SinkBehavior::Refusal);
+    assert!(message.starts_with("nothing was delivered"), "{message}");
+}
+
+#[test]
+fn a_kept_text_is_discarded_by_the_next_start_and_by_a_cancel() {
+    for action in [Action::Start, Action::Cancel] {
+        let (f, _) = dictate_into(DeliveryMode::Typing, SinkBehavior::Refusal);
+        f.handle.action(action).expect("accepted");
+        assert!(f.handle.take_final_text().is_none(), "{action:?}");
+    }
+}
+
+#[test]
+fn a_text_that_can_never_be_delivered_is_not_kept() {
+    let (f, message) = dictate_into(DeliveryMode::Typing, SinkBehavior::Impossible);
+    assert_eq!(message, "nothing was typed: a line break");
+    assert!(f.handle.take_final_text().is_none());
+}
+
+#[test]
+fn a_partly_delivered_text_is_not_kept() {
+    let (f, message) = dictate_into(DeliveryMode::Typing, SinkBehavior::Partial);
+    assert!(message.starts_with("only a part"), "{message}");
+    assert!(message.ends_with(": a key is held"), "{message}");
     assert!(f.handle.take_final_text().is_none());
 }
 

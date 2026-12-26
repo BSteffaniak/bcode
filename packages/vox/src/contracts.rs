@@ -22,6 +22,9 @@ pub enum Error {
     /// Required capability not available.
     #[error("unsupported: {0}")]
     Unsupported(String),
+    /// Delivery stopped after a part of the text, for this reason.
+    #[error("delivered only in part: {0}")]
+    Partial(String),
     /// Another operation owns the resource.
     #[error("Vox is busy")]
     Busy,
@@ -158,8 +161,12 @@ pub trait TextSink: Send {
     /// Deliver literal text using this sink's policy.
     ///
     /// # Errors
-    /// Returns unsafe input, cancellation, unsupported backend, or transport errors.
-    /// Failure may follow partial delivery; callers must not retry automatically.
+    /// Returns [`Error::Invalid`] if this sink can never deliver the text and
+    /// [`Error::Unsupported`] if it cannot now, both only if nothing was delivered, and
+    /// [`Error::Partial`] if delivery was refused after a part. The user sees the messages of
+    /// these three, so they must never contain any of the text. Also returns cancellation and
+    /// transport errors; any of them may follow partial delivery.
+    /// Callers must not retry automatically.
     fn deliver(&mut self, text: &str, cancel: &Cancellation) -> Result<()>;
 }
 /// Generic control action.

@@ -20,7 +20,7 @@ use x11rb::reexports::x11rb_protocol::{parse_display, xauth};
 use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
 use x11rb::utils::RawFdContainer;
 
-use super::{KeyEvents, key_chord, prepare};
+use super::{KeyEvents, before_output, key_chord, prepare};
 use crate::contracts::{Cancellation, Error, Result, TextSink};
 
 pub(super) struct X11Sink {
@@ -50,36 +50,20 @@ impl X11Sink {
         if output.is_empty() {
             return Ok(());
         }
-        let connection = connect(cancel)?;
-        cancel.check()?;
-        connection
-            .xtest_get_version(2, 2)
-            .map_err(|_| failure())?
-            .reply()
-            .map_err(|_| Error::Unsupported("X11 server does not provide XTEST".into()))?;
-        let xkb = connection
-            .xkb_use_extension(1, 0)
-            .map_err(|_| failure())?
-            .reply()
-            .map_err(|_| failure())?;
-        if !xkb.supported {
-            return Err(Error::Unsupported(
-                "X11 text safety requires XKB state discovery".into(),
-            ));
-        }
-        cancel.check()?;
-        let chords = keyboard_chords(&connection)?;
+        let (connection, keyboard) = open(cancel).map_err(before_output)?;
         // Whole-text preflight prevents unsupported characters late in the text
         // from producing a known partial delivery.
         let text: Vec<&[u32]> = output
             .chars()
             .map(|character| {
-                chords
+                keyboard
+                    .chords
                     .get(&keysym(character))
                     .map(Vec::as_slice)
                     .ok_or_else(|| {
                         Error::Unsupported(
-                            "text needs more than plain and Shift keys of the X11 keymap".into(),
+                            "no key of the X11 keymap has one of the characters, even with Shift; change the keymap"
+                                .into(),
                         )
                     })
             })
@@ -89,41 +73,49 @@ impl X11Sink {
             held: 0,
             unchecked: Vec::new(),
         };
-        for chord in text {
+        for (typed, chord) in text.into_iter().enumerate() {
             cancel.check()?;
-            // Fail rather than turn literal text into a user's held-key chord.
-            // A physical key may still change between this query and injection;
-            // X11 cannot provide an atomic text-only injection guarantee.
-            let held = session
-                .connection
-                .query_keymap()
-                .map_err(|_| failure())?
-                .reply()
-                .map_err(|_| failure())?;
-            if held.keys.iter().any(|value| *value != 0) {
-                return Err(Error::Unsupported(
-                    "physical X11 keys are held; text delivery stopped without retry".into(),
-                ));
-            }
-            // Reject all latched/locked modifiers and non-default groups rather
-            // than guessing what symbol the server will resolve.
-            let state = session
-                .connection
-                .xkb_get_state(ID::USE_CORE_KBD.into())
-                .map_err(|_| failure())?
-                .reply()
-                .map_err(|_| failure())?;
-            if u16::from(state.mods) != 0
-                || u16::from(state.latched_mods) != 0
-                || u16::from(state.locked_mods) != 0
-                || u8::from(state.group) != 0
-            {
-                return Err(Error::Unsupported("X11 modifiers or alternate keyboard groups are active; text delivery stopped without retry".into()));
-            }
+            session
+                .check_idle()
+                .map_err(|error| after_typing(error, typed))?;
             key_chord(&mut session, chord, cancel)?;
         }
         cancel.check()
     }
+}
+
+/// Restate an error from before the next character: nothing was typed only if that is the first.
+/// The runtime keeps the text for `Unsupported`, so a text typed in part must not end so.
+fn after_typing(error: Error, typed: usize) -> Error {
+    match error {
+        error if typed == 0 => before_output(error),
+        Error::Unsupported(reason) => Error::Partial(reason),
+        error => error,
+    }
+}
+
+/// Connect and read the keymap, without any effect on the desktop.
+fn open(cancel: &Cancellation) -> Result<(RustConnection<BoundedStream>, Keyboard)> {
+    let connection = connect(cancel)?;
+    cancel.check()?;
+    connection
+        .xtest_get_version(2, 2)
+        .map_err(|_| failure())?
+        .reply()
+        .map_err(|_| Error::Unsupported("X11 server does not provide XTEST".into()))?;
+    let xkb = connection
+        .xkb_use_extension(1, 0)
+        .map_err(|_| failure())?
+        .reply()
+        .map_err(|_| failure())?;
+    if !xkb.supported {
+        return Err(Error::Unsupported(
+            "X11 text safety requires XKB state discovery".into(),
+        ));
+    }
+    cancel.check()?;
+    let keyboard = read_keyboard(&connection)?;
+    Ok((connection, keyboard))
 }
 
 fn failure() -> Error {
@@ -141,10 +133,8 @@ const fn keysym(character: char) -> u32 {
     }
 }
 
-/// Ask the server which keys produce which symbols, see [`chords`].
-fn keyboard_chords(
-    connection: &RustConnection<BoundedStream>,
-) -> Result<BTreeMap<Keysym, Vec<u32>>> {
+/// Ask the server which keys produce which symbols.
+fn read_keyboard(connection: &RustConnection<BoundedStream>) -> Result<Keyboard> {
     let none = MapPart::from(0_u16);
     let keymap = connection
         .xkb_get_map(
@@ -175,66 +165,77 @@ fn keyboard_chords(
         .map_err(|_| failure())?
         .reply()
         .map_err(|_| failure())?;
-    // The first of the eight equally long rows lists the keys that act as Shift.
-    let shifts = &modifiers.keycodes[..modifiers.keycodes.len() / 8];
-    chords(
+    Keyboard::new(
         keymap.first_key_sym,
         &keymap.map.types_rtrn.ok_or_else(failure)?,
         &keymap.map.syms_rtrn.ok_or_else(failure)?,
-        shifts,
+        &modifiers.keycodes,
     )
 }
 
-/// The keys to press together for each symbol that the first group has without a modifier or
-/// with Shift. `keys` begins at keycode `first`; a symbol without Shift is preferred.
-fn chords(
-    first: Keycode,
-    types: &[KeyType],
-    keys: &[KeySymMap],
-    shifts: &[Keycode],
-) -> Result<BTreeMap<Keysym, Vec<u32>>> {
-    const SHIFT_KEYS: [Keysym; 2] = [0xffe1, 0xffe2];
-    let mut plain = BTreeMap::new();
-    let mut shifted = Vec::new();
-    let mut shift = None;
-    for (offset, key) in keys.iter().enumerate() {
-        let code = u8::try_from(offset)
-            .ok()
-            .and_then(|offset| first.checked_add(offset))
-            .ok_or_else(failure)?;
-        let groups = key.group_info & 0x0f;
-        if groups == 0 {
-            continue;
-        }
-        let kind = types
-            .get(usize::from(key.kt_index[0]))
-            .ok_or_else(failure)?;
-        let symbols = key.syms.get(..usize::from(key.width)).ok_or_else(failure)?;
-        // Modifiers select a level of the key's type, and the first one unless it says otherwise.
-        let level = kind
-            .map
-            .iter()
-            .find(|entry| entry.active && entry.mods_mask == ModMask::SHIFT)
-            .map_or(0, |entry| usize::from(entry.level));
-        if let Some(&symbol) = symbols.first().filter(|symbol| **symbol != 0) {
-            plain.entry(symbol).or_insert_with(|| vec![u32::from(code)]);
-            if shift.is_none() && SHIFT_KEYS.contains(&symbol) && shifts.contains(&code) {
-                shift = Some(code);
+/// What typing has to know of the keymap.
+#[derive(Debug)]
+struct Keyboard {
+    /// The keys to press together for each symbol that the first group has without a modifier
+    /// or with Shift.
+    chords: BTreeMap<Keysym, Vec<u32>>,
+}
+
+impl Keyboard {
+    /// `keys` begins at keycode `first`. `modifiers` has eight equally long rows with the keys
+    /// of each modifier, 0 for none. A symbol without Shift is preferred.
+    fn new(
+        first: Keycode,
+        types: &[KeyType],
+        keys: &[KeySymMap],
+        modifiers: &[Keycode],
+    ) -> Result<Self> {
+        const SHIFT_KEYS: [Keysym; 2] = [0xffe1, 0xffe2];
+        let shifts = &modifiers[..modifiers.len() / 8];
+        let mut chords = BTreeMap::new();
+        let mut shifted = Vec::new();
+        let mut shift = None;
+        for (offset, key) in keys.iter().enumerate() {
+            let code = u8::try_from(offset)
+                .ok()
+                .and_then(|offset| first.checked_add(offset))
+                .ok_or_else(failure)?;
+            let groups = key.group_info & 0x0f;
+            if groups == 0 {
+                continue;
+            }
+            let kind = types
+                .get(usize::from(key.kt_index[0]))
+                .ok_or_else(failure)?;
+            let symbols = key.syms.get(..usize::from(key.width)).ok_or_else(failure)?;
+            // Modifiers select a level of the key's type, and the first one unless it says
+            // otherwise.
+            let level = kind
+                .map
+                .iter()
+                .find(|entry| entry.active && entry.mods_mask == ModMask::SHIFT)
+                .map_or(0, |entry| usize::from(entry.level));
+            if let Some(&symbol) = symbols.first().filter(|symbol| **symbol != 0) {
+                chords
+                    .entry(symbol)
+                    .or_insert_with(|| vec![u32::from(code)]);
+                if shift.is_none() && SHIFT_KEYS.contains(&symbol) && shifts.contains(&code) {
+                    shift = Some(code);
+                }
+            }
+            if let Some(&symbol) = symbols.get(level).filter(|symbol| **symbol != 0) {
+                shifted.push((symbol, code));
             }
         }
-        if let Some(&symbol) = symbols.get(level).filter(|symbol| **symbol != 0) {
-            shifted.push((symbol, code));
+        if let Some(shift) = shift {
+            for (symbol, code) in shifted {
+                chords
+                    .entry(symbol)
+                    .or_insert_with(|| vec![u32::from(shift), u32::from(code)]);
+            }
         }
+        Ok(Self { chords })
     }
-    let mut chords = plain;
-    if let Some(shift) = shift {
-        for (symbol, code) in shifted {
-            chords
-                .entry(symbol)
-                .or_insert_with(|| vec![u32::from(shift), u32::from(code)]);
-        }
-    }
-    Ok(chords)
 }
 
 struct Session {
@@ -273,6 +274,39 @@ impl KeyEvents for Session {
     }
 }
 impl Session {
+    /// Refuse to type while the user or a lock would change what the keys produce.
+    fn check_idle(&self) -> Result<()> {
+        // Fail rather than turn literal text into a user's held-key chord.
+        // A physical key may still change between this query and injection;
+        // X11 cannot provide an atomic text-only injection guarantee.
+        let held = self
+            .connection
+            .query_keymap()
+            .map_err(|_| failure())?
+            .reply()
+            .map_err(|_| failure())?;
+        if held.keys.iter().any(|value| *value != 0) {
+            return Err(Error::Unsupported("a key is held down".into()));
+        }
+        let state = self
+            .connection
+            .xkb_get_state(ID::USE_CORE_KBD.into())
+            .map_err(|_| failure())?
+            .reply()
+            .map_err(|_| failure())?;
+        if u16::from(state.mods) != 0
+            || u16::from(state.latched_mods) != 0
+            || u16::from(state.locked_mods) != 0
+            || u8::from(state.group) != 0
+        {
+            return Err(Error::Unsupported(
+                "Caps Lock, Num Lock, another modifier or an alternate keyboard layout is active"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn send(&mut self, event: u8, key: u32) -> Result<()> {
         let code = u8::try_from(key).map_err(|_| failure())?;
         let cookie = self
@@ -426,6 +460,16 @@ mod tests {
     }
 
     const SHIFT_L: Keysym = 0xffe1;
+    const SHIFT: usize = 0;
+
+    /// A modifier map with two places for each modifier.
+    fn modifiers(rows: &[(usize, &[Keycode])]) -> Vec<Keycode> {
+        let mut map = vec![0; 16];
+        for (row, codes) in rows {
+            map[row * 2..][..codes.len()].copy_from_slice(codes);
+        }
+        map
+    }
 
     #[test]
     fn shift_is_pressed_only_for_symbols_that_need_it() {
@@ -437,7 +481,9 @@ mod tests {
             key(0, 1, 2, &[0x2f, 0x3f]),
             key(0, 1, 1, &[0x3f]),
         ];
-        let chords = chords(8, &types, &keys, &[8]).expect("valid keymap");
+        let chords = Keyboard::new(8, &types, &keys, &modifiers(&[(SHIFT, &[8])]))
+            .expect("valid keymap")
+            .chords;
         assert_eq!(chords[&keysym('a')], [9]);
         assert_eq!(chords[&keysym('A')], [8, 9]);
         assert_eq!(chords[&keysym('/')], [11]);
@@ -454,7 +500,9 @@ mod tests {
             key(0, 1, 2, &[0x71, 0x40]),
             key(1, 1, 2, &[0x61, 0x41]),
         ];
-        let chords = chords(8, &types, &keys, &[8]).expect("valid keymap");
+        let chords = Keyboard::new(8, &types, &keys, &modifiers(&[(SHIFT, &[8])]))
+            .expect("valid keymap")
+            .chords;
         assert_eq!(chords[&keysym('q')], [9]);
         assert!(!chords.contains_key(&keysym('@')));
         assert!(!chords.contains_key(&keysym('A')));
@@ -464,7 +512,9 @@ mod tests {
     fn without_a_shift_key_only_plain_symbols_are_available() {
         let types = [kind(ModMask::SHIFT, true)];
         let keys = [key(0, 1, 1, &[SHIFT_L]), key(0, 1, 2, &[0x61, 0x41])];
-        let chords = chords(8, &types, &keys, &[]).expect("valid keymap");
+        let chords = Keyboard::new(8, &types, &keys, &[])
+            .expect("valid keymap")
+            .chords;
         assert_eq!(chords[&keysym('a')], [9]);
         assert!(!chords.contains_key(&keysym('A')));
     }
@@ -472,10 +522,24 @@ mod tests {
     #[test]
     fn malformed_and_overflowing_maps_fail_closed() {
         let types = [kind(ModMask::SHIFT, true)];
-        assert!(chords(8, &[], &[key(0, 1, 1, &[1])], &[]).is_err());
-        assert!(chords(8, &types, &[key(0, 1, 2, &[1])], &[]).is_err());
+        assert!(Keyboard::new(8, &[], &[key(0, 1, 1, &[1])], &[]).is_err());
+        assert!(Keyboard::new(8, &types, &[key(0, 1, 2, &[1])], &[]).is_err());
         let keys = [key(0, 1, 1, &[1]), key(0, 1, 1, &[2])];
-        assert!(chords(255, &types, &keys, &[]).is_err());
+        assert!(Keyboard::new(255, &types, &keys, &[]).is_err());
+    }
+
+    #[test]
+    fn a_refusal_is_partial_once_a_character_was_typed() {
+        let held = || Error::Unsupported("a key is held down".into());
+        assert!(matches!(after_typing(held(), 0), Error::Unsupported(_)));
+        assert!(matches!(after_typing(failure(), 0), Error::Unsupported(_)));
+        for typed in [1, 2] {
+            let Error::Partial(reason) = after_typing(held(), typed) else {
+                panic!("{typed} characters were typed")
+            };
+            assert_eq!(reason, "a key is held down");
+            assert!(matches!(after_typing(failure(), typed), Error::Backend(_)));
+        }
     }
 
     #[test]

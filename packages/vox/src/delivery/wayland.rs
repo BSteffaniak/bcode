@@ -14,7 +14,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::{self, ZwpVirtualKeyboardV1},
 };
 
-use super::{KeyEvents, key_chord, prepare};
+use super::{KeyEvents, before_output, key_chord, prepare};
 use crate::contracts::{Cancellation, Error, Result, TextSink};
 
 #[cfg(feature = "clipboard")]
@@ -44,7 +44,7 @@ impl TextSink for WaylandSink {
         if output.is_empty() {
             return Ok(());
         }
-        let mut session = Session::connect(cancel)?;
+        let mut session = Session::connect(cancel).map_err(before_output)?;
         let scalars: Vec<char> = output.chars().collect();
         for chunk in scalars.chunks(CHUNK_SCALARS) {
             cancel.check()?;

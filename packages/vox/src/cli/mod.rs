@@ -179,6 +179,7 @@ pub fn diagnostic(error: &Error) -> Cow<'static, str> {
         Error::Unsupported(_) => {
             "required capability is not supported by this build or platform; run vox doctor"
         }
+        Error::Partial(_) => "text delivery stopped after a part (no automatic retry)",
         Error::Busy => "another Vox operation is active",
         Error::Cancelled => "operation cancelled",
         Error::Io(_) => "local IO failed; check files, permissions and the running Vox service",

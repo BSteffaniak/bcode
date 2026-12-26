@@ -3,7 +3,7 @@
 //! Service integration: `spawn(config)` returns a cloneable, `Send + Sync` `Handle`.
 //! `Handle::action` accepts control without waiting for capture or inference;
 //! `Handle::status` reads a redacted snapshot. `Handle::take_final_text` consumes
-//! the one retained host result. There is deliberately no transcript history.
+//! the one retained text. There is deliberately no transcript history.
 //!
 //! Two workers share the work. The capture worker alone creates, finishes, and drops
 //! capture handles (which need not be `Send`). The engine worker loads the adapters and
@@ -435,11 +435,32 @@ impl Engine {
             return Ok(Some(text));
         }
         // Exactly one attempt; error may mean partial delivery. Never retry.
-        self.sink.deliver(&text, cancel).map_err(|_| {
-            failure_error("text delivery failed; output may be partial; not retried")
-        })?;
+        self.sink
+            .deliver(&text, cancel)
+            .map_err(|error| match error {
+                // The contract of `TextSink`: a message without any of the text.
+                Error::Unsupported(reason) => {
+                    shared.keep_text(*operation, text);
+                    self.refused(&reason)
+                }
+                // This text can never be delivered, so there is no use in keeping it.
+                Error::Invalid(reason) => self.refused(&reason),
+                Error::Partial(reason) => Error::Backend(format!(
+                    "only a part of the text was delivered; not retried: {reason}"
+                )),
+                _ => failure_error("text delivery failed; output may be partial; not retried"),
+            })?;
         cancel.check()?;
         Ok(None)
+    }
+
+    fn refused(&self, reason: &str) -> Error {
+        let outcome = if self.config.delivery == DeliveryMode::Typing {
+            "nothing was typed"
+        } else {
+            "nothing was delivered"
+        };
+        Error::Backend(format!("{outcome}: {reason}"))
     }
 }
 
@@ -473,7 +494,7 @@ fn failure_error(message: &str) -> Error {
     Error::Backend(message.into())
 }
 
-/// A final host-only result. Intentionally does not implement `Debug` or `Display`.
+/// A final text for the host. Intentionally does not implement `Debug` or `Display`.
 pub struct FinalText {
     /// Operation that produced this final result.
     pub operation: u64,
@@ -565,9 +586,11 @@ impl Handle {
         self.controller.shared.lock().status.clone()
     }
 
-    /// Consume the sole final host result. Other delivery modes never populate it.
+    /// Consume the sole retained text: the result of host delivery, or in other delivery modes
+    /// a text that the sink refused to deliver now, though it might later. The status is then `Failed` with
+    /// the reason. Never log it or insert it unasked: the user may have dictated again.
     ///
-    /// `None` means no result is retained; silent or blank recordings produce none.
+    /// `None` means no text is retained; silent or blank recordings produce none.
     #[expect(
         clippy::must_use_candidate,
         reason = "Option is already must-use; this method consumes retained output rather than observing it"
@@ -849,6 +872,14 @@ impl Shared {
         Ok(())
     }
 
+    /// Keep a text that the sink refused, for whoever embeds the runtime. In memory only.
+    fn keep_text(&self, operation: u64, text: String) {
+        let mut state = self.lock();
+        if state.is_active(operation) {
+            state.final_text = Some(FinalText { operation, text });
+        }
+    }
+
     /// Publish the outcome, unless the operation was cancelled: never stale text or errors.
     fn complete(&self, operation: u64, outcome: Result<Option<String>>) {
         let mut state = self.lock();
@@ -862,8 +893,8 @@ impl Shared {
                 state.status = Status::Idle;
                 None
             }
-            // Only runtime-authored messages reach this point: every
-            // adapter error is replaced at the call boundary above.
+            // Only messages by the runtime reach this point: every adapter error is replaced
+            // at the call boundary above, where some keep the reason of a refused delivery.
             Err(Error::Backend(message)) => Some(message),
             Err(_) => Some(
                 "dictation failed; check configured audio, model, and delivery capabilities".into(),

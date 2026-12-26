@@ -120,6 +120,20 @@ fn typing_sink(backend: Backend, multiline: bool) -> Result<Box<dyn TextSink>> {
     }
 }
 
+/// Restate an error from before the first event or byte: nothing was delivered.
+#[cfg(any(
+    test,
+    all(target_os = "linux", any(feature = "wayland", feature = "x11"))
+))]
+fn before_output(error: Error) -> Error {
+    match error {
+        Error::Backend(_) => {
+            Error::Unsupported("the connection to the desktop failed before typing".into())
+        }
+        other => other,
+    }
+}
+
 // Validate the entire input before any external effect, including stdout. Do not
 // interpolate input or backend errors into diagnostics.
 fn prepare(text: &str, multiline: bool, typing: bool) -> Result<String> {
@@ -136,7 +150,7 @@ fn prepare(text: &str, multiline: bool, typing: bool) -> Result<String> {
                 chars.next();
             }
             if multiline && typing {
-                return Err(Error::Unsupported(
+                return Err(Error::Invalid(
                     "multiline typing cannot safely inject Enter; select stdout or clipboard"
                         .into(),
                 ));

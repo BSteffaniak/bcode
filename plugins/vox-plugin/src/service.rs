@@ -73,7 +73,7 @@ const fn runtime_failure(error: &Error) -> Failure {
         ),
         Error::Invalid(_) => ("invalid_input", "Vox refused invalid input"),
         Error::Unsupported(_) => ("unsupported", "Vox local capability is unavailable"),
-        Error::Io(_) | Error::Backend(_) => (
+        Error::Partial(_) | Error::Io(_) | Error::Backend(_) => (
             "local_runtime_failed",
             "Vox local runtime failed; delivery may be partial, do not retry automatically",
         ),

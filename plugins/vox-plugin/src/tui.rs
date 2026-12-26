@@ -94,7 +94,7 @@ fn safe_error(error: &Error) -> String {
         Error::Invalid(_) => "Vox refused invalid input",
         Error::Connection(_) => "Vox service or runtime directory is unsafe",
         Error::Unsupported(_) => "Vox local capability is unavailable",
-        Error::Io(_) | Error::Backend(_) => {
+        Error::Partial(_) | Error::Io(_) | Error::Backend(_) => {
             "Vox local operation failed; do not retry automatically"
         }
     }

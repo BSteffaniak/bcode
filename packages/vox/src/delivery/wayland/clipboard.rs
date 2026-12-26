@@ -17,7 +17,7 @@ use wayland_protocols::ext::data_control::v1::client::{
 
 use super::{Session, State, failure};
 use crate::contracts::{Cancellation, Error, Result, TextSink};
-use crate::delivery::{key_chord, prepare};
+use crate::delivery::{before_output, key_chord, prepare};
 
 const MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 const PASTE_KEYMAP: &str = concat!(
@@ -129,7 +129,7 @@ impl Drop for Owner {
 
 fn establish(output: String, cancel: &Cancellation) -> Result<Session> {
     use std::os::fd::AsFd;
-    let mut session = Session::connect(cancel)?;
+    let mut session = Session::connect(cancel).map_err(before_output)?;
     let manager = session.state.clipboard.manager.as_ref().ok_or_else(|| Error::Unsupported(
         "compositor does not advertise ext-data-control-v1; no clipboard or backend fallback attempted".into()
     ))?;
