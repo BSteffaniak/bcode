@@ -38,7 +38,10 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Resolve a configuration, reporting problems and falling back to defaults for them.
+    /// Resolve a configuration, reporting problems.
+    ///
+    /// Unknown and repeated views are skipped; the default windows apply when none is left. An
+    /// unusable `initial_window` starts at the first view of the first window.
     #[must_use]
     pub fn resolve(config: &LayoutConfig) -> (Self, Vec<String>) {
         let mut diagnostics = Vec::new();
