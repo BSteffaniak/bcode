@@ -353,8 +353,8 @@ pub struct PageRef {
     /// Renderer-neutral fallback text.
     pub fallback_text: String,
     /// Sanitized HTML with its assets inlined, except those in [`Self::libraries`]; absent
-    /// when it exceeded the inline bound; renderers then show [`Self::fallback_text`] and
-    /// offer the browser view.
+    /// when it exceeded the inline bound; renderers then show [`Self::fallback_text`], and
+    /// `page/v1`'s `serve` rejects the page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html: Option<String>,
     /// SHA-256 (hex) of the sanitized source HTML: a stable content identity.
