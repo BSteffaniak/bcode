@@ -13,6 +13,9 @@
 #[macro_use]
 mod fixture_plugin;
 
+#[cfg(all(test, unix))]
+mod atlas_permission_tests;
+
 mod account_lifecycle;
 pub(crate) mod account_routing;
 pub(crate) mod artifact_operations;

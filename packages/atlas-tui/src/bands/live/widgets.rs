@@ -219,10 +219,11 @@ impl Component for Toggle<'_> {
     }
 }
 
-/// Children laid out left to right on one row, separated by `gap` columns.
+/// One-row children laid out left to right, separated by `gap` columns, going on in the next
+/// row when one does not fit beside the previous.
 ///
-/// Each is offered the columns that remain; once none remain (or a child exceeds them), the
-/// rest are left out (not painted, not routed).
+/// A child wider than a whole row is cut to it. Children past the rows available are left out
+/// (not painted, not routed).
 pub struct Flow<'a> {
     id: LayoutId,
     gap: u64,
@@ -251,22 +252,26 @@ impl<'a> Flow<'a> {
 impl Component for Flow<'_> {
     fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
         let width = constraints.max_width();
-        let mut x = 0u64;
+        let rows = constraints.max_height().unwrap_or(u64::MAX);
+        let (mut x, mut y) = (0u64, 0u64);
         let mut placed = Vec::new();
         for child in &self.children {
-            let left = width.saturating_sub(x);
-            if left == 0 {
+            if width == 0 {
                 break;
             }
-            let node = child.layout(Constraints::new(0, left, 1, Some(1)), cx);
-            if node.size.width > left {
+            let node = child.layout(Constraints::new(0, width, 1, Some(1)), cx);
+            if x > 0 && x.saturating_add(node.size.width) > width {
+                x = 0;
+                y += 1;
+            }
+            if y >= rows {
                 break;
             }
             let next = x.saturating_add(node.size.width);
-            placed.push(ChildLayout::new(x, 0, node));
+            placed.push(ChildLayout::new(x, y, node));
             x = next.saturating_add(self.gap);
         }
-        let height = u64::from(!placed.is_empty());
+        let height = placed.last().map_or(0, |last| last.y + 1);
         LayoutNode::with_children(
             self.id.clone(),
             constraints.constrain(LogicalSize::new(width, height)),
@@ -288,6 +293,33 @@ impl Component for Flow<'_> {
             }
         }
         EventOutcome::Ignored
+    }
+}
+
+/// A child that records `id` in `seen` when a frame paints any of it.
+pub struct Seen<'a> {
+    /// The child.
+    pub child: Element<'a>,
+    /// What the child shows.
+    pub id: String,
+    /// Where it is recorded.
+    pub seen: &'a RefCell<Option<String>>,
+}
+
+impl Component for Seen<'_> {
+    fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
+        self.child.layout(constraints, cx)
+    }
+
+    fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
+        self.child.paint(layout, cx);
+        if layout.size.width > 0 && layout.size.height > 0 && !cx.clip().is_empty() {
+            *self.seen.borrow_mut() = Some(self.id.clone());
+        }
+    }
+
+    fn event(&self, event: &Event, layout: &LayoutNode, cx: &mut EventCx<'_>) -> EventOutcome {
+        self.child.event(event, layout, cx)
     }
 }
 

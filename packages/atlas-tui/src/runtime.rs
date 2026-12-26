@@ -398,31 +398,54 @@ async fn execute(
     result
 }
 
+/// Whether the daemon did what was asked. It answers a permission decision or an answer it does
+/// not accept without an error (and without a reason): say what that means.
+fn accepted(outcome: &SessionViewActionOutcome) -> Result<(), String> {
+    match outcome {
+        SessionViewActionOutcome::PermissionResolved { resolved: false }
+        | SessionViewActionOutcome::PermissionBatchResolved { resolved_count: 0 } => Err(
+            "the server refused it: the request is no longer pending, or it does not offer \
+             this choice"
+                .to_owned(),
+        ),
+        SessionViewActionOutcome::InteractionResolved { resolved: false } => {
+            Err("the server refused it: the question is no longer pending".to_owned())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Run a dispatch: a prepared send runs the managed envelope for a session with a managed
 /// (external-harness) target and the ordinary submission otherwise.
-async fn run_dispatch(
+///
+/// # Errors
+/// * The daemon cannot be reached or rejects the request.
+/// * The daemon did not accept the permission decision or the answer.
+pub async fn run_dispatch(
     client: &BcodeClient,
     revive: Option<&crate::feed::Revive>,
     dispatch: Dispatch,
-) -> Result<(), bcode_client::ClientError> {
+) -> Result<(), String> {
     let prepared = execute(client, revive, dispatch.action).await;
     let Some(native) = dispatch.native else {
-        return prepared.map(|_| ());
+        return accepted(&prepared.map_err(|error| error.to_string())?);
     };
-    match prepared {
+    let sent = match prepared {
         Ok(SessionViewActionOutcome::SubmissionPrepared {
             managed: Some(request),
-        }) => execute(
-            client,
-            revive,
-            SessionViewAction::SubmitManagedMessage { request },
-        )
-        .await
-        .map(|_| ()),
+        }) => {
+            execute(
+                client,
+                revive,
+                SessionViewAction::SubmitManagedMessage { request },
+            )
+            .await
+        }
         // No managed target, or a daemon that cannot prepare: the ordinary submission (which
         // itself refuses a managed session rather than running a model for it).
-        Ok(_) | Err(_) => execute(client, revive, *native).await.map(|_| ()),
-    }
+        Ok(_) | Err(_) => execute(client, revive, *native).await,
+    };
+    sent.map(|_| ()).map_err(|error| error.to_string())
 }
 
 impl ClientHost {
@@ -563,16 +586,17 @@ impl Host for ClientHost {
         );
         let tasks = self.inner.tasks.clone();
         let label = dispatch.label;
+        let request = dispatch.request.clone();
         let revive = self.inner.revive.clone();
         drop(self.inner.tasks.spawn(async move {
-            let result = run_dispatch(&client, revive.as_ref(), dispatch).await;
-            let error = result.err().map(|error| error.to_string());
+            let error = run_dispatch(&client, revive.as_ref(), dispatch).await.err();
             deliver(
                 &tasks,
                 &handle,
                 Message::App(AppMessage::Settled {
                     panel,
                     label,
+                    request,
                     error,
                 }),
             );
@@ -918,7 +942,8 @@ impl Program for AtlasProgram {
     }
 
     fn presentation_committed(&mut self, _report: PresentReport) -> Update<Message> {
-        let outcome = self.atlas.request_pages();
+        let now = self.atlas.host().now();
+        let outcome = self.atlas.frame_committed(now);
         self.finish(outcome)
     }
 }
@@ -991,6 +1016,25 @@ pub async fn run_terminal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_decision_or_answer_is_an_error() {
+        use SessionViewActionOutcome as Outcome;
+        for refused in [
+            Outcome::PermissionResolved { resolved: false },
+            Outcome::PermissionBatchResolved { resolved_count: 0 },
+            Outcome::InteractionResolved { resolved: false },
+        ] {
+            assert!(accepted(&refused).is_err(), "{refused:?}");
+        }
+        for done in [
+            Outcome::PermissionResolved { resolved: true },
+            Outcome::PermissionBatchResolved { resolved_count: 2 },
+            Outcome::InteractionResolved { resolved: true },
+        ] {
+            assert_eq!(accepted(&done), Ok(()));
+        }
+    }
 
     #[tokio::test]
     async fn a_condensed_window_answers_requests_for_older_history() {

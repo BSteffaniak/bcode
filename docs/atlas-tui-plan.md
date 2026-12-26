@@ -846,8 +846,15 @@ bcode --state-profile work atlas
   Tab (or Esc) moves between the dock and the composer, and a click on either
   takes the keyboard. A request from a nested session can be answered from that
   session's panel.
-  * Permissions: `y` approves once, `a` approves and remembers, `n` denies;
-    the buttons in the dock do the same on a click.
+  * Permissions: the dock shows every decision the request offers, the same ones as
+    the main TUI. `y` approves once, `a` takes the first approval that is
+    remembered, `n` denies, and the others go by the number shown; a click on a
+    decision does the same. A denial that is remembered or takes the whole batch
+    asks for Enter first (Esc takes it back). A decision the server refuses is
+    reported in the panel.
+  * A new request can be answered once it has been on the screen for half a
+    second without a key meant to answer it, so that what was typed as it arrived
+    does not decide it. Repeats are ignored while an answer is on its way.
   * Questions: `1`–`9`, Space or a click select a choice, and Enter takes the
     highlighted one and goes on to the next question. `s` leaves an optional
     question blank. `c` types an answer in the composer, when the question takes

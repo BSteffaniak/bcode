@@ -9,6 +9,7 @@ pub mod widgets;
 
 use bcode_session_models::ModelTurnOutcome;
 use bcode_session_view_models::SessionConnectionViewStatus;
+use bcode_tui_components::permission::decision::PermissionDialogState;
 use bmux_tui::component::{
     Component, Constraints, Element, EventCx, LayoutCx, LayoutId, LayoutNode,
 };
@@ -24,11 +25,11 @@ use bmux_tui_components::virtual_list::{VirtualListChrome, VirtualListComponent}
 
 use crate::bands::parts::find_child;
 use crate::interaction::Prompt;
-use crate::keymap::{AtlasKeymap, DOCK_SCOPE, PANEL_SCOPE};
-use crate::panel::{Focus, Pending, SessionPanel};
+use crate::keymap::{Action, AtlasKeymap, DOCK_SCOPE, PANEL_SCOPE};
+use crate::panel::{Focus, Pending, SessionPanel, permission_choices, permission_shortcut};
 use crate::theme::AtlasTheme;
 use transcript::{TranscriptSource, tool_summary};
-use widgets::{Flow, Gutter, Rule, Toggle};
+use widgets::{Flow, Gutter, Rule, Seen, Toggle};
 
 /// The selection scope of `panel`'s transcript.
 #[must_use]
@@ -243,21 +244,100 @@ impl LiveBand<'_> {
         Line::from_spans(spans)
     }
 
-    /// The dock's action buttons: each entry's key and label, pressed as `press`.
-    fn buttons(&self, entries: &[(&str, &str, &str, &'static str)]) -> Element<'_> {
+    /// The dock's action buttons: each entry's key and label, pressed as `press`. An action
+    /// without a key has no button.
+    fn buttons(&self, entries: &[(&str, &str, &'static str, &'static str)]) -> Element<'_> {
+        self.button_row(entries.iter().filter_map(|(scope, id, label, press)| {
+            let key = self.keymap.key(scope, id)?;
+            Some((key.to_owned(), *label, (*press).to_owned()))
+        }))
+    }
+
+    /// Every decision the permission request offers, with the key that takes it: its own, else
+    /// its number.
+    fn permission_buttons(
+        &self,
+        permission: &bcode_session_view_models::PermissionView,
+    ) -> Element<'_> {
+        let choices = permission_choices(permission);
+        let shortcuts = [
+            (Action::Approve, "atlas.dock.approve"),
+            (Action::ApproveAlways, "atlas.dock.approveAlways"),
+            (Action::Deny, "atlas.dock.deny"),
+        ]
+        .map(|(action, id)| (permission_shortcut(&choices, action), id));
+        let decisions = choices.iter().enumerate().map(|(index, (_, label))| {
+            let key = shortcuts
+                .iter()
+                .find(|(choice, _)| *choice == Some(index))
+                .and_then(|(_, id)| self.keymap.key(DOCK_SCOPE, id))
+                .map_or_else(|| (index + 1).to_string(), str::to_owned);
+            let press = format!("{PERMISSION_PRESS}{index}.{}", permission.permission_id);
+            (key, *label, press)
+        });
+        let composer = self
+            .keymap
+            .key(DOCK_SCOPE, "atlas.dock.focus")
+            .map(|key| (key.to_owned(), "composer", COMPOSER_PRESS.to_owned()));
+        self.button_row(decisions.chain(composer))
+    }
+
+    /// What the dock asks before a denial that is remembered or takes the whole batch.
+    fn confirmation_rows<'s>(
+        &'s self,
+        dialog: &PermissionDialogState,
+        rows: &mut Vec<Element<'s>>,
+    ) {
+        rows.push(self.dock_line(
+            Line::from_spans(vec![Span::styled(
+                dialog.confirmation_prompt().unwrap_or_default(),
+                self.theme.attention,
+            )]),
+            DOCK_PRESS,
+        ));
+        let id = dialog.permission_id();
+        rows.push(
+            self.button_row(
+                [
+                    (
+                        "atlas.dock.submit",
+                        dialog.confirmation_confirm_label(),
+                        CONFIRM,
+                    ),
+                    (
+                        "atlas.dock.focus",
+                        dialog.confirmation_cancel_label(),
+                        CANCEL,
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(action, label, press)| {
+                    let key = self.keymap.key(DOCK_SCOPE, action).unwrap_or_default();
+                    Some((
+                        key.to_owned(),
+                        label?,
+                        format!("{PERMISSION_PRESS}{press}.{id}"),
+                    ))
+                }),
+            ),
+        );
+    }
+
+    /// Buttons of a key and a label, each pressed as its third part.
+    fn button_row(
+        &self,
+        entries: impl Iterator<Item = (String, &'static str, String)>,
+    ) -> Element<'_> {
         let theme = self.theme;
         let mut flow = Flow::new("atlas.dock.buttons", 3);
-        for (scope, id, label, press) in entries {
-            let Some(key) = self.keymap.key(scope, id) else {
-                continue;
-            };
+        for (key, label, press) in entries {
             let line = Line::from_spans(vec![
-                Span::styled(key.to_owned(), theme.prompt),
+                Span::styled(key, theme.prompt),
                 Span::styled(format!(" {label}"), theme.muted),
             ]);
             flow = flow.child(
                 Toggle::new(
-                    *press,
+                    press,
                     TextBlock::new(Text::from_lines(vec![line])).wrap(TextWrap::None),
                     &self.panel.dock_pressed,
                 )
@@ -352,7 +432,9 @@ impl LiveBand<'_> {
                 ));
             }
         }
-        rows.push(if focused {
+        rows.push(if self.panel.sending() {
+            self.sending_line()
+        } else if focused {
             let mut buttons = vec![
                 (DOCK_SCOPE, "atlas.dock.toggle", "select", DOCK_PRESS),
                 (DOCK_SCOPE, "atlas.dock.submit", "send", SUBMIT_PRESS),
@@ -384,9 +466,18 @@ impl LiveBand<'_> {
         });
     }
 
+    /// Shown in place of the decisions while one is on its way.
+    fn sending_line(&self) -> Element<'_> {
+        self.dock_line(
+            Line::from_spans(vec![Span::styled("sending…", self.theme.muted)]),
+            DOCK_PRESS,
+        )
+    }
+
     fn dock(&self) -> Option<Element<'_>> {
         let theme = self.theme;
         let pending = self.panel.pending()?;
+        let id = pending.id().to_owned();
         let focused = self.panel.focus == Focus::Dock;
         let mut rows = Vec::new();
         match pending {
@@ -404,24 +495,18 @@ impl LiveBand<'_> {
                         DOCK_PRESS,
                     ));
                 }
-                rows.push(if focused {
-                    self.buttons(&[
-                        (DOCK_SCOPE, "atlas.dock.approve", "approve", APPROVE_PRESS),
-                        (
-                            DOCK_SCOPE,
-                            "atlas.dock.approveAlways",
-                            "always",
-                            ALWAYS_PRESS,
-                        ),
-                        (DOCK_SCOPE, "atlas.dock.deny", "deny", DENY_PRESS),
-                        (DOCK_SCOPE, "atlas.dock.focus", "composer", COMPOSER_PRESS),
-                    ])
+                if self.panel.sending() {
+                    rows.push(self.sending_line());
+                } else if let Some(dialog) = &self.panel.confirming {
+                    self.confirmation_rows(dialog, &mut rows);
+                } else if focused {
+                    rows.push(self.permission_buttons(permission));
                 } else {
-                    self.dock_line(
+                    rows.push(self.dock_line(
                         self.hint(&[(PANEL_SCOPE, "atlas.dock.focus", "answer")]),
                         DOCK_PRESS,
-                    )
-                });
+                    ));
+                }
             }
             Pending::Interaction(interaction) => match Prompt::of(interaction) {
                 Prompt::Questions(questions) => {
@@ -456,6 +541,15 @@ impl LiveBand<'_> {
             theme.muted
         };
         let mut column = Column::new();
+        let mut rows = rows.into_iter();
+        // The first row says what is asked: once it was seen, the request can be decided.
+        if let Some(child) = rows.next() {
+            column = column.child(Seen {
+                child,
+                id,
+                seen: &self.panel.dock_painted,
+            });
+        }
         for row in rows {
             column = column.child_element(row);
         }
@@ -477,12 +571,13 @@ pub const DOCK_PRESS: &str = "dock";
 pub const COMPOSER_PRESS: &str = "composer";
 /// A press on a question's choice: the suffix is its index.
 pub const CHOICE_PRESS: &str = "choice.";
-/// A press on the approve button.
-pub const APPROVE_PRESS: &str = "approve";
-/// A press on the approve-and-remember button.
-pub const ALWAYS_PRESS: &str = "always";
-/// A press on the deny button.
-pub const DENY_PRESS: &str = "deny";
+/// A press on a permission decision: the suffix is its index, [`CONFIRM`] or [`CANCEL`], then
+/// a dot and the request's id.
+pub const PERMISSION_PRESS: &str = "permission.";
+/// Confirms the denial asked about.
+pub const CONFIRM: &str = "confirm";
+/// Takes back the denial asked about.
+pub const CANCEL: &str = "cancel";
 /// A press on the send button.
 pub const SUBMIT_PRESS: &str = "submit";
 /// A press on the type-an-answer button.

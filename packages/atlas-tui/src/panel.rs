@@ -5,12 +5,17 @@
 //! session layers: a panel only turns input into [`SessionViewAction`]s and feed commands.
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability;
 use bcode_session_models::{SessionId, SubmissionId, TurnExecutionOptions};
 use bcode_session_view_models::{
     InteractionViewState, InteractionViewSummary, PermissionView, PromptPlacementView,
     SessionViewAction, SessionViewSnapshot, ToolInvocationViewStatus, TranscriptViewItemKind,
+};
+use bcode_tui_components::permission::decision::{
+    PermissionAction, PermissionChoice, PermissionDialogOutcome, PermissionDialogResolution,
+    PermissionDialogState,
 };
 use bmux_keyboard::KeyStroke;
 use bmux_text_edit::TextEditBuffer;
@@ -28,8 +33,42 @@ use crate::keymap::{Action, AtlasKeymap, DOCK_SCOPE, PANEL_SCOPE};
 /// than half as many again are resident.
 pub const RESIDENT_ITEMS: usize = 400;
 
+/// How long a new request must have been on the screen, without a key meant to decide it, before
+/// one does: what was typed before the user could read it is not an answer to it.
+pub const DOCK_GUARD: Duration = Duration::from_millis(500);
+
 /// Start of notices about loading older history.
 const OLDER_NOTICE: &str = "older history: ";
+
+/// The decisions `permission` offers, in order, with their labels: the policy the main TUI's
+/// permission dialog uses.
+#[must_use]
+pub fn permission_choices(permission: &PermissionView) -> Vec<(PermissionChoice, &'static str)> {
+    let dialog = PermissionDialogState::new(permission.clone());
+    dialog
+        .choices()
+        .into_iter()
+        .map(|choice| (choice, dialog.choice_label(choice)))
+        .collect()
+}
+
+/// Which of `choices` the approve, approve-and-remember or deny key takes: the first remembered
+/// approval for the second.
+#[must_use]
+pub fn permission_shortcut(
+    choices: &[(PermissionChoice, &'static str)],
+    action: Action,
+) -> Option<usize> {
+    choices.iter().position(|(choice, _)| match action {
+        Action::Approve => *choice == PermissionChoice::Approve,
+        Action::ApproveAlways => matches!(
+            choice,
+            PermissionChoice::RememberAllow | PermissionChoice::RememberOption(_)
+        ),
+        Action::Deny => *choice == PermissionChoice::Deny,
+        _ => false,
+    })
+}
 
 /// Stable identity of a session panel on the plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -74,6 +113,8 @@ pub struct Dispatch {
     pub adapter: Option<PluginInteractionAdapterCapability>,
     /// What the user asked for, for status and errors.
     pub label: &'static str,
+    /// The permission request or question this answers.
+    pub request: Option<String>,
     /// For a send prepared with `PrepareComposerSubmission`: the ordinary submission to run
     /// when the session has no managed (external-harness) target or preparing fails. A managed
     /// target runs the prepared `SubmitManagedMessage` instead.
@@ -103,6 +144,15 @@ pub struct Handled {
 }
 
 impl Handled {
+    /// Consumed without any effect.
+    const fn ignored() -> Self {
+        Self {
+            consumed: true,
+            redraw: false,
+            effects: Vec::new(),
+        }
+    }
+
     const fn redraw() -> Self {
         Self {
             consumed: true,
@@ -163,6 +213,14 @@ pub struct SessionPanel {
     pub dock_pressed: RefCell<Vec<String>>,
     /// The pending request the dock last took the keyboard for.
     pub docked: Option<String>,
+    /// The request painted since the last committed frame.
+    pub dock_painted: RefCell<Option<String>>,
+    /// The request on the screen, and since when no key meant to decide it was ignored.
+    shown: Option<(String, Instant)>,
+    /// The request whose answer was sent: it takes no other until that one fails.
+    submitted: Option<String>,
+    /// The denial waiting for a confirmation.
+    pub confirming: Option<PermissionDialogState>,
 }
 
 impl SessionPanel {
@@ -190,6 +248,10 @@ impl SessionPanel {
             dormant: false,
             dock_pressed: RefCell::new(Vec::new()),
             docked: None,
+            dock_painted: RefCell::new(None),
+            shown: None,
+            submitted: None,
+            confirming: None,
         }
     }
 
@@ -221,6 +283,14 @@ impl SessionPanel {
             && !self.typing_answer
         {
             self.focus = Focus::Dock;
+        }
+        if self.submitted != pending {
+            self.submitted = None;
+        }
+        if !matches!((self.pending(), &self.confirming), (Some(Pending::Permission(asked)), Some(dialog))
+            if asked == dialog.permission())
+        {
+            self.confirming = None;
         }
         self.docked = pending;
         let mut effects = Vec::new();
@@ -322,30 +392,84 @@ impl SessionPanel {
         }
     }
 
-    /// Handle one key or paste.
+    /// The frame painted last is on the screen since `now`.
+    pub fn frame_committed(&mut self, now: Instant) {
+        if let Some(id) = self.dock_painted.take()
+            && self.shown.as_ref().is_none_or(|(shown, _)| *shown != id)
+        {
+            self.shown = Some((id, now));
+        }
+    }
+
+    /// Whether the answer to the pending request is on its way.
+    #[must_use]
+    pub fn sending(&self) -> bool {
+        self.submitted.is_some()
+            && self.submitted.as_deref() == self.pending().as_ref().map(Pending::id)
+    }
+
+    /// Whether input at `now` may decide the pending request: it has been on the screen for
+    /// [`DOCK_GUARD`], and no answer to it is on its way. Input that comes too early starts the
+    /// time over, so that a line being typed does not run into the end of it.
+    fn decidable(&mut self, now: Instant) -> bool {
+        if self.sending() {
+            return false;
+        }
+        let Some(pending) = self.pending().map(|pending| pending.id().to_owned()) else {
+            return false;
+        };
+        match &mut self.shown {
+            Some((shown, since)) if *shown == pending => {
+                let ready = now.saturating_duration_since(*since) >= DOCK_GUARD;
+                if !ready {
+                    *since = now;
+                }
+                ready
+            }
+            _ => false,
+        }
+    }
+
+    /// Handle one key or paste at `now`.
     pub fn handle_input(
         &mut self,
         event: &Event,
         keymap: &AtlasKeymap,
         viewport_rows: u64,
+        now: Instant,
     ) -> Handled {
+        let dock = self.scope() == DOCK_SCOPE;
         if let Event::Key(stroke) = event
             && let Some(action) = keymap.action(self.scope(), *stroke)
         {
+            let decides = matches!(
+                action,
+                Action::Approve
+                    | Action::ApproveAlways
+                    | Action::Deny
+                    | Action::ChoiceToggle
+                    | Action::Submit
+                    | Action::Dismiss
+                    | Action::TypeAnswer
+                    | Action::Skip
+            );
+            if dock && decides && !self.decidable(now) {
+                return Handled::ignored();
+            }
             return self.run(action, viewport_rows);
         }
-        if self.scope() == DOCK_SCOPE {
-            return self.dock_key(event);
+        if dock {
+            return self.dock_key(event, now);
         }
         self.compose(event)
     }
 
-    /// Apply the presses on the dock and the composer recorded during event routing: a press
-    /// moves the keyboard there, and a choice or button acts as its key does.
-    pub fn drain_dock(&mut self, viewport_rows: u64) -> Handled {
+    /// Apply the presses on the dock and the composer recorded during event routing at `now`: a
+    /// press moves the keyboard there, and a choice or button acts as its key does.
+    pub fn drain_dock(&mut self, viewport_rows: u64, now: Instant) -> Handled {
         use crate::bands::live::{
-            ALWAYS_PRESS, APPROVE_PRESS, CHOICE_PRESS, COMPOSER_PRESS, DENY_PRESS, DISMISS_PRESS,
-            DOCK_PRESS, SKIP_PRESS, SUBMIT_PRESS, TYPE_PRESS,
+            CANCEL, CHOICE_PRESS, COMPOSER_PRESS, CONFIRM, DISMISS_PRESS, DOCK_PRESS,
+            PERMISSION_PRESS, SKIP_PRESS, SUBMIT_PRESS, TYPE_PRESS,
         };
         let presses = std::mem::take(self.dock_pressed.get_mut());
         let mut handled = Handled::default();
@@ -357,6 +481,7 @@ impl SessionPanel {
                         continue;
                     }
                     self.focus = Focus::Composer;
+                    self.confirming = None;
                     Handled::redraw()
                 }
                 DOCK_PRESS if pending => {
@@ -364,13 +489,33 @@ impl SessionPanel {
                     self.typing_answer = false;
                     Handled::redraw()
                 }
-                APPROVE_PRESS => self.run(Action::Approve, viewport_rows),
-                ALWAYS_PRESS => self.run(Action::ApproveAlways, viewport_rows),
-                DENY_PRESS => self.run(Action::Deny, viewport_rows),
+                DOCK_PRESS => continue,
+                // What is left decides the request.
+                _ if !self.decidable(now) => Handled::ignored(),
                 SUBMIT_PRESS => self.run(Action::Submit, viewport_rows),
                 TYPE_PRESS => self.run(Action::TypeAnswer, viewport_rows),
                 SKIP_PRESS => self.run(Action::Skip, viewport_rows),
                 DISMISS_PRESS => self.run(Action::Dismiss, viewport_rows),
+                decision if decision.starts_with(PERMISSION_PRESS) => {
+                    // The press names the request it was drawn for: another one that took its
+                    // place since is not decided by it.
+                    let Some((choice, id)) = decision[PERMISSION_PRESS.len()..].split_once('.')
+                    else {
+                        continue;
+                    };
+                    if self.pending().is_none_or(|pending| pending.id() != id) {
+                        continue;
+                    }
+                    match (choice, choice.parse()) {
+                        (CONFIRM, _) => self.confirm_denial(),
+                        (CANCEL, _) => {
+                            self.confirming = None;
+                            Handled::redraw()
+                        }
+                        (_, Ok(index)) => self.decide_permission(index),
+                        _ => continue,
+                    }
+                }
                 choice => {
                     let Some(index) = choice
                         .strip_prefix(CHOICE_PRESS)
@@ -394,17 +539,27 @@ impl SessionPanel {
         handled
     }
 
-    fn dock_key(&mut self, event: &Event) -> Handled {
-        let Event::Key(KeyStroke {
-            key: bmux_keyboard::KeyCode::Char(digit @ '1'..='9'),
-            ..
-        }) = event
-        else {
-            // Other keys are not the dock's: they type into the composer.
-            self.focus = Focus::Composer;
-            return self.compose(event);
+    fn dock_key(&mut self, event: &Event, now: Instant) -> Handled {
+        let digit = match event {
+            Event::Key(KeyStroke {
+                key: bmux_keyboard::KeyCode::Char(digit @ '1'..='9'),
+                modifiers,
+                ..
+            }) if modifiers.is_empty() => digit,
+            _ => {
+                // Other keys are not the dock's: they type into the composer.
+                self.focus = Focus::Composer;
+                self.confirming = None;
+                return self.compose(event);
+            }
         };
+        if !self.decidable(now) {
+            return Handled::ignored();
+        }
         let index = (*digit as usize) - ('1' as usize);
+        if matches!(self.pending(), Some(Pending::Permission(_))) {
+            return self.decide_permission(index);
+        }
         if let Some((_, Prompt::Questions(questions), answer)) = self.question() {
             answer.choose(&questions, index);
             return Handled::redraw();
@@ -493,6 +648,7 @@ impl SessionPanel {
             },
             adapter: None,
             label: "send",
+            request: None,
             native: Some(Box::new(native)),
         })))
     }
@@ -530,7 +686,9 @@ impl SessionPanel {
         };
         self.focus = Focus::Composer;
         self.notice = None;
+        self.submitted = Some(interaction_id.clone());
         Handled::effect(Effect::Dispatch(Box::new(Dispatch {
+            request: Some(interaction_id.clone()),
             action: SessionViewAction::ResolveExchange {
                 interaction_id,
                 resolution,
@@ -541,27 +699,83 @@ impl SessionPanel {
         })))
     }
 
-    fn resolve_permission(&self, approved: bool, remember: bool) -> Handled {
+    /// Decide the pending permission request with the choice at `index` of
+    /// [`permission_choices`], as the main TUI's dialog does. A denial that is remembered or
+    /// takes the whole batch asks for a confirmation first, during which no choice is taken.
+    fn decide_permission(&mut self, index: usize) -> Handled {
         let Some(Pending::Permission(permission)) = self.pending() else {
             return Handled::default();
         };
-        if remember && !permission.can_remember && permission.remember_options.is_empty() {
-            return Handled::default();
+        if self.confirming.is_some() {
+            return Handled::ignored();
         }
-        Handled::effect(Effect::Dispatch(Box::new(Dispatch {
-            action: SessionViewAction::ResolvePermission {
+        let mut dialog = PermissionDialogState::new(permission.clone());
+        dialog.set_batch_remaining(self.batch_remaining(permission));
+        let mut outcome = dialog.select_action(index);
+        if outcome == PermissionDialogOutcome::ConfirmationRequired(PermissionChoice::Deny) {
+            // Denying this one call is not remembered: the key is enough.
+            outcome = dialog.confirm_pending_decline();
+        }
+        match outcome {
+            PermissionDialogOutcome::Resolve(resolution) => self.send_decision(resolution),
+            PermissionDialogOutcome::ConfirmationRequired(_) => {
+                self.confirming = Some(dialog);
+                self.focus = Focus::Dock;
+                self.notice = None;
+                Handled::redraw()
+            }
+            _ => Handled::default(),
+        }
+    }
+
+    /// The requests of `permission`'s batch still open.
+    fn batch_remaining(&self, permission: &PermissionView) -> Option<usize> {
+        let batch = &permission.batch.as_ref()?.batch_id;
+        let open = self.snapshot.as_ref()?.permissions.iter().filter(|other| {
+            !other.resolved && other.batch.as_ref().is_some_and(|of| of.batch_id == *batch)
+        });
+        Some(open.count())
+    }
+
+    /// Send the denial that waits for a confirmation.
+    fn confirm_denial(&mut self) -> Handled {
+        let outcome = self
+            .confirming
+            .take()
+            .map(|mut dialog| dialog.handle_action(PermissionAction::SelectConfirm));
+        match outcome {
+            Some(PermissionDialogOutcome::Resolve(resolution)) => self.send_decision(resolution),
+            _ => Handled::default(),
+        }
+    }
+
+    fn send_decision(&mut self, resolution: PermissionDialogResolution) -> Handled {
+        let Some(Pending::Permission(permission)) = self.pending() else {
+            return Handled::default();
+        };
+        let request = Some(permission.permission_id.clone());
+        let approved = resolution.approved;
+        let action = match &permission.batch {
+            Some(batch) if resolution.apply_to_batch => SessionViewAction::ResolvePermissionBatch {
+                batch_id: batch.batch_id.clone(),
+                approved,
+            },
+            _ => SessionViewAction::ResolvePermission {
                 permission_id: permission.permission_id.clone(),
                 approved,
-                remember,
-                remember_scope: if remember {
-                    permission
-                        .remember_options
-                        .first()
-                        .map(|option| option.scope)
-                } else {
-                    None
-                },
+                // Exclusive with `remember_scope`, which stores the proposed rules instead.
+                remember: resolution.remember,
+                remember_scope: resolution
+                    .remember_option
+                    .and_then(|index| permission.remember_options.get(index))
+                    .map(|option| option.scope),
             },
+        };
+        self.notice = None;
+        self.submitted.clone_from(&request);
+        Handled::effect(Effect::Dispatch(Box::new(Dispatch {
+            action,
+            request,
             adapter: None,
             label: if approved { "approve" } else { "deny" },
             native: None,
@@ -587,6 +801,7 @@ impl SessionPanel {
                         },
                         adapter: None,
                         label: "cancel",
+                        request: None,
                         native: None,
                     })));
                 }
@@ -631,6 +846,9 @@ impl SessionPanel {
                 Handled::redraw()
             }
             Action::SwitchFocus => {
+                if self.confirming.take().is_some() {
+                    return Handled::redraw();
+                }
                 if self.pending().is_some() {
                     self.focus = match self.focus {
                         Focus::Composer => Focus::Dock,
@@ -641,14 +859,14 @@ impl SessionPanel {
                 }
                 Handled::default()
             }
-            Action::Approve => self.resolve_permission(true, false),
-            Action::ApproveAlways => self.resolve_permission(true, true),
-            Action::Deny => {
-                if matches!(self.pending(), Some(Pending::Permission(_))) {
-                    self.resolve_permission(false, false)
-                } else {
-                    Handled::default()
-                }
+            Action::Approve | Action::ApproveAlways | Action::Deny => {
+                let choice = match self.pending() {
+                    Some(Pending::Permission(permission)) => {
+                        permission_shortcut(&permission_choices(permission), action)
+                    }
+                    _ => None,
+                };
+                choice.map_or_else(Handled::default, |index| self.decide_permission(index))
             }
             Action::ChoicePrevious | Action::ChoiceNext | Action::ChoiceToggle => {
                 if let Some((_, Prompt::Questions(questions), answer)) = self.question() {
@@ -671,6 +889,7 @@ impl SessionPanel {
                 }
                 Handled::default()
             }
+            Action::Submit if self.confirming.is_some() => self.confirm_denial(),
             Action::Submit => self.submit_answer(),
             Action::Dismiss => {
                 let Some((id, prompt, _)) = self.question() else {
@@ -841,10 +1060,19 @@ impl SessionPanel {
         }
     }
 
-    /// An action finished.
-    pub fn action_settled(&mut self, label: &'static str, error: Option<String>) {
+    /// An action, the answer to `request` when it has one, finished. After an error the
+    /// request can be answered again.
+    pub fn action_settled(
+        &mut self,
+        label: &'static str,
+        request: Option<&str>,
+        error: Option<String>,
+    ) {
         match error {
             Some(error) => {
+                if request.is_some() && request == self.submitted.as_deref() {
+                    self.submitted = None;
+                }
                 if label == "send"
                     && let Some(text) = self.last_submitted.take()
                     && self.composer.borrow().buffer().is_empty()

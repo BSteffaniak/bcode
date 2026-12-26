@@ -89,6 +89,7 @@ wait-timeout = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+bcode_atlas_tui = { workspace = true }
 bcode_bundled_plugins = { workspace = true, features = [
     "static-bundled-antigravity-harness-plugin",
     "static-bundled-claude-code-plugin",
@@ -125,6 +126,7 @@ bcode_question_plugin = { workspace = true, features = ["tui"] }
 bcode_sdk_session_import_plugin = { workspace = true }
 bcode_session_derivation_plugin = { workspace = true }
 bcode_session_milestones_plugin = { workspace = true }
+bcode_session_view = { workspace = true, features = ["client"] }
 bcode_shell_plugin = { workspace = true, features = ["tui"] }
 bcode_skills_plugin = { workspace = true }
 bcode_tantivy_session_search_plugin = { workspace = true }

@@ -23,6 +23,7 @@ bcode_plugin_sdk = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_session_view = { workspace = true, features = ["client"] }
 bcode_session_view_models = { workspace = true }
+bcode_tui_components = { workspace = true, features = ["permission"] }
 bmux_clipboard = { workspace = true }
 bmux_color = { workspace = true }
 bmux_keyboard = { workspace = true }

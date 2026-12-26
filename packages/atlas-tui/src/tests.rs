@@ -3,13 +3,15 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-use bcode_session_models::{SessionId, ToolExchangeResolution};
+use bcode_session_models::{
+    PermissionRememberOption, PermissionRememberScope, SessionId, ToolExchangeResolution,
+};
 use bcode_session_view::SessionView;
 use bcode_session_view_models::{
-    ChatMessageView, InteractionViewState, InteractionViewSummary, PermissionView,
-    PromptPlacementView, SessionViewAction, SessionViewSnapshot, ToolInvocationView,
-    ToolInvocationViewStatus, ToolTimingView, TranscriptViewItem, TranscriptViewItemId,
-    TranscriptViewItemKind,
+    ChatMessageView, InteractionViewState, InteractionViewSummary, PermissionBatchView,
+    PermissionView, PromptPlacementView, SessionViewAction, SessionViewSnapshot,
+    ToolInvocationView, ToolInvocationViewStatus, ToolTimingView, TranscriptViewItem,
+    TranscriptViewItemId, TranscriptViewItemKind,
 };
 use bmux_keyboard::{KeyCode, KeyStroke, Modifiers};
 use bmux_tui::buffer::Buffer;
@@ -31,9 +33,10 @@ use bcode_atlas_models::AtlasViewState;
 use bcode_session_models::{SessionDiscoveryScope, SessionSummary, SessionTitleSource};
 
 use crate::app::{AppMessage, Atlas, Host};
+use crate::bands::live::PERMISSION_PRESS;
 use crate::feed::{FeedCommand, FeedUpdate};
 use crate::keymap::AtlasKeymap;
-use crate::panel::{Dispatch, Focus, PanelId};
+use crate::panel::{DOCK_GUARD, Dispatch, Focus, PanelId};
 use crate::world::World;
 
 #[derive(Default)]
@@ -214,6 +217,14 @@ fn atlas_with(snapshot: SessionViewSnapshot) -> (Atlas<RecordingHost>, PanelId) 
     (atlas, panel)
 }
 
+/// An atlas whose pending request has been on the screen long enough to decide it at [`now`].
+fn asked_with(snapshot: SessionViewSnapshot) -> (Atlas<RecordingHost>, PanelId) {
+    let (mut atlas, panel) = atlas_with(snapshot);
+    let _ = paint(&mut atlas, 60, 20);
+    let _ = atlas.frame_committed(now().checked_sub(DOCK_GUARD).expect("uptime"));
+    (atlas, panel)
+}
+
 struct Painted {
     rows: Vec<String>,
     hits: Vec<HitRegion>,
@@ -336,15 +347,29 @@ fn markdown_styles_reach_the_cells() {
 
 #[test]
 fn tiny_and_zero_viewports_degrade_without_escaping_the_viewport() {
-    let (mut atlas, _) = atlas_with(conversation());
-    for (width, height) in [(0, 0), (1, 1), (2, 3), (3, 1), (5, 4), (0, 10), (10, 0)] {
-        let painted = paint(&mut atlas, width, height);
-        let viewport = Rect::new(0, 0, width, height);
-        for hit in &painted.hits {
-            assert!(
-                hit.area.is_empty() || viewport.intersection(hit.area) == hit.area,
-                "{width}x{height}: {hit:?} escapes the viewport"
-            );
+    let mut pending = conversation();
+    pending.permissions.push(web_permission());
+    for shown in [conversation(), pending] {
+        let (mut atlas, panel) = atlas_with(shown);
+        atlas.panel_mut(panel).expect("panel").notice = Some("a notice 漢字".to_owned());
+        for (width, height) in [
+            (0, 0),
+            (1, 1),
+            (2, 3),
+            (3, 1),
+            (5, 4),
+            (0, 10),
+            (10, 0),
+            (9, 9),
+        ] {
+            let painted = paint(&mut atlas, width, height);
+            let viewport = Rect::new(0, 0, width, height);
+            for hit in &painted.hits {
+                assert!(
+                    hit.area.is_empty() || viewport.intersection(hit.area) == hit.area,
+                    "{width}x{height}: {hit:?} escapes the viewport"
+                );
+            }
         }
     }
 }
@@ -517,6 +542,7 @@ fn a_failed_send_restores_the_draft() {
     let _ = atlas.handle_message(AppMessage::Settled {
         panel,
         label: "send",
+        request: None,
         error: Some("daemon unavailable".to_owned()),
     });
     let state = atlas.panel(panel).expect("panel");
@@ -556,7 +582,7 @@ fn permission() -> PermissionView {
 fn a_pending_permission_takes_the_keyboard_and_is_approved_with_y() {
     let mut pending = conversation();
     pending.permissions.push(permission());
-    let (mut atlas, panel) = atlas_with(pending);
+    let (mut atlas, panel) = asked_with(pending);
     assert_eq!(atlas.panel(panel).expect("panel").focus, Focus::Dock);
     let text = paint(&mut atlas, 60, 20).rows.join("\n");
     assert!(text.contains("Allow shell? rm -rf build"), "{text}");
@@ -572,6 +598,290 @@ fn a_pending_permission_takes_the_keyboard_and_is_approved_with_y() {
     // A key the dock does not bind goes to the composer.
     let _ = atlas.handle_event(&key(KeyCode::Char('x')), now());
     assert_eq!(atlas.panel(panel).expect("panel").composer_text(), "x");
+}
+
+/// A permission request offering to remember a URL or a host, one of a batch of two.
+fn web_permission() -> PermissionView {
+    let option = |scope| PermissionRememberOption {
+        scope,
+        rules: Vec::new(),
+    };
+    PermissionView {
+        remember_options: vec![
+            option(PermissionRememberScope::ExactUrls),
+            option(PermissionRememberScope::Hosts),
+        ],
+        batch: Some(PermissionBatchView {
+            batch_id: "b1".to_owned(),
+            call_index: 0,
+            call_count: 2,
+        }),
+        ..permission()
+    }
+}
+
+/// What the last dispatched permission decision asks: approved, remember, scope; or the batch.
+fn last_decision(atlas: &Atlas<RecordingHost>) -> String {
+    match &atlas
+        .host()
+        .dispatched
+        .borrow()
+        .last()
+        .expect("a decision")
+        .action
+    {
+        SessionViewAction::ResolvePermission {
+            approved,
+            remember,
+            remember_scope,
+            ..
+        } => format!("{approved} {remember} {remember_scope:?}"),
+        SessionViewAction::ResolvePermissionBatch { batch_id, approved } => {
+            format!("{batch_id} {approved}")
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn every_offered_permission_decision_has_a_key_and_a_button() {
+    let mut pending = conversation();
+    pending.permissions.push(web_permission());
+    for (stroke, label, asks, confirm) in [
+        ('y', "approve once", "true false None", None),
+        (
+            'a',
+            "always allow this URL",
+            "true false Some(ExactUrls)",
+            None,
+        ),
+        (
+            '3',
+            "always allow this host",
+            "true false Some(Hosts)",
+            None,
+        ),
+        ('n', "deny once", "false false None", None),
+        ('5', "approve batch", "b1 true", None),
+        ('6', "deny batch", "b1 false", Some("confirm deny batch")),
+    ] {
+        let (mut atlas, _) = asked_with(pending.clone());
+        let _ = atlas.handle_event(&key(KeyCode::Char(stroke)), now());
+        if confirm.is_some() {
+            let _ = atlas.handle_event(&key(KeyCode::Enter), now());
+        }
+        assert_eq!(last_decision(&atlas), asks, "{label}");
+        // The buttons wrap: each is painted, and pressed where it is painted, at any width.
+        for width in [60, 30] {
+            let (mut atlas, _) = asked_with(pending.clone());
+            let rows = paint(&mut atlas, width, 20).rows;
+            press(&mut atlas, find_cell(&rows, &format!("{stroke} {label}")));
+            if let Some(confirm) = confirm {
+                let rows = paint(&mut atlas, width, 20).rows;
+                press(&mut atlas, find_cell(&rows, confirm));
+            }
+            assert_eq!(last_decision(&atlas), asks, "{label} at {width}");
+        }
+    }
+    // Nothing to remember: no such decision is shown, and its key asks nothing.
+    let mut plain = conversation();
+    plain.permissions.push(permission());
+    let (mut atlas, _) = asked_with(plain);
+    let text = paint(&mut atlas, 60, 20).rows.join("\n");
+    assert!(!text.contains("always"), "{text}");
+    for stroke in ['a', '3'] {
+        let _ = atlas.handle_event(&key(KeyCode::Char(stroke)), now());
+    }
+    assert_eq!(atlas.host().dispatched.borrow().len(), 0);
+}
+
+#[test]
+fn a_press_decides_only_the_request_it_was_drawn_for() {
+    let mut pending = conversation();
+    pending.permissions.push(permission());
+    let (mut atlas, panel) = asked_with(pending);
+    let state = atlas.panel_mut(panel).expect("panel");
+    for (id, asked) in [("p0", 0), ("p1", 1)] {
+        state
+            .dock_pressed
+            .get_mut()
+            .push(format!("{PERMISSION_PRESS}0.{id}"));
+        assert_eq!(state.drain_dock(10, now()).effects.len(), asked, "{id}");
+    }
+}
+
+#[test]
+fn a_refused_decision_says_why_and_can_be_repeated() {
+    let mut pending = conversation();
+    pending.permissions.push(permission());
+    let (mut atlas, panel) = asked_with(pending);
+    let _ = atlas.handle_event(&key(KeyCode::Char('y')), now());
+    let _ = atlas.handle_message(AppMessage::Settled {
+        panel,
+        label: "approve",
+        request: Some("p1".to_owned()),
+        error: Some("the server refused it".to_owned()),
+    });
+    let text = paint(&mut atlas, 60, 20).rows.join("\n");
+    assert!(
+        text.contains("approve failed: the server refused it"),
+        "{text}"
+    );
+    let _ = atlas.handle_event(&key(KeyCode::Char('y')), now());
+    assert_eq!(atlas.host().dispatched.borrow().len(), 2);
+}
+
+/// Milliseconds after [`now`].
+fn after(millis: u64) -> Instant {
+    now() + std::time::Duration::from_millis(millis)
+}
+
+fn press_key(atlas: &mut Atlas<RecordingHost>, character: char, at: Instant) {
+    let _ = atlas.handle_event(&key(KeyCode::Char(character)), at);
+}
+
+#[test]
+fn a_digit_with_a_modifier_decides_nothing() {
+    let mut pending = conversation();
+    pending.permissions.push(web_permission());
+    let modifiers = [
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        },
+        Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        },
+    ];
+    for modifiers in modifiers {
+        let (mut atlas, _) = asked_with(pending.clone());
+        for digit in ['2', '3', '5'] {
+            let stroke = KeyStroke::with_modifiers(KeyCode::Char(digit), modifiers);
+            let _ = atlas.handle_event(&Event::Key(stroke), now());
+        }
+        assert_eq!(atlas.host().dispatched.borrow().len(), 0, "{modifiers:?}");
+    }
+}
+
+#[test]
+fn keys_decide_a_new_request_only_after_it_was_on_the_screen_for_a_while() {
+    let request = |id: &str| {
+        let mut pending = conversation();
+        pending.permissions.push(PermissionView {
+            permission_id: id.to_owned(),
+            ..web_permission()
+        });
+        pending
+    };
+    let guard = u64::try_from(DOCK_GUARD.as_millis()).expect("guard");
+    let (mut atlas, panel) = asked_with(request("a"));
+    press_key(&mut atlas, 'y', now());
+    assert_eq!(atlas.host().dispatched.borrow().len(), 1);
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::Snapshot(Box::new(request("b"))),
+    });
+    // Not painted yet, however long that takes.
+    for character in ['y', 'a', 'n', '2'] {
+        press_key(&mut atlas, character, after(10 * guard));
+    }
+    let rows = paint(&mut atlas, 60, 20).rows;
+    // Painted, but only just: neither the keys nor a click reach it.
+    let shown = 20 * guard;
+    let _ = atlas.frame_committed(after(shown));
+    for character in ['y', 'a', 'n', '2'] {
+        press_key(&mut atlas, character, after(shown + guard - 1));
+    }
+    let at = find_cell(&rows, "a always allow");
+    let down = MouseEvent::new(
+        MouseEventKind::Down(MouseButton::Left),
+        Point::new(at.0, at.1),
+    );
+    let _ = atlas.handle_event(&Event::Mouse(down), after(shown + guard - 1));
+    // The ignored input started the time over.
+    press_key(&mut atlas, 'y', after(shown + guard + 1));
+    assert_eq!(atlas.host().dispatched.borrow().len(), 1);
+    press_key(&mut atlas, '3', after(shown + 3 * guard));
+    assert_eq!(last_decision(&atlas), "true false Some(Hosts)");
+}
+
+#[test]
+fn a_message_typed_as_a_request_arrives_decides_nothing() {
+    let mut pending = conversation();
+    pending.permissions.push(web_permission());
+    let (mut atlas, panel) = atlas_with(pending);
+    let _ = paint(&mut atlas, 60, 20);
+    let _ = atlas.frame_committed(now());
+    for (index, character) in (1..).zip("2 nays, any 3".chars()) {
+        press_key(&mut atlas, character, after(index * 150));
+    }
+    assert_eq!(atlas.host().dispatched.borrow().len(), 0);
+    let text = atlas.panel(panel).expect("panel").composer_text();
+    assert!(text.ends_with("s, any 3"), "{text}");
+}
+
+#[test]
+fn a_denial_that_is_remembered_or_takes_the_batch_asks_first() {
+    let mut pending = conversation();
+    pending.permissions.push(PermissionView {
+        can_remember: true,
+        remember_options: Vec::new(),
+        ..web_permission()
+    });
+    for (digit, prompt, asks) in [
+        ('4', "remember policy?", "false true None"),
+        ('6', "1 remaining request in batch", "b1 false"),
+    ] {
+        let (mut atlas, panel) = asked_with(pending.clone());
+        press_key(&mut atlas, digit, now());
+        // Nothing but Enter or a cancellation counts now.
+        for character in ['y', 'a', 'n', '1', digit] {
+            press_key(&mut atlas, character, now());
+        }
+        assert_eq!(atlas.host().dispatched.borrow().len(), 0);
+        let text = paint(&mut atlas, 100, 20).rows.join("\n");
+        assert!(text.contains(prompt), "{text}");
+        let _ = atlas.handle_event(&key(KeyCode::Escape), now());
+        assert_eq!(atlas.panel(panel).expect("panel").focus, Focus::Dock);
+        let _ = atlas.handle_event(&key(KeyCode::Enter), now());
+        assert_eq!(atlas.host().dispatched.borrow().len(), 0, "cancelled");
+        press_key(&mut atlas, digit, now());
+        let _ = atlas.handle_event(&key(KeyCode::Enter), now());
+        assert_eq!(last_decision(&atlas), asks);
+    }
+}
+
+#[test]
+fn a_decision_on_its_way_is_not_sent_again() {
+    let mut pending = conversation();
+    pending.permissions.push(permission());
+    let (mut atlas, panel) = asked_with(pending.clone());
+    let sent = |atlas: &Atlas<RecordingHost>| atlas.host().dispatched.borrow().len();
+    let settled = |request: &str, error: Option<&str>| AppMessage::Settled {
+        panel,
+        label: "approve",
+        request: Some(request.to_owned()),
+        error: error.map(str::to_owned),
+    };
+    press_key(&mut atlas, 'y', now());
+    press_key(&mut atlas, 'y', now());
+    let text = paint(&mut atlas, 60, 20).rows.join("\n");
+    assert!(text.contains("sending…"), "{text}");
+    // Another snapshot with the request, a late failure of an earlier one, and the success of
+    // this one do not open it again.
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::Snapshot(Box::new(pending)),
+    });
+    for message in [settled("p0", Some("gone")), settled("p1", None)] {
+        let _ = atlas.handle_message(message);
+        press_key(&mut atlas, 'n', now());
+    }
+    assert_eq!(sent(&atlas), 1);
+    let _ = atlas.handle_message(settled("p1", Some("refused")));
+    press_key(&mut atlas, 'y', now());
+    assert_eq!(sent(&atlas), 2);
 }
 
 /// A prompt of required `(question, choices, custom)`.
@@ -608,7 +918,7 @@ fn sent_answers(atlas: &Atlas<RecordingHost>) -> serde_json::Value {
 
 #[test]
 fn a_typed_answer_is_sent_once_every_question_has_one() {
-    let (mut atlas, panel) = atlas_with(asking(&[
+    let (mut atlas, panel) = asked_with(asking(&[
         ("Name?", &[], true),
         ("Color?", &["Red", "Blue"], true),
         ("Size?", &["Small"], true),
@@ -642,6 +952,7 @@ fn a_typed_answer_is_sent_once_every_question_has_one() {
     let _ = atlas.handle_message(AppMessage::Settled {
         panel,
         label: "answer",
+        request: Some("q1".to_owned()),
         error: Some("unavailable".to_owned()),
     });
     let _ = atlas.handle_event(&key(KeyCode::Tab), now());
@@ -659,7 +970,7 @@ fn asked_optional(questions: &[(&str, &[&str], bool)], multiple: bool) -> Atlas<
             question["selection_mode"] = json!("multiple");
         }
     }
-    atlas_with(pending).0
+    asked_with(pending).0
 }
 
 #[test]
@@ -728,7 +1039,7 @@ fn only_the_skip_control_leaves_an_optional_question_blank() {
 
 #[test]
 fn a_required_question_cannot_be_skipped() {
-    let (mut atlas, panel) = atlas_with(asking(&[("Color?", &["Red"], true)]));
+    let (mut atlas, panel) = asked_with(asking(&[("Color?", &["Red"], true)]));
     let text = paint(&mut atlas, 80, 20).rows.join("\n");
     assert!(!text.contains("skip"), "{text}");
     let _ = atlas.handle_event(&key(KeyCode::Char('s')), now());
@@ -739,7 +1050,7 @@ fn a_required_question_cannot_be_skipped() {
 
 #[test]
 fn a_question_that_takes_only_choices_takes_no_typed_answer() {
-    let (mut atlas, panel) = atlas_with(asking(&[("Color?", &["Red", "Blue"], false)]));
+    let (mut atlas, panel) = asked_with(asking(&[("Color?", &["Red", "Blue"], false)]));
     let text = paint(&mut atlas, 60, 20).rows.join("\n");
     assert!(!text.contains("type an answer"), "{text}");
     let _ = atlas.handle_event(&key(KeyCode::Char('c')), now());
@@ -789,7 +1100,7 @@ fn a_question_is_answered_from_the_dock() {
         }],
         "submit_on_choice": false
     })));
-    let (mut atlas, _) = atlas_with(pending);
+    let (mut atlas, _) = asked_with(pending);
     let text = paint(&mut atlas, 60, 20).rows.join("\n");
     assert!(text.contains("Deploy where?"), "{text}");
     assert!(text.contains("2. Production"), "{text}");
@@ -914,7 +1225,7 @@ fn press(atlas: &mut Atlas<RecordingHost>, (x, y): (u16, u16)) {
 fn the_dock_takes_clicks_on_its_buttons_choices_and_the_composer() {
     let mut pending = conversation();
     pending.permissions.push(permission());
-    let (mut atlas, panel) = atlas_with(pending);
+    let (mut atlas, panel) = asked_with(pending);
     let rows = paint(&mut atlas, 60, 20).rows;
     // A click on the composer takes the keyboard from the dock; one on the dock gives it back.
     press(&mut atlas, find_cell(&rows, "Message"));

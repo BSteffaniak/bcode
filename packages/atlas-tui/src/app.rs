@@ -124,6 +124,8 @@ pub enum AppMessage {
         panel: PanelId,
         /// What the user asked for.
         label: &'static str,
+        /// The request it answered ([`Dispatch::request`]).
+        request: Option<String>,
         /// Why it failed, when it did.
         error: Option<String>,
     },
@@ -1948,7 +1950,7 @@ impl<H: Host> Atlas<H> {
         let Some(panel) = self.panels.get_mut(&id) else {
             return Outcome::default();
         };
-        let handled = panel.drain_dock(rows);
+        let handled = panel.drain_dock(rows, self.now);
         let redraw = handled.redraw || outcome != EventOutcome::Ignored;
         self.run_effects(id, handled.effects, redraw)
     }
@@ -2369,7 +2371,7 @@ impl<H: Host> Atlas<H> {
         let Some(panel) = self.panels.get_mut(&id) else {
             return Outcome::default();
         };
-        let handled = panel.handle_input(event, &self.keymap, rows);
+        let handled = panel.handle_input(event, &self.keymap, rows, self.now);
         self.run_effects(id, handled.effects, handled.redraw)
     }
 
@@ -2744,7 +2746,7 @@ impl<H: Host> Atlas<H> {
                 let rows = self.transcript_rows(PanelId(item.0));
                 let effects = if let Some(panel) = self.panels.get_mut(&PanelId(item.0)) {
                     redraw |= panel.transcript.drain_pressed();
-                    let handled = panel.drain_dock(rows);
+                    let handled = panel.drain_dock(rows, self.now);
                     redraw |= handled.redraw;
                     handled.effects
                 } else {
@@ -3029,6 +3031,16 @@ impl<H: Host> Atlas<H> {
 
     fn after_input(&mut self, outcome: Outcome) -> Outcome {
         outcome.merge(self.request_pages())
+    }
+
+    /// The frame painted last reached the terminal at `now`: its requests can be decided after
+    /// [`crate::panel::DOCK_GUARD`], and it may show the top of the loaded history.
+    pub fn frame_committed(&mut self, now: Instant) -> Outcome {
+        self.now = now;
+        for panel in self.panels.values_mut() {
+            panel.frame_committed(now);
+        }
+        self.request_pages()
     }
 
     /// Ask for an older page when the reader of the selected panel nears the top of the loaded
@@ -3386,10 +3398,11 @@ impl<H: Host> Atlas<H> {
             AppMessage::Settled {
                 panel,
                 label,
+                request,
                 error,
             } => {
                 if let Some(state) = self.panels.get_mut(&panel) {
-                    state.action_settled(label, error);
+                    state.action_settled(label, request.as_deref(), error);
                 }
                 Outcome::REDRAW
             }
