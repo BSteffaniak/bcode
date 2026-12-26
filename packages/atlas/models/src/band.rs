@@ -84,7 +84,8 @@ pub struct BandThresholds {
     pub outline: BandThreshold,
     /// Minimum size for [`DetailBand::Condensed`].
     pub condensed: BandThreshold,
-    /// Minimum on-screen scale for [`DetailBand::Live`] (content near native cells).
+    /// Minimum on-screen scale for [`DetailBand::Live`] (content near native cells). `Live`
+    /// also requires the [`Self::condensed`] size.
     pub live_min_scale: f64,
     /// Fractional hysteresis applied around every threshold, for example `0.1`.
     pub hysteresis: f64,

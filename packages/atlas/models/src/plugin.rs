@@ -23,7 +23,9 @@
 //! naming what changed with the scopes below: [`SCOPE_CONTRIBUTIONS`], [`SCOPE_NODES`],
 //! [`SCOPE_GROUPS`] and [`SCOPE_DECORATIONS`]. Unknown scopes, and notifications without
 //! scopes, make the host re-read everything of that provider. A provider that does not push is
-//! read once when it appears and again only when the host resynchronizes (after a reconnect).
+//! described once when it appears and again only when the host resynchronizes (after a
+//! reconnect). In between, its nodes are still re-read when what the plane shows changes, and
+//! groups and decorations are still requested for sessions not yet covered.
 //!
 //! # Presentation
 //!
@@ -184,7 +186,8 @@ impl AtlasContributions {
     ///
     /// Returns an error when:
     /// * an identifier is invalid or repeated within its list;
-    /// * a label is blank.
+    /// * a label is blank;
+    /// * a node kind's visual schema is blank.
     pub fn validate(&self) -> Result<(), String> {
         unique_ids(self.node_kinds.iter().map(|kind| (&kind.kind, &kind.label)))?;
         unique_ids(
@@ -630,7 +633,7 @@ impl NodeActivation {
     ///
     /// # Errors
     ///
-    /// Returns an error when a command or surface identifier is blank, too long or contains
+    /// Returns an error when a command or surface identifier is empty, too long or contains
     /// control characters.
     pub fn validate(&self) -> Result<(), String> {
         match self {
@@ -686,6 +689,9 @@ pub struct GroupAssignment {
 }
 
 /// Normalize a zone segment: one bounded line without `/`; blank becomes `None`.
+///
+/// The line is cut to [`MAX_SEGMENT_BYTES`] before each `/` is replaced with `∕` (U+2215),
+/// which takes more bytes, so a result with slashes can exceed that limit.
 #[must_use]
 pub fn normalize_segment(segment: Option<&str>) -> Option<String> {
     bounded_optional_line(segment, MAX_SEGMENT_BYTES).map(|segment| segment.replace('/', "∕"))

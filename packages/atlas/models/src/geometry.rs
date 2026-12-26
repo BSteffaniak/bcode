@@ -181,7 +181,8 @@ impl Rect {
 /// nesting stable when a renderer re-roots its camera through them.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FrameTransform {
-    /// Parent units per local unit; always positive for transforms produced by this crate.
+    /// Parent units per local unit. [`Self::fit`] never makes it negative, but makes it zero
+    /// for degenerate input.
     pub scale: f64,
     /// Parent-frame position of the local origin, horizontal.
     pub translate_x: f64,
@@ -257,7 +258,8 @@ impl FrameTransform {
         Self::new(self.scale * inner.scale, origin.x, origin.y)
     }
 
-    /// The inverse transform (parent → local), or `None` when the scale is not invertible.
+    /// The inverse transform (parent → local), or `None` unless the scale is finite and
+    /// positive.
     #[must_use]
     pub fn inverse(self) -> Option<Self> {
         (self.scale.is_finite() && self.scale > 0.0).then(|| {

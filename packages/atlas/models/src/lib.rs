@@ -6,9 +6,10 @@
 //!
 //! These types describe *what* the plane contains and how a user has chosen to view it:
 //! node and frame identities, frame transforms in abstract world units, detail bands, data
-//! tiers, view settings and the persisted per-view state. They carry no terminal, BMUX or
-//! renderer types, so any frontend can consume them. Behaviour (graph building, layout,
-//! residency planning and data coordination) lives in the `bcode_atlas` crate.
+//! tiers, view settings and the persisted per-view state. They carry no terminal or renderer
+//! types (only the [`plugin`] contract bindings use BMUX's plugin service plumbing), so any
+//! frontend can consume them. Behaviour (graph building, layout, residency planning and data
+//! coordination) lives in the `bcode_atlas` crate.
 
 mod band;
 mod geometry;

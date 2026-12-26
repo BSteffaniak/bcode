@@ -20,16 +20,18 @@ pub enum DateBucket {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupingStrategy {
-    /// The project a session belongs to: its checkout root, folding `.bcode/worktrees/<name>`
-    /// checkouts into the repository that owns them.
+    /// The project a session belongs to: its working directory, except that anything inside a
+    /// `<repo>/.bcode/worktrees/<name>` checkout belongs to `<repo>`.
     Project,
     /// The exact working directory.
     WorkingDirectory,
-    /// The worktree within a project (`main` for the primary checkout).
+    /// The worktree within a project: the `<name>` of a `.bcode/worktrees/<name>` checkout,
+    /// or `main` for any other directory.
     Worktree,
     /// The session's creation date.
     Date(DateBucket),
-    /// A plugin-contributed grouping strategy (milestone M6 extension point).
+    /// A plugin-contributed grouping strategy (milestone M6 extension point), named by its
+    /// [`qualified_id`](crate::plugin::qualified_id).
     Plugin(String),
 }
 
@@ -52,7 +54,8 @@ pub enum ChildPlacementPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewFilters {
-    /// Show sessions with no observed active work.
+    /// Show sessions observed to be idle. Sessions with no observed activity state are not
+    /// hidden by this filter.
     pub show_idle: bool,
     /// Show only sessions with an observed failure.
     pub only_failed: bool,
@@ -129,13 +132,15 @@ pub struct ViewSettings {
     pub filters: ViewFilters,
     /// Detail band thresholds.
     pub bands: BandThresholds,
-    /// The least detailed band at which a panel's children are discovered and shown.
+    /// The least detailed band at which the residency planner asks for a session's children
+    /// to be discovered.
     pub children_band: DetailBand,
     /// Snap behaviour.
     pub snap: SnapSettings,
     /// Navigation chrome visibility.
     pub chrome: ChromeVisibility,
-    /// Theme chosen for this view; `None` follows the application's theme.
+    /// Theme chosen for this view; `None` means no choice. The terminal frontend does not
+    /// apply this setting yet and always uses the application's theme.
     pub theme: Option<String>,
 }
 
