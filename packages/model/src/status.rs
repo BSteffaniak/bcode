@@ -23,7 +23,7 @@ pub struct SessionModelStatus {
     /// Legacy display model field retained for wire compatibility.
     #[serde(default)]
     pub model_id: Option<String>,
-    /// User-friendly display name from model catalog.
+    /// User-friendly display name from configuration, otherwise from the model catalog.
     #[serde(default)]
     pub display_name: Option<String>,
     /// Model context capacity in tokens.
@@ -49,7 +49,7 @@ pub struct SessionModelStatus {
     /// Maximum output allowance in tokens.
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
-    /// Catalog-declared reasoning capabilities.
+    /// Catalog-declared reasoning capabilities after configured overrides.
     #[serde(default)]
     pub reasoning: Option<crate::ModelReasoningInfo>,
     /// Selected reasoning effort.

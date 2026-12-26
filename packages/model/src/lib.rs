@@ -463,7 +463,9 @@ pub struct ProviderAccountModels {
 
 /// Application boundary for secret-free, caller-scoped account model discovery.
 pub trait ProviderAccountModelsApplication: Sync {
-    /// Discover bounded offline catalogs for locally present accounts.
+    /// Discover bounded catalogs for locally present accounts.
+    ///
+    /// Providers may list models over the network, but receive no credentials for it.
     ///
     /// # Errors
     /// Returns a normalized message when caller configuration or account metadata is unavailable.

@@ -95,7 +95,7 @@ pub trait ValidateContract {
     fn validate_contract(&self) -> Result<(), ContractViolation>;
 }
 
-/// Values whose wire form already expresses every invariant.
+/// Values in which this module checks nothing; `OriginalUsage` has its own `validate`.
 macro_rules! no_further_invariants {
     ($($type:ty),+ $(,)?) => {
         $(impl ValidateContract for $type {
