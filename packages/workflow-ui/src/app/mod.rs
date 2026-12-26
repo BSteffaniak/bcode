@@ -394,7 +394,8 @@ impl WorkflowUi {
             .position(|run| run.run_id == open.run_id)
     }
 
-    /// Follow run `run` on the plane (no-op when it is already open).
+    /// Follow run `run` on the plane of [`Area::Runs`], without changing the area shown (no-op
+    /// when it is already open).
     pub fn open_run(&mut self, run: RunId) {
         if self
             .runs

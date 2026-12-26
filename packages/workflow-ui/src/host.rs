@@ -254,7 +254,8 @@ pub trait WorkflowUiHost: Send + Sync {
     /// * [`HostError`] when the opener cannot start.
     fn open_url(&self, url: &str) -> Result<(), HostError>;
 
-    /// Run `task` in the background; ask for a frame when it finishes.
+    /// Run `task` in the background; ask for a frame when it finishes. The UI's tasks may use
+    /// Tokio timers, so run it on a Tokio runtime with time enabled.
     fn spawn(&self, task: HostTask);
 
     /// Ask for a frame; repeated requests before the frame coalesce.

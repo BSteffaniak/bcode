@@ -210,6 +210,8 @@ pub struct Keymap {
 
 impl Keymap {
     /// The effective keymap from the defaults and `overrides` (scope → key → action id).
+    /// Binding an action replaces all its default keys. An id that is not an action of that
+    /// scope binds nothing, without an error, but still takes the key from its default.
     ///
     /// # Errors
     ///

@@ -45,6 +45,9 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), HostError> {
 
 /// Open `url` with the platform's opener (`open`, `start` or `xdg-open`) without waiting.
 ///
+/// On Windows the URL passes through `cmd`, which can run parts of it as commands (after `&`,
+/// for example), so do not pass untrusted URLs.
+///
 /// # Errors
 ///
 /// * [`HostError`] when the opener cannot start.

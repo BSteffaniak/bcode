@@ -101,7 +101,8 @@ pub fn add_step(workflow: &mut Workflow) -> String {
     key
 }
 
-/// Remove step `key` and every `needs` entry naming it.
+/// Remove step `key` and every `needs` entry naming it. Expressions that read
+/// `steps.<key>` are left as they are.
 ///
 /// # Errors
 ///
@@ -159,7 +160,8 @@ pub fn connect(workflow: &mut Workflow, from: &str, to: &str) -> Result<bool, Ed
     Ok(true)
 }
 
-/// Rename step `old` to `new`, updating every `needs` entry.
+/// Rename step `old` to `new`, updating every `needs` entry. Expressions that read
+/// `steps.<old>` are not rewritten.
 ///
 /// # Errors
 ///
@@ -306,7 +308,9 @@ fn optional_millis(field: &'static str, value: &str) -> Result<Option<u64>, Edit
 }
 
 /// Apply edited field values (by field id) to step `key` and return its key, which may be
-/// new. Nothing changes unless every value is valid.
+/// new. Nothing changes unless every value is valid. A field absent from `values` stays as it
+/// is, and ids that [`step_fields`] does not list for the step are ignored. A new key renames
+/// as [`rename_step`] does.
 ///
 /// # Errors
 ///
