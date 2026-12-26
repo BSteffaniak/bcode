@@ -53,7 +53,8 @@ pub const DEFAULT_PREVIEW_LINES: u32 = 28;
 /// Most distinct resolutions a [`CompiledPolicy`] memoizes; the memo is
 /// cleared when it would grow past this.
 ///
-/// Entries are keyed by the set of matching rules, not by unit, so a
+/// Entries are keyed by the set of matching rules and a few facts (see
+/// [`CompiledPolicy`]), not by unit, so a
 /// transcript of any length typically needs only a handful.
 pub const MAX_RESOLUTION_MEMO: usize = 256;
 
@@ -89,9 +90,11 @@ pub fn host_defaults() -> ResolvedPresentation {
 /// Severity of a policy diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DiagnosticSeverity {
-    /// Accepted, but probably a mistake (for example, an unknown property).
+    /// The rule was kept, but something is probably a mistake (for example,
+    /// an unknown property) or a plugin property value was ignored.
     Warning,
-    /// Rejected; the offending rule or value was dropped.
+    /// Rejected; the offending rule, or a layer's rules past the limit, were
+    /// dropped.
     Error,
 }
 
@@ -164,7 +167,8 @@ pub struct PropertyOrigin {
     /// Property name (`disclosure`, `sections.output.visible`,
     /// `bcode.shell.show_exit_code`, …).
     pub property: String,
-    /// Layer that set the final value.
+    /// Last layer whose rules set the property; the visibility floor may
+    /// still have overridden the value.
     pub source: LayerSource,
     /// Rule index within that layer.
     pub rule: usize,
@@ -233,11 +237,13 @@ struct ResolutionKey {
 
 /// Layers compiled for fast, deterministic resolution.
 ///
-/// The default value is identical to compiling no layers.
+/// The default value is identical to compiling no layers against a registry
+/// without properties.
 ///
-/// [`resolve`](Self::resolve) memoizes its results by matching rule set and
-/// floor facts (at most [`MAX_RESOLUTION_MEMO`] entries), so units that match
-/// the same rules share one patch application. The memo belongs to this
+/// [`resolve`](Self::resolve) memoizes its results by matching rule set, floor
+/// facts, and (when a rule sets a plugin property) producer (at most
+/// [`MAX_RESOLUTION_MEMO`] entries), so units that agree on these share one
+/// patch application. The memo belongs to this
 /// compilation: recompiling yields a new, empty one, and clones start empty.
 #[derive(Debug)]
 pub struct CompiledPolicy {
@@ -371,7 +377,8 @@ impl CompiledPolicy {
         (compiled, diagnostics)
     }
 
-    /// Stable fingerprint of the compiled rules, for cache keys.
+    /// Stable fingerprint of the compiled rules and registered properties, for
+    /// cache keys.
     #[must_use]
     pub const fn fingerprint(&self) -> u64 {
         self.fingerprint
@@ -546,9 +553,10 @@ pub const fn unit_failed(facts: &UnitFacts) -> bool {
 ///   detail and their [`DECISION_SECTIONS`] visible and expanded.
 /// * Failed or errored units are never shown below summary, and their
 ///   [`FAILURE_SECTIONS`] are never hidden.
-/// * Group units are never hidden; their failed and awaiting members are
-///   revealed instead (see [`UnitGroup::revealed_members`]), so a failed member
-///   does not raise the group itself.
+/// * Group units are never hidden, and the two rules above do not apply to
+///   them; their failed and awaiting members are revealed instead (see
+///   [`UnitGroup::revealed_members`]), so a failed member does not raise the
+///   group itself.
 ///
 /// Count markers for hidden units are the renderer's responsibility, driven by
 /// [`Disclosure::Hidden`].
@@ -902,7 +910,8 @@ fn suspicious_rule(rule: &PresentationRule, registry: &PolicyRegistry) -> Vec<St
     warnings
 }
 
-/// Warning for a condition that can never match fact `key` of `schema`'s type.
+/// Warning for a condition, or one of its values, that can never match fact
+/// `key` of `schema`'s type.
 fn fact_condition_warning(
     key: &str,
     schema: &PluginFactSchema,
@@ -1016,7 +1025,8 @@ fn template_tokens(template: &str) -> impl Iterator<Item = TemplateToken<'_>> {
 }
 
 /// Append `text` to `out` with control characters as spaces; returns `false`
-/// once `out` reached [`MAX_RENDERED_SUMMARY_BYTES`].
+/// if it stopped because a character would exceed
+/// [`MAX_RENDERED_SUMMARY_BYTES`].
 fn push_single_line(out: &mut String, text: &str) -> bool {
     for character in text.chars() {
         let character = if character.is_control() {

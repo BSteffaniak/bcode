@@ -7,8 +7,10 @@
 //!
 //! Only tool calls are members. Units attached to an invocation (producer
 //! contributions such as plugin visuals, including hidden placements) never
-//! lead, join, or count toward a group; they sit inside the group of the call
-//! they belong to as attachments, so they never split it.
+//! lead, join, or count toward a group. Between members, those following a
+//! member of their own call sit inside the group as attachments whatever their
+//! kind or status; others must qualify as bridge units, unless superseded, or
+//! they end the group.
 //!
 //! An invocation counts once. When the same invocation appears more than once
 //! (a historical tool request followed by its result), the projection marks
@@ -18,7 +20,8 @@
 //!
 //! [`Grouping::compute`] is linear in the number of units supplied (each run
 //! looks at most [`MAX_BRIDGED_GAP`] bridge or attached units past its last
-//! member).
+//! member), except that finding the member an attached unit belongs to searches
+//! the run's members.
 //! [`Grouping::update`] re-examines only the neighborhood of a changed range
 //! and reuses every run that cannot observe the change. Renderers pass their
 //! bounded resident window, so work stays bounded by that window.
@@ -53,10 +56,12 @@ pub struct GroupingInput<'a> {
     /// tool call itself (for example a producer contribution).
     ///
     /// Attached units never lead, join, or count toward a group. Between two
-    /// members of a group in the same turn they are always kept inside it
-    /// (whatever the group's bridge kinds, status, or decision state), and
-    /// right after the last member they are kept inside it when they belong
-    /// to one of its members' invocations.
+    /// members of a group in the same turn, one that belongs to an earlier
+    /// member's invocation is always kept inside it (whatever the group's
+    /// bridge kinds, status, or decision state); any other, unless
+    /// superseded, must qualify as a bridge unit or it ends the group. Right
+    /// after the last member they are kept inside it when they belong to one
+    /// of its members' invocations.
     pub attached: bool,
     /// Whether a later unit of the same invocation represents it (for
     /// example a historical tool request whose result follows).
@@ -103,12 +108,20 @@ pub struct UnitGroup {
 
 impl UnitGroup {
     /// Position of the first member.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `members` is empty.
     #[must_use]
     pub fn leader(&self) -> usize {
         self.members[0]
     }
 
     /// Positions from the first member through the last member.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `members` is empty.
     #[must_use]
     pub fn span(&self) -> Range<usize> {
         self.leader()..self.members[self.members.len() - 1] + 1
@@ -118,6 +131,10 @@ impl UnitGroup {
     /// before the first member, else the first member.
     ///
     /// Renderers present the group header before this position.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `members` is empty.
     #[must_use]
     pub fn start(&self) -> usize {
         let leader = self.leader();
@@ -127,6 +144,10 @@ impl UnitGroup {
     }
 
     /// Role of `position` in this group, if it belongs to the group.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `members` is empty.
     #[must_use]
     pub fn role(&self, position: usize) -> Option<GroupRole> {
         if position == self.leader() {
@@ -149,6 +170,10 @@ impl UnitGroup {
     /// or, whatever that list says, when it awaits a decision or failed
     /// (visibility floor). `inputs` must be the inputs the group was computed
     /// from.
+    ///
+    /// # Panics
+    ///
+    /// The returned iterator panics if a member position is outside `inputs`.
     pub fn revealed_members<'s>(
         &'s self,
         inputs: &'s [GroupingInput<'_>],
@@ -226,8 +251,9 @@ impl Grouping {
     /// position after it is unchanged apart from shifting by the length
     /// difference. Appends, in-place updates, insertions, and removals are all
     /// splices of this form. The result always equals
-    /// [`compute`](Self::compute) on `inputs`; an inconsistent range falls
-    /// back to a full computation.
+    /// [`compute`](Self::compute) on `inputs`; a range that the two lengths
+    /// rule out falls back to a full computation. Other violations of this
+    /// contract are not detected.
     ///
     /// Only runs that examined a replaced position are rescanned; scanning
     /// stops at the first unchanged position where the previous scan also
@@ -328,6 +354,9 @@ impl Grouping {
 
     /// The group containing `position` (as a member, bridge, or attached
     /// unit) and its role.
+    ///
+    /// Superseded units claimed before a group's first member are not found
+    /// here (the result is `None`), although [`UnitGroup::role`] reports them.
     #[must_use]
     pub fn group_at(&self, position: usize) -> Option<(&UnitGroup, GroupRole)> {
         let index = self
@@ -342,12 +371,14 @@ impl Grouping {
 /// Group units according to each unit's resolved `group` property.
 ///
 /// A tool unit joins the open group when its `group.by` equals the group's,
-/// it shares the group's turn, the key matches (same tool for
-/// [`GroupBy::SameTool`]; same producer for [`GroupBy::SameProducer`]; any
-/// tool for [`GroupBy::Consecutive`] and [`GroupBy::Turn`]), and every unit
-/// since the previous member is one of the group's bridge kinds. Failed and
-/// awaiting members stay members. Runs shorter than the first member's `min`
-/// are not groups.
+/// it shares the group's turn, the key matches (same known tool for
+/// [`GroupBy::SameTool`]; same known producer for [`GroupBy::SameProducer`];
+/// any tool for [`GroupBy::Consecutive`] and [`GroupBy::Turn`]), and every unit
+/// since the previous member (at most [`MAX_BRIDGED_GAP`]) may be spanned: it
+/// is superseded, is attached to the invocation of an earlier member, or is of
+/// one of the first member's bridge kinds and neither failed nor awaiting a
+/// decision. Failed and awaiting members stay members. Runs shorter than the
+/// first member's `min` are not groups.
 #[must_use]
 pub fn group_units(inputs: &[GroupingInput<'_>]) -> Vec<UnitGroup> {
     Grouping::compute(inputs).into_groups()
