@@ -56,6 +56,9 @@ impl AgentPermissionPolicy {
     }
 
     /// Create a permission policy from a multi-agent configuration and selected agent ID.
+    ///
+    /// An unknown `agent_id` falls back to the configured `build` agent, or to the built-in
+    /// `build` agent when none is configured.
     #[must_use]
     pub fn from_permission_config(config: &AgentPermissionConfig, agent_id: &str) -> Self {
         Self::new(bcode_agent_policy::agent_config(config, agent_id))
@@ -81,7 +84,7 @@ impl AgentPermissionPolicy {
         self
     }
 
-    /// Attach a pre-built ask callback.
+    /// Attach a pre-built ask callback, replacing any existing one; `None` removes it.
     #[must_use]
     pub fn with_ask_callback(mut self, callback: Option<PermissionAskCallback>) -> Self {
         self.ask_callback = callback;
@@ -167,6 +170,8 @@ pub fn runtime_permission_request_to_profile_request(
 }
 
 /// Evaluate an agent-profile tool-call request against a resolved agent config.
+///
+/// Path boundaries are checked against the `cwd` argument; `request.cwd` is not read.
 #[must_use]
 pub fn evaluate_profile_tool_call(
     config: &AgentConfig,
@@ -176,7 +181,11 @@ pub fn evaluate_profile_tool_call(
     evaluate_tool_call(config, request, cwd).response
 }
 
-/// Build an agent policy that allows all tool calls without prompting.
+/// Build an agent policy with allow-all command, path and web rules that never prompts.
+///
+/// It does not allow every tool call: it enables no tools, so it denies process operations and
+/// mutating operations that no command, path or web rule covers. Shell commands that cannot be
+/// checked against the rules, and invalid operations, are also denied.
 #[must_use]
 pub fn allow_all_agent_policy() -> AgentPermissionPolicy {
     let config = AgentConfig {
@@ -196,7 +205,7 @@ pub fn allow_all_agent_policy() -> AgentPermissionPolicy {
     AgentPermissionPolicy::new(config)
 }
 
-/// Box an ask callback for builder storage.
+/// Wrap an ask callback in an [`Arc`] for builder storage.
 #[must_use]
 pub fn ask_callback<F>(callback: F) -> PermissionAskCallback
 where
