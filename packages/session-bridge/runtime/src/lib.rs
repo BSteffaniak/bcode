@@ -118,7 +118,8 @@ pub struct RuntimeOptions {
     /// Environment variables withheld from the bridge, and from commands an embedded Bcode
     /// runs, such as credentials.
     pub private_env: BTreeSet<String>,
-    /// Environment variables set for an installed bridge.
+    /// Environment variables set for an installed bridge. They are applied after
+    /// [`Self::private_env`] is removed, so a name in both is set.
     pub env: BTreeMap<String, String>,
     /// Working directory of an installed bridge (Bcode reads project configuration there).
     pub directory: Option<PathBuf>,
@@ -163,7 +164,7 @@ impl RuntimeOptions {
     }
 }
 
-/// Why the application could not attach to Bcode. Each message says what to do.
+/// Why the application could not attach to Bcode, with a message for the user.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AttachError {
     /// No usable Bcode: none installed, a named one is missing, or embedded is not built in.
@@ -194,7 +195,8 @@ impl Attached {
     ///
     /// # Errors
     /// * [`AttachError::VersionMismatch`] when the bridge shares no version with `versions`.
-    /// * [`AttachError::Failed`] when the transport fails.
+    /// * [`AttachError::Failed`] when the transport fails, or the bridge answers the greeting with
+    ///   another error or an unexpected response.
     pub async fn connect<R, W>(
         reader: R,
         writer: W,
@@ -240,7 +242,8 @@ impl Attached {
 /// # Errors
 /// * [`AttachError::Unavailable`] when the chosen runtime does not exist: no installed Bcode,
 ///   a named executable that is not one, or no [`RuntimeOptions::embedded`].
-/// * [`AttachError::VersionMismatch`] when the bridge shares no version with the application.
+/// * [`AttachError::VersionMismatch`] when the bridge shares no version with the application, or
+///   the installed Bcode is too old to have a session bridge.
 /// * [`AttachError::Failed`] when the bridge cannot start or answer.
 pub async fn attach(options: &RuntimeOptions) -> Result<Attached, AttachError> {
     let selection = resolve(
