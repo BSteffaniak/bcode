@@ -115,7 +115,7 @@ pub enum UnitKind {
     Tool,
     /// Permission request.
     Permission,
-    /// Interactive request awaiting input.
+    /// Interactive request, pending or resolved.
     Interaction,
     /// Context compaction marker.
     Compaction,
@@ -462,6 +462,8 @@ pub enum Disclosure {
 }
 
 /// Amount of secondary detail shown.
+///
+/// The terminal renderer does not act on this yet.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -703,7 +705,8 @@ impl ResolvedSection {
 ///
 /// Field names come from [`HEADER_FIELDS`]. A `template` (at most
 /// [`MAX_SUMMARY_TEMPLATE_BYTES`]) substitutes the same names in braces and replaces `fields`;
-/// renderers style each substituted field by its role and literal text as metadata.
+/// renderers style each substituted field by its role and literal text as metadata, except that the
+/// terminal renderer draws all of it in the title style on message units.
 ///
 /// The terminal renderer draws only `marker`, `label`, `title`, `tool`, `target`, and `status` on
 /// message units, never draws `count` on non-group units, and draws `bullet`, `plural`, and
@@ -728,8 +731,8 @@ pub enum SectionLabels {
     /// Each section has a label row (`▾ output`).
     #[default]
     Rows,
-    /// No label rows: a connector glyph precedes the first body row and the body hangs beside
-    /// it.
+    /// No label rows for expanded sections: a connector glyph precedes the first body row and the
+    /// body hangs beside it.
     Connector,
 }
 
@@ -840,7 +843,7 @@ pub struct PropertyPatch {
     /// Detail level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Detail>,
-    /// Preview budget.
+    /// Preview budget. The terminal renderer does not apply it to message or reasoning units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<Preview>,
     /// Grouping of consecutive units.
@@ -877,8 +880,9 @@ pub struct PropertyPatch {
     /// Extra indent, in columns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indent: Option<u8>,
-    /// Name headers present for the unit's tool (`{tool}`); summaries keep the tool's own name.
-    /// Truncated to [`MAX_DISPLAY_NAME_BYTES`] on resolution.
+    /// Name headers present for the unit's tool (`{tool}`); summaries keep the tool's own name, as
+    /// does the terminal renderer in group headers without a `template`. Truncated to
+    /// [`MAX_DISPLAY_NAME_BYTES`] on resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// How body sections are introduced.
@@ -1312,7 +1316,9 @@ pub struct RuleLayer {
     pub rules: Vec<PresentationRule>,
 }
 
-/// `[presentation]` table as written in themes and configuration.
+/// `[presentation]` table as written in themes.
+///
+/// The configuration's table of that name has further keys, which this type rejects.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PresentationSection {
