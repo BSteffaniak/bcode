@@ -144,9 +144,11 @@ pub struct RouteableModel {
     /// Context window in tokens. The router excludes the model when a request
     /// needs more than this.
     pub context_window: u32,
-    /// Price per million input tokens, used to estimate request cost.
+    /// Price in US dollars per million input tokens, used to estimate request
+    /// cost. The router counts a negative price as zero.
     pub input_cost_per_million: f64,
-    /// Price per million output tokens, used to estimate request cost.
+    /// Price in US dollars per million output tokens, used to estimate request
+    /// cost. The router counts a negative price as zero.
     pub output_cost_per_million: f64,
     /// Relative quality score used in ranking; higher is better.
     pub quality: u8,
