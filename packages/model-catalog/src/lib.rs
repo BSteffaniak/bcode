@@ -2385,6 +2385,7 @@ fn merge_live_deployment(
             capabilities: live_model.capabilities.clone(),
             reasoning: live_model.reasoning.clone(),
             pricing: live_model.pricing.clone(),
+            reasoning_replay: None,
         });
     }
 }
@@ -2499,6 +2500,7 @@ fn live_model_entry(
                 capabilities: live_model.capabilities.clone(),
                 reasoning: live_model.reasoning.clone(),
                 pricing: live_model.pricing.clone(),
+                reasoning_replay: None,
             })
             .into_iter()
             .collect(),

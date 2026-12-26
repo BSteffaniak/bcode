@@ -306,6 +306,7 @@ fn full_provider(remote: bool) -> ProviderCatalog {
                 "max_output_tokens": number,
                 "capabilities": capabilities,
                 "reasoning": reasoning,
+                "reasoning_replay": if remote { "reasoning" } else { "reasoning_content" },
                 "pricing": pricing,
             }))],
             "live": { "source": side },
@@ -364,7 +365,13 @@ fn a_downloaded_catalog_changes_every_field_it_may_change() {
         ("/models/model/source", &[]),
         (
             "/models/model/deployments/0",
-            &["provider", "auth_mode", "api_surface", "integration"],
+            &[
+                "provider",
+                "auth_mode",
+                "api_surface",
+                "integration",
+                "reasoning_replay",
+            ],
         ),
         ("/models/model/deployments/0/capabilities", &[]),
         ("/models/model/deployments/0/reasoning", &[]),
@@ -373,6 +380,17 @@ fn a_downloaded_catalog_changes_every_field_it_may_change() {
             [&local, &remote, &merged].map(|provider| provider.pointer(path).unwrap());
         assert_overlaid(path, kept, local, remote, merged);
     }
+}
+
+#[test]
+fn a_downloaded_catalog_cannot_switch_reasoning_replay_on() {
+    let (mut merged, remote) = (full_provider(false), full_provider(true));
+    let replay =
+        |provider: &ProviderCatalog| provider.models["model"].deployments[0].reasoning_replay;
+    merged.models.get_mut("model").unwrap().deployments[0].reasoning_replay = None;
+    assert!(replay(&remote).is_some());
+    overlay_provider(&mut merged, &remote);
+    assert_eq!(replay(&merged), None);
 }
 
 #[test]

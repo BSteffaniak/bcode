@@ -520,6 +520,19 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_replay_does_not_change_the_destination() {
+        let choice = selected(&ModelCatalog::load_bundled().unwrap(), "api_key").settings;
+        let routing = ROUTING_SETTINGS.map(ToOwned::to_owned);
+        for key in ["reasoning_replay", "openai.reasoning_replay"] {
+            let mut settings = choice.clone();
+            settings.insert(key.to_owned(), "reasoning".to_owned());
+            assert!(bcode_provider_auth::external_auth::destination_matches(
+                &choice, &settings, &routing
+            ));
+        }
+    }
+
+    #[test]
     fn readiness_service_answers_without_credentials_or_configuration() {
         let catalog = ModelCatalog::load_bundled().unwrap();
         let result = readiness_response(&selected(&catalog, "device"));
