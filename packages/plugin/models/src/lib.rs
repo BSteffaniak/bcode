@@ -98,6 +98,7 @@ pub struct PluginConfigExtension {
     pub categories: Vec<String>,
     /// Version of the plugin-owned config schema.
     pub schema_version: Option<u16>,
+    /// Path exactly as the manifest declares it; a relative one is not resolved.
     pub schema_file: Option<PathBuf>,
 }
 

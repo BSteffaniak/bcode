@@ -47,7 +47,7 @@ pub const MAX_COMPOSER_CANDIDATES: usize = 64;
 pub const MAX_COMPOSER_QUERY_BYTES: usize = 4096;
 /// Maximum replacement size in UTF-8 bytes.
 pub const MAX_COMPOSER_REPLACEMENT_BYTES: usize = 16_384;
-/// Maximum encoded service response size; reject before JSON decoding.
+/// Maximum encoded service response size; reject before decoding.
 pub const MAX_COMPOSER_RESPONSE_BYTES: usize = 2_097_152;
 const MAX_LABEL_BYTES: usize = 1024;
 const MAX_ID_BYTES: usize = 256;

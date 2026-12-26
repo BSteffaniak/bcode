@@ -160,7 +160,7 @@ pub struct SerializedTuiRow {
 pub struct SerializedTuiVisualContext {
     /// Width in terminal cells.
     pub width: u16,
-    /// Name of the renderer's diff layout, such as `Unified`.
+    /// The renderer's diff layout, such as `Unified` or `Auto { breakpoint: 120 }`.
     pub diff_layout: String,
     pub working_directory: Option<PathBuf>,
     /// Stable renderer-owned presentation identity. Plugins may use this only
