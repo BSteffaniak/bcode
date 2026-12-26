@@ -111,7 +111,7 @@ impl TaskKind for Fail {
 }
 
 /// `test.park`: sleeps on signal `test.go/<config.key or "go">`, optionally with
-/// `config.timeout_ms`, then completes with the value or `"expired"`.
+/// `config.timeout_ms`, then completes with the value or `{ "woke": <wake reason> }`.
 struct Park;
 
 #[async_trait]

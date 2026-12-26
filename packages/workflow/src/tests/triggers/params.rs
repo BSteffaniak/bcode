@@ -14,7 +14,7 @@ use crate::expr::CelEvaluator;
 use crate::tests::support::{Backend, START, Store};
 use crate::validate::validate_workflow;
 
-/// A template: its parameters name the environment, and nothing else.
+/// A template: its parameters name the environment and optionally `canary`, and nothing else.
 fn deploy_template() -> Workflow {
     let mut workflow = Workflow::new("deploy", Vec::new());
     workflow.params = Some(Schema(json!({

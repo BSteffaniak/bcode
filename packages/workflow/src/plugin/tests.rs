@@ -402,7 +402,7 @@ async fn plugin_steps_get_the_run_directory_their_aborts_and_lost_work_by_effect
     assert_eq!(restarted, 2, "the idempotent step started its job again");
 }
 
-/// Events queued per binding; the trigger answers each poll with what is queued after the
+/// Events queued for every binding; the trigger answers each poll with what is queued after the
 /// cursor and starts from the current end on a binding's first poll.
 #[derive(Default)]
 struct Feed {
