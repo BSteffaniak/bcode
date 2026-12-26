@@ -73,7 +73,7 @@ interface workflow-ui-model {
         @default session: string,
         /// What it is doing now.
         @default activity: session-activity,
-        /// Its latest messages, at most [`MAX_GLANCE_MESSAGES`], oldest first.
+        /// Its latest messages, at most `MAX_GLANCE_MESSAGES`, oldest first.
         @default messages: list<session-message>,
     }
 
@@ -95,7 +95,7 @@ interface workflow-ui-model {
     record session-message {
         /// Who it is from.
         role: session-role,
-        /// Its text, at most [`MAX_GLANCE_TEXT`] characters.
+        /// Its text, at most `MAX_GLANCE_TEXT` characters.
         text: string,
         /// The agent is still writing it.
         @default streaming: bool,

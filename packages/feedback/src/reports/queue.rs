@@ -1,7 +1,7 @@
 //! Delivery of uncertain reports to the intake agent, and its decisions.
 //!
 //! Reports the filter could not settle wait in a queue. A dispatcher leases a batch of up to
-//! [`MAX_ADJUDICATION_BATCH`] of them and delivers it as one intake turn, whose idempotency key
+//! `MAX_ADJUDICATION_BATCH` of them and delivers it as one intake turn, whose idempotency key
 //! derives from the batch key and generation: a retry after a lost acknowledgement finds the
 //! turn already admitted. A turn that ends with reports undecided delivers them again as a new
 //! generation, up to [`MAX_TRIAGE_GENERATIONS`]; after that, or when a person cancels it, the

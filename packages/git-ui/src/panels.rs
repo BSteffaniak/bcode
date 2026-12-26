@@ -4,7 +4,7 @@
 //! bottom) beside the main column (the main content over the command log), where the main
 //! content may split into staged and unstaged sections. The layout is the source of truth:
 //! it owns the tree (which the user rearranges by dragging titles: swapping, docking and
-//! stacking panels into tabs), sizes, collapsed and closed windows, and focus. [`crate::view`]
+//! stacking panels into tabs), sizes, collapsed and closed windows, and focus. `crate::view`
 //! draws it with BMUX's `PanelLayoutComponent`. The configuration only feeds the layout's
 //! rules:
 //!

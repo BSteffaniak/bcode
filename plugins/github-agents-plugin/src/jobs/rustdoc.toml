@@ -47,4 +47,4 @@ change, where documenting the parts of a declaration on one line makes rustfmt s
 Follow the style of the code around, and wrap lines as it does.
 '''
 title = "Rustdoc accuracy"
-verify = "cargo doc --workspace --no-deps --locked"
+verify = 'RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --workspace --no-deps --locked --keep-going'

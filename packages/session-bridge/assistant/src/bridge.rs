@@ -331,7 +331,7 @@ impl Bridge {
     }
 
     /// Observe a conversation; snapshots arrive as
-    /// [`Served::Observation`] with the returned id.
+    /// `Served::Observation` with the returned id.
     ///
     /// # Errors
     ///

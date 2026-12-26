@@ -3,7 +3,7 @@
 //! Images cross the boundary as owned 8-bit grayscale buffers ([`GrayImage`]);
 //! Leptonica's `Pix` never escapes this module. Only directly linked backends
 //! provide these functions; otherwise they return
-//! [`Error::LinkedRuntimeUnavailable`].
+//! [`Error::LinkedRuntimeUnavailable`](crate::Error::LinkedRuntimeUnavailable).
 
 use crate::{ImageView, Result};
 

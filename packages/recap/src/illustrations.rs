@@ -10,6 +10,7 @@ use crate::{
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
 /// Enrich an accepted document with a small set of optional supporting illustrations.
+///
 /// Does nothing without a source description, or if an installed
 /// [`ProcessAdmission`](crate::process::ProcessAdmission) denies web access; without one,
 /// access is allowed. Cancellation still stops work.

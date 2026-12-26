@@ -1,6 +1,6 @@
 //! OS boundary for cooperative per-user ownership of the actual pipeline.
 //!
-//! Linux intentionally uses the canonical /run/user/<euid> location rather than
+//! Linux intentionally uses the canonical `/run/user/<euid>` location rather than
 //! an environment-selected directory: plugin and standalone processes must not
 //! accidentally choose distinct locks. The lock inode is never removed. Kernel
 //! descriptor lifetime releases ownership after normal exit or process death.
