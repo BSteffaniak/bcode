@@ -74,7 +74,7 @@ impl Default for CommandLog {
 }
 
 impl CommandLog {
-    /// Log retaining at most `capacity` records.
+    /// Log retaining at most `capacity` records (at least one).
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -248,7 +248,7 @@ impl GitInvocation {
 pub struct GitOutput {
     /// Standard output bytes.
     pub stdout: Vec<u8>,
-    /// Standard error bytes.
+    /// Standard error bytes; for a command run on a terminal, the text the terminal showed.
     pub stderr: Vec<u8>,
 }
 
@@ -329,7 +329,8 @@ impl GitRunner {
     /// Run an invocation.
     ///
     /// # Errors
-    /// * [`GitError::Io`] when git cannot be spawned or its input cannot be written.
+    /// * [`GitError::Io`] when git cannot be spawned, its input cannot be written or its exit
+    ///   status cannot be obtained.
     /// * [`GitError::Command`] when git exits unsuccessfully.
     pub fn run(&self, invocation: &GitInvocation) -> Result<GitOutput, GitError> {
         let started = Instant::now();

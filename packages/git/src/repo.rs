@@ -98,9 +98,10 @@ pub struct CommitOptions {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PushOptions {
-    /// Remote to push to, defaulting to the upstream remote.
+    /// Remote to push to; when absent git chooses it from its configuration.
     pub remote: Option<String>,
-    /// Refspec or branch, defaulting to the current branch's push target.
+    /// Refspec or branch, defaulting to the current branch's push target. Set `remote` too:
+    /// without it git reads this value as the remote.
     pub refspec: Option<String>,
     /// Use `--force-with-lease`.
     pub force_with_lease: bool,
@@ -143,7 +144,7 @@ pub enum ConflictSide {
 pub struct LogQuery {
     /// Revision or range to list; defaults to `HEAD`.
     pub revision: Option<String>,
-    /// Include all refs.
+    /// Include all refs; `revision` is then ignored.
     pub all: bool,
     /// Maximum commits.
     pub limit: usize,
@@ -151,7 +152,7 @@ pub struct LogQuery {
     pub skip: usize,
     /// Restrict to commits touching this path.
     pub path: Option<String>,
-    /// Message, author or content filter (`--grep`).
+    /// Commit message filter (`--grep`), a case-insensitive regular expression.
     pub grep: Option<String>,
     /// Author filter.
     pub author: Option<String>,
@@ -241,7 +242,8 @@ impl Repository {
         &self.runner
     }
 
-    /// Commands executed so far.
+    /// Records retained in the command log, oldest first: mutating and explicitly logged
+    /// commands, running or finished.
     #[must_use]
     pub fn command_log(&self) -> Vec<GitCommandRecord> {
         self.runner.log().records()
@@ -481,6 +483,7 @@ impl Repository {
     ///
     /// # Errors
     /// * [`GitError`] when git fails or output is malformed.
+    /// * [`GitError::Unsupported`] for [`DiffTarget::Untracked`] without exactly one path.
     pub fn diff(
         &self,
         target: &DiffTarget,
@@ -563,11 +566,12 @@ impl Repository {
         parse_unified_diff(&output)
     }
 
-    /// Paths changed by a commit (against its first parent), a stash, or a range.
+    /// Paths changed by a commit (against its first parent), a stash, a range, or the staged
+    /// changes.
     ///
     /// # Errors
     /// * [`GitError`] when git fails.
-    /// * [`GitError::Unsupported`] for worktree targets.
+    /// * [`GitError::Unsupported`] for [`DiffTarget::Unstaged`] and [`DiffTarget::Untracked`].
     pub fn changed_files(&self, target: &DiffTarget) -> Result<Vec<ChangedFile>, GitError> {
         let output = match target {
             DiffTarget::Commit(oid) => self.runner.read([
@@ -694,8 +698,9 @@ impl Repository {
     }
 
     /// Lines of untracked files, counted as added, by path. Files larger than `max_bytes`,
-    /// unreadable files, and paths beyond the first `max_files` are left out. A file with a
-    /// NUL byte in its first 8000 bytes counts as binary, as git decides.
+    /// unreadable files, anything but regular files (symbolic links included), and paths beyond
+    /// the first `max_files` are left out. A file with a NUL byte in its first 8000 bytes
+    /// counts as binary, as git decides.
     #[must_use]
     pub fn untracked_line_stats<'p>(
         &self,
@@ -713,7 +718,8 @@ impl Repository {
             .collect()
     }
 
-    /// Commits reachable from `HEAD` but not its upstream (unpushed commits).
+    /// Commits reachable from `HEAD` but not its upstream (unpushed commits). Empty when git
+    /// cannot list them, as without an upstream.
     ///
     /// # Errors
     /// * [`GitError::Io`] when git cannot be run.
@@ -786,7 +792,7 @@ impl Repository {
     /// Check out one path as it was in a revision.
     ///
     /// # Errors
-    /// * [`GitError`] when the path does not exist in the revision.
+    /// * [`GitError`] when the path does not exist in the revision or git fails.
     pub fn checkout_path(&self, revision: &str, path: &str) -> Result<(), GitError> {
         self.with_paths(&["checkout", revision], &[path])
     }
@@ -858,7 +864,7 @@ impl Repository {
             .to_owned())
     }
 
-    /// Commits reachable from `to` but not `from`.
+    /// Commits reachable from `to` but not `from`, at most 10,000.
     ///
     /// # Errors
     /// * [`GitError`] when git fails.
@@ -929,10 +935,11 @@ impl Repository {
         parse::parse_stashes(&output)
     }
 
-    /// `HEAD` reflog, newest first.
+    /// `HEAD` reflog, newest first. Empty when the git command fails.
     ///
     /// # Errors
-    /// * [`GitError`] when git fails or output is malformed.
+    /// * [`GitError::Io`] when git cannot be run.
+    /// * [`GitError::Parse`] when output is malformed.
     pub fn reflog(&self, limit: usize) -> Result<Vec<ReflogEntry>, GitError> {
         let limit = format!("--max-count={limit}");
         match self
@@ -986,7 +993,7 @@ impl Repository {
     /// Resolve a revision to a full object id.
     ///
     /// # Errors
-    /// * [`GitError`] when the revision does not exist.
+    /// * [`GitError`] when the revision does not exist or git fails.
     pub fn rev_parse(&self, revision: &str) -> Result<String, GitError> {
         Ok(self
             .runner
@@ -998,7 +1005,7 @@ impl Repository {
     /// Merge base of two revisions.
     ///
     /// # Errors
-    /// * [`GitError`] when no merge base exists.
+    /// * [`GitError`] when no merge base exists or git fails.
     pub fn merge_base(&self, left: &str, right: &str) -> Result<String, GitError> {
         Ok(self
             .runner
@@ -1072,7 +1079,8 @@ impl Repository {
     }
 
     /// Discard all changes to paths: restore tracked paths from `HEAD` and delete untracked
-    /// ones. Conflicted or staged-only paths are restored in both index and worktree.
+    /// ones. Conflicted or staged-only paths are restored in both index and worktree. Before the
+    /// first commit, tracked paths are only removed from the index; their files stay.
     ///
     /// # Errors
     /// * [`GitError`] when git fails or an untracked file cannot be removed.
@@ -1105,6 +1113,7 @@ impl Repository {
     ///
     /// # Errors
     /// * [`GitError::Command`] when the patch does not apply cleanly.
+    /// * [`GitError::Io`] when git cannot be run.
     pub fn apply_patch(
         &self,
         patch: &str,
@@ -1273,6 +1282,8 @@ impl Repository {
 
     /// Prefill text from a file-backed commit message source, or `None` when it is absent or
     /// blank. [`CommitMessageSource::Env`] belongs to the caller and always yields `None`.
+    /// Anything but a regular file of at most 1 MiB is ignored, as is a
+    /// [`CommitMessageSource::EditMsg`] that only repeats the message of `HEAD`.
     ///
     /// Drafts keep `#` lines (they are content); git-generated files and templates have
     /// comment lines stripped as `git commit` would.
@@ -1307,7 +1318,7 @@ impl Repository {
     /// environment and for an unset `commit.template`.
     ///
     /// # Errors
-    /// * [`GitError`] when git fails reading `commit.template`.
+    /// * [`GitError::Io`] when git cannot be run to read `commit.template`.
     pub fn commit_message_path(
         &self,
         source: CommitMessageSource,
@@ -1331,7 +1342,7 @@ impl Repository {
     /// Store an unsent commit message as bcode's draft; blank text removes the draft.
     ///
     /// # Errors
-    /// * [`GitError`] when the file cannot be written.
+    /// * [`GitError`] when the file cannot be written or removed.
     pub fn save_commit_draft(&self, message: &str) -> Result<(), GitError> {
         let path = self.paths.git_dir.join(BCODE_COMMIT_DRAFT);
         if message.trim().is_empty() {
@@ -1386,7 +1397,8 @@ impl Repository {
         }
     }
 
-    /// Reword `HEAD` or an older commit on the current branch.
+    /// Reword `HEAD` or an older commit on the current branch. Rewording `HEAD` amends it, so
+    /// staged changes go into the commit too.
     ///
     /// # Errors
     /// * [`GitError`] when the rebase stops or git fails.
@@ -1513,10 +1525,11 @@ impl Repository {
             .map(drop)
     }
 
-    /// Continue the in-progress rebase, merge, cherry-pick or revert.
+    /// Continue the in-progress rebase, merge, cherry-pick, revert or mailbox application.
     ///
     /// # Errors
     /// * [`GitError`] when the operation stops again or git fails.
+    /// * [`GitError::Unsupported`] when there is nothing to continue, also while bisecting.
     pub fn continue_operation(&self) -> Result<(), GitError> {
         let command = match self.operation() {
             RepoOperation::Rebasing => vec!["rebase", "--continue"],
@@ -1537,6 +1550,7 @@ impl Repository {
     ///
     /// # Errors
     /// * [`GitError`] when git fails.
+    /// * [`GitError::Unsupported`] when there is nothing to abort.
     pub fn abort_operation(&self) -> Result<(), GitError> {
         let command = match self.operation() {
             RepoOperation::Rebasing => vec!["rebase", "--abort"],
@@ -1552,10 +1566,11 @@ impl Repository {
         self.runner.write(command).map(drop)
     }
 
-    /// Skip the current commit of the in-progress rebase or cherry-pick.
+    /// Skip the current commit of the in-progress rebase, cherry-pick or revert.
     ///
     /// # Errors
     /// * [`GitError`] when git fails.
+    /// * [`GitError::Unsupported`] when none of these is in progress.
     pub fn skip_operation(&self) -> Result<(), GitError> {
         let command = match self.operation() {
             RepoOperation::Rebasing => vec!["rebase", "--skip"],
@@ -1637,7 +1652,7 @@ impl Repository {
     /// Create a branch at `start` (default `HEAD`), optionally checking it out.
     ///
     /// # Errors
-    /// * [`GitError`] when the name is invalid or exists.
+    /// * [`GitError`] when the name is invalid or exists, or git fails.
     pub fn create_branch(
         &self,
         name: &str,
@@ -1656,7 +1671,7 @@ impl Repository {
     /// Rename a branch.
     ///
     /// # Errors
-    /// * [`GitError`] when the new name is invalid or exists.
+    /// * [`GitError`] when the new name is invalid or exists, or git fails.
     pub fn rename_branch(&self, old: &str, new: &str) -> Result<(), GitError> {
         self.runner.write(["branch", "-m", old, new]).map(drop)
     }
@@ -1664,7 +1679,7 @@ impl Repository {
     /// Delete a local branch.
     ///
     /// # Errors
-    /// * [`GitError`] when the branch is unmerged and `force` is false.
+    /// * [`GitError`] when the branch is unmerged and `force` is false, or git fails.
     pub fn delete_branch(&self, name: &str, force: bool) -> Result<(), GitError> {
         let flag = if force { "-D" } else { "-d" };
         self.runner.write(["branch", flag, name]).map(drop)
@@ -1720,6 +1735,7 @@ impl Repository {
     /// # Errors
     /// * [`GitError`] when the branch has no upstream, the fetch fails, or the branch has
     ///   diverged from its upstream or its worktree's changes are in the way.
+    /// * [`GitError::Unsupported`] when the upstream name has no `/` separating a remote.
     pub fn fast_forward(&self, branch: &Branch) -> Result<(), GitError> {
         let upstream = branch
             .upstream
@@ -1774,7 +1790,8 @@ impl Repository {
         self.runner.write(args).map(drop)
     }
 
-    /// Pull the current branch from its upstream.
+    /// Pull the current branch from its upstream. `rebase` forces rebasing or merging; `None`
+    /// leaves the choice to git's configuration.
     ///
     /// # Errors
     /// * [`GitError`] when the pull fails or conflicts.
@@ -1816,7 +1833,7 @@ impl Repository {
     /// Add a remote.
     ///
     /// # Errors
-    /// * [`GitError`] when the name exists or is invalid.
+    /// * [`GitError`] when the name exists or is invalid, or git fails.
     pub fn add_remote(&self, name: &str, url: &str) -> Result<(), GitError> {
         self.runner.write(["remote", "add", name, url]).map(drop)
     }
@@ -1824,7 +1841,7 @@ impl Repository {
     /// Remove a remote.
     ///
     /// # Errors
-    /// * [`GitError`] when the remote does not exist.
+    /// * [`GitError`] when the remote does not exist or git fails.
     pub fn remove_remote(&self, name: &str) -> Result<(), GitError> {
         self.runner.write(["remote", "remove", name]).map(drop)
     }
@@ -1832,7 +1849,7 @@ impl Repository {
     /// Rename a remote.
     ///
     /// # Errors
-    /// * [`GitError`] when the remote does not exist or the name is taken.
+    /// * [`GitError`] when the remote does not exist, the name is taken, or git fails.
     pub fn rename_remote(&self, old: &str, new: &str) -> Result<(), GitError> {
         self.runner.write(["remote", "rename", old, new]).map(drop)
     }
@@ -1840,7 +1857,7 @@ impl Repository {
     /// Change a remote URL.
     ///
     /// # Errors
-    /// * [`GitError`] when the remote does not exist.
+    /// * [`GitError`] when the remote does not exist or git fails.
     pub fn set_remote_url(&self, name: &str, url: &str) -> Result<(), GitError> {
         self.runner
             .write(["remote", "set-url", name, url])
@@ -1849,10 +1866,10 @@ impl Repository {
 
     // ----- tags -----
 
-    /// Create a lightweight or annotated tag.
+    /// Create a lightweight or annotated tag; it is annotated when `message` is given.
     ///
     /// # Errors
-    /// * [`GitError`] when the tag exists or the name is invalid.
+    /// * [`GitError`] when the tag exists, the name is invalid, or git fails.
     pub fn create_tag(
         &self,
         name: &str,
@@ -1872,7 +1889,7 @@ impl Repository {
     /// Delete a local tag.
     ///
     /// # Errors
-    /// * [`GitError`] when the tag does not exist.
+    /// * [`GitError`] when the tag does not exist or git fails.
     pub fn delete_tag(&self, name: &str) -> Result<(), GitError> {
         self.runner.write(["tag", "--delete", name]).map(drop)
     }
@@ -1931,15 +1948,16 @@ impl Repository {
     /// Drop a stash.
     ///
     /// # Errors
-    /// * [`GitError`] when the entry does not exist.
+    /// * [`GitError`] when the entry does not exist or git fails.
     pub fn stash_drop(&self, selector: &str) -> Result<(), GitError> {
         self.runner.write(["stash", "drop", selector]).map(drop)
     }
 
-    /// Rename a stash entry.
+    /// Rename a stash entry, which moves it to the top of the stash list.
     ///
     /// # Errors
-    /// * [`GitError`] when git fails.
+    /// * [`GitError`] when git fails. The entry is dropped before it is stored again, so a
+    ///   failure to store leaves it out of the list.
     pub fn stash_rename(&self, entry: &StashEntry, message: &str) -> Result<(), GitError> {
         self.stash_drop(&entry.selector())?;
         let message = format!("--message={message}");
@@ -1951,7 +1969,7 @@ impl Repository {
     /// Create a branch from a stash entry.
     ///
     /// # Errors
-    /// * [`GitError`] when the branch exists or the stash conflicts.
+    /// * [`GitError`] when the branch exists, the stash conflicts, or git fails.
     pub fn stash_branch(&self, name: &str, selector: &str) -> Result<(), GitError> {
         self.runner
             .write(["stash", "branch", name, selector])
@@ -1986,7 +2004,8 @@ impl Repository {
 
     // ----- worktrees and submodules -----
 
-    /// Add a worktree for a new or existing branch.
+    /// Add a worktree for a new or existing branch. `start` is where a new branch (`create`)
+    /// begins; it is ignored for an existing one.
     ///
     /// # Errors
     /// * [`GitError`] when the path exists or git fails.
@@ -2011,7 +2030,7 @@ impl Repository {
     /// Remove a worktree.
     ///
     /// # Errors
-    /// * [`GitError`] when the worktree is dirty and `force` is false.
+    /// * [`GitError`] when the worktree is dirty and `force` is false, or git fails.
     pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<(), GitError> {
         let path = path.to_string_lossy();
         let mut args = vec!["worktree", "remove"];

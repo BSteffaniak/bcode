@@ -19,7 +19,8 @@ pub const RECORD: char = '\u{1e}';
 /// Parse `git status --porcelain=v2 --branch -z` output.
 ///
 /// # Errors
-/// * [`GitError::Parse`] for records with missing fields.
+/// * [`GitError::Parse`] for records with missing fields, an unknown record type or an unknown
+///   conflict code.
 pub fn parse_status(output: &str) -> Result<StatusSnapshot, GitError> {
     let mut snapshot = StatusSnapshot::default();
     let mut records = output.split('\0').filter(|record| !record.is_empty());
@@ -413,6 +414,9 @@ pub fn parse_worktrees(output: &str) -> Vec<Worktree> {
 }
 
 /// Parse `git submodule status` output.
+///
+/// # Panics
+/// * When a line starts with a multi-byte character, which git's status markers never are.
 #[must_use]
 pub fn parse_submodules(output: &str) -> Vec<Submodule> {
     output
