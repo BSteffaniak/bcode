@@ -744,8 +744,23 @@ its one canonical path. Catalog publication and actor adoption occur only after 
 Versioned operation receipts under `.derivation-operations/` hold request fingerprints, monotonic
 progress, destination identity, and immutable terminal outcomes. They are operation coordination,
 not canonical transcript authority. Identical retries return the same terminal result; conflicting
-duplicates fail closed. Explicit bounded housekeeping may remove only staging owned by nonterminal
-receipts and never removes canonical destinations or terminal receipts.
+duplicates fail closed. A retry that arrives while the operation runs waits for it and returns its
+result; it never touches the running operation's staging or receipt. Leftovers of a call that ended
+without an outcome are removed only once no call runs the operation. Explicit bounded housekeeping
+may remove only staging owned by nonterminal receipts and never removes canonical destinations or terminal receipts.
+
+A derivation whose lineage selects a source prompt starts right before that prompt, possibly in the
+middle of the source's work. That work stays with the source:
+
+* Submissions not delivered or cancelled within the prefix are left out, so the destination never
+  runs them.
+* Turns, runtime work, and tool calls the prefix leaves open are recorded as ended.
+* Permission requests the prefix leaves unanswered, including those of pages, are recorded as not
+  approved. The source's own requests stay pending, and only there can they be answered.
+* Events that name operations only the source can own or continue, such as durable interactions,
+  turn continuations, delegation queues, outcome ledgers, and milestones, are not copied.
+* A conversation with a native harness is copied as plain user and assistant messages. The native
+  session keeps its one owner.
 
 Cancellation is checked before reads, after bounded writes, before finalization, and immediately
 before publication. Cancellation and failures remove operation-owned staging and cannot expose a

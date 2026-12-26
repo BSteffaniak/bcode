@@ -5120,3 +5120,160 @@ async fn history_pages_aggregate_events_resume_mid_event_and_skip_empty_events()
     let (ids, _) = read_all_history(&reopened, session_id, 4).await;
     assert_eq!(ids, expected);
 }
+
+/// Fork the source right before one listed prompt, the way `/fork` does.
+async fn fork_before(
+    sessions: &SessionManager,
+    source: SessionId,
+    sequence: u64,
+) -> (String, SessionId) {
+    use bcode_session_models as models;
+    let snapshot = sessions.session_derivation_snapshot(source).await.unwrap();
+    let position = sessions
+        .session_derivation_prompt_position(source, snapshot.generation, sequence)
+        .await
+        .unwrap();
+    let operation_id = models::SessionDerivationOperationId::new();
+    let outcome = sessions
+        .derive_session(models::SessionDerivationRequest {
+            version: models::SESSION_DERIVATION_CONTRACT_VERSION,
+            operation_id,
+            idempotency_key: operation_id.to_string(),
+            source: snapshot,
+            source_policy: models::SessionDerivationSourcePolicy::StablePrefix,
+            cutoff_sequence: position.cutoff_sequence,
+            destination_working_directory: None,
+            destination_name: None,
+            initial_draft: Some(position.text.clone()),
+            lineage: models::SessionDerivationLineage {
+                producer: "bcode.test".into(),
+                operation_kind: "bcode.test/fork".into(),
+                selected_source_sequence: Some(sequence),
+            },
+        })
+        .await
+        .unwrap();
+    let models::SessionDerivationTerminalOutcome::Succeeded { session, .. } = outcome else {
+        panic!("fork failed: {outcome:?}");
+    };
+    (position.text, session.id)
+}
+
+#[tokio::test]
+async fn prompts_delivered_to_a_native_agent_can_be_forked() {
+    use bcode_session_models::SessionEventKind;
+    let root = tempfile::tempdir().unwrap();
+    let (sessions, owner) = execution_fixture(root.path()).await;
+    let mut accepted = page(&owner);
+    accepted.observations[0].observation_id = "accepted".into();
+    accepted.observations[0].kind = HarnessObservationKind::SubmissionAccepted {
+        submission_id: "execution-input".into(),
+        attempt_id: "execution-attempt".into(),
+        native_turn_id: "turn".into(),
+    };
+    accepted.next_after = Some("accepted".into());
+    sessions
+        .commit_external_harness_page(&owner, None, &accepted, Vec::new())
+        .await
+        .unwrap();
+    sessions
+        .commit_external_harness_page(&owner, Some("accepted"), &page(&owner), Vec::new())
+        .await
+        .unwrap();
+    // Only a confirmed native session takes a second prompt.
+    let binding = HarnessSessionBinding {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        session_id: owner.session_id.to_string(),
+        instance_id: "fixture".into(),
+        native_session_id: "native-confirmed".into(),
+        native_version: "fixture-v1".into(),
+        generation: owner.generation,
+    };
+    let mut confirmed = page(&owner);
+    confirmed.observations[0].observation_id = "confirmed".into();
+    confirmed.observations[0].native_correlations.clear();
+    confirmed.observations[0].kind = HarnessObservationKind::BindingConfirmed {
+        open_id: "open".into(),
+        binding: binding.clone(),
+    };
+    confirmed.next_after = Some("confirmed".into());
+    sessions
+        .commit_external_harness_page(&owner, Some("native-cursor"), &confirmed, Vec::new())
+        .await
+        .unwrap();
+    let second = HarnessRequest {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: "second-submit".into(),
+        instance: instance(),
+        kind: HarnessRequestKind::Submit {
+            target: HarnessSessionTarget::Confirmed { session: binding },
+            submission: HarnessSubmission {
+                submission_id: "second-input".into(),
+                attempt_id: "second-attempt".into(),
+                session_id: owner.session_id.to_string(),
+                generation: owner.generation,
+                text: bcode_session_models::external_harness::with_host_note(
+                    &["Bash: denied".to_owned()],
+                    "second prompt",
+                ),
+                placement: HarnessPlacement::NextTurn,
+            },
+        },
+    };
+    sessions
+        .claim_external_harness_request(&owner, &second)
+        .await
+        .unwrap();
+
+    let snapshot = sessions
+        .session_derivation_snapshot(owner.session_id)
+        .await
+        .unwrap();
+    let listed = sessions
+        .session_derivation_prompt_candidates(
+            owner.session_id,
+            bcode_session_models::SessionDerivationPromptQuery {
+                generation: snapshot.generation,
+                before_sequence: None,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap()
+        .candidates;
+    assert_eq!(
+        listed
+            .iter()
+            .map(|candidate| candidate.preview.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from(["execution", "second prompt"])
+    );
+    for candidate in listed {
+        let (draft, fork) = fork_before(&sessions, owner.session_id, candidate.sequence).await;
+        assert_eq!(draft, candidate.preview);
+        let said = sessions
+            .session_history(fork)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                SessionEventKind::UserMessage { text, .. }
+                | SessionEventKind::AssistantMessage { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if draft == "execution" {
+            assert_eq!(said, Vec::<String>::new());
+        } else {
+            assert_eq!(said, ["execution", "retained offline"]);
+        }
+        // The native session keeps its one owner; the fork runs like any other session.
+        assert!(
+            sessions
+                .session_external_harness_state(fork)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}

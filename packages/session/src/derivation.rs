@@ -25,6 +25,7 @@ use std::sync::{
 use std::sync::{Mutex as StdMutex, OnceLock};
 use tokio::sync::watch;
 
+pub mod prompt_fork;
 
 const DERIVATION_EVENT_PAGE_SIZE: usize = 256;
 const STAGING_DIRECTORY: &str = ".derivation-staging";
@@ -655,6 +656,7 @@ impl SessionManager {
             destination_sequence += 1;
         }
 
+        let mut fork = prompt_fork::PromptFork::new(request);
         let mut sequence_map = BTreeMap::new();
         let mut cursor = None;
         let mut copied_events = 0_u64;
@@ -691,7 +693,10 @@ impl SessionManager {
                 if !is_copyable_derivation_event(&source_event.kind) {
                     continue;
                 }
-                let kind = rewrite_derived_event_kind(source_event.kind.clone(), &sequence_map);
+                let kinds = fork.adapt(self, &source_event).await?;
+                if kinds.is_empty() {
+                    continue;
+                }
                 let event_bytes = u64::try_from(
                     serde_json::to_vec(&source_event)
                         .map_err(|error| SessionError::DerivationSerialization(error.to_string()))?
@@ -701,19 +706,22 @@ impl SessionManager {
                 copied_bytes = copied_bytes.saturating_add(event_bytes);
                 page_bytes = page_bytes.saturating_add(event_bytes);
                 copied_events = copied_events.saturating_add(1);
-                sequence_map.insert(source_event.sequence, destination_sequence);
-                batch.push((
-                    SessionEvent {
-                        schema_version: CURRENT_SESSION_EVENT_SCHEMA_VERSION,
-                        sequence: destination_sequence,
-                        timestamp_ms: source_event.timestamp_ms,
-                        session_id: destination_id,
-                        provenance: Some(copy_event_provenance(&source_event)),
-                        kind,
-                    },
-                    Some(source_event.timestamp_ms),
-                ));
-                destination_sequence += 1;
+                for kind in kinds {
+                    let kind = rewrite_derived_event_kind(kind, &sequence_map);
+                    sequence_map.insert(source_event.sequence, destination_sequence);
+                    batch.push((
+                        SessionEvent {
+                            schema_version: CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+                            sequence: destination_sequence,
+                            timestamp_ms: source_event.timestamp_ms,
+                            session_id: destination_id,
+                            provenance: Some(copy_event_provenance(&source_event)),
+                            kind,
+                        },
+                        Some(source_event.timestamp_ms),
+                    ));
+                    destination_sequence += 1;
+                }
             }
             db.append_event_batch(&batch).await?;
             self.metrics
@@ -772,6 +780,24 @@ impl SessionManager {
             });
         }
         let derived_at_ms = self.next_activity_timestamp_ms();
+        let settled = fork
+            .settle(&db, derived_at_ms)
+            .await?
+            .into_iter()
+            .map(|kind| {
+                let event = SessionEvent {
+                    schema_version: CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+                    sequence: destination_sequence,
+                    timestamp_ms: derived_at_ms,
+                    session_id: destination_id,
+                    provenance: None,
+                    kind,
+                };
+                destination_sequence += 1;
+                (event, Some(derived_at_ms))
+            })
+            .collect::<Vec<_>>();
+        db.append_event_batch(&settled).await?;
         let lineage = SessionEvent {
             schema_version: CURRENT_SESSION_EVENT_SCHEMA_VERSION,
             sequence: destination_sequence,
@@ -963,23 +989,45 @@ pub fn rewrite_derived_event_kind(
             compacted_through_sequence,
         } => SessionEventKind::ContextCompacted {
             summary,
-            compacted_through_sequence: sequence_map
-                .get(&compacted_through_sequence)
-                .copied()
-                .unwrap_or(compacted_through_sequence),
+            compacted_through_sequence: derived_boundary(compacted_through_sequence, sequence_map),
         },
         SessionEventKind::ProviderContextCompacted {
             snapshot,
             compacted_through_sequence,
         } => SessionEventKind::ProviderContextCompacted {
             snapshot,
-            compacted_through_sequence: sequence_map
-                .get(&compacted_through_sequence)
-                .copied()
-                .unwrap_or(compacted_through_sequence),
+            compacted_through_sequence: derived_boundary(compacted_through_sequence, sequence_map),
+        },
+        SessionEventKind::SubmissionRecoveryAuthorized {
+            submission_id,
+            expected_accepted_sequence,
+            operation_id,
+            descriptor,
+        } => SessionEventKind::SubmissionRecoveryAuthorized {
+            submission_id,
+            expected_accepted_sequence: derived_boundary(expected_accepted_sequence, sequence_map),
+            operation_id,
+            descriptor,
+        },
+        SessionEventKind::SubmissionPendingCancelled {
+            submission_id,
+            expected_accepted_sequence,
+            operation_id,
+        } => SessionEventKind::SubmissionPendingCancelled {
+            submission_id,
+            expected_accepted_sequence: derived_boundary(expected_accepted_sequence, sequence_map),
+            operation_id,
         },
         other => other,
     }
+}
+
+/// The destination sequence of `source`, or of the last copied event before it.
+fn derived_boundary(source: u64, sequence_map: &BTreeMap<u64, u64>) -> u64 {
+    sequence_map
+        .range(..=source)
+        .next_back()
+        .map_or(source, |(_, destination)| *destination)
 }
 
 fn copy_event_provenance(event: &SessionEvent) -> SessionEventProvenance {

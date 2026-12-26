@@ -601,7 +601,7 @@ pub enum SessionError {
     /// A bounded derivation prompt query exceeded its portable contract limit.
     #[error("session derivation prompt limit {actual} exceeds maximum {maximum}")]
     DerivationPromptLimit { actual: usize, maximum: usize },
-    /// The selected derivation prompt does not identify a canonical user message.
+    /// The selected derivation prompt does not identify a prompt that candidates can list.
     #[error("session derivation prompt not found: {session_id} sequence={sequence}")]
     DerivationPromptNotFound {
         session_id: SessionId,
@@ -708,8 +708,9 @@ impl SessionError {
 fn session_derivation_prompt_candidate(
     entry: &SessionInputHistoryEntry,
 ) -> SessionDerivationPromptCandidate {
+    let text = derivation::prompt_fork::authored_text(&entry.text);
     let (preview, truncated) =
-        bounded_utf8_prefix(&entry.text, MAX_SESSION_DERIVATION_PROMPT_PREVIEW_BYTES);
+        bounded_utf8_prefix(text, MAX_SESSION_DERIVATION_PROMPT_PREVIEW_BYTES);
     SessionDerivationPromptCandidate {
         sequence: entry.sequence,
         timestamp_ms: entry.timestamp_ms,
@@ -3489,46 +3490,16 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error when the generation changed or the selected sequence is not a user
-    /// message.
+    /// Returns an error when the generation changed or the selected sequence is not a prompt.
     pub async fn session_derivation_prompt(
         &self,
         session_id: SessionId,
         generation: u64,
         sequence: u64,
     ) -> Result<String, SessionError> {
-        let before = self.current_session_generation(session_id).await?;
-        if before != generation {
-            return Err(SessionError::DerivationGenerationChanged {
-                session_id,
-                expected: generation,
-                current: before,
-            });
-        }
-        let event = self
-            .session_events_range(session_id, sequence, sequence, 1)
-            .await?
-            .into_iter()
-            .next();
-        let Some(SessionEvent {
-            kind: SessionEventKind::UserMessage { text, .. },
-            ..
-        }) = event
-        else {
-            return Err(SessionError::DerivationPromptNotFound {
-                session_id,
-                sequence,
-            });
-        };
-        let after = self.current_session_generation(session_id).await?;
-        if after != generation {
-            return Err(SessionError::DerivationGenerationChanged {
-                session_id,
-                expected: generation,
-                current: after,
-            });
-        }
-        Ok(text)
+        self.session_derivation_prompt_position(session_id, generation, sequence)
+            .await
+            .map(|position| position.text)
     }
 
     /// Return user-submitted prompts for input-history navigation.

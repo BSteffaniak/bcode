@@ -580,3 +580,87 @@ async fn bounded_metadata_pages_reject_stale_generation_and_invalid_limits() {
     assert!(validate_checkpoint(&*db, 3).await.is_err());
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_fork_starts_after_an_answered_question_and_after_an_open_one() {
+    for answered in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let session = SessionId::new();
+        let (db, initial) = prepare_terminal_fixture(root.path(), session).await;
+        let next = if answered {
+            let first = lookup(db.database(), &initial.key).await.unwrap().unwrap();
+            let mut completion = complete(&first);
+            completion.request_event_sequence = 1;
+            completion.exchange_request_event_sequence = 2;
+            let events = <[SessionEvent; 3]>::from(terminal_events(session, &completion));
+            let tx = db.database().begin_transaction().await.unwrap();
+            for event in events {
+                crate::db::append_event_projections(&*tx, &event, None)
+                    .await
+                    .unwrap();
+            }
+            tx.commit().await.unwrap();
+            7
+        } else {
+            4
+        };
+        let mut prompt = event(session, next, initial);
+        prompt.kind = SessionEventKind::UserMessage {
+            client_id: bcode_session_models::ClientId::new(),
+            text: "after the question".into(),
+            admission: bcode_session_models::TurnAdmissionMetadata::default(),
+        };
+        db.append_event(&prompt).await.unwrap();
+        db.close().await.unwrap();
+
+        let manager = crate::SessionManager::persistent(root.path()).unwrap();
+        let source = manager.session_derivation_snapshot(session).await.unwrap();
+        let position = manager
+            .session_derivation_prompt_position(session, source.generation, next)
+            .await
+            .unwrap();
+        assert_eq!(position.text, "after the question");
+        assert_eq!(position.cutoff_sequence, next - 1);
+        let operation_id = bcode_session_models::SessionDerivationOperationId::new();
+        let outcome = manager
+            .derive_session(bcode_session_models::SessionDerivationRequest {
+                version: bcode_session_models::SESSION_DERIVATION_CONTRACT_VERSION,
+                operation_id,
+                idempotency_key: operation_id.to_string(),
+                source,
+                source_policy: bcode_session_models::SessionDerivationSourcePolicy::StablePrefix,
+                cutoff_sequence: position.cutoff_sequence,
+                destination_working_directory: None,
+                destination_name: None,
+                initial_draft: Some(position.text),
+                lineage: bcode_session_models::SessionDerivationLineage {
+                    producer: "bcode.test".into(),
+                    operation_kind: "bcode.test/fork".into(),
+                    selected_source_sequence: Some(next),
+                },
+            })
+            .await
+            .unwrap();
+        let bcode_session_models::SessionDerivationTerminalOutcome::Succeeded { session, .. } =
+            outcome
+        else {
+            panic!("fork failed (answered: {answered}): {outcome:?}");
+        };
+        let history = manager.session_history(session.id).await.unwrap();
+        let results = history
+            .iter()
+            .filter_map(|event| match &event.kind {
+                SessionEventKind::ToolInvocationResultRecorded { record } => Some(record),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        // The model always sees one result for the call it made.
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].is_error, !answered);
+        assert!(!history.iter().any(|event| matches!(
+            event.kind,
+            SessionEventKind::DurableInteractionCommitted { .. }
+                | SessionEventKind::UserMessage { .. }
+        )));
+    }
+}

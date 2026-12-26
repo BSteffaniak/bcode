@@ -2677,6 +2677,15 @@ const fn validate_derivation_string(
     Ok(())
 }
 
+/// One selected prompt and where a session that starts right before it cuts the source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDerivationPromptPosition {
+    /// Complete prompt text.
+    pub text: String,
+    /// Inclusive cutoff that ends right before the prompt entered the conversation.
+    pub cutoff_sequence: u64,
+}
+
 /// Bounded query for user prompt candidates in a stable source snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDerivationPromptQuery {
