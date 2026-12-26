@@ -20,7 +20,9 @@
 //!
 //! Scripts are sandboxed: there is no module loader (so no `import`, and no `std` or `os`
 //! modules), no filesystem, network or process access, no `performance`, `Date.now()`,
-//! argument-less `new Date()` or `Math.random()`. `wf.now()` is the engine clock.
+//! argument-less `new Date()` or `Math.random()`. `wf.now()` is the engine clock. The removal of
+//! ambient time is incomplete: the original `Date` constructor, including its `now`, is still
+//! reachable as `Object.getPrototypeOf(Date)`.
 
 mod plugin;
 mod quickjs;
@@ -65,7 +67,8 @@ fn diagnostic(failure: &ScriptFailure, text: &str) -> Diagnostic {
     Diagnostic::error(code, failure.message.clone())
 }
 
-/// An export as JSON, `None` when the module does not export it.
+/// An export as JSON, `None` when the module does not export it or its value has no JSON form,
+/// such as a function.
 fn export_json<'js>(
     ctx: &Ctx<'js>,
     namespace: &Object<'js>,

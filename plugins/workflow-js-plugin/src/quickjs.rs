@@ -4,9 +4,9 @@
 //! session's allocator and the deadline by the interrupt handler. Either breach is recorded in
 //! the session and is final: from then on the interrupt handler stops the script with an
 //! uncatchable error at every check, and the execution fails with the breached limit whatever
-//! the script did with the errors it saw. Engine errors are never classified by their text, so
-//! a script cannot imitate a limit, and it cannot hide one by catching the error (which, when
-//! the heap is full, can be a plain `null`) and returning normally.
+//! the script did with the errors it saw. Limit breaches are never recognized by an error's
+//! text, so a script cannot imitate a limit, and it cannot hide one by catching the error (which,
+//! when the heap is full, can be a plain `null`) and returning normally.
 //! Its context has the pure ECMAScript intrinsics only: no `performance`, no weak references
 //! (their collection timing is not deterministic), no module loader, and none of the
 //! `quickjs-libc` `std` or `os` modules. The prelude adds `wf` and `console` and removes ambient
@@ -286,8 +286,8 @@ fn awaited(result: Result<Awaited, ScriptCallError>) -> String {
     .to_string()
 }
 
-/// Install the natives the prelude binds `wf` to. Without a context, every call fails as
-/// unavailable, as at module scope during a load.
+/// Install the natives the prelude binds `wf` to. Without a context, as at module scope during a
+/// load, `log`, `enter` and `leave` do nothing and every other call fails as unavailable.
 #[allow(clippy::too_many_lines)]
 fn natives<'js>(ctx: &Ctx<'js>, context: Option<&ScriptContext>) -> rquickjs::Result<Object<'js>> {
     let object = Object::new(ctx.clone())?;
