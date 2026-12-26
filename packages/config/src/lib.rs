@@ -1688,7 +1688,8 @@ pub struct SkillsConfig {
     /// Maximum characters stored in a skill context transcript preview.
     #[serde(default = "default_skill_preview_chars")]
     pub preview_max_chars: std::num::NonZeroUsize,
-    /// Whether symlinks are followed while discovering skill files.
+    /// Whether a skill root that is itself a symlink is scanned. Symlinks inside a root are always
+    /// followed.
     #[serde(default = "default_true")]
     pub follow_symlinks: bool,
     /// Additional skill source paths.
@@ -1884,7 +1885,7 @@ pub struct SkillPromptConfig {
     /// Omitted values include complete descriptions.
     #[serde(default)]
     pub max_description_chars: Option<std::num::NonZeroUsize>,
-    /// Whether skill source paths are included in the prompt catalog.
+    /// Whether skill source labels are included in the prompt catalog. Skill paths always are.
     #[serde(default = "default_true")]
     pub include_sources: bool,
     /// Whether skill keywords are included in the prompt catalog.
@@ -2275,7 +2276,7 @@ impl Default for SessionSearchConfig {
 #[config_doc(section = "session_storage")]
 #[serde(default, deny_unknown_fields)]
 pub struct SessionStorageConfig {
-    /// Allow automatic lossless storage transitions once the maintenance implementation is ready.
+    /// Allow automatic lossless storage transitions.
     /// Does not disable access tracking or decoding existing compressed data.
     pub enabled: bool,
     /// Inactivity before light compression; must be positive and less than `deep_after_days`.
@@ -3130,7 +3131,8 @@ pub struct TuiConfig {
     #[config_doc(nested)]
     #[serde(default)]
     pub theme: TuiThemeConfig,
-    /// Terminal color depth: `auto` follows terminal detection.
+    /// Terminal color depth: `auto` emits full color unless `NO_COLOR` or a dumb terminal rules
+    /// it out.
     #[serde(default)]
     pub color_depth: TuiColorDepth,
     /// Make every animation instant or still: activity spinners, focus sweeps,
@@ -3177,7 +3179,8 @@ pub enum TuiTranscriptScrollbar {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum TuiColorDepth {
-    /// Follow terminal capability detection (`NO_COLOR`, `COLORTERM`, `TERM`).
+    /// Emit no colors under `NO_COLOR` or a dumb terminal, else 24-bit colors. Terminals with
+    /// fewer colors need an explicit depth.
     #[default]
     Auto,
     /// Emit 24-bit colors unchanged.
@@ -4674,7 +4677,7 @@ pub struct ModelConfig {
     #[config_doc(nested, map_key = "<provider-or-model>")]
     #[serde(default)]
     pub metadata: BTreeMap<String, ModelMetadataConfig>,
-    /// Declarative model ignore rules keyed by provider id.
+    /// Declarative model ignore rules keyed by provider plugin id.
     #[config_doc(nested, map_key = "<provider>")]
     #[serde(default)]
     pub ignored: BTreeMap<String, ModelIgnoreConfig>,
@@ -5300,11 +5303,11 @@ pub enum CompactionBackend {
 
 /// Default per-result tool output budget, in characters.
 ///
-/// Roughly 4,000 tokens: whole source files of a few hundred lines, `artifact.read` slices of
-/// 15 KB, and the shell tool's 16 KiB inline output fit, while one result still uses only
-/// about 2% of a 200,000-token context window. The budget is deliberately fixed rather than
-/// derived from the active model, so historical projections stay byte-stable across model
-/// switches (prompt-cache prefixes) and plugins that pre-fit results agree with the host.
+/// Roughly 4,000 tokens: whole source files of a few hundred lines and `artifact.read` slices of
+/// 15 KB fit, while one result still uses only about 2% of a 200,000-token context window. The
+/// budget is deliberately fixed rather than derived from the active model, so historical
+/// projections stay byte-stable across model switches (prompt-cache prefixes) and plugins that
+/// pre-fit results agree with the host.
 const fn default_tool_output_context_chars() -> usize {
     16_000
 }
