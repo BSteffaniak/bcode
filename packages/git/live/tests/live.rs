@@ -727,3 +727,26 @@ fn a_stash_dropped_below_the_top_is_seen() {
         live.wait("the dropped stash", |live| live.metadata > before);
     }
 }
+
+/// A directory replaced by a new one of the same name (as a checkout or a build does) is
+/// watched again: the old one's watch went with it.
+#[test]
+fn replaced_directories_are_followed() {
+    for source in SOURCES {
+        let repo = repository();
+        let nested = repo.path().join("one/two");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("first.txt"), "1\n").unwrap();
+        let mut live = Live::start(repo.path(), counting(), source);
+        for round in 0..5 {
+            std::fs::remove_dir_all(repo.path().join("one")).unwrap();
+            std::fs::create_dir_all(&nested).unwrap();
+            live.quiet(Duration::from_millis(100));
+            let name = format!("one/two/{round}.txt");
+            std::fs::write(repo.path().join(&name), "1\n").unwrap();
+            live.wait(&format!("{name} ({source:?})"), |live| {
+                live.entry(&name).is_some()
+            });
+        }
+    }
+}
