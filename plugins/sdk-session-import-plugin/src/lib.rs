@@ -167,8 +167,10 @@ const fn default_schema_version() -> u32 {
 /// * `invalid_locator` when the path is not absolute.
 /// * `read_failed` when the file cannot be opened or read.
 /// * `file_too_large` when the file exceeds [`MAX_SDK_SESSION_FILE_BYTES`].
-/// * `invalid_session_file` when the file is not a `PersistedSession` document.
-/// * `unsupported_schema` when its schema version is newer than this importer.
+/// * `invalid_session_file` when the file is not JSON with the `PersistedSession` fields this
+///   importer reads; other fields are not validated.
+/// * `unsupported_schema` when the file decodes but its schema version is not 1 (a missing
+///   version counts as 1).
 pub fn load_sdk_session_file(path: &Path) -> Result<ImportableSession, SdkSessionLoadError> {
     if !path.is_absolute() {
         return Err(SdkSessionLoadError::new(
