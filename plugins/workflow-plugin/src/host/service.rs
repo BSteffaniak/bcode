@@ -364,22 +364,24 @@ async fn register(
         .engine
         .register(catalog, name)
         .await
-        .map_err(|failure| match failure {
-            RegisterError::NotFound(name) => ServiceFailure::new(
-                error::NOT_FOUND,
-                format!("no workflow named {name} was discovered"),
-            ),
-            RegisterError::NotRunnable {
-                name, diagnostics, ..
-            } => rejected(format!(
-                "workflow {name} cannot run: {}",
-                bcode_workflow::validate::summarize(&diagnostics)
-            )),
-            RegisterError::Hash(message) => rejected(message),
-            RegisterError::Storage(failure) => {
-                ServiceFailure::new(error::FAILED, failure.to_string())
-            }
-        })
+        .map_err(not_registered)
+}
+
+fn not_registered(failure: RegisterError) -> ServiceFailure {
+    match failure {
+        RegisterError::NotFound(name) => ServiceFailure::new(
+            error::NOT_FOUND,
+            format!("no workflow named {name} was discovered"),
+        ),
+        RegisterError::NotRunnable {
+            name, diagnostics, ..
+        } => rejected(format!(
+            "workflow {name} cannot run: {}",
+            bcode_workflow::validate::summarize(&diagnostics)
+        )),
+        RegisterError::Hash(message) => rejected(message),
+        RegisterError::Storage(failure) => ServiceFailure::new(error::FAILED, failure.to_string()),
+    }
 }
 
 /// What the agents of the catalog entry a start would run will likely ask about. Pins the
@@ -390,16 +392,8 @@ async fn preview_approvals(
 ) -> Result<ApprovalPreview> {
     let workspace = absolute(request.workspace, "workspace")?;
     let snapshot = hosted.discover(hosted.roots(workspace.as_deref())).await;
-    let definition = register(hosted, &snapshot.catalog, &request.definition).await?;
-    let workflow = hosted
-        .engine
-        .reader()
-        .definition(&definition)
-        .await
-        .map_err(|failure| ServiceFailure::new(error::FAILED, failure.to_string()))?
-        .ok_or_else(|| {
-            ServiceFailure::new(error::NOT_FOUND, format!("no definition {definition}"))
-        })?;
+    let (_, workflow) = bcode_workflow::catalog::runnable(&snapshot.catalog, &request.definition)
+        .map_err(not_registered)?;
     Ok(super::approvals::preview(hosted.plugin_services.as_ref(), &workflow).await)
 }
 

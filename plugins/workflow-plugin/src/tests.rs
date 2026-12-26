@@ -1873,7 +1873,15 @@ prompt = "Review."
     assert_eq!(preview.tools(), vec!["filesystem.write", "shell.run"]);
     assert!(!preview.dynamic_agents);
     assert!(preview.notes.is_empty(), "{:?}", preview.notes);
-    // Previewing admits nothing.
+    // Previewing admits and stores nothing.
+    let stored = host
+        .engine()
+        .expect("engine")
+        .reader()
+        .latest_definition("pipeline")
+        .await
+        .expect("read");
+    assert_eq!(stored, None);
     let listed = client(&host)
         .list_runs(&bcode_workflow_plugin_models::ListRunsRequest::default())
         .await
