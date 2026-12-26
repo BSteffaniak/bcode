@@ -1211,6 +1211,18 @@ pub fn provider_error(
     }
 }
 
+/// Longest delay a retry hint may ask for. Provider quota windows reset within a month, so a later
+/// time is a misread or bogus value and must not disable an account for longer.
+const MAX_RETRY_DELAY_SECONDS: u64 = 31 * 24 * 60 * 60;
+
+/// Numbers from here on are Unix times rather than delays: as a delay this is over 31 years, as a
+/// Unix time it is in 2001.
+const MIN_UNIX_SECONDS: u64 = 1_000_000_000;
+
+/// Unix times from here on are in milliseconds: in seconds this is the year 5138, in milliseconds
+/// it is in 1973.
+const MIN_UNIX_MILLISECONDS: u64 = 100_000_000_000;
+
 /// Extract retry timing metadata from provider HTTP headers and an optional body.
 #[must_use]
 pub fn retry_hint_from_response_parts(
@@ -1231,12 +1243,13 @@ pub fn retry_hint_from_headers(headers: &BTreeMap<String, String>) -> Option<Pro
             || {
                 headers
                     .get("retry-after")
-                    .and_then(|value| parse_retry_after_value(value, "retry-after"))
+                    .and_then(|value| reset_hint(value, "retry-after"))
                     .or_else(|| x_ratelimit_reset_hint_from_values(&headers))
                     .or_else(|| anthropic_ratelimit_reset_hint(&headers))
                     .or_else(|| codex_window_hint_from_values(&headers))
             },
             |milliseconds| {
+                let milliseconds = milliseconds.min(MAX_RETRY_DELAY_SECONDS * 1_000);
                 Some(ProviderRetryHint {
                     retry_after_ms: Some(milliseconds),
                     retry_at_unix: Some(
@@ -1266,13 +1279,9 @@ pub fn retry_hint_from_body(body: &str) -> Option<ProviderRetryHint> {
 #[must_use]
 pub fn retry_hint_from_json_value(value: &serde_json::Value) -> Option<ProviderRetryHint> {
     retry_hint_from_json_headers(value).or_else(|| {
-        find_json_reset_value(value).map(|retry_at_unix| ProviderRetryHint {
-            retry_after_ms: retry_at_unix
-                .saturating_sub(unix_timestamp())
-                .checked_mul(1_000),
-            retry_at_unix: Some(retry_at_unix),
-            source: Some("body".to_string()),
-        })
+        let now = unix_timestamp();
+        find_json_reset_value(value, now)
+            .map(|retry_at_unix| retry_hint_at(retry_at_unix, now, "body"))
     })
 }
 
@@ -1327,96 +1336,87 @@ fn codex_window_hint_from_values(headers: &BTreeMap<String, String>) -> Option<P
         .get("x-codex-primary-window-minutes")
         .and_then(|value| value.parse::<u64>().ok())
         .map(|minutes| minutes.saturating_mul(60))
-        .map(|seconds| ProviderRetryHint {
-            retry_after_ms: seconds.checked_mul(1_000),
-            retry_at_unix: Some(unix_timestamp().saturating_add(seconds)),
-            source: Some("x-codex-primary-window-minutes".to_string()),
+        .map(|seconds| {
+            let now = unix_timestamp();
+            retry_hint_at(
+                now.saturating_add(seconds),
+                now,
+                "x-codex-primary-window-minutes",
+            )
         })
 }
 
 fn reset_hint(value: &str, source: &str) -> Option<ProviderRetryHint> {
-    parse_reset_value(value).map(|retry_at_unix| ProviderRetryHint {
-        retry_after_ms: retry_at_unix
-            .saturating_sub(unix_timestamp())
-            .checked_mul(1_000),
-        retry_at_unix: Some(retry_at_unix),
-        source: Some(source.to_string()),
-    })
+    let now = unix_timestamp();
+    parse_reset_value(value, now).map(|retry_at_unix| retry_hint_at(retry_at_unix, now, source))
 }
 
-fn find_json_reset_value(value: &serde_json::Value) -> Option<u64> {
+/// Build the hint for a reset time, limited to [`MAX_RETRY_DELAY_SECONDS`] from `now`.
+fn retry_hint_at(retry_at_unix: u64, now: u64, source: &str) -> ProviderRetryHint {
+    let retry_at_unix = retry_at_unix.min(now.saturating_add(MAX_RETRY_DELAY_SECONDS));
+    ProviderRetryHint {
+        retry_after_ms: Some(retry_at_unix.saturating_sub(now) * 1_000),
+        retry_at_unix: Some(retry_at_unix),
+        source: Some(source.to_string()),
+    }
+}
+
+fn find_json_reset_value(value: &serde_json::Value, now: u64) -> Option<u64> {
     match value {
         serde_json::Value::Object(map) => {
             for key in ["retry_after_ms", "retryAfterMs"] {
                 if let Some(number) = map.get(key).and_then(serde_json::Value::as_u64) {
-                    return Some(unix_timestamp().saturating_add(number.div_ceil(1_000)));
+                    return Some(now.saturating_add(number.div_ceil(1_000)));
                 }
             }
             for key in ["retry_after", "retryAfter", "reset_at", "resetAt"] {
                 if let Some(value) = map.get(key)
-                    && let Some(reset) = parse_json_reset_value(value)
+                    && let Some(reset) = parse_json_reset_value(value, now)
                 {
                     return Some(reset);
                 }
             }
-            map.values().find_map(find_json_reset_value)
+            map.values()
+                .find_map(|value| find_json_reset_value(value, now))
         }
-        serde_json::Value::Array(values) => values.iter().find_map(find_json_reset_value),
+        serde_json::Value::Array(values) => values
+            .iter()
+            .find_map(|value| find_json_reset_value(value, now)),
         _ => None,
     }
 }
 
-fn parse_json_reset_value(value: &serde_json::Value) -> Option<u64> {
-    value
-        .as_u64()
-        .map(|seconds| unix_timestamp().saturating_add(seconds))
-        .or_else(|| value.as_str().and_then(parse_reset_value))
+fn parse_json_reset_value(value: &serde_json::Value, now: u64) -> Option<u64> {
+    match value {
+        serde_json::Value::Number(number) => parse_reset_value(&number.to_string(), now),
+        serde_json::Value::String(text) => parse_reset_value(text, now),
+        _ => None,
+    }
 }
 
-fn parse_reset_value(value: &str) -> Option<u64> {
-    parse_duration_seconds(value).map_or_else(
-        || {
-            value.parse::<u64>().ok().map_or_else(
-                || {
-                    httpdate::parse_http_date(value)
-                        .ok()
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|duration| duration.as_secs())
-                },
-                |number| {
-                    if number > 2_000_000_000 {
-                        Some(number)
-                    } else {
-                        Some(unix_timestamp().saturating_add(number))
-                    }
-                },
-            )
-        },
-        |seconds| Some(unix_timestamp().saturating_add(seconds)),
-    )
-}
-
-fn parse_retry_after_value(value: &str, source: &str) -> Option<ProviderRetryHint> {
-    parse_seconds_value(value)
-        .or_else(|| parse_duration_seconds(value))
-        .map(|seconds| ProviderRetryHint {
-            retry_after_ms: seconds.checked_mul(1_000),
-            retry_at_unix: Some(unix_timestamp().saturating_add(seconds)),
-            source: Some(source.to_string()),
-        })
+/// Unix time meant by a duration, a bare number or an HTTP date.
+fn parse_reset_value(value: &str, now: u64) -> Option<u64> {
+    parse_duration_seconds(value)
+        .map(|seconds| now.saturating_add(seconds))
+        .or_else(|| parse_seconds_value(value).map(|number| reset_time_from_number(number, now)))
         .or_else(|| {
             httpdate::parse_http_date(value)
                 .ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|duration| duration.as_secs())
-                .map(|retry_at_unix| ProviderRetryHint {
-                    retry_after_ms: retry_at_unix
-                        .saturating_sub(unix_timestamp())
-                        .checked_mul(1_000),
-                    retry_at_unix: Some(retry_at_unix),
-                    source: Some(source.to_string()),
-                })
         })
+}
+
+/// Unix time meant by a bare number, which is a delay in seconds or a Unix time in seconds or
+/// milliseconds.
+const fn reset_time_from_number(number: u64, now: u64) -> u64 {
+    if number >= MIN_UNIX_MILLISECONDS {
+        number.div_ceil(1_000)
+    } else if number >= MIN_UNIX_SECONDS {
+        number
+    } else {
+        now.saturating_add(number)
+    }
 }
 
 fn parse_seconds_value(value: &str) -> Option<u64> {
