@@ -30,7 +30,8 @@ bcode github-machines forget OWNER/REPOSITORY # its workflow and machines stay
   setting says otherwise), and keeps nothing afterwards. Work
   in progress [moves on to a new one](../machines-plugin/README.md#machines-that-run-out-of-time) when you
   have a store for it. A machine cannot be stopped, started, extended or copied. Machines count towards
-  your account's Actions minutes and its limit of jobs at once; when that is reached, a new one waits.
+  the Actions minutes of the repository's owner, whichever account starts them, and the owner's limit of
+  jobs at once; when that is reached, a new one waits.
 * **Size** is a runner label, such as `ubuntu-24.04`, `ubuntu-24.04-arm` or `macos-15`. Choose it with
   `--size` or a `size` setting; the workflow's default is `ubuntu-24.04`. Put `size` and `project` settings
   in `[plugins.config."bcode.machines".providers.github]`: with `--provider github`, those for every
