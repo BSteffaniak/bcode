@@ -24,10 +24,10 @@ struct Hit<'a> {
     id: String,
     app: &'a str,
     status: FeedbackStatus,
-    /// Triage title; absent until triaged.
+    /// Triage title, if there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
-    /// Start of the text, for items not yet triaged.
+    /// Start of the text, for items without a title.
     #[serde(skip_serializing_if = "Option::is_none")]
     excerpt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,12 +47,15 @@ struct Hit<'a> {
 impl<'a> Hit<'a> {
     fn new(item: &'a FeedbackItem) -> Self {
         let triage = item.triage.as_ref();
+        let title = triage
+            .map(|triage| one_line(&triage.title))
+            .filter(|title| !title.is_empty());
         Self {
             id: item.id.to_string(),
             app: &item.app,
             status: item.status,
-            title: triage.map(|triage| one_line(&triage.title)),
-            excerpt: triage.is_none().then(|| one_line(&item.text)),
+            excerpt: title.is_none().then(|| one_line(&item.text)),
+            title,
             severity: triage.and_then(|triage| triage.severity),
             category: triage.and_then(|triage| triage.category.as_deref()),
             tags: triage.map_or_default(|triage| {

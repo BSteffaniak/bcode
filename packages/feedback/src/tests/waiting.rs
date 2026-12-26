@@ -9,7 +9,7 @@ use bcode_feedback_models::{
 };
 
 use super::reports::{POLICY, confusing, filed, lease, report, request};
-use super::{dispatch, due, ended, failed, requested, started, store, submit};
+use super::{dispatch, due, ended, failed, record, requested, started, store, submit};
 use crate::FeedbackStore;
 use crate::database::block_on;
 
@@ -212,6 +212,45 @@ fn the_reason_of_a_failed_delivery_is_kept_until_one_succeeds() {
         )
         .unwrap();
     assert_eq!(stored(&store, id).last_error, None, "it was decided");
+}
+
+#[test]
+fn the_area_counts_when_duplicates_are_searched() {
+    let (_dir, store) = store();
+    let mut first = confusing(
+        "s-1",
+        "The page_list output is ordered strangely and hard to read.",
+    );
+    first.report.area = Some("Pages".into());
+    filed(&store, &first);
+    let mut second = confusing(
+        "s-2",
+        "Results from page_list come back in a strange order.",
+    );
+    second.report.area = Some("page".into());
+    report(&store, &second, 2_000);
+    let batch = store
+        .lease_adjudication(&lease("d"), 3_000)
+        .unwrap()
+        .unwrap();
+    let candidate = &batch.cases[0].candidates[0];
+    assert!(
+        candidate.signals.iter().any(|signal| signal == "area"),
+        "{:?}",
+        candidate.signals
+    );
+}
+
+#[test]
+fn text_that_starts_with_blank_lines_still_has_a_headline() {
+    let (_dir, store) = store();
+    let id = record(
+        &store,
+        "bmux",
+        "\n  \n the sidebar flickers\nand more",
+        Vec::new(),
+    );
+    assert_eq!(store.get(id).unwrap().headline(), "the sidebar flickers");
 }
 
 #[test]

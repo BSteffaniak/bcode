@@ -20,13 +20,13 @@ mod merge;
 pub mod queue;
 pub mod schema;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_feedback_models::{
     Actor, AgentReport, DecidedBy, FeedbackChange, FeedbackId, FeedbackStats, FeedbackStatus,
     Fingerprint, MAX_ITEM_OCCURRENCES, MAX_NOTE_BYTES, Matcher, Occurrence, ReportFeedbackRequest,
     ReportId, ReportNotice, ReportPolicy, ReportQuery, ReportReceipt, ReportState, Reporter,
-    StatusChange, StoredReport, Triage, clip, validate_batch,
+    StatusChange, StoredReport, Triage, clip, headline_of, validate_batch,
 };
 use switchy_database::query::{FilterableQuery as _, SortDirection, where_in};
 use switchy_database::{Database, DatabaseValue, Row, TransactionMode};
@@ -47,6 +47,8 @@ pub const MAX_HELD_PER_PASS: usize = 16;
 const NOTICE_PENDING: &str = "pending";
 /// Notice state once told, or once it cannot be told.
 const NOTICE_SHOWN: &str = "shown";
+/// Facet an item keeps its report's area in.
+const AREA_FACET: &str = "area";
 
 /// A report row with the columns models do not expose.
 #[derive(Debug, Clone)]
@@ -789,7 +791,7 @@ async fn file_new(
     if let Some(area) = &report.area {
         db.insert("feedback_facets")
             .value("item_id", int(item.0)?)
-            .value("key", "area")
+            .value("key", AREA_FACET)
             .value(
                 "value",
                 clip(area, bcode_feedback_models::MAX_FACET_VALUE_BYTES),
@@ -1185,18 +1187,7 @@ async fn headline(db: &dyn Database, item: FeedbackId) -> Result<String, Feedbac
         .ok_or(FeedbackStoreError::NotFound(item))?;
     let triage = optional_text(&row, "triage_json")?
         .and_then(|json| serde_json::from_str::<Triage>(&json).ok());
-    Ok(triage.map_or_else(
-        || {
-            text(&row, "text")
-                .unwrap_or_default()
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_owned()
-        },
-        |triage| triage.title,
-    ))
+    Ok(headline_of(triage.as_ref(), &text(&row, "text")?).to_owned())
 }
 
 /// Items of `app` the report may duplicate, newest first, at most [`dedup::MAX_CANDIDATES`].
@@ -1217,8 +1208,10 @@ async fn candidates(db: &dyn Database, app: &str) -> Result<Vec<Candidate>, Feed
         .limit(dedup::MAX_CANDIDATES)
         .execute(db)
         .await?;
+    let areas = areas(db, &rows).await?;
     rows.iter()
         .map(|row| {
+            let id = FeedbackId(unsigned(row, "id")?);
             let triage = optional_text(row, "triage_json")?
                 .and_then(|json| serde_json::from_str::<Triage>(&json).ok());
             let item_text = text(row, "text")?;
@@ -1226,20 +1219,51 @@ async fn candidates(db: &dyn Database, app: &str) -> Result<Vec<Candidate>, Feed
                 optional_text(row, "fingerprint")?.and_then(|value| value.parse().ok());
             let last_active_ms = unsigned(row, "updated_at_ms")?
                 .max(optional_unsigned(row, "last_seen_ms")?.unwrap_or(0));
+            let mut features = dedup::item_features(
+                app,
+                &clip(&item_text, dedup::MAX_CANDIDATE_TEXT_BYTES),
+                triage.as_ref().map(|triage| triage.title.as_str()),
+                triage.as_ref().and_then(|triage| triage.summary.as_deref()),
+                fingerprint,
+            );
+            features.area = areas.get(&id).cloned();
             Ok(Candidate {
-                id: FeedbackId(unsigned(row, "id")?),
+                id,
                 status: FeedbackStatus::parse(&text(row, "status")?),
                 last_active_ms,
-                features: dedup::item_features(
-                    app,
-                    &clip(&item_text, dedup::MAX_CANDIDATE_TEXT_BYTES),
-                    triage.as_ref().map(|triage| triage.title.as_str()),
-                    triage.as_ref().and_then(|triage| triage.summary.as_deref()),
-                    fingerprint,
-                ),
+                features,
             })
         })
         .collect()
+}
+
+/// The normalized area of each item in `items` that has one: the `area` facet a report's area
+/// is filed as, or a person set.
+async fn areas(
+    db: &dyn Database,
+    items: &[Row],
+) -> Result<BTreeMap<FeedbackId, String>, FeedbackStoreError> {
+    if items.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let ids = items
+        .iter()
+        .map(|row| unsigned(row, "id").and_then(int))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut areas = BTreeMap::new();
+    for row in db
+        .select("feedback_facets")
+        .where_eq("key", AREA_FACET)
+        .filter(Box::new(where_in("item_id", ids)))
+        .execute(db)
+        .await?
+    {
+        let area = dedup::normalize_area(&text(&row, "value")?);
+        if !area.is_empty() {
+            areas.insert(FeedbackId(unsigned(&row, "item_id")?), area);
+        }
+    }
+    Ok(areas)
 }
 
 pub(crate) async fn insert_report(

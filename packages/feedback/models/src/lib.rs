@@ -534,16 +534,23 @@ impl FeedbackItem {
             .map_or(ReporterKind::Person, |reporter| reporter.kind)
     }
 
-    /// Return the triage title, or the first line of the text.
-    ///
-    /// The result is empty when an untriaged item has fields the person set, but no title.
+    /// Return the title, or the first line with text when the item has none, such as an
+    /// untriaged item with other fields the person set.
     #[must_use]
     pub fn headline(&self) -> &str {
-        self.triage.as_ref().map_or_else(
-            || self.text.lines().next().unwrap_or_default().trim(),
-            |triage| triage.title.as_str(),
-        )
+        headline_of(self.triage.as_ref(), &self.text)
     }
+}
+
+/// The headline of an item with this triage and text: the title, or the first line with text
+/// when there is no title.
+#[must_use]
+pub fn headline_of<'a>(triage: Option<&'a Triage>, text: &'a str) -> &'a str {
+    triage
+        .map(|triage| triage.title.trim())
+        .filter(|title| !title.is_empty())
+        .or_else(|| text.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or_default()
 }
 
 /// Whether an attachment is one file or a directory tree.
@@ -1557,6 +1564,18 @@ mod tests {
         ] {
             assert_eq!(IntakeWork::from_idempotency_key(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_blank_title_gives_way_to_the_first_line_with_text() {
+        let triage = |title: &str| Triage {
+            title: title.into(),
+            ..Triage::default()
+        };
+        let text = "\n   \n  flickers \nmore";
+        assert_eq!(headline_of(None, text), "flickers");
+        assert_eq!(headline_of(Some(&triage(" ")), text), "flickers");
+        assert_eq!(headline_of(Some(&triage("Title")), text), "Title");
     }
 
     #[test]
