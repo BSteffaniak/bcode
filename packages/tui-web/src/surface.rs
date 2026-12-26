@@ -1223,21 +1223,25 @@ impl SessionSurface {
         changed
     }
 
-    /// The page frame `key` showing `source` sent `payload` (JSON) with `bcode.send`: the
-    /// labelled message fills the empty composer so it is submitted through the normal
-    /// submission path. Returns the message, or `None` when the composer holds a draft (the
-    /// draft is never replaced) or the frame is stale.
+    /// The text of the message the page frame `key` showing `source` proposes with
+    /// `bcode.send(payload)` (JSON), to show to the reader; `None` when the frame is stale.
     #[must_use]
-    pub fn stage_page_message(&mut self, key: &str, source: &str, payload: &str) -> Option<String> {
+    pub fn page_message(&self, key: &str, source: &str, payload: &str) -> Option<String> {
         let page = self.inner.transcript.page(key, source)?;
-        if !self.inner.composer.buffer().text().trim().is_empty() {
-            return None;
+        Some(crate::pages::message_text(&page, payload))
+    }
+
+    /// Put `text` into the empty composer, without submitting it. Returns whether it was: a
+    /// draft is never replaced.
+    #[must_use]
+    pub fn fill_composer(&mut self, text: &str) -> bool {
+        if !self.inner.composer.buffer().text().is_empty() {
+            return false;
         }
-        let message = crate::pages::send_message(&page, payload);
         TextInputControl::new(&session_ui::composer_policy())
-            .handle_paste(&mut self.inner.composer, &message);
+            .handle_paste(&mut self.inner.composer, text);
         self.prepare();
-        Some(message)
+        true
     }
 
     /// Copy the logical source of the current transcript selection.

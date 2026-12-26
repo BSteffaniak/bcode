@@ -66,8 +66,10 @@ pub enum BcodeRuntimeMessage {
     TranscriptV2PageLive(Box<super::transcript_v2_host::pages::live::LiveCompletion>),
     /// Visible scripted pages are due a tick.
     TranscriptV2PageTick,
-    /// Messages a session's pages sent from the browser view (polled from the page plugin).
+    /// Messages a session's pages proposed in the browser view (polled from the page plugin).
     PageBridgeMessages(Box<super::page_bridge::Polled>),
+    /// A page's proposed message may enter the composer now.
+    PageProposalDue,
     /// Actual terminal effect result carrying its original frontend completion responsibility.
     /// Progress messages must use ordinary `EffectCompleted`, never this variant.
     FrontendEffectCompleted {
@@ -141,6 +143,7 @@ impl BcodeRuntimeMessage {
             | Self::TranscriptV2PageLive(_)
             | Self::TranscriptV2PageTick
             | Self::PageBridgeMessages(_)
+            | Self::PageProposalDue
             | Self::FrontendEffectCompleted { .. }
             | Self::InteractiveSurfaceOpened(_)
             | Self::ChildFollowUpFinished { .. }
@@ -349,6 +352,8 @@ pub struct BcodeRuntimeModel {
     page_tick_scheduled: Option<Instant>,
     /// Polling of messages pages served to a browser send (through the page plugin).
     page_bridge: super::page_bridge::PageBridge,
+    page_proposals: super::page_proposals::PageProposals,
+    page_proposal_scheduled: Option<Instant>,
 }
 
 /// How soon a root timer whose source did not move its deadline after firing may fire again.
@@ -984,78 +989,44 @@ impl BcodeRuntimeModel {
         })
     }
 
-    /// Deliver the messages pages of one session sent from the browser view to that session,
-    /// also when this terminal shows another one by now.
-    fn deliver_browser_messages(&mut self, polled: super::page_bridge::Polled) {
-        let session_id = polled.session();
-        let messages = polled
-            .into_messages()
-            .into_iter()
-            .map(|message| super::transcript_v2_host::pages::live::PageMessage::browser(&message))
-            .collect::<Vec<_>>();
-        if messages.is_empty() {
-            return;
-        }
-        if self.chat.attached_session_id() == Some(session_id) {
-            for message in messages {
-                self.deliver_page_message(message);
-            }
-            return;
-        }
-        let (Some(handle), Some(client)) = (
-            self.runtime_handle.clone(),
-            self.loop_state.foreground_client(),
-        ) else {
-            return;
-        };
-        tokio::spawn(async move {
-            for message in messages {
-                let sent = client
-                    .send_user_message(
-                        session_id,
-                        message.text,
-                        bcode_ipc::PromptPlacement::FollowUp,
-                    )
-                    .await;
-                let notice = match sent {
-                    Ok(_) => format!(
-                        "Sent the message from page {} to its session",
-                        message.title
-                    ),
-                    Err(error) => format!(
-                        "Could not send the message from page {}: {error}",
-                        message.title
-                    ),
-                };
-                let _ = handle.send(BcodeRuntimeMessage::PageOpened(notice)).await;
-            }
-        });
-    }
-
-    /// Deliver a message a page sent (`bcode.send`, a submitted form) to the attached session
-    /// as a user message, through the same submission path as typed messages; the composer
-    /// draft is untouched.
-    fn deliver_page_message(
+    /// Keep a message a page wrote (`bcode.send`, a submitted form) for the reader of `session`.
+    fn propose_page_message(
         &mut self,
+        session: bcode_session_models::SessionId,
         message: super::transcript_v2_host::pages::live::PageMessage,
     ) {
-        if self.chat.attached_session_id().is_none() {
-            self.chat
-                .app
-                .set_status("A page sent a message, but no session is attached".to_owned());
-            return;
+        let title = message.title.clone();
+        if !self.page_proposals.propose(session, message) {
+            self.chat.app.set_status(format!(
+                "Page {title} wrote more messages than can wait; the last one was dropped"
+            ));
         }
-        self.chat.app.stage_submission_text(message.text);
-        let launch_working_directory = self.settings.launch_working_directory().to_path_buf();
-        if super::composer_flow::stage_session_message(
-            &launch_working_directory,
-            self.settings.launch_options(),
-            &mut self.chat,
-            bcode_ipc::PromptPlacement::FollowUp,
-        ) {
-            self.chat
-                .app
-                .set_status(format!("Sent the message from page {}", message.title));
+    }
+
+    /// Put the next message a page proposed to the shown session into the empty composer, where
+    /// the reader sends or clears it. Nothing here submits. Returns whether anything changed.
+    fn offer_page_proposal(&mut self) -> bool {
+        let offer = self.page_proposals.offer(
+            self.chat.attached_session_id(),
+            self.chat.app.composer().text().is_empty(),
+            Instant::now(),
+        );
+        match offer {
+            Some(super::page_proposals::Offer::Fill(message)) => {
+                self.chat.app.replace_composer_with(&message.text);
+                self.chat.app.set_status(format!(
+                    "Page {} wrote this message. Read it, then send it, or clear it to discard it",
+                    message.title
+                ));
+                true
+            }
+            Some(super::page_proposals::Offer::Blocked(title)) => {
+                self.chat.app.set_status(format!(
+                    "Page {title} wrote a message. It comes to the composer once your draft is sent or cleared"
+                ));
+                true
+            }
+            None => false,
         }
     }
 
@@ -1328,6 +1299,8 @@ impl BcodeRuntimeModel {
             transcript_host: Box::default(),
             page_tick_scheduled: None,
             page_bridge: super::page_bridge::PageBridge::default(),
+            page_proposals: super::page_proposals::PageProposals::default(),
+            page_proposal_scheduled: None,
             selection_clear_at: None,
             selection_clear_generation: 0,
             selection_session,
@@ -4902,9 +4875,10 @@ impl BcodeRuntimeModel {
         for (page_id, source_digest) in resource_requests {
             self.dispatch_fence_approval(page_id, source_digest);
         }
-        for message in page_messages {
-            self.deliver_page_message(message);
+        for (session, message) in page_messages {
+            self.propose_page_message(session, message);
         }
+        let notice = self.offer_page_proposal() || notice;
         let host = &mut self.transcript_host;
         for rule in host.take_default_rules() {
             self.chat.app.queue_default_rule(rule);
@@ -5027,6 +5001,19 @@ impl BcodeRuntimeModel {
                 },
             ));
         }
+        let due = self.page_proposals.due();
+        if due != self.page_proposal_scheduled {
+            self.page_proposal_scheduled = due;
+            if let Some(due) = due {
+                commands.push(bmux_tui_runtime::Command::replace(
+                    bmux_tui_runtime::CommandKey::new("bcode.page.proposal"),
+                    async move {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+                        Some(BcodeRuntimeMessage::PageProposalDue)
+                    },
+                ));
+            }
+        }
         let deadline = self.transcript_host.page_tick_deadline();
         if deadline != self.page_tick_scheduled {
             self.page_tick_scheduled = deadline;
@@ -5140,6 +5127,13 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         &mut self,
         event: bmux_tui_runtime::RuntimeEvent<Self::Message>,
     ) -> Result<bmux_tui_runtime::Update<Self::Message>, Self::Error> {
+        if let bmux_tui_runtime::RuntimeEvent::Terminal(Event::Key(_) | Event::Paste(_))
+        | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(
+            Event::Key(_) | Event::Paste(_),
+        )) = &event
+        {
+            self.page_proposals.typed(Instant::now());
+        }
         // Normalize through the existing application path. Keep the token on this stack:
         // any early return/error drops it as recovery-required, never as acknowledgment.
         let (event, mut frontend_completion) = match event {
@@ -5806,13 +5800,19 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 polled,
             )) => {
                 self.page_bridge.finish(&polled);
-                let delivered = polled.has_messages();
-                self.deliver_browser_messages(*polled);
-                if delivered {
-                    super::invalidation::UiInvalidation::Structural
-                } else {
-                    super::invalidation::UiInvalidation::None
+                let session = polled.session();
+                for message in polled.into_messages() {
+                    self.propose_page_message(
+                        session,
+                        super::transcript_v2_host::pages::live::PageMessage::browser(&message),
+                    );
                 }
+                // The end of this update offers them.
+                super::invalidation::UiInvalidation::None
+            }
+            bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::PageProposalDue) => {
+                self.page_proposal_scheduled = None;
+                super::invalidation::UiInvalidation::None
             }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::TranscriptV2PageTick) => {
                 self.page_tick_scheduled = None;
@@ -6298,6 +6298,9 @@ pub use tests::root_test_model_with_history as review_test_model;
 #[cfg(test)]
 #[path = "child_product_tests.rs"]
 mod child_product_tests;
+#[cfg(all(test, unix))]
+#[path = "page_message_tests.rs"]
+mod page_message_tests;
 
 #[cfg(test)]
 mod tests {

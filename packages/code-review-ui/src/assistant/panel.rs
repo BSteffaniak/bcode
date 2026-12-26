@@ -1423,6 +1423,28 @@ impl Assistant {
         self.touch();
     }
 
+    /// Show `text`, a message the page `title` wrote, in the empty message input. The user sends
+    /// or clears it; a draft stays, and then the message is not taken. The panel opens without
+    /// the keyboard, so a key meant for the page cannot send it.
+    pub fn propose(&mut self, title: &str, text: &str) {
+        self.show_chat_tab();
+        if matches!(self.visibility, Shown::Closed) {
+            self.visibility = Shown::Open;
+        }
+        if self.input.borrow().buffer().text().is_empty() {
+            self.prefill(text);
+            self.set_notice(
+                format!("{title} wrote this message; send it, or clear it to discard it"),
+                false,
+            );
+        } else {
+            self.set_notice(
+                format!("{title} wrote a message, but your draft is in its place; send or clear the draft, then ask the page again"),
+                true,
+            );
+        }
+    }
+
     fn send_text(&mut self, text: &str, typed: bool, place: &Place, ui: &UiContext) -> Outcome {
         self.send_with(text, typed, place, ui, Guided::default())
     }

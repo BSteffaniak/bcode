@@ -96,6 +96,13 @@ pub enum LinkRequest {
         /// Whether it is sent at once.
         send: bool,
     },
+    /// Show a message a guide's page wrote in the message input, for the user to send or discard.
+    Proposal {
+        /// The page's title.
+        title: String,
+        /// The message.
+        text: String,
+    },
     /// Send `text` at once for a guide action, with the session bound with `grant` for it and
     /// `context` carried with it.
     GuideMessage {

@@ -20,7 +20,7 @@
 //!   timers, and new renderings replace the shown one.
 //! * **Activations.** What the user's input activates in a body ([`GuideActivation`]) is acted
 //!   on by the guide: citations drive the diff, file links open the file, web links open in the
-//!   browser, and `bcode.send` / form submissions become a message to the review assistant.
+//!   browser, and `bcode.send` / form submissions propose a message, which the reviewer sends.
 //!   Activations scripts request on their own are reported and dropped.
 
 use bcode_code_review::guide::html::{CiteLinks, cite_of_href, file_of_href};
@@ -305,7 +305,8 @@ pub enum Shown {
 pub enum GuideActivation {
     /// A link of the review, or a web address.
     Link(BodyLink),
-    /// A message for the review assistant (`bcode.send` or a submitted form).
+    /// A message proposed to the review assistant (`bcode.send` or a submitted form); the
+    /// reviewer sends it.
     Message(PageMessage),
     /// Something to tell the reviewer (an inert link, or a script acting on its own).
     Notice(String),
@@ -728,7 +729,7 @@ fn complete(
         {
             *node = outcome.focus;
         }
-        let mut delivered = 0;
+        let mut proposed = 0;
         for activation in &outcome.activations {
             match activation_effect(&outcome.target.page, activation) {
                 ActivationEffect::Follow(href) => match link_target(&href) {
@@ -738,11 +739,11 @@ fn complete(
                         "this guide link does nothing here: {href}"
                     ))),
                 },
-                ActivationEffect::Deliver(message) if delivered < MAX_MESSAGES_PER_JOB => {
-                    delivered += 1;
+                ActivationEffect::Propose(message) if proposed < MAX_MESSAGES_PER_JOB => {
+                    proposed += 1;
                     state.notice(GuideActivation::Message(message));
                 }
-                ActivationEffect::Deliver(_) | ActivationEffect::None => {}
+                ActivationEffect::Propose(_) | ActivationEffect::None => {}
             }
         }
         if outcome.background.iter().any(|activation| {

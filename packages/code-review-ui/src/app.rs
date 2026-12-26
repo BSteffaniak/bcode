@@ -348,6 +348,11 @@ impl ReviewApp {
         &self.assistant
     }
 
+    #[cfg(test)]
+    pub(crate) const fn assistant_mut(&mut self) -> &mut Assistant {
+        &mut self.assistant
+    }
+
     /// Send `text` as a guide message bound with `grant`, as a guide action would.
     #[cfg(test)]
     pub(crate) fn send_guide_message(
@@ -1835,6 +1840,9 @@ impl ReviewApp {
                     } else {
                         self.assistant.prefill(&text);
                     }
+                }
+                crate::assistant::LinkRequest::Proposal { title, text } => {
+                    self.assistant.propose(&title, &text);
                 }
                 crate::assistant::LinkRequest::GuideMessage {
                     text,

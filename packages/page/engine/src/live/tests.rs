@@ -1,4 +1,5 @@
 use super::*;
+use bcode_page::message::MAX_MESSAGE_BYTES;
 
 #[test]
 fn scripted_pages_are_recognized() {
@@ -39,13 +40,13 @@ fn bridge_messages_and_forms_become_labelled_session_messages() {
     );
     assert_eq!(
         send,
-        ActivationEffect::Deliver(PageMessage {
+        ActivationEffect::Propose(PageMessage {
             page_id: "ask".to_owned(),
             title: "ask".to_owned(),
             text: "[page ask sent]\nship it".to_owned(),
         })
     );
-    let ActivationEffect::Deliver(form) = activation_effect(
+    let ActivationEffect::Propose(form) = activation_effect(
         &page,
         &Activation::Submit {
             form: bmux_html::models::NodeId(1),

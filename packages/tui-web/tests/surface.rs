@@ -619,6 +619,20 @@ fn resolved_policy_editor_chord_and_unknown_enter_are_admitted_without_default_f
     assert!(key(&mut surface, "s", true));
 }
 
+#[test]
+fn a_message_fills_only_an_empty_composer_and_is_not_submitted() {
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 12).unwrap();
+    surface
+        .accept_snapshot(&envelope(1, &empty_snapshot(), None))
+        .unwrap();
+    let _ = present(&mut surface);
+    assert!(surface.fill_composer("[page ask sent]\nship it\n"));
+    assert_eq!(surface.draft(), "[page ask sent]\nship it\n");
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+    assert!(!surface.fill_composer("another"));
+    assert_eq!(surface.draft(), "[page ask sent]\nship it\n");
+}
+
 fn question_interaction(
     id: &str,
     question: &str,

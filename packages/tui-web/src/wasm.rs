@@ -388,18 +388,26 @@ impl BrowserSession {
         Ok(self.surface()?.accept_page_rows(key, source, rows))
     }
 
-    /// A page frame's `bcode.send` payload: the message staged in the empty composer, or
-    /// `None` when a draft is in the way or the frame is stale.
+    /// The text of the message a page frame proposes with its `bcode.send` payload, or `None`
+    /// when the frame is stale.
     ///
     /// # Errors
     /// Rejects disposed/busy state.
-    pub fn stage_page_message(
+    pub fn page_message(
         &mut self,
         key: &str,
         source: &str,
         payload: &str,
     ) -> Result<Option<String>, JsValue> {
-        Ok(self.surface()?.stage_page_message(key, source, payload))
+        Ok(self.surface()?.page_message(key, source, payload))
+    }
+
+    /// Put `text` into the empty composer, without submitting it; `false` when a draft is there.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn fill_composer(&mut self, text: &str) -> Result<bool, JsValue> {
+        Ok(self.surface()?.fill_composer(text))
     }
 
     /// Prepare a canonical artifact image, retaining only an async generation token.

@@ -134,13 +134,15 @@ async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signa
       accept_page_library(key, source, json) { this.check(); calls.push(`library:${key}`); pages.accepted.push(json); },
       page_stream_html(key, source) { this.check(); calls.push(`stream:${source}`); return pages.streamHtml ? pages.streamHtml(key, source) : null; },
       accept_page_rows(key, source, rows) { this.check(); calls.push(`rows:${key}:${rows}`); return false; },
+      page_message(key, source, payload) { this.check(); return `[page ${key} sent]\n${JSON.parse(payload)}`; },
+      fill_composer(text) { this.check(); if (this.draft !== '') return false; this.draft = text; return true; },
     });
   }
   const listeners = {};
   const window = { performance: { now: () => 1234.9 }, location: { origin: 'https://ui.example' }, crypto: { randomUUID: () => ID }, setTimeout, clearTimeout,
     ...(pages ? { addEventListener(type, callback) { listeners[type] = callback; } } : {}) };
   if (policyRevision !== undefined) BrowserSession.prototype.policy_revision = function () { this.check(); return policyRevision; };
-  const canvas = { id: 'canvas' }, container = { ownerDocument: Object.assign(document ?? {}, { defaultView: window }), append() {} };
+  const canvas = { id: 'canvas' }, container = { ownerDocument: Object.assign(document ?? {}, { defaultView: window }), append() {}, after(panel) { pages?.panels?.push(panel); } };
   const mounting = mountBrowserSession({
     wasm: { BrowserSession }, container, canvas, sessionId: SESSION, token: 'private-launch', recoveryState,
     requestTimeoutMs: timeout, pollMs: 60000, signal, capabilities, onError: message => errors.push(message), onBackendResult: result => results.push(result),
@@ -154,7 +156,7 @@ async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signa
       return fetch ? fetch(url, options) : jsonResponse(options.body ? { submission_id: ID } : { epoch: 'first' });
     },
   });
-  return { mounting, calls, errors, results, accessibility, instances, bodies, states, semantics, recoveryState, listeners, get callbacks() { return callbacks; } };
+  return { mounting, calls, errors, results, accessibility, instances, bodies, states, semantics, recoveryState, listeners, window, get callbacks() { return callbacks; } };
 }
 
 test('refresh stages semantics without erasing committed targets and fences pending input', async t => {
@@ -1121,4 +1123,146 @@ test('a streaming page keeps one frame, takes throttled updates and hands over t
     assert.equal(wraps[0].removed, true, 'the streamed frame goes once the page reported');
     assert.equal(wraps[1].style.visibility, '');
   } finally { await host.dispose(); }
+});
+
+// A mounted page frame `ask`, and what the host shows for it.
+async function askingPage() {
+  const elements = [];
+  const document = { createElement(tag) {
+    const element = { tag, style: {}, attributes: {}, children: [], removed: false,
+      setAttribute(key, value) { this.attributes[key] = value; },
+      append(...children) { this.children.push(...children); },
+      remove() { this.removed = true; } };
+    if (tag === 'iframe') element.contentWindow = {};
+    elements.push(element);
+    return element;
+  } };
+  const pages = {
+    overlays: [{ key: 'ask', source: 'ask@1', x: 0, y: 0, width: 10, height: 4, clipped_top: 0, rows: 4, title: 'Ask' }],
+    requests: [], accepted: [], document: () => '<p>ask</p>', panels: [],
+  };
+  const f = await fixture({ pages, document, fetch: async () => jsonResponse({ epoch: 'first' }) });
+  const host = await f.mounting;
+  const settle = async () => { for (let index = 0; index < 20; index++) await tick(); };
+  await settle();
+  const iframe = elements.find(element => element.tag === 'iframe');
+  const wrap = elements.find(element => element.children.includes(iframe));
+  const post = async (data, source = iframe.contentWindow) => {
+    const answers = [];
+    f.listeners.message({ source, data, ports: [{ postMessage: value => answers.push(value) }] });
+    await settle();
+    return answers;
+  };
+  return {
+    f, host, iframe, wrap, post, settle, session: f.instances[0],
+    send: text => post({ bcodePage: 'send', payload: JSON.stringify(text) }),
+    panel: () => pages.panels.filter(panel => !panel.removed).at(-1),
+    press: async label => {
+      pages.panels.at(-1).children.find(child => child.textContent === label).onclick();
+      await settle();
+    },
+    submissions: () => f.bodies.filter(body => body.includes('submission_id')),
+  };
+}
+const shown = panel => panel.children.map(child => child.textContent);
+
+test('a page proposes a message as text, and only the reader puts it into the composer', async () => {
+  const page = await askingPage();
+  try {
+    // Whatever input the browser saw, a message is never more than a proposal.
+    page.f.window.navigator = { userActivation: { isActive: true } };
+    assert.deepEqual(await page.send('<b>do it</b>'), [true]);
+    const [heading, text] = shown(page.panel());
+    assert.match(heading, /Page "Ask" wrote this message.*not sent until you send it/);
+    assert.equal(text, '[page ask sent]\n<b>do it</b>');
+    assert.equal(page.session.draft, '');
+
+    // A draft is never overwritten, and the proposal stays.
+    page.session.draft = 'mine';
+    await page.press('Put it into the composer');
+    assert.equal(page.session.draft, 'mine');
+    assert.match(page.f.errors.at(-1), /holds a draft/);
+    assert.ok(page.panel());
+
+    page.session.draft = '';
+    await page.press('Put it into the composer');
+    assert.equal(page.session.draft, '[page ask sent]\n<b>do it</b>');
+    assert.equal(page.panel(), undefined);
+    assert.deepEqual(page.submissions(), [], 'nothing was submitted');
+
+    page.session.draft = '';
+    await page.send('again');
+    await page.press('Discard');
+    assert.equal(page.panel(), undefined);
+    assert.equal(page.session.draft, '');
+    assert.deepEqual(page.submissions(), []);
+  } finally { await page.host.dispose(); }
+});
+
+test('what a page asks for is bounded, and it cannot ask all the time', async () => {
+  const page = await askingPage();
+  try {
+    page.f.window.navigator = { userActivation: { isActive: false } };
+    assert.deepEqual(await page.send('by itself'), [false]);
+    assert.equal(page.panel(), undefined);
+    page.f.window.navigator = {};
+    for (let index = 0; index < 8; index++) assert.deepEqual(await page.send(`${index}`), [true]);
+    assert.deepEqual(await page.send('one too many'), [false]);
+    assert.deepEqual(await page.send('x'.repeat(16384)), [false]);
+    assert.match(shown(page.panel())[0], /7 more waiting/);
+    await page.host.dispose();
+    assert.equal(page.panel(), undefined);
+  } finally { await page.host.dispose(); }
+});
+
+test('clicked links are offered to the reader one by one, other addresses are not', async () => {
+  const page = await askingPage();
+  try {
+    for (const href of ['javascript:alert(1)', 'file:///etc/passwd', '/tui/', 7]) {
+      await page.post({ bcodePage: 'link', href });
+      assert.equal(page.panel(), undefined, String(href));
+    }
+    await page.post({ bcodePage: 'link', href: 'https://example.com/a?b' });
+    const link = page.panel().children.find(child => child.tag === 'a');
+    assert.equal(link.textContent, 'https://example.com/a?b');
+    assert.equal(link.href, undefined, 'it opens only once the reader could see it');
+    assert.equal(link.rel, 'noopener noreferrer');
+    // Another request does not take the place of the link that is shown.
+    await page.post({ bcodePage: 'link', href: 'mailto:a@example.com' });
+    await new Promise(resolve => setTimeout(resolve, 600));
+    const same = page.panel().children.find(child => child.tag === 'a');
+    assert.equal(same.href, 'https://example.com/a?b');
+    assert.equal(same.target, '_blank');
+    await page.press('Close');
+    const mail = page.panel().children.find(child => child.tag === 'a');
+    assert.equal(mail.textContent, 'mailto:a@example.com');
+    assert.equal(mail.target, undefined);
+    await page.press('Close');
+    await page.post({ bcodePage: 'link', href: 'tel:+123' });
+    assert.ok(page.panel());
+    await page.press('Close');
+    assert.equal(page.panel(), undefined);
+  } finally { await page.host.dispose(); }
+});
+
+test('a frame that loads a second time is dropped and no longer heard', async () => {
+  const page = await askingPage();
+  try {
+    page.iframe.onload();
+    assert.deepEqual(await page.send('from the page'), [true]);
+    await page.press('Discard');
+    const { contentWindow } = page.iframe;
+    page.iframe.onload();
+    assert.equal(page.iframe.removed, true);
+    assert.match(page.wrap.textContent, /closed/);
+    const send = { bcodePage: 'send', payload: '"from elsewhere"' };
+    assert.deepEqual(await page.post(send, contentWindow), []);
+    page.iframe.contentWindow = null;
+    assert.deepEqual(await page.post(send, null), [], 'a window that is gone is no frame');
+    assert.equal(page.panel(), undefined);
+    // The page stays closed when the transcript is painted again.
+    const documents = page.f.calls.filter(call => call === 'document:ask').length;
+    await page.host.refresh();
+    assert.equal(page.f.calls.filter(call => call === 'document:ask').length, documents);
+  } finally { await page.host.dispose(); }
 });

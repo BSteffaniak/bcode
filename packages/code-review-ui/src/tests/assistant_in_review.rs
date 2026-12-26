@@ -231,3 +231,38 @@ fn an_unknown_size_scope_is_reported_and_the_apps_size_used() {
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("size_scope"), "{problems:?}");
 }
+
+#[test]
+fn a_message_a_guide_page_wrote_waits_in_the_input_and_never_replaces_a_draft() {
+    let mut setup = setup(160, 40, true);
+    setup.settle();
+    let typed = |setup: &super::assistant::Setup| {
+        let input = setup.app().assistant().input().borrow();
+        input.buffer().text().to_string()
+    };
+    setup
+        .scenario
+        .surface_mut()
+        .assistant_mut()
+        .propose("Guide", "[page guide sent]\ndo it");
+    let screen = setup.settle();
+    assert_eq!(typed(&setup), "[page guide sent]\ndo it");
+    assert!(setup.app().assistant().is_open());
+    assert!(
+        !setup.app().assistant().is_focused(),
+        "a key meant for the page cannot send it"
+    );
+    assert!(
+        screen.text().contains("wrote this message"),
+        "{}",
+        screen.text()
+    );
+
+    setup
+        .scenario
+        .surface_mut()
+        .assistant_mut()
+        .propose("Guide", "another");
+    setup.settle();
+    assert_eq!(typed(&setup), "[page guide sent]\ndo it");
+}

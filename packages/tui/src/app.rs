@@ -3889,12 +3889,6 @@ impl BmuxApp {
         self.composer_input.buffer_mut().clear();
     }
 
-    /// Stage `text` as the pending submission without touching the composer (messages pages
-    /// send to the session).
-    pub fn stage_submission_text(&mut self, text: String) {
-        self.pending_submissions.stage(text);
-    }
-
     /// Return the currently pending submission.
     pub fn take_pending_submission(&mut self) -> String {
         self.pending_submissions.take_staged()

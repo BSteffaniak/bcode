@@ -1873,14 +1873,10 @@ impl ReviewSurface {
                 GuideActivation::Message(message) => {
                     self.link
                         .requests
-                        .push(crate::assistant::LinkRequest::Message {
+                        .push(crate::assistant::LinkRequest::Proposal {
+                            title: message.title,
                             text: message.text,
-                            send: true,
                         });
-                    self.set_status(
-                        format!("{} sent a message to the assistant", message.title),
-                        StatusSeverity::Info,
-                    );
                 }
                 GuideActivation::Notice(text) => self.set_status(text, StatusSeverity::Info),
             }

@@ -378,7 +378,7 @@ fn live_page(message: &str, at: Instant) -> (TranscriptV2Host, Painted) {
 }
 
 #[test]
-fn clicks_reach_scripted_pages_and_bcode_send_becomes_a_session_message() {
+fn clicks_reach_scripted_pages_and_bcode_send_proposes_a_message() {
     let at = Instant::now();
     let (mut host, painted) = live_page(LIVE, at);
     let button = find(&painted, "Send").expect("button painted");
@@ -387,8 +387,8 @@ fn clicks_reach_scripted_pages_and_bcode_send_becomes_a_session_message() {
     assert!(run_live(&mut host, at), "the click changed the page");
     let messages = host.take_page_messages();
     assert_eq!(messages.len(), 1, "one message from the click");
-    assert_eq!(messages[0].page_id, "live");
-    assert_eq!(messages[0].text, "[page live sent]\nyes");
+    assert_eq!(messages[0].1.page_id, "live");
+    assert_eq!(messages[0].1.text, "[page live sent]\nyes");
     let painted = paint(&mut host, at, GLOW);
     assert!(
         find(&painted, "clicked").is_some(),
@@ -570,7 +570,11 @@ fn enter_activates_the_focused_button_every_time() {
     }
     let messages = host.take_page_messages();
     assert_eq!(messages.len(), 1);
-    assert!(messages[0].text.contains("\"red\""), "{}", messages[0].text);
+    assert!(
+        messages[0].1.text.contains("\"red\""),
+        "{}",
+        messages[0].1.text
+    );
 }
 
 /// Press and release the left button at `from`, dragging through `to` first when given.

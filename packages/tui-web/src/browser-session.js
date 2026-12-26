@@ -373,7 +373,8 @@ export async function mountBrowserSession({
   }
   // Pages render as sandboxed frames over the rows their blocks reserve. Rust owns the
   // geometry (from the presented frame), the documents and the reserved heights; a frame only
-  // reports its height and its `bcode.send` calls, and a stale report is ignored by Rust.
+  // reports its height, the links clicked in it and its `bcode.send` calls, and Rust ignores a
+  // stale report. A page may come from anywhere: what it asks for is shown to the reader.
   const pageFrames = new Map();
   // Page libraries (shared scripts and stylesheets referenced by digest) load before a frame
   // is built: Rust names each bounded artifact range and verifies the bytes; JS only carries
@@ -418,7 +419,7 @@ export async function mountBrowserSession({
     frame.timer = setTimeout(() => {
       frame.timer = null;
       const next = frame.pendingSource;
-      if (disposed || pageFrames.get(frame.key) !== frame || next === frame.source) return;
+      if (disposed || frame.left || pageFrames.get(frame.key) !== frame || next === frame.source) return;
       const html = rust.page_stream_html(frame.key, next);
       if (typeof html !== 'string') return;
       frame.source = next;
@@ -437,7 +438,7 @@ export async function mountBrowserSession({
       seen.add(overlay.key);
       let frame = pageFrames.get(overlay.key);
       if (frame && frame.streaming && overlay.streaming === true && frame.source !== overlay.source) {
-        streamUpdate(frame, overlay.source);
+        if (!frame.left) streamUpdate(frame, overlay.source);
       } else if (!frame || frame.source !== overlay.source) {
         frame?.wrap.remove();
         const html = rust.page_document(overlay.key, overlay.source);
@@ -451,17 +452,24 @@ export async function mountBrowserSession({
         wrap.style.cssText = 'position:absolute;overflow:hidden;background:transparent;';
         const iframe = document.createElement('iframe');
         // Scripts run only as the page's Content Security Policy allows; no same-origin access.
-        iframe.setAttribute('sandbox', 'allow-scripts');
+        // The page may handle its forms; the policy keeps them from being sent anywhere.
+        iframe.setAttribute('sandbox', 'allow-scripts allow-forms');
         iframe.setAttribute('referrerpolicy', 'no-referrer');
         iframe.title = typeof overlay.title === 'string' ? overlay.title : 'Page';
         iframe.style.cssText = 'display:block;border:0;width:100%;background:#fff;';
+        const created = {
+          wrap, iframe, key: overlay.key, source: overlay.source, title: iframe.title,
+          streaming: overlay.streaming === true, timer: null, loaded: false, left: false,
+        };
+        // A frame loads its page once; whatever loads after that is not the page.
+        iframe.onload = () => {
+          if (created.loaded) dropFrame(created);
+          created.loaded = true;
+        };
         iframe.srcdoc = html;
         wrap.append(iframe);
         container.append(wrap);
-        frame = {
-          wrap, iframe, key: overlay.key, source: overlay.source,
-          streaming: overlay.streaming === true, timer: null,
-        };
+        frame = created;
         // A completed page keeps the frame it was streamed in until it reports its height.
         const predecessor = typeof overlay.predecessor === 'string' ? pageFrames.get(overlay.predecessor) : null;
         if (predecessor && predecessor.streaming) {
@@ -491,40 +499,129 @@ export async function mountBrowserSession({
       }
     }
   }
+  // The completed page takes over from the frame it was streamed in.
+  function takeOver(frame) {
+    const old = frame.predecessor;
+    if (!old) return;
+    frame.predecessor = null;
+    frame.wrap.style.visibility = '';
+    if (old.timer) clearTimeout(old.timer);
+    old.wrap.remove();
+    if (pageFrames.get(old.key) === old) pageFrames.delete(old.key);
+  }
+  // `frame` no longer holds its page. The block keeps its place, without the frame.
+  function dropFrame(frame) {
+    frame.left = true;
+    if (frame.timer) clearTimeout(frame.timer);
+    frame.timer = null;
+    frame.iframe.remove();
+    frame.wrap.style.background = '#161a20';
+    frame.wrap.style.color = '#e0e4ec';
+    frame.wrap.textContent = 'This page left its document, so it was closed.';
+    takeOver(frame);
+  }
+  // What pages ask for, oldest first: a message for the session, or a link to open. The panel
+  // stands outside the surface that holds the pages, shows plain text and takes no focus. It
+  // sends nothing: a message only goes to the empty composer, where the reader submits it.
+  const MAX_ASKED = 8;
+  const LINK_DELAY_MS = 500;
+  const asked = [];
+  let askedPanel = null;
+  function showAsked() {
+    askedPanel?.remove();
+    askedPanel = null;
+    const next = asked[0];
+    if (disposed || !next) return;
+    const document = container.ownerDocument;
+    const panel = document.createElement('section');
+    panel.setAttribute('role', 'region');
+    panel.setAttribute('aria-label', 'Request of a page');
+    panel.style.cssText = 'padding:.5rem;font:14px monospace;background:#161a20;color:#e0e4ec;';
+    const heading = document.createElement('p');
+    heading.style.cssText = 'margin:0 0 .5rem;overflow-wrap:anywhere;';
+    const more = asked.length > 1 ? ` (${asked.length - 1} more waiting)` : '';
+    const done = () => { if (asked[0] === next) asked.shift(); showAsked(); };
+    const button = (label, action) => {
+      const element = document.createElement('button');
+      element.type = 'button';
+      element.textContent = label;
+      element.onclick = action;
+      return element;
+    };
+    if (next.href) {
+      heading.textContent = `A link in page "${next.title}"${more}:`;
+      const link = document.createElement('a');
+      link.textContent = next.href;
+      // Not a link until the reader could see it, so that no click meant for another place opens it.
+      setTimeout(() => { link.href = next.href; }, LINK_DELAY_MS);
+      if (/^https?:/.test(next.href)) link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.referrerPolicy = 'no-referrer';
+      link.style.cssText = 'color:#9fcaff;overflow-wrap:anywhere;margin-right:1rem;';
+      panel.append(heading, link, button('Close', done));
+    } else {
+      heading.textContent = `Page "${next.title}" wrote this message${more}. It is not sent until you send it.`;
+      const text = document.createElement('pre');
+      text.textContent = next.text;
+      text.style.cssText = 'max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;';
+      panel.append(heading, text,
+        button('Put it into the composer', () => {
+          void enqueue(async () => {
+            if (asked[0] !== next) return;
+            if (rust.fill_composer(next.text) !== true) {
+              onError('The composer holds a draft; send or clear it first.');
+              return;
+            }
+            done();
+            await present();
+            bridge?.focus();
+          }).catch(() => {});
+        }),
+        button('Discard', done));
+    }
+    askedPanel = panel;
+    container.after(panel);
+  }
+  function ask(request) {
+    if (asked.length >= MAX_ASKED) return false;
+    asked.push(request);
+    showAsked();
+    return true;
+  }
   function pageMessage(event) {
-    if (disposed || !event.data || typeof event.data !== 'object') return;
+    // A removed frame has no window, and its late messages have no source.
+    if (disposed || !event.source || !event.data || typeof event.data !== 'object') return;
     let frame;
     for (const candidate of pageFrames.values()) {
-      if (candidate.iframe.contentWindow === event.source) frame = candidate;
+      if (!candidate.left && candidate.iframe.contentWindow === event.source) frame = candidate;
     }
     if (!frame) return;
-    const { key, source } = frame;
-    if (event.data.bcodePage === 'height' && Number.isFinite(event.data.height)) {
-      if (frame.predecessor) {
-        // The completed page is ready: it takes over from the frame it was streamed in.
-        const old = frame.predecessor;
-        frame.predecessor = null;
-        frame.wrap.style.visibility = '';
-        if (old.timer) clearTimeout(old.timer);
-        old.wrap.remove();
-        if (pageFrames.get(old.key) === old) pageFrames.delete(old.key);
-      }
-      const reserved = Math.max(1, Math.min(400, Math.ceil(event.data.height / cellHeight)));
+    const { key, source, title } = frame;
+    const { bcodePage, height, payload, href } = event.data;
+    if (bcodePage === 'height' && Number.isFinite(height)) {
+      takeOver(frame);
+      const reserved = Math.max(1, Math.min(400, Math.ceil(height / cellHeight)));
       void enqueue(async () => {
         if (!disposed && rust.accept_page_rows(key, source, reserved) === true) await present();
       }).catch(() => {});
-    } else if (event.data.bcodePage === 'send' && typeof event.data.payload === 'string'
-        && event.data.payload.length <= 16384) {
-      void enqueue(async () => {
-        if (disposed) return;
-        const message = rust.stage_page_message(key, source, event.data.payload);
-        if (message == null) {
-          onError('A page sent a message, but the composer holds a draft; send or clear it first.');
-          return;
-        }
-        await present();
-        await submit();
+      return;
+    }
+    // This only keeps a page from asking all the time. It says nothing about who asked.
+    const quiet = window.navigator?.userActivation?.isActive === false;
+    if (bcodePage === 'send') {
+      const port = event.ports?.[0];
+      if (quiet || typeof payload !== 'string' || payload.length > 16384) {
+        port?.postMessage(false);
+        return;
+      }
+      void enqueue(() => {
+        const text = rust.page_message(key, source, payload);
+        port?.postMessage(typeof text === 'string' && ask({ title, text }));
       }).catch(() => {});
+    } else if (bcodePage === 'link' && !quiet && typeof href === 'string' && href.length <= 4096) {
+      let url;
+      try { url = new URL(href); } catch { return; }
+      if (['https:', 'http:', 'mailto:', 'tel:'].includes(url.protocol)) ask({ title, href: url.href });
     }
   }
   if (typeof window.addEventListener === 'function') {
@@ -989,6 +1086,7 @@ export async function mountBrowserSession({
     painted = false;
     clearSemantics();
     removePageFrames();
+    askedPanel?.remove();
     const retiringVisualWork = visualWork;
     controller.abort();
     signal?.removeEventListener('abort', externalAbort);

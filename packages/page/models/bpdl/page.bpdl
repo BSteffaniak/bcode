@@ -168,7 +168,7 @@ interface page {
     /// One bounded range of a library in a session's page store.
     command read-library-range(request: read-library-range-request) -> library-range;
 
-    /// Take the messages a session's served pages sent through `window.bcode.send`, oldest
-    /// first.
+    /// Take the messages a session's served pages propose through `window.bcode.send`, oldest
+    /// first. The client shows them to the reader, who alone sends them.
     command take-messages(request: take-page-messages-request) -> take-page-messages-response;
 }

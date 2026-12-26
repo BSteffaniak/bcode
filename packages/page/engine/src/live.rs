@@ -13,8 +13,8 @@
 //!   [`MIN_TICK_INTERVAL`]); offscreen pages are not ticked. Hosts name their pages with
 //!   their own keys.
 //! * **Activations.** Only activations caused by the user's own input act: links and script
-//!   navigation follow the host's link policy, form submissions and `bcode.send` calls become
-//!   a message ([`PageMessage`]) the host delivers. Activations scripts request on their own
+//!   navigation follow the host's link policy, form submissions and `bcode.send` calls propose
+//!   a message ([`PageMessage`]), which the host shows to the reader, who sends or discards it. Activations scripts request on their own
 //!   (timers, loading) are reported and dropped.
 
 use std::collections::BTreeMap;
@@ -37,10 +37,7 @@ pub const BRIDGE_METHODS: [&str; 1] = ["send"];
 pub const MIN_TICK_INTERVAL: Duration = Duration::from_millis(33);
 /// Most input events queued for pages before older ones are dropped.
 pub const MAX_QUEUED_EVENTS: usize = 256;
-/// Most bytes of a [`PageMessage`] body (a `bcode.send` payload or submitted form) before it
-/// is truncated; the message's heading and truncation mark come on top.
-pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
-/// Most messages a host delivers for one page per job. Hosts enforce it: the activations of
+/// Most messages a host takes from one page per job. Hosts enforce it: the activations of
 /// a [`LiveOutcome`] are not capped.
 pub const MAX_MESSAGES_PER_JOB: usize = 4;
 
@@ -464,7 +461,8 @@ impl PageLayoutWorker {
     }
 }
 
-/// A message a page sends to its session.
+/// A message a page proposes to its session. The host never sends it by itself: the reader
+/// does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageMessage {
     /// The page.
@@ -493,15 +491,11 @@ impl PageMessage {
     }
 
     fn sent(page_id: &str, title: &str, payload: &str) -> Self {
-        let value = serde_json::from_str::<serde_json::Value>(payload).ok();
-        let body = match value {
-            Some(serde_json::Value::String(text)) => text,
-            Some(serde_json::Value::Null) | None => payload.to_owned(),
-            Some(value) => {
-                serde_json::to_string_pretty(&value).unwrap_or_else(|_| payload.to_owned())
-            }
-        };
-        Self::new(page_id, title, "sent", &body)
+        Self {
+            page_id: page_id.to_owned(),
+            title: title.to_owned(),
+            text: bcode_page::message::sent_message(page_id, payload),
+        }
     }
 
     /// The message of a submitted form.
@@ -512,28 +506,10 @@ impl PageMessage {
             .map(|(name, value)| format!("{name}: {value}"))
             .collect::<Vec<_>>()
             .join("\n");
-        Self::new(
-            page.page_id.as_str(),
-            page.display_title(),
-            "form submitted",
-            &body,
-        )
-    }
-
-    fn new(page_id: &str, title: &str, what: &str, body: &str) -> Self {
-        let mut body = body.trim().to_owned();
-        if body.len() > MAX_MESSAGE_BYTES {
-            let mut end = MAX_MESSAGE_BYTES;
-            while !body.is_char_boundary(end) {
-                end -= 1;
-            }
-            body.truncate(end);
-            body.push_str("\n… (truncated)");
-        }
         Self {
-            page_id: page_id.to_owned(),
-            title: title.to_owned(),
-            text: format!("[page {page_id} {what}]\n{body}"),
+            page_id: page.page_id.to_string(),
+            title: page.display_title().to_owned(),
+            text: bcode_page::message::message_text(page.page_id.as_str(), "form submitted", &body),
         }
     }
 }
@@ -543,8 +519,8 @@ impl PageMessage {
 pub enum ActivationEffect {
     /// Follow a link through the page link policy.
     Follow(String),
-    /// Deliver a message to the session.
-    Deliver(PageMessage),
+    /// Show a proposed message to the reader, who sends or discards it.
+    Propose(PageMessage),
     /// Nothing.
     None,
 }
@@ -558,14 +534,14 @@ pub fn activation_effect(page: &PageRef, activation: &Activation) -> ActivationE
         | Activation::Navigate { href }
         | Activation::OpenWindow { href, .. } => ActivationEffect::Follow(href.clone()),
         Activation::Submit { fields, .. } => {
-            ActivationEffect::Deliver(PageMessage::submit(page, fields))
+            ActivationEffect::Propose(PageMessage::submit(page, fields))
         }
         Activation::HostMessage {
             bridge,
             method,
             payload,
         } if bridge == BRIDGE_GLOBAL && method == "send" => {
-            ActivationEffect::Deliver(PageMessage::send(page, payload))
+            ActivationEffect::Propose(PageMessage::send(page, payload))
         }
         Activation::HostMessage { .. }
         | Activation::Toggled { .. }

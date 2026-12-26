@@ -13,9 +13,13 @@
 //!   (page content and width), bounded by [`MAX_PAGE_ROWS`], and the unit is re-measured and
 //!   re-anchored like any other visual. The block paints nothing under the frame.
 //! * **Document.** [`frame_document`] is the page's self-contained HTML with a Content
-//!   Security Policy matching its policy, plus a small reporter script (admitted by its hash)
-//!   that tells the host its height, and, when the page may run scripts, the `bcode` bridge
-//!   (`bcode.send`) posting to the host. The frame is sandboxed without same-origin access.
+//!   Security Policy matching its policy, plus two small scripts (admitted by their hashes when
+//!   the page may run none): the reporter tells the host its height, and
+//!   [`bcode_page::frame::LINKS`] hands clicked web, mail and phone links to it. When the page
+//!   may run scripts it also gets the `bcode` bridge ([`bcode_page::frame::BRIDGE`]). The frame is sandboxed without
+//!   same-origin access, windows or top navigation, and the host drops it when it leaves the page.
+//! * **Messages.** `bcode.send` only proposes a message. The host shows its text
+//!   ([`message_text`]) outside the frame, and the reader sends or discards it.
 //! * **Streaming.** A page still being written ([`VisualSlotRequest::StreamingPage`]) gets one
 //!   frame for its whole stream: [`streaming_frame_document`] loads once with a fixed bootstrap
 //!   script (admitted by its hash, like the reporter) that swaps in each update the host posts
@@ -181,7 +185,8 @@ pub const MAX_PAGE_ROWS: u32 = 400;
 /// Most pages remembered for their frames.
 const MAX_PAGES: usize = 32;
 
-/// Reports the document height to the host (admitted by its hash).
+/// Reports the document height to the host (admitted by its hash when the page may run no
+/// script).
 pub const REPORTER: &str = "(function(){var last=-1;function post(){var h=Math.ceil(\
 document.documentElement.getBoundingClientRect().height);if(h!==last){last=h;\
 parent.postMessage({bcodePage:'height',height:h},'*');}}\
@@ -193,13 +198,6 @@ addEventListener('load',post);post();})();";
 pub const STREAM_BOOTSTRAP: &str = "(function(){var root=document.getElementById('bcode-stream');\
 addEventListener('message',function(event){if(event.source!==parent)return;var data=event.data;\
 if(!data||data.bcodePage!=='stream'||typeof data.html!=='string')return;root.innerHTML=data.html;});})();";
-
-/// The `bcode` bridge of a page frame: `bcode.send(value)` posts to the host when the user's
-/// input caused it (admitted by its hash, only for pages that may run scripts).
-pub const BRIDGE: &str = "window.bcode={send:function(value){\
-if(navigator.userActivation&&!navigator.userActivation.isActive){\
-console.warn('bcode.send needs the user\\'s input');return;}\
-parent.postMessage({bcodePage:'send',payload:JSON.stringify(value===undefined?null:value)},'*');}};";
 
 /// One page frame to place over the canvas.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -371,7 +369,8 @@ impl PageFrames {
 }
 
 /// The document a frame loads for `page`: its HTML with a Content Security Policy matching its
-/// policy, the height reporter and, for pages that may run scripts, the `bcode` bridge.
+/// policy, the height reporter, the link script and, for pages that may run scripts, the `bcode`
+/// bridge.
 ///
 /// `None` when the page has no HTML or its libraries are not all loaded.
 #[must_use]
@@ -385,31 +384,30 @@ pub fn frame_document(page: &PageRef, libraries: &PageLibraries) -> Option<Strin
     };
     let html = page.html.as_deref()?;
     let scripts = page.policy.js == bcode_page_models::ScriptPolicy::On;
-    let mut hashes = vec![bcode_page::script_hash(REPORTER)];
-    if scripts {
-        hashes.push(bcode_page::script_hash(BRIDGE));
-    }
+    let hashes = [REPORTER, bcode_page::frame::LINKS].map(bcode_page::script_hash);
     let csp = bcode_page::content_security_policy(&page.policy, &hashes).replace('"', "");
     let mut head = format!(
         "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">"
     );
     if scripts {
         head.push_str("<script>");
-        head.push_str(BRIDGE);
+        head.push_str(bcode_page::frame::BRIDGE);
         head.push_str("</script>");
     }
     let mut document = bcode_page::html::inline_assets(html, &BTreeMap::new(), Some(&head));
-    document.push_str("<script>");
-    document.push_str(REPORTER);
-    document.push_str("</script>");
+    for script in [REPORTER, bcode_page::frame::LINKS] {
+        document.push_str("<script>");
+        document.push_str(script);
+        document.push_str("</script>");
+    }
     Some(document)
 }
 
 /// The document of a streaming page frame.
 ///
 /// It holds the page written so far in a container the bootstrap script replaces with every
-/// update, under a policy that admits only the bootstrap
-/// and the height reporter (no page script, no inline handler, no network host; the page
+/// update, under a policy that admits only the bootstrap, the height reporter and the link script
+/// (no page script, no inline handler, no network host; the page
 /// origin, `'self'`, stays admitted).
 #[must_use]
 pub fn streaming_frame_document(page: &PageRef) -> String {
@@ -418,43 +416,23 @@ pub fn streaming_frame_document(page: &PageRef) -> String {
         network: bcode_page_models::NetworkPolicy::Deny,
         ..page.policy.clone()
     };
-    let hashes = [
-        bcode_page::script_hash(STREAM_BOOTSTRAP),
-        bcode_page::script_hash(REPORTER),
-    ];
+    let links = bcode_page::frame::LINKS;
+    let hashes = [STREAM_BOOTSTRAP, REPORTER, links].map(bcode_page::script_hash);
     let csp = bcode_page::content_security_policy(&policy, &hashes).replace('"', "");
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\"></head>\
          <body><div id=\"bcode-stream\">{}</div><script>{STREAM_BOOTSTRAP}</script>\
-         <script>{REPORTER}</script></body></html>",
+         <script>{REPORTER}</script><script>{links}</script></body></html>",
         page.html.as_deref().unwrap_or_default()
     )
 }
 
-/// The user message a frame's `bcode.send(payload)` delivers (`payload` is JSON).
+/// The text of the message a frame's `bcode.send` proposes (`payload` is the value as JSON).
 #[must_use]
-pub fn send_message(page: &PageRef, payload: &str) -> String {
-    let body = match serde_json::from_str::<serde_json::Value>(payload) {
-        Ok(serde_json::Value::String(text)) => text,
-        Ok(serde_json::Value::Null) | Err(_) => payload.to_owned(),
-        Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| payload.to_owned()),
-    };
-    let mut body = body.trim().to_owned();
-    if body.len() > MAX_MESSAGE_BYTES {
-        let mut end = MAX_MESSAGE_BYTES;
-        while !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        body.truncate(end);
-        body.push_str("\n… (truncated)");
-    }
-    format!("[page {} sent]\n{body}", page.page_id)
+pub fn message_text(page: &PageRef, payload: &str) -> String {
+    bcode_page::message::sent_message(page.page_id.as_str(), payload)
 }
-
-/// Most bytes of the body of one message a frame sends; a longer body is truncated, and the
-/// header and truncation mark come on top.
-pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 
 #[cfg(test)]
 mod tests {
@@ -513,27 +491,17 @@ mod tests {
     fn frame_documents_admit_only_their_own_helpers_under_the_page_policy() {
         let off = frame_document(&page(false), &PageLibraries::default()).expect("document");
         assert!(off.contains("<p>hello</p>"));
-        assert!(off.contains(&bcode_page::script_hash(REPORTER)));
+        for script in [REPORTER, bcode_page::frame::LINKS] {
+            assert!(off.contains(&bcode_page::script_hash(script)) && off.contains(script));
+        }
         assert!(!off.contains("window.bcode"), "no bridge without scripts");
         assert!(off.contains("script-src 'sha256-") && !off.contains("script-src 'self'"));
         let on = frame_document(&page(true), &PageLibraries::default()).expect("document");
         assert!(on.contains("window.bcode"));
-        assert!(on.contains(&bcode_page::script_hash(BRIDGE)));
-    }
-
-    #[test]
-    fn sent_values_become_labelled_bounded_messages() {
-        let page = page(true);
-        assert_eq!(
-            send_message(&page, "\"ship it\""),
-            "[page ask sent]\nship it"
+        assert!(
+            on.contains("script-src 'self' 'unsafe-inline' data:;") && !on.contains("sha256-"),
+            "with a hash, browsers would block the page's inline scripts: {on}"
         );
-        assert_eq!(
-            send_message(&page, "{\"a\":1}"),
-            "[page ask sent]\n{\n  \"a\": 1\n}"
-        );
-        let big = send_message(&page, &serde_json::to_string(&"x".repeat(40_000)).unwrap());
-        assert!(big.len() < MAX_MESSAGE_BYTES + 64 && big.ends_with("(truncated)"));
     }
 
     #[test]

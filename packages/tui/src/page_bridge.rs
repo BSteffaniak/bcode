@@ -1,4 +1,4 @@
-//! Collecting the messages pages send from the browser view (`window.bcode.send`).
+//! Collecting the messages pages propose in the browser view (`window.bcode.send`).
 //!
 //! The page plugin keeps a message for the session that owns the page until a terminal takes it.
 //! [`PageBridge`] decides when this terminal asks, always for the session it shows:
@@ -144,13 +144,6 @@ impl Polled {
     /// The session whose pages sent the messages.
     pub const fn session(&self) -> SessionId {
         self.poll.session
-    }
-
-    /// Whether pages sent anything.
-    pub fn has_messages(&self) -> bool {
-        self.response
-            .as_ref()
-            .is_some_and(|response| !response.messages.is_empty())
     }
 
     /// The messages, oldest first.

@@ -6,14 +6,15 @@
 //!   and ticks of visible scripted pages, and the host accepts the new renderings for the
 //!   same visual slots.
 //! * **Activations.** Links and script navigation the user's input caused follow the page
-//!   link policy; form submissions and `bcode.send` calls become a user message to the
-//!   session through the normal submission path. Activations scripts request on their own
-//!   are reported and dropped.
+//!   link policy; form submissions and `bcode.send` calls propose a message, which the
+//!   reader sends or discards in the composer ([`crate::page_proposals`]). Activations scripts
+//!   request on their own are reported and dropped.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use bcode_page_models::PageRef;
+use bcode_session_models::SessionId;
 use bcode_tui_transcript::units::UnitKey;
 use bmux_html::models::InputEvent;
 
@@ -46,8 +47,8 @@ pub type LiveCompletion = bcode_page_engine::live::LiveCompletion<PageKey>;
 pub struct LiveState {
     /// Queued input, the running job and tick scheduling.
     scheduler: LiveScheduler<PageKey>,
-    /// Messages pages sent to the session, not yet delivered.
-    messages: Vec<PageMessage>,
+    /// Messages pages proposed, not yet taken, with the session that showed the page.
+    messages: Vec<(SessionId, PageMessage)>,
 }
 
 impl super::super::TranscriptV2Host {
@@ -272,8 +273,8 @@ impl super::super::TranscriptV2Host {
         self.start_page_live();
     }
 
-    /// Messages pages sent to the session since the last call, in order.
-    pub fn take_page_messages(&mut self) -> Vec<PageMessage> {
+    /// Messages pages proposed since the last call, in order, each with its page's session.
+    pub fn take_page_messages(&mut self) -> Vec<(SessionId, PageMessage)> {
         std::mem::take(&mut self.pages.live.messages)
     }
 
@@ -328,19 +329,22 @@ impl super::super::TranscriptV2Host {
             if focus_changed {
                 self.mirror_page_focus(unit, contribution_id, focus);
             }
-            let mut delivered = 0;
+            let mut proposed = 0;
             for activation in &activations {
                 match activation_effect(&target.page, activation) {
                     ActivationEffect::Follow(href) => self.follow_link(&href),
-                    ActivationEffect::Deliver(message) if delivered < MAX_MESSAGES_PER_JOB => {
-                        delivered += 1;
-                        self.page_notice(format!(
-                            "Page {} sent a message to the session",
-                            message.title
-                        ));
-                        self.pages.live.messages.push(message);
+                    ActivationEffect::Propose(message) if proposed < MAX_MESSAGES_PER_JOB => {
+                        proposed += 1;
+                        if let Some(session) = self.session {
+                            self.pages.live.messages.push((session, message));
+                        } else {
+                            self.page_notice(format!(
+                                "Page {} wrote a message, but no session is attached",
+                                message.title
+                            ));
+                        }
                     }
-                    ActivationEffect::Deliver(_) | ActivationEffect::None => {}
+                    ActivationEffect::Propose(_) | ActivationEffect::None => {}
                 }
             }
             if background.iter().any(|activation| {
