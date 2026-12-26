@@ -262,10 +262,10 @@ pub enum Activity {
     /// A turn waits on a person: for a permission decision, or for an answer. The session
     /// has work, as with [`Self::Busy`]; the step only reports the wait.
     WaitingOnPerson(PersonWait),
-    /// This daemon schedules the session and it has no work.
+    /// The session has no work, whether or not this daemon schedules it.
     Idle,
-    /// This daemon does not schedule the session: another daemon may own it, or nothing has
-    /// recovered it yet.
+    /// This daemon cannot tell, for example because another daemon may own the session, or
+    /// nothing has recovered it yet.
     Unknown,
 }
 
