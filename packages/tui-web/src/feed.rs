@@ -11,8 +11,9 @@
 //!   response re-delivers the same inputs in the same order.
 //! * [`Continuity::Gap`] means inputs between the old cursor and the new one are unavailable
 //!   (backend reattachment, resync, or retention exceeded): a live window rehydrates with a
-//!   bounded tail read (`Window(Tail)`), a detached one needs nothing beyond the engine's own
-//!   requests; continue from the returned cursor.
+//!   bounded tail read (`Window(Tail)`), a detached one needs
+//!   [`bcode_tui_transcript::engine::TranscriptEngine::interrupt_live_buffer`]; continue from
+//!   the returned cursor.
 //!
 //! Snapshots requested with [`SLIM_SNAPSHOT_QUERY`] omit transcript items; permissions,
 //! interactions, queue, model status and lifecycle stay on the snapshot path.

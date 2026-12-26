@@ -206,8 +206,11 @@ impl BrowserSession {
 
     /// Paint actual BMUX components directly to Canvas, without frame decoding.
     ///
+    /// Returns a promise that resolves to `false` when the frame was unchanged.
+    ///
     /// # Errors
-    /// Rejects disposed/busy state, presentation limits or Canvas output failure.
+    /// Rejects disposed/busy state; the promise rejects on presentation limits or Canvas
+    /// output failure.
     pub fn present(&mut self) -> Result<JsValue, JsValue> {
         if self.disposed {
             return Err(error("surface disposed"));
@@ -421,7 +424,8 @@ impl BrowserSession {
         Ok(self.surface()?.accept_image(bytes, width, height))
     }
 
-    /// Claim one Rust-selected producer artifact page. JS transports opaque request JSON only.
+    /// Claim one Rust-selected producer artifact page: `{"claim","request_json"}`.
+    /// JS transports the opaque `request_json` only.
     ///
     /// # Errors
     /// Rejects disposed/busy state, unavailable observations and artifact request failures.
