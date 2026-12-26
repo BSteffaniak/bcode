@@ -354,6 +354,9 @@ pub enum CommandArgumentKind {
 }
 
 /// One named command argument declaration.
+///
+/// Hosts neither enforce it nor split input by it: the TUI passes the text after a slash
+/// command as the single argument `arguments`, and passes none from the palette.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandArgumentContribution {
     /// Stable argument name.
