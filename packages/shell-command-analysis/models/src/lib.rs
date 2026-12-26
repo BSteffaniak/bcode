@@ -146,6 +146,9 @@ pub enum ShellCommandRelation {
     /// Command contained in a process substitution.
     ProcessSubstitution,
     /// Command in a recursively analyzed literal nested shell script.
+    ///
+    /// `bcode_shell_command_analysis` never produces this: it does not analyze the script of
+    /// `sh -c` and the like.
     NestedShell,
 }
 
@@ -252,7 +255,8 @@ pub struct ShellCommandContext {
     /// for commands inside a group or compound command that is such a member.
     pub pipeline: Option<ShellPipelinePosition>,
     /// Whether the command is in an `&&`/`||` list, a pipeline of several commands, or an `if`,
-    /// `case`, `while` or `until` construct. This includes parts that always run.
+    /// `case`, `while` or `until` construct. This includes parts that always run. A process
+    /// substitution resets this, ignoring what surrounds it.
     pub conditional: bool,
     /// Whether the innermost list item holding the command ends in `&`. A group or compound command
     /// run with `&` does not pass this on to the commands inside it.
@@ -302,7 +306,7 @@ pub struct ShellCommand {
     pub parent_id: Option<ShellCommandId>,
     /// Relationship to the parent syntax node.
     pub relation: ShellCommandRelation,
-    /// Exact source range for this command subject.
+    /// Exact source range for this command subject, including its assignments and redirections.
     pub span: ShellSourceSpan,
     /// Exact source slice for diagnostics.
     pub source: String,
@@ -337,6 +341,8 @@ pub enum ShellRedirectionKind {
     /// Duplicate an existing file descriptor.
     Duplicate,
     /// Close a file descriptor.
+    ///
+    /// `bcode_shell_command_analysis` never produces this, not even for `>&-`.
     Close,
     /// Here-document input.
     HereDocument,
