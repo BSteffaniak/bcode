@@ -212,6 +212,8 @@ impl TesseractEngineBuilder {
     }
 
     /// Sets the page segmentation mode used by `recognize`.
+    ///
+    /// Tesseract's default is [`PageSegMode::SingleBlock`], not automatic segmentation.
     #[must_use]
     pub const fn page_seg_mode(mut self, mode: PageSegMode) -> Self {
         self.page_seg_mode = Some(mode);
@@ -220,6 +222,8 @@ impl TesseractEngineBuilder {
 
     /// Adds a Tesseract configuration variable, applied at recognition rather
     /// than at initialization.
+    ///
+    /// Variables that only initialization can set are silently ignored.
     #[must_use]
     pub fn variable(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.variables.push((name.into(), value.into()));
@@ -714,6 +718,10 @@ impl EngineMode {
 }
 
 /// Tesseract page segmentation mode.
+///
+/// Orientation and script detection needs `osd.traineddata`, which bundled tessdata
+/// lacks. Without it, [`Self::AutoOsd`] and [`Self::SparseTextOsd`] skip the detection
+/// without an error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i32)]
 pub enum PageSegMode {
@@ -837,9 +845,11 @@ impl ImageView<'_> {
 /// Per-recognition options.
 #[derive(Clone, Debug, Default)]
 pub struct RecognitionOptions {
-    /// Optional page segmentation mode. `None` keeps the engine's current mode.
+    /// Optional page segmentation mode. `None` keeps the engine's current mode,
+    /// by default [`PageSegMode::SingleBlock`].
     pub page_seg_mode: Option<PageSegMode>,
     /// Tesseract configuration variables. They stay set on the engine afterwards.
+    /// Those that only initialization can set are silently ignored.
     pub variables: Vec<(String, String)>,
 }
 

@@ -85,7 +85,8 @@ pub struct DetailedPage {
 /// Options for [`TesseractEngine::recognize_detailed`].
 #[derive(Clone, Debug, Default)]
 pub struct DetailedOptions {
-    /// Optional page segmentation mode. `None` keeps the engine's current mode.
+    /// Optional page segmentation mode. `None` keeps the engine's current mode,
+    /// by default [`PageSegMode::SingleBlock`].
     pub page_seg_mode: Option<PageSegMode>,
     /// Source resolution in pixels per inch (avoids Tesseract's resolution guess).
     pub source_ppi: Option<i32>,
@@ -94,6 +95,7 @@ pub struct DetailedOptions {
     /// in full-image coordinates.
     pub rectangle: Option<BoundingBox>,
     /// Tesseract configuration variables. They stay set on the engine afterwards.
+    /// Those that only initialization can set are silently ignored.
     pub variables: Vec<(String, String)>,
 }
 
