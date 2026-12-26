@@ -36,3 +36,32 @@ fn does_not_redact_secret_words_without_assignment_or_credentials() {
     let message = "the provider reported an invalid secret configuration and password policy";
     assert_eq!(sanitize_provider_diagnostic(message), message);
 }
+
+#[test]
+fn redacts_url_userinfo_with_and_without_a_password() {
+    for (url, expected) in [
+        (
+            "https://token-secret@host.test/x",
+            "https://[REDACTED]@host.test/x",
+        ),
+        (
+            "https://token-secret:x-oauth-basic@host.test",
+            "https://[REDACTED]@host.test",
+        ),
+        (
+            "https://user:pa:ss@host.test",
+            "https://[REDACTED]@host.test",
+        ),
+        (
+            "https://token-secret:@host.test",
+            "https://[REDACTED]@host.test",
+        ),
+        ("https://host.test/a@b", "https://host.test/a@b"),
+        ("https://host.test and a@b", "https://host.test and a@b"),
+    ] {
+        assert_eq!(
+            sanitize_provider_diagnostic(&format!("proxy {url} failed")),
+            format!("proxy {expected} failed")
+        );
+    }
+}

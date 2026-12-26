@@ -998,7 +998,7 @@ const SENSITIVE_DIAGNOSTIC_KEYS: &[&str] = &[
 ///
 /// Adapters must apply this before copying an upstream message into `ProviderError::message`,
 /// `provider_message`, or a preserved source. The sanitizer recognizes common header, JSON, form,
-/// query-string, URL-password, bearer/basic-token, and AWS access-key shapes. It deliberately does
+/// query-string, URL-userinfo, bearer/basic-token, and AWS access-key shapes. It deliberately does
 /// not promise reversible or lossless diagnostics.
 #[must_use]
 pub fn sanitize_provider_diagnostic(message: &str) -> String {
@@ -1100,6 +1100,8 @@ fn collect_scheme_spans(message: &str, lower: &str, scheme: &str, spans: &mut Ve
     }
 }
 
+/// Collect the whole userinfo of each URL. The user part is redacted as well, because access tokens
+/// are commonly passed there, with or without a password.
 fn collect_url_userinfo_spans(message: &str, spans: &mut Vec<(usize, usize)>) {
     let bytes = message.as_bytes();
     let mut search_from = 0;
@@ -1112,17 +1114,9 @@ fn collect_url_userinfo_spans(message: &str, spans: &mut Vec<(usize, usize)>) {
         if let Some(at_offset) = bytes[authority_start..authority_end]
             .iter()
             .rposition(|byte| *byte == b'@')
+            && at_offset > 0
         {
-            let at = authority_start + at_offset;
-            if let Some(colon_offset) = bytes[authority_start..at]
-                .iter()
-                .rposition(|byte| *byte == b':')
-            {
-                let password_start = authority_start + colon_offset + 1;
-                if password_start < at {
-                    spans.push((password_start, at));
-                }
-            }
+            spans.push((authority_start, authority_start + at_offset));
         }
         search_from = authority_end.max(authority_start + 1);
     }
