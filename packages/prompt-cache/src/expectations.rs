@@ -48,8 +48,7 @@ pub fn expectations_from_claims(
 
 /// Derive expectations from a resolved [`ModelCacheInfo`] and feature claims.
 ///
-/// Callers that already know caching is advertised (for example the host request planner) use
-/// this directly.
+/// Callers that already know caching is advertised use this directly.
 #[must_use]
 pub fn expectations_from_cache_info(
     cache: &ModelCacheInfo,

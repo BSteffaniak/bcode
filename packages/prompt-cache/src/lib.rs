@@ -34,10 +34,10 @@ pub use bcode_prompt_cache_models::{
     PromptCacheScenarioResult, PromptCacheThresholds, PromptCacheVerificationReport, measurement,
 };
 
-/// Conservative minimum cacheable prefix, in tokens, used when no claim declares one.
+/// Minimum cacheable prefix, in tokens, used when no claim declares one.
 ///
-/// Every major provider caches prefixes of at least this length; treating shorter prefixes as
-/// cacheable would place breakpoints that can never be reused.
+/// Some models cache only longer prefixes. Declare their minimum, or the planner may place
+/// breakpoints that can never be reused.
 pub const DEFAULT_MIN_PREFIX_TOKENS: u64 = 1_024;
 
 /// Estimate tokens from a serialized character count using Bcode's shared 4-chars-per-token rule.
