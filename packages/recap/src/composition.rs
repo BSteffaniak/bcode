@@ -112,8 +112,9 @@ impl Composer<'_> {
     /// Every image asset in `grounded` must be supplied, and at least one.
     ///
     /// # Errors
-    /// Rejects invalid evidence, budgets, fabricated references, missing visual/text
-    /// content, changed section identities, cancellation and model failures.
+    /// Rejects invalid evidence, budgets, fabricated references, cancellation and model
+    /// failures. Except for [`Depth::Detailed`](crate::contracts::Depth::Detailed), also
+    /// rejects missing visual/text content and removed section identities.
     pub async fn compose(
         &self,
         grounded: &RecapDocument,

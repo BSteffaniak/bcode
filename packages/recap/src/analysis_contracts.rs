@@ -327,9 +327,10 @@ pub struct CoverageIssue {
     pub id: String,
     /// Type of grounding failure.
     pub kind: CoverageIssueKind,
-    /// Relevant inventory identities; empty only for unsupported added claims.
+    /// Relevant inventory identities; empty for unsupported added claims and for source
+    /// information absent from the inventory.
     pub item_ids: Vec<String>,
-    /// Existing chapters implicated; empty for wholly missing material.
+    /// Existing chapters implicated; may be empty only if `item_ids` is not.
     pub chapter_ids: Vec<String>,
     /// Source-grounded description and required correction.
     pub description: String,
@@ -444,7 +445,7 @@ impl CoverageReport {
 /// by the request stage; adapters must never guess the stage from returned content.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AnalysisResponse {
-    /// Validated contiguous editorial grouping.
+    /// Contiguous editorial grouping.
     EditionPlan(crate::editorial::EditionPlan),
     /// Supporting illustration opportunities.
     VisualPlan(crate::visual_context::VisualPlan),

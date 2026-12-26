@@ -1,4 +1,4 @@
-//! Supporting imagery from Wikimedia Commons. Fixed public hosts, explicit admission,
+//! Supporting imagery from Wikimedia Commons. Fixed public hosts, optional host admission,
 //! no redirects, passive formats only, source-grounded planning and multimodal review.
 use crate::{
     analysis_contracts::{AnalysisRequest, AnalysisResponse, AnalysisStage},
@@ -10,7 +10,9 @@ use crate::{
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
 /// Enrich an accepted document with a small set of optional supporting illustrations.
-/// Does nothing without a source description or web admission. Cancellation still stops work.
+/// Does nothing without a source description, or if an installed
+/// [`ProcessAdmission`](crate::process::ProcessAdmission) denies web access; without one,
+/// access is allowed. Cancellation still stops work.
 /// # Errors
 /// Returns cancellation, model/checkpoint, invalid plan or review, or local publication
 /// failures; `document` may then already hold some illustrations. Network and license

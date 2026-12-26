@@ -34,7 +34,9 @@ impl DocumentStore {
         }
     }
 
-    /// Return this store's explicit durable generation namespace.
+    /// Return the store root, as [`Journal`](crate::generation::Journal) expects it.
+    ///
+    /// It also holds the documents and media; checkpoints are in its `generations` directory.
     #[must_use]
     pub fn generation_root(&self) -> &Path {
         &self.root
