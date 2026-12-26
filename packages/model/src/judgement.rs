@@ -474,7 +474,8 @@ impl TurnJudgementObservation {
     /// Validate compatibility, correlation shapes and bounded export.
     ///
     /// # Errors
-    /// Rejects unsupported versions, invalid identities, selection ordinals or oversized data.
+    /// Rejects unsupported versions, invalid identities, inconsistent accounting, operations,
+    /// selections or coverage, unproven completeness, and oversized data.
     pub fn validate(&self) -> Result<(), &'static str> {
         if !matches!(self.schema_version, 1 | TURN_OBSERVATION_VERSION)
             || self.session_id.is_empty()
@@ -900,7 +901,8 @@ pub fn validate_request(request: &Request) -> Result<(), &'static str> {
 /// Check that the selected model and its provider both advertise every requested operation.
 ///
 /// # Errors
-/// Returns an error if the selected model is absent or either surface lacks any question kind.
+/// Returns an error if the request fails [`validate_request`], the selected model is absent, or
+/// either surface lacks a requested question kind.
 pub fn select_supported_model<'a>(
     request: &Request,
     listing: &'a ModelList,
@@ -923,8 +925,9 @@ pub fn select_supported_model<'a>(
 /// Validate the entire answer set against the request and the provider's advertised model.
 ///
 /// # Errors
-/// Returns an error if the model does not support a question, any answer is missing, extra,
-/// inconsistent, non-finite or out of range, or the response exceeds the size limit.
+/// Returns an error if the request fails [`validate_request`], the model is not the requested one
+/// or does not support a question, any answer is missing, extra, inconsistent, non-finite or out
+/// of range, or the response exceeds the size limit.
 pub fn validate_response(
     request: &Request,
     model: &Model,

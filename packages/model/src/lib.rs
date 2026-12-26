@@ -310,8 +310,11 @@ pub enum NegotiatedFeatureSupport {
     Guaranteed {
         provider_source: CapabilitySource,
         model_source: CapabilitySource,
+        /// Adapter-mediated if either claim is, otherwise native.
         mechanism: CapabilityMechanism,
+        /// Reduced if either claim is, otherwise exact.
         fidelity: CapabilityFidelity,
+        /// A tool-free provider round if either claim requires one, otherwise direct.
         execution: CapabilityExecution,
     },
     /// One scope explicitly rejects the feature.
@@ -343,9 +346,9 @@ impl NegotiatedFeatureSupport {
     /// Describe why a feature is not guaranteed, distinguishing an explicit rejection from a
     /// missing claim so an absent capability claim is never mistaken for a real incompatibility.
     ///
-    /// `feature` is a human-readable feature name. The description names only the scope and the
-    /// supplied provider/model identifiers; remediation guidance belongs to the layer that knows
-    /// where claims originate.
+    /// `feature` is a human-readable feature name. The description names the feature, the scope's
+    /// supplied provider/model identifier and any rejection reason; remediation guidance belongs
+    /// to the layer that knows where claims originate.
     ///
     /// Returns `None` when the feature is guaranteed.
     #[must_use]
@@ -488,7 +491,7 @@ pub struct ModelCheckResult {
     pub reason: ModelCheckReason,
     /// True only after atomic evidence publication succeeds.
     pub evidence_persisted: bool,
-    /// Actual attempted scope, absent when no request was admitted.
+    /// Actual attempted scope, absent unless the provider reported an observation of the attempt.
     pub scope: Option<ModelCheckScope>,
 }
 
@@ -567,7 +570,9 @@ pub struct ModelCostComponent {
     #[serde(default)]
     pub modality: Option<ModelTokenModality>,
     pub tokens: u32,
+    /// Price per million tokens applied to this component.
     pub price: ModelTokenPrice,
+    /// Cost of `tokens` in micros of the pricing currency, rounded down.
     pub cost_micros: u64,
 }
 
@@ -717,6 +722,7 @@ impl ModelPricingInfo {
     }
 
     /// Estimate one provider round using conditional normalized pricing rules.
+    /// Without rules this is [`Self::estimate_cost`], and `context` is ignored.
     #[must_use]
     pub fn estimate_cost_with_context(
         &self,
@@ -922,6 +928,9 @@ pub fn ordered_reasoning_effort_values(values: &[String]) -> Vec<String> {
 }
 
 /// Return the effort following `current` in semantic advertised order, wrapping at the end.
+///
+/// An absent or unadvertised `current` selects the first value. Returns `None` when `values` is
+/// empty.
 #[must_use]
 pub fn next_reasoning_effort_value(values: &[String], current: Option<&str>) -> Option<String> {
     let values = ordered_reasoning_effort_values(values);
@@ -1041,7 +1050,8 @@ impl From<ProviderRequestValue> for serde_json::Value {
 /// Provider-owned typed request extension.
 ///
 /// Extension payload types belong to the provider crate that interprets them. The provider ID
-/// scopes serialized data so unrelated providers never receive or interpret the payload.
+/// scopes the serialized key, so decoding an extension type reads only its owner's payload. The
+/// request context does not filter payloads by the provider that receives it.
 pub trait ProviderRequestExtension: Serialize + DeserializeOwned {
     /// Provider/plugin ID that owns this extension payload.
     const PROVIDER_ID: &'static str;

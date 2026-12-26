@@ -80,7 +80,8 @@ pub fn decode_start_turn(payload: serde_json::Value) -> Result<StartRequest, &'s
 }
 
 /// Read a `start-structured-turn` call's payload (its generated request frame), admitting only
-/// system/user/assistant text and user images without provider extensions or image paths.
+/// text and image blocks without provider extensions or image paths. Roles, image types and
+/// bounds are left to [`StructuredStartRequest::validate_public`].
 ///
 /// # Errors
 ///
@@ -130,7 +131,8 @@ impl StructuredStartRequest {
     /// Validate portable content without admitting provider extensions or tool execution.
     ///
     /// # Errors
-    /// Rejects unsupported content, image metadata paths, oversized payloads or unsafe schemas.
+    /// Rejects empty or oversized requests and messages, invalid output names, tool-role
+    /// messages, unsupported content, image metadata paths and unsafe schemas.
     pub fn validate_public(&self) -> Result<(), &'static str> {
         if self.messages.is_empty()
             || self.messages.len() > 128
@@ -242,7 +244,8 @@ mod structured_tests {
 /// Decode normalized messages without silently ignoring continuation/private fields.
 ///
 /// # Errors
-/// Rejects unknown message/content fields, unsupported content and non-text tool-result content.
+/// Rejects unknown message/content fields, unsupported content, non-text tool-result content,
+/// more than 128 messages, and more than 256 blocks in a message or tool result.
 pub fn deserialize_public_messages<'de, D>(
     deserializer: D,
 ) -> Result<Vec<crate::ModelMessage>, D::Error>
@@ -376,7 +379,8 @@ impl StartRequest {
     /// Validate bounded public content before reserving or dispatching a turn.
     ///
     /// # Errors
-    /// Rejects private extensions, images, invalid tool relationships, oversized payloads,
+    /// Rejects empty requests or messages, private extensions, images, invalid tool definitions,
+    /// calls, choices or relationships (including calls without results), oversized payloads,
     /// duplicate tool names, and schemas with external references or excessive complexity.
     pub fn validate_public(&self) -> Result<(), &'static str> {
         use crate::{ContentBlock, MessageRole, ToolChoice, ToolResultContent};

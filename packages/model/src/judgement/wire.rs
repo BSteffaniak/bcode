@@ -21,7 +21,7 @@ use super::{
 /// A wire value the domain cannot represent, or a payload that is not the contract's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireError {
-    /// The payload is not the operation's request or response.
+    /// The payload is not the operation's request or response, or could not be encoded.
     Payload(String),
     /// A decision projection of an unsupported version or outside its bounds.
     DecisionProjection(&'static str),

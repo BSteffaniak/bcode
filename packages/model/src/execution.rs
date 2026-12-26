@@ -85,7 +85,7 @@ pub enum ExecutionModelAccess {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionAttemptEligibility {
-    /// A discovered authenticated route can be attempted; model access remains unverified.
+    /// A discovered route can be attempted; model access remains unverified.
     EligibleToAttempt,
     /// Account/model access evidence exists; effective inference identity remains separate.
     ModelAccessConfirmed,
@@ -137,7 +137,7 @@ pub struct ResolvedExecutionModel {
     pub eligibility: ExecutionAttemptEligibility,
 }
 
-/// Failure to select exactly one ready catalog member. No alternative is selected implicitly.
+/// Failure to select exactly one eligible catalog member. No alternative is selected implicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionSelectionError {
     /// No exact route/account/model member exists.
