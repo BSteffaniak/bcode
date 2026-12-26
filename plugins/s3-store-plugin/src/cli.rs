@@ -20,9 +20,10 @@ enum Operation {
     /// standard input when they are piped in.
     Login {
         /// The bucket's address, such as `https://ACCOUNT.r2.cloudflarestorage.com/BUCKET`. Asked for
-        /// when left out.
+        /// when left out, if standard input is a terminal.
         address: Option<String>,
-        /// The service's name for its region [default: as in the address].
+        /// The service's name for its region [default: the one named in the address, auto for R2,
+        /// or else us-east-1].
         #[arg(long)]
         region: Option<String>,
     },
