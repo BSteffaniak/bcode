@@ -7,6 +7,7 @@ use crate::{AttachError, AutoPreference, RuntimeMode};
 /// The installed Bcode an application names explicitly, most specific first.
 ///
 /// `BCODE_BIN` sits between the two: a flag outranks it, and it outranks configuration.
+/// Each is a file path: a bare name is not searched for on `PATH`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NamedExecutable {
     /// From the application's command line, such as `--bcode`.

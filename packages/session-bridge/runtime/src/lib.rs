@@ -122,6 +122,9 @@ pub struct RuntimeOptions {
     /// [`Self::private_env`] is removed, so a name in both is set.
     pub env: BTreeMap<String, String>,
     /// Working directory of an installed bridge (Bcode reads project configuration there).
+    ///
+    /// With it, name the executable by absolute path: a relative one is checked from the
+    /// application's directory but may be started from this one.
     pub directory: Option<PathBuf>,
     /// Bridge protocol versions to offer.
     pub versions: VersionRange,
@@ -197,6 +200,9 @@ impl Attached {
     /// * [`AttachError::VersionMismatch`] when the bridge shares no version with `versions`.
     /// * [`AttachError::Failed`] when the transport fails, or the bridge answers the greeting with
     ///   another error or an unexpected response.
+    ///
+    /// # Panics
+    /// When awaited outside a Tokio runtime.
     pub async fn connect<R, W>(
         reader: R,
         writer: W,
@@ -245,6 +251,10 @@ impl Attached {
 /// * [`AttachError::VersionMismatch`] when the bridge shares no version with the application, or
 ///   the installed Bcode is too old to have a session bridge.
 /// * [`AttachError::Failed`] when the bridge cannot start or answer.
+///
+/// # Panics
+/// When awaited outside a Tokio runtime. An installed Bcode also needs the runtime's I/O and
+/// timer enabled.
 pub async fn attach(options: &RuntimeOptions) -> Result<Attached, AttachError> {
     let selection = resolve(
         options.mode,
