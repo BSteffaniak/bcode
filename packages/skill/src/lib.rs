@@ -42,7 +42,7 @@ pub struct SkillPromptCatalogOptions {
     pub sources: bcode_config::SkillPromptSourcesConfig,
     /// Catalog rendering mode.
     pub mode: SkillPromptCatalogMode,
-    /// Optional maximum bytes returned.
+    /// Optional maximum bytes returned. A truncated catalog can lose its closing tags.
     pub max_bytes: Option<usize>,
     /// Optional maximum description characters per skill; a truncated description also gets a
     /// trailing `…`.
@@ -131,6 +131,8 @@ pub fn anchor_skill_source_roots(
 }
 
 /// Build configured skill source roots from the Bcode configuration.
+///
+/// The repository and `.claude/skills` roots are relative paths; see [`anchor_skill_source_roots`].
 #[must_use]
 pub fn skill_source_roots_from_config(config: &bcode_config::BcodeConfig) -> Vec<SkillSourceRoot> {
     let mut roots = Vec::new();
@@ -658,6 +660,9 @@ fn skill_fallback_id(skill_path: &Path, skill_file: &Path) -> Option<String> {
 /// Without an `id` in the frontmatter, the file stem becomes the ID (`SKILL` for `SKILL.md`), not
 /// the directory name that [`SkillRegistry::discover`] would use.
 ///
+/// The frontmatter is only a subset of YAML. Block lists directly under a top-level key, such as
+/// `allowed-tools:`, and the further lines of multi-line strings can be lost without an error.
+///
 /// # Errors
 ///
 /// Returns an error when the file cannot be read as UTF-8, exceeds `max_skill_file_bytes`, has
@@ -1037,6 +1042,9 @@ pub fn resolve_skill_permission_policy(
 }
 
 /// Evaluate one tool call against active resolved skill permission policies.
+///
+/// The strictest outcome wins, so a tool that one policy declares can still be denied or need
+/// approval under another.
 #[must_use]
 pub fn evaluate_skill_tool_call(request: &SkillToolPolicyRequest) -> SkillToolPolicyOutcome {
     if request.active_policies.is_empty() {
