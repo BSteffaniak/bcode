@@ -138,7 +138,10 @@ pub struct CacheRoundObservation {
     /// Cache points the provider dropped to satisfy a budget or API shape.
     #[serde(default)]
     pub dropped_cache_points: Option<usize>,
-    /// Whether the round completed a tool call (versus ending the turn).
+    /// Whether the caller marked the round as a tool round.
+    ///
+    /// Usage does not tell, so it is `false` until set through
+    /// [`with_tool_round`](Self::with_tool_round).
     pub tool_round: bool,
 }
 
