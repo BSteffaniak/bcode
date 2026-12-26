@@ -298,6 +298,19 @@ pub enum BlockContent {
     },
 }
 
+impl BlockContent {
+    /// Assets that this content shows, in presentation order.
+    pub(crate) fn asset_ids(&self) -> Vec<&str> {
+        match self {
+            Self::Image { asset_id, .. } | Self::Clip { asset_id, .. } => vec![asset_id],
+            Self::Comparison { items } => items.iter().map(|item| item.asset_id.as_str()).collect(),
+            Self::Heading { .. } | Self::List { .. } | Self::Diagram { .. } | Self::Text { .. } => {
+                vec![]
+            }
+        }
+    }
+}
+
 /// An image within a semantic comparison.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -468,6 +481,34 @@ impl RecapDocument {
             }
         }
         Ok(())
+    }
+
+    /// Whether `id` names supporting imagery retrieved outside the source video.
+    #[must_use]
+    pub fn is_illustration(&self, id: &str) -> bool {
+        self.assets
+            .iter()
+            .any(|asset| asset.id == id && asset.illustration.is_some())
+    }
+
+    /// Whether a block shows only supporting illustrations. Such a block makes no claim
+    /// about the video, so it needs no source evidence.
+    pub(crate) fn shows_only_illustrations(&self, block: &Block) -> bool {
+        let shown = block.content.asset_ids();
+        !shown.is_empty() && shown.iter().all(|id| self.is_illustration(id))
+    }
+
+    /// Remove supporting illustrations that no block names. Source frames and clips stay
+    /// registered, because they are evidence even when they are not shown.
+    pub(crate) fn drop_unnamed_illustrations(&mut self) {
+        let named: BTreeSet<&str> = self
+            .sections
+            .iter()
+            .flat_map(|section| &section.blocks)
+            .flat_map(|block| block.content.asset_ids())
+            .collect();
+        self.assets
+            .retain(|asset| asset.illustration.is_none() || named.contains(asset.id.as_str()));
     }
 
     fn validate_media(&self, id: &str, prefix: &str) -> Result<()> {

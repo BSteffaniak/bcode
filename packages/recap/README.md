@@ -65,6 +65,8 @@ recap export lesson --output lesson-latest.html
 
 The default document store is `.recap`; use global `--store /absolute/path` to choose another location. Refine creates a revision with optimistic concurrency checks. An export is a snapshot, not a live agent connection. Existing output files are not overwritten unless explicitly allowed by the CLI.
 
+Refinement keeps the supporting illustrations that the new revision still shows, with their recorded source and license, and drops the others from the document. Their files stay in the store. When a picture file of the recap is missing, refinement stops before any model call and names the file to restore.
+
 ## Generation recovery
 
 Creation and refinement retain private, versioned checkpoints under the selected

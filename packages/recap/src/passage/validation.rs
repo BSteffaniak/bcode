@@ -29,10 +29,17 @@ pub(super) fn passage(document: &RecapDocument, unit: &SourceUnit, value: &Passa
         value.unit_id == unit.id && value.revision > 0 && !value.blocks.is_empty(),
         "invalid passage identity or empty content",
     )?;
+    check(
+        !value
+            .blocks
+            .iter()
+            .all(|block| document.shows_only_illustrations(block)),
+        "passage shows no source content",
+    )?;
     for block in &value.blocks {
         let mut evidence_ids = BTreeSet::new();
         check(
-            !block.evidence_ids.is_empty(),
+            !block.evidence_ids.is_empty() || document.shows_only_illustrations(block),
             "passage block lacks source evidence",
         )?;
         for id in &block.evidence_ids {
@@ -221,6 +228,7 @@ pub(super) fn patch(
             }
         }
     }
+    crate::illustrations::clear_evidence(document, &mut candidate.blocks);
     passage(document, unit, &candidate)?;
     check(
         content_key(base)? != content_key(&candidate)?,

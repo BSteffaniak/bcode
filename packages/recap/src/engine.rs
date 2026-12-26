@@ -105,6 +105,14 @@ pub enum EngineError {
     /// Filesystem operation failed.
     #[error("recap engine I/O failed: {0}")]
     Io(#[from] std::io::Error),
+    /// A picture that the refinement needs is not in the store.
+    #[error("recap picture {id} is missing; restore {path} in the recap store, then try again")]
+    MissingPicture {
+        /// Asset identity in the document.
+        id: String,
+        /// Expected file, relative to the store.
+        path: String,
+    },
     /// Cancellation before the commit point. Cancelling a subprocess or model call is
     /// reported by that stage's variant instead.
     #[error("recap operation cancelled")]
@@ -518,11 +526,13 @@ impl Engine<'_> {
     /// [`ModelExecutor::recovery_identity`], which must not be `None`. Repeating an
     /// unresolved model call requires [`Self::resume_generation`] with approval.
     ///
-    /// Refinement currently fails for a recap that holds supporting illustrations.
+    /// Supporting illustrations are shown to the model as far as the image byte budget allows.
+    /// The successor keeps those that it names, with their recorded origin, and drops the
+    /// others from its registry. Their files stay in the store.
     ///
     /// # Errors
-    /// Returns read, checkpoint, cancellation, model, validation, export or optimistic save
-    /// failures.
+    /// Returns [`EngineError::MissingPicture`] before any model call or checkpoint, and read,
+    /// checkpoint, cancellation, model, validation, export or optimistic save failures.
     pub async fn refine(
         &self,
         id: &str,
@@ -533,16 +543,78 @@ impl Engine<'_> {
         check_cancelled(cancel)?;
         let previous = self.store.load(id)?;
         let request = GenerateRequest {
-            id: format!("{id}-r{}", previous.revision.saturating_add(1)),
+            id: crate::generation::refinement_id(id, previous.revision.saturating_add(1)),
             source_id: id.into(),
             source_title: "Recap refinement".into(),
             input: SourceInput::Local(PathBuf::new()),
             transcript: None,
             intent,
         };
+        // A checkpoint binds the revision to this intent, so check the pictures before it.
+        if crate::generation::Journal::inspect(self.store.generation_root(), &request.id).is_err() {
+            self.refinement_images(&previous, request.intent.depth)?;
+        }
         self.refine_checkpointed(&request, previous, cancel, progress, false)
             .await
     }
+
+    /// Read every source frame, and the illustrations that still fit.
+    fn refinement_images(
+        &self,
+        document: &RecapDocument,
+        depth: crate::contracts::Depth,
+    ) -> Result<Vec<ImageAsset>, EngineError> {
+        let read = |asset: &crate::contracts::Asset, limit| {
+            self.store
+                .read_asset(&document.id, asset, limit)
+                .map_err(|error| match error {
+                    crate::contracts::Error::Io(error)
+                        if error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        EngineError::MissingPicture {
+                            id: asset.id.clone(),
+                            path: format!("{}.assets/{}", document.id, asset.path.as_str()),
+                        }
+                    }
+                    error => error.into(),
+                })
+        };
+        let budget = self.options.composition.image_bytes;
+        let mut images = read_images(document, read, budget)?;
+        // Together with all frames they fit into any single request, so that they never make
+        // a refinement exceed a limit that its source frames alone respect.
+        let used: usize = images.iter().map(|image| image.bytes.len()).sum();
+        let limit = if depth == crate::contracts::Depth::Detailed {
+            let policy = &self.options.detailed;
+            let in_flight = policy
+                .max_in_flight_bytes
+                .saturating_sub(policy.allowances.max_input_bytes)
+                .saturating_sub(policy.allowances.max_response_bytes);
+            budget.min(policy.allowances.max_image_bytes).min(in_flight)
+        } else {
+            budget
+        };
+        let mut remaining = limit.saturating_sub(used);
+        for asset in document
+            .assets
+            .iter()
+            .filter(|asset| asset.illustration.is_some())
+        {
+            let bytes = match read(asset, u64::try_from(remaining).unwrap_or(u64::MAX)) {
+                Ok(bytes) => bytes,
+                Err(EngineError::Contract(crate::contracts::Error::TooLarge { .. })) => continue,
+                Err(error) => return Err(error),
+            };
+            remaining = remaining.saturating_sub(bytes.len());
+            images.push(ImageAsset {
+                asset_id: asset.id.clone(),
+                mime_type: asset.mime_type.clone(),
+                bytes,
+            });
+        }
+        Ok(images)
+    }
+
     /// Resume a creation or refinement from its saved immutable request.
     /// `self.options` must equal the saved ones; see
     /// [`crate::generation::Journal::configuration`].
@@ -603,11 +675,7 @@ impl Engine<'_> {
         if current != previous {
             return Err(EngineError::Invalid("refinement base revision changed"));
         }
-        let images = read_images(
-            &previous,
-            |asset, limit| Ok(self.store.read_asset(&previous.id, asset, limit)?),
-            self.options.composition.image_bytes,
-        )?;
+        let images = self.refinement_images(&previous, request.intent.depth)?;
         stage(cancel, progress, Stage::Composition)?;
         let mut grounded = previous.clone();
         grounded.remove_generation_notes();
@@ -615,7 +683,7 @@ impl Engine<'_> {
             inner: self.executor,
             journal: &journal,
         };
-        let candidate = Composer {
+        let mut candidate = Composer {
             executor: &executor,
             limits: self.options.composition,
         }
@@ -628,6 +696,7 @@ impl Engine<'_> {
             cancel,
         )
         .await?;
+        candidate.drop_unnamed_illustrations();
         journal.write("candidate.json", &candidate)?;
         self.commit_refinement(candidate, &previous, cancel, progress, &journal)
     }
@@ -1040,6 +1109,7 @@ fn read_bounded(path: PathBuf, limit: u64) -> Result<Vec<u8>, EngineError> {
     Ok(bytes)
 }
 
+/// Read the source frames; [`Engine::refinement_images`] adds supporting illustrations.
 fn read_images(
     document: &RecapDocument,
     mut read: impl FnMut(&crate::contracts::Asset, u64) -> Result<Vec<u8>, EngineError>,

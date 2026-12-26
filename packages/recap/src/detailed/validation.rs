@@ -7,7 +7,7 @@ use crate::{
         ChapterComposition, ChapterPlan, DispositionKind, InformationItem, Outline, SourceWindow,
         VisualChoice,
     },
-    contracts::{BlockContent, RecapDocument, TimeRange},
+    contracts::{Asset, BlockContent, RecapDocument, TimeRange},
     model::ImageAsset,
 };
 
@@ -76,7 +76,7 @@ pub(super) fn validate_images(document: &RecapDocument, images: &[ImageAsset]) -
         document
             .assets
             .iter()
-            .filter(|asset| asset.mime_type.starts_with("image/"))
+            .filter(|asset| asset.illustration.is_none() && asset.mime_type.starts_with("image/"))
             .all(|asset| supplied.contains(asset.id.as_str())),
         "source image bytes missing",
     )
@@ -267,6 +267,18 @@ pub(super) fn validate_choices(
     Ok(())
 }
 
+/// Assets that a chapter may show: supplied frames, and the illustrations offered to it even
+/// when their bytes were not supplied.
+pub(super) fn selectable_assets(frames: &[ImageAsset], offered: &[Asset]) -> Vec<String> {
+    let mut selectable: Vec<_> = frames.iter().map(|frame| frame.asset_id.clone()).collect();
+    for asset in offered {
+        if !selectable.contains(&asset.id) {
+            selectable.push(asset.id.clone());
+        }
+    }
+    selectable
+}
+
 /// Host-selected chapter scope: assigned claims plus illustration evidence for
 /// frames actually supplied in the same source windows. Other text evidence is
 /// context only, not permission to add cross-subject claims.
@@ -282,8 +294,9 @@ impl ChapterSources {
         items: &[InformationItem],
         windows: &[&SourceWindow],
         frames: &[ImageAsset],
+        offered: &[Asset],
     ) -> Self {
-        let asset_ids: Vec<_> = frames.iter().map(|frame| frame.asset_id.clone()).collect();
+        let asset_ids = selectable_assets(frames, offered);
         let assigned: BTreeSet<_> = items
             .iter()
             .flat_map(|item| item.evidence_ids.iter().map(String::as_str))
@@ -297,7 +310,9 @@ impl ChapterSources {
                         .iter()
                         .any(|window| window.evidence_ids.contains(&evidence.id))
                         && document.assets.iter().any(|asset| {
-                            asset_ids.contains(&asset.id) && contains(evidence.range, asset.range)
+                            asset.illustration.is_none()
+                                && asset_ids.contains(&asset.id)
+                                && contains(evidence.range, asset.range)
                         }))
             })
             .map(|evidence| evidence.id.clone())
@@ -339,7 +354,10 @@ pub(super) fn validate_repaired_chapter(
     let mut selected = BTreeSet::new();
     let mut text = false;
     for block in &chapter.section.blocks {
-        check(!block.evidence_ids.is_empty(), "ungrounded chapter block")?;
+        check(
+            !block.evidence_ids.is_empty() || document.shows_only_illustrations(block),
+            "ungrounded chapter block",
+        )?;
         for evidence_id in &block.evidence_ids {
             check(
                 items
@@ -374,12 +392,12 @@ pub(super) fn validate_repaired_chapter(
                 .find(|asset| asset.id == asset_id)
                 .ok_or(CompositionError::Invalid("invented chapter asset"))?;
             check(
-                block.evidence_ids.iter().any(|id| {
-                    document
-                        .evidence
-                        .iter()
-                        .any(|evidence| evidence.id == *id && contains(evidence.range, asset.range))
-                }),
+                asset.illustration.is_some()
+                    || block.evidence_ids.iter().any(|id| {
+                        document.evidence.iter().any(|evidence| {
+                            evidence.id == *id && contains(evidence.range, asset.range)
+                        })
+                    }),
                 "visual outside evidence",
             )?;
             selected.insert(asset_id);

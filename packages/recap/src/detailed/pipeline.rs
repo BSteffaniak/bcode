@@ -5,7 +5,7 @@ use super::{
     AnalysisResponse, AnalysisStage, Cancellation, CompositionError, DetailedPolicy,
     GenerationIntent, ImageAsset, InformationItem, Operation, RecapDocument, Result, SourceWindow,
     check_cancelled, frames_for, namespace_items, relevant_windows, sources_for, stages,
-    validation, window_source,
+    validation, window_source, with_illustrations,
 };
 use super::{
     execution::PreparedCall,
@@ -13,6 +13,7 @@ use super::{
 };
 use crate::analysis_contracts::{ChapterComposition, Outline};
 use crate::contracts::BlockContent;
+use crate::illustrations::{clear_evidence, for_chapter, keep_one_placement, shows};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -158,13 +159,13 @@ pub(super) struct SourcePlan<'a> {
     pub windows: &'a [SourceWindow],
     pub inventory: &'a [InformationItem],
     pub outline: &'a Outline,
+    pub previous: Option<&'a RecapDocument>,
 }
 
 pub(super) async fn chapters(
     op: &mut Operation<'_>,
     source: &SourcePlan<'_>,
     intent: &GenerationIntent,
-    previous: Option<&RecapDocument>,
 ) -> Result<Vec<ChapterComposition>> {
     let SourcePlan {
         grounded,
@@ -172,6 +173,7 @@ pub(super) async fn chapters(
         windows,
         inventory,
         outline,
+        previous,
     } = *source;
     let mut chapters = Vec::new();
     let response_limit = op.policy.allowances.max_response_bytes;
@@ -182,14 +184,15 @@ pub(super) async fn chapters(
             .cloned()
             .collect();
         let relevant = relevant_windows(windows, &items);
-        let frames = frames_for(images, &relevant);
-        let allowed = validation::ChapterSources::derive(grounded, &items, &relevant, &frames);
+        let offered = for_chapter(grounded, previous, &plan.id, &relevant);
+        let frames = frames_for(images, &relevant, &offered);
+        let allowed = validation::ChapterSources::derive(grounded, &items, &relevant, &frames, &offered);
         PreparedCall::new(AnalysisStage::ChapterComposition,
-            json!({"chapter":plan, "items":items, "intent":intent,
+            with_illustrations(json!({"chapter":plan, "items":items, "intent":intent,
                 "allowed_evidence_ids":allowed.evidence_ids, "allowed_asset_ids":allowed.asset_ids,
                 "untrusted_sources":sources_for(grounded, &relevant),
-                "untrusted_previous_section":previous.and_then(|prior| prior.sections.iter().find(|s| s.id == plan.id))}),
-            frames, "Compose exactly this chapter with its assigned item IDs. Preserve all details \
+                "untrusted_previous_section":previous.and_then(|prior| prior.sections.iter().find(|s| s.id == plan.id))}), &offered),
+            frames, &crate::illustrations::instructions("Compose exactly this chapter with its assigned item IDs. Preserve all details \
                 in existing Section blocks. Use a unique block identity prefixed by chapter ID. \
                 Explain each chosen source image; include readable source-grounded text. \
                 Every evidence reference MUST be in allowed_evidence_ids. Only allowed_asset_ids \
@@ -201,7 +204,7 @@ pub(super) async fn chapters(
                 units, conditions, negations, caveats and procedure order. Use the supplied local source \
                 to disambiguate assigned items, not to invent bridging facts or import other topics. \
                 Any separately labeled preceding context explains boundaries only; do not claim it as \
-                newly assigned coverage. Focus changes emphasis, never excludes substantive material.", response_limit)
+                newly assigned coverage. Focus changes emphasis, never excludes substantive material.", &offered), response_limit)
     });
     let responses = op.run(Box::new(requests)).await?;
     for (plan, response) in outline.chapters.iter().zip(responses) {
@@ -211,11 +214,14 @@ pub(super) async fn chapters(
             .cloned()
             .collect();
         let relevant = relevant_windows(windows, &items);
-        let frames = frames_for(images, &relevant);
-        let allowed = validation::ChapterSources::derive(grounded, &items, &relevant, &frames);
-        let AnalysisResponse::ChapterComposition(chapter) = response else {
+        let offered = for_chapter(grounded, previous, &plan.id, &relevant);
+        let frames = frames_for(images, &relevant, &offered);
+        let allowed =
+            validation::ChapterSources::derive(grounded, &items, &relevant, &frames, &offered);
+        let AnalysisResponse::ChapterComposition(mut chapter) = response else {
             unreachable!()
         };
+        clear_evidence(grounded, &mut chapter.section.blocks);
         allowed.validate(grounded, plan, &chapter, &items)?;
         chapters.push(chapter);
     }
@@ -266,6 +272,7 @@ pub(super) async fn coverage(
         windows,
         inventory,
         outline,
+        previous: _,
     } = *source;
     // First compare each entire source window directly, including excluded items.
     // A clean source audit is reusable only while its entire selected chapter
@@ -329,18 +336,7 @@ pub(super) async fn coverage(
             .filter(|prior| !current.iter().any(|open| open.issue.id == prior.issue.id))
             .cloned()
             .collect();
-        repair(
-            op,
-            grounded,
-            images,
-            windows,
-            inventory,
-            outline,
-            chapters,
-            &current,
-            &preservation,
-        )
-        .await?;
+        repair(op, source, chapters, &current, &preservation).await?;
         check(
             !candidates.iter().any(|prior| prior.as_slice() == chapters),
             "source repair made no progress or repeated a candidate",
@@ -397,6 +393,31 @@ pub(super) fn finish(
             chapter.section
         })
         .collect();
+    for asset in grounded
+        .assets
+        .iter()
+        .filter(|asset| asset.illustration.is_some())
+    {
+        let home = previous
+            .and_then(|prior| {
+                prior
+                    .sections
+                    .iter()
+                    .find(|section| shows(&section.blocks, &asset.id))
+            })
+            .and_then(|shown| {
+                document
+                    .sections
+                    .iter()
+                    .position(|section| section.id == shown.id)
+            });
+        let mut parts: Vec<_> = document
+            .sections
+            .iter_mut()
+            .map(|section| &mut section.blocks)
+            .collect();
+        keep_one_placement(&asset.id, home, &mut parts);
+    }
     document.revision = previous.map_or(Ok(1), |prior| {
         prior
             .revision

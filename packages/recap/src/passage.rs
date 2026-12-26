@@ -13,6 +13,7 @@ use crate::{
     process::Cancellation,
 };
 
+mod placement;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -95,7 +96,8 @@ pub async fn compose_passages(
     cancel: &Cancellation,
 ) -> Result<RecapDocument> {
     source::admit(grounded, &images, previous, policy, cancel)?;
-    let units = source::units(grounded, policy, cancel)?;
+    let mut units = source::units(grounded, policy, cancel)?;
+    placement::offer(grounded, previous, &mut units);
     check(!units.is_empty(), "no passage source units")?;
     let mut execution = Operation::new(executor, policy, cancel);
     let mut passages = Vec::new();
@@ -103,9 +105,9 @@ pub async fn compose_passages(
     let writes = units.iter().map(|unit| {
         PreparedCall::with_policy(
             AnalysisStage::PassageComposition,
-            json!({"source_unit":unit,"intent":intent,"previous_passage_context_only":previous.and_then(|prior| prior.sections.iter().find(|section|section.id==format!("passage-{}",unit.id)).or_else(||prior.sections.iter().find(|section|section.blocks.iter().any(|block|block.evidence_ids.iter().any(|id|unit.primary.evidence.iter().any(|evidence|&evidence.id==id))))))}),
+            json!({"source_unit":unit,"intent":intent,"previous_passage_context_only":previous.and_then(|prior| placement::previous_section(unit, prior))}),
             source::frames(unit, &images, policy.inspect_visuals),
-            WRITE,
+            &crate::illustrations::instructions(WRITE, &unit.primary.assets),
             policy.allowances.max_response_bytes,
             PASSAGE_POLICY,
         )
@@ -129,6 +131,9 @@ pub async fn compose_passages(
         limitations.extend(inspected_limits);
         passages.push(passage);
     }
+    // Before the final review, so that it judges the text that stays, and after it, because
+    // a correction can name an illustration again.
+    placement::settle(grounded, previous, &units, &mut passages);
     review_boundaries(
         &mut execution,
         grounded,
@@ -140,6 +145,7 @@ pub async fn compose_passages(
         &mut limitations,
     )
     .await?;
+    placement::settle(grounded, previous, &units, &mut passages);
     cancelled(cancel)?;
     cancel.emit(crate::diagnostics::Event::ReviewLimitations {
         count: limitations.len(),
@@ -178,10 +184,17 @@ async fn review_boundaries(
                 .iter()
                 .filter(|other| other.id != passages[index].id)
                 .collect();
+            // Neighbors are context for the source, so their illustrations stay out.
             let neighboring_sources: Vec<_> = units
                 [index.saturating_sub(1)..(index + 2).min(units.len())]
                 .iter()
                 .filter(|other| other.id != unit.id)
+                .cloned()
+                .map(|mut other| {
+                    let assets = &mut other.primary.assets;
+                    assets.retain(|asset| asset.illustration.is_none());
+                    other
+                })
                 .collect();
             let reviewed = review(
                 execution,
@@ -280,6 +293,7 @@ async fn compose_unit(
     for (index, block) in passage.blocks.iter_mut().enumerate() {
         block.id = format!("{}-b{index}", passage.id);
     }
+    crate::illustrations::clear_evidence(grounded, &mut passage.blocks);
     validation::passage(grounded, unit, &passage)?;
     let mut seen = BTreeSet::from([validation::content_key(&passage)?]);
     for round in 0..=policy.allowances.max_repair_rounds {
@@ -327,14 +341,14 @@ async fn repair(
     // provider failure: request a distinct, deterministic correction rather than
     // deleting it or replaying the original call.
     let mut input = json!({"source_unit":unit,"passage":passage,"findings":findings});
-    let mut task = PATCH;
+    let mut task = crate::illustrations::instructions(PATCH, &unit.primary.assets);
     for attempt in 0..=policy.allowances.max_repair_rounds {
         let response = execute(
             execution,
             AnalysisStage::PassagePatch,
             input.clone(),
             source::frames(unit, images, policy.inspect_visuals),
-            task,
+            &task,
             policy,
         )
         .await?;
@@ -352,7 +366,7 @@ async fn repair(
                 // Host-owned, bounded feedback only. The base and findings stay
                 // unchanged, and every correction passes the same validation.
                 input["patch_correction"] = json!({"attempt":attempt + 1,"rejection":reason});
-                task = PATCH_CORRECTION;
+                task = crate::illustrations::instructions(PATCH_CORRECTION, &unit.primary.assets);
             }
             Err(error) => return Err(error),
         }
@@ -391,15 +405,16 @@ async fn review(
     unit: &SourceUnit,
     passage: &Passage,
     neighbors: &[&Passage],
-    neighboring_sources: &[&SourceUnit],
+    neighboring_sources: &[SourceUnit],
     images: &[ImageAsset],
     policy: &DetailedPolicy,
 ) -> Result<PassageReview> {
     let input = json!({"source_unit":unit,"passage":passage,"neighboring_passages_context_only":neighbors,
         "neighboring_source_units_context_only":neighboring_sources});
+    let task = crate::illustrations::instructions(REVIEW, &unit.primary.assets);
     let overhead = PASSAGE_POLICY
         .len()
-        .saturating_add(REVIEW.len())
+        .saturating_add(task.len())
         .saturating_add(1);
     let limit = policy.allowances.max_input_bytes.saturating_sub(overhead);
     let mut pending = vec![input];
@@ -426,7 +441,7 @@ async fn review(
             AnalysisStage::PassageReview,
             input,
             source::frames(unit, images, policy.inspect_visuals),
-            REVIEW,
+            &task,
             policy,
         )
         .await?;

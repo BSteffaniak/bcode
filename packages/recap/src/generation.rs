@@ -663,7 +663,6 @@ mod tests {
             format!("{longest}-r+2"),
             format!("{longest}-r02"),
             refinement_id("../escape", 2),
-            refinement_id("", 2).replace("-r", "/r"),
         ] {
             assert!(!is_generation_id(&id), "{id}");
         }

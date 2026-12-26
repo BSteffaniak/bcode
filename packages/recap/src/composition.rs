@@ -14,7 +14,8 @@ use crate::{
 pub struct CompositionLimits {
     /// Maximum total encoded image bytes.
     pub image_bytes: usize,
-    /// Maximum number of model-visible images.
+    /// Maximum number of model-visible source frames. Supporting illustrations of a refined
+    /// recap come on top, but share `image_bytes`.
     pub images: usize,
     /// Maximum JSON source/prompt bytes. Not used for Detailed, which follows its policy.
     pub input_bytes: usize,
@@ -109,7 +110,8 @@ impl Composer<'_> {
     /// `grounded` supplies host-owned metadata, transcript, evidence and assets. For
     /// refinement, it must match the previous revision's complete grounding registry.
     /// Images are actual bytes supplied by acquisition/media, not model-generated art.
-    /// Every image asset in `grounded` must be supplied, and at least one.
+    /// Every source frame in `grounded` must be supplied, and at least one. Supporting
+    /// illustrations are optional.
     ///
     /// # Errors
     /// Rejects invalid evidence, budgets, fabricated references, cancellation and model
@@ -226,7 +228,11 @@ impl Composer<'_> {
             .executor
             .execute(
                 ModelRequest {
-                    instructions: INSTRUCTIONS.into(),
+                    instructions: crate::illustrations::instructions(
+                        INSTRUCTIONS,
+                        &grounded.assets,
+                    )
+                    .into_owned(),
                     input_text,
                     images,
                     max_response_bytes: self.limits.response_bytes,
@@ -278,10 +284,14 @@ fn validate_images(
     images: &[ImageAsset],
     limits: CompositionLimits,
 ) -> Result<(), CompositionError> {
-    if images.is_empty() {
+    let frames = images
+        .iter()
+        .filter(|image| !document.is_illustration(&image.asset_id))
+        .count();
+    if frames == 0 {
         return Err(CompositionError::Invalid("no source frames"));
     }
-    if images.len() > limits.images {
+    if frames > limits.images {
         return Err(CompositionError::Budget);
     }
     let mut ids = BTreeSet::new();
@@ -306,11 +316,12 @@ fn validate_images(
             return Err(CompositionError::Invalid("image missing or not registered"));
         }
     }
-    // All selectable image assets must actually have been supplied to the model.
+    // All source frames must actually have been supplied to the model. Illustrations were
+    // already reviewed when they were added.
     if document
         .assets
         .iter()
-        .filter(|asset| asset.mime_type.starts_with("image/"))
+        .filter(|asset| asset.illustration.is_none() && asset.mime_type.starts_with("image/"))
         .any(|asset| !ids.contains(&asset.id))
     {
         return Err(CompositionError::Invalid(
@@ -386,7 +397,7 @@ fn validate_response(
             return Err(CompositionError::Invalid("empty chapter"));
         }
         for block in &section.blocks {
-            if block.evidence_ids.is_empty() {
+            if block.evidence_ids.is_empty() && !document.shows_only_illustrations(block) {
                 return Err(CompositionError::Invalid("ungrounded content"));
             }
             match &block.content {
@@ -409,10 +420,11 @@ fn validate_response(
     }
     if !has_text
         || !visuals.iter().any(|id| {
-            document
-                .assets
-                .iter()
-                .any(|asset| &asset.id == *id && asset.mime_type.starts_with("image/"))
+            document.assets.iter().any(|asset| {
+                &asset.id == *id
+                    && asset.illustration.is_none()
+                    && asset.mime_type.starts_with("image/")
+            })
         })
     {
         return Err(CompositionError::Invalid(
@@ -444,6 +456,9 @@ fn validate_visual(
         .iter()
         .find(|asset| asset.id == asset_id)
         .ok_or(CompositionError::Invalid("unknown visual asset"))?;
+    if asset.illustration.is_some() {
+        return Ok(());
+    }
     if !evidence_ids.iter().any(|id| {
         evidence.get(id).is_some_and(|item| {
             item.range.start_ms <= asset.range.start_ms && item.range.end_ms >= asset.range.end_ms

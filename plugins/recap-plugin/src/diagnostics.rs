@@ -22,6 +22,7 @@ pub fn engine(error: EngineError) -> String {
         EngineError::Contract(_) => "recap_storage_contract: check existing document revision, locks and asset confinement".into(),
         EngineError::Export(_) => "recap_export_invalid: document/media cannot be exported within offline limits".into(),
         EngineError::Io(_) => "recap_storage_io: check owned store access; inspect before retrying writes".into(),
+        error @ EngineError::MissingPicture { .. } => format!("recap_picture_missing: {error}"),
         EngineError::Cancelled => "recap_cancelled: operation cancelled; inspect retained artifacts before retrying".into(),
         EngineError::Invalid(reason) => format!("recap_operation_invalid: {reason}"),
     }

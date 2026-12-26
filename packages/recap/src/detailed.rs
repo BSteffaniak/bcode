@@ -10,7 +10,7 @@ use crate::{
         SourceWindow,
     },
     composition::CompositionError,
-    contracts::{GenerationIntent, RecapDocument, TimeRange},
+    contracts::{Asset, GenerationIntent, RecapDocument, TimeRange},
     model::{ImageAsset, ModelError, ModelExecutor},
     process::Cancellation,
 };
@@ -150,8 +150,9 @@ pub async fn compose_detailed(
         windows: &windows,
         inventory: &inventory,
         outline: &outline,
+        previous,
     };
-    let mut chapters = pipeline::chapters(&mut op, &source, &intent, previous).await?;
+    let mut chapters = pipeline::chapters(&mut op, &source, &intent).await?;
     pipeline::coverage(&mut op, &source, &mut chapters, &mut limitations).await?;
     stages::consistency(
         &mut op,
@@ -193,6 +194,15 @@ fn window_source(document: &RecapDocument, window: &SourceWindow) -> Value {
     crate::source_analysis::detailed_window_source(document, window)
 }
 
+/// Describe illustrations beside the source. Without any the input stays unchanged, so that it
+/// keeps matching saved checkpoints.
+fn with_illustrations(mut input: Value, illustrations: &[Asset]) -> Value {
+    if !illustrations.is_empty() {
+        input["supporting_illustrations"] = json!(illustrations);
+    }
+    input
+}
+
 fn relevant_windows<'a>(
     windows: &'a [SourceWindow],
     items: &[InformationItem],
@@ -210,13 +220,19 @@ fn sources_for(document: &RecapDocument, windows: &[&SourceWindow]) -> Vec<Value
         .collect()
 }
 
-fn frames_for(images: &[ImageAsset], windows: &[&SourceWindow]) -> Vec<ImageAsset> {
+/// Supply the frames of some windows, and the given illustrations.
+fn frames_for(
+    images: &[ImageAsset],
+    windows: &[&SourceWindow],
+    illustrations: &[Asset],
+) -> Vec<ImageAsset> {
     images
         .iter()
         .filter(|image| {
             windows
                 .iter()
                 .any(|window| window.asset_ids.contains(&image.asset_id))
+                || illustrations.iter().any(|asset| asset.id == image.asset_id)
         })
         .cloned()
         .collect()

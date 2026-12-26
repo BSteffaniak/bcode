@@ -6,15 +6,18 @@ use serde_json::json;
 use super::{
     CompositionError, Operation, Result, frames_for,
     ownership::{Finding, Ownership},
+    pipeline::SourcePlan,
     sources_for,
     validation::{self, check, exact_ids, validate_outline},
+    with_illustrations,
 };
 use crate::{
     analysis_contracts::{
         AnalysisResponse, AnalysisStage, ChapterComposition, CoverageIssue, InformationItem,
         Outline, SourceWindow,
     },
-    contracts::{Block, BlockContent, GenerationIntent, RecapDocument},
+    contracts::{Asset, Block, BlockContent, GenerationIntent, RecapDocument},
+    illustrations::{clear_evidence, for_chapter, shows},
     model::ImageAsset,
 };
 
@@ -172,15 +175,19 @@ async fn audit_scoped(
         .iter()
         .filter(|d| item_ids.contains(d.item_id.as_str()))
         .collect();
+    let shown = shown_illustrations(document, chapters);
     let frames = if op.policy.inspect_visuals {
-        frames_for(images, windows)
+        frames_for(images, windows, &shown)
     } else {
         vec![]
     };
     let required_checked_item_ids: Vec<_> = items.iter().map(|item| &item.id).collect();
-    let input = json!({"purpose":purpose,"required_checked_item_ids":required_checked_item_ids,"items":items,"dispositions":dispositions,"chapters":chapters,
+    let input = with_illustrations(
+        json!({"purpose":purpose,"required_checked_item_ids":required_checked_item_ids,"items":items,"dispositions":dispositions,"chapters":chapters,
         "source_coverage_ledger":ledger,
-        "untrusted_sources":sources_for(document, windows)});
+        "untrusted_sources":sources_for(document, windows)}),
+        &shown,
+    );
     // A source window can feed many chapters. Partition that fan-out instead of
     // making all of its chapters an accidental indivisible context requirement.
     // Chapter and adjacency consistency checks, in contrast, must remain intact.
@@ -189,6 +196,7 @@ async fn audit_scoped(
         && serde_json::to_vec(&input)?
             .len()
             .saturating_add(super::POLICY.len())
+            .saturating_add(crate::illustrations::instructions("", &shown).len())
             .saturating_add(2000)
             > op.policy.allowances.max_input_bytes
     {
@@ -222,7 +230,7 @@ async fn audit_scoped(
     }
     let response = op.call(AnalysisStage::SourceAudit,
         input, frames,
-        "checked_item_ids MUST contain exactly required_checked_item_ids, each once and no others. \
+        &crate::illustrations::instructions("checked_item_ids MUST contain exactly required_checked_item_ids, each once and no others. \
          When required_checked_item_ids is [], return checked_item_ids: []. NEVER copy identities \
          from source_coverage_ledger, chapters, evidence or windows into checked_item_ids. This \
          exact accounting does not replace semantic source review, including when the list is empty. \
@@ -244,7 +252,7 @@ async fn audit_scoped(
          correction in description. Never invent an item ID. Non-substantive/duplicate declarations are not evidence. Check excluded substantive \
          claims rather than accepting the outline's rationale. Return all checked IDs, grounded \
          actionable issues and honest limitations. For final consistency also compare all supplied \
-         chapters to one another. Do not rewrite or summarize anything.").await?;
+         chapters to one another. Do not rewrite or summarize anything.", &shown)).await?;
     let AnalysisResponse::SourceAudit(audit) = response else {
         unreachable!()
     };
@@ -452,18 +460,21 @@ fn repair_groups(
     Ok(groups)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn repair(
     op: &mut Operation<'_>,
-    document: &RecapDocument,
-    images: &[ImageAsset],
-    windows: &[SourceWindow],
-    inventory: &[InformationItem],
-    outline: &Outline,
+    source: &SourcePlan<'_>,
     chapters: &mut [ChapterComposition],
     findings: &[Finding],
     preservation: &[Finding],
 ) -> Result<()> {
+    let SourcePlan {
+        grounded: document,
+        images,
+        windows,
+        inventory,
+        outline,
+        previous: _,
+    } = *source;
     let issues: Vec<_> = findings
         .iter()
         .map(|finding| finding.issue.clone())
@@ -491,20 +502,11 @@ pub(super) async fn repair(
             .filter(|chapter| targets.iter().any(|plan| plan.id == chapter.section.id))
             .cloned()
             .collect();
-        let preservation: Vec<_> = preservation
-            .iter()
-            .filter(|finding| {
-                finding
-                    .issue
-                    .chapter_ids
-                    .iter()
-                    .any(|id| target_ids.contains(id))
-            })
-            .map(|finding| &finding.issue)
-            .collect();
+        let preservation = preserved(preservation, &target_ids);
         let relevant = repair_windows(windows, &items, &findings, &finding_windows, &current);
-        let frames = frames_for(images, &relevant);
-        let allowed_assets: Vec<_> = frames.iter().map(|frame| frame.asset_id.clone()).collect();
+        let offered = offered_illustrations(source, &targets, &relevant);
+        let frames = frames_for(images, &relevant, &offered);
+        let allowed_assets = validation::selectable_assets(&frames, &offered);
         check(
             current
                 .iter()
@@ -516,11 +518,11 @@ pub(super) async fn repair(
         let response = op
             .call(
                 AnalysisStage::SourceRepair,
-                json!({"issues":findings,"preservation_context":preservation,"chapter_plans":targets,"items":items,"chapters":current,
+                with_illustrations(json!({"issues":findings,"preservation_context":preservation,"chapter_plans":targets,"items":items,"chapters":current,
                 "allowed_evidence_ids":allowed_evidence,"allowed_asset_ids":allowed_assets,
-                "untrusted_sources":sources_for(document, &relevant)}),
+                "untrusted_sources":sources_for(document, &relevant)}), &offered),
                 frames,
-                "Repair only these explicit findings by replacing the indicated complete chapters. \
+                &crate::illustrations::instructions("Repair only these explicit findings by replacing the indicated complete chapters. \
              Preserve section IDs, every assigned item, evidence and unrelated content. Only issues \
              are active correction requests. preservation_context records historical corrections: \
              retain their meaning already present in current text; do NOT repeat, append or rewrite \
@@ -534,12 +536,15 @@ pub(super) async fn repair(
              explanation and examples, exact quantities, conditions, caveats and procedure order \
              as readable prose, not a checklist of issue descriptions. Separately labeled boundary \
              context aids interpretation but does not establish newly assigned source coverage. \
-             Do not claim a finding resolved without corrected actual block text.",
+             Do not claim a finding resolved without corrected actual block text.", &offered),
             )
             .await?;
-        let AnalysisResponse::SourceRepair(repair) = response else {
+        let AnalysisResponse::SourceRepair(mut repair) = response else {
             unreachable!()
         };
+        for chapter in &mut repair.chapters {
+            clear_evidence(document, &mut chapter.section.blocks);
+        }
         validate_repair_illustrations(
             document,
             &repair.chapters,
@@ -561,6 +566,48 @@ pub(super) async fn repair(
         });
     }
     Ok(())
+}
+
+/// Historical corrections of the chapters under repair.
+fn preserved<'a>(findings: &'a [Finding], target_ids: &BTreeSet<String>) -> Vec<&'a CoverageIssue> {
+    findings
+        .iter()
+        .map(|finding| &finding.issue)
+        .filter(|issue| issue.chapter_ids.iter().any(|id| target_ids.contains(id)))
+        .collect()
+}
+
+/// Illustrations that some chapters show now.
+fn shown_illustrations(document: &RecapDocument, chapters: &[ChapterComposition]) -> Vec<Asset> {
+    document
+        .assets
+        .iter()
+        .filter(|asset| {
+            asset.illustration.is_some()
+                && chapters
+                    .iter()
+                    .any(|chapter| shows(&chapter.section.blocks, &asset.id))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Illustrations that any of some chapters may keep.
+fn offered_illustrations(
+    source: &SourcePlan<'_>,
+    targets: &[&crate::analysis_contracts::ChapterPlan],
+    windows: &[&SourceWindow],
+) -> Vec<Asset> {
+    let mut offered = Vec::new();
+    for asset in targets
+        .iter()
+        .flat_map(|plan| for_chapter(source.grounded, source.previous, &plan.id, windows))
+    {
+        if !offered.contains(&asset) {
+            offered.push(asset);
+        }
+    }
+    offered
 }
 
 fn repair_evidence(windows: &[&SourceWindow], chapters: &[ChapterComposition]) -> Vec<String> {

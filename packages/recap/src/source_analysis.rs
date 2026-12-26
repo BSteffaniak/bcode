@@ -317,7 +317,10 @@ fn fit_detailed_window(
                 .assets
                 .iter()
                 .filter(|a| {
-                    a.mime_type.starts_with("image/")
+                    // Illustrations are not source. Without them a refinement also gets
+                    // the same windows as the creation.
+                    a.illustration.is_none()
+                        && a.mime_type.starts_with("image/")
                         && a.range.start_ms < end
                         && start < a.range.end_ms
                 })

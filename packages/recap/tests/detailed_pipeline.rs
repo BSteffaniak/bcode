@@ -37,6 +37,7 @@ enum Scenario {
     UnseenPoint,
     OversizedChapter,
     Illustration,
+    External,
     UnrelatedEvidence,
     UnknownEvidence,
     UnseenAsset,
@@ -347,6 +348,25 @@ impl Typed {
             covered_item_ids: plan.item_ids,
             image_choices: vec![],
         };
+        if self.scenarios.contains(&Scenario::External)
+            && input["allowed_asset_ids"]
+                .as_array()
+                .unwrap()
+                .contains(&"external".into())
+        {
+            chapter.section.blocks.push(Block {
+                id: format!("{}-external", chapter.section.id),
+                evidence_ids: vec![],
+                content: BlockContent::Image {
+                    asset_id: "external".into(),
+                    caption: "A queue".into(),
+                },
+            });
+            chapter.image_choices.push(VisualChoice {
+                asset_id: "external".into(),
+                reason: "Explains the assigned step".into(),
+            });
+        }
         if item.range.start_ms == 0 {
             if self.scenarios.contains(&Scenario::Illustration) {
                 let asset_id = if self.scenarios.contains(&Scenario::UnseenAsset) {
@@ -483,6 +503,13 @@ impl Typed {
         let items: Vec<InformationItem> = serde_json::from_value(input["items"].clone()).unwrap();
         if !self.scenarios.contains(&Scenario::RefuseRepair) {
             for chapter in &mut chapters {
+                let external: Vec<_> = chapter
+                    .section
+                    .blocks
+                    .iter()
+                    .filter(|block| shows_external(block))
+                    .cloned()
+                    .collect();
                 chapter.section.blocks = items
                     .iter()
                     .filter(|item| chapter.covered_item_ids.contains(&item.id))
@@ -495,6 +522,7 @@ impl Typed {
                         )
                     })
                     .collect();
+                chapter.section.blocks.extend(external);
                 if self.scenarios.contains(&Scenario::UnseenPoint)
                     || self.scenarios.contains(&Scenario::TwoFindings)
                 {
@@ -515,6 +543,27 @@ impl Typed {
             chapters,
             unresolved_issue_ids: vec![],
         })
+    }
+}
+
+fn shows_external(block: &Block) -> bool {
+    matches!(&block.content, BlockContent::Image { asset_id, .. } if asset_id == "external")
+}
+
+fn external(range: TimeRange) -> Asset {
+    Asset {
+        illustration: Some(bcode_recap::visual_context::IllustrationOrigin {
+            page_url: "https://commons.wikimedia.org/wiki/File:Queue".into(),
+            image_url: "https://upload.wikimedia.org/queue.png".into(),
+            attribution: "Author".into(),
+            license: "CC0".into(),
+            license_url: "https://creativecommons.org/publicdomain/zero/1.0/".into(),
+            purpose: "Explains queues".into(),
+        }),
+        id: "external".into(),
+        path: AssetPath::new("external.png").unwrap(),
+        mime_type: "image/png".into(),
+        range,
     }
 }
 
@@ -2061,6 +2110,132 @@ async fn source_point_missing_from_inventory_but_already_written_needs_no_repair
             .unwrap()
             .contains(&AnalysisStage::SourceRepair)
     );
+}
+
+#[tokio::test]
+async fn external_illustration_is_selectable_but_never_inventoried_as_source() {
+    for supplied in [true, false] {
+        let (mut grounded, mut images, policy) = source();
+        grounded.schema_version = 2;
+        let range = grounded.assets[0].range;
+        grounded.assets.push(external(range));
+        if supplied {
+            images.push(ImageAsset {
+                asset_id: "external".into(),
+                mime_type: "image/png".into(),
+                bytes: vec![7, 8, 9],
+            });
+        }
+        let model = Typed {
+            scenarios: BTreeSet::from([Scenario::External]),
+            ..Typed::default()
+        };
+        let result = compose_detailed(
+            &model,
+            &grounded,
+            images,
+            intent(),
+            None,
+            &policy,
+            &Cancellation::default(),
+        )
+        .await
+        .unwrap();
+        assert!(result.sections.iter().flat_map(|section| &section.blocks).any(|block|
+            matches!(&block.content, BlockContent::Image { asset_id, .. } if asset_id == "external")));
+        assert_eq!(result.assets, grounded.assets);
+        for request in model.requests.lock().unwrap().iter() {
+            let shown = request
+                .images
+                .iter()
+                .any(|image| image.asset_id == "external");
+            match request.stage {
+                AnalysisStage::VisualInspection => assert!(!shown),
+                AnalysisStage::ChapterComposition
+                    if request.input["chapter"]["id"] == result.sections[0].id =>
+                {
+                    assert_eq!(shown, supplied);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_illustration_follows_its_previous_chapter_not_its_time_range() {
+    let (mut grounded, mut images, policy) = source();
+    grounded.schema_version = 2;
+    // Its range is that of the first chapter, but the second one shows it.
+    let range = grounded.assets[0].range;
+    grounded.assets.push(external(range));
+    images.push(ImageAsset {
+        asset_id: "external".into(),
+        mime_type: "image/png".into(),
+        bytes: vec![7, 8, 9],
+    });
+    let section = |id: &str, evidence: &str| Section {
+        id: id.into(),
+        title: id.into(),
+        blocks: vec![block(&format!("{id}-text"), evidence, "Earlier text")],
+    };
+    let mut previous = grounded.clone();
+    previous.sections = vec![
+        section("chapter-0", "e-early"),
+        section("chapter-1", "e-late"),
+    ];
+    previous.sections[1].blocks.push(Block {
+        id: "external-block".into(),
+        evidence_ids: vec![],
+        content: BlockContent::Image {
+            asset_id: "external".into(),
+            caption: "A queue".into(),
+        },
+    });
+    // The late chapter also needs a repair, which must keep the picture.
+    let model = Typed {
+        scenarios: BTreeSet::from([Scenario::External, Scenario::OmitLate]),
+        ..Typed::default()
+    };
+    let result = compose_detailed(
+        &model,
+        &grounded,
+        images,
+        intent(),
+        Some(&previous),
+        &policy,
+        &Cancellation::default(),
+    )
+    .await
+    .unwrap();
+    let showing: Vec<_> = result
+        .sections
+        .iter()
+        .filter(|section| section.blocks.iter().any(shows_external))
+        .map(|section| section.id.as_str())
+        .collect();
+    assert_eq!(showing, ["chapter-1"]);
+    let requests = model.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.stage == AnalysisStage::SourceRepair)
+    );
+    for request in requests.iter() {
+        let shown = request
+            .images
+            .iter()
+            .any(|image| image.asset_id == "external");
+        assert_eq!(
+            shown,
+            !request.input["supporting_illustrations"].is_null(),
+            "image and metadata travel together"
+        );
+        if request.stage == AnalysisStage::ChapterComposition {
+            assert_eq!(shown, request.input["chapter"]["id"] == "chapter-1");
+        }
+    }
+    drop(requests);
 }
 
 #[tokio::test]

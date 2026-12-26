@@ -116,6 +116,17 @@ same bounded allowance, followed by another complete boundary review sweep.
 Unresolved or cyclic candidates fail closed. Review limitation counts and visual-sampling facts are emitted through operation diagnostics, never appended as source chapters or prose. Free-form reviewer notes are not copied into public diagnostics because they may contain source text. Clean reviews
 and passing scripted tests are not proof of semantic completeness.
 
+Refinement supplies existing supporting illustrations beside the source frames, marked as
+external pictures. They never become evidence, need none, and are not inventoried as source.
+They do not count towards the source-frame limit; one that does not fit the image byte
+allowance stays selectable by its metadata. The successor registers only the illustrations
+that it names, with their unchanged origin. Source frames and clips always stay registered.
+
+An illustration's time range only locates its chapter. Detailed refinement therefore offers
+it to every passage or chapter whose previous section shows it, and never plans source
+windows around it. When several name it, it stays where the previous revision shows it, or
+else in the first that names it.
+
 Refinement accepts compatible legacy documents, reusing immutable grounding and
 treating prior prose only as labeled context. It produces a new reviewed passage
 revision rather than pretending to preserve legacy chapter identities. No prompt/checkpoint cache or implicit source-bearing diagnostics are
