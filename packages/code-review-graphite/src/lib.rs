@@ -8,7 +8,7 @@
 //! same contributor as `review-discovery/v1` for agents and other plugins.
 //!
 //! Graphite records each tracked branch's parent in git itself, one JSON blob per branch under
-//! `refs/branch-metadata/<branch>`. This plugin reads those blobs (one `git for-each-ref` and one
+//! `refs/branch-metadata/<branch>`. This crate reads those blobs (one `git for-each-ref` and one
 //! `git cat-file --batch`), so it needs neither the `gt` binary nor the network, and answers:
 //!
 //! * links: each tracked branch's parent (`parentBranchName`, with `parentBranchRevision`);
@@ -90,7 +90,9 @@ struct Metadata {
 ///
 /// # Errors
 ///
-/// * [`GraphiteError::Git`] when git cannot list or read the metadata.
+/// * [`GraphiteError::Git`] when git cannot be started, listing the metadata refs or local
+///   branches fails, or writing to or reading from `git cat-file` fails. The exit status of
+///   `git cat-file` is not checked.
 pub fn discover(
     request: &ReviewDiscoveryRequest,
 ) -> Result<ReviewDiscoveryResponse, GraphiteError> {
