@@ -421,6 +421,51 @@ pub async fn end_interrupted_turn(
     Ok(ended)
 }
 
+/// Cancel the input that would start `turn_id` while it still waits in the queue, whoever
+/// queued it, as a cancellation of the same turn once it runs would. False when nothing of the
+/// turn is waiting: it started, ended, or never existed.
+///
+/// # Errors
+/// Returns storage and ownership errors.
+pub async fn cancel_queued_turn(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    turn_id: &str,
+) -> Result<bool, super::ServerError> {
+    let _ownership = state
+        .sessions
+        .acquire_session_ownership(
+            session_id,
+            bcode_session::SessionOwnershipKind::QueuedCommand,
+        )
+        .await?;
+    // Activation takes the same lock, so what is pending here cannot start meanwhile.
+    let lock = turn_admission_lock(state, session_id).await;
+    let guard = lock.lock().await;
+    let queued = state
+        .sessions
+        .pending_submissions_for_turn(
+            session_id,
+            bcode_session_models::TurnId(turn_id.to_owned()),
+            None,
+            32,
+        )
+        .await?
+        .into_iter()
+        .find(|record| matches!(record.submission.target, SubmissionTarget::OwnTurn { .. }));
+    let Some(record) = queued else {
+        return Ok(false);
+    };
+    state
+        .sessions
+        .cancel_submission(session_id, record.receipt.submission_id)
+        .await?;
+    drop(guard);
+    // Wake the actor so the next FIFO item can run.
+    let _handle = live_submission_runtime(state, session_id).await;
+    Ok(true)
+}
+
 /// End the interrupted queue head when it had only been waiting for work to report
 /// ([`super::open_work`]): its model had answered and nothing of its own was running, so the
 /// daemon that ran it lost nothing. False leaves the turn for its user to decide. Called by the

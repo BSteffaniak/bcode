@@ -878,10 +878,11 @@ pub trait SessionApplication: Sync {
 
     /// Request cancellation through canonical runtime scheduling.
     ///
-    /// `expected_turn_id` targets an exact active turn when supplied. The returned boolean is
-    /// an acknowledgement, not a terminal outcome. `clear_queue` also cancels queued work, but is
-    /// ignored when `expected_turn_id` is supplied. Dropping observation or this future does not
-    /// itself cancel execution.
+    /// `expected_turn_id` targets an exact turn when supplied: an active one is stopped, and one
+    /// that still waits in the queue never starts. The returned boolean is an acknowledgement,
+    /// not a terminal outcome. `clear_queue` also cancels queued work, but is ignored when
+    /// `expected_turn_id` is supplied. Dropping observation or this future does not itself cancel
+    /// execution.
     ///
     /// # Errors
     /// Returns a normalized failure if cancellation cannot be admitted or dispatched.
