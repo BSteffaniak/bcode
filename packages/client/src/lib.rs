@@ -4227,12 +4227,33 @@ impl BcodeClient {
         working_directory: std::path::PathBuf,
         origin: Option<bcode_session_models::SessionOrigin>,
     ) -> Result<(SessionSummary, Vec<SessionImportWarning>), ClientError> {
+        self.import_session_from_file(source_id, path, None, working_directory, origin)
+            .await
+    }
+
+    /// Like [`Self::import_session_file`], for a file that can hold several sessions, such as an
+    /// `OpenCode` database.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error in the cases listed for [`Self::import_session_file`], and
+    /// `session_import_session_required`, whose message lists the sessions, when the file holds
+    /// several and `external_session_id` is `None`.
+    pub async fn import_session_from_file(
+        &self,
+        source_id: impl Into<String>,
+        path: std::path::PathBuf,
+        external_session_id: Option<String>,
+        working_directory: std::path::PathBuf,
+        origin: Option<bcode_session_models::SessionOrigin>,
+    ) -> Result<(SessionSummary, Vec<SessionImportWarning>), ClientError> {
         let current = current_working_directory();
         match self
             .send_request_with_timeout(
                 Request::ImportSessionFile {
                     source_id: source_id.into(),
                     path: resolve_path_from(Some(path), &current),
+                    external_session_id,
                     working_directory: resolve_path_from(Some(working_directory), &current),
                     origin,
                 },

@@ -2395,7 +2395,7 @@ decisions D1–D8 were written before the build and have not been signed off.
     tells the model the call's effects are unknown.
   * The bundled `sdk-json` importer and `bcode session import file` turn SDK JSON conversations
     into canonical sessions with provenance, an origin and a content digest; identical re-imports
-    are idempotent and different content is a reported conflict. File imports are serialized and
+    are idempotent and different content is a reported conflict. Imports are serialized and
     check the fully loaded catalog, and an earlier import that stopped before all of its events
     were written is reported (`session_import_incomplete`) instead of returned.
   * `packages/bcode/examples/embedded_session.rs` shows all three against the installed daemon.
