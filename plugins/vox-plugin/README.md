@@ -72,7 +72,9 @@ selects external typing, stdout, or clipboard sinks. It consumes actual
 result). Error/status diagnostics are normalized, including backend failure text.
 Status invocation checks availability/failure; today's `invoke() -> Result<(),
 String>` contract cannot return a rich Recording/Transcribing state. The separate
-typed status service remains available for consumers needing structured status.
+typed status service remains available for consumers needing structured status,
+but the plugin's daemon-side provider cannot see this runtime and always reports
+`local_frontend: false`.
 
 This is an explicit **in-process frontend opt-in**, not the standalone service
 singleton. It does not acquire the standalone IPC socket, but it does take the
