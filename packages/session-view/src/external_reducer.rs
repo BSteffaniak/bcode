@@ -8,7 +8,9 @@ use bcode_session_view_models::InteractionViewState;
 use std::collections::BTreeMap;
 
 use bcode_harness_models::HarnessCapabilities;
-use bcode_session_models::{SessionEvent, SessionTokenUsage, TextStreamUpdate};
+use bcode_session_models::{
+    SessionEvent, SessionTokenBreakdown, SessionTokenUsage, TextStreamUpdate,
+};
 use bcode_session_view_models::external::{
     ExternalInteractionView, ManagedModelSource, ManagedModelView,
 };
@@ -16,9 +18,10 @@ use bcode_session_view_models::retention::{
     ObservationRetentionExceeded, ObservationRetentionLimits, ObservationRetentionUsage,
 };
 use bcode_session_view_models::{
-    ChatMessageView, SessionRuntimeViewState, TextStreamViewState, TextStreamViewStatus,
-    ToolInvocationView, ToolInvocationViewStatus, ToolResultView, ToolTimingView,
-    TranscriptViewItem, TranscriptViewItemId, TranscriptViewItemKind,
+    ChatMessageView, SessionCostSummary, SessionRuntimeViewState, SessionViewSnapshot,
+    TextStreamViewState, TextStreamViewStatus, ToolInvocationView, ToolInvocationViewStatus,
+    ToolResultView, ToolTimingView, TranscriptViewDocument, TranscriptViewItem,
+    TranscriptViewItemId, TranscriptViewItemKind,
 };
 
 use crate::external_projection::{
@@ -102,11 +105,17 @@ impl ExternalSessionState {
     }
 }
 
-/// Undo information for one external event; only first-touch values are retained.
-#[derive(Default)]
+/// Undo information for one external event.
+///
+/// [`Self::begin`] copies every small value the reducer can change; owners that allocate are
+/// saved only when an event first touches them.
 pub struct ExternalJournal {
     snapshot_revision: u64,
     transcript_revision: u64,
+    native_context_compactions: u64,
+    native_connection_ended: Option<u64>,
+    unattributed_metered_tokens: u64,
+    unattributed_breakdown: Option<SessionTokenBreakdown>,
     old_len: usize,
     old_capacity: usize,
     old_buffer: Option<Vec<TranscriptViewItem>>,
@@ -117,13 +126,110 @@ pub struct ExternalJournal {
     reasoning: BTreeMap<(String, String), Option<LiveReasoningActivity>>,
     runtime: Option<Box<SessionRuntimeViewState>>,
     usage_requests: BTreeMap<String, Option<SessionTokenUsage>>,
-    unattributed: Option<(u64, bcode_session_view_models::SessionCostSummary)>,
+    unattributed_cost: Option<SessionCostSummary>,
     pending: Option<Vec<ExternalInteractionView>>,
     lifecycle: Option<bcode_session_view_models::execution::ExecutionLifecycleView>,
     external: Option<ExternalSessionState>,
 }
 
 impl ExternalJournal {
+    /// Start a journal for the next event of `view`.
+    ///
+    /// The patterns name every field, so a new one does not compile until it is decided here
+    /// whether an external event can change it, and how it is then restored.
+    pub(crate) const fn begin(view: &SessionView) -> Self {
+        let SessionView {
+            snapshot,
+            unattributed_metered_tokens,
+            unattributed_breakdown,
+            // Saved when an event first touches them.
+            live_reasoning: _,
+            last_text_stream_updates: _,
+            pending_text_presentations: _,
+            usage_by_request: _,
+            unattributed_cost: _,
+            external: _,
+            // Never changed by an external event.
+            tool_item_ids: _,
+            interaction_item_ids: _,
+            tool_invocations: _,
+            contribution_sequences: _,
+            contribution_placements: _,
+            terminal_runtime_work: _,
+            terminal_interactions: _,
+            streaming_presentation_policy: _,
+            usage_cost_revision: _,
+            usage_checkpoint: _,
+            window: _,
+        } = view;
+        let SessionViewSnapshot {
+            revision: snapshot_revision,
+            transcript,
+            native_context_compactions,
+            native_connection_ended,
+            // Saved when an event first touches them.
+            execution_lifecycle: _,
+            text_streams: _,
+            runtime: _,
+            pending_external_interactions: _,
+            // Set by the callers of the reducer, for an accepted event only when bounded.
+            session_id: _,
+            latest_sequence: _,
+            // Never changed by an external event.
+            schema_version: _,
+            title: _,
+            working_directory: _,
+            connection_status: _,
+            catalog_status: _,
+            notice: _,
+            contributions: _,
+            active_exchanges: _,
+            active_invocations: _,
+            tools: _,
+            permissions: _,
+            runtime_work: _,
+            active_skills: _,
+            plugin_status: _,
+            composer: _,
+            thinking: _,
+            interactions: _,
+            session_summary: _,
+            page_resources: _,
+        } = snapshot;
+        let TranscriptViewDocument {
+            revision: transcript_revision,
+            // Replaced items are saved when an event first touches them.
+            items,
+            // Never changed by an external event.
+            source_start_sequence: _,
+            source_end_sequence: _,
+            has_older_history: _,
+            has_newer_history: _,
+        } = transcript;
+        Self {
+            snapshot_revision: *snapshot_revision,
+            transcript_revision: *transcript_revision,
+            native_context_compactions: *native_context_compactions,
+            native_connection_ended: *native_connection_ended,
+            unattributed_metered_tokens: *unattributed_metered_tokens,
+            unattributed_breakdown: *unattributed_breakdown,
+            old_len: items.len(),
+            old_capacity: items.capacity(),
+            old_buffer: None,
+            replaced: Vec::new(),
+            streams: BTreeMap::new(),
+            removed_updates: Vec::new(),
+            removed_pending_text: Vec::new(),
+            reasoning: BTreeMap::new(),
+            runtime: None,
+            usage_requests: BTreeMap::new(),
+            unattributed_cost: None,
+            pending: None,
+            lifecycle: None,
+            external: None,
+        }
+    }
+
     fn save_item(&mut self, index: usize, old: TranscriptViewItem) {
         if index < self.old_len && !self.replaced.iter().any(|(saved, _)| *saved == index) {
             self.replaced.push((index, old));
@@ -288,13 +394,7 @@ impl SessionView {
         event: &SessionEvent,
     ) -> Result<ExternalJournal, String> {
         let projection = project_external_event(event, self.external_projection_context())?;
-        let mut journal = ExternalJournal {
-            snapshot_revision: self.snapshot.revision,
-            transcript_revision: self.snapshot.transcript.revision,
-            old_len: self.snapshot.transcript.items.len(),
-            old_capacity: self.snapshot.transcript.items.capacity(),
-            ..ExternalJournal::default()
-        };
+        let mut journal = ExternalJournal::begin(self);
         let old_lifecycle = retain_original(&mut self.snapshot.execution_lifecycle);
         let _ = crate::execution::apply(&mut self.snapshot.execution_lifecycle, event);
         journal.lifecycle = Some(old_lifecycle);
@@ -307,6 +407,10 @@ impl SessionView {
         let ExternalJournal {
             snapshot_revision,
             transcript_revision,
+            native_context_compactions,
+            native_connection_ended,
+            unattributed_metered_tokens,
+            unattributed_breakdown,
             old_len,
             old_capacity: _,
             old_buffer,
@@ -317,7 +421,7 @@ impl SessionView {
             reasoning,
             runtime,
             usage_requests,
-            unattributed,
+            unattributed_cost,
             pending,
             lifecycle,
             external,
@@ -357,8 +461,9 @@ impl SessionView {
                 self.usage_by_request.remove(&key);
             }
         }
-        if let Some((metered, cost)) = unattributed {
-            self.unattributed_metered_tokens = metered;
+        self.unattributed_metered_tokens = unattributed_metered_tokens;
+        self.unattributed_breakdown = unattributed_breakdown;
+        if let Some(cost) = unattributed_cost {
             self.unattributed_cost = cost;
         }
         if let Some(pending) = pending {
@@ -370,6 +475,8 @@ impl SessionView {
         if let Some(external) = external {
             self.external = external;
         }
+        self.snapshot.native_context_compactions = native_context_compactions;
+        self.snapshot.native_connection_ended = native_connection_ended;
         self.snapshot.revision = snapshot_revision;
         self.snapshot.transcript.revision = transcript_revision;
     }
@@ -438,7 +545,7 @@ impl SessionView {
                 after.try_add(request_usage_entry_usage(key, current, limits)?, UNBOUNDED)?;
             }
         }
-        if let Some((_, old)) = &journal.unattributed {
+        if let Some(old) = &journal.unattributed_cost {
             let inspect = bcode_session_view_models::retention::inspect_cost;
             before.try_add(nested(inspect(old, limits)?, 2)?, UNBOUNDED)?;
             after.try_add(
@@ -1040,11 +1147,8 @@ impl SessionView {
         if journal.runtime.is_none() {
             journal.runtime = Some(Box::new(retain_original(&mut self.snapshot.runtime)));
         }
-        if journal.unattributed.is_none() {
-            journal.unattributed = Some((
-                self.unattributed_metered_tokens,
-                retain_original(&mut self.unattributed_cost),
-            ));
+        if journal.unattributed_cost.is_none() {
+            journal.unattributed_cost = Some(retain_original(&mut self.unattributed_cost));
         }
         if let Some(key) = &usage.request_id
             && !journal.usage_requests.contains_key(key)

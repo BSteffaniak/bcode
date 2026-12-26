@@ -29,6 +29,9 @@ use bcode_session_view_models::{
 use crate::SessionView;
 use crate::external_projection::{EXTERNAL_HARNESS_FALLBACK_LABEL, harness_display_label};
 
+#[path = "external_rollback_tests.rs"]
+mod rollback;
+
 const GENERATION: u64 = 7;
 
 struct Fixture {
