@@ -16,7 +16,8 @@ use crate::{
 /// Workspace-relative path of the generated page.
 pub const GALLERY_PATH: &str = "docs/theme-gallery.md";
 
-/// Render the gallery and write it, or with `--check` fail when it is stale.
+/// Render the gallery and write it, or with `--check` fail when it is stale, or with `--dry-run`
+/// only report that it would be updated.
 pub fn run(options: &Options) -> Result<()> {
     let started = Instant::now();
     let page = render()?;

@@ -3,7 +3,8 @@
 //! `scripts/bmux-dev.sh on` rewrites the workspace `[patch.crates-io]` `bmux_*` entries to local
 //! paths, and Cargo then records those packages without a `source`. Neither may be committed. This
 //! check requires every `bmux_*` patch to be a git patch and compares every locked `bmux_*` package
-//! against the git locator that patch declares.
+//! against the git locator its patch declares, or, without a git patch of its own, against those of
+//! all the `bmux_*` git patches.
 
 use std::collections::{BTreeMap, BTreeSet};
 

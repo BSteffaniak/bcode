@@ -215,8 +215,8 @@ fn metadata_command(target: &str) -> Command {
 }
 
 /// Crates of a particular forge or stacking tool. The review's own data layer and interfaces
-/// stay provider-neutral: providers are reached through `bcode_code_review_provider`, and only
-/// the app's composition root (`bcode_code_review_ui`) and plugins name them.
+/// stay provider-neutral: providers are reached through `bcode_code_review_provider`, while the
+/// app's composition root (`bcode_code_review_ui`) and plugins may name them.
 fn review_provider(name: &str) -> bool {
     matches!(
         name,
@@ -290,11 +290,14 @@ fn check_transcript_engine(graph: &Graph, failures: &mut Vec<String>) -> Result<
     Ok(())
 }
 
-/// Check resolved production/build dependencies for the selected target.
+/// Check resolved dependencies and features for the selected target, and the BMUX lockfile
+/// sources. The SQL policy also covers dev-dependencies; the other dependency boundaries cover
+/// normal and build dependencies.
 ///
 /// # Errors
 ///
-/// Returns an error when Cargo resolution fails or a checked boundary is violated.
+/// Returns an error when a Cargo command fails, a manifest or lockfile cannot be read or parsed,
+/// an expected package is missing or ambiguous, or a check fails.
 pub fn check(target: &str) -> Result<()> {
     // The BMUX lock check reads the manifest and lockfile directly, so it runs first: a local
     // override can make `--locked` resolution fail, and its hint must not be lost behind that.
