@@ -33,8 +33,9 @@ pub fn tool_call(id: &str, tool: &str, arguments: &serde_json::Value) -> serde_j
 
 /// A scripted session bridge.
 ///
-/// It answers each request as Bcode would, records it, and sends `before(op, n)` (for the n-th
-/// request with that `op`) ahead of its answer. Send events as [`event`]s.
+/// It gives each request a canned answer, records it, and sends `before(op, n)` (for the n-th
+/// request with that `op`) ahead of its answer. Send events as [`event`]s. It negotiates
+/// protocol version 1, so writes register as `mutating`, and [`Bridge::open_command`] fails.
 ///
 /// # Panics
 ///

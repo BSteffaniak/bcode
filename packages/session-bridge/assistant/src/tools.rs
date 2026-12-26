@@ -68,19 +68,22 @@ pub trait Tools: Clone + Send + Sync + 'static {
     fn specs(&self) -> Vec<ToolSpec>;
 
     /// Answer a call of the tool `name` (without the namespace). It is dropped when Bcode
-    /// cancels it or its time is up.
+    /// cancels it or its time is up (at most 2 minutes for a read and 10 for other tools,
+    /// including waiting for the user). A result over 96 KiB is cut.
     fn call(
         &self,
         name: &str,
         arguments: Value,
     ) -> impl Future<Output = Result<Value, ToolError>> + Send;
 
-    /// What the tools work on now (an environment, an account). New conversations record it.
+    /// What the tools work on now (an environment, an account). New conversations record it,
+    /// cut to 256 bytes; an empty value counts as `None`.
     fn context(&self) -> Option<String> {
         None
     }
 
-    /// One line on a call's arguments for the panel. `None` picks a telling one.
+    /// One line on the arguments of a call of `name` (without the namespace) for the panel,
+    /// cut to 120 characters. `None` picks a telling one.
     fn summarize(&self, name: &str, arguments: &Value) -> Option<String> {
         let _ = (name, arguments);
         None

@@ -5,8 +5,8 @@
 //! An application's assistant: Bcode conversations that use the application's own tools.
 //!
 //! An application describes itself ([`Application`]) and its tools ([`Tools`]), then
-//! [`Assistant::attach`]es to an installed Bcode or the one embedded in it. From then on it
-//! sends messages and draws what arrives: [`AssistantEvent`]s with complete [`Transcript`]s of
+//! [`Assistant::attach`]es to an installed Bcode or the one embedded in it (feature
+//! `embedded`). From then on it sends messages and draws what arrives: [`AssistantEvent`]s with complete [`Transcript`]s of
 //! the open conversation, and the questions its own tools ask it
 //! ([`HostRequest`](models::HostRequest)), such as what is on screen or whether the user
 //! confirms a write.
@@ -99,7 +99,8 @@ pub struct Application {
     pub bcode_tools: Vec<String>,
     /// What [`Tools::context`] names (`environment`), as a key in a conversation's origin.
     pub context_key: String,
-    /// Whether [`Assistant::list_conversations`] lists only those of the current context.
+    /// Whether [`Assistant::list_conversations`] lists only those of the current context (all
+    /// of them while [`Tools::context`] is `None` or empty).
     pub context_only: bool,
     /// How users name an installed Bcode, for messages (`BCODE_BIN or [assistant] bcode`).
     pub naming_hint: String,
@@ -150,8 +151,8 @@ impl Application {
 }
 
 /// The variables among the process's whose names mark them as credentials (`*TOKEN*`,
-/// `*SECRET*`, `*PASSWORD*`, cloud keys), to withhold from Bcode and what it runs with
-/// [`AttachOptions::remove_env`].
+/// `*SECRET*`, `*PASSWORD*`, API and cloud keys, including model providers'), to withhold from
+/// Bcode and what it runs with [`AttachOptions::remove_env`].
 #[must_use]
 pub fn credential_env() -> BTreeSet<String> {
     std::env::vars_os()
@@ -181,6 +182,9 @@ struct Inner<T: Tools> {
 }
 
 /// What [`Assistant::attach`] returns: the assistant and what it reports.
+///
+/// Keep both: the tools stop being served after the receiver, or every clone of the assistant,
+/// is dropped.
 pub type Attached<T> = (
     Assistant<T>,
     mpsc::UnboundedReceiver<AssistantEvent<<T as Tools>::Query>>,
@@ -237,7 +241,8 @@ impl<T: Tools> Assistant<T> {
         Self::start(bridge, events, directory, make).await
     }
 
-    /// Serve over an already attached bridge.
+    /// Serve over an already attached bridge, with conversations running in `directory`
+    /// (absolute).
     ///
     /// # Errors
     ///

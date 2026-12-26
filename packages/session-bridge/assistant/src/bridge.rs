@@ -32,14 +32,16 @@ pub struct AttachOptions {
     /// An installed Bcode named explicitly.
     pub named: NamedExecutable,
     /// Environment variables removed before the bridge starts (and so from
-    /// a Bcode daemon it starts), and from commands an embedded Bcode runs.
+    /// a Bcode daemon it starts), and from commands an embedded Bcode runs. An embedded Bcode
+    /// keeps the set of the process's first attach.
     pub remove_env: BTreeSet<String>,
     /// Environment variables set for an installed Bcode's bridge.
     pub env: BTreeMap<String, String>,
     /// Bridge protocol versions to offer.
     pub versions: VersionRange,
     /// Working directory of an installed Bcode's bridge (Bcode reads project
-    /// configuration from there); the application's own when `None`.
+    /// configuration from there); the application's own when `None`. [`crate::Assistant::attach`]
+    /// also runs conversations there, which needs an absolute path.
     pub directory: Option<PathBuf>,
 }
 
@@ -148,7 +150,13 @@ pub fn which(
 }
 
 /// Stop the Bcode embedded in the application, if it runs, waiting up to `wait` for it
-/// to release its conversations and plugins.
+/// to release its conversations and plugins. This is final: it cannot be started again in this
+/// process.
+///
+/// # Panics
+///
+/// * When the process hosts the embedded Bcode and this is awaited outside a Tokio runtime with
+///   its timer enabled
 pub async fn shutdown_embedded(wait: Duration) {
     #[cfg(feature = "embedded")]
     bcode_session_bridge_embedded::shutdown(wait).await;
@@ -302,7 +310,7 @@ impl Bridge {
     }
 
     /// The application's conversations, newest activity first and at most 100; only those
-    /// about `context` when it is given.
+    /// about `context` when it is given and not empty.
     ///
     /// # Errors
     ///
