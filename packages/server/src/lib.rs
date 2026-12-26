@@ -107,6 +107,7 @@ mod plugin_notifications;
 mod plugin_operations;
 mod provider_accounts;
 mod provider_retry_recovery;
+mod repository_instructions;
 mod request_routing;
 mod restart_answers;
 #[cfg(test)]
@@ -26154,21 +26155,31 @@ async fn prepare_static_model_turn_context_inner(
         &state.bcode_runtime_context,
     );
     let system_prompt_timer = state.metrics.timer();
-    let (system_prompt, repository_system_context) = build_coding_system_prompt_parts(
-        &working_directory,
-        repository_root.as_deref(),
-        &config.system_prompt,
-        matches!(
-            invariant_mode,
-            Some(bcode_config::InvariantGuidanceMode::Full)
-        ) || full_fallback,
-        agent_context
-            .as_ref()
-            .and_then(|context| context.system_prompt_suffix.as_deref()),
-        plugin_guidance.as_deref(),
-        Some(&skill_catalog),
-        state.bcode_cli_guidance.as_deref(),
-    );
+    let (system_prompt, repository_system_context, repository_notice) =
+        build_coding_system_prompt_parts(
+            &working_directory,
+            repository_root.as_deref(),
+            &config.system_prompt,
+            matches!(
+                invariant_mode,
+                Some(bcode_config::InvariantGuidanceMode::Full)
+            ) || full_fallback,
+            agent_context
+                .as_ref()
+                .and_then(|context| context.system_prompt_suffix.as_deref()),
+            plugin_guidance.as_deref(),
+            Some(&skill_catalog),
+            state.bcode_cli_guidance.as_deref(),
+        );
+    if !projection_only {
+        user_instructions::show_notice(
+            state,
+            session_id,
+            repository_instructions::NOTICE,
+            repository_notice,
+        )
+        .await;
+    }
     let system_prompt = user_instructions::apply(
         state,
         session_id,
@@ -28220,6 +28231,8 @@ fn offered_tools_follow_the_turns_tool_policy() {
     assert_eq!(offered_tool_names(&execution, tools), Vec::<String>::new());
 }
 
+/// The stable and the dynamic part of the prompt, and what to tell the user when repository
+/// instructions were left out of it.
 #[allow(clippy::too_many_arguments)]
 fn build_coding_system_prompt_parts(
     cwd: &Path,
@@ -28230,8 +28243,8 @@ fn build_coding_system_prompt_parts(
     plugin_guidance: Option<&str>,
     skill_catalog: Option<&str>,
     bcode_cli_guidance: Option<&str>,
-) -> (String, String) {
-    let (stable_context, dynamic_context) = build_repository_context_parts(
+) -> (String, String, Option<String>) {
+    let (stable_context, dynamic_context, instructions_notice) = build_repository_context_parts(
         cwd,
         repository_root,
         config
@@ -28291,7 +28304,8 @@ fn build_coding_system_prompt_parts(
         dynamic_sections.push(skill_catalog.to_string());
     }
 
-    (stable, dynamic_sections.join("\n\n"))
+    let instructions_notice = instructions_notice.filter(|_| config.sections.repository_context);
+    (stable, dynamic_sections.join("\n\n"), instructions_notice)
 }
 
 fn format_current_datetime(now: &chrono::DateTime<chrono::Local>) -> String {
@@ -28780,7 +28794,7 @@ fn build_repository_context_parts(
     repository_root: Option<&Path>,
     repository_instructions_max_chars: Option<usize>,
     git_status_max_chars: usize,
-) -> (String, String) {
+) -> (String, String, Option<String>) {
     let context_root = repository_root.unwrap_or(cwd);
 
     let mut stable_lines = vec!["Stable repository context:".to_string()];
@@ -28788,12 +28802,8 @@ fn build_repository_context_parts(
         "* Detected project files: {}",
         detected_project_files(context_root).join(", ")
     ));
-    let instructions = bcode_project_instructions::discover_project_instructions(
-        context_root,
-        &[cwd.to_path_buf()],
-        bcode_project_instructions::DEFAULT_MAX_INSTRUCTION_BYTES,
-    );
-    if let Ok(instructions) = instructions {
+    let (instructions, instructions_notice) = repository_instructions::load(context_root, cwd);
+    if let Some(instructions) = instructions {
         let content = instructions.content();
         if !content.is_empty() {
             let content = repository_instructions_max_chars.map_or_else(
@@ -28834,7 +28844,11 @@ fn build_repository_context_parts(
         ));
     }
 
-    (stable_lines.join("\n"), dynamic_lines.join("\n"))
+    (
+        stable_lines.join("\n"),
+        dynamic_lines.join("\n"),
+        instructions_notice,
+    )
 }
 
 fn discover_git_root(cwd: &Path) -> Option<PathBuf> {
@@ -53060,7 +53074,7 @@ library = "test"
     #[test]
     fn coding_system_prompt_splits_stable_and_dynamic_context() {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let (stable, dynamic) = build_coding_system_prompt_parts(
+        let (stable, dynamic, _) = build_coding_system_prompt_parts(
             &cwd,
             discover_git_root(&cwd).as_deref(),
             &bcode_config::SystemPromptConfig::default(),
@@ -53080,7 +53094,7 @@ library = "test"
         );
         let mut without = bcode_config::SystemPromptConfig::default();
         without.sections.plugin_contributions = false;
-        let (stable_without, _) = build_coding_system_prompt_parts(
+        let (stable_without, _, _) = build_coding_system_prompt_parts(
             &cwd,
             None,
             &without,
@@ -53430,7 +53444,7 @@ library = "test"
                 text: Some("custom base".to_owned()),
                 ..bcode_config::SystemPromptConfig::default()
             };
-            let (base, _) = build_coding_system_prompt_parts(
+            let (base, _, _) = build_coding_system_prompt_parts(
                 &cwd,
                 None,
                 &config,
@@ -53477,7 +53491,7 @@ library = "test"
             ..bcode_config::SystemPromptConfig::default()
         };
 
-        let (stable, _) =
+        let (stable, _, _) =
             build_coding_system_prompt_parts(&cwd, None, &config, false, None, None, None, None);
         let datetime = format_datetime_context("2026-01-02T03:04:05+00:00", "UTC", "+00:00");
 
@@ -53503,7 +53517,7 @@ library = "test"
         let agents = fs::read_to_string(cwd.join("AGENTS.md")).expect("AGENTS.md");
         let invariants = fs::read_to_string(cwd.join("INVARIANTS.md")).expect("INVARIANTS.md");
 
-        let (stable, _) = build_coding_system_prompt_parts(
+        let (stable, _, _) = build_coding_system_prompt_parts(
             &cwd,
             Some(&cwd),
             &bcode_config::SystemPromptConfig::default(),
@@ -53529,7 +53543,7 @@ library = "test"
             ..bcode_config::SystemPromptConfig::default()
         };
 
-        let (stable, _) =
+        let (stable, _, _) =
             build_coding_system_prompt_parts(&cwd, None, &config, true, None, None, None, None);
 
         assert!(stable.contains("[truncated]"));
@@ -53550,7 +53564,7 @@ library = "test"
         config.sections.agent_suffix = false;
         config.sections.skill_catalog = false;
 
-        let (stable, dynamic) =
+        let (stable, dynamic, _) =
             build_coding_system_prompt_parts(&cwd, None, &config, true, None, None, None, None);
 
         assert!(stable.starts_with("custom base"));
@@ -53565,7 +53579,7 @@ library = "test"
         let mut config = bcode_config::SystemPromptConfig::default();
         config.sections.repository_invariants = false;
 
-        let (stable, _) =
+        let (stable, _, _) =
             build_coding_system_prompt_parts(&cwd, None, &config, true, None, None, None, None);
 
         assert!(!stable.contains("Repository invariants:"));
@@ -53599,7 +53613,7 @@ library = "test"
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let config = bcode_config::SystemPromptConfig::default();
 
-        let (stable, _) =
+        let (stable, _, _) =
             build_coding_system_prompt_parts(&cwd, None, &config, false, None, None, None, None);
 
         assert!(!stable.contains("Repository invariants:"));

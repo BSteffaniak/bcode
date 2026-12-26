@@ -31,13 +31,25 @@ const USER_INSTRUCTIONS_PREAMBLE: &str = "User instructions:\n\nThe following in
 const NOTICE_SOURCE_ID: &str = "bcode.user-instructions";
 /// Identifier of the load-failure note in session history.
 const NOTICE_ID: &str = "user-instructions-load";
+/// The load-failure note of the user instructions file.
+const NOTICE: NoticeKind = NoticeKind {
+    source_id: NOTICE_SOURCE_ID,
+    note_id: NOTICE_ID,
+};
 /// Room kept for the marker that says how much was left out.
 const MAX_MARKER_CHARS: usize = 80;
 /// Most sessions whose last notice is remembered before the memory is reset.
 const MAX_REMEMBERED_SESSIONS: usize = 1024;
 
-/// Last load-failure notice shown per session, so a failure is reported once, not every turn.
-static NOTIFIED: Mutex<BTreeMap<SessionId, String>> = Mutex::new(BTreeMap::new());
+/// Last notice of each kind shown per session, so a failure is reported once, not every turn.
+static NOTIFIED: Mutex<BTreeMap<(SessionId, NoticeKind), String>> = Mutex::new(BTreeMap::new());
+
+/// Identity of a note in session history about instructions that were left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NoticeKind {
+    pub source_id: &'static str,
+    pub note_id: &'static str,
+}
 
 /// The Bcode configuration directory holding the user instructions file.
 ///
@@ -62,7 +74,7 @@ pub async fn apply(
 ) -> String {
     let (stable, notice) = append(stable, config, config_dir);
     if notify {
-        show_notice(state, session_id, notice).await;
+        show_notice(state, session_id, NOTICE, notice).await;
     }
     stable
 }
@@ -82,7 +94,7 @@ pub async fn for_harness(
         Ok(Some(content)) => harness_section(&content, max_chars, max_bytes),
         Err(notice) => (None, Some(notice)),
     };
-    show_notice(state, session_id, notice).await;
+    show_notice(state, session_id, NOTICE, notice).await;
     section
 }
 
@@ -125,39 +137,44 @@ fn harness_section(
 }
 
 /// Show the session a notice it has not just seen.
-async fn show_notice(state: &ServerState, session_id: SessionId, notice: Option<String>) {
-    if let Some(text) = first_notice(session_id, notice)
+pub async fn show_notice(
+    state: &ServerState,
+    session_id: SessionId,
+    kind: NoticeKind,
+    notice: Option<String>,
+) {
+    if let Some(text) = first_notice((session_id, kind), notice)
         && let Err(error) = crate::session_operations::append_presentation_note(
             state,
             session_id,
-            NOTICE_SOURCE_ID.to_owned(),
-            NOTICE_ID.to_owned(),
+            kind.source_id.to_owned(),
+            kind.note_id.to_owned(),
             text,
             bcode_command::CommandTextFormat::PlainText,
         )
         .await
     {
-        tracing::warn!(%error, "user instructions notice was not recorded");
+        tracing::warn!(%error, "instructions notice was not recorded");
     }
 }
 
-/// The notice to show when it differs from the one this session last saw; a successful load
-/// forgets the session so a later failure is reported again.
-fn first_notice(session_id: SessionId, notice: Option<String>) -> Option<String> {
+/// The notice to show when it differs from the one of its kind that this session last saw; a
+/// successful load forgets it so a later failure is reported again.
+fn first_notice(shown: (SessionId, NoticeKind), notice: Option<String>) -> Option<String> {
     let mut notified = NOTIFIED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(notice) = notice else {
-        notified.remove(&session_id);
+        notified.remove(&shown);
         return None;
     };
-    if notified.get(&session_id) == Some(&notice) {
+    if notified.get(&shown) == Some(&notice) {
         return None;
     }
     if notified.len() >= MAX_REMEMBERED_SESSIONS {
         notified.clear();
     }
-    notified.insert(session_id, notice.clone());
+    notified.insert(shown, notice.clone());
     drop(notified);
     Some(notice)
 }
@@ -221,19 +238,6 @@ fn read(config_dir: &Path) -> Result<Option<String>, String> {
 /// One secret-safe line naming the file and why it was left out. I/O failures report only
 /// their kind.
 fn failure_notice(config_dir: &Path, error: &ProjectInstructionError) -> String {
-    let reason = match error {
-        ProjectInstructionError::Oversized { limit, .. } => {
-            format!("it is larger than {limit} bytes")
-        }
-        ProjectInstructionError::InvalidEncoding(_) => "it is not valid UTF-8".to_owned(),
-        ProjectInstructionError::AmbiguousPath => "it is not a regular file".to_owned(),
-        ProjectInstructionError::Io { source, .. } => {
-            format!("it could not be read ({})", source.kind())
-        }
-        ProjectInstructionError::OutsideRepository | ProjectInstructionError::SymlinkEscape(_) => {
-            "it could not be read".to_owned()
-        }
-    };
     let path = config_dir.join(USER_INSTRUCTIONS_FILE_NAME);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let shown = home
@@ -243,8 +247,32 @@ fn failure_notice(config_dir: &Path, error: &ProjectInstructionError) -> String 
             || path.display().to_string(),
             |relative| format!("~/{}", relative.display()),
         );
-    let shown = shown
-        .chars()
+    format!(
+        "User instructions at {} were not loaded: {}.",
+        printable(&shown),
+        failure_reason(error)
+    )
+}
+
+/// Why an instruction file was left out, without its content.
+pub fn failure_reason(error: &ProjectInstructionError) -> String {
+    match error {
+        ProjectInstructionError::Oversized { limit, .. } => {
+            format!("it is larger than {limit} bytes")
+        }
+        ProjectInstructionError::InvalidEncoding(_) => "it is not valid UTF-8".to_owned(),
+        ProjectInstructionError::AmbiguousPath => "it is not a regular file".to_owned(),
+        ProjectInstructionError::SymlinkEscape(_) => "it is a symbolic link".to_owned(),
+        ProjectInstructionError::Io { source, .. } => {
+            format!("it could not be read ({})", source.kind())
+        }
+        ProjectInstructionError::OutsideRepository => "it could not be read".to_owned(),
+    }
+}
+
+/// `path` on one line, with control characters replaced.
+pub fn printable(path: &str) -> String {
+    path.chars()
         .map(|character| {
             if character.is_control() {
                 '?'
@@ -252,8 +280,7 @@ fn failure_notice(config_dir: &Path, error: &ProjectInstructionError) -> String 
                 character
             }
         })
-        .collect::<String>();
-    format!("User instructions at {shown} were not loaded: {reason}.")
+        .collect()
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {

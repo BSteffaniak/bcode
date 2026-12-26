@@ -53,6 +53,24 @@ impl ProjectInstructionSet {
     }
 }
 
+/// The outcome of [`discover_project_instructions`].
+#[derive(Debug)]
+pub struct ProjectInstructionDiscovery {
+    /// The applicable files that could be used.
+    pub instructions: ProjectInstructionSet,
+    /// The applicable files that were left out, in the same order.
+    pub skipped: Vec<SkippedInstructionFile>,
+}
+
+/// An applicable instruction file that was left out.
+#[derive(Debug)]
+pub struct SkippedInstructionFile {
+    /// Normalized repository-relative path.
+    pub path: String,
+    /// Why the file cannot be used.
+    pub error: ProjectInstructionError,
+}
+
 /// Project-instruction discovery failure.
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectInstructionError {
@@ -93,25 +111,23 @@ pub enum ProjectInstructionError {
 /// Do not start a relative target with a `.` component, as in `./src`: the root `AGENTS.md` is then
 /// returned twice, as can be other files that another target reaches without the `.`.
 ///
-/// An `AGENTS.md` that is itself a symlink is rejected. Symlinked directories along a target path
+/// A file that cannot be used is left out and reported in
+/// [`ProjectInstructionDiscovery::skipped`]; the others still apply. That is an `AGENTS.md` that
+/// is itself a symlink, is not a regular file, exceeds `max_file_bytes`, is not valid UTF-8 or
+/// cannot be read. Symlinked directories along a target path
 /// are followed, so a file read through one can lie outside the repository root.
 ///
 /// # Errors
 ///
 /// * [`ProjectInstructionError::OutsideRepository`] when `repository_root` is not a directory,
 ///   or an absolute target path does not start with the canonical root.
-/// * [`ProjectInstructionError::AmbiguousPath`] when a target path contains traversal, or an
-///   `AGENTS.md` is not a regular file.
-/// * [`ProjectInstructionError::SymlinkEscape`] when an `AGENTS.md` is a symlink.
-/// * [`ProjectInstructionError::Oversized`] when a file exceeds `max_file_bytes`.
-/// * [`ProjectInstructionError::InvalidEncoding`] when a file is not valid UTF-8.
-/// * [`ProjectInstructionError::Io`] when the root cannot be canonicalized, or for any other
-///   I/O failure.
+/// * [`ProjectInstructionError::AmbiguousPath`] when a target path contains traversal.
+/// * [`ProjectInstructionError::Io`] when the root cannot be canonicalized.
 pub fn discover_project_instructions(
     repository_root: &Path,
     target_paths: &[PathBuf],
     max_file_bytes: u64,
-) -> Result<ProjectInstructionSet, ProjectInstructionError> {
+) -> Result<ProjectInstructionDiscovery, ProjectInstructionError> {
     let root = repository_root
         .canonicalize()
         .map_err(|source| ProjectInstructionError::Io {
@@ -145,44 +161,15 @@ pub fn discover_project_instructions(
             .then_with(|| left.cmp(right))
     });
     let mut files = Vec::new();
+    let mut skipped = Vec::new();
     for relative in candidates {
-        let candidate = root.join(&relative);
-        let metadata = match fs::symlink_metadata(&candidate) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(ProjectInstructionError::Io {
-                    path: relative.display().to_string(),
-                    source,
-                });
-            }
-        };
-        if metadata.file_type().is_symlink() {
-            return Err(ProjectInstructionError::SymlinkEscape(
-                relative.display().to_string(),
-            ));
+        match read_instruction_file(&root, &relative, max_file_bytes) {
+            Ok(file) => files.extend(file),
+            Err(error) => skipped.push(SkippedInstructionFile {
+                path: normalize_relative_display(&relative),
+                error,
+            }),
         }
-        if !metadata.is_file() {
-            return Err(ProjectInstructionError::AmbiguousPath);
-        }
-        if metadata.len() > max_file_bytes {
-            return Err(ProjectInstructionError::Oversized {
-                path: relative.display().to_string(),
-                limit: max_file_bytes,
-            });
-        }
-        let bytes = fs::read(&candidate).map_err(|source| ProjectInstructionError::Io {
-            path: relative.display().to_string(),
-            source,
-        })?;
-        let content = String::from_utf8(bytes.clone()).map_err(|_| {
-            ProjectInstructionError::InvalidEncoding(relative.display().to_string())
-        })?;
-        files.push(ProjectInstructionFile {
-            path: normalize_relative_display(&relative),
-            sha256: sha256_hex(&bytes),
-            content,
-        });
     }
     let mut fingerprint = Sha256::new();
     for file in &files {
@@ -191,11 +178,54 @@ pub fn discover_project_instructions(
         fingerprint.update(file.sha256.as_bytes());
         fingerprint.update([0]);
     }
-    Ok(ProjectInstructionSet {
-        version: PROJECT_INSTRUCTION_SET_VERSION,
-        files,
-        fingerprint_sha256: digest_hex(fingerprint.finalize()),
+    Ok(ProjectInstructionDiscovery {
+        instructions: ProjectInstructionSet {
+            version: PROJECT_INSTRUCTION_SET_VERSION,
+            files,
+            fingerprint_sha256: digest_hex(fingerprint.finalize()),
+        },
+        skipped,
     })
+}
+
+/// Read one instruction file of `root`, or `None` when it does not exist.
+fn read_instruction_file(
+    root: &Path,
+    relative: &Path,
+    max_file_bytes: u64,
+) -> Result<Option<ProjectInstructionFile>, ProjectInstructionError> {
+    let candidate = root.join(relative);
+    let path = || relative.display().to_string();
+    let io_error = |source| ProjectInstructionError::Io {
+        path: path(),
+        source,
+    };
+    let metadata = match fs::symlink_metadata(&candidate) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io_error(source)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(ProjectInstructionError::SymlinkEscape(path()));
+    }
+    if !metadata.is_file() {
+        return Err(ProjectInstructionError::AmbiguousPath);
+    }
+    if metadata.len() > max_file_bytes {
+        return Err(ProjectInstructionError::Oversized {
+            path: path(),
+            limit: max_file_bytes,
+        });
+    }
+    let bytes = fs::read(&candidate).map_err(io_error)?;
+    let sha256 = sha256_hex(&bytes);
+    let content =
+        String::from_utf8(bytes).map_err(|_| ProjectInstructionError::InvalidEncoding(path()))?;
+    Ok(Some(ProjectInstructionFile {
+        path: normalize_relative_display(relative),
+        sha256,
+        content,
+    }))
 }
 
 /// File name of the user-scoped instructions file inside the Bcode configuration directory.
@@ -352,7 +382,8 @@ mod tests {
             &[PathBuf::from("src/nested/file.rs")],
             DEFAULT_MAX_INSTRUCTION_BYTES,
         )
-        .expect("instructions");
+        .expect("instructions")
+        .instructions;
         assert_eq!(
             set.files
                 .iter()
@@ -370,40 +401,62 @@ mod tests {
                 DEFAULT_MAX_INSTRUCTION_BYTES,
             )
             .expect("stable")
+            .instructions
         );
     }
 
     #[test]
-    fn fails_closed_for_traversal_oversize_and_malformed_encoding() {
+    fn a_target_outside_the_repository_is_an_error() {
         let temp = tempfile::tempdir().expect("temp");
         assert!(matches!(
             discover_project_instructions(temp.path(), &[PathBuf::from("../escape")], 10),
             Err(ProjectInstructionError::AmbiguousPath)
         ));
-        fs::write(temp.path().join("AGENTS.md"), "too long").expect("oversized");
-        assert!(matches!(
-            discover_project_instructions(temp.path(), &[PathBuf::from("file")], 2),
-            Err(ProjectInstructionError::Oversized { .. })
-        ));
-        fs::write(temp.path().join("AGENTS.md"), [0xff]).expect("invalid");
-        assert!(matches!(
-            discover_project_instructions(temp.path(), &[PathBuf::from("file")], 2),
-            Err(ProjectInstructionError::InvalidEncoding(_))
-        ));
     }
 
     #[cfg(unix)]
     #[test]
-    fn rejects_instruction_symlinks() {
-        use std::os::unix::fs::symlink;
+    fn a_file_that_cannot_be_used_is_left_out_alone() {
         let temp = tempfile::tempdir().expect("temp");
         let outside = tempfile::NamedTempFile::new().expect("outside");
-        symlink(outside.path(), temp.path().join("AGENTS.md")).expect("symlink");
-        assert!(matches!(
-            discover_project_instructions(temp.path(), &[PathBuf::from("file")], 10),
-            Err(ProjectInstructionError::SymlinkEscape(_))
-        ));
+        let nested = temp.path().join("a/b/c/d/e");
+        fs::create_dir_all(nested.join("AGENTS.md")).expect("directories");
+        fs::write(temp.path().join("AGENTS.md"), "root").expect("root");
+        fs::write(temp.path().join("a/AGENTS.md"), "far too long").expect("oversized");
+        fs::write(temp.path().join("a/b/AGENTS.md"), [0xff]).expect("invalid");
+        std::os::unix::fs::symlink(outside.path(), temp.path().join("a/b/c/AGENTS.md"))
+            .expect("symlink");
+        fs::write(temp.path().join("a/b/c/d/AGENTS.md"), "leaf").expect("leaf");
+
+        let found = discover_project_instructions(temp.path(), &[PathBuf::from("a/b/c/d/e")], 10)
+            .expect("discovery");
+
+        assert_eq!(found.instructions.content(), "root\n\nleaf");
+        let skipped = found
+            .skipped
+            .iter()
+            .map(|file| (file.path.as_str(), &file.error))
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(
+                skipped[..],
+                [
+                    (
+                        "a/AGENTS.md",
+                        ProjectInstructionError::Oversized { limit: 10, .. }
+                    ),
+                    ("a/b/AGENTS.md", ProjectInstructionError::InvalidEncoding(_)),
+                    ("a/b/c/AGENTS.md", ProjectInstructionError::SymlinkEscape(_)),
+                    (
+                        "a/b/c/d/e/AGENTS.md",
+                        ProjectInstructionError::AmbiguousPath
+                    ),
+                ]
+            ),
+            "{skipped:?}"
+        );
     }
+
     #[test]
     fn user_instructions_load_when_present_and_are_absent_otherwise() {
         let temp = tempfile::tempdir().expect("temp");
