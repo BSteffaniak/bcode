@@ -8,7 +8,8 @@ else depends on them.
 
 ```text
 bcode machine create work            # create, wait, set up
-bcode machine open work bcode        # Bcode on the machine, in this terminal
+bcode machine open work              # Bcode on the machine, in this terminal
+bcode machine open work web          # the same, in the directory ~/web there
 bcode machine sessions               # what runs where, on every running machine
 bcode machine open work --session ID # continue one of them
 bcode machine run work -- cargo test # one command; its input and output pass through
@@ -76,9 +77,11 @@ With `inherit = false`, what earlier levels share does not count either. Only `c
 `instructions` add up: the files of every level count, in this order.
 
 `open` and `start` send what changed here since the last time. When Bcode's settings were edited on
-the machine, they leave those alone and say so. `sync` always sends everything, runs the commands of
+the machine, they leave those alone and say so; changed instructions, skills and the like then do not
+arrive either. `sync` always sends everything, runs the commands of
 your credentials again, and keeps an edited `bcode.toml` as `bcode.toml.replaced`; `sync --all` does
-it for every running machine you set up from this computer.
+it for every running machine you set up from this computer. Only `bcode machine setup NAME` copies the
+[`files`](#configuration) you list again and repeats your `setup` script.
 
 ### Instructions
 
@@ -315,6 +318,8 @@ always = "command -v make >/dev/null || sudo apt-get install -y make"
 * A pack serves machines with the same system, processor and home directory. Prepare one per
   provider where these differ; the store keeps them side by side. Machines that no pack fits run
   their layers from the start.
+* A pack is found only for exactly the layers it was prepared with. `create --with` another one does
+  not use it; `apply` that layer afterwards instead, or prepare with it too.
 * A pack replaces the one before it. A layer that changed since then runs on top of the pack.
 * Machines get links to the packed files that expire after two hours, and no key to the store.
 * The machines need Linux with `bash`, `curl`, `flock`, `zstd` and GNU `tar`.
@@ -395,7 +400,8 @@ daily_tokens = 5000000  # each machine's limit per UTC day, without cached input
 ```
 
 All but `provider` and `store` can also be set in `providers.NAME`, and all but `store` in
-`profiles.NAME`.
+`profiles.NAME`. The general `size` and `project` belong to the general `provider`: they do not count
+when a profile or `--provider` names another one, or names one while there is no general one.
 
 With a [broker](../auth-broker-plugin/README.md), `create` gives each machine its own identity and
 connects Claude Code, Codex and Git to it, so there is nothing to sign in to. The machine holds no
