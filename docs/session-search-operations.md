@@ -8,12 +8,19 @@ investigate a session.
 
 ## Interpret no-results narrowly
 
-Human search output identifies the requested session/directory scope, explicit content selection
-or provider defaults, and each provider's actual searched/excluded content and outcome. A successful
-query with no hits means no hits within that reported coverage, not absence from canonical history.
-`coverage_complete` describes the provider's selected search scope; it is not a catalog census.
-Likewise, `pending_sessions = 0` does not prove all historical sessions have been indexed. Historical
-ingestion is explicit, and message-only defaults do not search tool output or reasoning.
+Human search output says in its first line whether the answer is final:
+
+* `No match. All indexed content in scope was searched.` is a real answer for the content it lists.
+* `No match yet. 128 of 300 parts read.` means that the search is not finished. Go on as printed, or
+  add `--all`.
+* `No match in what was searched, but not everything was searched.` means that something was left out.
+  The lines below name it: tool output that needs `--deep`, sessions that are not in the search index
+  yet, an index that an earlier release wrote, or a provider that did not answer.
+
+`coverage_complete` in JSON is true only when nothing in scope was left out. It covers the content that
+enabled providers index: message-only defaults do not search reasoning, for example, and the output
+names what is not in the index. `pending_sessions = 0` does not prove that all historical sessions have
+been indexed, because historical ingestion is explicit.
 
 For a known session, use bounded `session history`, `session around`, or `session inspect` to verify
 canonical evidence. Compare `session list --all-directories --json` with per-session coverage in
@@ -169,8 +176,7 @@ bcode session search 'migration' --working-directory /workspace/project \
 
 Sensitive content must be both provider-allowlisted and explicitly targeted. The shared planner
 rejects `shell_output` and `tool_output` in ordinary mode, so those categories always require
-`--deep`. Large shell/tool output search is not yet an implemented provider workflow; do not infer
-deep corpus coverage merely because `--deep` is accepted by the backend-neutral planner.
+`--deep`.
 
 ```sh
 bcode session search 'credential refresh' --content assistant-reasoning --json
@@ -185,7 +191,23 @@ bcode session search-explain 'segmentation fault' --content shell-output --deep 
 
 Search JSON distinguishes query completion from corpus coverage. Always inspect `outcome`,
 `query_complete`, `coverage_complete`, provider reports, failures, exclusions, and hydration outcome.
-No results with incomplete coverage is not proof that the text is absent.
+The outcome `no_results` is reported only for a complete search. `incomplete_query` and
+`incomplete_coverage` are not proof that the text is absent.
+
+A deep search reads a long history in bounded steps. One command takes one step and prints how to go
+on; `--all` takes every step, prints hits as they are found, and can be stopped with Ctrl-C:
+
+```sh
+bcode session search 'segmentation fault' --deep --all
+bcode session search 'segmentation fault' --deep --cursor 'CURSOR'
+```
+
+Repeat the same query, filters, and match mode with `--cursor`; a cursor of another search is refused.
+`--limit` and `--deadline-ms` may change between the commands.
+In JSON the cursors are in `next_cursors`. The search does not include hits of the commands before it,
+so its result is never reported as complete. When the index changed between two steps, the command says
+that a match can be missing: search again. The same helps when it says that sessions were not checked
+for newer events, because each search checks more of them. In the TUI, `alt+n` goes on and `esc` stops a running step.
 
 ## Status and maintenance
 
@@ -278,7 +300,8 @@ bcode session search-purge --provider bcode.tantivy-session-search \
   and explicit canonical repair/migration commands. Never use a derived index to repair canonical
   history. Search ingestion refuses active canonical migration. After repair or truncation, a
   provider checkpoint ahead of the canonical tail or bound to an older writer/event/projection
-  generation requires explicit provider rebuild followed by bounded backfill.
+  generation requires explicit provider rebuild followed by bounded backfill. A search names such
+  sessions as an index that does not fit the history.
 * Imported canonical Bcode sessions may be filtered by stable import source ID. Native search records
   do not contain source database paths or external source-session persistence details. Use the
   matching source-specific history skill when the original source-native conversation is required.
@@ -314,11 +337,11 @@ session storage. The provider is separately compiled, selected, configured, and 
 Tantivy. Although default-enabled for bounded ingestion, it advertises scan execution only for
 literal terms, phrase, and bounded Rust-regex semantics reached through explicit deep query intent.
 
-Provider defaults and hard bounds are 256 KiB/64 records per chunk, 128 chunks per invocation,
+Provider defaults and hard bounds are 256 KiB/64 records per chunk, 128 chunks per search step,
 256 MiB normalized bytes per session, 8 GiB compressed provider quota, 64 MiB cache, 200 hits, and
 4 KiB previews. Search deadlines and cancellation are checked between chunks and records. Missing,
-partial, corrupt, checksum-invalid, or suspicious high-ratio chunks fail closed instead of producing
-silent empty results. Checkpoints and duplicate digests are atomically published with the manifest;
+partial, corrupt, checksum-invalid, or suspicious high-ratio chunks are left out and counted in the
+answer instead of producing silent empty results. Checkpoints and duplicate digests are atomically published with the manifest;
 they support safe newly requested continuation but do not provide reconnect-safe or durable
 transport resume.
 

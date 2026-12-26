@@ -82,7 +82,9 @@ coverage/freshness/status, normalized errors, and idempotent ingestion batches.
 Regex and fuzzy semantics are requested explicitly and may only be routed to providers advertising
 the corresponding capability. Unsupported behavior is returned as `unsupported_query`; it is never
 silently approximated. Provider scores are opaque and only comparable within one provider response.
-Cursors carry provider identity and query fingerprint but keep backend pagination state opaque.
+Cursors carry provider identity and query fingerprint but keep backend pagination state opaque. The
+fingerprint covers the query, the filters, the match mode, and the sort order. The hit limit and the
+deadline bound one step and may differ in the next one.
 
 The contract crate depends on portable session models and serialization only. It contains no
 Tantivy, SQL, daemon, renderer, or generic plugin-host implementation types. The server's initial
@@ -212,6 +214,50 @@ projections, and unavailable/corrupt canonical DB state classify as repair-requi
 hydration never substitutes another event or returns guessed canonical content. Query-execution
 completeness and corpus-coverage completeness are distinct.
 
+### Searches in several steps
+
+One response is one bounded step of each selected provider. A provider that did not read everything
+returns `next_cursor`, its progress in parts, and `query_complete = false`; it never reports a step
+that hit a limit, a deadline, or a cancellation as complete. The request limit bounds the hits of each
+provider in one step, and aggregation keeps all of them, because no later step returns them again.
+
+`bcode_session_search::continuation::SearchRun` collects the steps for every frontend. It keeps the
+open cursors, merges the hits by locator, retains failures until a later step makes up for them, and
+owns the plain wording of the result. A failed or cancelled step leaves its cursor open. A run is
+complete, so that a missing match is a real answer, only when every step was answered to its end and
+nothing was left out. The daemon keeps no state between steps.
+
+Reports name what was left out, with a count:
+
+* `not_indexed`: sessions in scope that the provider holds no records of;
+* `behind_history`: sessions with canonical events after the provider's checkpoint;
+* `not_verified`: sessions whose canonical tail this step did not compare with the checkpoint;
+* `outdated_index`: sessions indexed by a projection that left out records, which ingestion replaces;
+* `rebuild_required`: sessions whose index does not fit their history, which ingestion refuses;
+* `truncated_text`: matching candidates of which only a part is indexed;
+* `unreadable_index`: parts of the index that are missing or damaged;
+* `index_changed`: the index of an offset-paged provider changed between two steps;
+* `unknown_sessions`: the session catalog was not ready, so the scope could not be checked.
+
+The host derives the session reasons from the catalog, provider checkpoints, and canonical tails. A
+session counts as current only when this daemon has read its tail and the files of its store have not
+changed since. Size and modification time of these files are compared at every step, so a commit by
+another daemon is noticed, and so is one that was never ingested because a daemon stopped or a quota
+was exhausted. One step reads at most 32 tails, of the most recently changed sessions first, and all
+of this shares one deadline. The step reports the other sessions as `not_verified`; the next search
+reads on. A session that another daemon creates after this daemon loaded its catalog is not in scope
+until the catalog is loaded again.
+
+After it starts, and after its queue of sessions overflowed, the daemon compares the tails of indexed
+sessions with their checkpoints, 32 sessions at a time with a pause in between. It queues the ones that
+go on after their checkpoint for ordinary ingestion. It neither indexes sessions that no provider holds
+nor replaces an outdated projection; that remains with backfill or the next commit.
+
+A commit is ingested into every provider that is ready. The session stays queued, within the bounded
+retries, as long as an enabled provider that should hold it failed or was not available.
+
+An ordinary search also names the content that providers hold and that only a deep search reads.
+
 ## Compatibility inventory and canonical migration
 
 The daemon exposes a read-only compatibility inventory independent of provider discovery. It scans
@@ -303,7 +349,10 @@ exact configured content-kind allowlist. Mutable title, activity, working-direct
 fields do not change generation. A changed content allowlist or quota produces explicit degraded,
 rebuild-required status rather than reusing prior coverage; canonical generation mismatch likewise
 produces terminal stale or rebuild-required state before paging and never causes silent reuse or
-merge. A failed engine open (for example a Tantivy writer lock still held by another daemon on a
+merge. The fingerprint also carries the revision of the projection. Coverage under the earlier fingerprint of the same session stays
+searchable and is reported as `outdated_index`; the next ingestion of that session, by a commit or by
+backfill, removes it and indexes the session again in ordinary bounded pages. Opening an index or
+searching it starts no such work. A failed engine open (for example a Tantivy writer lock still held by another daemon on a
 shared state root) is reported as degraded and remembered, but it is retried at most once per
 30-second cooldown rather than permanently until explicit rebuild, so a transient lock resolves
 without maintenance once the other process exits.
@@ -418,6 +467,17 @@ compressed metadata alone. Quota exhaustion preserves already-published chunks, 
 and reports incomplete coverage without automatic eviction. Cancellation is checked before opening
 each chunk, before/after decompression, while scanning bounded text, and before returning each hit.
 
+One step reads at most 128 chunks. Its cursor names the index, the range of chunks that the search
+covers, and the next chunk and record, together with the counts so far. Chunk identifiers only grow,
+so chunks that are published between two steps are read by a last pass over the newer range, and
+removed sessions do not move the position. A cursor of a rebuilt index or of another query is refused
+as `invalid_request`. An index of an earlier release gets its identity when it is opened, with one
+manifest write and without reading a chunk.
+
+The Tantivy provider pages by rank instead, so an added, removed, or re-weighted record can move a hit
+over the boundary of two steps. Its cursor therefore carries the identity of the index view of the
+first step. The search goes on when the view differs, but reports `index_changed` and is not complete.
+
 V1 scan semantics are literal terms/phrases and bounded Rust-regex syntax over normalized UTF-8; the
 provider advertises only implemented features and makes no exact `rg` compatibility claim. Regex is
 compiled once under request bounds, rejects unsupported/pathological forms through the existing typed
@@ -442,7 +502,9 @@ category copies its bounded normalized text into disposable provider-owned deriv
 explicit purge. Trace projection includes only allowlisted semantic
 summaries and identifiers; trace blobs, blob paths, opaque metadata, and request/output payloads are
 excluded. Artifact projection includes only identity, producer, schema, title, and reference count;
-opaque metadata, storage URIs, and artifact bytes are excluded.
+opaque metadata, storage URIs, and artifact bytes are excluded. The output text of a tool result that
+carries an artifact is projected next to that record, under the same policy gate as any other tool
+output.
 
 Projection records report original source bytes, retained/inspected source ranges, normalized bytes,
 indexed bytes, truncation, and normalization/policy versions. Split shell stdout/stderr records retain
@@ -522,7 +584,8 @@ from transcript search. Ctrl-F explicitly starts bounded transcript search from 
 query. The renderer uses the portable client contract asynchronously through a 150 ms replaceable,
 generation-gated effect; it shows a bounded multi-result list with canonical summary titles, exact
 hydrated timestamps when available, content kind, provider/rank, bounded preview/truncation,
-hydration state, and separate query/corpus completeness plus provider/failure counts. Inline
+hydration state, and in plain words what was searched and what was left out. A key goes on with an
+unfinished search and keeps the results and the selection; cancel stops a running step first. Inline
 `deep:`, repeatable `content:<kind>`, and repeatable `provider:<id>` controls map to typed portable
 policy/filters; shell/tool output fails closed without explicit deep mode. Enter can navigate only an
 exact canonical hydration, using the normal bounded `AroundSequence` projection attach and canonical
