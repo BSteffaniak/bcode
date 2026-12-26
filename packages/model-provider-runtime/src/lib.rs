@@ -872,7 +872,7 @@ impl TurnState {
     }
 }
 
-/// In-memory active-turn store used by synchronous plugin entrypoints.
+/// In-memory active-turn store of a provider plugin.
 ///
 /// Dropping the store requests cancellation for retained turns. Execution owners must still
 /// await worker termination before releasing the resources those workers use.
@@ -1498,7 +1498,8 @@ fn unix_timestamp() -> u64 {
 }
 /// Shared Tokio runtime for native model provider plugins.
 ///
-/// The plugin service ABI is synchronous, but providers need async networking for
+/// Plugin services are awaited on the host's executor, which must not be blocked and does not
+/// enter a plugin library's own Tokio, but providers need async networking for
 /// streaming turns, model discovery, and token refresh. This runtime keeps one
 /// current-thread Tokio runtime alive on a dedicated background thread so plugins
 /// can spawn long-lived async work without creating a new runtime per operation.
@@ -2090,7 +2091,7 @@ impl Drop for ProviderRuntime {
 pub enum ProviderRuntimeError {
     /// Tokio runtime construction failed on the background thread.
     RuntimeBuild(std::io::Error),
-    /// Runtime thread creation failed.
+    /// Creation of the runtime thread, or of the thread that times a shutdown, failed.
     ThreadSpawn(std::io::Error),
     /// Runtime thread exited before reporting startup success or failure.
     StartupDropped,

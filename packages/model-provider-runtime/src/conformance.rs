@@ -98,7 +98,8 @@ pub struct ProviderConformanceReport {
 /// Failure from a provider conformance run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderConformanceError {
-    /// A typed provider operation could not be invoked or decoded.
+    /// A typed provider operation could not be invoked, answered with an error, or returned a
+    /// response that does not decode or breaks an invariant of [`bcode_model::ValidateContract`].
     Invocation { case: &'static str, message: String },
     /// The adapter returned typed data that violates the provider contract.
     Violation { case: &'static str, message: String },
@@ -725,8 +726,9 @@ pub struct ProviderEventSummary {
 ///
 /// # Errors
 ///
-/// Returns an invocation failure when routing or typed serialization fails, a violation when the
-/// adapter contradicts the contract/capabilities, or a timeout when a turn does not terminate.
+/// Returns an invocation failure when an operation cannot be invoked, answers with an error or
+/// returns an invalid response, a violation when the adapter contradicts the
+/// contract/capabilities, or a timeout when a turn does not terminate.
 pub fn run_provider_conformance_suite<I>(
     invoker: &mut I,
     options: &ProviderConformanceOptions,
