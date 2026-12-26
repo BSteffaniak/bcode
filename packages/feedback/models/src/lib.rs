@@ -700,7 +700,7 @@ pub struct FeedbackQuery {
     /// Every one of these tags.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub tags: BTreeSet<String>,
-    /// Every one of these exact facet key/value pairs.
+    /// Every one of these exact facet key/value pairs. A sensitive value never matches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facets: Vec<(String, String)>,
     /// Case-insensitive substring of the text, title or summary.

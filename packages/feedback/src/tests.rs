@@ -44,6 +44,32 @@ fn status(id: FeedbackId, status: FeedbackStatus, actor: Actor) -> SetFeedbackSt
 }
 
 #[test]
+fn search_does_not_tell_whether_a_sensitive_value_matches() {
+    let (_dir, store) = store();
+    let facet = |value: &str, sensitive| Facet {
+        key: "bdata.connection".into(),
+        value: value.into(),
+        sensitive,
+    };
+    let hidden = record(&store, "bdata", "slow", vec![facet("hidden", true)]);
+    let shown = record(&store, "bdata", "slow", vec![facet("shown", false)]);
+    let search = |value: &str| {
+        store
+            .list(&FeedbackQuery {
+                facets: vec![("bdata.connection".into(), value.into())],
+                ..FeedbackQuery::default()
+            })
+            .unwrap()
+    };
+    // A right guess and a wrong one answer the same.
+    assert_eq!(search("hidden"), search("wrong"));
+    assert_eq!(search("hidden").items.len(), 0);
+    let found: Vec<_> = search("shown").items.iter().map(|item| item.id).collect();
+    assert_eq!(found, [shown]);
+    assert_ne!(hidden, shown);
+}
+
+#[test]
 fn recorded_items_read_back_with_facets_and_survive_reopening() {
     let dir = tempfile::tempdir().unwrap();
     let id = {

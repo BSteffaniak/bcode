@@ -436,7 +436,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 "triage_state": {"enum": ["pending", "triaged"]},
                 "category": label,
                 "tags": {"type": "array", "items": label, "description": "Items must have every tag"},
-                "facets": facets("Exact facet key/value pairs; items must match every one"),
+                "facets": facets("Exact facet key/value pairs; items must match every one. Sensitive values never match"),
                 "text": {"type": "string", "description": "Case-insensitive substring of the text, title or summary"},
                 "before": {"type": "string", "description": "next_before from a previous page"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE_LIMIT},

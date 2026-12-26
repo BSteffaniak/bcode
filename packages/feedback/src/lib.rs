@@ -749,7 +749,8 @@ fn matches(item: &FeedbackItem, query: &FeedbackQuery, needle: Option<&str>) -> 
     if !query.facets.iter().all(|(key, value)| {
         item.facets
             .iter()
-            .any(|facet| &facet.key == key && &facet.value == value)
+            // A match would confirm a guess of a value that is withheld.
+            .any(|facet| !facet.sensitive && &facet.key == key && &facet.value == value)
     }) {
         return false;
     }

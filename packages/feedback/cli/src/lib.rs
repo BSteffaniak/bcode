@@ -329,7 +329,8 @@ pub struct ListArgs {
     /// Only items with every one of these tags (repeatable).
     #[arg(long = "tag")]
     pub tags: Vec<String>,
-    /// Only items with these exact facets, as KEY=VALUE (repeatable).
+    /// Only items with these exact facets, as KEY=VALUE (repeatable). A sensitive value never
+    /// matches, not even its own.
     #[arg(long = "facet", value_name = "KEY=VALUE", value_parser = parse_facet)]
     pub facets: Vec<(String, String)>,
     /// Case-insensitive text in the feedback, title or summary.

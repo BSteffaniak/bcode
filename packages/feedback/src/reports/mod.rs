@@ -1241,7 +1241,7 @@ async fn candidates(db: &dyn Database, app: &str) -> Result<Vec<Candidate>, Feed
 }
 
 /// The normalized area of each item in `items` that has one: the `area` facet a report's area
-/// is filed as, or a person set.
+/// is filed as, or a person set. A sensitive one is left out: likeness to it would hint at it.
 async fn areas(
     db: &dyn Database,
     items: &[Row],
@@ -1257,6 +1257,7 @@ async fn areas(
     for row in db
         .select("feedback_facets")
         .where_eq("key", AREA_FACET)
+        .where_eq("sensitive", 0)
         .filter(Box::new(where_in("item_id", ids)))
         .execute(db)
         .await?
