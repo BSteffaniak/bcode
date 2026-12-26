@@ -24,7 +24,8 @@
 //! Each subscription runs a task that long-polls the matching watch operation and sends every
 //! new snapshot. When a call fails the feed reports [`FeedState::Disconnected`], retries with
 //! backoff, reports [`FeedState::Resynchronizing`] once the service answers again, and then
-//! sends a fresh snapshot. Dropping the feed ends the task at its next poll.
+//! sends a fresh snapshot. A rejected call is not retried: the feed reports
+//! [`FeedState::Disconnected`] and ends. Dropping the feed ends the task at its next poll.
 
 pub mod appearance;
 pub mod person;
@@ -61,7 +62,8 @@ use bcode_workflow_ui::{
 use bcode_workflow_ui_cli::{EmittedBinding, EmittedSignal, WorkflowCliHost};
 use tokio::sync::mpsc;
 
-/// How long each watch call waits on the service.
+/// How long a feed's watch call asks the service to wait for a change after the caller's
+/// cursor.
 pub const WATCH_WAIT_MS: u64 = 5_000;
 
 /// Snapshots a feed buffers before the UI drains them.
@@ -104,7 +106,8 @@ pub fn service_error(code: &str, message: impl Into<String>) -> HostError {
 ///
 /// # Errors
 ///
-/// * [`HostError`] (rejected) naming why the selection cannot be recorded and how to fix it.
+/// * [`HostError`] (rejected) when the selection cannot be read or recorded; the message
+///   says why.
 pub async fn client_execution_recipe(
     offer_on_terminal: bool,
 ) -> Result<bcode_session_models::SubmissionExecutionDescriptor, HostError> {
@@ -131,8 +134,9 @@ pub struct DaemonService {
 }
 
 impl DaemonService {
-    /// Call the daemon `client` talks to. The client's request timeout is raised so a watch
-    /// never times out before the service answers it.
+    /// Call the daemon `client` talks to. The client's request timeout is replaced with one
+    /// 20 seconds longer than the longest watch wait, so a watch does not time out while the
+    /// service is still waiting.
     #[must_use]
     pub const fn new(client: BcodeClient) -> Self {
         Self {
@@ -167,7 +171,10 @@ impl WorkflowService for DaemonService {
     }
 }
 
-/// Typed access to every workflow service operation.
+/// Typed access to every workflow service operation. Besides the failures of
+/// [`WorkflowService::call`], an operation fails with
+/// [`bcode_workflow_ui::HOST_ERROR_FAILED`] when its request cannot be encoded or its
+/// response cannot be read.
 #[derive(Clone)]
 pub struct WorkflowClient {
     service: Arc<dyn WorkflowService>,
@@ -583,7 +590,8 @@ impl<T> FeedSink<T> {
 }
 
 /// Poll `next` until the subscriber leaves. `next(cursor)` returns the new cursor and, when
-/// something changed, the snapshot; failures are reported as feed states and retried.
+/// something changed, the snapshot; failures are reported as feed states and, unless they are
+/// rejections, retried.
 async fn run_feed<T, C, F, Fut>(sink: FeedSink<T>, mut cursor: Option<C>, mut next: F)
 where
     C: Clone,

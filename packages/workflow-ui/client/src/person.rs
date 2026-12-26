@@ -17,8 +17,8 @@ use bcode_workflow_ui::ui_models::PersonRequest;
 /// Pending requests of a session and decisions on permissions, through their owners.
 #[async_trait]
 pub trait PersonRequests: Send + Sync + 'static {
-    /// The permissions and questions `session_id` waits on, oldest first as their sources
-    /// list them.
+    /// The permissions and questions `session_id` waits on: permissions first, then
+    /// questions, each in the order their source lists them.
     ///
     /// # Errors
     ///
