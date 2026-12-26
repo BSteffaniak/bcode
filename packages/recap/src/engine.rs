@@ -523,9 +523,11 @@ impl Engine<'_> {
     /// is rendered before commit, so export failure preserves the prior revision.
     ///
     /// Progress is checkpointed as generation `{id}-r{next revision}`. Until that revision
-    /// commits, calling again requires the same `intent`, options and
-    /// [`ModelExecutor::recovery_identity`], which must not be `None`. Repeating an
-    /// unresolved model call requires [`Self::resume_generation`] with approval.
+    /// commits, calling again with the same `intent`, options and
+    /// [`ModelExecutor::recovery_identity`] continues that attempt. If any of them differs, a
+    /// further attempt starts, whose ID ends in `.2`, `.3` and so on; the earlier ones stay
+    /// resumable until a refinement is committed. The identity must not be `None`. Repeating
+    /// an unresolved model call requires [`Self::resume_generation`] with approval.
     ///
     /// Supporting illustrations are shown to the model as far as the image byte budget allows.
     /// The successor keeps those that it names, with their recorded origin, and drops the
