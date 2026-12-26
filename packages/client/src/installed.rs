@@ -47,7 +47,7 @@ pub enum InstalledBcodeError {
     #[error("Bcode is not running; start bcode and try again")]
     NotRunning,
     /// The Bcode executable speaks another IPC protocol version than this app, so its daemon
-    /// can never be reached; nothing was started.
+    /// can never be reached.
     #[error(
         "Bcode at {executable} speaks IPC v{daemon}; this app needs v{client}. Update Bcode or choose a Bcode build that matches this app"
     )]
