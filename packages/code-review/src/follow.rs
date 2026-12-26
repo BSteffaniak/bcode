@@ -47,6 +47,18 @@ const SAMPLES: usize = 3;
 /// Bytes of alignment rows held at once; ranges beyond it take another pass.
 const MAX_ROW_BYTES: usize = 32 * 1024 * 1024;
 
+/// A commented line as it was, marked as diffs mark lines (`+`, `-` or a space).
+#[must_use]
+pub fn marked_line(line: &bcode_code_review_models::ReviewOriginalLine) -> String {
+    use bcode_code_review_models::ReviewLineKind;
+    let mark = match line.kind {
+        ReviewLineKind::Added => '+',
+        ReviewLineKind::Removed => '-',
+        ReviewLineKind::Context => ' ',
+    };
+    format!("{mark}{}", line.text)
+}
+
 /// Where a range of lines is in the other version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Followed {

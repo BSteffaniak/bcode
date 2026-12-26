@@ -1,9 +1,10 @@
 //! Anchors and annotations.
 //!
 //! Persisted drafts, AI exchanges, and suggestions keep the existing `DraftAnchor` model. The
-//! document maps each one onto its file and anchor line. An anchor whose line no longer exists,
-//! or is no longer the same kind of line, is labeled outdated and shown at the file level; it is
-//! never moved to a different line.
+//! document maps each one onto its file and anchor line. An anchor made on other content than
+//! the file under review is shown where its lines are now, which `follow` finds; the anchor
+//! itself never changes. One whose lines changed, are not found for certain, or are no longer
+//! the same kind of line is labeled outdated and shown at the file level with its old text.
 //!
 //! An AI exchange asked from a thread (`ReviewAiExchange::thread_id`) is shown with that thread
 //! while the thread is among the annotations: at the thread's anchor, whatever moved it there (a

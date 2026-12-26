@@ -17,7 +17,8 @@ use crate::composer::{Composer, ComposerButton, ComposerInput, ComposerMode};
 use crate::context::UiContext;
 use crate::loader::Message;
 use crate::notes::{self, MutationResult, NoteScope};
-use crate::rows::{AgentAction, ThreadAction};
+use crate::rows::{AgentAction, ThreadAction, UNKNOWN_PLACE};
+use crate::theme::ReviewTheme;
 use bcode_code_review::document::{
     AnchorTarget, DocAnchor, ItemKey, LineKind, PairSide, ReviewItem,
 };
@@ -370,8 +371,7 @@ impl ReviewSurface {
         }
         let result = match mode {
             ComposerMode::Comment => {
-                let draft = self.persisted_anchor(&anchor);
-                let local = self.notes.add_draft(draft, text, None, Some(classify), now);
+                let local = self.draft_at(&anchor, text, Some(classify), now);
                 self.guide_comment_drafted(&anchor, local);
                 Ok("draft saved")
             }
@@ -414,6 +414,28 @@ impl ReviewSurface {
             Err(error) => self.set_status(error, StatusSeverity::Error),
         }
         self.sync_notes();
+    }
+
+    /// Draft a new comment at `anchor`, keeping the uncommitted content it is on. Returns its
+    /// local id.
+    pub(super) fn draft_at(
+        &mut self,
+        anchor: &DocAnchor,
+        body: String,
+        classify: Option<(
+            bcode_code_review_models::ReviewThreadKind,
+            bcode_code_review_models::ReviewThreadSeverity,
+        )>,
+        now: u64,
+    ) -> String {
+        let draft = self.persisted_anchor(anchor);
+        let local = self.notes.add_draft(draft, body, None, classify, now);
+        let pin = self
+            .review
+            .as_ref()
+            .and_then(|review| review.doc.pin_request(anchor));
+        self.notes.pin_draft(&local, pin);
+        local
     }
 
     /// Keys while the composer has focus.
@@ -709,7 +731,10 @@ impl ReviewSurface {
         let first = comments.first().map(|comment| (*comment).clone());
         let latest = comments.last().map(|comment| (*comment).clone());
         let first = first?;
-        let anchor = self.doc_anchor(&first.anchor);
+        let key = ItemKey::Thread {
+            thread_id: thread_id.clone(),
+        };
+        let anchor = self.anchor_now(&key, &first.anchor);
         // A thread of a series group must reply in that group; without it loaded the reply
         // could not record where it belongs. Other threads keep working when their file left
         // the diff.
@@ -944,12 +969,12 @@ impl ReviewSurface {
         {
             return Some(session);
         }
-        let identity = notes::anchor_identity(&self.persisted_anchor(anchor));
+        let place = self.persisted_anchor(anchor);
         self.notes
             .exchanges()
             .iter()
             .rev()
-            .filter(|exchange| notes::anchor_identity(&exchange.anchor) == identity)
+            .filter(|exchange| exchange.anchor.same_place(&place))
             .filter(|exchange| {
                 thread.is_none()
                     || self
@@ -962,7 +987,7 @@ impl ReviewSurface {
                 self.notes
                     .drafts()
                     .iter()
-                    .filter(|draft| notes::anchor_identity(&draft.anchor) == identity)
+                    .filter(|draft| draft.anchor.same_place(&place))
                     .find_map(|draft| draft.session_id.clone())
             })
     }
@@ -1012,7 +1037,6 @@ impl ReviewSurface {
             let Some(session) = exchange.session_id.as_deref() else {
                 continue;
             };
-            let identity = notes::anchor_identity(&exchange.anchor);
             let sibling = exchanges.iter().find_map(|other| {
                 let thread = other.thread_id.clone().or_else(|| {
                     found
@@ -1021,8 +1045,8 @@ impl ReviewSurface {
                         .map(|(_, thread)| thread.clone())
                 })?;
                 (other.session_id.as_deref() == Some(session)
-                    && notes::anchor_identity(&other.anchor) == identity)
-                    .then_some(thread)
+                    && other.anchor.same_place(&exchange.anchor))
+                .then_some(thread)
             });
             if let Some(thread) = sibling {
                 found.push((exchange.exchange_id.clone(), thread));
@@ -1179,6 +1203,10 @@ impl ReviewSurface {
             prompt: agent::prompt(&context),
             title: agent::session_title(&context),
             bypass,
+            pin: self
+                .review
+                .as_ref()
+                .and_then(|review| review.doc.pin_request(anchor)),
         };
         self.asks.push_back((exchange, asked));
         self.sync_notes();
@@ -1222,7 +1250,7 @@ impl ReviewSurface {
             .map(|first| {
                 format!(
                     "{} (thread id {}): {}",
-                    location_label(&first.anchor),
+                    self.thread_place(&first.thread_id, &first.anchor),
                     first.thread_id,
                     first.body.trim()
                 )
@@ -1283,7 +1311,7 @@ impl ReviewSurface {
     pub(super) fn ask_thread(&self, thread_id: &str) -> Option<agent::AskThread> {
         let comments = self.notes.thread(thread_id);
         let first = comments.first()?;
-        let shown_at = location_label(&first.anchor);
+        let shown_at = self.thread_place(thread_id, &first.anchor);
         if let Some(info) = self.notes.remote(thread_id) {
             let written = &info.thread.anchor;
             let lines = written
@@ -1348,16 +1376,41 @@ impl ReviewSurface {
                 url: info.url.clone(),
             });
         }
+        Some(self.ask_local_thread(thread_id, first, &comments, shown_at))
+    }
+
+    /// [`Self::ask_thread`] for a thread kept here: the reviewer's own, or an imported one.
+    fn ask_local_thread(
+        &self,
+        thread_id: &str,
+        first: &bcode_code_review_models::DraftComment,
+        comments: &[&bcode_code_review_models::DraftComment],
+        shown_at: String,
+    ) -> agent::AskThread {
         let external = self.notes.external(thread_id);
-        Some(agent::AskThread {
+        let place = self.review.as_ref().and_then(|review| {
+            review.doc.place_of(&ItemKey::Thread {
+                thread_id: thread_id.to_owned(),
+            })
+        });
+        let outdated = place.as_ref().is_some_and(|place| place.outdated.is_some());
+        let original = place.and_then(|place| place.original);
+        agent::AskThread {
             origin: external.map_or_else(
                 || "a thread of this review (local draft comments, not published)".to_owned(),
                 |external| format!("a thread imported from {}", external.provider_id),
             ),
             id: thread_id.to_owned(),
             resolved: first.resolved_at_ms.is_some(),
-            outdated: false,
-            written_on: None,
+            outdated,
+            written_on: original.as_ref().map(|original| agent::WrittenOn {
+                path: original.path.clone(),
+                lines: original.lines.map(|(_, start, end)| (start, end)),
+                old_side: original
+                    .lines
+                    .is_some_and(|(side, ..)| side == ReviewLineSide::Old),
+                commit: first.anchor.head_oid.clone(),
+            }),
             shown_at,
             comments: comments
                 .iter()
@@ -1369,9 +1422,16 @@ impl ReviewSurface {
                     body: comment.body.clone(),
                 })
                 .collect(),
-            diff_hunk: None,
+            diff_hunk: original.filter(|_| outdated).map(|original| {
+                original
+                    .text
+                    .iter()
+                    .map(bcode_code_review::follow::marked_line)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }),
             url: external.and_then(|external| external.url.clone()),
-        })
+        }
     }
 
     /// Diff lines of a line anchor, `+`/`-`/` ` prefixed (bounded).
@@ -1550,6 +1610,59 @@ impl ReviewSurface {
         }
     }
 
+    /// The document anchor of the thread or AI answer `key`, made at `anchor`: at its lines
+    /// now, or on its file when they have no place, so nothing is composed or asked about
+    /// whatever lines have the old numbers.
+    pub(super) fn anchor_now(
+        &self,
+        key: &ItemKey,
+        anchor: &bcode_code_review_models::DraftAnchor,
+    ) -> DocAnchor {
+        let place = self
+            .review
+            .as_ref()
+            .and_then(|review| review.doc.place_of(key));
+        match place {
+            Some(place) if place.outdated.is_some() || place.following || place.unknown => {
+                DocAnchor {
+                    target: AnchorTarget::File,
+                    blob_oid: None,
+                    other_blob_oid: None,
+                    ..self.doc_anchor(&place.anchor)
+                }
+            }
+            Some(place) => self.doc_anchor(&place.anchor),
+            None => self.doc_anchor(anchor),
+        }
+    }
+
+    /// `path:line` of the thread `thread_id`, made at `anchor`, where it is now; an outdated
+    /// one, and one whose place is not known, says so.
+    pub(super) fn thread_place(
+        &self,
+        thread_id: &str,
+        anchor: &bcode_code_review_models::DraftAnchor,
+    ) -> String {
+        let place = self.review.as_ref().and_then(|review| {
+            review.doc.place_of(&ItemKey::Thread {
+                thread_id: thread_id.to_owned(),
+            })
+        });
+        place.map_or_else(
+            || location_label(anchor),
+            |place| {
+                let label = location_label(&place.anchor);
+                if place.outdated.is_some() {
+                    format!("{label} (outdated)")
+                } else if place.unknown {
+                    format!("{label} ({UNKNOWN_PLACE})")
+                } else {
+                    label
+                }
+            },
+        )
+    }
+
     // ----------------------------------------------------------------------------------------
     // Threads panel
     // ----------------------------------------------------------------------------------------
@@ -1574,6 +1687,7 @@ impl ReviewSurface {
             ..ThreadRows::default()
         };
         let theme = &self.theme;
+        let places = review.doc.places();
         let mut entries: Vec<(String, u32, ItemKey, Line)> = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for draft in self.notes.drafts() {
@@ -1589,35 +1703,38 @@ impl ReviewSurface {
                 continue;
             }
             let resolved = first.resolved_at_ms.is_some();
-            let line = first.anchor.new_line.or(first.anchor.old_line).unwrap_or(0);
-            let location = location_label(&first.anchor);
+            let key = ItemKey::Thread {
+                thread_id: first.thread_id.clone(),
+            };
+            let Some(row) = self.panel_place(&places, &key, &first.anchor) else {
+                continue;
+            };
             let body = first.body.lines().next().unwrap_or_default().to_owned();
             entries.push((
-                first.anchor.file_path.clone(),
-                line,
-                ItemKey::Thread {
-                    thread_id: first.thread_id.clone(),
-                },
-                Line::from_spans(vec![
-                    self.viewed_mark(&first.thread_id),
-                    Span::styled(theme.icons.thread, theme.thread),
-                    Span::raw(" "),
-                    if resolved {
-                        Span::styled("resolved", theme.badge_resolved)
-                    } else {
-                        Span::styled("open", theme.badge_open)
-                    },
-                    Span::raw(" "),
-                    Span::styled(notes::severity_label(first.severity), theme.muted),
-                    Span::raw(" "),
-                    Span::styled(location, theme.path),
-                    Span::raw(" "),
-                    Span::styled(body, theme.text),
-                ]),
+                row.path.clone(),
+                row.line,
+                key,
+                Line::from_spans(row.spans(
+                    vec![
+                        self.viewed_mark(&first.thread_id),
+                        Span::styled(theme.icons.thread, theme.thread),
+                        Span::raw(" "),
+                        if resolved {
+                            Span::styled("resolved", theme.badge_resolved)
+                        } else {
+                            Span::styled("open", theme.badge_open)
+                        },
+                        Span::raw(" "),
+                        Span::styled(notes::severity_label(first.severity), theme.muted),
+                        Span::raw(" "),
+                    ],
+                    body,
+                    theme,
+                )),
             ));
         }
-        entries.extend(self.external_thread_entries());
-        entries.extend(self.remote_thread_entries());
+        entries.extend(self.external_thread_entries(&places));
+        entries.extend(self.remote_thread_entries(&places));
         let listed: std::collections::BTreeSet<String> = entries
             .iter()
             .filter_map(|(_, _, key, _)| match key {
@@ -1625,7 +1742,7 @@ impl ReviewSurface {
                 _ => None,
             })
             .collect();
-        let mut following = self.exchange_entries(&listed, &mut entries);
+        let mut following = self.exchange_entries(&places, &listed, &mut entries);
         entries.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         let entries = entries.into_iter().flat_map(|(_, _, key, row)| {
             let after = match &key {
@@ -1646,6 +1763,7 @@ impl ReviewSurface {
     /// after it.
     fn exchange_entries(
         &self,
+        places: &Places,
         listed: &std::collections::BTreeSet<String>,
         entries: &mut Vec<(String, u32, ItemKey, Line)>,
     ) -> std::collections::BTreeMap<String, Vec<(ItemKey, Line)>> {
@@ -1657,25 +1775,19 @@ impl ReviewSurface {
             if !self.threads_filter.matches_exchange(exchange, anchor) {
                 continue;
             }
-            let line = anchor.new_line.or(anchor.old_line).unwrap_or(0);
             let key = ItemKey::AgentThread {
                 id: exchange.exchange_id.clone(),
             };
-            let row = Line::from_spans(vec![
-                Span::styled(theme.icons.ai, theme.badge_ai),
-                Span::raw(" "),
-                Span::styled(location_label(anchor), theme.path),
-                Span::raw(" "),
-                Span::styled(
-                    exchange
-                        .question
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    theme.text,
-                ),
-            ]);
+            let Some(place) = self.panel_place(places, &key, anchor) else {
+                continue;
+            };
+            let (path, line) = (place.path.clone(), place.line);
+            let question = exchange.question.lines().next().unwrap_or_default();
+            let row = Line::from_spans(place.spans(
+                vec![Span::styled(theme.icons.ai, theme.badge_ai), Span::raw(" ")],
+                question.to_owned(),
+                theme,
+            ));
             match self
                 .notes
                 .exchange_thread(exchange)
@@ -1685,10 +1797,38 @@ impl ReviewSurface {
                     .entry(thread_id.to_owned())
                     .or_default()
                     .push((key, row)),
-                None => entries.push((anchor.file_path.clone(), line, key, row)),
+                None => entries.push((path, line, key, row)),
             }
         }
         following
+    }
+
+    /// Where the threads panel lists the annotation `key`, made at `anchor`; `None` when the
+    /// filter lists only outdated ones and it is not.
+    fn panel_place(
+        &self,
+        places: &Places,
+        key: &ItemKey,
+        anchor: &bcode_code_review_models::DraftAnchor,
+    ) -> Option<PanelPlace> {
+        let place = places.get(key);
+        let outdated = place.is_some_and(|place| place.outdated.is_some());
+        if self.threads_filter == super::find::ThreadsFilter::Outdated && !outdated {
+            return None;
+        }
+        let was = place
+            .filter(|_| outdated)
+            .and_then(|place| place.original.as_ref()?.text.first())
+            .map(|line| line.text.trim().to_owned());
+        let anchor = place.map_or(anchor, |place| &place.anchor);
+        Some(PanelPlace {
+            path: anchor.file_path.clone(),
+            line: anchor.new_line.or(anchor.old_line).unwrap_or(0),
+            label: location_label(anchor),
+            outdated,
+            unknown: place.is_some_and(|place| place.unknown),
+            was,
+        })
     }
 
     /// Whether the threads filter lists `thread_id` by its viewed state.
@@ -1711,7 +1851,7 @@ impl ReviewSurface {
     }
 
     /// Threads panel entries of pull request threads: `(path, line, key, row)`.
-    fn remote_thread_entries(&self) -> Vec<(String, u32, ItemKey, Line)> {
+    fn remote_thread_entries(&self, places: &Places) -> Vec<(String, u32, ItemKey, Line)> {
         let theme = &self.theme;
         let mut entries = Vec::new();
         for (thread_id, remote) in self.notes.remote_threads() {
@@ -1735,37 +1875,39 @@ impl ReviewSurface {
             } else {
                 ("open", theme.badge_open)
             };
-            let line = first.anchor.new_line.or(first.anchor.old_line).unwrap_or(0);
+            let key = ItemKey::Thread {
+                thread_id: thread_id.clone(),
+            };
+            let Some(row) = self.panel_place(places, &key, &first.anchor) else {
+                continue;
+            };
+            let latest = comments
+                .last()
+                .map_or_default(|last| last.body.lines().next().unwrap_or_default().to_owned());
             entries.push((
-                first.anchor.file_path.clone(),
-                line,
-                ItemKey::Thread {
-                    thread_id: thread_id.clone(),
-                },
-                Line::from_spans(vec![
-                    self.viewed_mark(thread_id),
-                    Span::styled(theme.icons.thread, theme.thread),
-                    Span::raw(" "),
-                    Span::styled(state, style),
-                    Span::raw(" "),
-                    Span::styled(author, theme.title),
-                    Span::raw(" "),
-                    Span::styled(location_label(&first.anchor), theme.path),
-                    Span::raw(" "),
-                    Span::styled(
-                        comments.last().map_or_default(|last| {
-                            last.body.lines().next().unwrap_or_default().to_owned()
-                        }),
-                        theme.text,
-                    ),
-                ]),
+                row.path.clone(),
+                row.line,
+                key,
+                Line::from_spans(row.spans(
+                    vec![
+                        self.viewed_mark(thread_id),
+                        Span::styled(theme.icons.thread, theme.thread),
+                        Span::raw(" "),
+                        Span::styled(state, style),
+                        Span::raw(" "),
+                        Span::styled(author, theme.title),
+                        Span::raw(" "),
+                    ],
+                    latest,
+                    theme,
+                )),
             ));
         }
         entries
     }
 
     /// Threads panel entries of imported threads: `(path, line, key, row)`.
-    fn external_thread_entries(&self) -> Vec<(String, u32, ItemKey, Line)> {
+    fn external_thread_entries(&self, places: &Places) -> Vec<(String, u32, ItemKey, Line)> {
         let theme = &self.theme;
         let mut entries = Vec::new();
         let mut seen_external = std::collections::BTreeSet::new();
@@ -1779,31 +1921,68 @@ impl ReviewSurface {
             let Some(external) = self.notes.external(&draft.thread_id) else {
                 continue;
             };
-            let line = draft.anchor.new_line.or(draft.anchor.old_line).unwrap_or(0);
+            let key = ItemKey::Thread {
+                thread_id: draft.thread_id.clone(),
+            };
+            let Some(row) = self.panel_place(places, &key, &draft.anchor) else {
+                continue;
+            };
+            let body = draft.body.lines().next().unwrap_or_default().to_owned();
             entries.push((
-                draft.anchor.file_path.clone(),
-                line,
-                ItemKey::Thread {
-                    thread_id: draft.thread_id.clone(),
-                },
-                Line::from_spans(vec![
-                    self.viewed_mark(&draft.thread_id),
-                    Span::styled(theme.icons.thread, theme.thread),
-                    Span::raw(" "),
-                    Span::styled("imported", theme.badge_ai),
-                    Span::raw(" "),
-                    Span::styled(external.provider_id.clone(), theme.muted),
-                    Span::raw(" "),
-                    Span::styled(location_label(&draft.anchor), theme.path),
-                    Span::raw(" "),
-                    Span::styled(
-                        draft.body.lines().next().unwrap_or_default().to_owned(),
-                        theme.text,
-                    ),
-                ]),
+                row.path.clone(),
+                row.line,
+                key,
+                Line::from_spans(row.spans(
+                    vec![
+                        self.viewed_mark(&draft.thread_id),
+                        Span::styled(theme.icons.thread, theme.thread),
+                        Span::raw(" "),
+                        Span::styled("imported", theme.badge_ai),
+                        Span::raw(" "),
+                        Span::styled(external.provider_id.clone(), theme.muted),
+                        Span::raw(" "),
+                    ],
+                    body,
+                    theme,
+                )),
             ));
         }
         entries
+    }
+}
+
+/// Where every annotation of the document is now.
+type Places = std::collections::BTreeMap<ItemKey, bcode_code_review::document::AnchorPlace>;
+
+/// Where a threads panel row's annotation is.
+struct PanelPlace {
+    path: String,
+    line: u32,
+    label: String,
+    outdated: bool,
+    unknown: bool,
+    /// The first commented line as it was, for an outdated one.
+    was: Option<String>,
+}
+
+impl PanelPlace {
+    /// `lead`, the place, and `text`; an outdated annotation says so and what it was on.
+    fn spans(&self, mut lead: Vec<Span>, text: String, theme: &ReviewTheme) -> Vec<Span> {
+        lead.push(Span::styled(self.label.clone(), theme.path));
+        lead.push(Span::raw(" "));
+        if self.outdated {
+            lead.push(Span::styled("outdated", theme.badge_outdated));
+            lead.push(Span::raw(" "));
+        }
+        if self.unknown {
+            lead.push(Span::styled(UNKNOWN_PLACE, theme.pill_warning));
+            lead.push(Span::raw(" "));
+        }
+        lead.push(Span::styled(text, theme.text));
+        if let Some(was) = self.was.as_deref().filter(|was| !was.is_empty()) {
+            lead.push(Span::styled(format!(" · was: {was}"), theme.muted));
+        }
+        lead
     }
 }
 

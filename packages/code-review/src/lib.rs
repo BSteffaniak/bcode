@@ -37,6 +37,8 @@ pub mod document;
 pub mod follow;
 pub mod guide;
 pub mod history;
+mod placement;
+pub mod places;
 pub mod provider;
 pub mod publish_plan;
 pub mod scope;

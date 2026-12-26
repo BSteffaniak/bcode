@@ -70,6 +70,8 @@ impl ReviewDocument {
         }
         let header = rebuilt.groups[regrouped.position].header_block;
         rebuilt.rebuild_block(header);
+        rebuilt.follows = std::mem::take(&mut self.follows);
+        rebuilt.retry_follow();
         if let Some(annotations) = self.annotations_input.take() {
             rebuilt.set_annotations(&annotations);
         }

@@ -20,8 +20,7 @@
 
 use super::{
     ActionCells, AgentAction, Folds, ItemAction, ItemRows, Look, SuggestionAction, action_row,
-    indented, line_reference, markdown, markdown_all_rows, outdated_label, suggestion_rows,
-    thread_card,
+    indented, line_reference, markdown, markdown_all_rows, suggestion_rows, thread_card,
 };
 use crate::agent::feed::{FeedItem, PendingPermission, TOOL_TAIL_LINES, ToolLine, ToolState, Turn};
 use crate::agent::{AgentPhase, AgentState, AgentStreams};
@@ -300,12 +299,11 @@ fn header(
             chips.push(vec![Span::styled(usage.join(icons.separator), theme.muted)]);
         }
     }
-    if let bcode_code_review::document::AnchorPlacement::Outdated(reason) = agent.placement {
-        chips.push(vec![Span::styled(
-            outdated_label(reason),
-            theme.badge_outdated,
-        )]);
-    }
+    chips.extend(super::follow::chip(
+        agent.placement,
+        agent.original.as_deref(),
+        theme,
+    ));
     (chips, failed, needs_you)
 }
 
@@ -972,6 +970,13 @@ pub(super) fn agent_rows(
     let look = Look::of(&thread_card::ai_key(&agent.id), folds, theme);
     let title = title(chips, &look, theme);
     let mut sections = Vec::new();
+    let was = super::follow::old_text(agent.placement, agent.original.as_deref(), theme, inner);
+    if !was.is_empty() {
+        sections.push(thread_card::Section {
+            lines: was,
+            actions: Vec::new(),
+        });
+    }
     if let Some(exchange) = exchange {
         let mut question = body(theme, inner);
         question.question(&exchange.question);
