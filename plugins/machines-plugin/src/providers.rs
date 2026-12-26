@@ -112,6 +112,7 @@ impl<'a> Providers<'a> {
                     existing: false,
                     no_copies: false,
                     disposable: false,
+                    tells_allowance: false,
                 }),
                 channels: Channels::default(),
             }
@@ -344,6 +345,7 @@ mod tests {
             existing: false,
             no_copies: false,
             disposable: false,
+            tells_allowance: false,
         }
     }
 

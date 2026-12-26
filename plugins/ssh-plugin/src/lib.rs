@@ -6,8 +6,9 @@
 mod ssh;
 
 use bcode_machine_models::{
-    Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
-    MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, contract,
+    Machine, MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
+    MachineDeleted, MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest,
+    contract,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::{
@@ -118,6 +119,16 @@ impl contract::v1::MachineProvider for SshPlugin {
         request: MachineCommandRequest,
     ) -> impl Future<Output = author::Result<MachineCommand>> + Send {
         ready(self.with(|ssh, saved| ssh.reach(saved, &request.id, request.terminal)))
+    }
+
+    fn allowance(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<MachineAllowance>> + Send {
+        ready(Err(author::Error::service(
+            "machine_unsupported",
+            "your own computers have no limits",
+        )))
     }
 }
 

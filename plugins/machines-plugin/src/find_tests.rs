@@ -70,6 +70,7 @@ impl Fakes {
                 existing: false,
                 no_copies: false,
                 disposable: fake.disposable,
+                tells_allowance: false,
             }),
             "list-machines" => encode_service_message(&MachineList {
                 machines: fake.machines.clone(),

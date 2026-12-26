@@ -194,6 +194,7 @@ impl Github {
             existing: false,
             no_copies: true,
             disposable: true,
+            tells_allowance: false,
         }
     }
 
