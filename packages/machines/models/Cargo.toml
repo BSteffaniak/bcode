@@ -11,9 +11,10 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
-bmux_ipc        = { workspace = true }
-bmux_plugin_sdk = { workspace = true }
-serde           = { workspace = true, features = ["derive", "std"] }
+bcode_session_models = { workspace = true }
+bmux_ipc             = { workspace = true }
+bmux_plugin_sdk      = { workspace = true }
+serde                = { workspace = true, features = ["derive", "std"] }
 
 [build-dependencies]
 bcode_bpdl_build = { workspace = true }

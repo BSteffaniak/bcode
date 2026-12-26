@@ -28,6 +28,8 @@ interface machine-provider {
         @default no_copies: bool,
         /// Whether a machine is gone once it is off. `start` and `stop` are then not supported.
         @default disposable: bool,
+        /// Whether `allowance` is supported.
+        @default tells_allowance: bool,
     }
 
     /// Where a machine is in its life.
@@ -131,6 +133,18 @@ interface machine-provider {
         @default problems: list<string>,
     }
 
+    /// What the account can still use.
+    record machine-allowance {
+        /// How much is left.
+        left: f64,
+        /// What it is counted in, such as `hours` or `USD`.
+        unit: string,
+        /// How much of it the account's running machines use up in an hour, when that is known.
+        @default used_per_hour: f64?,
+        /// Absolute UNIX-seconds time at which it is filled up again.
+        @default renews_at: u64?,
+    }
+
     /// What the provider is and whether it can be used now.
     command describe() -> machine-provider-info;
 
@@ -157,4 +171,8 @@ interface machine-provider {
 
     /// How to run commands on a machine.
     command reach(request: machine-command-request) -> machine-command;
+
+    /// What the account can still use. Optional: only asked of a provider whose description says
+    /// `tells_allowance`.
+    command allowance() -> machine-allowance;
 }

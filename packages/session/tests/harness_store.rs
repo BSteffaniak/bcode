@@ -5277,3 +5277,118 @@ async fn prompts_delivered_to_a_native_agent_can_be_forked() {
         );
     }
 }
+
+/// What a glance at the fixture's session tells once `kinds` were observed, one page for each.
+async fn glanced(kinds: Vec<HarnessObservationKind>) -> bcode_session_models::SessionGlanceWork {
+    let root = tempfile::tempdir().unwrap();
+    let (sessions, owner) = execution_fixture(root.path()).await;
+    let mut after: Option<String> = None;
+    for (index, kind) in kinds.into_iter().enumerate() {
+        let id = format!("glance-{index}");
+        let mut observed = page(&owner);
+        observed.next_after = Some(id.clone());
+        observed.observations[0].observation_id.clone_from(&id);
+        observed.observations[0].native_correlations.clear();
+        observed.observations[0].kind = kind;
+        sessions
+            .commit_external_harness_page(&owner, after.as_deref(), &observed, Vec::new())
+            .await
+            .unwrap();
+        after = Some(id);
+    }
+    sessions
+        .session_glance_projection(owner.session_id)
+        .await
+        .unwrap()
+        .work
+}
+
+fn said(text: &str) -> HarnessObservationKind {
+    HarnessObservationKind::Text {
+        text: text.into(),
+        segment_id: None,
+    }
+}
+
+fn ended(disposition: HarnessTerminalDisposition) -> HarnessObservationKind {
+    let mut event = execution_terminal();
+    if let HarnessExecutionEvent::SubmissionTerminal {
+        disposition: ends,
+        output,
+        ..
+    } = &mut event
+    {
+        *ends = disposition;
+        *output = None;
+    }
+    HarnessObservationKind::Execution { event }
+}
+
+#[tokio::test]
+async fn a_glance_tells_what_came_of_a_native_turn() {
+    use bcode_session_models::SessionGlanceOutcome as Outcome;
+
+    let work = Box::pin(glanced(Vec::new())).await;
+    assert_eq!(work.harness.as_deref(), None, "nothing is bound yet");
+    assert_eq!(work.outcome, Some(Outcome::Unfinished));
+    assert!(work.last_activity_ms.is_some());
+
+    let work = Box::pin(glanced(vec![said("reading"), said("the tests pass")])).await;
+    assert_eq!(work.last_text.as_deref(), Some("the tests pass"));
+    assert_eq!(work.outcome, Some(Outcome::Unfinished));
+
+    for (disposition, outcome) in [
+        (HarnessTerminalDisposition::Completed, Outcome::Completed),
+        (
+            HarnessTerminalDisposition::Interrupted,
+            Outcome::Interrupted,
+        ),
+    ] {
+        let work = Box::pin(glanced(vec![said("done"), ended(disposition)])).await;
+        assert_eq!(work.outcome, Some(outcome));
+        assert_eq!(work.last_text.as_deref(), Some("done"));
+    }
+
+    let failure = |code: &str| HarnessObservationKind::Diagnostic {
+        code: code.into(),
+        message: "why it failed".into(),
+    };
+    let failed = || ended(HarnessTerminalDisposition::Failed);
+    for kinds in [
+        vec![failure("native_connection_failed"), failed()],
+        vec![failed(), failure("native_connection_failed")],
+    ] {
+        let work = Box::pin(glanced(kinds)).await;
+        assert_eq!(
+            work.outcome,
+            Some(Outcome::Failed {
+                reason: Some("why it failed".into())
+            })
+        );
+    }
+    for kinds in [
+        vec![failure(HARNESS_USAGE_LIMIT_DIAGNOSTIC), failed()],
+        vec![failed(), failure(HARNESS_USAGE_LIMIT_DIAGNOSTIC)],
+    ] {
+        let work = Box::pin(glanced(kinds)).await;
+        assert_eq!(
+            work.outcome,
+            Some(Outcome::UsageLimit {
+                reason: Some("why it failed".into()),
+                until_ms: None
+            })
+        );
+    }
+    let limit = || HarnessObservationKind::Vendor {
+        namespace: "bcode.harness.usage_limit".into(),
+        detail: serde_json::json!({"code": "usage_limit_reached", "resets_at_ms": 5}),
+    };
+    for kinds in [vec![limit(), failed()], vec![failed(), limit()]] {
+        let work = Box::pin(glanced(kinds)).await;
+        let expected = Outcome::UsageLimit {
+            reason: None,
+            until_ms: Some(5),
+        };
+        assert_eq!(work.outcome, Some(expected));
+    }
+}

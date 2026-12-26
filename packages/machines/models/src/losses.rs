@@ -1,0 +1,275 @@
+//! What ending a machine would lose, so that whoever wants to end one is asked with that in sight.
+
+use crate::{AgentState, CheckoutStatus, MachineProviderInfo, MachineState, MachineStatus};
+use bcode_session_models::current_unix_timestamp_ms;
+use serde::{Deserialize, Serialize};
+
+/// Something that ends a machine or what runs on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ending {
+    /// It is turned off.
+    Stop,
+    /// It is deleted.
+    Delete,
+}
+
+/// What is lost by an [`Ending`]. Nobody is asked about one that loses nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Losses {
+    /// The machine is gone with everything on it.
+    #[serde(default)]
+    pub disk: bool,
+    /// The sessions whose agents are interrupted, one line for each.
+    #[serde(default)]
+    pub sessions: Vec<String>,
+    /// The checkouts with work that is nowhere else, one line for each. Only when that work is lost
+    /// or somebody may count on it being pushed.
+    #[serde(default)]
+    pub work: Vec<String>,
+    /// Why more may be lost than is told here. Absent when all is known.
+    #[serde(default)]
+    pub unknown: Option<String>,
+}
+
+impl Losses {
+    /// What this ending loses of a machine, by the last look at it. `provider` is the description
+    /// of its provider.
+    #[must_use]
+    pub fn of(ending: Ending, status: &MachineStatus, provider: &MachineProviderInfo) -> Self {
+        // A computer that the user has anyway is only taken off the list.
+        if provider.existing {
+            return Self::default();
+        }
+        let runs = matches!(
+            status.machine.state,
+            MachineState::Running | MachineState::Starting
+        );
+        if ending == Ending::Stop && !runs {
+            return Self::default();
+        }
+        let look = status.look.as_ref();
+        let sessions = look.filter(|_| runs).map_or_else(Vec::new, |look| {
+            (look.agents.iter())
+                .filter_map(|agent| {
+                    let does = match &agent.state {
+                        AgentState::Working | AgentState::Silent { .. } => "is still working",
+                        AgentState::NeedsAnswer { .. } => "waits for an answer",
+                        _ => return None,
+                    };
+                    let title = agent.title.as_deref().unwrap_or("without a title");
+                    Some(plain(&format!("session \u{201c}{title}\u{201d} {does}")))
+                })
+                .collect()
+        });
+        let work = look.map_or_else(Vec::new, |look| {
+            look.checkouts.iter().filter_map(unsaved).collect()
+        });
+        let unknown = match (&status.problem, look) {
+            (Some(problem), Some(look)) => {
+                let minutes =
+                    current_unix_timestamp_ms().saturating_sub(look.observed_at_ms) / 60_000;
+                let age = match minutes {
+                    0..60 => format!("{minutes} minutes"),
+                    60..2880 => format!("{} hours", minutes / 60),
+                    _ => format!("{} days", minutes / 1440),
+                };
+                Some(format!("this was seen {age} ago ({})", plain(problem)))
+            }
+            (Some(problem), None) => Some(format!("nobody could look at it ({})", plain(problem))),
+            (None, Some(look)) if look.agents_unknown => {
+                Some("it does not tell what its agents do".to_owned())
+            }
+            _ => None,
+        };
+        Self {
+            disk: ending == Ending::Delete || provider.disposable,
+            sessions,
+            work,
+            unknown,
+        }
+    }
+
+    /// Whether nothing is lost, so that nobody needs to be asked.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        !self.disk && self.sessions.is_empty() && self.work.is_empty() && self.unknown.is_none()
+    }
+
+    /// All of it, for people, one line for each.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let disk = self
+            .disk
+            .then(|| "its disk with everything on it".to_owned());
+        disk.into_iter()
+            .chain(self.sessions.iter().cloned())
+            .chain(self.work.iter().cloned())
+            .chain(self.unknown.clone())
+            .collect()
+    }
+}
+
+/// What is only in this checkout, if anything is.
+fn unsaved(checkout: &CheckoutStatus) -> Option<String> {
+    let found: Vec<_> = [
+        (checkout.uncommitted_files, "uncommitted file", "s"),
+        (checkout.unpushed_commits, "unpushed commit", "s"),
+        (checkout.stashes, "stash", "es"),
+    ]
+    .into_iter()
+    .filter(|(count, ..)| *count > 0)
+    .map(|(count, what, several)| {
+        let several = if count == 1 { "" } else { several };
+        format!("{count} {what}{several}")
+    })
+    .collect();
+    let branch = checkout
+        .branch
+        .as_ref()
+        .map_or_else(String::new, |branch| format!(" on {branch}"));
+    (!found.is_empty()).then(|| {
+        plain(&format!(
+            "~/{}{branch}: {}",
+            checkout.directory,
+            found.join(", ")
+        ))
+    })
+}
+
+/// Text from a machine must not control the terminal of whoever reads it.
+fn plain(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AgentStatus, MACHINE_STATUS_VERSION, Machine, MachineLook, MachineResources};
+    use bcode_session_models::SessionId;
+
+    fn provider() -> MachineProviderInfo {
+        MachineProviderInfo {
+            provider_id: "some".to_owned(),
+            display_name: "Some".to_owned(),
+            problem: None,
+            not_set_up: false,
+            existing: false,
+            no_copies: false,
+            disposable: false,
+            tells_allowance: false,
+        }
+    }
+
+    fn agent(title: &str, state: AgentState) -> AgentStatus {
+        AgentStatus {
+            session_id: SessionId::new(),
+            parent_id: None,
+            title: Some(title.to_owned()),
+            directory: None,
+            state,
+            last_activity_ms: 0,
+            last_text: None,
+            harness: None,
+            model: None,
+            queued_messages: 0,
+        }
+    }
+
+    fn status(state: MachineState, agents: Vec<AgentStatus>, unpushed: u64) -> MachineStatus {
+        MachineStatus {
+            provider: "some".to_owned(),
+            profile: None,
+            machine: Machine {
+                id: "1".to_owned(),
+                name: "web".to_owned(),
+                state,
+                detail: None,
+                stops_at: None,
+                size: None,
+            },
+            look: Some(MachineLook {
+                version: MACHINE_STATUS_VERSION,
+                observed_at_ms: current_unix_timestamp_ms(),
+                resources: MachineResources::default(),
+                checkouts: vec![CheckoutStatus {
+                    directory: "web".to_owned(),
+                    branch: Some("tabs\u{1b}".to_owned()),
+                    uncommitted_files: 1,
+                    unpushed_commits: unpushed,
+                    stashes: 0,
+                    pull_request: None,
+                }],
+                agents,
+                agents_unknown: false,
+                problems: Vec::new(),
+            }),
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn what_is_lost_is_named() {
+        let agents = vec![
+            agent("Fix the tabs", AgentState::Working),
+            agent("Docs", AgentState::Finished),
+        ];
+        let status = status(MachineState::Running, agents, 2);
+        let stopped = Losses::of(Ending::Stop, &status, &provider());
+        assert_eq!(
+            stopped.lines(),
+            [
+                "session “Fix the tabs” is still working",
+                "~/web on tabs : 1 uncommitted file, 2 unpushed commits"
+            ]
+        );
+        let deleted = Losses::of(Ending::Delete, &status, &provider());
+        assert_eq!(deleted.lines()[0], "its disk with everything on it");
+        assert_eq!(deleted.lines()[1..], stopped.lines());
+        // Nothing is left of one that keeps nothing.
+        let disposable = MachineProviderInfo {
+            disposable: true,
+            ..provider()
+        };
+        assert_eq!(Losses::of(Ending::Stop, &status, &disposable), deleted);
+        let existing = MachineProviderInfo {
+            existing: true,
+            ..provider()
+        };
+        assert!(Losses::of(Ending::Delete, &status, &existing).is_empty());
+    }
+
+    #[test]
+    fn nobody_is_asked_where_nothing_is_lost() {
+        let mut idle = status(
+            MachineState::Running,
+            vec![agent("Docs", AgentState::Finished)],
+            0,
+        );
+        idle.look.as_mut().expect("look").checkouts.clear();
+        assert!(Losses::of(Ending::Stop, &idle, &provider()).is_empty());
+        assert!(!Losses::of(Ending::Delete, &idle, &provider()).is_empty());
+        let off = status(MachineState::Stopped, Vec::new(), 3);
+        assert!(Losses::of(Ending::Stop, &off, &provider()).is_empty());
+    }
+
+    #[test]
+    fn what_cannot_be_known_is_told() {
+        let mut silent = status(MachineState::Running, Vec::new(), 0);
+        silent.problem = Some("no answer".to_owned());
+        let losses = Losses::of(Ending::Stop, &silent, &provider());
+        let unknown = losses.unknown.expect("unknown");
+        assert_eq!(unknown, "this was seen 0 minutes ago (no answer)");
+        silent.look = None;
+        let losses = Losses::of(Ending::Stop, &silent, &provider());
+        assert_eq!(losses.lines(), ["nobody could look at it (no answer)"]);
+        silent.problem = None;
+        silent.look = status(MachineState::Running, Vec::new(), 0).look;
+        silent.look.as_mut().expect("look").agents_unknown = true;
+        assert!(
+            Losses::of(Ending::Stop, &silent, &provider())
+                .unknown
+                .is_some()
+        );
+    }
+}

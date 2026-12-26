@@ -1,0 +1,287 @@
+//! Doing the same on several machines at once.
+use crate::{
+    cli::{printable, status},
+    find::{all_machines, find},
+    providers::{Provider, Providers},
+    record::Named,
+};
+use bcode_machine_models::{Machine, MachineState};
+use clap::Args;
+use futures_util::{
+    StreamExt as _,
+    future::{BoxFuture, join_all},
+    stream,
+};
+use std::collections::BTreeSet;
+
+/// On how many machines something is done at the same time. Each may take a connection and a process
+/// here, and services count requests.
+pub const AT_ONCE: usize = 16;
+/// Looks at more machines may be under way at once than changes to them.
+pub const LOOKS_AT_ONCE: usize = 3 * AT_ONCE;
+
+/// The machines that the user means.
+#[derive(Clone, Debug, Default, Args)]
+pub struct Which {
+    /// Machines, by name or by a pattern such as 'web*'.
+    #[arg(required_unless_present = "all", value_name = "NAME")]
+    pub names: Vec<String>,
+    /// Every machine that this can be done with.
+    #[arg(long, conflicts_with = "names")]
+    pub all: bool,
+}
+
+impl Which {
+    /// These words, each of which may hold several names with commas between them.
+    pub fn new(words: &[String], all: bool) -> Self {
+        Self {
+            names: words
+                .iter()
+                .flat_map(|word| word.split(','))
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            all,
+        }
+    }
+
+    /// Whether they were found by a pattern rather than named one by one.
+    pub fn is_open(&self) -> bool {
+        self.all || self.names.iter().any(|name| is_pattern(name))
+    }
+}
+
+pub fn is_pattern(name: &str) -> bool {
+    name.contains(['*', '?'])
+}
+
+/// Whether a name fits a pattern: `*` is any text and `?` any letter.
+fn fits(pattern: &str, name: &str) -> bool {
+    let mut letters = pattern.chars();
+    match letters.next() {
+        None => name.is_empty(),
+        Some('*') => {
+            let rest = letters.as_str();
+            name.char_indices()
+                .map(|(at, _)| at)
+                .chain([name.len()])
+                .any(|at| fits(rest, &name[at..]))
+        }
+        Some(wanted) => {
+            let mut name = name.chars();
+            name.next()
+                .is_some_and(|letter| wanted == '?' || wanted == letter)
+                && fits(letters.as_str(), name.as_str())
+        }
+    }
+}
+
+/// The machines that were found.
+pub struct Chosen<'b, 'a> {
+    pub machines: Vec<One<'b, 'a>>,
+    /// Why some that the user means may not be among them.
+    pub problems: Vec<String>,
+}
+
+/// One of them.
+#[derive(Clone)]
+pub struct One<'b, 'a> {
+    pub provider: &'b Provider<'a>,
+    pub machine: Machine,
+    /// The user wrote its whole name.
+    pub named: bool,
+}
+
+/// Find the machines that the user means, each once. Without a name and without `all`, there are
+/// none.
+pub async fn choose<'b, 'a>(providers: &'b Providers<'a>, which: &Which) -> Chosen<'b, 'a> {
+    let mut chosen = Chosen {
+        machines: Vec::new(),
+        problems: Vec::new(),
+    };
+    let exact = which.names.iter().filter(|name| !is_pattern(name));
+    for found in join_all(exact.map(|name| find(providers, name))).await {
+        match found {
+            Ok((provider, machine)) => chosen.machines.push(One {
+                provider,
+                machine,
+                named: true,
+            }),
+            Err(problem) => chosen.problems.push(problem),
+        }
+    }
+    if which.is_open() {
+        let answers = all_machines(providers).await;
+        // They were shown already.
+        chosen.problems.extend(answers.check_whole().err());
+        let patterns = which.names.iter().filter(|name| is_pattern(name));
+        for pattern in patterns.clone() {
+            let named = Named::new(pattern);
+            if !(answers.machines.iter()).any(|(provider, machine)| {
+                named.may_be_on(&provider.info.provider_id) && fits(named.name, &machine.name)
+            }) {
+                chosen
+                    .problems
+                    .push(format!("no machine's name fits {pattern}"));
+            }
+        }
+        for (provider, machine) in answers.machines {
+            let wanted = patterns.clone().any(|pattern| {
+                let named = Named::new(pattern);
+                named.may_be_on(&provider.info.provider_id) && fits(named.name, &machine.name)
+            });
+            if which.all || wanted {
+                chosen.machines.push(One {
+                    provider,
+                    machine,
+                    named: false,
+                });
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    chosen.machines.retain(|one| {
+        seen.insert((
+            one.provider.info.provider_id.clone(),
+            one.machine.id.clone(),
+        ))
+    });
+    chosen
+        .machines
+        .sort_by_key(|one| natural(&one.machine.name));
+    chosen
+}
+
+/// A key that sorts `web2` before `web10`.
+pub fn natural(name: &str) -> Vec<(String, u64)> {
+    let mut parts = vec![(String::new(), 0_u64)];
+    for letter in name.chars() {
+        let last = parts.len() - 1;
+        if let Some(digit) = letter.to_digit(10) {
+            parts[last].1 = parts[last]
+                .1
+                .saturating_mul(10)
+                .saturating_add(u64::from(digit) + u64::from(parts[last].1 == 0));
+        } else if parts[last].1 == 0 {
+            parts[last].0.push(letter);
+        } else {
+            parts.push((letter.to_string(), 0));
+        }
+    }
+    parts
+}
+
+impl<'b, 'a> Chosen<'b, 'a> {
+    /// Fails when one that the user named was not found, before anything is done to the others.
+    /// Machines that a pattern may have missed are told at the end instead.
+    pub fn found(self) -> Result<Self, String> {
+        let missed = self.problems.len();
+        if missed == 0 || self.machines.iter().any(|one| !one.named) {
+            return Ok(self);
+        }
+        let done = if self.machines.is_empty() {
+            ""
+        } else {
+            "\nNothing was done."
+        };
+        Err(format!("{}{done}", self.problems.join("\n")))
+    }
+
+    /// Keep those in one of these states. The others are told, unless the user means all that it can
+    /// be done with. One that the user named stays, so that it fails with its state.
+    pub fn in_state(mut self, which: &Which, wanted: &[MachineState]) -> Self {
+        self.machines.retain(|one| {
+            let fits = one.named || wanted.contains(&one.machine.state);
+            if !fits && !which.all {
+                eprintln!(
+                    "{}: left alone, it is {}",
+                    one.machine.name,
+                    status(&one.machine)
+                );
+            }
+            fits
+        });
+        self
+    }
+
+    /// Leave the user's own computers out, unless they were named: their provider cannot turn them
+    /// on and off.
+    pub fn rented(mut self) -> Self {
+        self.machines
+            .retain(|one| one.named || !one.provider.info.existing);
+        self
+    }
+
+    /// Do something on each machine, several at a time, and print what came of it as it does.
+    ///
+    /// # Errors
+    /// The error of the only machine, or how many of several failed. Also when there is no machine.
+    pub async fn each(
+        self,
+        act: impl Fn(&'b Provider<'a>, Machine) -> BoxFuture<'b, Result<String, String>>,
+    ) -> Result<(), String> {
+        let count = self.machines.len();
+        let alone = count == 1 && self.machines[0].named && self.problems.is_empty();
+        let mut failed = 0_usize;
+        let mut acts: Vec<BoxFuture<'_, _>> = Vec::new();
+        for one in self.machines {
+            let name = one.machine.name.clone();
+            let result = act(one.provider, one.machine);
+            acts.push(Box::pin(async move { (name, result.await) }));
+        }
+        let mut results = stream::iter(acts).buffer_unordered(AT_ONCE);
+        while let Some((name, result)) = results.next().await {
+            match result {
+                Ok(said) if said.is_empty() => println!("{name}"),
+                Ok(said) => print!("{}", told_by(&name, &said)),
+                Err(error) if alone => return Err(error),
+                Err(error) => {
+                    failed += 1;
+                    // Some errors begin with the name already.
+                    let error = error.strip_prefix(&format!("{name}: ")).unwrap_or(&error);
+                    eprint!("{}", told_by(&name, error));
+                }
+            }
+        }
+        let mut problems = self.problems;
+        if failed > 0 {
+            problems.insert(0, format!("it failed on {failed} of {count} machines"));
+        } else if count == 0 && problems.is_empty() {
+            problems.push("there is no machine that this can be done with".to_owned());
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("\n"))
+        }
+    }
+}
+
+/// The results of all of these in their order, with so many under way at once.
+pub async fn at_once<T: Send>(limit: usize, all: Vec<BoxFuture<'_, T>>) -> Vec<T> {
+    stream::iter(all).buffered(limit).collect().await
+}
+
+/// Fails unless the machine runs.
+pub fn running(machine: &Machine) -> Result<(), String> {
+    if machine.state == MachineState::Running {
+        Ok(())
+    } else {
+        Err(format!("{} is {}", machine.name, status(machine)))
+    }
+}
+
+/// Text from a machine, line by line, with whose it is.
+fn told_by(name: &str, text: &str) -> String {
+    text.lines().fold(String::new(), |mut lines, line| {
+        lines.push_str(name);
+        lines.push_str(": ");
+        lines.push_str(&printable(line));
+        lines.push('\n');
+        lines
+    })
+}
+
+#[cfg(test)]
+#[path = "choose_tests.rs"]
+mod tests;

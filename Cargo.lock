@@ -1983,6 +1983,7 @@ dependencies = [
  "bcode_harness_models",
  "bcode_hello_plugin",
  "bcode_hyperchad",
+ "bcode_inbox_plugin_models",
  "bcode_ipc",
  "bcode_metrics",
  "bcode_model",
@@ -3115,6 +3116,7 @@ name = "bcode_machine_models"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_bpdl_build",
+ "bcode_session_models",
  "bmux_ipc",
  "bmux_plugin_sdk",
  "serde",

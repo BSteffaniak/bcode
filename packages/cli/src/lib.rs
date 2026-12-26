@@ -3794,6 +3794,9 @@ enum SessionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Show what sessions do: whether they work, wait for an answer or failed, and what their
+    /// agents said last.
+    Status(session_status::StatusOptions),
     /// Discover one bounded page of direct children. Expand a child ID to traverse deeper.
     Children {
         parent_id: SessionId,
@@ -6489,6 +6492,7 @@ fn dispatch_non_ranking_session_command(
             .await?;
             Ok(())
         }),
+        SessionCommand::Status(options) => Box::pin(session_status::show(options)),
         SessionCommand::Children {
             parent_id,
             after,
@@ -10045,6 +10049,7 @@ mod external_connections;
 mod external_execution;
 mod harness;
 mod headless;
+mod session_status;
 mod startup;
 mod unattended;
 

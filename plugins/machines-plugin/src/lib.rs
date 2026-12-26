@@ -8,19 +8,27 @@
 
 mod carry;
 mod channel;
+mod choose;
 mod claude;
 pub mod cli;
 mod config;
+mod ending;
 mod find;
+#[cfg(test)]
+#[path = "fleet_tests.rs"]
+mod fleet;
 mod github;
 mod install;
 mod layers;
+mod look;
+mod overview;
 mod packs;
 mod providers;
 mod record;
 mod setup;
 mod share;
 mod stores;
+mod talk;
 mod task;
 mod unsaved;
 mod work;

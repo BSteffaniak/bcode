@@ -6012,6 +6012,11 @@ impl SessionActor {
                 .events
                 .as_deref()
                 .and_then(crate::glance::preview_from_events),
+            work: self
+                .state
+                .events
+                .as_deref()
+                .map_or_default(crate::glance_work::from_events),
             issues: Vec::new(),
         })
     }

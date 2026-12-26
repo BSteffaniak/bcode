@@ -9,13 +9,29 @@ use crate::ServerState;
 use bcode_session_models::{
     MAX_SESSION_GLANCE_CHILD_PROBE, SessionActivityCoverage, SessionChildQuery, SessionGlance,
     SessionGlanceChildren, SessionGlanceEntry, SessionGlanceModel, SessionId,
-    application::SessionApplicationFailure as Failure,
+    SessionProgressObservation, application::SessionApplicationFailure as Failure,
 };
 
 fn failure(code: &str, message: &str) -> Failure {
     Failure {
         code: code.into(),
         message: message.into(),
+    }
+}
+
+/// When this daemon last saw the session make progress. Text that still streams is not recorded yet.
+fn last_progress_ms(state: &ServerState, session_id: SessionId) -> Option<u64> {
+    let snapshot = state
+        .progress_observations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot(session_id);
+    match snapshot.observation {
+        SessionProgressObservation::Available {
+            last_progress_at_ms,
+            ..
+        } => last_progress_at_ms,
+        SessionProgressObservation::Unavailable { .. } => None,
     }
 }
 
@@ -76,6 +92,15 @@ pub async fn glance(state: &ServerState, session_id: SessionId) -> Result<Sessio
             .permission_waits
             .saturating_add(evidence.input_waits)
     });
+    let mut work = projection
+        .as_ref()
+        .map_or_default(|projection| projection.work.clone());
+    work.last_activity_ms = work
+        .last_activity_ms
+        .max(last_progress_ms(state, session_id));
+    if let Some(limit) = state.refused_requests.outcome(session_id) {
+        work.outcome = Some(limit);
+    }
     let (model, usage, preview) = projection.map_or((None, None, None), |projection| {
         let model = projection.model_id.map(|model_id| SessionGlanceModel {
             display_name: state.startup_config.model_selection_display_name(
@@ -99,6 +124,7 @@ pub async fn glance(state: &ServerState, session_id: SessionId) -> Result<Sessio
         preview,
         children,
         pending_interactions,
+        work,
         coverage: if issues.is_empty() {
             SessionActivityCoverage::Complete
         } else {

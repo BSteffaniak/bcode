@@ -1,0 +1,427 @@
+//! `bcode machine send` and `answer`: talking to agents that work on machines already.
+//!
+//! The Bcode there does it, with the commands that it has for its own sessions.
+use crate::{
+    choose::{LOOKS_AT_ONCE, One, Which, at_once, choose, is_pattern, running},
+    cli::{given_text, printable, summaries},
+    look::{self, At},
+    providers::{Provider, Providers},
+    record::Named,
+    setup::{login, quote, remote},
+    work::LIST_SESSIONS,
+};
+use bcode_machine_models::{AgentAsk, AgentAskKind, Machine, MachineState};
+use bcode_session_models::SessionId;
+use clap::Args;
+use futures_util::future::BoxFuture;
+use std::{path::PathBuf, time::Duration};
+
+/// How long an agent may take to get a message. One that has to start first needs a while.
+const LIMIT: Duration = Duration::from_mins(5);
+/// Before the status of the command, after what it printed.
+const STATUS: &str = "--- status ";
+
+#[derive(Debug, Args)]
+pub struct Send {
+    /// Whom to tell, and what: machines by name or by a pattern such as 'web*', then the text. A
+    /// session is named as in NAME/SESSION; otherwise the machine's newest gets it.
+    #[arg(value_name = "NAME[/SESSION]> <TEXT", required_unless_present = "all")]
+    words: Vec<String>,
+    /// Send this file's text. `-` is standard input. All words are names then.
+    #[arg(long, value_name = "FILE")]
+    file: Option<PathBuf>,
+    /// To the newest session of every running machine.
+    #[arg(long)]
+    all: bool,
+    /// Interrupt what the agent does now. Without it, the message waits until that is done.
+    ///
+    /// Messages that wait already still come first.
+    #[arg(long)]
+    now: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct Answer {
+    /// Machines, by name or by a pattern such as 'web*' [default: every running machine].
+    #[arg(value_name = "NAME")]
+    name: Option<String>,
+    /// What to answer, as listed. Without an answer, all of it is shown.
+    id: Option<String>,
+    #[command(flatten)]
+    reply: Reply,
+    /// Print the list as JSON.
+    #[arg(long, conflicts_with_all = ["approve", "deny", "payload"])]
+    json: bool,
+}
+
+#[derive(Debug, Default, Args)]
+struct Reply {
+    /// Permit it.
+    #[arg(long, requires = "id")]
+    approve: bool,
+    /// Permit it from now on, where that is supported.
+    #[arg(long, requires = "approve")]
+    remember: bool,
+    /// Refuse it.
+    #[arg(long, requires = "id", conflicts_with = "approve")]
+    deny: bool,
+    /// Answer a question with this JSON file, as `bcode interaction respond` takes it. `-` is
+    /// standard input.
+    #[arg(long, value_name = "FILE", requires = "id", conflicts_with_all = ["approve", "deny"])]
+    payload: Option<PathBuf>,
+}
+
+/// Whom to send to, with the sessions that were named, and what.
+#[derive(Debug, PartialEq)]
+struct Letter {
+    names: Vec<String>,
+    sessions: Vec<(String, SessionId)>,
+    text: Option<String>,
+}
+
+/// Tell the names from the text.
+fn letter(mut words: Vec<String>, all: bool, has_file: bool) -> Result<Letter, String> {
+    let text = if has_file { None } else { words.pop() };
+    if all && !words.is_empty() {
+        return Err(
+            "name machines or use --all, not both; a text of several words needs quotes".into(),
+        );
+    }
+    if !all && words.is_empty() {
+        return Err(
+            "name a machine and then the text, as in `bcode machine send web \"Go on.\"`".into(),
+        );
+    }
+    if !has_file && text.is_none() {
+        return Err("there is no text to send".into());
+    }
+    let mut letter = Letter {
+        names: Vec::new(),
+        sessions: Vec::new(),
+        text,
+    };
+    for word in words.iter().flat_map(|word| word.split(',')) {
+        let session = word
+            .rsplit_once('/')
+            .and_then(|(name, session)| Some((name, session.parse::<SessionId>().ok()?)));
+        let name = match session {
+            Some((name, _)) if is_pattern(name) => {
+                return Err(format!("{word}: a session belongs to one machine"));
+            }
+            Some((name, session)) => {
+                letter.sessions.push((name.to_owned(), session));
+                name
+            }
+            None => word,
+        };
+        letter.names.push(name.to_owned());
+    }
+    Ok(letter)
+}
+
+pub async fn send(providers: &Providers<'_>, options: Send) -> Result<(), String> {
+    let letter = letter(options.words, options.all, options.file.is_some())?;
+    let text = match (&letter.text, &options.file) {
+        (_, Some(file)) => given_text(file)?,
+        (text, None) => text.clone().unwrap_or_default(),
+    };
+    if text.trim().is_empty() {
+        return Err("there is no text to send".to_owned());
+    }
+    let which = Which::new(&letter.names, options.all);
+    let (text, sessions, now) = (&*text, &letter.sessions, options.now);
+    choose(providers, &which)
+        .await
+        .found()?
+        .in_state(&which, &[MachineState::Running])
+        .each(|provider, machine| {
+            Box::pin(async move {
+                running(&machine)?;
+                let on = &provider.info.provider_id;
+                let mut wanted: Vec<_> = sessions
+                    .iter()
+                    .filter(|(name, _)| Named::new(name).is(on, &machine.name))
+                    .map(|(_, session)| *session)
+                    .collect();
+                if wanted.is_empty() {
+                    wanted.push(newest(provider, &machine).await?);
+                }
+                let mut said = Vec::new();
+                for session in wanted {
+                    let answer = deliver(provider, &machine, session, text, now).await?;
+                    said.push(format!("{session}: {answer}"));
+                }
+                Ok(said.join("\n"))
+            })
+        })
+        .await
+}
+
+/// The session on a machine that was used last, without those that another one began.
+async fn newest(provider: &Provider<'_>, machine: &Machine) -> Result<SessionId, String> {
+    let command = login(LIST_SESSIONS);
+    let answer = remote(provider, machine, &command, &[]);
+    let output = tokio::time::timeout(look::LIMIT, answer)
+        .await
+        .unwrap_or_else(|_| Err("it did not answer, and nothing was sent".to_owned()))?;
+    summaries(&output)
+        .filter(|session| session.parent_id.is_none())
+        .max_by_key(|session| session.updated_at_ms)
+        .map(|session| session.id)
+        .ok_or_else(|| {
+            format!(
+                "it has no session yet; begin one with `bcode machine task {} \"TASK\"`",
+                machine.name
+            )
+        })
+}
+
+fn send_command(session: SessionId, now: bool) -> String {
+    let interrupt = if now {
+        format!(
+            "bcode cancel {session} --json </dev/null 2>&1 || {{ echo 'It was not interrupted, so \
+             nothing was sent.'; echo '{STATUS}1'; exit 0; }}\n"
+        )
+    } else {
+        String::new()
+    };
+    format!("{interrupt}bcode send {session} --stdin --json 2>&1\necho \"{STATUS}$?\"")
+}
+
+async fn deliver(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    session: SessionId,
+    text: &str,
+    now: bool,
+) -> Result<String, String> {
+    let command = login(&send_command(session, now));
+    let answer = remote(provider, machine, &command, text.as_bytes());
+    let uncertain = |why: &str| {
+        format!(
+            "{why}. It is not certain that the message arrived: look at `bcode machine status {}` \
+             before you send it again",
+            machine.name
+        )
+    };
+    let output = tokio::time::timeout(LIMIT, answer)
+        .await
+        .map_err(|_| uncertain("it did not answer"))?
+        .map_err(|error| uncertain(&error))?;
+    let (said, succeeded) = told(&output).ok_or_else(|| uncertain("it gave no answer"))?;
+    if !succeeded {
+        return Err(said);
+    }
+    let said = match queued(&output) {
+        Some(true) => "queued; the agent gets the message when it is done with what it does now",
+        Some(false) => "the agent has the message",
+        None => "the session has the message; its agent gets it after any other work",
+    };
+    let stopped = if now { "interrupted, " } else { "" };
+    Ok(format!("{stopped}{said}"))
+}
+
+/// Whether the agent has other work before the message, where the machine tells.
+fn queued(output: &str) -> Option<bool> {
+    // The answer to an interruption comes first and names no session.
+    json_values(output.split(STATUS).next()?)
+        .find(|value| value.get("session_id").is_some())?
+        .get("queued")?
+        .as_bool()
+}
+
+/// The JSON values among what a command printed, on one line or on many.
+fn json_values(output: &str) -> impl Iterator<Item = serde_json::Value> {
+    let mut from = 0;
+    output.match_indices(['{', '[']).filter_map(move |(at, _)| {
+        if at < from {
+            return None;
+        }
+        let mut values = serde_json::Deserializer::from_str(&output[at..]).into_iter();
+        let value = values.next()?.ok()?;
+        from = at + values.byte_offset();
+        Some(value)
+    })
+}
+
+/// What a command said, and whether it succeeded. Nothing when it did not come to its end.
+fn told(output: &str) -> Option<(String, bool)> {
+    let (said, status) = output.rsplit_once(STATUS)?;
+    let said: Vec<_> = said
+        .lines()
+        .map(|line| printable(line.trim()))
+        .filter(|line| !line.is_empty())
+        .collect();
+    Some((said.join(" "), status.trim() == "0"))
+}
+
+pub async fn answer(providers: &Providers<'_>, options: Answer) -> Result<(), String> {
+    let words: Vec<_> = options.name.into_iter().collect();
+    let which = Which::new(&words, words.is_empty());
+    let Some(id) = options.id else {
+        return list(providers, &which, options.json).await;
+    };
+    if id.starts_with('-') {
+        return Err(format!("{id} is nothing that an agent asked"));
+    }
+    if which.is_open() || which.names.len() != 1 {
+        return Err("name the one machine whose agent asked".to_owned());
+    }
+    let (provider, machine) = crate::find::find(providers, &which.names[0]).await?;
+    running(&machine)?;
+    let mut payload = Vec::new();
+    let reply = options.reply;
+    let kind = if reply.approve || reply.deny {
+        let does = if reply.approve { "approve" } else { "deny" };
+        let remember = if reply.remember { " --remember" } else { "" };
+        format!("bcode permission {does} {}{remember} --json", quote(&id))
+    } else if let Some(file) = &reply.payload {
+        let text = given_text(file)?;
+        serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|error| format!("the answer is no JSON: {error}"))?;
+        payload = text.into_bytes();
+        format!(
+            "bcode interaction respond {} --payload - --json",
+            quote(&id)
+        )
+    } else {
+        return whole(provider, &machine, &id).await;
+    };
+    let command = login(&format!("{kind} 2>&1\necho \"{STATUS}$?\""));
+    let asked = remote(provider, &machine, &command, &payload);
+    let output = tokio::time::timeout(LIMIT, asked)
+        .await
+        .unwrap_or_else(|_| Err(format!("{} did not answer", machine.name)))?;
+    match told(&output) {
+        Some((_, true)) => {
+            println!("{}: answered", machine.name);
+            Ok(())
+        }
+        Some((said, false)) => Err(format!("{}: {said}", machine.name)),
+        None => Err(format!("{} gave no answer", machine.name)),
+    }
+}
+
+/// Something that an agent asked, with where.
+#[derive(Debug, serde::Serialize)]
+struct Asked {
+    machine: String,
+    provider: String,
+    session_id: SessionId,
+    #[serde(flatten)]
+    ask: AgentAsk,
+}
+
+async fn list(providers: &Providers<'_>, which: &Which, json: bool) -> Result<(), String> {
+    let chosen = choose(providers, which)
+        .await
+        .found()?
+        .in_state(which, &[MachineState::Running]);
+    let mut problems = chosen.problems;
+    let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();
+    for One {
+        provider, machine, ..
+    } in chosen.machines
+    {
+        looks.push(Box::pin(async move {
+            let look = match running(&machine) {
+                Ok(()) => look::look(provider, &machine, At::Agents, look::LIMIT).await,
+                Err(error) => Err(error),
+            };
+            (provider.info.provider_id.clone(), machine.name, look)
+        }));
+    }
+    let looks = at_once(LOOKS_AT_ONCE, looks).await;
+    let mut asked = Vec::new();
+    for (provider, machine, look) in looks {
+        match look {
+            Ok(look) => {
+                for agent in look.agents {
+                    let bcode_machine_models::AgentState::NeedsAnswer { asks } = agent.state else {
+                        continue;
+                    };
+                    if asks.is_empty() {
+                        eprintln!(
+                            "{machine}: the agent in session {0} asked something that only its own \
+                             window can answer: `bcode machine open {machine} --session {0}`",
+                            agent.session_id
+                        );
+                    }
+                    asked.extend(asks.into_iter().map(|ask| Asked {
+                        machine: machine.clone(),
+                        provider: provider.clone(),
+                        session_id: agent.session_id,
+                        ask,
+                    }));
+                }
+            }
+            Err(error) => problems.push(format!("{machine}: {error}")),
+        }
+    }
+    if json {
+        let text = serde_json::to_string_pretty(&asked).map_err(|error| error.to_string())?;
+        println!("{text}");
+    } else {
+        for Asked {
+            machine,
+            session_id,
+            ask,
+            ..
+        } in &asked
+        {
+            let kind = match ask.kind {
+                AgentAskKind::Permission => "permission",
+                AgentAskKind::Question => "question",
+            };
+            let (id, text) = (printable(&ask.id), printable(&ask.text));
+            println!("{machine}\t{id}\t{kind}\t{session_id}\t{text}");
+        }
+        if asked.is_empty() && problems.is_empty() {
+            eprintln!("no agent asks anything");
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
+/// Show everything about one request.
+async fn whole(provider: &Provider<'_>, machine: &Machine, id: &str) -> Result<(), String> {
+    let command = login(&format!(
+        "bcode permission list --json 2>/dev/null\nbcode interaction inspect {} 2>/dev/null\n:",
+        quote(id)
+    ));
+    let asked = remote(provider, machine, &command, &[]);
+    let output = tokio::time::timeout(look::LIMIT, asked)
+        .await
+        .unwrap_or_else(|_| Err(format!("{} did not answer", machine.name)))?;
+    let request =
+        request(&output, id).ok_or_else(|| format!("{}: nothing asks {id}", machine.name))?;
+    let text = serde_json::to_string_pretty(&request).map_err(|error| error.to_string())?;
+    for line in text.lines() {
+        println!("{}", printable(line));
+    }
+    Ok(())
+}
+
+/// The request of this identifier among what was printed, beside what a login shell may print.
+fn request(output: &str, id: &str) -> Option<serde_json::Value> {
+    json_values(output).find_map(|value| named(value, id))
+}
+
+fn named(value: serde_json::Value, id: &str) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Array(values) => values.into_iter().find_map(|value| named(value, id)),
+        value => {
+            let is = |at| value.pointer(at).and_then(serde_json::Value::as_str) == Some(id);
+            let found = ["/permission_id", "/exchange_id", "/request/exchange_id"];
+            found.into_iter().any(is).then_some(value)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "talk_tests.rs"]
+mod tests;

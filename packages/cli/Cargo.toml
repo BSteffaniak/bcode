@@ -23,6 +23,7 @@ bcode_daemon_lifecycle = { workspace = true }
 bcode_eval = { workspace = true }
 bcode_harness_models = { workspace = true }
 bcode_hyperchad = { workspace = true, optional = true }
+bcode_inbox_plugin_models = { workspace = true }
 bcode_ipc = { workspace = true }
 bcode_metrics = { workspace = true }
 bcode_model = { workspace = true }

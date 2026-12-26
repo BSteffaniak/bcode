@@ -1,8 +1,8 @@
 use super::*;
 use crate::providers::Host;
 use bcode_machine_models::{
-    MachineCommand, MachineList, MachineProviderInfo, MachineState, contract,
-    contract::client as api,
+    MachineAllowance, MachineCommand, MachineDeleted, MachineList, MachineProviderInfo,
+    MachineState, contract, contract::client as api,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
@@ -24,6 +24,8 @@ pub struct Fake {
     /// How its machines are reached.
     pub reach: Vec<String>,
     pub disposable: bool,
+    /// How many hours are left, and how many are used in one.
+    pub allowance: Option<(f64, f64)>,
 }
 
 /// Stands in for the daemon and its plugins, and notes what they are asked.
@@ -31,6 +33,10 @@ pub struct Fake {
 pub struct Fakes {
     pub plugins: BTreeMap<&'static str, Fake>,
     asked: Mutex<Vec<String>>,
+    /// What was changed, in the order in which it was asked for.
+    changes: Mutex<Vec<String>>,
+    /// The states of machines that are not as they were at first.
+    states: Mutex<BTreeMap<String, Option<MachineState>>>,
 }
 
 impl Fakes {
@@ -38,7 +44,46 @@ impl Fakes {
         Self {
             plugins: plugins.into_iter().collect(),
             asked: Mutex::default(),
+            changes: Mutex::default(),
+            states: Mutex::default(),
         }
+    }
+
+    /// What was changed since the last question, by machine.
+    pub fn changes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.changes.lock().expect("changes"))
+    }
+
+    pub fn set(&self, id: &str, state: MachineState) {
+        let mut states = self.states.lock().expect("states");
+        states.insert(id.to_owned(), Some(state));
+    }
+
+    /// Its machines as they are now.
+    fn machines(&self, fake: &Fake) -> Vec<Machine> {
+        let states = self.states.lock().expect("states");
+        let mut machines = fake.machines.clone();
+        machines.retain_mut(|machine| match states.get(&machine.id) {
+            Some(None) => false,
+            Some(Some(state)) => {
+                machine.state = *state;
+                true
+            }
+            None => true,
+        });
+        machines
+    }
+
+    fn change(&self, fake: &Fake, id: &str, what: &str, state: Option<MachineState>) -> Machine {
+        (self.changes.lock().expect("changes")).push(what.to_owned());
+        let machine = self.machines(fake).into_iter().find(|one| one.id == id);
+        let mut machine = machine.expect("machine");
+        self.states
+            .lock()
+            .expect("states")
+            .insert(id.to_owned(), state);
+        machine.state = state.unwrap_or(machine.state);
+        machine
     }
 
     pub fn providers(&self) -> Providers<'_> {
@@ -70,9 +115,10 @@ impl Fakes {
                 existing: false,
                 no_copies: false,
                 disposable: fake.disposable,
+                tells_allowance: fake.allowance.is_some(),
             }),
             "list-machines" => encode_service_message(&MachineList {
-                machines: fake.machines.clone(),
+                machines: self.machines(fake),
                 problems: fake.problems.clone(),
             }),
             "get" => {
@@ -80,16 +126,56 @@ impl Fakes {
                 if fake.fails_for == Some(&*wanted.request.id) {
                     return ServiceResponse::error("failed", "no answer".to_owned());
                 }
-                let mut machines = fake.machines.iter();
+                let mut machines = self.machines(fake).into_iter();
                 match machines.find(|machine| machine.id == wanted.request.id) {
-                    Some(machine) => encode_service_message(machine),
+                    Some(machine) => encode_service_message(&machine),
                     None => return ServiceResponse::error("machine_not_found", "gone".to_owned()),
                 }
             }
-            "reach" => encode_service_message(&MachineCommand {
-                program: "sh".to_owned(),
-                args: fake.reach.clone(),
-            }),
+            "reach" => {
+                let wanted: api::ReachRequest = decode_service_message(body).expect("reach");
+                let id = &wanted.request.id;
+                let args = fake.reach.iter().map(|word| word.replace("ID", id));
+                encode_service_message(&MachineCommand {
+                    program: "sh".to_owned(),
+                    args: args.collect(),
+                })
+            }
+            "extend" => {
+                let wanted: api::ExtendRequest = decode_service_message(body).expect("extend");
+                let (id, seconds) = (&wanted.request.id, wanted.request.lifetime_seconds);
+                let running = Some(MachineState::Running);
+                let did = format!("extend {id} {seconds}");
+                encode_service_message(&self.change(fake, id, &did, running))
+            }
+            "start" => {
+                let wanted: api::StartRequest = decode_service_message(body).expect("start");
+                let (id, seconds) = (&wanted.request.id, wanted.request.lifetime_seconds);
+                let running = Some(MachineState::Running);
+                let did = format!("start {id} {seconds}");
+                encode_service_message(&self.change(fake, id, &did, running))
+            }
+            "stop" => {
+                let wanted: api::StopRequest = decode_service_message(body).expect("stop");
+                let id = &wanted.request.id;
+                let stopped = Some(MachineState::Stopped);
+                encode_service_message(&self.change(fake, id, &format!("stop {id}"), stopped))
+            }
+            "delete" => {
+                let wanted: api::DeleteRequest = decode_service_message(body).expect("delete");
+                let id = wanted.request.id;
+                self.change(fake, &id, &format!("delete {id}"), None);
+                encode_service_message(&MachineDeleted { id })
+            }
+            "allowance" => {
+                let (left, used) = fake.allowance.expect("allowance");
+                encode_service_message(&MachineAllowance {
+                    left,
+                    unit: "hours".to_owned(),
+                    used_per_hour: Some(used),
+                    renews_at: None,
+                })
+            }
             other => panic!("{other} was not expected"),
         };
         ServiceResponse {
