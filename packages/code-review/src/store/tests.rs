@@ -2854,6 +2854,213 @@ fn a_named_thread_is_the_one_resolved_classified_and_linked() {
     }
 }
 
+/// Comments on selected commits are placed in the diff of the commit they are on, not in the
+/// first or the combined one that has their file.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_bundle_places_comments_in_the_commit_they_were_made_on() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = initialized_test_repository(temp.path());
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout)
+            .expect("utf-8")
+            .trim()
+            .to_owned()
+    };
+    let commit = |file: &str, lines: &[&str]| {
+        std::fs::write(repo.join(file), lines.join("\n") + "\n").expect("write");
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "change"]);
+        run(&["rev-parse", "HEAD"])
+    };
+    commit("a.rs", &["fn one() {}"]);
+    let first = commit("a.rs", &["let first = 1;", "fn one() {}"]);
+    commit("b.rs", &["not selected"]);
+    let second = commit(
+        "a.rs",
+        &[
+            "let top = 1;",
+            "let first = 1;",
+            "fn one() {}",
+            "let second = 1;",
+        ],
+    );
+    let store = ReviewStore::new(CodeReviewConfig {
+        state_location: CodeReviewStateLocation::User,
+        state_dir: Some(temp.path().join("state")),
+    });
+    let workspace = store
+        .create_workspace(CreateReviewWorkspaceRequest {
+            repo_path: repo.display().to_string(),
+            title: None,
+            sources: vec![ReviewSource {
+                id: "picked".to_owned(),
+                label: "picked".to_owned(),
+                kind: ReviewSourceKind::Commits {
+                    revs: vec![first.clone(), second.clone()],
+                },
+                included: true,
+            }],
+            presentation: None,
+        })
+        .expect("workspace")
+        .workspace;
+    let scope = ReviewScope::Workspace {
+        workspace_id: workspace.id.clone(),
+        target: ReviewTarget::Repository,
+    };
+    for (member, line) in [(&first, 1), (&second, 4)] {
+        let anchor = DraftAnchor {
+            file_path: "a.rs".to_owned(),
+            new_start: Some(line),
+            new_end: Some(line),
+            new_line: Some(line),
+            source_id: Some("picked".to_owned()),
+            group: Some(bcode_code_review_models::ReviewGroupKey::Member {
+                source_id: "picked".to_owned(),
+                member: member.clone(),
+            }),
+            head_oid: Some(member.clone()),
+            ..anchor_on(Some(&run(&["rev-parse", &format!("{member}:a.rs")])), None)
+        };
+        store
+            .save_draft(SaveDraftRequest {
+                repo_path: repo.display().to_string(),
+                target: ReviewTarget::Repository,
+                scope: Some(scope.clone()),
+                anchor,
+                thread_id: None,
+                body: format!("on {member}"),
+            })
+            .expect("saved");
+    }
+    let bundle = store
+        .review_bundle(PublishReviewRequest {
+            repo_path: repo.display().to_string(),
+            target: ReviewTarget::Repository,
+            workspace: Some(workspace),
+            excluded_thread_anchors: Vec::new(),
+            publisher_id: "local_markdown".to_owned(),
+            options: serde_json::Value::Null,
+        })
+        .expect("bundle");
+    let lines: std::collections::BTreeSet<_> = bundle
+        .threads
+        .iter()
+        .map(|thread| {
+            assert!(!thread.outdated && !thread.summary_only, "{thread:?}");
+            (thread.anchor.new_line, thread.selected_diff_lines.clone())
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (Some(1), vec!["+let first = 1;".to_owned()]),
+            (Some(4), vec!["+let second = 1;".to_owned()]),
+        ]
+        .into()
+    );
+}
+
+/// Comments of a branch or a commit that is gone would be published where they were made in an
+/// older version. Those of a pull request, which the store never resolves, are left there.
+#[test]
+fn a_source_that_does_not_resolve_holds_its_unresolved_comments_back() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = initialized_test_repository(temp.path());
+    let store = ReviewStore::new(CodeReviewConfig {
+        state_location: CodeReviewStateLocation::User,
+        state_dir: Some(temp.path().join("state")),
+    });
+    let gone = || "0123456789".repeat(4);
+    let unresolvable = [
+        ReviewSourceKind::BranchCompare {
+            base_branch: "does-not-exist".to_owned(),
+            head_branch: "HEAD".to_owned(),
+            merge_base: true,
+        },
+        ReviewSourceKind::Commits {
+            revs: vec![gone(), "HEAD".to_owned()],
+        },
+        ReviewSourceKind::PullRequest {
+            provider: "github".to_owned(),
+            repository: "o/r".to_owned(),
+            number: 7,
+        },
+    ];
+    for kind in unresolvable {
+        let held_back = !matches!(kind, ReviewSourceKind::PullRequest { .. });
+        let workspace = store
+            .create_workspace(CreateReviewWorkspaceRequest {
+                repo_path: repo.display().to_string(),
+                title: None,
+                sources: vec![
+                    test_source("valid", ReviewSourceKind::LastCommit),
+                    test_source("gone", kind),
+                ],
+                presentation: None,
+            })
+            .expect("workspace")
+            .workspace;
+        let scope = ReviewScope::Workspace {
+            workspace_id: workspace.id.clone(),
+            target: ReviewTarget::Repository,
+        };
+        let anchor = DraftAnchor {
+            source_id: Some("gone".to_owned()),
+            ..anchor_on(None, None)
+        };
+        let bundle = || {
+            store.review_bundle(PublishReviewRequest {
+                repo_path: repo.display().to_string(),
+                target: ReviewTarget::Repository,
+                workspace: Some(workspace.clone()),
+                excluded_thread_anchors: Vec::new(),
+                publisher_id: "local_markdown".to_owned(),
+                options: serde_json::Value::Null,
+            })
+        };
+        bundle().expect("nothing is commented on");
+        let thread = store
+            .save_draft(SaveDraftRequest {
+                repo_path: repo.display().to_string(),
+                target: ReviewTarget::Repository,
+                scope: Some(scope.clone()),
+                anchor: anchor.clone(),
+                thread_id: None,
+                body: "body".to_owned(),
+            })
+            .expect("saved")
+            .draft
+            .thread_id;
+        if !held_back {
+            assert_eq!(bundle().expect("as made").threads[0].anchor, anchor);
+            continue;
+        }
+        assert!(
+            matches!(bundle(), Err(StoreError::SourceUnresolved(source)) if source.count == 1),
+            "{workspace:?}"
+        );
+        store
+            .resolve_thread(ResolveThreadRequest {
+                repo_path: repo.display().to_string(),
+                target: ReviewTarget::Repository,
+                scope: Some(scope),
+                anchor,
+                thread_id: Some(thread),
+                resolved: true,
+            })
+            .expect("resolved");
+        bundle().expect("a resolved thread is not published");
+    }
+}
+
 /// A thread saved before the other side's content was recorded loads as it was.
 #[test]
 fn threads_saved_before_the_other_content_column_still_load() {

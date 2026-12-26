@@ -26,6 +26,11 @@ impl OpenReview {
             .is_some_and(|resolved| !self.hidden.contains(&self.group_key(resolved)))
     }
 
+    /// Groups a stored anchor may belong to: its own group, or those of its source.
+    pub(super) fn groups_of(&self, anchor: &bcode_code_review_models::DraftAnchor) -> Vec<usize> {
+        crate::placement::groups_of(anchor, &self.resolved, &self.series)
+    }
+
     pub(super) fn matches_selector(&self, resolved: &ResolvedSource, selector: &str) -> bool {
         resolved.source_id == selector || self.group_key(resolved).selector() == selector
     }

@@ -50,12 +50,7 @@ impl ReviewDocument {
     /// [`CommitSeriesState::legacy_group`]). `None` for anchors outside any series group.
     #[must_use]
     pub fn anchor_group(&self, anchor: &DraftAnchor) -> Option<ReviewGroupKey> {
-        if let Some(group) = &anchor.group {
-            return Some(group.clone());
-        }
-        self.series
-            .get(anchor.source_id.as_deref()?)?
-            .legacy_group(anchor)
+        crate::placement::series_group(anchor, &self.series)
     }
 
     /// Persist a file or line anchor with its exact series group. Standalone and review-level

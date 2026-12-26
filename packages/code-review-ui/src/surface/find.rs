@@ -60,6 +60,8 @@ pub enum ThreadsFilter {
     WaitingOnYou,
     /// Threads not viewed (or with comments new since).
     Unviewed,
+    /// Threads and AI answers whose commented lines changed or have no clear place any more.
+    Outdated,
 }
 
 impl ThreadsFilter {
@@ -74,7 +76,8 @@ impl ThreadsFilter {
             Self::Resolved => Self::PullRequest,
             Self::PullRequest => Self::WaitingOnYou,
             Self::WaitingOnYou => Self::Unviewed,
-            Self::Unviewed => Self::All,
+            Self::Unviewed => Self::Outdated,
+            Self::Outdated => Self::All,
         }
     }
 
@@ -82,7 +85,8 @@ impl ThreadsFilter {
     #[must_use]
     pub const fn previous(self) -> Self {
         match self {
-            Self::All => Self::Unviewed,
+            Self::All => Self::Outdated,
+            Self::Outdated => Self::Unviewed,
             Self::Unviewed => Self::WaitingOnYou,
             Self::WaitingOnYou => Self::PullRequest,
             Self::PullRequest => Self::Resolved,
@@ -105,16 +109,17 @@ impl ThreadsFilter {
             Self::PullRequest => "on the pull request",
             Self::WaitingOnYou => "waiting on you",
             Self::Unviewed => "unviewed",
+            Self::Outdated => "outdated",
         }
     }
 
-    /// Whether a thread (by its first comment) is listed. [`Self::Unviewed`] lists every
-    /// thread here; the panel checks viewed state itself.
+    /// Whether a thread (by its first comment) is listed. [`Self::Unviewed`] and
+    /// [`Self::Outdated`] list every thread here; the panel checks viewed state and place itself.
     #[must_use]
     pub fn matches_thread(self, first: &DraftComment) -> bool {
         let open = first.resolved_at_ms.is_none();
         match self {
-            Self::All | Self::Unviewed => true,
+            Self::All | Self::Unviewed | Self::Outdated => true,
             Self::Open => open,
             Self::Attention => {
                 open && (matches!(
@@ -135,7 +140,7 @@ impl ThreadsFilter {
     #[must_use]
     pub const fn matches_remote(self, remote: &crate::notes::RemoteThreadInfo) -> bool {
         match self {
-            Self::All | Self::PullRequest | Self::Unviewed => true,
+            Self::All | Self::PullRequest | Self::Unviewed | Self::Outdated => true,
             Self::Open => !remote.resolved,
             Self::Attention => !remote.resolved && (remote.waiting || remote.new),
             Self::General => matches!(
@@ -151,7 +156,7 @@ impl ThreadsFilter {
     #[must_use]
     pub fn matches_exchange(self, exchange: &ReviewAiExchange, anchor: &DraftAnchor) -> bool {
         match self {
-            Self::All | Self::Open => true,
+            Self::All | Self::Open | Self::Outdated => true,
             Self::Attention => exchange.status == ReviewAiExchangeStatus::Failed,
             Self::General => anchor.kind == ReviewAnchorKind::Review,
             Self::Resolved | Self::PullRequest | Self::WaitingOnYou | Self::Unviewed => false,
