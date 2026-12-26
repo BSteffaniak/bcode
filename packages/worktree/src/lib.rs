@@ -143,8 +143,10 @@ pub fn validate_registered_worktree(
 ///
 /// Unless `request.no_setup` is set, the configured setup runs after creation, including shell
 /// commands from the repository's setup config files (files that fail to load are skipped), and
-/// when `direnv_allow` is on the nearest `.envrc` in the new worktree or a directory above it is
-/// trusted.
+/// when `direnv_allow` is on the new worktree's `.envrc` is trusted if it is a file inside the
+/// worktree or a symbolic link to the main worktree's `.envrc`, as setup can create it. A link to
+/// anywhere else is not trusted and gives a warning in the response. An `.envrc` in a directory
+/// above is ignored.
 ///
 /// # Errors
 ///
@@ -212,8 +214,13 @@ pub fn create_worktree(
     } else {
         false
     };
+    let mut warnings = Vec::new();
     if config.worktree.setup.direnv_allow && !request.no_setup {
-        allow_direnv_for_worktree(&path)?;
+        match direnv_file_in(&path, &repo_root) {
+            DirenvFile::Missing => {}
+            DirenvFile::Trusted(envrc) => allow_direnv(&path, &envrc)?,
+            DirenvFile::Elsewhere => warnings.push(DIRENV_NOT_ALLOWED.to_owned()),
+        }
     }
     Ok(WorktreeCreateResponse {
         repo_root,
@@ -223,6 +230,7 @@ pub fn create_worktree(
         setup_applied,
         provenance: Some(provenance),
         session: None,
+        warnings,
     })
 }
 
@@ -544,32 +552,66 @@ fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn direnv_file_for(cwd: &Path) -> Option<PathBuf> {
-    let mut current = cwd.to_path_buf();
-    loop {
-        let envrc = current.join(".envrc");
-        if envrc.exists() {
-            return Some(envrc);
-        }
-        if !current.pop() {
-            return None;
-        }
+const DIRENV_NOT_ALLOWED: &str = "direnv_allow is enabled, but the .envrc of the new worktree was \
+    not allowed: it is neither a file inside the worktree nor a link to the .envrc of the main \
+    worktree. Check it, then run `direnv allow` in the worktree.";
+
+/// What the `.envrc` of a new worktree is.
+#[derive(Debug, PartialEq, Eq)]
+enum DirenvFile {
+    /// There is none.
+    Missing,
+    /// A file that belongs to the repository, at this path in the worktree.
+    Trusted(PathBuf),
+    /// A link to somewhere else, or no readable file.
+    Elsewhere,
+}
+
+/// Classify the `.envrc` of `worktree`. Directories above are not searched.
+///
+/// A link is trusted when it stays inside the worktree or names the `.envrc` of `main_worktree`,
+/// which is how setup shares an ignored one. Any other link could lead to a file that has nothing
+/// to do with the repository.
+fn direnv_file_in(worktree: &Path, main_worktree: &Path) -> DirenvFile {
+    let envrc = worktree.join(".envrc");
+    if envrc.symlink_metadata().is_err() {
+        return DirenvFile::Missing;
+    }
+    let is_inside = || {
+        envrc
+            .canonicalize()
+            .ok()
+            .zip(worktree.canonicalize().ok())
+            .is_some_and(|(target, worktree)| target.starts_with(worktree))
+    };
+    let links_to_main = || {
+        envrc.read_link().is_ok_and(|link| {
+            let link = worktree.join(link);
+            link.file_name() == envrc.file_name()
+                && link
+                    .parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .zip(main_worktree.canonicalize().ok())
+                    .is_some_and(|(parent, main)| parent == main)
+        })
+    };
+    if envrc.is_file() && (is_inside() || links_to_main()) {
+        DirenvFile::Trusted(envrc)
+    } else {
+        DirenvFile::Elsewhere
     }
 }
 
-fn allow_direnv_for_worktree(path: &Path) -> Result<(), WorktreeError> {
-    let Some(envrc) = direnv_file_for(path) else {
-        return Ok(());
-    };
+fn allow_direnv(worktree: &Path, envrc: &Path) -> Result<(), WorktreeError> {
     let output = Command::new("direnv")
         .arg("allow")
-        .arg(&envrc)
-        .current_dir(path)
+        .arg(envrc)
+        .current_dir(worktree)
         .output()
         .map_err(|error| {
             WorktreeError::Setup(format!(
                 "direnv_allow is enabled, but `direnv allow {}` could not run: {error}",
-                display_from_current_dir(&envrc)
+                display_from_current_dir(envrc)
             ))
         })?;
     if output.status.success() {
@@ -577,7 +619,7 @@ fn allow_direnv_for_worktree(path: &Path) -> Result<(), WorktreeError> {
     }
     Err(WorktreeError::Setup(format!(
         "direnv_allow is enabled, but `direnv allow {}` failed with status {}: {}",
-        display_from_current_dir(&envrc),
+        display_from_current_dir(envrc),
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     )))
@@ -699,7 +741,7 @@ fn slugify(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_worktree, direnv_file_for, list_worktrees, remove_worktree, slugify,
+        DirenvFile, create_worktree, direnv_file_in, list_worktrees, remove_worktree, slugify,
         validate_registered_worktree,
     };
     use bcode_worktree_models::WorktreeCreateRequest;
@@ -1278,22 +1320,65 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn direnv_file_for_finds_parent_envrc() {
-        let temp = TempDir::new().expect("tempdir");
-        let nested = temp.path().join("a/b");
-        std::fs::create_dir_all(&nested).expect("nested dir");
-        let envrc = temp.path().join(".envrc");
-        std::fs::write(&envrc, "use flake\n").expect("envrc");
+    fn an_envrc_that_setup_links_to_the_main_worktree_is_trusted() {
+        let repo = TempRepo::init();
+        std::fs::write(repo.root.join(".envrc"), "use flake\n").expect("ignored envrc");
+        std::fs::write(
+            repo.root.join("worktree.config.toml"),
+            "symlinks = [\".envrc\"]\n",
+        )
+        .expect("setup config");
+        let mut request = create_request("Setup Link");
+        request.no_setup = false;
 
-        assert_eq!(direnv_file_for(&nested), Some(envrc));
+        let response = create_worktree(&bcode_config::BcodeConfig::default(), &request, &repo.root)
+            .expect("worktree with setup");
+
+        let envrc = response.path.join(".envrc");
+        assert!(envrc.is_symlink());
+        assert_eq!(
+            direnv_file_in(&response.path, &response.repo_root),
+            DirenvFile::Trusted(envrc)
+        );
     }
 
     #[test]
-    fn direnv_file_for_returns_none_without_envrc() {
+    fn direnv_trusts_only_the_envrc_of_the_repository() {
         let temp = TempDir::new().expect("tempdir");
+        let worktree = temp.path().join("root/worktree");
+        std::fs::create_dir_all(&worktree).expect("worktree dir");
+        let above = temp.path().join(".envrc");
+        std::fs::write(&above, "use flake\n").expect("envrc above");
+        let main = temp.path().join("main");
+        std::fs::create_dir_all(&main).expect("main worktree dir");
+        assert_eq!(direnv_file_in(&worktree, &main), DirenvFile::Missing);
 
-        assert_eq!(direnv_file_for(temp.path()), None);
+        let own = worktree.join(".envrc");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = |target: &Path| {
+                symlink(target, &own).expect("link");
+                let found = direnv_file_in(&worktree, &main);
+                std::fs::remove_file(&own).expect("remove link");
+                found
+            };
+            let shared = main.join(".envrc");
+            assert_eq!(link(&above), DirenvFile::Elsewhere);
+            assert_eq!(link(&shared), DirenvFile::Elsewhere, "it does not exist");
+            // The main worktree's own file may in turn be a link that the user made.
+            symlink(&above, &shared).expect("shared link");
+            assert_eq!(link(&shared), DirenvFile::Trusted(own.clone()));
+            assert_eq!(
+                link(Path::new("../../main/.envrc")),
+                DirenvFile::Trusted(own.clone())
+            );
+            assert_eq!(link(&above), DirenvFile::Elsewhere);
+        }
+        std::fs::write(&own, "use flake\n").expect("own envrc");
+        assert_eq!(direnv_file_in(&worktree, &main), DirenvFile::Trusted(own));
     }
 
     #[test]
