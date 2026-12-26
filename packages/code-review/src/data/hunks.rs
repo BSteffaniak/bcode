@@ -11,7 +11,6 @@ use bcode_git::models::{DiffFile, DiffHunk, DiffLineKind};
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
 
-/// Load and parse the diff of one file.
 /// Hunk answers kept in memory; past it, the least recently used go.
 const MAX_CACHED_HUNKS: usize = 512;
 
@@ -122,6 +121,7 @@ pub fn cached_file_hunks(
     Ok(stamped(&answer))
 }
 
+/// Load and parse the diff of one file.
 pub fn file_hunks(
     root: &Path,
     request: &ReviewFileHunksRequest,

@@ -66,7 +66,8 @@ pub struct CodeSearch {
     /// The source whose revision is read (id, label, or `#102`); by default the newest head
     /// (the last source) for the new side and the first source's base for the old side.
     pub source: Option<String>,
-    /// Matches returned at most.
+    /// Matches returned at most: [`DEFAULT_SEARCH_HITS`] when `None`, never more than
+    /// [`MAX_SEARCH_HITS`].
     pub max: Option<usize>,
     /// Whether case is ignored.
     pub ignore_case: bool,
@@ -359,7 +360,7 @@ impl ReviewTools<'_> {
     }
 
     /// The hunks of one file that overlap `lines` on `side` (every hunk without `lines`), as
-    /// numbered lines.
+    /// numbered lines. `context` is 3 lines when `None`, at most 20.
     ///
     /// # Errors
     ///

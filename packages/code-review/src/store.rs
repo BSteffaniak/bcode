@@ -119,6 +119,9 @@ pub enum CodeReviewStateLocation {
 }
 
 /// Where code review state is stored.
+///
+/// The environment variable `BCODE_CODE_REVIEW_STATE_DIR`, when set, overrides both fields;
+/// otherwise `state_dir` takes precedence over `state_location`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeReviewConfig {
     /// State location preference. Defaults to the user's Bcode state directory.
@@ -448,7 +451,8 @@ store_operations! {
     /// Preview publishing a review with a built-in publisher.
     publish_preview(PublishReviewRequest) -> PublishReviewPreviewResponse
         => publish_preview_for_request;
-    /// Publish a review with a built-in publisher and record it for its workspace.
+    /// Publish a review with a built-in publisher and record it for its workspace. It writes
+    /// where [`submit_bundle`] does.
     publish_submit(PublishReviewRequest) -> PublishReviewResponse => publish_submit_for_request;
 }
 
@@ -464,6 +468,8 @@ pub fn create_review(request: &CreateReviewRequest) -> Result<ReviewSummary, Sto
 
 /// Read a bounded range of one repository file.
 ///
+/// The path check is lexical only: a symbolic link is followed, even out of the repository.
+///
 /// # Errors
 ///
 /// * [`StoreError::InvalidRequest`] for an invalid repository path, an unconfined path, or
@@ -471,7 +477,7 @@ pub fn create_review(request: &CreateReviewRequest) -> Result<ReviewSummary, Sto
 /// * [`StoreError::Git`] when the path is not inside a git worktree.
 /// * [`StoreError::Io`] when the file cannot be read.
 ///
-/// A binary file, or one above the size bound, is not an error: the response has no content and
+/// A binary file, or one above 1,000,000 bytes, is not an error: the response has no content and
 /// says why it is unavailable.
 pub fn repository_file(
     request: &RepositoryFileRequest,
@@ -506,11 +512,14 @@ pub fn preview_bundle(
 /// Submit a client-built bundle with a built-in publisher. No publish record is saved; the
 /// caller records each published bundle with [`ReviewStore::save_publish_record`].
 ///
+/// Only `markdown_file` with a `document` option confines its `output_path` to the repository.
+/// Other file exports use it as given, anywhere, a relative one against the working directory.
+///
 /// # Errors
 ///
 /// * [`StoreError::UnsupportedPublisher`] for an unknown publisher id.
-/// * [`StoreError::InvalidRequest`] when the export's output path leaves the repository, is a
-///   symbolic link, or is not a file.
+/// * [`StoreError::InvalidRequest`] when a `document` export's output path leaves the
+///   repository, is a symbolic link, or is not a file.
 /// * [`StoreError::Io`] or [`StoreError::Json`] when the export cannot be written.
 pub fn submit_bundle(
     request: &bcode_code_review_models::PublishBundleRequest,

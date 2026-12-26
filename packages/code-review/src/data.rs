@@ -106,7 +106,7 @@ impl DataError {
 /// Every method takes `&self` and may be called from many threads at once: each cache has its own
 /// short lock, held only to read or store an entry, never while git runs, so unrelated work (a
 /// background index and the hunks on screen) proceeds in parallel. The number of git processes
-/// running at once is bounded machine-wide (see `git`).
+/// running at once is bounded process-wide (see `git`).
 #[derive(Default)]
 pub struct ReviewData {
     roots: Mutex<BTreeMap<PathBuf, PathBuf>>,
@@ -171,8 +171,8 @@ impl ReviewData {
     ///
     /// # Errors
     ///
-    /// * [`DataError::InvalidRequest`] for an invalid repository path, invalid object ids, an
-    ///   empty stack, or more than the maximum number of layers.
+    /// * [`DataError::InvalidRequest`] for an invalid repository path, invalid object ids, or
+    ///   an empty stack.
     /// * [`DataError::PathRejected`] for unconfined paths.
     /// * [`DataError::TooLarge`] when the file exceeds the attribution line bound.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
@@ -318,6 +318,8 @@ impl ReviewData {
     /// # Errors
     ///
     /// * [`DataError::InvalidRequest`] when the repository path is invalid.
+    /// * [`DataError::Git`] / [`DataError::Io`] when git cannot run or the path is not in a
+    ///   repository.
     pub fn prepare_listings(
         &self,
         repo_path: &Path,
@@ -330,12 +332,14 @@ impl ReviewData {
     }
 
     /// Return the first page of many resolved sources' file indexes, listed in parallel (git
-    /// processes stay within the machine-wide bound). A source that fails reports its error in
+    /// processes stay within the process-wide bound). A source that fails reports its error in
     /// its outcome; the others are unaffected.
     ///
     /// # Errors
     ///
     /// * [`DataError::InvalidRequest`] when the repository path is invalid.
+    /// * [`DataError::Git`] / [`DataError::Io`] when git cannot run or the path is not in a
+    ///   repository.
     pub fn index_get_many(
         &self,
         request: &ReviewIndexManyRequest,
@@ -408,7 +412,7 @@ impl ReviewData {
     ///
     /// # Errors
     ///
-    /// * [`DataError::InvalidRequest`] when the repository path is invalid.
+    /// * [`DataError::InvalidRequest`] for an invalid repository path or object id.
     /// * [`DataError::NotFound`] when the object or path does not exist.
     /// * [`DataError::PathRejected`] for unconfined paths.
     /// * [`DataError::TooLarge`] for blobs above the size bound.

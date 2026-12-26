@@ -75,7 +75,8 @@ pub fn observed_versions(
 }
 
 /// The history of `stack`'s layers from `versions` (any order, any sources): each layer's versions
-/// oldest first with how each changed, and the pushes across layers.
+/// oldest first with how each changed, and the pushes across layers. A version with no change
+/// of its own (its head is its fork point) is left out.
 ///
 /// # Errors
 ///

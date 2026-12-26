@@ -1,7 +1,7 @@
 //! Blob line ranges (`blob-lines-get`).
 //!
 //! Object reads go through one long-lived `git cat-file --batch` process per repository root,
-//! held in a bounded registry: idle processes are stopped (checked on every data layer call),
+//! held in a bounded registry: idle processes are stopped (checked on every object read),
 //! the least recently used one is evicted when the registry is full, a process that fails
 //! mid-request is restarted once, and a process that reports an object above the size bound is
 //! stopped rather than drained.
@@ -141,8 +141,9 @@ impl Default for CatFileRegistry {
 }
 
 impl CatFileRegistry {
-    /// Create a registry holding at most `max_processes` processes, each stopped after
-    /// `idle_timeout` without use.
+    /// Create a registry holding at most `max_processes` processes. One unused for
+    /// `idle_timeout` is stopped at the next object read or [`Self::evict_idle`]; there is no
+    /// timer.
     #[must_use]
     pub fn new(max_processes: usize, idle_timeout: Duration) -> Self {
         Self {
@@ -325,6 +326,7 @@ impl BlobService {
     ///
     /// # Errors
     ///
+    /// * [`DataError::InvalidRequest`] for a malformed object id.
     /// * [`DataError::NotFound`] when the object or path does not exist or is not a blob.
     /// * [`DataError::PathRejected`] for unconfined paths.
     /// * [`DataError::TooLarge`] for blobs above the size bound.

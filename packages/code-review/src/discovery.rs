@@ -329,7 +329,8 @@ fn refs_digest(repo_path: &Path, namespaces: &[String]) -> Option<String> {
 /// Resolve the stack containing pull request `number` through `route` with discovery.
 ///
 /// When `repository` is given, a stack `registry` remembers with `number` as a layer is returned,
-/// confirmed with the provider first when it is not fresh (see [`remembered_stack`]). Otherwise
+/// confirmed with the provider first when it is not fresh (see [`remembered_stack`]); it is
+/// returned whole, whatever the maximum number of layers asked for. Otherwise
 /// the contributors are asked about its head branch (`head_branch`, else the one the provider
 /// last reported, else looked up by number when any contributor is registered); their
 /// hints go with the resolution and their warnings onto the stack, which is remembered. Without

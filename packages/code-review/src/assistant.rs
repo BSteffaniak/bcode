@@ -394,7 +394,7 @@ pub struct Location {
     /// First line; the whole file when absent.
     #[serde(default)]
     pub line: Option<u32>,
-    /// Last line of a range.
+    /// Last line of a range; ignored without `line`.
     #[serde(default)]
     pub end_line: Option<u32>,
     /// Side the lines are on.
@@ -542,8 +542,8 @@ impl<'a> ReviewTools<'a> {
     /// * [`AssistantError::NotBound`] when a session has no binding, or its binding is
     ///   detached (its app shows no review; see [`DETACHED_MESSAGE`]).
     /// * [`AssistantError::NotFound`] when a named review does not exist.
-    /// * [`AssistantError::Invalid`] when a review's sources need a review-source provider and
-    ///   it was not opened through a binding.
+    /// * [`AssistantError::Invalid`] when the review's sources do not resolve, such as pull
+    ///   requests that cannot be resolved from what is known locally.
     /// * [`AssistantError::Store`] / [`AssistantError::Data`] when state or the repository
     ///   cannot be read.
     pub fn open(
@@ -1119,8 +1119,9 @@ impl<'a> ReviewTools<'a> {
         })
     }
 
-    /// The group `source` names (or the files `paths` names, in every active group, without
-    /// one) in brief: at most `max_files` files, each with at most `max_hunks` hunk headings.
+    /// The group `source` names (every active group without one) in brief, only the files at or
+    /// under `paths` when not empty: at most `max_files` files, each with at most `max_hunks`
+    /// hunk headings.
     ///
     /// # Errors
     ///
@@ -1378,6 +1379,9 @@ impl<'a> ReviewTools<'a> {
 
     /// The diff of one file as numbered lines: `old new marker content`, with hunk headers.
     ///
+    /// `context` is 3 lines when `None`, at most 20. `max_lines` is [`DEFAULT_DIFF_LINES`]
+    /// when `None`, at most [`MAX_DIFF_LINES`].
+    ///
     /// # Errors
     ///
     /// * [`AssistantError::NotFound`] when the file is not in the review.
@@ -1439,6 +1443,8 @@ impl<'a> ReviewTools<'a> {
     }
 
     /// Lines of one file at the review's base (`Side::Old`) or head (`Side::New`), numbered.
+    ///
+    /// `count` is [`DEFAULT_CONTENT_LINES`] when `None`, at most [`MAX_CONTENT_LINES`].
     ///
     /// # Errors
     ///
@@ -1703,6 +1709,9 @@ impl<'a> ReviewTools<'a> {
     /// The stored anchor of a comment at `location`: the whole review, a file, or lines, with
     /// the kind of the last line and the source's head and blob, as the review app records them.
     ///
+    /// Only the first 10,001 lines of a longer range are recorded. A file shown without a diff
+    /// takes no line location.
+    ///
     /// # Errors
     ///
     /// * [`AssistantError::NotFound`] when the file or a line is not in the review.
@@ -1922,8 +1931,9 @@ impl<'a> ReviewTools<'a> {
     ///
     /// # Errors
     ///
-    /// * [`AssistantError::NotFound`] for an unknown thread; [`AssistantError::Invalid`] for an
-    ///   empty or oversized body; [`AssistantError::Store`] when it cannot be saved.
+    /// * [`AssistantError::NotFound`] for an unknown thread; [`AssistantError::Invalid`] for a
+    ///   pull request thread or an empty or oversized body; [`AssistantError::Store`] when it
+    ///   cannot be saved.
     pub fn reply(
         &mut self,
         review: &OpenReview,
@@ -1946,8 +1956,8 @@ impl<'a> ReviewTools<'a> {
     ///
     /// # Errors
     ///
-    /// * [`AssistantError::NotFound`] for an unknown thread; [`AssistantError::Store`] when it
-    ///   cannot be saved.
+    /// * [`AssistantError::NotFound`] for an unknown thread; [`AssistantError::Invalid`] for a
+    ///   pull request thread; [`AssistantError::Store`] when it cannot be saved.
     pub fn resolve(
         &mut self,
         review: &OpenReview,
@@ -2132,8 +2142,8 @@ impl<'a> ReviewTools<'a> {
     ///
     /// # Errors
     ///
-    /// * See [`Self::anchor`]; [`AssistantError::Invalid`] for an empty or oversized suggestion;
-    ///   [`AssistantError::Store`] when it cannot be saved.
+    /// * See [`Self::anchor`]; [`AssistantError::Invalid`] for an empty or oversized suggestion
+    ///   or a `replacement` without lines; [`AssistantError::Store`] when it cannot be saved.
     pub fn suggest(
         &mut self,
         review: &OpenReview,

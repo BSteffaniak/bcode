@@ -134,7 +134,8 @@ fn confined(entry: &str) -> Option<String> {
 
 /// Read the context: `paths` (from [`context_paths`], as the call declared them).
 ///
-/// Files are read from the working tree or, with `context_at = "head"`, at `head`; at most
+/// Files are read from the working tree or, with `context_at = "head"`, at `head` (still the
+/// working tree when `head` is `None` or live); at most
 /// `max_context_bytes` of content in all, files past the bound listed with their sizes only.
 #[must_use]
 pub fn read_context(

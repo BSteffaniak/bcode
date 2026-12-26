@@ -887,6 +887,8 @@ fn recite(
 
 /// Apply one area result's sections to an area document.
 ///
+/// Unlike [`apply`], a refusal can leave `doc` partly changed.
+///
 /// # Errors
 ///
 /// * The refusal's code and message.

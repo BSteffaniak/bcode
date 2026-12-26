@@ -591,6 +591,10 @@ impl Shadow {
 
 /// Assert the document's derived state agrees with a from-scratch derivation (see
 /// [`ReviewDocument::assert_consistent`]).
+///
+/// # Panics
+///
+/// Panics when they disagree.
 pub fn assert_consistent(doc: &ReviewDocument, context: &str) {
     doc.assert_consistent(context);
 }

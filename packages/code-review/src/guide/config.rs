@@ -246,7 +246,9 @@ const KEYS: &[&str] = &[
 
 impl GuideConfig {
     /// The `guide` table `value` (a JSON value, as the plugin configuration arrives), with a
-    /// message for each entry that could not be used (its default is used instead).
+    /// message for each entry that could not be used (its default is used instead). A template's
+    /// sections past [`MAX_TEMPLATE_SECTIONS`] and text past [`MAX_NOTES_BYTES`] are cut
+    /// without one.
     #[must_use]
     pub fn from_value(value: Option<&serde_json::Value>) -> (Self, Vec<String>) {
         let mut config = Self::default();

@@ -97,7 +97,8 @@ pub fn preferences_path(store: &ReviewStore, repo: &Path) -> PathBuf {
         .join(PREFERENCES_FILE_NAME)
 }
 
-/// The preferences saved in `path` (none when it is missing or unreadable).
+/// The preferences saved in `path` (none when it is missing or unreadable; the next change
+/// then replaces an unparsable file).
 #[must_use]
 pub fn load(path: &Path) -> SavedPreferences {
     std::fs::read_to_string(path)
@@ -137,11 +138,14 @@ fn normalized(text: &str) -> String {
     super::config::cut(&text, MAX_PREFERENCE_BYTES)
 }
 
-/// Save `text` for `scope` (of `repo`). Returns whether it was new.
+/// Save `text` for `scope` (of `repo`). Returns whether it was new, ignoring ASCII case.
+///
+/// The text is put on one line and cut to [`MAX_PREFERENCE_BYTES`].
 ///
 /// # Errors
 ///
-/// * [`PreferenceError::Invalid`] for an empty text or a full scope.
+/// * [`PreferenceError::Invalid`] for an empty text, a full scope, or a file that another
+///   change keeps busy.
 /// * [`PreferenceError::Io`] when the file cannot be written.
 pub fn add(
     path: &Path,
@@ -175,7 +179,8 @@ pub fn add(
 ///
 /// # Errors
 ///
-/// * [`PreferenceError::Invalid`] when `which` names none.
+/// * [`PreferenceError::Invalid`] when `which` names none, or another change keeps the file
+///   busy.
 /// * [`PreferenceError::Io`] when the file cannot be written.
 pub fn remove(
     path: &Path,

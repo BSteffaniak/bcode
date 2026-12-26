@@ -24,7 +24,7 @@ use bcode_code_review_models::{
 };
 use std::collections::BTreeMap;
 
-/// Most hunk-context lines a bundle thread carries.
+/// Most hunk lines a bundle thread carries as context, after the `@@` header.
 pub const MAX_HUNK_CONTEXT_LINES: usize = 60;
 
 /// One workspace source as the publish plan sees it.
@@ -186,7 +186,7 @@ fn source_of<'s, 'a>(
 ///
 /// `attributions` holds the whole-stack attribution of the files [`attribution_needs`] named,
 /// keyed by `(source id, path)`; a missing one makes that file's comments fall back to the top
-/// pull request's summary.
+/// pull request's summary. A thread without comments is left out.
 #[must_use]
 pub fn plan(
     threads: Vec<PublishThread>,
