@@ -447,7 +447,7 @@ impl App {
                         .create_request(String::new(), None, None, self.depth);
                     let output = value.output;
                     self.resume_id = Some(id.clone());
-                    return self.admit(Request::Resume(Box::new(crate::cli::Resume {
+                    return self.admit(Request::ResumeAndExport(Box::new(crate::cli::Resume {
                         id,
                         retry_uncertain: action == "retry-uncertain",
                         model: crate::cli::ResumeModelOptions::default(),

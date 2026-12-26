@@ -196,6 +196,8 @@ pub enum Request {
         tools: crate::cli::Tools,
     },
     #[cfg(feature = "tui")]
+    ResumeAndExport(Box<crate::cli::Resume>),
+    #[cfg(feature = "tui")]
     CreateAndExport(Box<Create>),
     #[cfg(feature = "tui")]
     RefineAndExport(Box<Refine>),
@@ -310,9 +312,10 @@ const fn reportable(request: &Request) -> bool {
         | Request::Export { .. }
         | Request::CheckSource { .. } => true,
         #[cfg(feature = "tui")]
-        Request::CreateAndExport(_) | Request::RefineAndExport(_) | Request::ExportCopy { .. } => {
-            true
-        }
+        Request::ResumeAndExport(_)
+        | Request::CreateAndExport(_)
+        | Request::RefineAndExport(_)
+        | Request::ExportCopy { .. } => true,
         #[cfg(feature = "tui")]
         _ => false,
     }
@@ -489,6 +492,9 @@ async fn execute_inner(
     check_cancel(cancel)?;
     #[cfg(feature = "tui")]
     let interactive = matches!(&request, Request::CreateAndExport(_));
+    // The saved request names the document, so its file name is only known afterwards.
+    #[cfg(feature = "tui")]
+    let resumed = matches!(&request, Request::ResumeAndExport(_));
     let (request, automatic_export) = match request {
         #[cfg(feature = "tui")]
         Request::CreateAndExport(mut value) => {
@@ -501,6 +507,11 @@ async fn execute_inner(
             value.output = available_output(&options.store, Some(&value.id), &value.output);
             let output = value.output.clone();
             (Request::Refine(value), Some(output))
+        }
+        #[cfg(feature = "tui")]
+        Request::ResumeAndExport(value) => {
+            let output = value.output.clone();
+            (Request::Resume(value), Some(output))
         }
         Request::Resume(value) => {
             let output = value.output.clone();
@@ -557,6 +568,12 @@ async fn execute_inner(
             phase: bcode_recap::diagnostics::Phase::Export,
         });
         progress(Stage::Export);
+        #[cfg(feature = "tui")]
+        let output = if resumed {
+            resumed_output(options, &document, &output)
+        } else {
+            output
+        };
         let export = export_document(&store, &document, &output).map_err(|_| {
             "Recap saved, but HTML export failed. Choose another destination and export again."
                 .into()
@@ -585,9 +602,10 @@ async fn execute_job(
             Ok(Outcome::Checked)
         }
         #[cfg(feature = "tui")]
-        Request::CreateAndExport(_) | Request::RefineAndExport(_) | Request::ExportCopy { .. } => {
-            unreachable!("export jobs normalized")
-        }
+        Request::ResumeAndExport(_)
+        | Request::CreateAndExport(_)
+        | Request::RefineAndExport(_)
+        | Request::ExportCopy { .. } => unreachable!("export jobs normalized"),
         Request::Resume(value) => resume_job(*value, store, cancel, progress).await,
         Request::Create(value) => create_job(*value, store, cancel, progress).await,
         Request::Refine(value) => {
@@ -755,6 +773,16 @@ async fn create_job(
         .map_err(|error| model_job_error(error, &executor));
     drop(executor);
     result
+}
+
+/// Where a resumed generation goes: like other interactive exports, into the store.
+#[cfg(feature = "tui")]
+fn resumed_output(
+    options: &TuiOptions,
+    document: &RecapDocument,
+    requested: &OutputOptions,
+) -> OutputOptions {
+    available_output(&options.store, Some(&document.id), requested)
 }
 
 #[cfg(feature = "tui")]
@@ -1766,6 +1794,9 @@ mod tests {
             );
             assert!(result.path.is_file());
         }
+        // A refinement's generation ID differs from the document ID that names the file.
+        let resumed = resumed_output(&options, &document, &OutputOptions::default());
+        assert_eq!(resumed.output, Some(options.store.join("exported-3.html")));
         let error = execute(
             &options,
             Request::ExportCopy {
