@@ -148,8 +148,9 @@ fn partial_write_is_not_replayed_or_leaked_in_the_error() {
 struct Keys {
     events: Vec<(u32, bool)>,
     cancel_on_press: Option<Cancellation>,
-    fail_press: bool,
-    fail_release: bool,
+    /// Keys whose press or release fails.
+    fail_press: &'static [u32],
+    fail_release: &'static [u32],
 }
 impl KeyEvents for Keys {
     fn press(&mut self, key: u32) -> Result<()> {
@@ -157,7 +158,7 @@ impl KeyEvents for Keys {
         if let Some(cancel) = &self.cancel_on_press {
             cancel.cancel();
         }
-        if self.fail_press {
+        if self.fail_press.contains(&key) {
             Err(Error::Backend("press failed".into()))
         } else {
             Ok(())
@@ -165,7 +166,7 @@ impl KeyEvents for Keys {
     }
     fn release(&mut self, key: u32) -> Result<()> {
         self.events.push((key, false));
-        if self.fail_release {
+        if self.fail_release.contains(&key) {
             Err(Error::Backend("release failed".into()))
         } else {
             Ok(())
@@ -175,8 +176,8 @@ impl KeyEvents for Keys {
 
 #[test]
 fn cancellation_and_failed_presses_still_attempt_one_release() {
-    for fail_press in [false, true] {
-        for fail_release in [false, true] {
+    for fail_press in [&[] as &[u32], &[42]] {
+        for fail_release in [&[] as &[u32], &[42]] {
             let cancel = Cancellation::new();
             let mut keys = Keys {
                 events: Vec::new(),
@@ -196,8 +197,8 @@ fn a_chord_releases_in_reverse_what_it_tried_to_press() {
     let mut keys = Keys {
         events: Vec::new(),
         cancel_on_press: None,
-        fail_press: false,
-        fail_release: false,
+        fail_press: &[],
+        fail_release: &[],
     };
     key_chord(&mut keys, &[50, 38], &cancel).expect("typed");
     assert_eq!(
@@ -218,9 +219,21 @@ fn a_chord_releases_in_reverse_what_it_tried_to_press() {
 
     keys.events.clear();
     keys.cancel_on_press = None;
-    keys.fail_press = true;
+    keys.fail_press = &[50];
     assert!(key_chord(&mut keys, &[50, 38], &Cancellation::new()).is_err());
     assert_eq!(keys.events, [(50, true), (50, false)]);
+
+    // The second press or the first release: both keys are still released.
+    for (fail_press, fail_release) in [(&[38][..], &[][..]), (&[], &[38])] {
+        keys.events.clear();
+        keys.fail_press = fail_press;
+        keys.fail_release = fail_release;
+        assert!(key_chord(&mut keys, &[50, 38], &Cancellation::new()).is_err());
+        assert_eq!(
+            keys.events,
+            [(50, true), (38, true), (38, false), (50, false)]
+        );
+    }
 }
 
 #[test]
@@ -230,8 +243,8 @@ fn cancellation_before_press_has_no_key_events() {
     let mut keys = Keys {
         events: Vec::new(),
         cancel_on_press: None,
-        fail_press: false,
-        fail_release: false,
+        fail_press: &[],
+        fail_release: &[],
     };
     assert!(matches!(
         key_chord(&mut keys, &[42], &cancel),
@@ -246,8 +259,8 @@ fn cancellation_stops_subsequent_text_without_repeating_the_prefix() {
     let mut keys = Keys {
         events: Vec::new(),
         cancel_on_press: Some(cancel.clone()),
-        fail_press: false,
-        fail_release: false,
+        fail_press: &[],
+        fail_release: &[],
     };
     for key in [30, 31, 32] {
         if key_chord(&mut keys, &[key], &cancel).is_err() {
