@@ -100,6 +100,8 @@ pub use structured_output::{
 };
 mod tool_schema;
 pub use tool_schema::{ToolCallDecoder, ToolWireSchema, ToolWireSchemas};
+mod tool_name;
+pub use tool_name::wire_tool_name;
 
 use bcode_model::{
     ProviderError, ProviderErrorCategory, ProviderOutputEvent, ProviderRetryHint,

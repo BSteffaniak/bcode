@@ -41,6 +41,7 @@ use bcode_model::{
 use bcode_model_provider_runtime::{
     ProviderRuntime, ProviderRuntimeError, RetainedRuntime, forward_turn,
     retry_hint_from_json_value, retry_hint_from_response_parts, sanitize_provider_diagnostic,
+    wire_tool_name,
 };
 #[cfg(test)]
 use bcode_openai_responses::usage::OpenAiUsage;
@@ -7526,7 +7527,7 @@ fn assistant_chat_message(message: &ModelMessage) -> Option<ChatMessage> {
                 id: call.id.clone(),
                 r#type: "function",
                 function: ChatMessageToolCallFunction {
-                    name: openai_tool_name(&call.name),
+                    name: wire_tool_name(&call.name),
                     arguments: serde_json::to_string(&call.arguments).unwrap_or_default(),
                 },
             }),
@@ -7681,7 +7682,7 @@ fn projected_tool_name_map(
 }
 
 fn provider_tool_name(name: &str, _dialect: OpenAiCompatibleDialect) -> String {
-    openai_tool_name(name)
+    wire_tool_name(name)
 }
 
 fn original_tool_name(name: &str, name_map: &BTreeMap<String, String>) -> String {
@@ -7689,18 +7690,6 @@ fn original_tool_name(name: &str, name_map: &BTreeMap<String, String>) -> String
         .get(name)
         .cloned()
         .unwrap_or_else(|| name.to_string())
-}
-
-fn openai_tool_name(name: &str) -> String {
-    name.chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 fn openai_parameter_support(
@@ -16798,6 +16787,34 @@ mod tests {
             }
             _ => None,
         })
+    }
+
+    #[test]
+    fn replayed_calls_have_names_the_provider_accepts() {
+        let long = "x".repeat(200);
+        let mut messages = tool_round(&["empty", "long"], true);
+        for (block, name) in messages[0].content.iter_mut().zip(["", &long]) {
+            let ContentBlock::ToolCall { call } = block else {
+                panic!("expected a call");
+            };
+            call.name = name.to_string();
+        }
+        let mut request = test_request_with_tool(messages);
+        request.tools[0].name.clone_from(&long);
+        let settings = test_settings(test_api_key_auth(), OpenAiCompatibleDialect::ResponsesApi);
+        let body = build_responses_request(&settings, &request, "model").unwrap();
+        assert_eq!(body["input"][0]["name"], "unknown_tool");
+        assert_eq!(body["input"][1]["name"].as_str().unwrap().len(), 64);
+        assert_eq!(body["input"][1]["name"], body["tools"][0]["name"]);
+        let settings = test_settings(
+            test_api_key_auth(),
+            OpenAiCompatibleDialect::ChatCompletions,
+        );
+        let chat = build_chat_completion_request(&settings, &request, "model").unwrap();
+        let chat = serde_json::to_value(&chat).unwrap();
+        let calls = &chat["messages"][0]["tool_calls"];
+        assert_eq!(calls[0]["function"]["name"], "unknown_tool");
+        assert_eq!(calls[1]["function"]["name"], body["input"][1]["name"]);
     }
 
     #[test]
