@@ -333,12 +333,14 @@ impl Loop {
             .errors
             .extend(self.errors.drain(..).map(|message| (None, message)));
         self.report(&applied);
+        self.track();
         // Clients have their own worktrees; the others' totals follow.
         if self.engine.owes_scans() {
             self.engine.prepare_owed();
             self.register();
             let applied = self.engine.scan_owed();
             self.report(&applied);
+            self.track();
         }
     }
 
@@ -353,6 +355,24 @@ impl Loop {
                 client.new = false;
                 (client.sink)(update);
             }
+        }
+    }
+
+    /// Have the source follow what git tracks where it is ignored. Reading that takes a while
+    /// in a large repository, so clients are told what is known first.
+    fn track(&mut self) {
+        let Some(source) = self.source.as_mut().filter(|source| source.prunes()) else {
+            return;
+        };
+        let (tracked, errors) = self.engine.take_ignored_tracked();
+        for (root, paths) in tracked {
+            source.track(&root, &paths);
+        }
+        if !errors.is_empty() {
+            self.report(&Applied {
+                errors: errors.into_iter().map(|message| (None, message)).collect(),
+                ..Applied::default()
+            });
         }
     }
 

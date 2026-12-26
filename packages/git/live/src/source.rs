@@ -16,6 +16,7 @@
 //!   events without any error.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,6 +132,18 @@ pub trait ChangeSource: Send {
 
     /// Stop watching a location given to [`Self::watch`].
     fn unwatch(&mut self, path: &Path);
+
+    /// Watch what holds `paths` (relative to the watched worktree at `root`) even where it
+    /// is ignored: git tracks them although ignore rules match them. Replaces the paths given
+    /// before. Directories watched anew are reported as changed, since what happened in them
+    /// until then went unseen. Only for a source that [prunes](Self::prunes) now.
+    fn track(&mut self, _root: &Path, _paths: &BTreeSet<PathBuf>) {}
+
+    /// Whether ignored directories go unwatched now, except for what [`Self::track`] names.
+    /// When that starts later, a [`SourceEvent::Rescan`] of everything follows.
+    fn prunes(&self) -> bool {
+        false
+    }
 
     /// Work done so far.
     fn counters(&self) -> WatchCounters;
@@ -362,9 +375,24 @@ const fn names_departed(kind: notify::EventKind) -> bool {
     )
 }
 
+/// Whether one of `tracked` is at, beneath or above `directory` (above it only a submodule
+/// can be).
+fn leads_to(tracked: &BTreeSet<PathBuf>, directory: &Path) -> bool {
+    // Paths sort by component, so what is beneath a directory follows it directly.
+    tracked
+        .range::<Path, _>((Bound::Included(directory), Bound::Unbounded))
+        .next()
+        .is_some_and(|path| path.starts_with(directory))
+        || directory
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| tracked.contains(ancestor))
+}
+
 enum Command {
     Watch(WatchTarget, mpsc::Sender<Result<(), SourceError>>),
     Unwatch(PathBuf),
+    Track(PathBuf, BTreeSet<PathBuf>),
     Native(notify::Result<notify::Event>),
     Stop,
 }
@@ -372,6 +400,9 @@ enum Command {
 /// One watch per directory git does not ignore, maintained by a worker thread as
 /// directories appear, disappear, or stop being ignored. Directories that become ignored stay
 /// watched.
+///
+/// Ignored directories that hold something git tracks all the same are watched too (see
+/// [`ChangeSource::track`]).
 pub struct PrunedSource {
     commands: mpsc::Sender<Command>,
     counters: Arc<Counters>,
@@ -424,6 +455,7 @@ impl PrunedSource {
                     watcher,
                     sink,
                     targets: Vec::new(),
+                    tracked: BTreeMap::new(),
                     watched: BTreeSet::new(),
                     degraded: false,
                     counters: counting,
@@ -464,12 +496,24 @@ impl ChangeSource for PrunedSource {
     fn unwatch(&mut self, path: &Path) {
         let _ = self.commands.send(Command::Unwatch(path.to_owned()));
     }
+
+    fn track(&mut self, root: &Path, paths: &BTreeSet<PathBuf>) {
+        let _ = self
+            .commands
+            .send(Command::Track(root.to_owned(), paths.clone()));
+    }
+
+    fn prunes(&self) -> bool {
+        true
+    }
 }
 
 struct Pruner {
     watcher: AnyWatcher,
     sink: EventSink,
     targets: Vec<(WatchTarget, Option<IgnoreFilter>)>,
+    /// Tracked paths that ignore rules match (relative), by the target holding them.
+    tracked: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     watched: BTreeSet<PathBuf>,
     degraded: bool,
     counters: Arc<Counters>,
@@ -485,6 +529,7 @@ impl Pruner {
                     let _ = reply.send(result);
                 }
                 Command::Unwatch(path) => self.unwatch(&path),
+                Command::Track(root, paths) => self.track(&root, &paths),
                 Command::Native(result) => self.native(result),
             }
         }
@@ -513,6 +558,7 @@ impl Pruner {
 
     fn unwatch(&mut self, path: &Path) {
         self.targets.retain(|(target, _)| target.path != path);
+        self.tracked.remove(path);
         let gone: Vec<PathBuf> = self
             .watched
             .iter()
@@ -520,6 +566,67 @@ impl Pruner {
             .cloned()
             .collect();
         self.remove_watches(&gone);
+    }
+
+    /// Follow `paths` in the target at `root`, which ignore rules match, instead of those
+    /// followed there before.
+    fn track(&mut self, root: &Path, paths: &BTreeSet<PathBuf>) {
+        let Some(index) = self
+            .targets
+            .iter()
+            .position(|(target, _)| target.path == root)
+        else {
+            return;
+        };
+        let before = if paths.is_empty() {
+            self.tracked.remove(root)
+        } else {
+            self.tracked.insert(root.to_owned(), paths.clone())
+        }
+        .unwrap_or_default();
+        if before == *paths {
+            return;
+        }
+        let led_to: Vec<PathBuf> = self
+            .watched
+            .iter()
+            .filter(|watched| {
+                watched
+                    .strip_prefix(root)
+                    .is_ok_and(|relative| leads_to(&before, relative))
+            })
+            .cloned()
+            .collect();
+        let mut unwanted = Vec::new();
+        for directory in led_to {
+            if self.target_of(&directory) == Some(index) && !self.wants(index, &directory) {
+                unwanted.push(directory);
+            }
+        }
+        self.remove_watches(&unwanted);
+        let mut appeared = BTreeSet::new();
+        for path in paths {
+            // The topmost directory not watched yet brings those beneath it. The path itself
+            // is a directory when it is a submodule.
+            let mut ancestors: Vec<&Path> = path.ancestors().collect();
+            ancestors.reverse();
+            for relative in ancestors {
+                let directory = root.join(relative);
+                if self.watched.contains(&directory) {
+                    continue;
+                }
+                if directory.is_dir() && self.target_of(&directory) == Some(index) {
+                    if let Err(error) = self.add_tree(index, &directory) {
+                        self.degrade(&error);
+                    }
+                    appeared.insert(directory);
+                }
+                break;
+            }
+        }
+        if !appeared.is_empty() {
+            (self.sink)(SourceEvent::Changed(appeared.into_iter().collect()));
+        }
     }
 
     /// Stop watching `directories`, all at once (see [`Self::add_tree`]).
@@ -566,6 +673,7 @@ impl Pruner {
 
     /// Whether `directory` inside target `index` needs a watch.
     fn wants(&mut self, index: usize, directory: &Path) -> bool {
+        let tracked = self.tracked.get(&self.targets[index].0.path);
         let (target, filter) = &mut self.targets[index];
         let Ok(relative) = directory.strip_prefix(&target.path) else {
             return false;
@@ -576,7 +684,11 @@ impl Pruner {
         filter.as_mut().map_or_else(
             || wants_git_dir(relative),
             // The worktree's own git directory is watched as a git directory.
-            |filter| first.as_os_str() != ".git" && !filter.is_ignored(relative, true),
+            |filter| {
+                first.as_os_str() != ".git"
+                    && (!filter.is_ignored(relative, true)
+                        || tracked.is_some_and(|tracked| leads_to(tracked, relative)))
+            },
         )
     }
 

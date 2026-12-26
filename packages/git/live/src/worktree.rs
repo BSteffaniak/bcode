@@ -66,6 +66,8 @@ pub struct WorktreeState {
     untracked: BTreeMap<String, CachedCount>,
     /// Index fingerprints, to tell which entries an index rewrite changed.
     index: Option<BTreeMap<String, u64>>,
+    /// Which tracked paths ignore rules match may have changed since last asked.
+    tracking_changed: bool,
     /// Paths whose status was read while the index was being replaced, so it may show an
     /// index other than the fingerprints do; checked again at the next index change.
     index_unsettled: BTreeSet<String>,
@@ -120,6 +122,7 @@ impl WorktreeState {
             unstaged: BTreeMap::new(),
             untracked: BTreeMap::new(),
             index: None,
+            tracking_changed: true,
             index_unsettled: BTreeSet::new(),
             head: None,
             head_unsettled: BTreeSet::new(),
@@ -139,6 +142,7 @@ impl WorktreeState {
         // Each step's independent queries run at once. Whether another command replaced the
         // index meanwhile is checked afterwards: the status may then show either index, and
         // only knowing that keeps a later index matching the earlier reading from hiding it.
+        self.tracking_changed = true;
         let stamp = self.index_stamp();
         let (index, head) = std::thread::scope(|scope| {
             let head = scope.spawn(|| repo.rev_parse("HEAD").ok());
@@ -231,8 +235,14 @@ impl WorktreeState {
         if self.index.is_some() {
             let fresh = self.repo.index_fingerprints(Some(&list))?;
             if let Some(index) = &mut self.index {
-                index.retain(|path, _| !covers(&paths, path));
+                let known = index.len();
+                index.retain(|path, _| !covers(&paths, path) || fresh.contains_key(path));
+                let removed = known != index.len();
+                let kept = index.len();
                 index.extend(fresh);
+                if removed || kept != index.len() {
+                    self.tracking_changed = true;
+                }
             }
         }
         let status = self.repo.status_scoped(StatusScope::Paths(&list))?;
@@ -285,6 +295,9 @@ impl WorktreeState {
             return Ok(None);
         };
         let current = self.index.as_ref().unwrap_or(&previous);
+        if !previous.keys().eq(current.keys()) {
+            self.tracking_changed = true;
+        }
         let mut changed: BTreeSet<String> = previous
             .iter()
             .filter(|(path, fingerprint)| current.get(*path) != Some(fingerprint))
@@ -298,6 +311,46 @@ impl WorktreeState {
         );
         changed.extend(unsettled);
         Ok(Some(changed))
+    }
+
+    /// Whether git follows something at, beneath or above `path` (relative; above it only a
+    /// submodule can be), as far as is known: while what the index holds is unknown,
+    /// everything counts as tracked.
+    pub fn tracks(&self, path: &str) -> bool {
+        let Some(index) = &self.index else {
+            return true;
+        };
+        if index.contains_key(path) {
+            return true;
+        }
+        let beneath = format!("{path}/");
+        index
+            .range(beneath.clone()..)
+            .next()
+            .is_some_and(|(first, _)| first.starts_with(&beneath))
+            || path
+                .match_indices('/')
+                .any(|(end, _)| index.contains_key(&path[..end]))
+    }
+
+    /// Ignore rules changed: load them again when next needed.
+    pub fn ignore_rules_changed(&mut self) {
+        self.filter.reset();
+        self.tracking_changed = true;
+    }
+
+    /// Tracked paths that ignore rules match, when they may have changed since last asked;
+    /// `None` otherwise.
+    ///
+    /// # Errors
+    /// * [`GitError`] when git fails; asking again then tries again.
+    pub fn take_ignored_tracked(&mut self) -> Result<Option<BTreeSet<PathBuf>>, GitError> {
+        if !self.tracking_changed {
+            return Ok(None);
+        }
+        let paths = self.repo.ignored_index_paths()?;
+        self.tracking_changed = false;
+        Ok(Some(paths.into_iter().map(PathBuf::from).collect()))
     }
 
     /// How `HEAD` moved since last seen.

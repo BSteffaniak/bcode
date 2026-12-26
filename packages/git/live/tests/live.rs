@@ -750,3 +750,146 @@ fn replaced_directories_are_followed() {
         }
     }
 }
+
+/// Git follows a file added with `git add -f` whatever ignore rules say about it, or about a
+/// directory it is in; other ignored files around it still cost nothing.
+#[test]
+fn tracked_files_that_are_ignored_are_followed() {
+    for source in SOURCES {
+        let repo = repository();
+        let path = repo.path();
+        std::fs::write(path.join(".gitignore"), "*.log\nbuild/\n").unwrap();
+        std::fs::create_dir_all(path.join("build/deep/er")).unwrap();
+        std::fs::create_dir_all(path.join("build/other")).unwrap();
+        std::fs::write(path.join("kept.log"), "1\n").unwrap();
+        std::fs::write(path.join("build/deep/er/kept.o"), "1\n").unwrap();
+        git(
+            path,
+            &[
+                "add",
+                "-f",
+                ".gitignore",
+                "kept.log",
+                "build/deep/er/kept.o",
+            ],
+        );
+        git(path, &["commit", "--quiet", "-m", "ignored but tracked"]);
+        let mut live = Live::start(path, counting(), source);
+        // Let the check of directories watched only now pass.
+        live.quiet(Duration::from_millis(300));
+
+        for file in ["kept.log", "build/deep/er/kept.o"] {
+            std::fs::write(path.join(file), "1\n2\n").unwrap();
+            live.wait(&format!("the edit of {file} ({source:?})"), |live| {
+                live.count(file) == Some(LineStats::text(1, 0))
+            });
+        }
+        // Moving the whole directory away names only that.
+        std::fs::rename(path.join("build"), path.join(".git/away")).unwrap();
+        live.wait(&format!("the deletion ({source:?})"), |live| {
+            live.entry("build/deep/er/kept.o")
+                .is_some_and(|entry| entry.worktree == ChangeKind::Deleted)
+        });
+        std::fs::rename(path.join(".git/away"), path.join("build")).unwrap();
+        live.wait(&format!("its return ({source:?})"), |live| {
+            live.count("build/deep/er/kept.o") == Some(LineStats::text(1, 0))
+        });
+        live.quiet(Duration::from_millis(300));
+
+        let checks = live.stats.path_checks;
+        for file in [
+            "other.log",
+            "build/other.o",
+            "build/deep/er/x.o",
+            "build/other/x.o",
+        ] {
+            std::fs::write(path.join(file), "x\n").unwrap();
+        }
+        assert_eq!(live.quiet(Duration::from_millis(400)), 0, "{source:?}");
+        std::fs::write(path.join("a.txt"), "2\n").unwrap();
+        live.wait("the edit", |live| live.entry("a.txt").is_some());
+        assert_eq!(live.stats.path_checks, checks + 1, "{source:?}");
+        assert_eq!(live.stats.full_scans, 1, "{source:?}");
+    }
+}
+
+/// Files that become tracked, or whose directory becomes ignored, while the session runs.
+#[test]
+fn files_added_despite_ignore_rules_are_followed_from_then_on() {
+    for source in SOURCES {
+        let repo = repository();
+        let path = repo.path();
+        std::fs::write(path.join(".gitignore"), "build/\n").unwrap();
+        std::fs::create_dir(path.join("build")).unwrap();
+        std::fs::write(path.join("build/late.o"), "1\n").unwrap();
+        let mut live = Live::start(path, counting(), source);
+        assert!(live.entry("build/late.o").is_none());
+
+        git(path, &["add", "-f", "build/late.o"]);
+        live.wait("the staged file", |live| {
+            live.count("build/late.o") == Some(LineStats::text(1, 0))
+        });
+        // At once, so the edit may come before its directory is watched.
+        std::fs::write(path.join("build/late.o"), "1\n2\n").unwrap();
+        live.wait(&format!("the first edit ({source:?})"), |live| {
+            live.count("build/late.o") == Some(LineStats::text(2, 0))
+        });
+        live.quiet(Duration::from_millis(200));
+        std::fs::write(path.join("build/late.o"), "1\n2\n3\n").unwrap();
+        live.wait(&format!("the second edit ({source:?})"), |live| {
+            live.count("build/late.o") == Some(LineStats::text(3, 0))
+        });
+
+        // Untracked again, it is ignored like the rest.
+        git(path, &["rm", "-f", "--cached", "--quiet", "build/late.o"]);
+        live.wait("the unstaged file", |live| {
+            live.entry("build/late.o").is_none()
+        });
+        live.quiet(Duration::from_millis(200));
+        std::fs::write(path.join("build/late.o"), "1\n").unwrap();
+        assert_eq!(live.quiet(Duration::from_millis(300)), 0, "{source:?}");
+    }
+}
+
+/// Which tracked files are ignored is read only for a source that skips ignored directories,
+/// and only after clients were told what is known: it takes a while in a large repository.
+#[cfg(unix)]
+#[test]
+fn updates_do_not_wait_for_what_is_ignored_but_tracked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for source in SOURCES {
+        let repo = repository();
+        let path = repo.path();
+        std::fs::write(path.join(".gitignore"), "*.log\n").unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let (asked, go) = (tools.path().join("asked"), tools.path().join("go"));
+        let program = tools.path().join("git");
+        // Answers that question only once `go` is there.
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in *' --ignored '*)\n\
+                 \x20 echo >> '{asked}'\n\
+                 \x20 while ! [ -e '{go}' ]; do sleep 0.01; done;;\n\
+                 esac\n\
+                 exec git \"$@\"\n",
+                asked = asked.display(),
+                go = go.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let slow = Repository::discover(path, CommandLog::default())
+            .unwrap()
+            .with_program(&program);
+        // Told of the first scan although the question is not answered yet.
+        let mut live = Live::start_repository(&slow, counting(), source);
+        std::fs::write(&go, "").unwrap();
+        std::fs::write(path.join("kept.log"), "1\n").unwrap();
+        git(path, &["add", "-f", "kept.log"]);
+        live.wait("the added file", |live| live.entry("kept.log").is_some());
+        assert_eq!(asked.exists(), source == SourceKind::Pruned, "{source:?}");
+    }
+}

@@ -43,7 +43,7 @@ of change runs only the git queries it needs:
 | Change | Work |
 |---|---|
 | A file in the worktree | `git status` and `git diff --numstat` limited to the changed paths (bursts are widened to their directories); untracked files are recounted only when their size or modification time changed. |
-| A path git ignores | Nothing: the repository's ignore rules filter events before git runs. |
+| A path git ignores | Nothing: the repository's ignore rules filter events before git runs. A tracked path that matches a rule (`git add -f`) counts as a file in the worktree. |
 | The index (`git add`, `git restore --staged`, …) | `git ls-files --stage`, compared with the last reading, then the paths whose entries changed. Rewrites that only refresh stat data cost that one read. |
 | `HEAD` or a branch (commit, checkout, reset) | The paths the old and new commits differ in, then those paths. |
 | Upstream refs (`fetch`) | The branch header alone. |
@@ -56,8 +56,8 @@ most 100 ms later), so work never overlaps however busy the repository is.
 
 How files are watched is pluggable behind one interface (`refresh.watcher`): one native
 recursive watch per worktree (`FSEvents` on macOS, `ReadDirectoryChangesW` on Windows), or one
-watch per directory git does not ignore (inotify on Linux), following directories as they
-appear. How full scans run is pluggable too (`refresh.scanner`): plain `git status`, or git's
+watch per directory git does not ignore or that holds tracked files all the same (inotify on
+Linux), following directories as they appear. How full scans run is pluggable too (`refresh.scanner`): plain `git status`, or git's
 filesystem monitor and untracked cache, which git saves in the index and serves from its monitor
 daemon (macOS and Windows; plain elsewhere).
 
