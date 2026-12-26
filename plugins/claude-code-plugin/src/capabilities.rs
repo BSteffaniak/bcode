@@ -51,7 +51,7 @@ pub fn capabilities(settlement: SettlementSupport) -> HarnessCapabilities {
         ),
         approval: supported(),
         questions: constrained(
-            "Single-question, single-select AskUserQuestion forms only; unsupported forms fail closed",
+            "AskUserQuestion forms only; several questions or several selections are answered in one typed reply; malformed or oversized forms fail closed",
         ),
         assistance: constrained(
             "Host-admitted child/parent generation grant required at open and reauthorized for every response; bounded text-only SDK MCP assistance, no parent tool dispatch",
