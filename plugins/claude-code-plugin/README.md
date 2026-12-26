@@ -26,7 +26,8 @@ Resolved plugin configuration is a typed `instances` map. Each instance has:
 
 * `executable`: explicit absolute executable path.
 * `config_directory`: explicit absolute `CLAUDE_CONFIG_DIR`; the incoming config
-  namespace and auth credential namespace must both equal this selected path.
+  namespace must equal this selected path. With native billing, so must the auth credential
+  namespace; API-key billing uses the vault's namespace instead.
 * `exact_version`: configured expected native `--version` output. Launch accepts any
   well-formed `X.Y.Z (Claude Code)` executable version (drift); bindings and model
   discovery report the actual probed version. See "Native parity" below.
@@ -41,14 +42,14 @@ Resolved plugin configuration is a typed `instances` map. Each instance has:
   executable's local `auth status` contract, namespace output, exit status, and
   native-account billing classification. Allows status preflight and runtime launch
   for an already logged-in account, but never login handoff. Authentication capability
-  remains `Unsupported` with an explicit status-only constraint; local status is
+  is `Constrained` with an explicit status-only constraint; local status is
   available, not remote credential verification. This does not verify settlement.
 * `verified_native_auth`: defaults false; only enable after testing the exact
   executable's `auth status` namespace output and supported native login handoff.
   Retains the combined status-and-login attestation for backward compatibility and
   takes precedence over `verified_native_auth_status` when both are true.
 * `setting_sources`: absent preserves native settings inheritance; a list selects
-  explicit native sources (an empty list excludes optional sources). Managed
+  explicit native sources (`user`, `project`, `local`; an empty list excludes optional sources). Managed
   policy is never bypassed.
 * `billing`: defaults to `route = "native"`, which also accepts `environment = false` to leave
   the sign-in variables out for this instance. `route = "api_key"` (with `provider_id`,
@@ -166,8 +167,9 @@ interrupts and tool-queue drains are never queued behind it.
 * Each observation page cycle pumps staged native records until the page budget is
   used or execution evidence needs host acknowledgement or hydration. Records
   without execution evidence do not each cost a host round trip.
-* Mutation caches retain at most 256 recent entries per live process and rotate
-  only at a verified settled boundary. Canonical host admission must deduplicate
+* Mutation caches hold at most 256 entries each per live process and refuse further
+  ones as `Unavailable`. Submissions leave once their acknowledged attempts are
+  retired; responses and controls stay until the process is released. Canonical host admission must deduplicate
   lifetime identities **before** dispatch, including after cache eviction/restart.
   A cache miss always reconciles uncertain, never not-applied. This integration
   requirement must be verified before enabling mutation routing.
@@ -261,7 +263,8 @@ tools, and nothing here authorizes a native action.
   `[unsupported content]`, the native `is_error`, and `truncated` when the output was cut
   to the text bound.
 * **Usage.** Result frames with `usage` add `Usage` (input/output/cache token counters,
-  `total_cost_usd` converted to micros when finite and plausible, `duration_ms`, and the
+  `total_cost_usd` converted to micros when finite and plausible and reported as the increase
+  since the process's previous result, `duration_ms`, and the
   latest native model from `system/init` or `assistant.message.model`).
 * **Live sidecar.** Partial `stream_event` frames (`message_start`,
   `content_block_start`, `text_delta`, `thinking_delta`) produce `HarnessLiveUpdate`
@@ -297,7 +300,7 @@ tools, and nothing here authorizes a native action.
   A later native init naming another session fails closed. Prior unresolved work is never replayed or certified.
 * **Versions.** `bcode_claude_code::TESTED_VERSIONS` is the single tested-version list.
   Exact execution tracking requires `verified_session_state` *and* a tested probed
-  version; advertised alias resolution for model selection also requires a tested
+  version; advertised alias resolution for model selection works with any well-formed
   version. Setup preparation sets `verified_native_auth` from verified native status and
   `verified_session_state` from tested-version membership. Output exactly equal to the
   configured `exact_version` is accepted (untested unless listed); other unparseable
