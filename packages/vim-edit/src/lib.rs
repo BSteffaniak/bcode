@@ -456,7 +456,7 @@ pub type VimEditFrameSink<'a> = &'a mut (dyn FnMut(VimEditFrame) + Send);
 /// State captured when one Vim edit step fails.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VimEditFailureState {
-    /// Zero-indexed failing step number.
+    /// Zero-indexed failing step number, counted across all file entries.
     pub step_index: usize,
     /// Cursor at failure, when Neovim is still observable.
     pub cursor: Option<CursorPosition>,
@@ -566,7 +566,8 @@ pub fn run_vim_multi_file_edit(
 
 /// Run multi-file Vim edit steps and emit compact live frames after each completed step.
 ///
-/// The observer does not affect the result.
+/// The observer does not affect the edits, but the time it takes counts towards
+/// the time limit of the request.
 ///
 /// # Errors
 ///
@@ -919,7 +920,8 @@ pub fn run_vim_edit(request: VimEditRequest) -> Result<VimEditResult, VimEditErr
 
 /// Run Vim edit steps and emit compact live frames after each completed step.
 ///
-/// The observer does not affect the result.
+/// The observer does not affect the edits, but the time it takes counts towards
+/// the time limit of the request.
 ///
 /// # Errors
 ///
