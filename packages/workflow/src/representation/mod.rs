@@ -293,7 +293,7 @@ pub fn parse(text: &str, format: Format) -> Result<Document, Vec<Diagnostic>> {
 ///
 /// # Errors
 ///
-/// * As [`parse`], without syntax errors.
+/// * As [`parse`], without syntax errors and the size limit.
 pub fn parse_value(tree: Value) -> Result<Document, Vec<Diagnostic>> {
     if depth(&tree) > MAX_DEPTH {
         return Err(vec![Diagnostic::error(
@@ -343,7 +343,8 @@ pub fn to_string(workflow: &Workflow, format: Format) -> Result<String, Represen
 ///
 /// # Errors
 ///
-/// * Diagnostics for a syntax error or a field of the wrong shape.
+/// * Diagnostics for a syntax error, a document that is too large or too deep, or a field of
+///   the wrong shape.
 pub fn parse_manifest(text: &str, format: Format) -> Result<PackageManifest, Vec<Diagnostic>> {
     let tree = read_tree(text, format).map_err(|diagnostic| vec![diagnostic])?;
     let positions = match format {

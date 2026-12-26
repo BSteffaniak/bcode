@@ -38,8 +38,8 @@ pub struct Lowered {
     pub diagnostics: Vec<Diagnostic>,
     /// Step path to the source path of the step's table.
     pub steps: BTreeMap<String, String>,
-    /// Lowered path prefixes that came from a different source path, longest first once
-    /// sorted by [`Self::source_path`].
+    /// Lowered path prefixes that came from a different source path;
+    /// [`Self::source_path`] applies the longest match.
     rewrites: Vec<(String, String)>,
 }
 

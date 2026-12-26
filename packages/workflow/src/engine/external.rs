@@ -63,7 +63,8 @@ pub enum SpawnedWork {
 /// One task to add under a live task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnedTask {
-    /// Its key, unique among the parent's children; its step key is `<parent step>/<key>`.
+    /// Its key, unique among the parent's children; its step key is `<parent step>/<key>`, or
+    /// just `<key>` when the parent has none.
     pub key: String,
     /// What it does.
     pub work: SpawnedWork,

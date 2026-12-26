@@ -54,7 +54,8 @@ pub struct EngineConfig {
     pub pools: BTreeMap<String, u32>,
     /// Acquire active runs that are unowned or whose holder's lease expired.
     pub adopt_runs: bool,
-    /// How often a watcher polls storage for commits made by other engines.
+    /// How often a watcher polls storage for commits made by other engines, and a running
+    /// phase's watch checks for abort requests made through them.
     pub watch_poll: Duration,
     /// Upper bound on passes in [`Engine::run_until_idle`].
     pub max_idle_passes: usize,
@@ -207,8 +208,8 @@ impl Engine {
     /// # Errors
     ///
     /// * [`EngineError::DefinitionNotFound`] for an unknown definition reference.
-    /// * [`EngineError::Validation`] when the definition has errors or the input or parameters
-    ///   do not match its schemas.
+    /// * [`EngineError::Validation`] when the definition has errors, the input or parameters
+    ///   do not match its schemas, or no registered task kind provides one of its plugin steps.
     /// * [`EngineError::Refused`] and [`EngineError::Storage`].
     pub async fn submit(&self, submission: Submission) -> Result<Submitted, EngineError> {
         admission::submit(&self.core, submission).await
@@ -231,7 +232,8 @@ impl Engine {
         admission::deliver_signal(&self.core, run, task, key, value).await
     }
 
-    /// Deliver a signal to the live task executing `step_key`.
+    /// Deliver a signal to the newest task executing `step_key`, as [`Self::signal`] does.
+    /// Returns [`SignalDelivery::NotFound`] when no task has that step key.
     ///
     /// # Errors
     ///
@@ -298,9 +300,11 @@ impl Engine {
     /// # Errors
     ///
     /// * [`EngineError::NotOwner`] when this engine does not hold the run's lease.
-    /// * [`EngineError::PlanEdit`] when the edit touches started work or is inconsistent.
+    /// * [`EngineError::PlanEdit`] when the target is not a block still accepting edits, the
+    ///   edit touches started work or is inconsistent, or the plan keeps changing concurrently.
     /// * [`EngineError::Validation`] when the edited plan fails definition validation.
-    /// * [`EngineError::Storage`].
+    /// * [`EngineError::TaskNotFound`] when the target task does not exist.
+    /// * [`EngineError::Invalid`], [`EngineError::Refused`] and [`EngineError::Storage`].
     pub async fn edit_plan(&self, run: &RunId, edit: PlanEdit) -> Result<(), EngineError> {
         plan_edit::edit_plan(&self.core, run, edit).await
     }
@@ -310,8 +314,8 @@ impl Engine {
     /// like any other task: the parent's `completing` hold waits for them, and aborting the
     /// parent aborts them. `join` is committed with them and applied by the scheduler, so it
     /// holds across restarts: under `fail_fast` a failed child aborts the rest, and under `any`
-    /// a completed child does. Each child's step key is `<parent step key>/<key>`. Requires
-    /// holding the run's lease.
+    /// a completed child does. Each child's step key is `<parent step key>/<key>`, or just
+    /// `<key>` when the parent has none. Requires holding the run's lease.
     ///
     /// # Errors
     ///
@@ -331,8 +335,9 @@ impl Engine {
     }
 
     /// Admit `submission` as a child run of the live task `parent` of `run`. The child inherits
-    /// the parent run's pinned policy, so its depth and descendant limits govern recursion. A
-    /// submission whose idempotency key names an existing run returns it.
+    /// the parent run's pinned policy (its own definition's retry default aside, and whatever
+    /// policy the submission carries), so the parent's depth and descendant limits govern
+    /// recursion. A submission whose idempotency key names an existing run returns it.
     ///
     /// The child run is owned work of `parent`: the parent's `completing` hold waits for it to
     /// end, and aborting the parent (or its run) aborts the child run first, through an abort
@@ -341,7 +346,8 @@ impl Engine {
     /// # Errors
     ///
     /// * [`EngineError::RunNotFound`], [`EngineError::TaskNotFound`], or
-    ///   [`EngineError::Refused`] when the parent has ended or a limit would be exceeded.
+    ///   [`EngineError::Refused`] when the parent has ended, is finishing or is being aborted,
+    ///   or a limit would be exceeded.
     /// * As [`Self::submit`].
     pub async fn submit_child(
         &self,
@@ -381,7 +387,7 @@ impl Engine {
         ))
     }
 
-    /// Drive owned and adoptable runs until `shutdown` resolves, then release every lease.
+    /// Drive owned and adoptable runs until `shutdown` resolves, then release every run lease.
     ///
     /// While driving, a heartbeat renews owned leases on its own schedule, so a phase that
     /// runs longer than a lease's lifetime does not lose its run. Work that waits on the
@@ -390,7 +396,7 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// * [`EngineError::Storage`].
+    /// * [`EngineError::Storage`]. A failed pass returns at once, without releasing leases.
     pub async fn drive(
         &self,
         shutdown: impl std::future::Future<Output = ()>,
@@ -437,7 +443,7 @@ impl Engine {
         }
     }
 
-    /// Release every lease this engine holds, writing running tasks back as pending.
+    /// Release every run lease this engine holds, writing running tasks back as pending.
     ///
     /// # Errors
     ///

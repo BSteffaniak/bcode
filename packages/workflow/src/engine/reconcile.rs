@@ -59,7 +59,7 @@ pub struct Reconciled {
     pub deliveries: Vec<SignalRecord>,
     /// Every task of the run after the pass.
     pub tasks: BTreeMap<TaskId, TaskRecord>,
-    /// The earliest deadline of a sleep that has not woken.
+    /// The earliest sleep deadline or step timeout still pending.
     pub next_wake: Option<Timestamp>,
     /// Live child runs to abort, with the reason, once the records are committed.
     pub run_aborts: BTreeMap<RunId, String>,

@@ -1,11 +1,12 @@
 //! A conformance suite every [`ScriptRuntime`] runs.
 //!
 //! A runtime supplies [`Fixtures`]: itself, its file extension, and one script per
-//! [`Scenario`] written in its language to the scenario's contract. Each scenario function runs
-//! its script in a real [`Engine`] over the chosen [`Backend`] with a [`ManualClock`], drives it
-//! through restarts, crashes and signals, and asserts on the committed outcome, the children it
-//! created and their keys. [`script_conformance_tests!`](crate::script_conformance_tests)
-//! generates a test per scenario and backend.
+//! [`Scenario`] written in its language to the scenario's contract. Each scenario function that
+//! takes a [`Backend`] runs its script in a real [`Engine`] over it with a [`ManualClock`],
+//! drives it as the scenario needs, such as through restarts, crashes and signals, and asserts
+//! on what was committed. The others only load or discover scripts.
+//! [`script_conformance_tests!`](crate::script_conformance_tests) generates a test per function,
+//! and per backend for those that take one.
 //!
 //! Scripts reach three test task kinds through `wf.step`:
 //!
@@ -161,7 +162,7 @@ pub trait Fixtures: Send + Sync {
     fn source(&self, scenario: Scenario) -> Option<String>;
 }
 
-/// Engine limits for most scenarios: generous, but short enough that a runaway script fails
+/// Script limits for most scenarios: generous, but short enough that a runaway script fails
 /// the test quickly.
 #[must_use]
 pub const fn test_limits() -> ScriptLimits {

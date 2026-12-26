@@ -39,10 +39,20 @@ pub trait TaskKind: Send + Sync {
     ///
     /// The phase must commit durable progress (a new checkpoint, a park or an outcome);
     /// returning without one faults the task.
+    ///
+    /// # Errors
+    ///
+    /// * [`PhaseError::Task`] when the task fails; transient failures may be retried.
+    /// * [`PhaseError::Runtime`] when the runtime stopped the phase.
     async fn run_phase(&self, runtime: &mut TaskRuntime) -> PhaseResult;
 
     /// Run the abort handler once the task's owned work has drained. It must commit an
     /// outcome, or park and commit one when woken. The default commits `aborted`.
+    ///
+    /// # Errors
+    ///
+    /// * [`PhaseError::Task`] when the handler fails, which faults the task.
+    /// * [`PhaseError::Runtime`] when the runtime stopped the phase.
     async fn abort(&self, runtime: &mut TaskRuntime) -> PhaseResult {
         let reason = runtime.record().abort_reason.clone();
         runtime.finish(TaskOutcome::Aborted { reason }).await

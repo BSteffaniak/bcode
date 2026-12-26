@@ -38,6 +38,10 @@ impl TriggerHandle {
     /// Run `trigger` on its own task. It receives a [`StopSignal`] and should return `Ok(())`
     /// soon after a stop is requested; returning an error asks the supervisor to restart it
     /// with backoff, and returning `Ok(())` on its own marks the binding finished.
+    ///
+    /// # Panics
+    ///
+    /// * When called outside a Tokio runtime.
     pub fn spawn<F, Fut>(trigger: F) -> Self
     where
         F: FnOnce(StopSignal) -> Fut,
@@ -59,6 +63,10 @@ impl TriggerHandle {
     }
 
     /// A handle that produces nothing and runs until stopped.
+    ///
+    /// # Panics
+    ///
+    /// * When called outside a Tokio runtime.
     #[must_use]
     pub fn idle() -> Self {
         Self::spawn(|mut stop| async move {

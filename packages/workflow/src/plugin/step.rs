@@ -30,9 +30,10 @@ const EFFECT_NAME: &str = "plugin_step";
 /// as definitions lower plugin steps. Before calling, the step's input and config are checked
 /// against the schemas the plugin declared, and a completed output against its output schema.
 ///
-/// Recovery follows the declared effect class: a reconcilable kind commits its idempotency key
-/// as a memo before the first call, and an unsafe kind opens an effect so a phase cut off
-/// mid-call fails as `interrupted` instead of calling again. A
+/// Recovery follows the task's effect class (the declared one unless the step overrides it): a
+/// reconcilable task commits its idempotency key as a memo before the first call, and an unsafe
+/// task opens an effect so a first call cut off fails as `interrupted` instead of being made
+/// again. A
 /// [`StepRunResponse::Pending`] answer is committed as a sleep whose checkpoint carries the
 /// handle, so the work is found again after a restart. When the plugin no longer knows the
 /// handle ([`HANDLE_UNKNOWN_CODE`]), a `pure` or `idempotent` step starts again and any other

@@ -154,7 +154,7 @@ pub trait TriggerKind: Send + Sync + std::fmt::Debug {
     ///
     /// # Errors
     ///
-    /// * Each problem with the configuration, as text.
+    /// * A description of what is wrong with the configuration.
     fn check_config(&self, config: &Value) -> Result<(), String> {
         let _ = config;
         Ok(())

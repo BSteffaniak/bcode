@@ -10,8 +10,9 @@ use crate::expr::{ExpressionError, ExpressionEvaluator, Variables};
 use crate::schema;
 use crate::validate::TYPE_NAMES;
 
-/// The variables a binding's input and parameters mappings may read: `event`, the event's
-/// payload, and `trigger`, with the event's `binding`, `workflow`, `kind` and `event_id`.
+/// The variables a binding's input, parameters and working directory mappings may read:
+/// `event`, the event's payload, and `trigger`, with the event's `binding`, `workflow`, `kind`
+/// and `event_id`.
 pub const INPUT_VARIABLES: [&str; 2] = ["event", "trigger"];
 
 /// Check that a mapping compiles and reads only [`INPUT_VARIABLES`].
@@ -193,7 +194,8 @@ fn name_problem(name: &str) -> Option<String> {
 /// * The kind must be set. An unknown kind is a warning: the binding validates, but it does
 ///   not start until a plugin provides the kind.
 /// * A known kind's configuration must match its schema and its own checks.
-/// * The input and parameters mappings must compile and read only [`INPUT_VARIABLES`].
+/// * The input, parameters and working directory mappings must compile and read only
+///   [`INPUT_VARIABLES`].
 #[must_use]
 pub fn validate_binding(
     binding: &TriggerBinding,

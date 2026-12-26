@@ -36,11 +36,11 @@ fn variables(bound: &Bound, event: &TriggerEvent) -> Variables {
     ])
 }
 
-/// The run input and parameters for `event`, or why it has none. The input is the event's
-/// payload and the parameters `null` unless the binding maps them.
 /// What an event maps to: the run's input, parameters and working directory.
 type Mapped = (Value, Value, Option<std::path::PathBuf>);
 
+/// What `event` maps to, or why it has no run. The input is the event's payload, the
+/// parameters `null` and the working directory unset unless the binding maps them.
 fn map_event(core: &Core, bound: &Bound, event: &TriggerEvent) -> Result<Mapped, String> {
     let binding = &bound.trigger.binding;
     let variables = variables(bound, event);

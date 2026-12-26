@@ -34,7 +34,8 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), String> {
 ///
 /// # Errors
 ///
-/// * An op names a missing step, touches a started or skipped step, or adds a duplicate key.
+/// * An op names a missing step, touches a started or skipped step, adds a duplicate key, or
+///   carries a step that does not decode.
 /// * The edited steps fail [`validate_steps`].
 pub fn apply_edit(plan: &PlanDocument, ops: &[PlanOp]) -> Result<PlanDocument, String> {
     let mut edited = plan.clone();

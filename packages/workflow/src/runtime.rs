@@ -33,7 +33,8 @@ pub enum RuntimeError {
     /// This engine no longer holds the run's lease.
     #[error("run lease lost")]
     LeaseLost,
-    /// A document changed since the phase read it.
+    /// A document changed since the phase read it, or concurrent changes kept a commit from
+    /// being stored.
     #[error("conflict: {0}")]
     Conflict(String),
     /// The phase asked for something invalid, such as waiting on an unknown task.
@@ -390,7 +391,8 @@ impl TaskRuntime {
     ///
     /// * [`PhaseError::Task`] when `change` fails.
     /// * [`RuntimeError::Stopped`] when the task is no longer running or an abort was requested.
-    /// * [`RuntimeError::Conflict`] when a written document changed since it was read.
+    /// * [`RuntimeError::Conflict`] when a written document changed since it was read, or
+    ///   concurrent changes kept the commit from being stored.
     /// * [`RuntimeError::Invalid`] for an invalid next state.
     /// * [`RuntimeError::LeaseLost`] and [`RuntimeError::Storage`].
     pub async fn commit<F>(&mut self, mut change: F) -> Result<(), PhaseError>
@@ -666,13 +668,15 @@ impl TaskRuntime {
     }
 
     /// Start a child run of `definition` on behalf of this task, idempotently: a rerun returns
-    /// the run already started. When the child run ends, its outcome is delivered to this task
-    /// as the signal [`call_done_key`].
+    /// the run already started. A task starts at most one child run this way: later calls
+    /// return it whatever they ask for. When the child run ends, its outcome is delivered to
+    /// this task as the signal [`call_done_key`].
     ///
     /// # Errors
     ///
     /// * [`PhaseError::Task`] with a terminal `limit_exceeded` failure when an admission limit
-    ///   would be exceeded, or `definition_not_found`.
+    ///   would be exceeded, `definition_not_found`, `invalid_call_input` when the input or
+    ///   parameters do not match the definition's schemas, or `admission_refused`.
     /// * [`RuntimeError::Storage`].
     pub async fn start_child_run(
         &self,

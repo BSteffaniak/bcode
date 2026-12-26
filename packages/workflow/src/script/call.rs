@@ -24,8 +24,8 @@ pub enum ScriptCall {
         #[serde(default)]
         input: Value,
     },
-    /// `wf.step(kind, input, options)`: a task of any registered kind, such as a plugin step
-    /// `shell.exec`.
+    /// `wf.step(kind, input, options)`: a task of any registered kind except the built-in
+    /// `bcode.*` ones, such as a plugin step `shell.exec`.
     Step {
         /// The task kind, `<plugin>.<op>`.
         kind: String,

@@ -37,10 +37,11 @@ impl Engine {
     /// Register the trigger bindings of `sources` and the `configured` ones, replacing any
     /// registered before, and wake the supervisor.
     ///
-    /// Each source's definition is pinned by content hash so its events' runs can reference
+    /// Each bound definition is pinned by content hash so its events' runs can reference
     /// it. A binding keeps its identity, and so its cursor, across definition changes. Bindings
     /// with errors stay registered, report their diagnostics in [`Self::trigger_status`] and
-    /// never start.
+    /// never start. A binding of an unknown workflow, or a second one with the same identity,
+    /// is only reported.
     ///
     /// Returns every diagnostic about the bindings.
     ///
@@ -204,8 +205,10 @@ impl Engine {
     /// # Errors
     ///
     /// * [`TriggerError::UnknownSignal`] when nothing registered matches `target`.
-    /// * [`TriggerError::NotExternal`] when `target` names a binding without ingress.
+    /// * [`TriggerError::NotExternal`] when every binding `target` names is unusable or without
+    ///   ingress.
     /// * [`TriggerError::Engine`] for an empty event identity and storage failures.
+    /// * [`TriggerError::Failed`] when a binding's cursor keeps moving under concurrent writers.
     pub async fn emit_trigger_event(
         &self,
         target: &str,

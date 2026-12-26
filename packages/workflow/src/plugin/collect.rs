@@ -52,7 +52,7 @@ impl LinkedRuntime {
 pub struct ContributionOptions {
     /// Longest a `describe` call may take.
     pub describe_timeout: Duration,
-    /// Longest one plugin step phase may take.
+    /// Longest one plugin step call may take.
     pub step_timeout: Duration,
     /// Longest a plugin trigger may wait for an event in one poll.
     pub trigger_wait: Duration,
@@ -78,7 +78,8 @@ pub struct WorkflowContributions {
     /// [`Self::runtimes`]. Pass to [`EngineBuilder::registry`](crate::EngineBuilder::registry).
     pub registry: TaskRegistry,
     /// Script runtimes by language: enabled runtimes, and a [`DisabledRuntime`] for each linked
-    /// runtime whose plugin is disabled. Pass to discovery so script files are cataloged.
+    /// runtime whose plugin is disabled or unusable. Pass to discovery so script files are
+    /// cataloged.
     pub runtimes: ScriptRuntimes,
     /// The host's trigger kinds plus plugin trigger kinds. Pass to
     /// [`EngineBuilder::triggers`](crate::EngineBuilder::triggers).
@@ -115,7 +116,7 @@ fn wrong_version(plugin: &str, interface: &str, version: u32) -> Diagnostic {
 /// fails contributes nothing and leaves a warning; collection itself never fails.
 ///
 /// Every runtime in `linked` is registered: as itself when its plugin is an enabled provider of
-/// `workflow-runtime/v1` describing the same language, and otherwise as a
+/// `workflow-runtime/v1` describing the same language and contract version, and otherwise as a
 /// [`DisabledRuntime`] so scripts in its language report why they cannot run. The registry
 /// gets a [`ScriptKind`] over the resulting runtimes.
 ///

@@ -47,7 +47,8 @@ pub enum Authority {
 pub enum Precondition {
     /// The task exists and is not terminal.
     TaskLive(TaskId),
-    /// The run is active.
+    /// The run is active. It adds no check of its own: a commit to an ended run is refused
+    /// anyway, except a session detachment, which this does not stop.
     RunActive,
 }
 
@@ -63,7 +64,8 @@ pub struct CommitBatch {
     /// The commit's records, appended as one commit and applied to projections.
     pub records: Vec<CommitRecord>,
     /// Signal deliveries to tasks of other runs, applied in the same transaction as external
-    /// commits on those runs. A delivery to a missing or ended task is dropped.
+    /// commits on those runs. A delivery to a missing or ended task or run, or to a signal key
+    /// that already has a state, is dropped.
     pub deliveries: Vec<SignalRecord>,
     /// When the commit is written.
     pub at: Timestamp,
@@ -133,7 +135,8 @@ pub enum AdmitOutcome {
 /// What a lease operation did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaseOutcome {
-    /// The caller holds the lease.
+    /// The operation succeeded: the caller holds the lease or, after a release, has given it
+    /// up.
     Held(Lease),
     /// Refused; the lease is unchanged.
     Refused(Refusal),
@@ -212,28 +215,77 @@ pub struct RunSnapshot {
 #[async_trait]
 pub trait StorageReader: Send + Sync + std::fmt::Debug {
     /// A run's header.
+    ///
+    /// # Errors
+    ///
+    /// * [`StorageError`] when the backend fails or stored data cannot be decoded.
     async fn run(&self, run: &RunId) -> StorageResult<Option<RunRecord>>;
     /// Runs matching `query`.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn runs(&self, query: &RunQuery) -> StorageResult<Vec<RunRecord>>;
     /// The run admitted with an idempotency key.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn submission(&self, key: &IdempotencyKey) -> StorageResult<Option<RunId>>;
     /// A pinned definition.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn definition(&self, definition: &DefinitionRef) -> StorageResult<Option<Workflow>>;
     /// The newest pinned definition with `name`, by first pinning.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn latest_definition(&self, name: &str) -> StorageResult<Option<DefinitionRef>>;
-    /// Up to `limit` commits of a run with `seq > after`, in order.
+    /// Up to `limit` commits of a run with `seq > after`, in order. Pass a `limit` of at least
+    /// 1: the `SQLite` backend reads zero as one.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn commits(&self, run: &RunId, after: u64, limit: usize) -> StorageResult<Vec<Commit>>;
     /// A run's header and tasks, consistent with each other.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn snapshot(&self, run: &RunId) -> StorageResult<Option<RunSnapshot>>;
     /// One task.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn task(&self, run: &RunId, task: TaskId) -> StorageResult<Option<TaskRecord>>;
     /// Every task of a run, by identity.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn tasks(&self, run: &RunId) -> StorageResult<Vec<TaskRecord>>;
     /// The tasks a task owns, by identity.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn children(&self, run: &RunId, owner: TaskId) -> StorageResult<Vec<TaskRecord>>;
     /// Every signal key state of a task.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn signals(&self, run: &RunId, task: TaskId) -> StorageResult<Vec<SignalRecord>>;
     /// One signal key's state.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn signal(
         &self,
         run: &RunId,
@@ -241,18 +293,42 @@ pub trait StorageReader: Send + Sync + std::fmt::Debug {
         key: &SignalKey,
     ) -> StorageResult<Option<SignalRecord>>;
     /// One document.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn document(&self, run: &RunId, id: &DocumentId)
     -> StorageResult<Option<DocumentRecord>>;
     /// Every document of a run, by identity.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn documents(&self, run: &RunId) -> StorageResult<Vec<DocumentRecord>>;
     /// The latest output records matching `query`.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn outputs(&self, query: &OutputQuery) -> StorageResult<Vec<OutputRecord>>;
     /// Every output record a run's tasks wrote, by task identity. Unlike [`Self::outputs`],
     /// which keeps the latest record per step across runs, these stay with their run.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn run_outputs(&self, run: &RunId) -> StorageResult<Vec<OutputRecord>>;
     /// A trigger binding's cursor.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn trigger_cursor(&self, binding: &str) -> StorageResult<Option<TriggerCursor>>;
     /// A trigger binding's lease.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::run`].
     async fn trigger_lease(&self, binding: &str) -> StorageResult<Option<LeaseState>>;
 }
 
@@ -261,13 +337,27 @@ pub trait StorageReader: Send + Sync + std::fmt::Debug {
 pub trait Storage: StorageReader {
     /// Create a run, its definition pin, its root task and its first commit atomically, unless
     /// its idempotency key names an existing run.
+    ///
+    /// # Errors
+    ///
+    /// * [`StorageError`] when the backend fails or data cannot be encoded or decoded.
+    ///   Refusals are returned in the outcome.
     async fn admit(&self, admission: Admission) -> StorageResult<AdmitOutcome>;
 
     /// Append one commit to a run's line and apply it to projections atomically.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::admit`].
     async fn commit(&self, batch: CommitBatch) -> StorageResult<CommitOutcome>;
 
     /// Acquire a run's lease for `owner` by committing `epoch + 1`. Allowed when the run is
-    /// unowned, released, expired at `now`, or held by `owner` itself (a restarted instance).
+    /// active and unowned, released, expired at `now`, or held by `owner` itself (a restarted
+    /// instance).
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::admit`].
     async fn acquire_lease(
         &self,
         run: &RunId,
@@ -277,6 +367,10 @@ pub trait Storage: StorageReader {
     ) -> StorageResult<LeaseOutcome>;
 
     /// Prove the holder is alive. Refused unless `lease` is the current, unreleased lease.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::admit`].
     async fn renew_lease(
         &self,
         run: &RunId,
@@ -285,6 +379,10 @@ pub trait Storage: StorageReader {
     ) -> StorageResult<LeaseOutcome>;
 
     /// Relinquish a lease. Refused unless `lease` is the current, unreleased lease.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::admit`].
     async fn release_lease(
         &self,
         run: &RunId,
@@ -294,6 +392,10 @@ pub trait Storage: StorageReader {
 
     /// Advance a trigger binding's cursor without admitting a run, for events that are
     /// consumed without one and for triggers that move their position on their own.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::admit`].
     async fn advance_trigger_cursor(
         &self,
         advance: TriggerAdvance,
@@ -301,6 +403,10 @@ pub trait Storage: StorageReader {
 
     /// Acquire a trigger binding's lease for `owner`, under the same rules as
     /// [`Self::acquire_lease`]. Each binding is run by at most one lease holder at a time.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::admit`].
     async fn acquire_trigger_lease(
         &self,
         binding: &str,
@@ -310,6 +416,10 @@ pub trait Storage: StorageReader {
     ) -> StorageResult<LeaseOutcome>;
 
     /// Renew a trigger binding's lease. Refused unless `lease` is current and unreleased.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::admit`].
     async fn renew_trigger_lease(
         &self,
         binding: &str,
@@ -318,6 +428,10 @@ pub trait Storage: StorageReader {
     ) -> StorageResult<LeaseOutcome>;
 
     /// Release a trigger binding's lease. Refused unless `lease` is current and unreleased.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::admit`].
     async fn release_trigger_lease(
         &self,
         binding: &str,
@@ -328,6 +442,10 @@ pub trait Storage: StorageReader {
     /// Pin `workflow` under `definition` unless a definition with that identity is pinned.
     /// Returns whether it was newly pinned. The caller computes `definition` from the
     /// workflow's content hash.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::admit`].
     async fn pin_definition(
         &self,
         definition: &DefinitionRef,

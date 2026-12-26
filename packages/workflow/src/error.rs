@@ -57,19 +57,20 @@ pub enum Refusal {
         /// The current holder.
         holder: Lease,
     },
-    /// A record's revision does not follow the stored one.
+    /// A record's revision does not follow the stored one, or the write otherwise conflicts
+    /// with what is stored.
     #[error("revision conflict on {0}")]
     Conflict(String),
     /// A task named by the write does not exist.
     #[error("task {} not found", crate::models::task_label(*.0))]
     TaskNotFound(TaskId),
-    /// A task named by the write is no longer live.
+    /// A task named by the write is no longer live, or no longer accepts new work.
     #[error("task {} is not live", crate::models::task_label(*.0))]
     TaskNotLive(TaskId),
     /// The signal key already has a state.
     #[error("signal key already {0:?}")]
     SignalExists(SignalState),
-    /// The author may not write this record.
+    /// The write is not allowed, such as a record its author may not write.
     #[error("not permitted: {0}")]
     NotPermitted(String),
     /// An admission limit would be exceeded.
@@ -95,7 +96,7 @@ pub enum EngineError {
     /// The definition is unknown to the store.
     #[error("definition {0} not found")]
     DefinitionNotFound(String),
-    /// This engine does not hold the run's lease and could not acquire it.
+    /// This engine does not hold the run's lease.
     #[error("run {0} is owned by another engine")]
     NotOwner(RunId),
     /// The request is invalid.

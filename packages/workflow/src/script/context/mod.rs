@@ -242,10 +242,10 @@ struct State {
 
 /// Mediates one script execution's `wf.*` calls. Clones share state.
 ///
-/// Every method that a script can reach returns a [`ScriptCallError`] the runtime throws into
-/// the script. After a call detects that a rerun diverged from the run it reattaches to, the
-/// context is **fatal**: every later call fails with the same error, and the task fails however
-/// the script handles it.
+/// A `wf.*` call that fails returns a [`ScriptCallError`] the runtime throws into the script.
+/// After a call detects that a rerun diverged, or could diverge, from the run it reattaches to,
+/// the context is **fatal**: every later call that returns a `Result` fails with the same
+/// error, and the task fails however the script handles it.
 #[derive(Clone)]
 pub struct ScriptContext {
     state: Rc<RefCell<State>>,
@@ -445,6 +445,9 @@ impl ScriptContext {
     ///   unusable key; `duplicate_key` for a key used twice in one execution.
     /// * Fatal `script_call_mismatch` when the key names a child created for a different
     ///   request: the script's calls changed between executions.
+    /// * Fatal `script_unkeyed_call` for an unkeyed call after a parked await, and fatal
+    ///   `script_state_invalid` when the key names a task the script does not own.
+    /// * The fatal error once fatal.
     pub fn spawn(&self, request: SpawnRequest) -> Result<Handle, ScriptCallError> {
         let mut state = self.state.borrow_mut();
         Self::check_fatal(&state)?;
@@ -693,7 +696,7 @@ impl ScriptContext {
     }
 
     /// `wf.log(...)`: record a line in the task's log. Lines past the per-execution bound are
-    /// dropped.
+    /// dropped, and long lines are truncated.
     pub fn log(&self, level: LogLevel, message: impl Into<String>) {
         let mut state = self.state.borrow_mut();
         if state.execution.logs.len() >= MAX_LOG_LINES {

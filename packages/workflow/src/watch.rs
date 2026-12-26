@@ -144,7 +144,8 @@ impl RunWatch {
     ///
     /// # Errors
     ///
-    /// * [`StorageError`] when reading fails.
+    /// * [`StorageError`] when reading fails. If it is the definition that cannot be read,
+    ///   the commit is already applied to [`Self::view`] and is not returned again.
     pub async fn try_next(&mut self) -> Result<Option<Commit>, StorageError> {
         if self.buffer.is_empty() {
             let page = self.reader.commits(&self.run, self.after, PAGE).await?;

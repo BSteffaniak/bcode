@@ -30,7 +30,7 @@ pub struct TickReport {
     pub invoked: usize,
     /// Tasks that cannot run with the registered kinds.
     pub blocked: usize,
-    /// The earliest sleep deadline among owned runs.
+    /// The earliest sleep or step-timeout deadline among owned runs.
     pub next_wake: Option<Timestamp>,
 }
 

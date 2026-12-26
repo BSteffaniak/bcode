@@ -13,8 +13,8 @@
 //!   and its input mapping compiles and reads only `event` and `trigger`.
 //!
 //! The engine runs the same checks when it admits a run and when it applies a plan edit, and
-//! checks run inputs, step outputs and signal values against the declared schemas with
-//! [`check_value`].
+//! checks run inputs and signal values against the declared schemas with [`check_value`], and
+//! step outputs with [`crate::schema::check_value`].
 
 mod steps;
 mod structure;
