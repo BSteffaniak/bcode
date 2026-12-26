@@ -37,7 +37,7 @@ title       = "Attach Worktree"
 [[tui_surfaces]]
 description = "Plugin-owned worktree creation UI"
 kind        = "command.work-tree.createSession"
-title       = "Create Worktree Session"
+title       = "Create Session Worktree"
 
 [[tui_surfaces]]
 description = "Plugin-owned worktree removal UI"

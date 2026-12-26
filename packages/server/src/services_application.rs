@@ -541,6 +541,7 @@ impl WorktreeApplication for ServicesApplicationHandle<'_> {
                     code: code.into(),
                     message: message.into(),
                 })?;
+            worktree_operations::require_absolute([cwd.as_path()])?;
             worktree_operations::list(&cwd)
                 .map_err(|error| worktree_operations::normalize_error(&error))
         })())
@@ -557,6 +558,7 @@ impl WorktreeApplication for ServicesApplicationHandle<'_> {
                 code: code.into(),
                 message: message.into(),
             })?;
+        worktree_operations::require_absolute([cwd.as_path(), path.as_path()])?;
         worktree_operations::remove(self.state, &cwd, &path, force)
             .await
             .map_err(worktree_operations::normalize_remove_error)
@@ -573,6 +575,13 @@ impl WorktreeApplication for ServicesApplicationHandle<'_> {
                 code: code.into(),
                 message: message.into(),
             })?;
+        worktree_operations::require_absolute(
+            request
+                .cwd
+                .iter()
+                .chain(&request.path)
+                .map(PathBuf::as_path),
+        )?;
         crate::worktree_creation::start(self.state, operation_id, request).await
     }
 
@@ -1311,6 +1320,43 @@ mod tests {
         };
         assert_eq!(final_error, "services_application_stopped");
         drop(state);
+    }
+
+    #[tokio::test]
+    async fn relative_worktree_paths_are_refused_without_being_resolved() {
+        let state = state();
+        let absolute = std::env::temp_dir();
+        let relative = PathBuf::from("relative");
+        let request = |cwd: &PathBuf, path: Option<&PathBuf>| {
+            serde_json::from_value::<bcode_worktree_models::WorktreeCreateRequest>(
+                serde_json::json!({"name": "test", "cwd": cwd, "path": path}),
+            )
+            .unwrap()
+        };
+        let app = || ServicesApplicationHandle::new(&state, ClientId::new());
+        let failures = [
+            app().list_worktrees(relative.clone()).await.map(drop),
+            app()
+                .remove_worktree(absolute.clone(), relative.clone(), true)
+                .await
+                .map(drop),
+            app()
+                .remove_worktree(relative.clone(), absolute.clone(), true)
+                .await
+                .map(drop),
+            app()
+                .start_worktree_creation("cwd".into(), request(&relative, None))
+                .await
+                .map(drop),
+            app()
+                .start_worktree_creation("path".into(), request(&absolute, Some(&relative)))
+                .await
+                .map(drop),
+        ];
+        for failure in failures {
+            assert_eq!(failure.unwrap_err().code, "worktree_path_must_be_absolute");
+        }
+        assert!(state.worktree_creations.lock().await.is_empty());
     }
 
     #[tokio::test]

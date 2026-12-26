@@ -10,6 +10,7 @@ use bcode_worktree_models::{
     WorktreeBaseRef, WorktreeCreateRequest, WorktreeCreateResponse, WorktreeInfo,
     WorktreeListResponse, WorktreeRemoveResponse,
 };
+use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
@@ -39,13 +40,28 @@ pub enum WorktreeError {
     Io(#[from] std::io::Error),
 }
 
-/// List registered worktrees for the repository discovered from `cwd`.
+/// Refuse a relative `path`.
+///
+/// Worktree operations often run in a daemon, whose current directory has nothing to do with the
+/// caller's. Resolving a relative path there could name another worktree than the caller meant.
+fn require_absolute(path: &Path) -> Result<(), WorktreeError> {
+    if path.is_absolute() {
+        return Ok(());
+    }
+    Err(WorktreeError::InvalidRequest(format!(
+        "{} is a relative path; worktree operations need absolute paths",
+        path.display()
+    )))
+}
+
+/// List registered worktrees for the repository discovered from the absolute path `cwd`.
 ///
 /// # Errors
 ///
-/// Returns an error when repository discovery or worktree listing fails, or the current
-/// worktree directory cannot be determined.
+/// Returns an error when `cwd` is relative, repository discovery or worktree listing fails, or
+/// the current worktree directory cannot be determined.
 pub fn list_worktrees(cwd: &Path) -> Result<WorktreeListResponse, WorktreeError> {
+    require_absolute(cwd)?;
     let repo = discover_repo(cwd)?;
     let current_worktree = get_workdir(&repo)?;
     let worktrees = get_worktrees(&repo)?
@@ -103,16 +119,17 @@ impl RegisteredWorktree {
 ///
 /// The returned capability carries canonical paths and can be passed across host boundaries
 /// without allowing an arbitrary existing directory to masquerade as a declared worktree.
-/// A relative `path` resolves against the process's current directory, not `cwd`.
 ///
 /// # Errors
 ///
-/// Returns an error when repository discovery/listing fails, `path` or the repository root cannot
-/// be canonicalized, or `path` is not registered with the discovered repository.
+/// Returns an error when `cwd` or `path` is relative, repository discovery/listing fails, `path`
+/// or the repository root cannot be canonicalized, or `path` is not registered with the
+/// discovered repository.
 pub fn validate_registered_worktree(
     cwd: &Path,
     path: &Path,
 ) -> Result<RegisteredWorktree, WorktreeError> {
+    require_absolute(path)?;
     let listed = list_worktrees(cwd)?;
     let requested = path.canonicalize()?;
     let Some(worktree) = listed.worktrees.into_iter().find(|worktree| {
@@ -136,20 +153,25 @@ pub fn validate_registered_worktree(
 
 /// Create a worktree using Bcode defaults and configuration.
 ///
-/// The repository is discovered from `cwd`, and a relative `request.path` resolves against its
-/// main worktree. This function does not act on `request.cwd`, `request.attach_session_id` or
-/// `request.new_session`; the response's `session` is always `None`.
+/// The repository is discovered from `cwd`. This function does not act on `request.cwd`,
+/// `request.attach_session_id` or `request.new_session`; the response's `session` is always
+/// `None`.
+///
+/// Without `request.path` the worktree gets a directory of its own directly below the configured
+/// root, named after `request.name`.
 ///
 /// Unless `request.no_setup` is set, the configured setup runs after creation, including shell
 /// commands from the repository's setup config files (files that fail to load are skipped), and
-/// when `direnv_allow` is on the nearest `.envrc` in the new worktree or a directory above it is
-/// trusted.
+/// when `direnv_allow` is on the new worktree's `.envrc` is trusted if it is a file inside the
+/// worktree or a symbolic link to the main worktree's `.envrc`, as setup can create it. A link to
+/// anywhere else is not trusted and gives a warning in the response. An `.envrc` in a directory
+/// above is ignored.
 ///
 /// # Errors
 ///
-/// Returns an error when the request is invalid, repository inspection fails, no unique name is
-/// free, the starting commit or source checkout cannot be resolved, or git worktree creation
-/// fails.
+/// Returns an error when `cwd` or `request.path` is relative, the request is invalid, repository
+/// inspection fails, no unique name is free, the starting commit or source checkout cannot be
+/// resolved, or git worktree creation fails.
 ///
 /// An error is also returned when reading the new checkout's `HEAD`, automatic setup, or
 /// `direnv allow` fails. These happen after creation, and the new worktree is not removed.
@@ -158,6 +180,7 @@ pub fn create_worktree(
     request: &WorktreeCreateRequest,
     cwd: &Path,
 ) -> Result<WorktreeCreateResponse, WorktreeError> {
+    require_absolute(cwd)?;
     validate_create_request(request)?;
     let repo = discover_repo(cwd)?;
     let current_repo_root = get_repo_root(&repo)?;
@@ -170,10 +193,10 @@ pub fn create_worktree(
     {
         slug = free_slug(config, &repo, &repo_root, &slug, request.detach)?;
     }
-    let path = request.path.clone().map_or_else(
-        || configured_worktree_root(config, &repo_root).join(&slug),
-        |path| resolve_path(&repo_root, &path),
-    );
+    let path = request
+        .path
+        .clone()
+        .unwrap_or_else(|| configured_worktree_root(config, &repo_root).join(&slug));
     let branch = requested_branch(config, request, &slug);
     let created_branch = !request.detach && request.branch.is_none();
     let base_ref = request
@@ -211,8 +234,13 @@ pub fn create_worktree(
     } else {
         false
     };
+    let mut warnings = Vec::new();
     if config.worktree.setup.direnv_allow && !request.no_setup {
-        allow_direnv_for_worktree(&path)?;
+        match direnv_file_in(&path, &repo_root) {
+            DirenvFile::Missing => {}
+            DirenvFile::Trusted(envrc) => allow_direnv(&path, &envrc)?,
+            DirenvFile::Elsewhere => warnings.push(DIRENV_NOT_ALLOWED.to_owned()),
+        }
     }
     Ok(WorktreeCreateResponse {
         repo_root,
@@ -222,6 +250,7 @@ pub fn create_worktree(
         setup_applied,
         provenance: Some(provenance),
         session: None,
+        warnings,
     })
 }
 
@@ -256,21 +285,34 @@ fn main_repo_root(
 /// Without `force`, refuses dirty (including ignored), unverifiable, or unreferenced
 /// work, and unfinished Git operations such as a merge, rebase, or bisect. A detached HEAD must be retained by a branch, tag, or remote-tracking ref.
 /// Retention protects the contribution; it does not assert integration or verification.
-/// A relative `path` resolves against the process's current directory, not `cwd`.
+///
+/// When the directory of a registered worktree is already gone, this removes the registration.
+/// Only the check of its HEAD applies then.
 ///
 /// # Errors
 ///
-/// Returns an error when repository discovery, listing, or removal fails, the target is not
-/// a registered worktree or is the main worktree, or safe removal cannot be established
-/// without explicit force.
+/// Returns an error when `cwd` or `path` is relative, repository discovery, listing, or removal
+/// fails, the target is not a registered worktree or is the main worktree, or safe removal cannot
+/// be established without explicit force.
 pub fn remove_worktree(
     cwd: &Path,
     path: &Path,
     force: bool,
 ) -> Result<WorktreeRemoveResponse, WorktreeError> {
+    require_absolute(cwd)?;
+    require_absolute(path)?;
     let repo = discover_repo(cwd)?;
     let list = list_worktrees(cwd)?;
-    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let target = resolved(path);
+    if let Some(gone) = gone_worktree(&repo, &target)? {
+        if !force && !head_is_retained(cwd, &format!("worktrees/{}/HEAD", gone.name)) {
+            return Err(WorktreeError::RemoveRefused(HEAD_NOT_RETAINED.to_owned()));
+        }
+        setup_remove_worktree(&repo, &gone.path, force)?;
+        return Ok(WorktreeRemoveResponse {
+            path: path.to_path_buf(),
+        });
+    }
     let Some(worktree) = list.worktrees.iter().find(|worktree| {
         worktree
             .path
@@ -288,13 +330,15 @@ pub fn remove_worktree(
             "refusing to remove the main worktree".to_string(),
         ));
     }
+    // Act on the matched registration, not on the text that matched it.
+    let registered = worktree.path.as_path();
     if !force {
-        if worktree_has_pending_operation(path) {
+        if worktree_has_pending_operation(registered) {
             return Err(WorktreeError::RemoveRefused(
                 "unfinished or unverifiable Git operation; resolve, continue or abort it in the worktree before removal".to_string(),
             ));
         }
-        if worktree_is_dirty(path) {
+        if worktree_is_dirty(registered) {
             return Err(WorktreeError::RemoveRefused(format!(
                 "{} has uncommitted, ignored or unverifiable work; use force to remove it",
                 display_from_current_dir(path)
@@ -303,16 +347,54 @@ pub fn remove_worktree(
         // Detached worker commits have no branch retained by removal. Require a
         // durable ref containing HEAD before discarding the checkout; do not count
         // another worktree's HEAD or reflog as retained contribution ownership.
-        if !worktree_head_is_retained(path) {
-            return Err(WorktreeError::RemoveRefused(
-                "HEAD is not verifiably retained by a branch or tag; retain the contribution before removal, or explicitly use force".to_string(),
-            ));
+        if !head_is_retained(registered, "HEAD") {
+            return Err(WorktreeError::RemoveRefused(HEAD_NOT_RETAINED.to_owned()));
         }
     }
-    setup_remove_worktree(&repo, path, force)?;
+    setup_remove_worktree(&repo, registered, force)?;
     Ok(WorktreeRemoveResponse {
         path: path.to_path_buf(),
     })
+}
+
+const HEAD_NOT_RETAINED: &str = "HEAD is not verifiably retained by a branch or tag; retain the \
+    contribution before removal, or explicitly use force";
+
+/// `path` with symbolic links resolved. The last component need not exist.
+fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| {
+        path.parent()
+            .zip(path.file_name())
+            .and_then(|(parent, name)| Some(parent.canonicalize().ok()?.join(name)))
+            .unwrap_or_else(|| path.to_path_buf())
+    })
+}
+
+/// A registered worktree whose directory does not exist, which [`list_worktrees`] leaves out.
+struct GoneWorktree {
+    /// Git's name for the registration.
+    name: String,
+    path: PathBuf,
+}
+
+/// The registration at `target` when nothing exists there any more.
+fn gone_worktree(
+    repo: &worktree_setup_git::Repository,
+    target: &Path,
+) -> Result<Option<GoneWorktree>, WorktreeError> {
+    if target.symlink_metadata().is_ok() || target.try_exists()? {
+        return Ok(None);
+    }
+    let names = repo
+        .worktrees()
+        .map_err(worktree_setup_git::GitError::WorktreeListError)?;
+    Ok(names.iter().flatten().find_map(|name| {
+        let path = repo.find_worktree(name).ok()?.path().to_path_buf();
+        (resolved(&path) == target).then(|| GoneWorktree {
+            name: name.to_owned(),
+            path,
+        })
+    }))
 }
 
 /// Highest suffix tried for a unique name.
@@ -355,6 +437,9 @@ fn free_slug(
 }
 
 fn validate_create_request(request: &WorktreeCreateRequest) -> Result<(), WorktreeError> {
+    if let Some(path) = &request.path {
+        require_absolute(path)?;
+    }
     if request.name.trim().is_empty() {
         return Err(WorktreeError::InvalidRequest(
             "worktree name must not be empty".to_string(),
@@ -369,6 +454,15 @@ fn validate_create_request(request: &WorktreeCreateRequest) -> Result<(), Worktr
         return Err(WorktreeError::InvalidRequest(
             "choose either branch or new_branch, not both".to_string(),
         ));
+    }
+    // `git worktree add` would read it as an option: `-Bname` resets the branch `name`. No branch
+    // can have such a name.
+    if let Some(branch) = &request.branch
+        && branch.starts_with('-')
+    {
+        return Err(WorktreeError::InvalidRequest(format!(
+            "{branch:?} is not a branch name"
+        )));
     }
     Ok(())
 }
@@ -515,12 +609,13 @@ fn worktree_is_dirty(cwd: &Path) -> bool {
     .is_none_or(|status| !status.trim().is_empty())
 }
 
-fn worktree_head_is_retained(cwd: &Path) -> bool {
+/// Whether a branch or tag contains `head`, a revision that Git reads in `cwd`.
+fn head_is_retained(cwd: &Path, head: &str) -> bool {
     run_git(
         cwd,
         &[
             "for-each-ref",
-            "--contains=HEAD",
+            &format!("--contains={head}"),
             "--format=%(refname)",
             "--count=1",
             "refs/heads/",
@@ -543,32 +638,66 @@ fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn direnv_file_for(cwd: &Path) -> Option<PathBuf> {
-    let mut current = cwd.to_path_buf();
-    loop {
-        let envrc = current.join(".envrc");
-        if envrc.exists() {
-            return Some(envrc);
-        }
-        if !current.pop() {
-            return None;
-        }
+const DIRENV_NOT_ALLOWED: &str = "direnv_allow is enabled, but the .envrc of the new worktree was \
+    not allowed: it is neither a file inside the worktree nor a link to the .envrc of the main \
+    worktree. Check it, then run `direnv allow` in the worktree.";
+
+/// What the `.envrc` of a new worktree is.
+#[derive(Debug, PartialEq, Eq)]
+enum DirenvFile {
+    /// There is none.
+    Missing,
+    /// A file that belongs to the repository, at this path in the worktree.
+    Trusted(PathBuf),
+    /// A link to somewhere else, or no readable file.
+    Elsewhere,
+}
+
+/// Classify the `.envrc` of `worktree`. Directories above are not searched.
+///
+/// A link is trusted when it stays inside the worktree or names the `.envrc` of `main_worktree`,
+/// which is how setup shares an ignored one. Any other link could lead to a file that has nothing
+/// to do with the repository.
+fn direnv_file_in(worktree: &Path, main_worktree: &Path) -> DirenvFile {
+    let envrc = worktree.join(".envrc");
+    if envrc.symlink_metadata().is_err() {
+        return DirenvFile::Missing;
+    }
+    let is_inside = || {
+        envrc
+            .canonicalize()
+            .ok()
+            .zip(worktree.canonicalize().ok())
+            .is_some_and(|(target, worktree)| target.starts_with(worktree))
+    };
+    let links_to_main = || {
+        envrc.read_link().is_ok_and(|link| {
+            let link = worktree.join(link);
+            link.file_name() == envrc.file_name()
+                && link
+                    .parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .zip(main_worktree.canonicalize().ok())
+                    .is_some_and(|(parent, main)| parent == main)
+        })
+    };
+    if envrc.is_file() && (is_inside() || links_to_main()) {
+        DirenvFile::Trusted(envrc)
+    } else {
+        DirenvFile::Elsewhere
     }
 }
 
-fn allow_direnv_for_worktree(path: &Path) -> Result<(), WorktreeError> {
-    let Some(envrc) = direnv_file_for(path) else {
-        return Ok(());
-    };
+fn allow_direnv(worktree: &Path, envrc: &Path) -> Result<(), WorktreeError> {
     let output = Command::new("direnv")
         .arg("allow")
-        .arg(&envrc)
-        .current_dir(path)
+        .arg(envrc)
+        .current_dir(worktree)
         .output()
         .map_err(|error| {
             WorktreeError::Setup(format!(
                 "direnv_allow is enabled, but `direnv allow {}` could not run: {error}",
-                display_from_current_dir(&envrc)
+                display_from_current_dir(envrc)
             ))
         })?;
     if output.status.success() {
@@ -576,7 +705,7 @@ fn allow_direnv_for_worktree(path: &Path) -> Result<(), WorktreeError> {
     }
     Err(WorktreeError::Setup(format!(
         "direnv_allow is enabled, but `direnv allow {}` failed with status {}: {}",
-        display_from_current_dir(&envrc),
+        display_from_current_dir(envrc),
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     )))
@@ -652,24 +781,53 @@ const fn base_ref_from_config(config: WorktreeBaseRefConfig) -> WorktreeBaseRef 
     }
 }
 
+/// Longest slug taken from a name as it is. File systems and Git limit a name to 255 bytes, which
+/// must also hold a `free_slug` suffix and Git's `.lock`.
+const MAX_SLUG_BYTES: usize = 200;
+
+/// One directory and branch name component for `value`: never empty, never `.` or `..`, without a
+/// path separator, and valid in a Git ref.
+///
+/// ASCII letters, digits, `-`, `_` and `.` are kept, anything else becomes `-`. When that loses
+/// what tells names apart, because a letter was replaced, nothing was left or the name is too
+/// long, a digest of the name is added, so different names stay different and the same name keeps
+/// giving the same slug.
 fn slugify(value: &str) -> String {
+    let value = value.trim();
     let mut slug = String::new();
-    for character in value.trim().chars() {
+    for character in value.chars() {
         if character.is_ascii_alphanumeric() {
             slug.push(character.to_ascii_lowercase());
-        } else if matches!(character, '-' | '_' | '.') {
+        } else if matches!(character, '-' | '_') || character == '.' && !slug.ends_with('.') {
             slug.push(character);
-        } else if !slug.ends_with('-') {
+        } else if character != '.' && !slug.ends_with('-') {
             slug.push('-');
         }
     }
-    slug.trim_matches('-').to_string()
+    // Git refuses components that start or end with a dot or end in `.lock`.
+    let mut slug = slug.trim_matches(['-', '.']).to_owned();
+    if let Some(stem) = slug.strip_suffix(".lock") {
+        slug = format!("{stem}-lock");
+    }
+    let lost_letters = value
+        .chars()
+        .any(|character| !character.is_ascii() && character.is_alphanumeric());
+    if !slug.is_empty() && !lost_letters && slug.len() <= MAX_SLUG_BYTES {
+        return slug;
+    }
+    slug.truncate(MAX_SLUG_BYTES);
+    let stem = match slug.trim_end_matches(['-', '.']) {
+        "" => "worktree",
+        stem => stem,
+    };
+    let digest = hex::encode(&Sha256::digest(value.as_bytes())[..4]);
+    format!("{stem}-{digest}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        create_worktree, direnv_file_for, list_worktrees, remove_worktree, slugify,
+        DirenvFile, create_worktree, direnv_file_in, list_worktrees, remove_worktree, slugify,
         validate_registered_worktree,
     };
     use bcode_worktree_models::WorktreeCreateRequest;
@@ -794,6 +952,46 @@ mod tests {
     fn slugify_normalizes_task_names() {
         assert_eq!(slugify("Feature Auth"), "feature-auth");
         assert_eq!(slugify(" fix:issue!! "), "fix-issue");
+        assert_eq!(slugify("v1.2_rc"), "v1.2_rc");
+        assert_eq!(slugify("src/a..b.lock"), "src-a.b-lock");
+        assert_eq!(slugify("fix – auth"), "fix-auth");
+    }
+
+    #[test]
+    fn every_name_gets_its_own_worktree_below_the_root() {
+        let repo = TempRepo::init();
+        let config = bcode_config::BcodeConfig::default();
+        let root = super::configured_root(&config, &repo.root).expect("root");
+        let long = "long ".repeat(100);
+        let longer = format!("{long}er");
+        let names = [
+            "修正",
+            "設定",
+            "修正 auth",
+            "設定 auth",
+            "auth",
+            "café",
+            "🙂",
+            "---",
+            ".",
+            "..",
+            "../..",
+            "/",
+            ".git",
+            "a.lock",
+            &long,
+            &longer,
+        ];
+        let mut paths = std::collections::BTreeSet::new();
+        for name in names {
+            let created = create_worktree(&config, &create_request(name), &repo.root)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(created.path.parent(), Some(root.as_path()), "{name}");
+            assert!(created.path.file_name().is_some(), "{name}");
+            assert!(created.path.join("README.md").is_file(), "{name}");
+            assert!(paths.insert(created.path), "{name} shares a directory");
+        }
+        assert!(!root.join(".git").exists());
     }
 
     #[test]
@@ -1208,22 +1406,149 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn direnv_file_for_finds_parent_envrc() {
-        let temp = TempDir::new().expect("tempdir");
-        let nested = temp.path().join("a/b");
-        std::fs::create_dir_all(&nested).expect("nested dir");
-        let envrc = temp.path().join(".envrc");
-        std::fs::write(&envrc, "use flake\n").expect("envrc");
+    fn an_envrc_that_setup_links_to_the_main_worktree_is_trusted() {
+        let repo = TempRepo::init();
+        std::fs::write(repo.root.join(".envrc"), "use flake\n").expect("ignored envrc");
+        std::fs::write(
+            repo.root.join("worktree.config.toml"),
+            "symlinks = [\".envrc\"]\n",
+        )
+        .expect("setup config");
+        let mut request = create_request("Setup Link");
+        request.no_setup = false;
 
-        assert_eq!(direnv_file_for(&nested), Some(envrc));
+        let response = create_worktree(&bcode_config::BcodeConfig::default(), &request, &repo.root)
+            .expect("worktree with setup");
+
+        let envrc = response.path.join(".envrc");
+        assert!(envrc.is_symlink());
+        assert_eq!(
+            direnv_file_in(&response.path, &response.repo_root),
+            DirenvFile::Trusted(envrc)
+        );
     }
 
     #[test]
-    fn direnv_file_for_returns_none_without_envrc() {
+    fn direnv_trusts_only_the_envrc_of_the_repository() {
         let temp = TempDir::new().expect("tempdir");
+        let worktree = temp.path().join("root/worktree");
+        std::fs::create_dir_all(&worktree).expect("worktree dir");
+        let above = temp.path().join(".envrc");
+        std::fs::write(&above, "use flake\n").expect("envrc above");
+        let main = temp.path().join("main");
+        std::fs::create_dir_all(&main).expect("main worktree dir");
+        assert_eq!(direnv_file_in(&worktree, &main), DirenvFile::Missing);
 
-        assert_eq!(direnv_file_for(temp.path()), None);
+        let own = worktree.join(".envrc");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = |target: &Path| {
+                symlink(target, &own).expect("link");
+                let found = direnv_file_in(&worktree, &main);
+                std::fs::remove_file(&own).expect("remove link");
+                found
+            };
+            let shared = main.join(".envrc");
+            assert_eq!(link(&above), DirenvFile::Elsewhere);
+            assert_eq!(link(&shared), DirenvFile::Elsewhere, "it does not exist");
+            // The main worktree's own file may in turn be a link that the user made.
+            symlink(&above, &shared).expect("shared link");
+            assert_eq!(link(&shared), DirenvFile::Trusted(own.clone()));
+            assert_eq!(
+                link(Path::new("../../main/.envrc")),
+                DirenvFile::Trusted(own.clone())
+            );
+            assert_eq!(link(&above), DirenvFile::Elsewhere);
+        }
+        std::fs::write(&own, "use flake\n").expect("own envrc");
+        assert_eq!(direnv_file_in(&worktree, &main), DirenvFile::Trusted(own));
+    }
+
+    #[test]
+    fn a_worktree_whose_directory_is_gone_can_be_removed() {
+        let repo = TempRepo::init();
+        let config = bcode_config::BcodeConfig::default();
+        let registrations = || {
+            let output = super::run_git(&repo.root, &["worktree", "list", "--porcelain"]).unwrap();
+            output.matches("worktree ").count()
+        };
+        let mut request = create_request("gone");
+        let on_branch = create_worktree(&config, &request, &repo.root).expect("on a branch");
+        request.name = "detached".to_owned();
+        request.detach = true;
+        let detached = create_worktree(&config, &request, &repo.root).expect("detached");
+        run(
+            &detached.path,
+            &["commit", "--allow-empty", "-m", "only here"],
+        );
+        std::fs::remove_dir_all(&on_branch.path).expect("delete directory");
+        std::fs::remove_dir_all(&detached.path).expect("delete directory");
+
+        // Not resolved by the caller, as the `worktree.remove` tool passes it.
+        let unresolved = repo.root.join("../").join(repo.root.file_name().unwrap());
+        let unresolved = unresolved.join(".bcode/worktrees/gone");
+        remove_worktree(&repo.root, &unresolved, false).expect("remove registration");
+        assert_eq!(registrations(), 2);
+
+        let error = remove_worktree(&repo.root, &detached.path, false).expect_err("commit at risk");
+        assert!(error.to_string().contains("not verifiably retained"));
+        assert_eq!(registrations(), 2);
+        remove_worktree(&repo.root, &detached.path, true).expect("forced");
+        assert_eq!(registrations(), 1);
+
+        let error = remove_worktree(&repo.root, &detached.path, true).expect_err("none left");
+        assert!(error.to_string().contains("not a registered worktree"));
+    }
+
+    #[test]
+    fn a_branch_cannot_pass_options_to_git() {
+        let repo = TempRepo::init();
+        run(&repo.root, &["checkout", "-b", "feature"]);
+        run(&repo.root, &["commit", "--allow-empty", "-m", "unpushed"]);
+        let unpushed = super::run_git(&repo.root, &["rev-parse", "feature"]);
+        run(&repo.root, &["checkout", "-"]);
+        let mut request = create_request("option");
+        request.branch = Some("-Bfeature".to_owned());
+
+        let error = create_worktree(&bcode_config::BcodeConfig::default(), &request, &repo.root)
+            .expect_err("option refused");
+
+        assert!(error.to_string().contains("not a branch name"), "{error}");
+        assert_eq!(
+            super::run_git(&repo.root, &["rev-parse", "feature"]),
+            unpushed
+        );
+    }
+
+    #[test]
+    fn relative_paths_are_refused() {
+        let repo = TempRepo::init();
+        let relative = Path::new("relative");
+        let mut request = create_request("relative");
+        let config = bcode_config::BcodeConfig::default();
+        let refusals = [
+            list_worktrees(relative).map(drop),
+            remove_worktree(&repo.root, relative, true).map(drop),
+            remove_worktree(relative, &repo.root, true).map(drop),
+            validate_registered_worktree(&repo.root, relative).map(drop),
+            create_worktree(&config, &request, relative).map(drop),
+            {
+                request.path = Some(relative.to_path_buf());
+                create_worktree(&config, &request, &repo.root).map(drop)
+            },
+        ];
+        for refusal in refusals {
+            let error = refusal.expect_err("relative path refused").to_string();
+            assert!(error.contains("relative path"), "{error}");
+        }
+        assert_eq!(
+            list_worktrees(&repo.root).expect("list").worktrees.len(),
+            1,
+            "nothing was created"
+        );
     }
 
     #[test]
