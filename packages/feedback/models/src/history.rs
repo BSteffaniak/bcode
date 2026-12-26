@@ -123,7 +123,10 @@ pub enum FeedbackChange {
         /// Who filed it.
         reporter: ReporterKind,
     },
-    /// The problem happened again: a report became an occurrence, or repeated one.
+    /// A report became an occurrence, or repeated one.
+    ///
+    /// The report that filed the item is its first occurrence ([`Matcher::Origin`]), not a
+    /// recurrence.
     Occurred {
         /// The occurrence.
         occurrence: u64,
