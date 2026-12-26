@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
 /// Plugin configuration under `plugins.config."bcode.codex-harness"`.
+///
+/// Unknown keys at this level are ignored; [`InstanceConfig`] rejects them.
 #[derive(Debug, Default, Deserialize)]
 pub struct Config {
     /// Absolute working directory for account inspection and login. Defaults to the instance's
@@ -25,6 +27,9 @@ pub struct InstanceConfig {
     /// Absolute native `CODEX_HOME` (configuration and credential namespace).
     pub codex_home: String,
     /// Version reported by `codex --version` when the instance was prepared.
+    ///
+    /// Sessions do not require the installed CLI to match it, but a prepared native login
+    /// plan names it as the version the client must find.
     pub exact_version: String,
 }
 

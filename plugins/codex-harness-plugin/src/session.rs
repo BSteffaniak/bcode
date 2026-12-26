@@ -163,7 +163,9 @@ impl CodexSession {
     /// Open with optional model selection and host-supplied bridged tool advertisements.
     ///
     /// Advertisements carry zero execution authority; bridged tool calls remain inert until
-    /// the host binds `harness-tool-queue/v1` for this session and generation.
+    /// the host binds `harness-tool-queue/v1` for this session and generation. Invalid or
+    /// reserved-name advertisements are skipped. A resume sends native no tool declarations,
+    /// including parent assistance; these advertisements only map the names of later calls.
     ///
     /// # Errors
     /// Same as [`Self::open_with_model`]; oversized advertisement lists are rejected before launch.
@@ -599,6 +601,8 @@ impl CodexSession {
     /// Deliver once; an uncertain delivery fences subsequent submissions for the rest of this
     /// session. Native rejection and uncertain delivery are reported in the receipt's state,
     /// and an exact retry of the last submission returns its recorded receipt.
+    /// If native rejects the first `NextTurn` of a fresh or resumed thread, later ones are
+    /// not admitted.
     ///
     /// Host must admit each older identity exactly once; this adapter is not a durable dedup store.
     ///
@@ -774,7 +778,8 @@ impl CodexSession {
 
     /// Request interruption of the retained named native turn; acknowledgment is not settlement.
     /// Native checks precede a generic interrupt operation, so this is not an atomic
-    /// expected-turn fence across a concurrent native turn transition.
+    /// expected-turn fence across a concurrent native turn transition. A failed native call
+    /// other than a rejection also closes the transport.
     ///
     /// # Errors
     /// Rejects stale generations, empty or oversized turn identities, a turn other than the
@@ -824,7 +829,8 @@ impl CodexSession {
     /// approval/sandbox/collaboration settings: `Default` selects `untrusted` approval and
     /// restores the opening sandbox, `AcceptEdits` selects `on-request` approval with a
     /// workspace-write sandbox, and `Plan` is `Default` with native plan collaboration mode.
-    /// Acknowledgment is not proof of native effect; an uncertain call is never replayed.
+    /// Acknowledgment is not proof of native effect; an uncertain call closes the transport
+    /// and is never replayed.
     ///
     /// # Errors
     /// Rejects stale or uncertain transport, plan mode without a known native model, and

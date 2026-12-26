@@ -40,6 +40,8 @@ pub enum CodexError {
     /// The request does not match the retained owner, generation, identity or flow.
     #[error("stale Codex session generation or native identity")]
     Stale,
+    /// The backend or native CLI cannot do what was asked, or cannot do it in the current
+    /// state, such as a `NextTurn` before the previous turn completes.
     #[error("operation unsupported by this Codex backend")]
     Unsupported,
 }

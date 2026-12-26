@@ -262,7 +262,8 @@ impl Queue {
     ///
     /// # Errors
     /// Returns `Err(())` when the scope, protocol version, request identity, or payload shape
-    /// does not match a live pending operation.
+    /// does not match a live pending operation. A payload shape error still consumes the
+    /// operation, so no reply to its native call is produced.
     #[allow(clippy::result_unit_err)]
     pub fn complete(
         &mut self,
