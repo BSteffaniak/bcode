@@ -59,6 +59,10 @@ pub struct LaunchOptions {
     /// always enables deep capture of its synthetic data.
     pub deep: bool,
     /// Finite host lifetime, from 1 to 86400; expiry only stops observation.
+    ///
+    /// With [`start`], the daemon closes its endpoint after about 60 seconds without a connected
+    /// browser, also before the first one. The host keeps running but can no longer observe;
+    /// launch again.
     pub lifetime_seconds: u64,
     /// Explicitly open browser on serving host even over SSH. No browser is opened for a
     /// non-loopback listener or when `no_open` is set.
