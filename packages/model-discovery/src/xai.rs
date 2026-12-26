@@ -14,6 +14,8 @@ const XAI_API_KEY_ENV: &str = "XAI_API_KEY";
 
 /// Discover live xAI models using the provided API key or environment.
 ///
+/// The API request has no timeout.
+///
 /// # Errors
 ///
 /// Returns an error when no API key is provided or set in `XAI_API_KEY`, the HTTP client cannot be

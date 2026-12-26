@@ -18,7 +18,8 @@ struct Cli {
 enum Command {
     /// Generate an Amazon Bedrock live model snapshot.
     Bedrock {
-        /// Comma-separated AWS regions to query.
+        /// Comma-separated AWS regions to query (falls back to
+        /// `BCODE_MODEL_DISCOVERY_BEDROCK_REGIONS` env var).
         #[arg(long, value_delimiter = ',')]
         regions: Vec<String>,
         /// Fail rather than write a snapshot when pricing cannot be loaded or matched.

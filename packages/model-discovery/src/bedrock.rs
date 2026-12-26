@@ -1,4 +1,9 @@
 //! Amazon Bedrock live model discovery.
+//!
+//! A model found in several regions gets one entry. Its pricing comes from the first of the given
+//! regions with a price match, and its other metadata from the first region listing it. Of the
+//! capabilities, only input and output modalities are discovered; `false` or `None` for the others
+//! does not mean unsupported. An empty region list gives an empty snapshot.
 
 use crate::{Error, Result, generated_at};
 use aws_config::BehaviorVersion;
