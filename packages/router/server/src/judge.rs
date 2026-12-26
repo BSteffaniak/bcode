@@ -388,6 +388,11 @@ async fn attempt(
     }
 }
 
+/// Returns an estimated cost for display, or `None` if it leaves out an unknown price.
+pub fn known_cost(model: &RouteableModel, estimated_cost: f64) -> Option<f64> {
+    model.metadata.has_known_price.then_some(estimated_cost)
+}
+
 fn in_judge_cooldown(state: &AppState, provider: &ProviderId) -> bool {
     state.judge_cooldowns.lock().is_ok_and(|cooldowns| {
         cooldowns
@@ -466,7 +471,7 @@ impl Call<'_> {
                 "model_id": event.selected_model,
                 "provider": event.provider,
                 "upstream_model": event.upstream_model,
-                "estimated_cost": event.estimated_cost,
+                "estimated_cost": known_cost(model, event.estimated_cost),
                 "latency_ms": event.latency_ms,
                 "status_code": event.status_code,
                 "provider_error": event.provider_error,

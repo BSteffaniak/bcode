@@ -1132,8 +1132,8 @@ pub struct ModelConfig {
     /// size from any source is not selected for chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
-    /// Price per million input tokens; `0` means free. A live provider price takes precedence.
-    /// This and the output price are resolved on their own.
+    /// Price per million input tokens; `0` means free. It takes precedence over the price that the
+    /// provider reports. This and the output price are resolved on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cost_per_million: Option<f64>,
     /// Price per million output tokens, like the input price.
@@ -1142,8 +1142,8 @@ pub struct ModelConfig {
     /// Ranking score, higher being stronger. Inferred from `capabilities` when unset.
     #[serde(default)]
     pub quality: Option<u8>,
-    /// Capability names; unrecognized ones are dropped. Live provider capabilities take
-    /// precedence.
+    /// Capability names; unrecognized ones are dropped. They take precedence over what the
+    /// provider reports.
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// Key/value labels matched by selectors, rules and provider attribute mappings.

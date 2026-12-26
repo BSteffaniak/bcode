@@ -98,16 +98,9 @@ cp brouter.example.toml brouter.toml
 cargo run -p brouter_cli -- serve --config brouter.toml
 ```
 
-Currently, when a provider's live model list includes a configured model, the
-server replaces that model's `capabilities` with the few it can derive from the
-list, dropping `code`, `reasoning`, `local`, and `embeddings`. Requests that need
-those are then rejected. To keep the configured capabilities, turn introspection
-off for the provider, here `openai`:
-
-```toml
-[providers.openai.introspection]
-disabled = true
-```
+The `capabilities` and prices that you configure for a model replace what the
+provider reports about it. That holds for a price of 0 too, which switches off cost
+limits for the model. brouter warns if it replaces a known price.
 
 brouter also sends `reasoning_effort` with chat requests that do not set it, and
 `service_tier` for models with a `latency_class` attribute. If an
@@ -265,9 +258,6 @@ kind = "open-ai-compatible"
 base_url = "http://localhost:11434/v1"
 timeout_ms = 60000
 
-[providers.ollama.introspection]
-disabled = true # keeps the capabilities configured below
-
 [models.local]
 provider = "ollama"
 model = "qwen2.5-coder:7b"
@@ -316,9 +306,6 @@ api_key_env = "OPENAI_API_KEY"
 timeout_ms = 60000
 # Optional provider-level per-request budget.
 # max_estimated_cost = 0.05
-
-[providers.openai.introspection]
-disabled = true # keeps the configured model capabilities
 ```
 
 Embeddings model:

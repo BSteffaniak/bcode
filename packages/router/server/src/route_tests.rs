@@ -505,6 +505,35 @@ async fn an_unknown_group_is_an_error_that_names_it() {
     assert_eq!(provider.requests().len(), 1);
 }
 
+#[tokio::test]
+async fn an_attempt_without_known_prices_has_no_known_cost() {
+    let provider = Provider::choosing("fair").await;
+    for (price, is_known) in [(json!(0.0), true), (json!(null), false)] {
+        let config = parse(
+            config(&provider, &provider),
+            &json!({"models": {
+                "good": {"input_cost_per_million": price},
+                "fair": {"input_cost_per_million": price},
+            }}),
+        );
+        let telemetry = TelemetryStore::memory();
+        let app = build_app(&config, telemetry.clone());
+        let request = request(&json!({"metadata": {"session_id": "s"}}));
+        assert_eq!(chat(&app, &request).await.status(), StatusCode::OK);
+
+        let costs = events(&telemetry)
+            .await
+            .into_iter()
+            .filter_map(|event| event.payload.get("estimated_cost").cloned())
+            .collect::<Vec<_>>();
+        assert_ne!(costs, Vec::<Value>::new());
+        assert!(
+            costs.iter().all(|cost| cost.is_number() == is_known),
+            "{costs:?}"
+        );
+    }
+}
+
 /// A session can pay two judged answers and one more answer. Each judge attempt costs
 /// 0.001 and each answer 0.0005, as input is free.
 fn session_config(provider: &Provider) -> BrouterConfig {

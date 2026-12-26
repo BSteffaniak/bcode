@@ -144,7 +144,7 @@ pub fn build_judge_prompt(question: &JudgeQuestion<'_>) -> String {
         .enumerate()
         .map(|(i, c)| {
             format!(
-                "  {}. {} | provider: {} | capabilities: [{}] | attributes: [{}] | badges: [{}] | quality: {} | est. cost: ${} | score: {}",
+                "  {}. {} | provider: {} | capabilities: [{}] | attributes: [{}] | badges: [{}] | quality: {} | est. cost: {} | score: {}",
                 i + 1,
                 c.model_id,
                 c.provider,
@@ -152,7 +152,11 @@ pub fn build_judge_prompt(question: &JudgeQuestion<'_>) -> String {
                 format_attributes(&c.attributes),
                 c.display_badges.join(", "),
                 c.quality,
-                c.estimated_cost,
+                if c.metadata.has_known_price {
+                    format!("${}", c.estimated_cost)
+                } else {
+                    "unknown".to_string()
+                },
                 c.score
             )
         })
@@ -379,6 +383,24 @@ mod tests {
 
     fn answer(content: &str) -> Value {
         json!({"choices": [{"message": {"role": "assistant", "content": content}}]})
+    }
+
+    #[test]
+    fn the_judge_is_told_that_a_price_is_unknown() {
+        let mut free = candidate("free", 2.0);
+        free.metadata.has_known_price = true;
+        let shortlist = [free, candidate("unknown", 1.0)];
+        let prompt = build_judge_prompt(&JudgeQuestion {
+            prompt: "",
+            features: &crate::analyze_chat_request(&empty_request(), true),
+            objective: RoutingObjective::Balanced,
+            shortlist: &shortlist,
+            resource_summary: &[],
+        });
+
+        let line = |id: &str| prompt.lines().find(|line| line.contains(id));
+        assert!(line(". free |").is_some_and(|line| line.contains("est. cost: $0 ")));
+        assert!(line(". unknown |").is_some_and(|line| line.contains("est. cost: unknown ")));
     }
 
     #[test]

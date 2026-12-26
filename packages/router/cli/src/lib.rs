@@ -647,10 +647,7 @@ fn print_candidate_summary(payload: &serde_json::Value, selected: &str) {
             .and_then(serde_json::Value::as_f64)
             .unwrap_or(0.0);
         let delta = score - top_score;
-        let cost = candidate
-            .get("estimated_cost")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0);
+        let cost = shown_cost(candidate);
         let reasons = candidate
             .get("reasons")
             .and_then(serde_json::Value::as_array)
@@ -659,9 +656,17 @@ fn print_candidate_summary(payload: &serde_json::Value, selected: &str) {
             .filter_map(serde_json::Value::as_str)
             .collect::<Vec<_>>()
             .join("; ");
-        println!(
-            "          {marker} {model}: score={score:.2} Δ={delta:.2} cost=${cost:.6} {reasons}"
-        );
+        println!("          {marker} {model}: score={score:.2} Δ={delta:.2} cost={cost} {reasons}");
+    }
+}
+
+/// Returns the estimated cost of a candidate or an attempt for display. Without known
+/// prices the estimate is too low. Events of old versions do not say whether they were known.
+fn shown_cost(candidate: &serde_json::Value) -> String {
+    let has_known_price = candidate["metadata"]["has_known_price"].as_bool();
+    match candidate["estimated_cost"].as_f64() {
+        Some(cost) if has_known_price != Some(false) => format!("${cost:.6}"),
+        _ => "unknown".to_string(),
     }
 }
 
@@ -672,17 +677,14 @@ fn print_judge_attempt_event(event: &RoutingEvent) {
         .and_then(serde_json::Value::as_u64)
         .map_or_else(|| "error".to_string(), |status| status.to_string());
     println!(
-        "{}  judge  {} status={} cost=${:.6} request={} event={}",
+        "{}  judge  {} status={} cost={} request={} event={}",
         event.timestamp_ms,
         payload
             .get("model_id")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("<unknown>"),
         status,
-        payload
-            .get("estimated_cost")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or_default(),
+        shown_cost(payload),
         event.request_id,
         event.event_id
     );
@@ -1771,6 +1773,19 @@ const OBJECTIVES: [&str; 7] = [
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unknown_price_is_not_shown_as_free() {
+        let cost = |known: Option<bool>| {
+            super::shown_cost(&serde_json::json!({
+                "estimated_cost": 0.0,
+                "metadata": {"has_known_price": known},
+            }))
+        };
+        assert_eq!(cost(Some(false)), "unknown");
+        assert_eq!(cost(Some(true)), "$0.000000");
+        assert_eq!(cost(None), "$0.000000");
+    }
+
     use super::*;
 
     fn first_message(arguments: &[&str]) -> Option<bool> {

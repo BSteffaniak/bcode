@@ -26,7 +26,9 @@ use brouter_router_models::{
 };
 use thiserror::Error;
 
-pub use validation::{ConfigProblem, validate_config, validate_config_warnings};
+pub use validation::{
+    ConfigProblem, hidden_price_warnings, validate_config, validate_config_warnings,
+};
 
 /// Configuration loading and validation error.
 #[derive(Debug, Error)]
@@ -867,7 +869,7 @@ pub fn routeable_models(config: &BrouterConfig) -> Vec<RouteableModel> {
 /// * Virtual service tier and reasoning effort variants of the above.
 ///
 /// A configured model whose context window cannot be resolved gets `0`. For any model,
-/// a price that cannot be resolved is `0` too, so cost estimates treat it as free.
+/// a price that cannot be resolved is `0` too, and `metadata.has_known_price` is false.
 #[must_use]
 pub fn routeable_models_with_introspection(
     config: &BrouterConfig,
@@ -1149,18 +1151,7 @@ fn model_config_to_routeable(
     id: &str,
     model: &brouter_config_models::ModelConfig,
 ) -> RouteableModel {
-    let provider = config.providers.get(&model.provider);
-    let catalog_model = provider.and_then(|provider| {
-        catalog.find(
-            provider.kind(),
-            &provider_family(
-                &model.provider,
-                provider.kind(),
-                provider.base_url.as_deref(),
-            ),
-            &model.model,
-        )
-    });
+    let catalog_model = cataloged_model(config, catalog, model);
     let live_model = live_catalog_model(snapshots, &model.provider, &model.model);
     let resolved = resolve_model_metadata(model, live_model, catalog_model);
     RouteableModel {
@@ -1179,6 +1170,21 @@ fn model_config_to_routeable(
         max_estimated_cost: model.max_estimated_cost,
         metadata: resolved.metadata,
     }
+}
+
+/// Finds a configured model in the fallback catalog.
+fn cataloged_model<'a>(
+    config: &BrouterConfig,
+    catalog: &'a FallbackCatalog,
+    model: &brouter_config_models::ModelConfig,
+) -> Option<&'a brouter_catalog_models::CatalogModelMetadata> {
+    let provider = config.providers.get(&model.provider)?;
+    let family = provider_family(
+        &model.provider,
+        provider.kind(),
+        provider.base_url.as_deref(),
+    );
+    catalog.find(provider.kind(), &family, &model.model)
 }
 
 #[derive(Debug, Clone)]
@@ -1324,7 +1330,8 @@ fn resolve_cost(
     )
 }
 
-/// Resolves one price from its override, live, configured and catalog values.
+/// Resolves one price from its override, configured, live and catalog values. A
+/// configured price of 0 is a price like any other.
 fn resolve_price(
     overridden: Option<f64>,
     live: Option<&MetadataField<f64>>,
@@ -1345,10 +1352,10 @@ fn resolve_price(
         MetadataOverrideMode::Force,
         MetadataSource::UserForcedOverride,
     )
-    .or_else(|| live.and_then(|field| Some((field.value?, field.provenance.clone()))))
     .or_else(|| {
         configured.map(|price| (price, MetadataProvenance::new(MetadataSource::UserConfig)))
     })
+    .or_else(|| live.and_then(|field| Some((field.value?, field.provenance.clone()))))
     .or_else(|| {
         overridden(
             MetadataOverrideMode::Fallback,
@@ -1386,17 +1393,19 @@ fn resolve_capabilities(
             override_provenance(override_config, MetadataSource::UserForcedOverride),
         );
     }
+    // Providers report few capabilities or none, so what the user knows counts more.
+    let configured = parse_capabilities(&model.capabilities);
+    if !configured.is_empty() {
+        return (
+            configured,
+            MetadataProvenance::new(MetadataSource::UserConfig),
+        );
+    }
     if let Some(field) = live_model.map(|model| &model.fields.capabilities)
         && let Some(value) = field.value.clone()
         && !value.is_empty()
     {
         return (value, field.provenance.clone());
-    }
-    if !model.capabilities.is_empty() {
-        return (
-            parse_capabilities(&model.capabilities),
-            MetadataProvenance::new(MetadataSource::UserConfig),
-        );
     }
     if override_mode == MetadataOverrideMode::Fallback
         && let Some(overrides) = override_config
@@ -1483,18 +1492,9 @@ fn discovered_attributes(
 ) -> std::collections::BTreeMap<String, String> {
     let mut attributes = std::collections::BTreeMap::new();
     attributes.insert("discovered".to_string(), "true".to_string());
-    if catalog_model
-        .fields
-        .input_cost_per_million
-        .value
-        .unwrap_or_default()
-        == 0.0
-        && catalog_model
-            .fields
-            .output_cost_per_million
-            .value
-            .unwrap_or_default()
-            == 0.0
+    let is_free = |price: &MetadataField<f64>| price.value == Some(0.0);
+    if is_free(&catalog_model.fields.input_cost_per_million)
+        && is_free(&catalog_model.fields.output_cost_per_million)
     {
         attributes.insert("billing_class".to_string(), "free".to_string());
     }
@@ -1911,6 +1911,94 @@ mod tests {
         ] {
             assert_eq!(ollama_base_url(host), url, "{host:?}");
         }
+    }
+
+    /// A snapshot of the provider `box` that lists `listed` models with their prices.
+    fn snapshot(listed: &[(&str, Option<f64>)]) -> IntrospectionSnapshot {
+        let source = || MetadataProvenance::new(MetadataSource::ProviderApi);
+        let mut catalog = brouter_introspection_models::ModelCatalogSnapshot::default();
+        for (name, price) in listed {
+            let mut model = CatalogModel {
+                upstream_model: (*name).to_string(),
+                ..CatalogModel::default()
+            };
+            model.fields.context_window = MetadataField::new(1_000, source());
+            model.fields.capabilities = MetadataField::new(vec![ModelCapability::Chat], source());
+            if let Some(price) = price {
+                model.fields.input_cost_per_million = MetadataField::new(*price, source());
+                model.fields.output_cost_per_million = MetadataField::new(*price, source());
+            }
+            catalog.models.insert((*name).to_string(), model);
+        }
+        IntrospectionSnapshot {
+            provider: ProviderId::new("box"),
+            fetched_at_ms: 0,
+            source: brouter_introspection_models::SnapshotSource::provider_api("test"),
+            catalog: Some(catalog),
+            account: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn configured_capabilities_and_prices_win_over_discovered_ones() {
+        let config = parsed(
+            r#"
+            [providers.box]
+            base_url = "http://localhost:1/v1"
+            [models.set]
+            provider = "box"
+            model = "a"
+            capabilities = ["embeddings", "code", "reasoning"]
+            input_cost_per_million = 0.0
+            output_cost_per_million = 0.0
+            [models.unset]
+            provider = "box"
+            model = "b"
+            [models.misspelt]
+            provider = "box"
+            model = "c"
+            capabilities = ["visoin"]
+            "#,
+        );
+        let snapshot = snapshot(&[("a", Some(5.0)), ("b", Some(5.0)), ("c", None)]);
+        let models = routeable_models_with_introspection(&config, &[snapshot]);
+
+        let set = model(&models, "set");
+        assert_eq!(
+            set.capabilities,
+            [
+                ModelCapability::Embeddings,
+                ModelCapability::Code,
+                ModelCapability::Reasoning
+            ]
+        );
+        assert_eq!(set.metadata.capabilities.source, MetadataSource::UserConfig);
+        assert_eq!(set.input_cost_per_million, 0.0);
+        assert_eq!(set.output_cost_per_million, 0.0);
+        assert!(set.metadata.has_known_price);
+        assert_eq!(set.metadata.cost.source, MetadataSource::UserConfig);
+
+        let unset = model(&models, "unset");
+        assert_eq!(unset.capabilities, [ModelCapability::Chat]);
+        assert_eq!(unset.input_cost_per_million, 5.0);
+        let misspelt = model(&models, "misspelt");
+        assert_eq!(misspelt.capabilities, [ModelCapability::Chat]);
+        assert!(!misspelt.metadata.has_known_price);
+    }
+
+    #[test]
+    fn only_a_known_price_of_zero_is_free() {
+        let config = parsed("[providers.box]\nbase_url = \"http://localhost:1/v1\"");
+        let snapshot = snapshot(&[("free", Some(0.0)), ("paid", Some(1.0)), ("unknown", None)]);
+        let models = routeable_models_with_introspection(&config, &[snapshot]);
+        let billing = |id| model(&models, id).attributes.get("billing_class");
+
+        assert_eq!(billing("box/free").map(String::as_str), Some("free"));
+        assert_eq!(billing("box/paid"), None);
+        assert_eq!(billing("box/unknown"), None);
+        assert!(!model(&models, "box/unknown").metadata.has_known_price);
     }
 
     fn model<'a>(models: &'a [RouteableModel], id: &str) -> &'a RouteableModel {

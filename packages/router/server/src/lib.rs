@@ -60,6 +60,7 @@ use tracing::warn;
 
 use crate::budget::{release_budget_reservation, reserve_budget};
 use crate::decision::{Route, RouteInput, decide};
+use crate::judge::known_cost;
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -185,6 +186,7 @@ pub async fn serve(config: BrouterConfig) -> Result<(), ServerError> {
     let telemetry = telemetry_store(&config).await?;
     let api_key = server_api_key(&config)?;
     let snapshots = introspection_snapshots(&config).await;
+    warn_of_hidden_prices(&config, &[], &snapshots);
     let app = build_app_with_api_key_and_introspection(&config, telemetry, api_key, snapshots);
     let listener = tokio::net::TcpListener::bind(address)
         .await
@@ -437,11 +439,28 @@ async fn introspection_snapshots_with_mode(
     merge_configured_resource_pools(config, snapshots)
 }
 
+/// Logs which configured prices of 0 hide a price, except those that did so with the
+/// previous snapshots.
+fn warn_of_hidden_prices(
+    config: &BrouterConfig,
+    previous: &[IntrospectionSnapshot],
+    snapshots: &[IntrospectionSnapshot],
+) {
+    let known = brouter_config::hidden_price_warnings(config, previous);
+    for warning in brouter_config::hidden_price_warnings(config, snapshots) {
+        if !known.iter().any(|known| known.setting == warning.setting) {
+            warn!(%warning, "configuration warning");
+        }
+    }
+}
+
 async fn refresh_runtime_state(
     state: &AppState,
     force_live: bool,
 ) -> Result<Arc<RuntimeRoutingState>, String> {
     let snapshots = introspection_snapshots_with_mode(&state.config, force_live).await;
+    let previous = runtime_snapshot(state);
+    warn_of_hidden_prices(&state.config, &previous.introspection_snapshots, &snapshots);
     let runtime = Arc::new(build_runtime_routing_state(&state.config, snapshots, None));
     *state
         .runtime
@@ -2598,7 +2617,7 @@ async fn record_model_attempt(
                 "upstream_model": model.as_ref().map(|model| model.upstream_model.clone()),
                 "selected_model": decision.selected_model.to_string(),
                 "fallback_used": attempt.model_id != decision.selected_model,
-                "estimated_cost": attempt.estimated_cost,
+                "estimated_cost": model.and_then(|model| known_cost(model, attempt.estimated_cost)),
                 "latency_ms": attempt.latency_ms,
                 "status_code": attempt.status_code,
                 "provider_error": attempt.provider_error,

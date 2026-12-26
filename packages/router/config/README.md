@@ -24,4 +24,6 @@ other defaults before validating. It fails on unknown keys and on every mistake 
 finds, such as an unknown capability in a selector or a negative budget. `validate_config_warnings`
 reports what is allowed but probably not meant, such as a setting without effect.
 
+`hidden_price_warnings` does so for a price of 0 that replaces one that a provider reports.
+
 See the [configuration schema](../docs/config.md) and [example configuration](../brouter.example.toml).

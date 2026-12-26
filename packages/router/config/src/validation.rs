@@ -10,12 +10,13 @@ use brouter_config_models::{
     BrouterConfig, CandidateSelectorConfig, ContextConfig, ContextReportingMode, LlmJudgeConfig,
     ModelConfig, ProviderConfig, ProviderKind, ResourcePoolConfig,
 };
+use brouter_introspection_models::IntrospectionSnapshot;
 use brouter_provider_models::{ModelCapability, RouteableModel};
 use brouter_router_models::PromptIntent;
 
 use crate::{
-    ConfigError, deny_selector, is_openrouter_like, llm_judge_config_or_default, preset_kind,
-    provider_family, routeable_models, routing_profiles,
+    ConfigError, cataloged_model, deny_selector, is_openrouter_like, live_catalog_model,
+    llm_judge_config_or_default, preset_kind, routeable_models, routing_profiles,
 };
 
 /// Something wrong with one setting of a configuration.
@@ -396,6 +397,64 @@ pub fn validate_config_warnings(config: &BrouterConfig) -> Vec<ConfigProblem> {
     profile_warnings(config, &known, &mut warnings);
     rule_warnings(config, &known, &mut warnings);
     judge_warnings(config, &known, &mut warnings);
+    warnings.0.extend(hidden_price_warnings(config, &[]));
+    warnings.0
+}
+
+/// Returns a warning for each configured price of 0 that replaces a positive price.
+///
+/// The other price is the one in `snapshots` or else in the fallback catalog.
+/// [`validate_config_warnings`] includes the result without snapshots. Forced metadata
+/// overrides are taken as meant.
+#[must_use]
+pub fn hidden_price_warnings(
+    config: &BrouterConfig,
+    snapshots: &[IntrospectionSnapshot],
+) -> Vec<ConfigProblem> {
+    let catalog = FallbackCatalog::default();
+    let mut warnings = Problems::default();
+    for (id, model) in &config.models {
+        let live =
+            live_catalog_model(snapshots, &model.provider, &model.model).map(|model| &model.fields);
+        let cataloged = cataloged_model(config, &catalog, model);
+        let forced = model
+            .metadata_overrides
+            .as_ref()
+            .filter(|overrides| overrides.mode == "force");
+        for (name, configured, forced, live, cataloged) in [
+            (
+                "input_cost_per_million",
+                model.input_cost_per_million,
+                forced.and_then(|overrides| overrides.input_cost_per_million),
+                live.and_then(|fields| fields.input_cost_per_million.value),
+                cataloged.and_then(|model| model.input_cost_per_million),
+            ),
+            (
+                "output_cost_per_million",
+                model.output_cost_per_million,
+                forced.and_then(|overrides| overrides.output_cost_per_million),
+                live.and_then(|fields| fields.output_cost_per_million.value),
+                cataloged.and_then(|model| model.output_cost_per_million),
+            ),
+        ] {
+            let hidden = live
+                .map(|price| (price, "its provider reports"))
+                .or_else(|| cataloged.map(|price| (price, "the built-in catalog has")))
+                .filter(|(price, _)| *price > 0.0);
+            if configured == Some(0.0)
+                && forced.is_none()
+                && let Some((price, source)) = hidden
+            {
+                warnings.add(
+                    format!("models.{id}.{name}"),
+                    format!(
+                        "is 0 and replaces the price of {price} that {source}, so cost limits \
+                         and scores take it as free; remove it unless that is meant"
+                    ),
+                );
+            }
+        }
+    }
     warnings.0
 }
 
@@ -704,17 +763,7 @@ fn model_warnings(
     let overrides = model.metadata_overrides.as_ref();
     let applied = overrides.filter(|overrides| overrides.mode != "validate");
     let catalog = FallbackCatalog::default();
-    let cataloged = config.providers.get(&model.provider).and_then(|provider| {
-        catalog.find(
-            provider.kind(),
-            &provider_family(
-                &model.provider,
-                provider.kind(),
-                provider.base_url.as_deref(),
-            ),
-            &model.model,
-        )
-    });
+    let cataloged = cataloged_model(config, &catalog, model);
     let prices = [
         (
             "input_cost_per_million",
@@ -739,7 +788,7 @@ fn model_warnings(
         warnings.add_if(
             has_output && !is_known[index] && is_known[1 - index],
             format!("{path}.{name}"),
-            "is unknown while the other price is set, so it counts as free",
+            "is unknown while the other price is set, so cost estimates are too low",
         );
         warnings.add_if(
             set.is_some_and(|price| price < 0.0) || overridden.is_some_and(|price| price < 0.0),
@@ -969,6 +1018,11 @@ fn is_local_only(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use brouter_introspection_models::{
+        CatalogModel, ModelCatalogSnapshot, ModelMetadataFields, SnapshotSource,
+    };
+    use brouter_provider_models::ProviderId;
+
     use super::*;
     use crate::apply_default_config;
 
@@ -1028,6 +1082,54 @@ mod tests {
     fn a_sound_config_has_no_problems() {
         assert_eq!(mistakes(&base_with("")), Vec::<String>::new());
         assert_eq!(validate_config_warnings(&base_with("")), Vec::new());
+    }
+
+    #[test]
+    fn a_zero_that_hides_a_price_is_a_warning() {
+        let model = |prices: &str| {
+            let config = config(&format!(
+                "[providers.openrouter]\n[models.haiku]\nprovider = \"openrouter\"\n\
+                 model = \"anthropic/claude-3.5-haiku\"\n{prices}"
+            ));
+            move |reported: Option<f64>| {
+                let mut catalog = ModelCatalogSnapshot::default();
+                let mut fields = ModelMetadataFields::default();
+                fields.input_cost_per_million.value = reported;
+                let name = "anthropic/claude-3.5-haiku".to_string();
+                catalog.models.insert(
+                    name.clone(),
+                    CatalogModel {
+                        upstream_model: name,
+                        fields,
+                        ..CatalogModel::default()
+                    },
+                );
+                let snapshot = IntrospectionSnapshot {
+                    provider: ProviderId::new("openrouter"),
+                    fetched_at_ms: 0,
+                    source: SnapshotSource::provider_api("test"),
+                    catalog: Some(catalog),
+                    account: None,
+                    warnings: Vec::new(),
+                };
+                hidden_price_warnings(&config, &[snapshot]).len()
+            }
+        };
+        let zero = "input_cost_per_million = 0.0";
+        assert_eq!(model(zero)(Some(0.8)), 1);
+        assert_eq!(model(zero)(Some(0.0)), 0);
+        assert_eq!(model(zero)(None), 0);
+        assert_eq!(model("input_cost_per_million = 0.5")(Some(0.8)), 0);
+        assert_eq!(model("")(Some(0.8)), 0);
+        let forced = "[models.haiku.metadata_overrides]\nmode = \"force\"\nreason = \"free\"\n\
+                      input_cost_per_million = 0.0";
+        assert_eq!(model(&format!("{zero}\n{forced}"))(Some(0.8)), 0);
+
+        let cataloged = config(&format!(
+            "[providers.openai]\n[models.m]\nprovider = \"openai\"\nmodel = \"gpt-4.1\"\n{zero}"
+        ));
+        let expected = "models.m.input_cost_per_million".to_string();
+        assert!(warnings(&cataloged).contains(&expected));
     }
 
     #[test]

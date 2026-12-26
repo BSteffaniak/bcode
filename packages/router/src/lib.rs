@@ -899,6 +899,8 @@ fn score_model(
     let mut reasons = vec![format!("quality score {}", model.quality)];
     if has_negative_cost_metadata(model) {
         reasons.push("ignored negative cost metadata".to_string());
+    } else if !model.metadata.has_known_price {
+        reasons.push("price unknown, so the estimated cost is too low".to_string());
     }
 
     apply_objective(

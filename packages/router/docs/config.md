@@ -274,11 +274,11 @@ brouter auth openai-codex login --profile openai-max --headless
 
 - `provider` provider ID
 - `model` upstream model name
-- `context_window` optional integer, at least `1`; user-provided context metadata. If omitted, brouter tries user metadata overrides and then the built-in fallback catalog.
-- `input_cost_per_million` optional float; `0` means free. Each price is taken from the first source that has it: the live provider data, this setting, the fallback catalog.
+- `context_window` optional integer, at least `1`; user-provided context metadata. A size that the provider reports takes precedence. If neither is known, brouter tries user metadata overrides and then the built-in fallback catalog.
+- `input_cost_per_million` optional float; `0` means free. Each price is taken from the first source that has it: this setting, the live provider data, the fallback catalog. A price that no source has is shown as unknown and left out of cost estimates. Earlier versions preferred the live price and took `0` as unset; remove a `0` that was only a placeholder, or cost limits do not apply to the model. `brouter serve` and `brouter doctor` warn about a `0` that replaces a price.
 - `output_cost_per_million` optional float
 - `quality` optional integer 0-255
-- `capabilities` array: `chat`, `code`, `json`, `tools`, `vision`, `local`, `reasoning`, `embeddings`
+- `capabilities` array: `chat`, `code`, `json`, `tools`, `vision`, `local`, `reasoning`, `embeddings`. If set, this replaces what the provider reports.
 - `attributes` optional map of arbitrary routing dimensions, for example `latency_class = "priority"`
 - `display_badges` optional array of compact badges exposed in `x-brouter-display-badges`; when omitted, brouter derives badges for known attributes such as `latency_class`
 - `max_estimated_cost` optional float; model-level per-request budget
