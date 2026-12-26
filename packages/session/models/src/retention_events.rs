@@ -916,25 +916,135 @@ fn prompt_submission(
     i.text(&value.text, depth + 1)?;
     i.text(&value.target.turn_id().0, depth + 2)?;
     admission(i, &value.admission, depth + 1)?;
+    i.optional_text(value.redirected_from.as_ref().map(|id| &id.0), depth + 1)?;
     if let Some(descriptor) = &value.execution_descriptor {
-        i.nodes(2, depth + 2)?;
-        i.text(&descriptor.provider, depth + 3)?;
-        i.text(&descriptor.model, depth + 3)?;
-        i.text(&descriptor.config_identity, depth + 3)?;
-        i.optional_text(descriptor.model_profile.as_ref(), depth + 3)?;
-        i.optional_text(descriptor.auth_profile.as_ref(), depth + 3)?;
-        i.optional_text(descriptor.account_reference.as_ref(), depth + 3)?;
-        if let Some(reasoning) = &descriptor.reasoning {
-            i.nodes(1, depth + 4)?;
-            i.optional_text(reasoning.effort.as_ref(), depth + 5)?;
-            i.optional_text(reasoning.summary.as_ref(), depth + 5)?;
-        }
+        execution_descriptor(i, descriptor, depth + 2)?;
     }
     if let Some(work) = &value.work {
         let work = serde_json::to_value(work).unwrap_or(serde_json::Value::Null);
         i.json(&work, depth + 1)?;
     }
     Ok(())
+}
+
+fn work_submission_change(
+    i: &mut Inspector,
+    change: &crate::WorkSubmissionChange,
+    depth: usize,
+) -> Result<(), ObservationRetentionExceeded> {
+    match change {
+        crate::WorkSubmissionChange::Accepted { submission } => {
+            prompt_submission(i, submission, depth)
+        }
+        crate::WorkSubmissionChange::RecoveryAuthorized {
+            expected_accepted_sequence: _,
+            operation_id,
+            descriptor,
+        } => {
+            i.nodes(2, depth)?;
+            i.text(operation_id, depth + 1)?;
+            execution_descriptor(i, descriptor, depth + 1)
+        }
+        change => {
+            let change = serde_json::to_value(change).unwrap_or(serde_json::Value::Null);
+            i.json(&change, depth)
+        }
+    }
+}
+
+/// Destructured in full, here and below, so that the compiler asks for a new field.
+fn execution_descriptor(
+    i: &mut Inspector,
+    descriptor: &crate::SubmissionExecutionDescriptor,
+    depth: usize,
+) -> Result<(), ObservationRetentionExceeded> {
+    let crate::SubmissionExecutionDescriptor {
+        version: _,
+        provider,
+        model,
+        reasoning,
+        model_profile,
+        auth_profile,
+        config_identity,
+        recovery_recipe: recipe,
+        account_reference,
+        startup_selection,
+    } = descriptor;
+    i.nodes(2, depth)?;
+    for text in [provider, model, config_identity] {
+        i.text(text, depth + 1)?;
+    }
+    for text in [model_profile, auth_profile, account_reference] {
+        i.optional_text(text.as_ref(), depth + 1)?;
+    }
+    if let Some(reasoning) = reasoning {
+        i.nodes(1, depth + 2)?;
+        i.optional_text(reasoning.effort.as_ref(), depth + 3)?;
+        i.optional_text(reasoning.summary.as_ref(), depth + 3)?;
+    }
+    if let Some(recipe) = recipe {
+        recovery_recipe(i, recipe, depth + 1)?;
+    }
+    if let Some(choice) = startup_selection {
+        i.collection(choice.settings.len(), depth + 2)?;
+        for text in choice.texts() {
+            i.text(text, depth + 2)?;
+        }
+    }
+    Ok(())
+}
+
+fn recovery_recipe(
+    i: &mut Inspector,
+    recipe: &crate::SubmissionRecoveryRecipe,
+    depth: usize,
+) -> Result<(), ObservationRetentionExceeded> {
+    let crate::SubmissionRecoveryRecipe {
+        version: _,
+        config_source,
+        model_profile,
+        auth_profile,
+        auth_pool,
+    } = recipe;
+    i.nodes(2, depth)?;
+    for text in [model_profile, auth_profile, auth_pool] {
+        i.optional_text(text.as_ref(), depth + 1)?;
+    }
+    let crate::SubmissionConfigSource {
+        schema_version: _,
+        sources,
+        execution_digest,
+        source_presence,
+    } = config_source;
+    i.nodes(2, depth + 1)?;
+    i.text(execution_digest, depth + 2)?;
+    i.collection(source_presence.capacity(), depth + 2)?;
+    i.nodes(source_presence.len(), depth + 3)?;
+    let crate::SubmissionConfigSources {
+        cwd,
+        discovered_paths,
+        exclusive_config_path,
+        base_config_path,
+        env_config_path,
+        cli_config_path,
+        inline_overrides: _,
+        active_context,
+        model_profile,
+    } = sources;
+    i.nodes(2, depth + 2)?;
+    // The capacity of the list is checked before its potentially large contents are visited.
+    i.collection(discovered_paths.capacity(), depth + 3)?;
+    for path in std::iter::once(cwd)
+        .chain(discovered_paths)
+        .chain(exclusive_config_path)
+        .chain(base_config_path)
+        .chain(env_config_path)
+        .chain(cli_config_path)
+    {
+        i.path(path, depth + 4)?;
+    }
+    i.optional_text(active_context.as_ref(), depth + 3)?;
+    i.optional_text(model_profile.as_ref(), depth + 3)
 }
 
 fn durable_composition(
@@ -977,12 +1087,27 @@ fn durable_composition(
         } => {
             i.nodes(2, 3)?;
             i.text(&submission_id.0, 3)?;
-            if let crate::WorkSubmissionChange::Accepted { submission } = change.as_ref() {
-                prompt_submission(i, submission, 4)?;
-            } else {
-                let change = serde_json::to_value(change).unwrap_or(serde_json::Value::Null);
-                i.json(&change, 4)?;
-            }
+            work_submission_change(i, change, 4)?;
+        }
+        SessionEventKind::SubmissionRecoveryAuthorized {
+            submission_id,
+            operation_id,
+            descriptor,
+            ..
+        } => {
+            i.nodes(1, 3)?;
+            i.text(&submission_id.0, 3)?;
+            i.text(operation_id, 3)?;
+            execution_descriptor(i, descriptor, 3)?;
+        }
+        SessionEventKind::SubmissionPendingCancelled {
+            submission_id,
+            operation_id,
+            ..
+        } => {
+            i.nodes(1, 3)?;
+            i.text(&submission_id.0, 3)?;
+            i.text(operation_id, 3)?;
         }
         SessionEventKind::PermissionRequested {
             permission_id,
@@ -1656,18 +1781,6 @@ fn durable_child_and_results(
             i.nodes(1, 3)?;
             i.text(&completion.evaluation_id, 4)?;
         }
-        SessionEventKind::ToolInvocationResultRecorded { record } => {
-            terminal_result_record(i, record)?;
-        }
-        SessionEventKind::ExternalHarnessOperation { operation } => {
-            harness_operation::inspect(i, operation)?;
-        }
-        SessionEventKind::ExternalBackendBound { .. }
-        | SessionEventKind::ExternalSubmissionAccepted { .. }
-        | SessionEventKind::ExternalDeliveryObserved { .. }
-        | SessionEventKind::ExternalObservationRecorded { .. }
-        | SessionEventKind::ExternalInteractionResponded { .. } => external::inspect(i, kind)?,
-        SessionEventKind::TraceEvent { trace: value } => trace(i, value, 3)?,
         SessionEventKind::OutcomeLedgerChanged { ledger } => {
             let ledger = serde_json::to_value(ledger).unwrap_or(serde_json::Value::Null);
             i.json(&ledger, 3)?;
@@ -1681,7 +1794,103 @@ fn durable_child_and_results(
                 i.json(&value, 4)?;
             }
         }
-        _ => return Err(ObservationRetentionExceeded),
+        kind => durable_results_and_external(i, kind)?,
+    }
+    Ok(())
+}
+
+fn durable_results_and_external(
+    i: &mut Inspector,
+    kind: &SessionEventKind,
+) -> Result<(), ObservationRetentionExceeded> {
+    match kind {
+        SessionEventKind::ToolInvocationResultRecorded { record } => {
+            terminal_result_record(i, record)?;
+        }
+        SessionEventKind::ExternalHarnessOperation { operation } => {
+            harness_operation::inspect(i, operation)?;
+        }
+        SessionEventKind::ExternalBackendBound { .. }
+        | SessionEventKind::ExternalSubmissionAccepted { .. }
+        | SessionEventKind::ExternalDeliveryObserved { .. }
+        | SessionEventKind::ExternalObservationRecorded { .. }
+        | SessionEventKind::ExternalInteractionResponded { .. } => external::inspect(i, kind)?,
+        SessionEventKind::TraceEvent { trace: value } => trace(i, value, 3)?,
+        // Inspected before this step. Listed so that the compiler asks for a new kind here.
+        SessionEventKind::SessionCreated { .. }
+        | SessionEventKind::ClientAttached { .. }
+        | SessionEventKind::ClientDetached { .. }
+        | SessionEventKind::UserMessage { .. }
+        | SessionEventKind::AssistantDelta { .. }
+        | SessionEventKind::AssistantMessage { .. }
+        | SessionEventKind::ToolCallRequested { .. }
+        | SessionEventKind::PermissionRequested { .. }
+        | SessionEventKind::PermissionResolved { .. }
+        | SessionEventKind::ModelChanged { .. }
+        | SessionEventKind::SystemMessage { .. }
+        | SessionEventKind::AgentChanged { .. }
+        | SessionEventKind::ModelTurnStarted { .. }
+        | SessionEventKind::ModelTurnFinished { .. }
+        | SessionEventKind::ModelUsage { .. }
+        | SessionEventKind::ContextCompacted { .. }
+        | SessionEventKind::SessionRenamed { .. }
+        | SessionEventKind::SkillInvoked { .. }
+        | SessionEventKind::SkillSuggested { .. }
+        | SessionEventKind::SkillActivated { .. }
+        | SessionEventKind::SkillDeactivated { .. }
+        | SessionEventKind::SkillContextLoaded { .. }
+        | SessionEventKind::SkillInvocationFailed { .. }
+        | SessionEventKind::AssistantReasoningDelta { .. }
+        | SessionEventKind::AssistantReasoningMessage { .. }
+        | SessionEventKind::RuntimeWorkStarted { .. }
+        | SessionEventKind::RuntimeWorkCancelRequested { .. }
+        | SessionEventKind::RuntimeWorkFinished { .. }
+        | SessionEventKind::RuntimeWorkProgress { .. }
+        | SessionEventKind::ModelTurnCancelRequested { .. }
+        | SessionEventKind::WorkingDirectoryChanged { .. }
+        | SessionEventKind::SessionImported { .. }
+        | SessionEventKind::SessionDerived { .. }
+        | SessionEventKind::RalphLifecycle { .. }
+        | SessionEventKind::ReasoningChanged { .. }
+        | SessionEventKind::ToolExchangeRequested { .. }
+        | SessionEventKind::ToolExchangeResolved { .. }
+        | SessionEventKind::ProviderContextCompacted { .. }
+        | SessionEventKind::RequestContextObserved { .. }
+        | SessionEventKind::PluginStatusNote { .. }
+        | SessionEventKind::InertHistory { .. }
+        | SessionEventKind::ToolInvocationLifecycle { .. }
+        | SessionEventKind::ToolContribution { .. }
+        | SessionEventKind::ToolContributionPlaced { .. }
+        | SessionEventKind::ExecutionSessionCreated { .. }
+        | SessionEventKind::AssistantReasoningActivity { .. }
+        | SessionEventKind::AssistantResponseSegment { .. }
+        | SessionEventKind::PositionedAssistantResponseSegment { .. }
+        | SessionEventKind::PositionedAssistantReasoningActivity { .. }
+        | SessionEventKind::PositionedToolCallRequested { .. }
+        | SessionEventKind::ModelFeatureFidelityNegotiated { .. }
+        | SessionEventKind::SubmissionAccepted { .. }
+        | SessionEventKind::SubmissionActivated { .. }
+        | SessionEventKind::SubmissionCancelled { .. }
+        | SessionEventKind::SubmissionRecoveryAuthorized { .. }
+        | SessionEventKind::SubmissionPendingCancelled { .. }
+        | SessionEventKind::WorkSubmissionChanged { .. }
+        | SessionEventKind::SubmissionContextObserved { .. }
+        | SessionEventKind::SessionChildLinked { .. }
+        | SessionEventKind::SessionChildPublished { .. }
+        | SessionEventKind::SessionChildrenReconciled { .. }
+        | SessionEventKind::AutomaticTitleUpdated { .. }
+        | SessionEventKind::TurnContinuationCommitted { .. }
+        | SessionEventKind::DurableInteractionCommitted { .. }
+        | SessionEventKind::ChildSessionCreated { .. }
+        | SessionEventKind::MilestoneEvaluationRequested { .. }
+        | SessionEventKind::MilestonePublicationRequested { .. }
+        | SessionEventKind::MilestonePublished { .. }
+        | SessionEventKind::MilestoneEvaluationCompleted { .. }
+        | SessionEventKind::OutcomeLedgerChanged { .. }
+        | SessionEventKind::DelegationQueueChanged { .. }
+        | SessionEventKind::PageResourcesResolved { .. } => {
+            return Err(ObservationRetentionExceeded);
+        }
     }
     Ok(())
 }
@@ -1938,7 +2147,16 @@ fn live_tool_and_accounting(
                 i.nested(inspect_session_token_usage(usage, &i.nested_limits(5)?)?, 5)?;
             }
         }
-        _ => return Err(ObservationRetentionExceeded),
+        SessionLiveEventKind::PermissionModeChanged { .. } => i.nodes(1, 3)?,
+        // Inspected before this step. Listed so that the compiler asks for a new kind here.
+        SessionLiveEventKind::AssistantTextStreamUpdated { .. }
+        | SessionLiveEventKind::AssistantTextDelta { .. }
+        | SessionLiveEventKind::AssistantReasoningTextStreamUpdated { .. }
+        | SessionLiveEventKind::AssistantReasoningDelta { .. }
+        | SessionLiveEventKind::AssistantReasoningActivity { .. }
+        | SessionLiveEventKind::ProviderStreamProgress { .. } => {
+            return Err(ObservationRetentionExceeded);
+        }
     }
     Ok(())
 }
@@ -1979,6 +2197,19 @@ pub fn inspect_prompt_submission(
 ) -> Result<ObservationRetentionUsage, ObservationRetentionExceeded> {
     let mut i = standalone(limits);
     prompt_submission(&mut i, value, 1)?;
+    Ok(i.usage)
+}
+
+/// Inspect a borrowed `SubmissionExecutionDescriptor`, root depth one and no event copy.
+///
+/// # Errors
+/// Returns an error on structural resource exhaustion or checked counter overflow.
+pub fn inspect_execution_descriptor(
+    value: &crate::SubmissionExecutionDescriptor,
+    limits: &ObservationRetentionLimits,
+) -> Result<ObservationRetentionUsage, ObservationRetentionExceeded> {
+    let mut i = standalone(limits);
+    execution_descriptor(&mut i, value, 1)?;
     Ok(i.usage)
 }
 
@@ -2177,6 +2408,166 @@ mod tests {
             inspect_session_token_usage(&token_usage, &limits().retention_limits().unwrap()),
             Err(ObservationRetentionExceeded)
         );
+    }
+
+    #[test]
+    fn a_recovered_or_cancelled_submission_and_a_mode_change_are_admitted_with_their_capacity() {
+        let durable = |kind| SessionEvent {
+            schema_version: crate::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            sequence: 1,
+            timestamp_ms: 1,
+            session_id: crate::SessionId::new(),
+            provenance: None,
+            kind,
+        };
+        let recovered = |operation_id| {
+            durable(SessionEventKind::SubmissionRecoveryAuthorized {
+                submission_id: crate::SubmissionId("submission".to_owned()),
+                expected_accepted_sequence: 1,
+                operation_id,
+                descriptor: crate::SubmissionExecutionDescriptor {
+                    version: 1,
+                    provider: "provider".to_owned(),
+                    model: "model".to_owned(),
+                    reasoning: None,
+                    model_profile: None,
+                    auth_profile: None,
+                    config_identity: "identity".to_owned(),
+                    recovery_recipe: None,
+                    account_reference: None,
+                    startup_selection: None,
+                },
+            })
+        };
+        let cancelled = |operation_id| {
+            durable(SessionEventKind::SubmissionPendingCancelled {
+                submission_id: crate::SubmissionId("submission".to_owned()),
+                expected_accepted_sequence: 1,
+                operation_id,
+            })
+        };
+        for event in [
+            recovered("operation".to_owned()),
+            cancelled("operation".to_owned()),
+        ] {
+            assert!(inspect_durable(&event, &limits()).is_ok(), "{event:?}");
+        }
+        for event in [
+            recovered(String::with_capacity(1 << 20)),
+            cancelled(String::with_capacity(1 << 20)),
+        ] {
+            assert!(inspect_durable(&event, &limits()).is_err());
+        }
+        let mode = SessionLiveEvent {
+            session_id: crate::SessionId::new(),
+            kind: SessionLiveEventKind::PermissionModeChanged {
+                mode: crate::TurnPermissionMode::default(),
+            },
+        };
+        assert!(inspect_live(&mode, &limits()).is_ok());
+    }
+
+    #[test]
+    fn the_recipe_and_the_startup_choice_of_a_submission_count_wherever_it_is_retained() {
+        let descriptor = |paths: Vec<std::path::PathBuf>, setting: String| {
+            crate::SubmissionExecutionDescriptor {
+                version: 2,
+                provider: "provider".to_owned(),
+                model: "model".to_owned(),
+                reasoning: None,
+                model_profile: None,
+                auth_profile: None,
+                config_identity: "identity".to_owned(),
+                recovery_recipe: Some(Box::new(crate::SubmissionRecoveryRecipe {
+                    version: 1,
+                    config_source: crate::SubmissionConfigSource {
+                        schema_version: 1,
+                        sources: crate::SubmissionConfigSources {
+                            cwd: "/work".into(),
+                            discovered_paths: paths,
+                            exclusive_config_path: None,
+                            base_config_path: None,
+                            env_config_path: None,
+                            cli_config_path: None,
+                            active_context: None,
+                            model_profile: None,
+                            inline_overrides: false,
+                        },
+                        execution_digest: "digest".to_owned(),
+                        source_presence: vec![true],
+                    },
+                    model_profile: None,
+                    auth_profile: None,
+                    auth_pool: None,
+                })),
+                account_reference: None,
+                startup_selection: Some(Box::new(crate::SubmissionStartupSelection {
+                    provider_plugin_id: "provider".to_owned(),
+                    model_id: "model".to_owned(),
+                    settings: std::collections::BTreeMap::from([("setting".to_owned(), setting)]),
+                    ..Default::default()
+                })),
+            }
+        };
+        let accepted = |descriptor| SessionEventKind::SubmissionAccepted {
+            submission: crate::PromptSubmission {
+                id: crate::SubmissionId("submission".to_owned()),
+                client_id: crate::ClientId::new(),
+                text: "text".to_owned(),
+                admission: crate::TurnAdmissionMetadata::default(),
+                requested_placement: crate::SubmissionPlacement::FollowUp,
+                target: crate::SubmissionTarget::OwnTurn {
+                    turn_id: crate::TurnId("turn".to_owned()),
+                },
+                execution_descriptor: Some(Box::new(descriptor)),
+                redirected_from: None,
+                steering_refusal: None,
+                work: None,
+            },
+        };
+        let recovered = |descriptor| SessionEventKind::SubmissionRecoveryAuthorized {
+            submission_id: crate::SubmissionId("submission".to_owned()),
+            expected_accepted_sequence: 1,
+            operation_id: "operation".to_owned(),
+            descriptor,
+        };
+        let work_recovered = |descriptor| SessionEventKind::WorkSubmissionChanged {
+            submission_id: crate::SubmissionId("submission".to_owned()),
+            change: Box::new(crate::WorkSubmissionChange::RecoveryAuthorized {
+                expected_accepted_sequence: 1,
+                operation_id: "operation".to_owned(),
+                descriptor: Box::new(descriptor),
+            }),
+        };
+        let admitted = |kind| {
+            let event = SessionEvent {
+                schema_version: crate::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+                sequence: 1,
+                timestamp_ms: 1,
+                session_id: crate::SessionId::new(),
+                provenance: None,
+                kind,
+            };
+            inspect_durable(&event, &limits()).is_ok()
+        };
+        let path = || vec![std::path::PathBuf::from("/work/bcode.toml")];
+        // Each path fits by itself; together they exceed the limit of 1024 bytes.
+        let many = || vec![std::path::PathBuf::from("p".repeat(200)); 6];
+        // Built anew for each event, because a clone would drop the spare capacity.
+        let cases: [(&dyn Fn() -> crate::SubmissionExecutionDescriptor, bool); 4] = [
+            (&|| descriptor(path(), "value".to_owned()), true),
+            (&|| descriptor(many(), "value".to_owned()), false),
+            (
+                &|| descriptor(Vec::with_capacity(2048), String::new()),
+                false,
+            ),
+            (&|| descriptor(path(), "v".repeat(2048)), false),
+        ];
+        for (case, (build, fits)) in cases.into_iter().enumerate() {
+            assert_eq!(admitted(accepted(build())), fits, "accepted, case {case}");
+            assert_eq!(admitted(recovered(build())), fits, "recovered, case {case}");
+            assert_eq!(admitted(work_recovered(build())), fits, "work, case {case}");
+        }
     }
 
     #[test]

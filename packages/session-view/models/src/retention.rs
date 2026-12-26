@@ -324,128 +324,19 @@ fn inspect_submission_queue(
             )?,
             4,
         )?;
-        if let Some(recipe) = submission
-            .execution_descriptor
-            .as_ref()
-            .and_then(|d| d.recovery_recipe.as_deref())
-        {
-            inspect_recovery_recipe(walker, recipe, 8)?;
-        }
         if let bcode_session_models::SubmissionStatus::Activated { turn_id, .. } = status {
             walker.text(&turn_id.0, 6)?;
         }
         if let Some(authorization) = recovery_authorization {
-            let bcode_session_models::SubmissionExecutionDescriptor {
-                version: _,
-                provider,
-                model,
-                reasoning,
-                model_profile,
-                auth_profile,
-                config_identity,
-                recovery_recipe,
-                account_reference,
-                startup_selection,
-            } = &authorization.descriptor;
-            for text in [provider, model, config_identity] {
-                walker.text(text, 7)?;
-            }
-            for text in [
-                model_profile.as_ref(),
-                auth_profile.as_ref(),
-                account_reference.as_ref(),
-            ] {
-                walker.optional_text(text, 7)?;
-            }
-            if let Some(reasoning) = reasoning {
-                walker.optional_text(reasoning.effort.as_ref(), 8)?;
-                walker.optional_text(reasoning.summary.as_ref(), 8)?;
-            }
-            if let Some(choice) = startup_selection {
-                for text in choice.texts() {
-                    walker.text(text, 8)?;
-                }
-            }
-            if let Some(recipe) = recovery_recipe {
-                inspect_recovery_recipe(walker, recipe, 8)?;
-            }
+            walker.nested(
+                bcode_session_models::retention_events::inspect_execution_descriptor(
+                    &authorization.descriptor,
+                    &walker.limits,
+                )?,
+                6,
+            )?;
         }
     }
-    Ok(())
-}
-
-fn inspect_recovery_recipe(
-    walker: &mut Walker,
-    recipe: &bcode_session_models::SubmissionRecoveryRecipe,
-    depth: usize,
-) -> Result<(), ObservationRetentionExceeded> {
-    let bcode_session_models::SubmissionRecoveryRecipe {
-        version: _,
-        config_source,
-        model_profile,
-        auth_profile,
-        auth_pool,
-    } = recipe;
-    for text in [
-        model_profile.as_ref(),
-        auth_profile.as_ref(),
-        auth_pool.as_ref(),
-    ] {
-        walker.optional_text(text, depth + 1)?;
-    }
-    let bcode_session_models::SubmissionConfigSource {
-        schema_version: _,
-        sources,
-        execution_digest,
-        source_presence,
-    } = config_source;
-    walker.text(execution_digest, depth + 2)?;
-    let bcode_session_models::SubmissionConfigSources {
-        cwd,
-        discovered_paths,
-        exclusive_config_path,
-        base_config_path,
-        env_config_path,
-        cli_config_path,
-        inline_overrides: _,
-        active_context,
-        model_profile,
-    } = sources;
-    walker.usage.try_add(
-        ObservationRetentionUsage {
-            collection_entries: source_presence
-                .capacity()
-                .checked_add(discovered_paths.capacity())
-                .ok_or(ObservationRetentionExceeded)?,
-            value_nodes: source_presence
-                .len()
-                .checked_add(16)
-                .ok_or(ObservationRetentionExceeded)?,
-            depth: depth + 4,
-            ..Default::default()
-        },
-        walker.limits,
-    )?;
-    // Collection capacity is checked before traversing its potentially large contents.
-    for path in std::iter::once(cwd)
-        .chain(discovered_paths.iter())
-        .chain(exclusive_config_path.iter())
-        .chain(base_config_path.iter())
-        .chain(env_config_path.iter())
-        .chain(cli_config_path.iter())
-    {
-        walker.usage.try_add(
-            ObservationRetentionUsage {
-                scalar_capacity_bytes: path.capacity(),
-                value_nodes: 1,
-                depth: depth + 4,
-                ..Default::default()
-            },
-            walker.limits,
-        )?;
-    }
-    walker.optional_text(active_context.as_ref(), depth + 3)?;
-    walker.optional_text(model_profile.as_ref(), depth + 3)?;
     Ok(())
 }
 
