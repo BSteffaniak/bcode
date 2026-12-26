@@ -752,8 +752,8 @@ pub struct EvalRepetitionResult {
     /// executions that end in an error, report a synthesized code.
     #[serde(default)]
     pub exit_code: Option<i32>,
-    /// Wall time of the execution in milliseconds, without judging. Results without a recorded
-    /// `outcome` include judging.
+    /// Wall time of the execution in milliseconds, without judging. Results written before
+    /// outcomes were recorded include judging, even if `outcome` was filled in on loading.
     pub wall_time_ms: u128,
     /// Resolved timeout settings for newly labeled results; not every executor enforces them.
     ///
@@ -805,6 +805,9 @@ pub struct EvalVariantRunResult {
     /// Every other outcome counts as no pass; `outcome_counts` tells them apart.
     pub pass_rate: f64,
     /// Mean of each measurement over the repetitions that report it.
+    ///
+    /// Repetitions that came to [`EvalOutcome::NotMeasured`] count only for keys that start with
+    /// `eval.`.
     pub measurements: EvalMeasurementSet,
     /// Aggregate score.
     pub score: EvalScore,
@@ -899,9 +902,9 @@ pub struct EvalRegressionReport {
     /// Whether regressions were detected. False does not mean the candidate held up; see
     /// `outcome`.
     pub regressed: bool,
-    /// [`EvalOutcome::Failed`] for a regression, [`EvalOutcome::NotMeasured`] when nothing could
-    /// be compared or the candidate has repetitions without a verdict. Absent in older reports;
-    /// use `effective_outcome`.
+    /// [`EvalOutcome::Failed`] for a regression, otherwise [`EvalOutcome::NotMeasured`] when
+    /// something could not be compared or either run has repetitions without a verdict. Absent in
+    /// older reports; use `effective_outcome`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<EvalOutcome>,
     /// Diagnostics.
@@ -1070,6 +1073,8 @@ pub struct EvalImprovementVerdict {
     #[serde(default)]
     pub rationale: Option<String>,
     /// Whether this generation improved on its parent, which recommends it for promotion.
+    ///
+    /// Promoting or rejecting the generation sets it to false.
     ///
     /// A reviewer may promote a generation without it, but `decide_improvement_generation`
     /// refuses one that was never compared with a parent.
