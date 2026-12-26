@@ -206,6 +206,10 @@ pub struct Units {
     order: Vec<UnitKey>,
     entries: BTreeMap<UnitKey, UnitEntry>,
     owners: BTreeMap<TranscriptViewItemId, UnitKey>,
+    /// Group header of each resident group member, whether or not the member has its own unit.
+    headers: BTreeMap<TranscriptViewItemId, UnitKey>,
+    /// Members of each resident group header, in document order.
+    groups: BTreeMap<UnitKey, Vec<TranscriptViewItemId>>,
     placements: BTreeMap<TranscriptViewItemId, ItemPlacement>,
     by_sequence: BTreeMap<u64, UnitKey>,
     /// Position of each resident item in the document the units were derived from. Revisions
@@ -225,6 +229,8 @@ impl Units {
             order: Vec::new(),
             entries: BTreeMap::new(),
             owners: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            groups: BTreeMap::new(),
             placements: BTreeMap::new(),
             by_sequence: BTreeMap::new(),
             item_positions: BTreeMap::new(),
@@ -481,7 +487,9 @@ impl Units {
             ));
         }
         let mut revised = Vec::new();
+        let mut headers = BTreeSet::new();
         for (id, signature, streaming, placement) in targets {
+            headers.extend(self.headers.get(&id).cloned());
             if matches!(placement, ItemPlacement::Hidden | ItemPlacement::Suppressed) {
                 // A hidden item's content does not change its marker's layout; a suppressed
                 // item has no unit.
@@ -491,7 +499,9 @@ impl Units {
             let revision = self.issue_revision();
             let entry = self.entries.get_mut(&owner)?;
             entry.revision = revision;
-            entry.streaming = streaming;
+            if matches!(owner, UnitKey::Item(_)) {
+                entry.streaming = streaming;
+            }
             // Items keep the signature the full derivation computes; a header's signature
             // diverges, so the next full derivation re-revises it once (harmless).
             entry.signature = match owner {
@@ -500,6 +510,17 @@ impl Units {
             };
             if !revised.contains(&owner) {
                 revised.push(owner);
+            }
+        }
+        // A header streams while any member does, whichever members changed.
+        for header in headers {
+            let streaming = self.groups.get(&header).is_some_and(|members| {
+                members
+                    .iter()
+                    .any(|id| self.item(items, id).is_some_and(|item| item.streaming))
+            });
+            if let Some(entry) = self.entries.get_mut(&header) {
+                entry.streaming = streaming;
             }
         }
         Some(UnitChanges {
@@ -545,7 +566,16 @@ impl Units {
 
         let mut revised = Vec::new();
         let mut entries = BTreeMap::new();
+        self.headers.clear();
+        self.groups.clear();
         for planned in plan.units {
+            if matches!(planned.key, UnitKey::GroupHeader(_)) {
+                for member in &planned.members {
+                    self.headers.insert(member.clone(), planned.key.clone());
+                }
+                self.groups
+                    .insert(planned.key.clone(), planned.members.clone());
+            }
             let touched = planned.members.iter().any(|id| revised_ids.contains(id));
             let revision = match self.entries.get(&planned.key) {
                 _ if planned.key.is_boundary() => 0,
@@ -1309,6 +1339,44 @@ mod tests {
             units.owner_unit(&TranscriptViewItemId::new("g2")),
             Some(&key("g2"))
         );
+    }
+
+    #[test]
+    fn a_group_header_streams_while_any_member_does_after_revision_only_changes() {
+        for expanded in [false, true] {
+            let mut items = vec![
+                item("u", 1, 1, true),
+                item("g1", 2, 1, false),
+                item("g2", 3, 1, false),
+            ];
+            items[1].streaming = true;
+            items[2].streaming = true;
+            let structure = grouped(&["g1", "g2"], expanded);
+            let mut units = Units::new();
+            let _ = units.apply(
+                &TranscriptChanges::default(),
+                &items,
+                WindowMode::Live,
+                &structure,
+            );
+            let header = UnitKey::GroupHeader(TranscriptViewItemId::new("g1"));
+            let mut finish = |index: usize, id: &str| {
+                items[index].streaming = false;
+                items[index].revision = 2;
+                let changes = TranscriptChanges {
+                    changes: vec![TranscriptChange::Revised {
+                        id: TranscriptViewItemId::new(id),
+                        revision: 2,
+                    }],
+                    ..TranscriptChanges::default()
+                };
+                let changes = units.apply(&changes, &items, WindowMode::Live, &structure);
+                assert_eq!(changes.splices, []);
+                units.entry(&header).expect("header").streaming
+            };
+            assert!(finish(2, "g2"), "g1 still runs (expanded: {expanded})");
+            assert!(!finish(1, "g1"), "nothing runs (expanded: {expanded})");
+        }
     }
 
     #[test]
