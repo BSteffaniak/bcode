@@ -2013,7 +2013,7 @@ enum OpenAiCompatibleDialect {
 enum DialectSource {
     /// ChatGPT/Codex subscription auth forces the Codex dialect.
     ChatGptAuth,
-    /// An xAI model id forces the Responses API against api.x.ai.
+    /// A configured xAI model id forces the Responses API, except on the `OpenCode` Go endpoint.
     XaiModel,
     /// Explicit `dialect` / `openai.dialect` provider setting.
     ProviderSetting,
@@ -7923,7 +7923,7 @@ fn apply_provider_static_metadata(settings: &Settings, models: Vec<ModelInfo>) -
         .collect()
 }
 
-/// Returns true if the given model id is an xAI Grok model that must be routed to api.x.ai.
+/// Returns true if the given model id is an xAI Grok model.
 fn is_xai_model_id(model_id: &str) -> bool {
     model_id.trim().to_ascii_lowercase().starts_with("grok-")
 }
