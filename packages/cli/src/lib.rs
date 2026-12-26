@@ -24305,6 +24305,7 @@ mod web_command_tests {
             coverage_complete: false,
             providers: Vec::new(),
             failures: Vec::new(),
+            excluded_content: Vec::new(),
         };
         assert_eq!(
             session_search_cli_outcome(&no_provider, &[]),
@@ -24324,8 +24325,12 @@ mod web_command_tests {
                 next_cursor: None,
                 searched_content: Vec::new(),
                 excluded_content: Vec::new(),
+                omissions: Vec::new(),
+                progress: None,
+                indexed_sessions: None,
             }],
             failures: Vec::new(),
+            excluded_content: Vec::new(),
         };
         assert_eq!(session_search_cli_outcome(&no_results, &[]), "no_results");
 

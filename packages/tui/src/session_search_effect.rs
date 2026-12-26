@@ -294,6 +294,7 @@ mod tests {
                 coverage_complete: true,
                 providers: Vec::new(),
                 failures: Vec::new(),
+                excluded_content: Vec::new(),
             },
             hydrated_hits: Vec::new(),
         }
@@ -457,6 +458,7 @@ mod tests {
                 coverage_complete: false,
                 providers: Vec::new(),
                 failures: Vec::new(),
+                excluded_content: Vec::new(),
             },
             hydrated_hits: vec![bcode_session_search::HydratedSessionSearchHit {
                 hit,
@@ -545,6 +547,7 @@ mod tests {
                     elapsed_ms: 100,
                     content: Vec::new(),
                 }],
+                excluded_content: Vec::new(),
             },
             hydrated_hits: Vec::new(),
         };
@@ -556,6 +559,7 @@ mod tests {
                 coverage_complete: false,
                 providers: Vec::new(),
                 failures: Vec::new(),
+                excluded_content: Vec::new(),
             },
             hydrated_hits: Vec::new(),
         };

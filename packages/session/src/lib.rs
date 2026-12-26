@@ -108,6 +108,7 @@ pub mod storage_upgrade;
 pub mod storage_usage;
 mod store;
 mod store_executor;
+mod store_stamp;
 mod submission;
 mod subscription;
 mod tools;
@@ -160,6 +161,7 @@ use std::sync::{
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub use store::{SessionDiscoveryCandidate, SessionStore, SessionStoreError};
 use store_executor::SessionStoreExecutor;
+pub use store_stamp::SessionStoreStamp;
 use thiserror::Error;
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::spawn_blocking;

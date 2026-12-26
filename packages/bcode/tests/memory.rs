@@ -622,6 +622,7 @@ async fn sdk_history_search_and_ranking_capture_real_request_only_context() {
                                 coverage_complete: false,
                                 providers: Vec::new(),
                                 failures: Vec::new(),
+                                excluded_content: Vec::new(),
                             },
                             hydrated_hits: Vec::new(),
                         }
