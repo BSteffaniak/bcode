@@ -1,4 +1,4 @@
-# bcode-openai-responses
+# bcode_openai_responses
 
 OpenAI Responses API wire format types for Bcode.
 
