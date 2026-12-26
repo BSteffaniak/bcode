@@ -119,14 +119,15 @@ Sign in once for all machines:
 bcode machine github-login
 ```
 
-This opens your browser and saves a sign-in that machines share, apart from your own. It can work on
-your repositories and their workflows. A token piped in is saved instead, for example one limited to
-some repositories. Addresses such as `git@github.com:me/web` work there as well.
-`github-login --forget` deletes the saved sign-in; machines that have it keep it.
+This signs in with `gh` in your browser and saves a sign-in that machines share, apart from your
+own. It can work on your repositories and their workflows. A token piped in is saved instead, for
+example one limited to some repositories. Addresses such as `git@github.com:me/web` work there as
+well. `github-login --forget` deletes the saved sign-in; machines that have it keep it until your
+settings are sent to them again.
 
 Without it, machines get this computer's `gh` sign-in, but only when it could do no more than work on
 code. One that can delete repositories or administer an organization stays here, and `create` says
-so. `github` decides otherwise: `"machine"` requires the separate one, `"host"` sends this
+so. A broker that names a `github` credential comes before both sign-ins. `github` decides otherwise: `"machine"` requires the separate one, `"host"` sends this
 computer's whatever it can do, `"broker"` uses the broker, and `"none"` sends nothing.
 
 ### Other credentials
