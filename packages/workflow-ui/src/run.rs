@@ -81,8 +81,9 @@ impl Handoff {
     ///
     /// # Errors
     ///
-    /// The future fails when no loop takes the request, or the command cannot start or
-    /// exits unsuccessfully.
+    /// The future fails when the [`HandoffRequests`] are dropped, or the command cannot start or
+    /// exits unsuccessfully. While they are kept without a [`run`] that takes them, it never
+    /// resolves.
     pub fn run(&self, command: ExternalCommand) -> HostFuture<()> {
         let (done, outcome) = oneshot::channel();
         let sent = self.requests.send(HandoffRequest { command, done });

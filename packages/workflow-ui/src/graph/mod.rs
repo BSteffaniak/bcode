@@ -143,7 +143,7 @@ impl GraphView {
         &self.model
     }
 
-    /// The arranged plane, once a graph with nodes was arranged.
+    /// The arranged plane, once a graph was arranged, even one without nodes.
     #[must_use]
     pub const fn plane(&self) -> Option<&ArrangedPlane<StepKey, StepKey>> {
         self.plane.as_ref()
@@ -238,7 +238,7 @@ impl GraphView {
         }
     }
 
-    /// Since when step `key` has been running, for its pulse.
+    /// Since when this view has shown step `key` running, for its pulse.
     #[must_use]
     pub fn running_since(&self, key: &StepKey) -> Option<Instant> {
         self.running_since.get(key).copied()
