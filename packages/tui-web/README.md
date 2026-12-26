@@ -2,7 +2,9 @@
 
 `bcode_tui_web` runs shared BMUX components in browser-local WASM Canvas.
 HyperChad's production Actix integration hosts assets and typed application
-requests; it is not an alternative transcript/composer UI. There is no browser
+requests. A web-enabled build with no embedded browser TUI, run without
+`--tui-assets`, instead opens the separate HyperChad HTML application, which is
+not this adapter. There is no browser
 terminal emulator, PTY, shell, host filesystem port, or arbitrary service port.
 Plugins retain ownership of domain presentation and behavior.
 
@@ -43,12 +45,13 @@ validates the embedded distribution and prints its artifact digest. The command 
 launch URL through the platform browser opener; console output contains only a
 redacted address, not a reusable capability URL. The browser receives a scoped
 session launch token, not a daemon credential. Bootstrap removes the token from
-browser history.
+browser history, so reloading the page cannot reconnect; run `bcode web` again.
 
 Static embedding additionally sets `backend` in the launch hash and supplies
 trusted `globalThis.bcodeTuiConfig.allowedBackendOrigins` before bootstrap. The
 backend independently needs explicit CORS policy (repeatable
-`bcode web --allow-browser-origin ORIGIN`). Never accept a URL-owned
+`bcode web --allow-browser-origin ORIGIN`). A backend origin must use HTTPS
+unless its host is `localhost`, `127.0.0.1` or `[::1]`. Never accept a URL-owned
 allowlist. `src/browser-session.js` exports `mountBrowserSession` for hosts.
 
 ## Capability and evidence matrix
@@ -84,6 +87,10 @@ Run all build/test commands under the Nix toolchain:
 * `nix develop --command cargo check --locked -p bcode_tui_web --target wasm32-unknown-unknown --features wasm`
 * `node --test packages/tui-web/tests/browser-session.test.mjs`
 * `python3 scripts/test-tui-web-e2e.py --self-test --bundle /absolute/real-bundle`
+
+The wasm check also compiles the tree-sitter C grammars. `nix develop` alone does
+not configure the wasm C compiler and headers for them;
+`scripts/build-tui-web.sh` does.
 
 The production fixture requires explicit `BCODE_E2E_BUNDLE`,
 `BCODE_E2E_CHROMIUM` and `BCODE_E2E_PYTHON`. No fake WASM is a substitute:
