@@ -711,3 +711,172 @@ async fn an_open_ledger_item_continues_the_turn_until_it_pauses_visibly() {
     );
     drop(fixture);
 }
+
+/// System messages of the fixture session that name `job_id`.
+async fn shown(fixture: &Fixture, job_id: &str) -> Vec<String> {
+    fixture
+        .state
+        .sessions
+        .session_history(fixture.session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            SessionEventKind::SystemMessage { text, .. } if text.contains(job_id) => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exit_whose_delivery_failed_is_delivered_once_by_the_same_daemon() {
+    let fixture = Box::pin(Fixture::new()).await;
+    // Delivery refuses an empty notification.
+    set_job("job-retry", exited(" "));
+    assert!(responded(&fixture.register("job-retry")));
+    fixture.until_unfollowed("job-retry").await;
+    let registration = fixture.registration_path("job-retry");
+    assert!(registration.exists(), "a released job stays registered");
+    assert_eq!(
+        notifications(&fixture.state, fixture.session).await.len(),
+        0
+    );
+
+    set_job("job-retry", exited("job-retry exited with status 0"));
+    start(&fixture.state);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while registration.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the running daemon finds the job again");
+    // Later sweeps find nothing to deliver.
+    tokio::time::sleep(4 * SWEEP_INTERVAL).await;
+    let records = notifications(&fixture.state, fixture.session).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(shown(&fixture, "job-retry").await.len(), 0);
+    fixture.state.request_shutdown();
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_daemon_takes_over_the_job_of_one_that_ended() {
+    let fixture = Box::pin(Fixture::new()).await;
+    set_job("job-orphaned", exited("job-orphaned exited"));
+    let held = Claim::create(
+        &fixture.registry(),
+        &Registration {
+            version: REGISTRATION_VERSION,
+            plugin_id: PLUGIN.into(),
+            job_id: "job-orphaned".into(),
+            session_id: fixture.session,
+            holds_turn: true,
+        },
+    )
+    .unwrap();
+    start(&fixture.state);
+    tokio::time::sleep(4 * SWEEP_INTERVAL).await;
+    assert_eq!(
+        notifications(&fixture.state, fixture.session).await.len(),
+        0,
+        "the other daemon still follows the job"
+    );
+    drop(held);
+    let registration = fixture.registration_path("job-orphaned");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while registration.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the surviving daemon takes the job over");
+    assert_eq!(
+        notifications(&fixture.state, fixture.session).await.len(),
+        1
+    );
+    fixture.state.request_shutdown();
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_that_can_never_be_reported_is_shown_in_its_session() {
+    let fixture = Box::pin(Fixture::new()).await;
+    set_job("job-undeliverable", exited(" "));
+    assert!(responded(&fixture.register("job-undeliverable")));
+    // No plugin answers for this one.
+    let silent = Registration {
+        version: REGISTRATION_VERSION,
+        plugin_id: "bcode.not-loaded".into(),
+        job_id: "job-silent".into(),
+        session_id: fixture.session,
+        holds_turn: true,
+    };
+    drop(Claim::create(&fixture.registry(), &silent).unwrap());
+    start(&fixture.state);
+    let files = [
+        fixture.registration_path("job-undeliverable"),
+        fixture
+            .registry()
+            .join(Claim::file_name(&silent.plugin_id, &silent.job_id)),
+    ];
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while files.iter().any(|file| file.exists()) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("following stops for good");
+    tokio::time::sleep(4 * SWEEP_INTERVAL).await;
+    for (job, says) in [
+        ("job-undeliverable", "could not be notified"),
+        ("job-silent", "does not answer"),
+    ] {
+        let messages = shown(&fixture, job).await;
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].contains(says), "{messages:?}");
+    }
+    assert_eq!(
+        notifications(&fixture.state, fixture.session).await.len(),
+        0
+    );
+    assert_eq!(fixture.state.background_jobs.active_count(), 0);
+    assert_eq!(fixture.state.background_jobs.paused().len(), 0);
+    fixture.state.request_shutdown();
+    drop(fixture);
+}
+
+#[test]
+fn released_jobs_wait_longer_after_every_failed_round() {
+    let jobs = BackgroundJobs::default();
+    let mut last = Duration::ZERO;
+    for round in 1..=4 {
+        let before = Instant::now();
+        assert_eq!(jobs.pause(PLUGIN, "job"), round);
+        let name = Claim::file_name(PLUGIN, "job");
+        let pause = jobs.paused()[&name].until - before;
+        assert!(pause > last, "{pause:?} after {last:?}");
+        last = pause;
+        assert!(jobs.not_due().contains(&name));
+    }
+    jobs.answered(PLUGIN, "job");
+    assert_eq!(jobs.pause(PLUGIN, "job"), 1);
+}
+
+#[test]
+fn successive_sweeps_reach_every_registration() {
+    let dir = tempfile::tempdir().unwrap();
+    let total = MAX_SCANNED_REGISTRATIONS + 3;
+    for index in 0..total {
+        std::fs::write(dir.path().join(format!("{index:05}.json")), b"").unwrap();
+    }
+    std::fs::write(dir.path().join("other.txt"), b"").unwrap();
+    let skip = BTreeSet::from(["00000.json".to_owned()]);
+    let (first, more) = sweep_page(dir.path(), None, &skip);
+    assert!(more);
+    assert_eq!(first.len(), MAX_SCANNED_REGISTRATIONS);
+    assert_eq!(first[0], "00001.json");
+    let (rest, more) = sweep_page(dir.path(), first.last().map(String::as_str), &skip);
+    assert!(!more);
+    assert_eq!(rest, ["01025.json", "01026.json"]);
+}

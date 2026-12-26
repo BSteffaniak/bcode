@@ -152,14 +152,21 @@ declared in `packages/plugin-sdk/bpdl/background-job.bpdl` (`bcode_plugin_sdk::b
 
 The host polls `status` every second while a job runs, delivers the notification with the
 idempotency key `job:<job>:exit` under the plugin's producer identity, and stops following on
-`exited` or `unknown`. A delivery that fails is retried with backoff, then left for the next
-daemon. Deleting a session terminates its followed jobs. Followed jobs keep the daemon from
-stopping for idleness ([daemon dormancy](daemon-dormancy.md)), so exits are delivered promptly.
+`exited` or `unknown`. A delivery that fails is retried with backoff. When delivery or `status`
+keeps failing, the daemon releases the job, so another daemon can try, and takes it up again itself
+after a pause that doubles from one minute to at most 30. After six failed rounds it stops for good:
+it shows a message in the session and removes the registration. If even the message cannot be
+recorded, it keeps the registration and keeps trying at the longest pause.
+
+Deleting a session terminates its followed jobs. Followed jobs keep the daemon from stopping for
+idleness ([daemon dormancy](daemon-dormancy.md)), so exits are delivered promptly.
 
 Registrations are durable: one small file per job in `<sessions>/background-jobs/`, naming the
 plugin, the job and the session. A daemon follows a job only while it holds the registration's
-file lock, so one live daemon of a state location follows each job. At startup a daemon claims
-the registrations no live daemon holds and resumes following them. A registration whose session
-no longer exists (deleted while no daemon ran) has its job terminated and its artifacts removed.
+file lock, so one live daemon of a state location follows each job. At startup and then every
+minute a daemon claims the registrations no live daemon holds and resumes following them, so it
+also takes over the jobs of a daemon that ended. One sweep examines at most 1024 files, and the next
+goes on after them. A registration whose session no longer exists (deleted while no daemon followed
+the job) has its job terminated and its artifacts removed.
 A registration is removed once the exit was delivered (or the plugin declined to report it, or no
 longer knows the job).

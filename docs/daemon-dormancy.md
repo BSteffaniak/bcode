@@ -47,7 +47,8 @@ A daemon is idle when it has no work. Work is:
   for changes on behalf of subscribers and is not a task: it is reported as watching);
 * background jobs the daemon follows for their exit notification (a `shell.run` background
   command). Stopping would not kill them (they outlive the daemon, and the next daemon resumes
-  following them), but their exits would wait for the next daemon to be delivered;
+  following them), but their exits would wait for another daemon to be delivered. A job the
+  daemon released because following it kept failing is not work until it is taken up again;
 * delegation work queues with queued tasks whose dispatch is not paused, in sessions this daemon
   evaluated; blocked tasks and paused queues wait for someone to act and are not work;
 * active X-ray observation.

@@ -4850,11 +4850,8 @@ async fn run_constructed_server_inner(
     state.start_session_search_ingestion().await;
     start_catalog_refresh(&state).await;
     orphan_recovery::start(&state).await;
-    // Background jobs outlive daemons; resume following the ones no live daemon follows.
-    tokio::spawn({
-        let state = Arc::clone(&state);
-        async move { background_jobs::recover(&state).await }
-    });
+    // Background jobs outlive daemons; follow the ones no live daemon follows.
+    background_jobs::start(&state);
     // Queues with dispatchable work outlive daemons too, including sessions released cleanly.
     tokio::spawn({
         let state = Arc::clone(&state);

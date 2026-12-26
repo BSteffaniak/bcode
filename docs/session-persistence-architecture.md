@@ -610,11 +610,11 @@ Classification:
   database therefore cannot be deleted as a wholly disposable cache until maintenance has
   preserved any authoritative draft rows it contains.
 * Lock and lease files are coordination metadata, not session history.
-* `background-jobs/` registrations are coordination metadata, not session history: they let the
-  next daemon resume following plugin-owned background jobs (see
+* `background-jobs/` registrations are coordination metadata, not session history: they let
+  another daemon resume following plugin-owned background jobs (see
   [background commands](background-commands.md#host-contract)). A daemon reads them at startup
-  (bounded), holds each one's file lock while it follows the job, and removes it once the job's
-  exit was delivered.
+  and then every minute (bounded), holds each one's file lock while it follows the job, and
+  removes it once the job's exit was delivered, or once the session shows that it will not be.
 * `delegation-queues/` markers are coordination metadata, not session history: one small versioned
   file per session whose delegation work queue has queued tasks and dispatch not paused. The
   dispatcher writes and removes it as the queue changes; at startup a daemon scans the directory

@@ -12,12 +12,18 @@
 //! store's `background-jobs/` directory (beside the session directories, which discovery
 //! ignores), naming the plugin, the job and the owning session. A daemon follows a registration
 //! only while it holds the file's lock, so one live daemon of a state location follows each job.
-//! At startup a daemon claims the registrations no live daemon holds and resumes following them,
-//! passing the session's artifact directory so the plugin can find the job's own durable state.
+//! At startup and then every [`SWEEP_INTERVAL`] a daemon claims the registrations no live daemon
+//! holds and resumes following them, passing the session's artifact directory so the plugin can
+//! find the job's own durable state. So a daemon takes over the jobs of one that ended.
 //! A registration whose session no longer exists (it was deleted while no daemon followed the
 //! job) has its job terminated and its artifacts removed. A registration is removed once the
-//! job's exit was delivered (or the plugin declined to report it, or no longer knows the job);
-//! when delivery keeps failing it is kept for the next daemon.
+//! job's exit was delivered (or the plugin declined to report it, or no longer knows the job).
+//!
+//! When delivery or status reads keep failing, the daemon releases the job, so another daemon can
+//! try, and takes it up again itself after a pause that doubles each time. After
+//! [`MAX_ROUNDS`] such rounds it stops for good: it says so in the session and removes the
+//! registration. Where even that message cannot be recorded, the registration stays and the
+//! daemon keeps trying at the longest pause.
 //!
 //! Followed jobs are work that keeps the daemon from stopping for idleness, so exits are
 //! delivered promptly.
@@ -32,11 +38,12 @@ use bcode_plugin_sdk::background_job::{
 use bcode_session_models::SessionId;
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// Most jobs the daemon follows at once, across plugins and sessions.
 pub const MAX_FOLLOWED_JOBS: usize = 256;
@@ -44,21 +51,38 @@ pub const MAX_FOLLOWED_JOBS: usize = 256;
 const REGISTRY_DIR: &str = "background-jobs";
 /// Version of the registration files this build writes and reads.
 const REGISTRATION_VERSION: u32 = 1;
-/// Registration files examined at startup, at most.
+/// Registration files examined by one sweep, at most. The next sweep goes on after them.
 const MAX_SCANNED_REGISTRATIONS: usize = 4 * MAX_FOLLOWED_JOBS;
+/// Pause between sweeps for registrations no live daemon holds.
+#[cfg(not(test))]
+const SWEEP_INTERVAL: Duration = Duration::from_mins(1);
+#[cfg(test)]
+const SWEEP_INTERVAL: Duration = Duration::from_millis(100);
 /// How often a followed job's state is read.
 #[cfg(not(test))]
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Longest pause between attempts to deliver an exit.
+#[cfg(not(test))]
 const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 /// Deadline of one status or terminate call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-/// Failed status reads in a row after which a job is no longer followed by this daemon.
+/// Failed status reads in a row after which a daemon releases a job.
 const MAX_CONSECUTIVE_FAILURES: u32 = 30;
-/// Failed deliveries of one exit after which this daemon leaves it to the next one.
+/// Failed deliveries of one exit after which a daemon releases the job.
 const MAX_DELIVERY_ATTEMPTS: u32 = 8;
+/// Rounds of following one job that may fail before this daemon stops for good.
+const MAX_ROUNDS: u32 = 6;
+/// Pause before this daemon takes up a job it released; it doubles up to [`MAX_ROUND_PAUSE`].
+#[cfg(not(test))]
+const FIRST_ROUND_PAUSE: Duration = Duration::from_mins(1);
+#[cfg(test)]
+const FIRST_ROUND_PAUSE: Duration = Duration::from_millis(10);
+/// Longest pause before this daemon takes up a job it released.
+const MAX_ROUND_PAUSE: Duration = Duration::from_mins(30);
 
 /// One durable registration, as stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,17 +155,24 @@ impl Claim {
             .write(true)
             .open(&path)
             .ok()?;
+        // An unreadable file may be one a daemon is about to lock and write: leave it unlocked.
+        Self::read(&mut file)?;
         file.try_lock().ok()?;
+        let registration = Self::read(&mut file)?;
+        // Its last holder may have finished the job and removed the file since it was opened.
+        path.exists().then_some((Self { path, file }, registration))
+    }
+
+    fn read(file: &mut std::fs::File) -> Option<Registration> {
         let mut bytes = Vec::new();
+        file.rewind().ok()?;
         file.read_to_end(&mut bytes).ok()?;
-        let registration =
-            serde_json::from_slice::<Registration>(&bytes)
-                .ok()
-                .filter(|registration| {
-                    registration.version == REGISTRATION_VERSION
-                        && is_valid_job_id(&registration.job_id)
-                })?;
-        Some((Self { path, file }, registration))
+        serde_json::from_slice::<Registration>(&bytes)
+            .ok()
+            .filter(|registration| {
+                registration.version == REGISTRATION_VERSION
+                    && is_valid_job_id(&registration.job_id)
+            })
     }
 
     /// Remove the registration: its job needs no following any more.
@@ -159,15 +190,78 @@ struct Followed {
     claim: Option<Claim>,
 }
 
+/// A job this daemon released because following it kept failing.
+#[derive(Debug, Clone, Copy)]
+struct Paused {
+    /// Rounds that failed so far.
+    rounds: u32,
+    /// When this daemon may take the job up again.
+    until: Instant,
+}
+
 /// Jobs followed by this daemon, by owning plugin and job, with the session each belongs to.
 #[derive(Debug, Default)]
 pub struct BackgroundJobs {
     jobs: Mutex<BTreeMap<(String, String), Followed>>,
+    /// Released jobs by registration file name. Memory only: every daemon counts its own rounds.
+    paused: Mutex<BTreeMap<String, Paused>>,
+    /// Last file name the previous sweep examined, when it did not reach the end.
+    sweep_after: Mutex<Option<String>>,
 }
 
 impl BackgroundJobs {
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, String), Followed>> {
         self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn paused(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Paused>> {
+        self.paused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Count a failed round of following a job and pause before the next one. Returns the rounds
+    /// that failed so far.
+    fn pause(&self, plugin_id: &str, job_id: &str) -> u32 {
+        let name = Claim::file_name(plugin_id, job_id);
+        let mut paused = self.paused();
+        let failed = paused.get(&name).map_or(0, |paused| paused.rounds);
+        let pause = FIRST_ROUND_PAUSE
+            .saturating_mul(2_u32.saturating_pow(failed))
+            .min(MAX_ROUND_PAUSE);
+        let rounds = failed.saturating_add(1);
+        paused.insert(
+            name,
+            Paused {
+                rounds,
+                until: Instant::now() + pause,
+            },
+        );
+        drop(paused);
+        rounds
+    }
+
+    /// Forget failed rounds: the job's plugin answers again.
+    fn answered(&self, plugin_id: &str, job_id: &str) {
+        let mut paused = self.paused();
+        if !paused.is_empty() {
+            paused.remove(&Claim::file_name(plugin_id, job_id));
+        }
+    }
+
+    /// Registration files a sweep need not open: this daemon follows or paused their jobs.
+    fn not_due(&self) -> BTreeSet<String> {
+        let now = Instant::now();
+        let mut names = self
+            .paused()
+            .iter()
+            .filter(|(_, paused)| now < paused.until)
+            .map(|(name, _)| name.clone())
+            .collect::<BTreeSet<_>>();
+        names.extend(
+            self.lock()
+                .keys()
+                .map(|(plugin_id, job_id)| Claim::file_name(plugin_id, job_id)),
+        );
+        names
     }
 
     /// Jobs being followed.
@@ -268,9 +362,12 @@ impl BackgroundJobs {
             .map(|followed| followed.session)
     }
 
-    /// Stop following a job. `done` removes its registration; otherwise it stays for the next
-    /// daemon.
+    /// Stop following a job. `done` removes its registration; otherwise it stays for a later
+    /// sweep of this or another daemon.
     fn release(&self, plugin_id: &str, job_id: &str, done: bool) {
+        if done {
+            self.paused().remove(&Claim::file_name(plugin_id, job_id));
+        }
         let followed = self
             .lock()
             .remove(&(plugin_id.to_owned(), job_id.to_owned()));
@@ -408,29 +505,99 @@ pub fn register(
     }
 }
 
-/// Resume following the registrations no live daemon holds, as at startup. Jobs of sessions
+/// Follow the jobs no live daemon follows: those left by earlier daemons at once, and those a
+/// daemon releases or leaves behind while this one runs in paced sweeps.
+pub fn start(state: &Arc<ServerState>) {
+    let weak = Arc::downgrade(state);
+    let mut shutdown = state.subscribe_shutdown();
+    tokio::spawn(async move {
+        loop {
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            if state
+                .shutdown_requested
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+            Box::pin(recover(&state)).await;
+            drop(state);
+            tokio::select! {
+                _ = shutdown.recv() => return,
+                () = tokio::time::sleep(SWEEP_INTERVAL) => {}
+            }
+        }
+    });
+}
+
+/// The next registration files to examine, in name order after `after`, and whether there may be
+/// more behind them. `skip` names files that are not examined and do not count.
+fn sweep_page(dir: &Path, after: Option<&str>, skip: &BTreeSet<String>) -> (Vec<String>, bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (Vec::new(), false);
+    };
+    let mut names = BTreeSet::new();
+    let mut more = false;
+    for name in entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+    {
+        if Path::new(&name)
+            .extension()
+            .is_none_or(|extension| extension != "json")
+            || after.is_some_and(|after| name.as_str() <= after)
+            || skip.contains(&name)
+        {
+            continue;
+        }
+        names.insert(name);
+        if names.len() > MAX_SCANNED_REGISTRATIONS {
+            names.pop_last();
+            more = true;
+        }
+    }
+    (names.into_iter().collect(), more)
+}
+
+/// Resume following registrations no live daemon holds: one bounded sweep. Jobs of sessions
 /// that no longer exist are terminated and their artifacts removed.
 pub async fn recover(state: &Arc<ServerState>) {
     let Some(dir) = registry_dir(state) else {
         return;
     };
-    let claimed = tokio::task::spawn_blocking(move || {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return Vec::new();
-        };
-        entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "json")
-            })
-            .take(MAX_SCANNED_REGISTRATIONS)
-            .filter_map(Claim::take_over)
-            .collect::<Vec<_>>()
+    let jobs = &state.background_jobs;
+    let capacity = MAX_FOLLOWED_JOBS.saturating_sub(jobs.active_count());
+    if capacity == 0 {
+        return;
+    }
+    let after = jobs
+        .sweep_after
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    // Another daemon may have finished a job this one released.
+    jobs.paused().retain(|name, _| dir.join(name).exists());
+    let skip = jobs.not_due();
+    let (claimed, next) = tokio::task::spawn_blocking(move || {
+        let (names, more) = sweep_page(&dir, after.as_deref(), &skip);
+        let mut claimed = Vec::new();
+        let mut next = None;
+        for name in names {
+            if claimed.len() >= capacity {
+                return (claimed, next);
+            }
+            claimed.extend(Claim::take_over(dir.join(&name)));
+            next = Some(name);
+        }
+        (claimed, next.filter(|_| more))
     })
     .await
     .unwrap_or_default();
+    *jobs
+        .sweep_after
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = next;
     for (claim, registration) in claimed {
         let session = registration.session_id;
         match state.sessions.session_summary_non_owning(session).await {
@@ -531,7 +698,10 @@ async fn follow(
             )
             .await;
         match status {
-            Ok(StatusResponse::Running) => failures = 0,
+            Ok(StatusResponse::Running) => {
+                failures = 0;
+                state.background_jobs.answered(&plugin_id, &job_id);
+            }
             Ok(StatusResponse::Unknown) => {
                 state.background_jobs.release(&plugin_id, &job_id, true);
                 return;
@@ -545,8 +715,15 @@ async fn follow(
                     Err(reason) => {
                         delivery_failures += 1;
                         if delivery_failures >= MAX_DELIVERY_ATTEMPTS {
-                            tracing::warn!(plugin_id, job_id, %session, reason, "background job exit not delivered; left for the next daemon");
-                            state.background_jobs.release(&plugin_id, &job_id, false);
+                            tracing::warn!(plugin_id, job_id, %session, reason, "background job exit not delivered");
+                            round_failed(
+                                &state,
+                                &plugin_id,
+                                &job_id,
+                                session,
+                                "ended, but the session could not be notified",
+                            )
+                            .await;
                             return;
                         }
                     }
@@ -555,8 +732,15 @@ async fn follow(
             Err(_) => {
                 failures += 1;
                 if failures >= MAX_CONSECUTIVE_FAILURES {
-                    tracing::warn!(plugin_id, job_id, %session, "background job no longer followed: its plugin does not answer");
-                    state.background_jobs.release(&plugin_id, &job_id, false);
+                    tracing::warn!(plugin_id, job_id, %session, "background job status unavailable: its plugin does not answer");
+                    round_failed(
+                        &state,
+                        &plugin_id,
+                        &job_id,
+                        session,
+                        "is no longer followed because its plugin does not answer; its end will not be reported",
+                    )
+                    .await;
                     return;
                 }
             }
@@ -564,8 +748,62 @@ async fn follow(
     }
 }
 
-/// Deliver an exit's notification. `Err` means delivery failed and may be retried; a missing
-/// or malformed notification is not retried.
+/// Release a job after a round of following it failed, or stop for good after [`MAX_ROUNDS`] and
+/// say `outcome` in the session.
+async fn round_failed(
+    state: &ServerState,
+    plugin_id: &str,
+    job_id: &str,
+    session: SessionId,
+    outcome: &str,
+) {
+    let rounds = state.background_jobs.pause(plugin_id, job_id);
+    // The registration stays locked until the message is recorded, so no other daemon can
+    // deliver the notice after this one said that it will not come.
+    let done = rounds >= MAX_ROUNDS
+        && match Box::pin(session_notifications::already_delivered(
+            state,
+            session,
+            plugin_id,
+            &exit_key(job_id),
+        ))
+        .await
+        {
+            Ok(true) => true,
+            Ok(false) => report_lost(state, plugin_id, job_id, session, outcome).await,
+            Err(_) => false,
+        };
+    state.background_jobs.release(plugin_id, job_id, done);
+}
+
+/// Show in the session that a job's end will not be reported as usual; whether it was recorded.
+async fn report_lost(
+    state: &ServerState,
+    plugin_id: &str,
+    job_id: &str,
+    session: SessionId,
+    outcome: &str,
+) -> bool {
+    let text = format!("Background job {job_id} ({plugin_id}) {outcome}.");
+    match state.sessions.append_system_message(session, text).await {
+        Ok(event) => {
+            super::publish_session_event(state, &event).await;
+            true
+        }
+        Err(error) => {
+            tracing::warn!(plugin_id, job_id, %session, %error, "lost background job could not be shown in its session");
+            false
+        }
+    }
+}
+
+/// Idempotency key of the notification of a job's exit.
+fn exit_key(job_id: &str) -> String {
+    format!("job:{job_id}:exit")
+}
+
+/// Deliver an exit's notification. `Err` means delivery failed and may be retried. A missing
+/// notification sends nothing; an oversized one is an error like any other failed delivery.
 async fn exited(
     state: &ServerState,
     plugin_id: &str,
@@ -579,7 +817,7 @@ async fn exited(
             job_id,
             "background job notification exceeds its bounds"
         );
-        return Ok(());
+        return Err("the notification exceeds its bounds".to_owned());
     }
     let StatusResponse::Exited {
         notification: Some(notification),
@@ -592,7 +830,7 @@ async fn exited(
         session,
         SessionNotification {
             producer: plugin_id.to_owned(),
-            idempotency_key: format!("job:{job_id}:exit"),
+            idempotency_key: exit_key(job_id),
             text: notification.text,
             display_label: notification.display_label,
         },
