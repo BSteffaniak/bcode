@@ -16,14 +16,6 @@ fn load(enabled: &[&str]) -> bcode_plugin::PluginHost {
     super::test_host::load_selected(&selected).expect("bundled plugins activate")
 }
 
-/// Services still on the product plugin runtime, which leaves unknown operations to the plugin.
-/// The harnesses answer them with their typed rejection. An entry goes when its plugin is ported.
-const UNPORTED: &[(&str, &str)] = &[
-    ("bcode.antigravity-harness", "harness-tool-queue/v1"),
-    ("bcode.codex-harness", "harness-tool-queue/v1"),
-    ("bcode.feedback", "prompt-contribution/v1"),
-];
-
 /// A frame of another contract, and an operation no contract declares, are refused by every
 /// service of every bundled plugin before its handler runs.
 #[test]
@@ -34,10 +26,6 @@ fn every_bundled_service_refuses_foreign_frames_and_unknown_operations() {
     let mut accepted = Vec::new();
     for plugin in host.loaded_plugins() {
         for service in &plugin.manifest().services {
-            let served = (plugin.manifest().id.as_str(), service.interface_id.as_str());
-            if UNPORTED.contains(&served) {
-                continue;
-            }
             for (operation, payload) in [
                 ("no_such_operation", Vec::new()),
                 ("no_such_operation", foreign.clone()),
