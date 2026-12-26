@@ -29,8 +29,8 @@ use serde_json::{Value, json};
 
 use super::{
     EvalError, ExecutionOutput, agent_cleanup, agent_daemon_isolation_mode, append_observation,
-    budget_allowance, prepare_agent_daemon_isolation, process, progress, rendered_prompt,
-    shell_command, unix_ms, write_json,
+    budget_allowance, call_plugin_endpoint, prepare_agent_daemon_isolation, process, progress,
+    rendered_prompt, shell_command, unix_ms, write_json,
 };
 
 /// The most bytes of a delivered answer that are graded.
@@ -146,28 +146,7 @@ impl Service {
         &self,
         request: &E::Request,
     ) -> Result<E::Response, EvalError> {
-        let operation_id = E::OPERATION;
-        let operation = operation_id.as_str();
-        let payload = bcode_plugin_sdk::endpoint_request_payload::<E>(request)
-            .map_err(|error| EvalError::Client(format!("workflow {operation}: {error}")))?;
-        let response = self
-            .client
-            .invoke_plugin_service(
-                WORKFLOW_PLUGIN_ID.to_owned(),
-                E::INTERFACE_ID.as_str().to_owned(),
-                operation.to_owned(),
-                payload,
-            )
-            .await
-            .map_err(|error| EvalError::Client(format!("workflow service: {error}")))?;
-        if let Some(error) = response.error {
-            return Err(EvalError::Client(format!(
-                "workflow {operation}: {} ({})",
-                error.message, error.code
-            )));
-        }
-        bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response.payload)
-            .map_err(|error| EvalError::Client(format!("workflow {operation} response: {error}")))
+        call_plugin_endpoint::<E>(&self.client, WORKFLOW_PLUGIN_ID, request).await
     }
 }
 

@@ -80,6 +80,8 @@ pub mod sdk_artifact_bpdl {
 /// plugin loads persisted SDK evaluation runs through it.
 pub use sdk_artifact_bpdl::eval_sdk_artifact as sdk_artifact_contract;
 
+use bcode_agent_profile::TypedServiceEndpoint;
+use bcode_agent_profile::contract::client::AgentContextEndpoint;
 use bcode_eval_models::{
     CURRENT_IMPROVEMENT_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION, EvalArtifactRef, EvalBaseline,
     EvalCase, EvalCaseRunResult, EvalComparisonReport, EvalComparisonResult, EvalComparisonVariant,
@@ -1123,20 +1125,86 @@ fn write_agent_policy_overlay(
 }
 
 /// The tools the running daemon enables for a variant's agent.
+///
+/// The daemon's policy status covers its two built-in agents only. For any other agent this asks
+/// the plugin that owns the agent profiles, as the daemon does for a session's turn.
 async fn enabled_agent_tools(
     client: &bcode_client::BcodeClient,
     variant: &EvalVariant,
 ) -> Result<std::collections::BTreeSet<String>, EvalError> {
-    let status = client
-        .agent_policy_status()
+    let agent_id = variant_agent_id(variant);
+    if matches!(agent_id, "build" | "plan") {
+        let status = client
+            .agent_policy_status()
+            .await
+            .map_err(|error| EvalError::Client(error.to_string()))?;
+        let enabled = if agent_id == "plan" {
+            status.plan_enabled_tools
+        } else {
+            status.build_enabled_tools
+        };
+        return Ok(enabled.into_iter().collect());
+    }
+    let services = client
+        .plugin_services()
         .await
         .map_err(|error| EvalError::Client(error.to_string()))?;
-    let enabled = if variant_agent_id(variant) == "plan" {
-        status.plan_enabled_tools
-    } else {
-        status.build_enabled_tools
-    };
-    Ok(enabled.into_iter().collect())
+    let provider = services
+        .into_iter()
+        .find(|service| service.interface_id == AgentContextEndpoint::INTERFACE_ID.as_str())
+        .ok_or_else(|| EvalError::Client("no loaded plugin provides agent profiles".into()))?;
+    let context = call_plugin_endpoint::<AgentContextEndpoint>(
+        client,
+        &provider.plugin_id,
+        &bcode_agent_profile::contract::client::AgentContextRequest {
+            request: bcode_agent_profile::AgentContextRequest {
+                session_id: bcode_session_models::SessionId::new().into(),
+                agent_id: agent_id.to_owned(),
+                available_tools: Vec::new(),
+                available_tools_authoritative: false,
+                effective_config_toml: None,
+                claimed_tools: Vec::new(),
+                claimed_mutating_tools: Vec::new(),
+            },
+        },
+    )
+    .await?;
+    context
+        .enabled_tools
+        .map(|tools| tools.into_iter().collect())
+        .ok_or_else(|| {
+            EvalError::Client(format!(
+                "the daemon does not report which tools agent {agent_id} has"
+            ))
+        })
+}
+
+/// Call endpoint `E` of a plugin's service through its checked frames.
+async fn call_plugin_endpoint<E: TypedServiceEndpoint>(
+    client: &bcode_client::BcodeClient,
+    plugin_id: &str,
+    request: &E::Request,
+) -> Result<E::Response, EvalError> {
+    let operation = E::OPERATION.as_str().to_owned();
+    let payload = bcode_plugin_sdk::endpoint_request_payload::<E>(request)
+        .map_err(|error| EvalError::Client(format!("{plugin_id} {operation}: {error}")))?;
+    let response = client
+        .invoke_plugin_service(
+            plugin_id.to_owned(),
+            E::INTERFACE_ID.as_str().to_owned(),
+            operation.clone(),
+            payload,
+        )
+        .await
+        .map_err(|error| EvalError::Client(format!("{plugin_id} {operation}: {error}")))?;
+    if let Some(error) = response.error {
+        return Err(EvalError::Client(format!(
+            "{plugin_id} {operation}: {} ({})",
+            error.message, error.code
+        )));
+    }
+    bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response.payload)
+        .map_err(|error| EvalError::Client(format!("{plugin_id} {operation} response: {error}")))
 }
 
 /// Make the running daemon enable exactly `allowed_tools` for the variant's agent.

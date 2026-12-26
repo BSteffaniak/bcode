@@ -1547,6 +1547,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml 1.2.2+spec-1.1.0",
  "tracing",
  "tracing-opentelemetry 0.33.0",
  "tracing-subscriber",
@@ -2450,6 +2451,7 @@ dependencies = [
 name = "bcode_eval"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_agent_profile",
  "bcode_bpdl_build",
  "bcode_client",
  "bcode_config",

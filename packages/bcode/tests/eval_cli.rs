@@ -217,3 +217,54 @@ fn a_campaign_runs_from_start_to_promotion_with_default_paths() {
     let run = bcode_eval::load_run_result(project.path("work").join(after)).unwrap();
     assert_eq!(run.outcome, Some(EvalOutcome::Passed));
 }
+
+/// The tools an agent is restricted from are its own, not those of the build agent.
+///
+/// No plugin here offers the agent to sessions, so the run ends as not measured right after the
+/// check of its tools.
+#[test]
+fn a_custom_agent_is_restricted_from_its_own_tools() {
+    let project = Project::new();
+    std::fs::write(
+        project.path("bcode.toml"),
+        format!(
+            "{CONFIG}\n[agent.reviewer.tools]\n\"shell.run\" = true\n\"notes.publish\" = true\n"
+        ),
+    )
+    .unwrap();
+    let suite = SUITE.replace("agent_id = \"build\"", "agent_id = \"reviewer\"");
+    std::fs::write(project.path("work/evals/notes/suite.toml"), suite).unwrap();
+    project.write_note("fixed\n");
+
+    let output = project.expect(
+        13,
+        &[
+            "eval",
+            "run",
+            "evals/notes/suite.toml",
+            "--run-id",
+            "custom",
+        ],
+    );
+    assert!(output.contains("unknown prompt profile"), "{output}");
+    let run = project.path("work").join(RUNS).join("custom");
+    let overlay = find(&run, "permissions.toml").expect("tool restriction");
+    let overlay: toml::Value = toml::from_str(&std::fs::read_to_string(overlay).unwrap()).unwrap();
+    let expected: toml::Value =
+        toml::from_str("\"shell.run\" = true\n\"notes.publish\" = false\n").unwrap();
+    assert_eq!(overlay["agent"]["reviewer"]["tools"], expected);
+}
+
+fn find(directory: &std::path::Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .find_map(|entry| {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                find(&path, name)
+            } else {
+                (entry.file_name() == name).then_some(path)
+            }
+        })
+}

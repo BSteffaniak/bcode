@@ -11,6 +11,7 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
+bcode_agent_profile          = { workspace = true }
 bcode_client                 = { workspace = true }
 bcode_config                 = { workspace = true }
 bcode_daemon_lifecycle       = { workspace = true }
