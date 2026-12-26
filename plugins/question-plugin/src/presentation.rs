@@ -270,6 +270,8 @@ impl QuestionPresentation {
     }
     /// Translate an event without changing authoritative controller state.
     ///
+    /// Mouse events are ignored unless [`Self::render_slice`] last painted this revision.
+    ///
     /// # Panics
     /// Can panic if `snapshot`'s focus or answers do not match its request.
     pub fn input(

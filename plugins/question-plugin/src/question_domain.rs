@@ -11,6 +11,10 @@ use std::fmt::Write as _;
 
 /// Build the model-visible answered outcome.
 ///
+/// Answers are not checked against a question's selection mode, custom settings or size limits.
+/// A selection that matches no option is kept, an answer for an unknown question index is
+/// ignored, and the last of several answers to one question wins.
+///
 /// # Errors
 /// Returns an error if a required question has no meaningful answer.
 pub fn answered_outcome(
@@ -177,9 +181,11 @@ pub fn format_question_outcome_output(outcome: &QuestionToolOutcome) -> String {
 ///
 /// # Errors
 /// Returns a diagnostic when the input, `questions`, a question or its `options` has the wrong
-/// type, a control or mode is unsupported, there are no questions or too many of them or of
-/// their options, a question text or option label is missing, blank or too long, or a question
-/// has neither options nor a custom answer. Unknown fields are ignored.
+/// type, a control or mode is unsupported, there are no questions or more than 32, a question
+/// has more than 100 options, a question text or option label is missing, blank or longer than
+/// 16 KiB or 4 KiB respectively, or a question has neither options nor a custom answer. Unknown
+/// fields are ignored, as are wrongly typed `header`, `value`, `description`, `custom`,
+/// `required` and `multiple` fields.
 ///
 /// `submit_on_choice` in the input currently has no effect: key normalization removes its
 /// underscores before it is looked up, so the result never submits on choice.

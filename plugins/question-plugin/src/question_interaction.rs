@@ -567,6 +567,9 @@ impl QuestionInteractionController {
 
     /// Apply one producer-owned semantic transition.
     ///
+    /// Dismissing the form yields `Submitted` with a
+    /// [`Dismissed`](crate::QuestionResolutionPayload::Dismissed) payload, not `Cancelled`.
+    ///
     /// # Panics
     /// Deserializing a controller does not validate it: deselecting an option of a multiple
     /// choice question can panic if the state holds out-of-range selected option indices.
