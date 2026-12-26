@@ -673,8 +673,8 @@ identity with `#` written `%23`. Every request must carry the token, as
 with `401` before it reaches a binding. The listener answers `202` with each binding's outcome
 (`admitted` or `existing`), `404` for an unknown target, `409` for a binding that does not
 accept webhooks and `503` when a binding's run cannot start now: nothing keeps the delivery, so
-send it again later. Exposing it beyond the machine (a tunnel or
-proxy) is up to you.
+send it again later. White space around the configured token is ignored. Exposing it beyond the
+machine (a tunnel or proxy) is up to you.
 
 A delivery's event identity is the sender's delivery identity (`X-GitHub-Delivery`,
 `X-Delivery-Id`, `Idempotency-Key` or `X-Request-Id`), or a hash of its content when there is

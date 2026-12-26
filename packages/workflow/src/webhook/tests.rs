@@ -82,6 +82,37 @@ async fn run_count(storage: &dyn Storage) -> usize {
 }
 
 #[tokio::test]
+async fn white_space_around_the_configured_token_is_ignored() {
+    let (engine, _) = engine().await;
+    let listener = WebhookListener::start(
+        engine.clone(),
+        &WebhookConfig {
+            token: Some(format!(" {TOKEN}\r\n")),
+            ..config()
+        },
+    )
+    .await
+    .expect("start")
+    .expect("enabled");
+    for header in [
+        ("Authorization", "Bearer s3cret-token"),
+        ("X-Bcode-Webhook-Token", TOKEN),
+    ] {
+        let (status, body) = post(&listener, "/webhooks/push", &[header], "text").await;
+        assert_eq!(status, 202, "{body}");
+    }
+    listener.stop().await;
+    let blank = WebhookConfig {
+        token: Some(" \n".into()),
+        ..config()
+    };
+    assert!(matches!(
+        WebhookListener::start(engine, &blank).await,
+        Err(WebhookError::MissingToken)
+    ));
+}
+
+#[tokio::test]
 async fn a_delivery_that_cannot_start_now_asks_the_sender_to_come_back() {
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let engine = Engine::builder(Arc::clone(&storage), EngineConfig::new("webhooks")).build();

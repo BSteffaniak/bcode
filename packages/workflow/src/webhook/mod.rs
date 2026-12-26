@@ -60,7 +60,7 @@ pub struct WebhookConfig {
     pub enabled: bool,
     /// The loopback socket address to listen on, such as `127.0.0.1:8787`.
     pub bind: String,
-    /// The token requests must carry.
+    /// The token requests must carry. White space around it is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     /// An environment variable holding the token, used when `token` is absent.
@@ -169,7 +169,9 @@ impl WebhookListener {
                     .as_ref()
                     .and_then(|name| std::env::var(name).ok())
             })
-            .filter(|token| !token.trim().is_empty())
+            // As the presented one: a space or line break around it is not part of the token.
+            .map(|token| token.trim().to_owned())
+            .filter(|token| !token.is_empty())
             .ok_or(WebhookError::MissingToken)?;
         let socket = tokio::net::TcpListener::bind(addr)
             .await
