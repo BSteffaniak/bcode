@@ -132,7 +132,8 @@ pub struct CatalogModelMetadata {
     /// routeable model of its own.
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
-    /// Price per million input tokens. Routing treats `None` as zero.
+    /// Price per million input tokens. `None` is an unknown price, which counts as zero in
+    /// cost estimates; see [`ResolvedModelMetadata::has_known_price`].
     pub input_cost_per_million: Option<f64>,
     /// Price per million output tokens. Routing treats `None` as zero.
     pub output_cost_per_million: Option<f64>,
