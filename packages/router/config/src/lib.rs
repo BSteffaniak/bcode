@@ -54,6 +54,9 @@ pub enum ConfigError {
 ///    falling back to `$HOME/.config/brouter/brouter.toml`
 /// 4. `./brouter.toml` as a last resort
 ///
+/// The first candidate that exists is returned, so an explicit path that does not
+/// exist falls through to the later candidates.
+///
 /// # Errors
 ///
 /// Returns [`ConfigError::ConfigPathNotFound`] when no config file is found at any
@@ -114,6 +117,9 @@ fn xdg_config_path() -> Option<PathBuf> {
 }
 
 /// Loads and validates a brouter TOML configuration file.
+///
+/// [`apply_default_config`] is applied to the parsed configuration before it is
+/// validated, so the result can differ from the file contents.
 ///
 /// # Errors
 ///
@@ -270,7 +276,7 @@ fn insert_auto_provider(config: &mut BrouterConfig, provider_id: &str, preset: &
     true
 }
 
-/// Returns default `omit_request_fields` based on provider `kind` and `base_url`.
+/// Returns default `omit_request_fields` based on the provider `base_url`.
 /// This is the auto-detection layer - only applied if manual config is empty.
 fn default_omit_request_fields(_kind: ProviderKind, base_url: Option<&str>) -> Vec<String> {
     // DeepSeek: requires omitting reasoning_effort and thinking
@@ -485,6 +491,8 @@ pub enum ConfigWarning {
         model_id: String,
         capability: String,
     },
+    /// Neither the model's configuration nor its fallback catalog entry lists the
+    /// chat or embeddings capability.
     ModelMissingChatCapability {
         model_id: String,
     },
@@ -541,9 +549,12 @@ pub enum ConfigWarning {
         profile: String,
         objective: String,
     },
+    /// No context window is set in the model's configuration, metadata overrides, or
+    /// fallback catalog entry. Live provider metadata is not consulted.
     MissingModelContextMetadata {
         model_id: String,
     },
+    /// A `force` metadata override gives neither a `reason` nor a `source_url`.
     ForcedMetadataOverrideMissingProvenance {
         model_id: String,
     },
@@ -981,7 +992,10 @@ pub fn scoring_weights(config: &BrouterConfig) -> ScoringWeights {
     }
 }
 
-/// Converts configured router rules into runtime routing rules.
+/// Converts the configured LLM judge into a runtime judge config.
+///
+/// Returns `None` when no LLM judge is configured. Unrecognized capability names in
+/// the shortlist deny list are dropped.
 #[allow(clippy::map_unwrap_or)]
 #[must_use]
 pub fn llm_judge_config(config: &BrouterConfig) -> Option<JudgeConfig> {
@@ -1024,6 +1038,11 @@ pub fn llm_judge_config(config: &BrouterConfig) -> Option<JudgeConfig> {
 }
 
 /// Returns the explicit LLM judge config or a batteries-included default judge.
+///
+/// The default judge uses the cheapest chat-capable entry in `models`, comparing
+/// input cost, then output cost, quality, and id. Without an explicit config,
+/// returns `None` when `default_judge` is disabled or fewer than two entries are
+/// chat-capable.
 #[must_use]
 pub fn llm_judge_config_or_default(
     config: &BrouterConfig,
@@ -1089,6 +1108,10 @@ pub const fn context_policy(config: &BrouterConfig) -> ContextPolicy {
 }
 
 /// Converts configured router profiles into runtime routing profiles.
+///
+/// The result also holds the built-in `balanced`, `cheap`, `fast`, `strong`,
+/// `local`, and `conserve_quota` profiles. A configured profile with the same name
+/// replaces the built-in one.
 #[must_use]
 pub fn routing_profiles(
     config: &BrouterConfig,
@@ -1262,12 +1285,25 @@ pub fn routing_rules(config: &BrouterConfig) -> Vec<RoutingRule> {
 }
 
 /// Converts configured models into router candidates.
+///
+/// Equivalent to [`routeable_models_with_introspection`] with no snapshots, so the
+/// result can include aliases, fallback catalog models, and virtual variants.
 #[must_use]
 pub fn routeable_models(config: &BrouterConfig) -> Vec<RouteableModel> {
     routeable_models_with_introspection(config, &[])
 }
 
 /// Converts configured models into router candidates using live provider snapshots.
+///
+/// Besides the configured models, the result can include:
+///
+/// * A candidate for each alias that targets a configured model.
+/// * Models discovered in `snapshots` that report a context window.
+/// * Fallback catalog models with a context window for configured providers, when
+///   `allow_fallback_catalog` is enabled.
+/// * Virtual service tier and reasoning effort variants of the above.
+///
+/// A configured model whose context window cannot be resolved gets `0`.
 #[must_use]
 pub fn routeable_models_with_introspection(
     config: &BrouterConfig,
