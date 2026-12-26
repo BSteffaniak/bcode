@@ -527,6 +527,10 @@ impl Repository {
 
     /// Diff for a target, optionally limited to paths (matched literally).
     ///
+    /// Commits, stashes and ranges are shown through the `textconv` filters of the repository.
+    /// Staged and unstaged changes are not: their lines can be staged, and the filter's output is
+    /// not what the file holds.
+    ///
     /// Output is decoded as lossy UTF-8, so a patch built from lines that are not UTF-8 fails to
     /// apply or writes replacement characters.
     ///
@@ -539,15 +543,49 @@ impl Repository {
         paths: &[&str],
         context: u32,
     ) -> Result<Vec<DiffFile>, GitError> {
+        let text_conv = match target {
+            DiffTarget::Unstaged | DiffTarget::Staged | DiffTarget::Untracked => "--no-textconv",
+            DiffTarget::Commit(_) | DiffTarget::Stash(_) | DiffTarget::Range { .. } => "--textconv",
+        };
+        self.diff_with(target, paths, context, text_conv)
+    }
+
+    /// Like [`Self::diff`], but always with the contents as stored, so that patches can be built
+    /// from it.
+    ///
+    /// # Errors
+    /// * As [`Self::diff`].
+    pub fn diff_for_patch(
+        &self,
+        target: &DiffTarget,
+        paths: &[&str],
+        context: u32,
+    ) -> Result<Vec<DiffFile>, GitError> {
+        self.diff_with(target, paths, context, "--no-textconv")
+    }
+
+    fn diff_with(
+        &self,
+        target: &DiffTarget,
+        paths: &[&str],
+        context: u32,
+        text_conv: &str,
+    ) -> Result<Vec<DiffFile>, GitError> {
         let mut args: Vec<OsString> = vec![LITERAL_PATHS.into()];
         let context_arg = format!("-U{context}");
         match target {
             DiffTarget::Unstaged => {
-                args.extend(["diff".into(), "--no-ext-diff".into(), context_arg.into()]);
+                args.extend([
+                    "diff".into(),
+                    "--no-ext-diff".into(),
+                    text_conv.into(),
+                    context_arg.into(),
+                ]);
             }
             DiffTarget::Staged => args.extend([
                 "diff".into(),
                 "--no-ext-diff".into(),
+                text_conv.into(),
                 "--cached".into(),
                 "--find-renames".into(),
                 context_arg.into(),
@@ -561,6 +599,7 @@ impl Repository {
                 let output = self.runner.run(&GitInvocation::read([
                     "diff",
                     "--no-ext-diff",
+                    text_conv,
                     "--no-index",
                     &context_arg,
                     "--",
@@ -582,6 +621,7 @@ impl Repository {
             DiffTarget::Commit(oid) => args.extend([
                 "show".into(),
                 "--no-ext-diff".into(),
+                text_conv.into(),
                 "--format=".into(),
                 "--find-renames".into(),
                 "--first-parent".into(),
@@ -589,10 +629,11 @@ impl Repository {
                 context_arg.into(),
                 oid.into(),
             ]),
-            DiffTarget::Stash(oid) => return self.stash_diff(oid, paths, context),
+            DiffTarget::Stash(oid) => return self.stash_diff(oid, paths, context, text_conv),
             DiffTarget::Range { from, to } => args.extend([
                 "diff".into(),
                 "--no-ext-diff".into(),
+                text_conv.into(),
                 "--find-renames".into(),
                 context_arg.into(),
                 not_option(from)?.into(),
@@ -614,9 +655,11 @@ impl Repository {
         oid: &str,
         paths: &[&str],
         context: u32,
+        text_conv: &str,
     ) -> Result<Vec<DiffFile>, GitError> {
-        let range =
-            |from: String, to: String| self.diff(&DiffTarget::Range { from, to }, paths, context);
+        let range = |from: String, to: String| {
+            self.diff_with(&DiffTarget::Range { from, to }, paths, context, text_conv)
+        };
         let mut files = range(format!("{oid}^1"), oid.to_owned())?;
         if let Ok(untracked) = self.rev_parse(&format!("{oid}^3")) {
             files.extend(range(self.empty_tree()?, untracked)?);

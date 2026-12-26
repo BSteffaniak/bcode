@@ -498,6 +498,42 @@ fn hunks_without_context_change_their_own_lines_only() {
 }
 
 #[test]
+fn lines_are_staged_as_the_file_has_them() {
+    let repo = TempRepo::init();
+    repo.write(".gitattributes", "f diff=upper\n");
+    repo.commit("f", "first\n", "one");
+    repo.git(&["config", "diff.upper.textconv", "tr a-z A-Z <"]);
+    repo.write("f", "second\n");
+    for context in [0, 3] {
+        let file = repo
+            .repo
+            .diff(&DiffTarget::Unstaged, &["f"], context)
+            .unwrap()
+            .remove(0);
+        repo.repo
+            .stage_lines(&file, &hunk_selection(&file, 0))
+            .unwrap();
+        assert_eq!(repo.git(&["show", ":f"]), "second\n");
+        let file = repo
+            .repo
+            .diff(&DiffTarget::Staged, &["f"], context)
+            .unwrap()
+            .remove(0);
+        repo.repo
+            .unstage_lines(&file, &hunk_selection(&file, 0))
+            .unwrap();
+        assert_eq!(repo.git(&["show", ":f"]), "first\n");
+    }
+    // A commit is shown converted, but patches are made from what it holds.
+    let commit = DiffTarget::Commit(repo.commit("f", "second\n", "two"));
+    let added = |files: Vec<DiffFile>| files[0].hunks[0].lines[1].content.clone();
+    let shown = repo.repo.diff(&commit, &["f"], 3).unwrap();
+    assert_eq!(added(shown).trim_end(), "SECOND");
+    let stored = repo.repo.diff_for_patch(&commit, &["f"], 3).unwrap();
+    assert_eq!(added(stored).trim_end(), "second");
+}
+
+#[test]
 fn hunks_without_context_keep_line_endings() {
     let repo = TempRepo::init();
     repo.commit("f", "a\r\nb\r\na\r\nb", "old");

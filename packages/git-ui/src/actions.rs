@@ -2018,7 +2018,10 @@ impl App {
             return Update::none();
         }
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let diff = self.repo.diff(&files.target, &refs, 3).unwrap_or_default();
+        let diff = self
+            .repo
+            .diff_for_patch(&files.target, &refs, 3)
+            .unwrap_or_default();
         let mut patch = String::new();
         for file in &diff {
             let ids: BTreeSet<bcode_git::models::DiffLineId> = file
