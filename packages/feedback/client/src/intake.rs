@@ -284,6 +284,9 @@ pub async fn submit_generation(
 /// `watcher` must have been created with [`BcodeClient::watch_session`] before the turn was
 /// submitted, so its outcome cannot be missed.
 ///
+/// `Ok` does not mean the turn succeeded: a failed or cancelled turn also returns its text, or a
+/// sentence saying there was no reply.
+///
 /// # Errors
 /// [`FeedbackClientError::Intake`] when observation fails or times out; the turn is not
 /// cancelled.

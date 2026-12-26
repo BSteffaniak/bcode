@@ -117,7 +117,9 @@ pub async fn load_work_item(
     Ok(WorkItem { item, related })
 }
 
-/// The repository configured for `app`, as written in the configuration.
+/// The repository configured for `app`, or `None` when there is none.
+///
+/// A leading `~/` is not expanded.
 ///
 /// # Errors
 /// [`call`]'s errors.

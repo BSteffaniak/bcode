@@ -4,13 +4,14 @@
 //! It runs beside the daemon and talks to it like any client, so it needs nothing from the
 //! application that reported the feedback: items queued while the intake session or its
 //! model was unavailable, or whose application closed, are delivered once the daemon (or a
-//! restarted one) can deliver them. Every pass is bounded.
+//! restarted one) can deliver them. Every pass is bounded. Passes also do the report work of
+//! [`crate::adjudication`]: settling and delivering reports, and posting notices to sessions.
 //!
 //! An intake turn queued behind another keeps its submitting client's execution context. When
 //! that client is gone before the turn runs (its application closed, or the daemon restarted),
 //! the session holds the turn, and every turn queued after it, until someone restores or
-//! cancels it. The dispatcher cancels such a held intake turn, which it owns, and delivers its
-//! item again as a new turn.
+//! cancels it. The dispatcher cancels such a held turn of an item, which it owns, and delivers
+//! the item again as a new turn.
 
 use std::time::Duration;
 
@@ -42,7 +43,7 @@ pub struct WorkerOptions {
     pub holder: String,
     /// Time between passes that deliver queued items.
     pub poll: Duration,
-    /// Check started turns every this many passes.
+    /// Check started turns every this many passes; 0 means every pass.
     pub check_started_every: u32,
 }
 
@@ -75,7 +76,8 @@ pub async fn run(
 ///
 /// A dispatcher inside the daemon cannot see which identity its daemon gives its state
 /// location, so it offers each candidate identity in turn and keeps the one accepted, trying
-/// the others again whenever that one stops being accepted.
+/// the others again whenever that one stops being accepted. Returns at once if `clients` is
+/// empty.
 pub async fn run_with_candidates(
     clients: Vec<BcodeClient>,
     options: WorkerOptions,

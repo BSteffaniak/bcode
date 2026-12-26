@@ -146,7 +146,7 @@ pub async fn list(
     call::<endpoints::ListFeedbackEndpoint>(client, query).await
 }
 
-/// Change an item's status, as the person.
+/// Change an item's status, as the person whatever `request.actor` says.
 ///
 /// # Errors
 /// [`call`]'s errors.
@@ -197,7 +197,7 @@ pub async fn edit(
     call::<endpoints::EditEndpoint>(client, request).await
 }
 
-/// Add a note as the person.
+/// Add a note as the person whatever `request.actor` says.
 ///
 /// # Errors
 /// [`FeedbackClientError::Invalid`] for an empty or oversized note, or [`call`]'s errors.
@@ -274,7 +274,7 @@ pub async fn update(
     call::<endpoints::UpdateEndpoint>(client, request).await
 }
 
-/// Remove an attachment as the person, deleting its stored copy.
+/// Remove an attachment as the person whatever `request.actor` says, deleting its stored copy.
 ///
 /// # Errors
 /// [`call`]'s errors, including `forbidden` for an unknown attachment.

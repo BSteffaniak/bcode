@@ -61,7 +61,7 @@ pub async fn unmerge(
 /// Detach an occurrence, as the person; its report goes back to the intake agent.
 ///
 /// # Errors
-/// [`call`]'s errors.
+/// [`call`]'s errors, including `forbidden` for the occurrence that created the item.
 pub async fn detach_occurrence(
     client: &BcodeClient,
     request: &DetachOccurrenceRequest,

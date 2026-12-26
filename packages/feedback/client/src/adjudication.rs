@@ -55,6 +55,8 @@ Reply with one line per report saying what you decided.";
 
 /// Settle reports left received by an interruption, and held reports a cap may now allow.
 ///
+/// One call takes at most 16 of them, oldest first.
+///
 /// # Errors
 /// [`call`]'s errors.
 pub async fn settle_reports(
@@ -297,6 +299,8 @@ fn candidate_details(out: &mut String, item: &FeedbackItem) {
 
 /// Reconcile started batch turns that have ended.
 ///
+/// One call checks at most 8 batches.
+///
 /// # Errors
 /// [`call`]'s errors.
 pub async fn check_started_batches(client: &BcodeClient) -> Result<(), FeedbackClientError> {
@@ -371,7 +375,8 @@ async fn turn_tokens(client: &BcodeClient, session_id: &str, turn_id: &str) -> O
 
 /// Tell reporting sessions what became of their reports, with a quiet one-line note each.
 ///
-/// Returns how many notices were posted or given up on because they can never be shown.
+/// Returns how many notices were posted or given up on because they can never be shown. One
+/// call handles at most 16.
 ///
 /// # Errors
 /// [`call`]'s errors.
