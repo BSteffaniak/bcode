@@ -31,6 +31,7 @@ pub mod pulls;
 mod run;
 mod scroll;
 pub mod session;
+pub mod shell;
 mod terminal;
 pub mod theme;
 mod view;

@@ -1,6 +1,7 @@
 //! Modal popups: menus, confirmations, prompts and output viewers.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use bcode_git::StashOptions;
@@ -14,6 +15,7 @@ use bmux_tui_components::text_input::TextInputState;
 
 use crate::keymap::Action;
 use crate::ops::Op;
+use crate::shell::ShellCommand;
 
 /// What happens when a menu item or confirmation is chosen.
 #[derive(Debug, Clone)]
@@ -40,7 +42,7 @@ pub enum Then {
     /// Run a shell command, showing its terminal output live in a popup.
     Terminal {
         /// The command line.
-        command: String,
+        command: ShellCommand,
         /// Close the popup when the command succeeds (it stays open when it fails).
         close_on_success: bool,
     },
@@ -58,11 +60,37 @@ impl Then {
     }
 }
 
+/// What an [`External`] runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalCommand {
+    /// A command line the user wrote, run by their shell.
+    Shell(ShellCommand),
+    /// A program with its arguments, run without a shell reading them.
+    Program(Vec<OsString>),
+}
+
+impl ExternalCommand {
+    /// The process that runs it.
+    #[must_use]
+    pub fn process(&self) -> std::process::Command {
+        match self {
+            Self::Shell(command) => command.process(),
+            Self::Program(program) => {
+                let mut words = program.iter();
+                let mut process =
+                    std::process::Command::new(words.next().map_or_default(OsString::as_os_str));
+                process.args(words);
+                process
+            }
+        }
+    }
+}
+
 /// A program run with the terminal handed over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct External {
-    /// Shell command line.
-    pub command: String,
+    /// What to run.
+    pub command: ExternalCommand,
     /// Working directory.
     pub cwd: PathBuf,
     /// Wait for Enter before returning to the UI. A command that exits unsuccessfully waits

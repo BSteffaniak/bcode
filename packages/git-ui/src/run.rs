@@ -578,12 +578,12 @@ fn start_live(
     )
 }
 
-fn run_external(command: &str, cwd: &Path, pause: bool) {
-    let status = crate::ops::shell_command(command).current_dir(cwd).status();
+fn run_external(command: &crate::popup::ExternalCommand, cwd: &Path, pause: bool) {
+    let status = command.process().current_dir(cwd).status();
     if let Err(error) = &status {
-        eprintln!("bcode git: failed to run {command}: {error}");
+        eprintln!("bcode git: failed to run {command:?}: {error}");
     }
-    if pause || status.as_ref().is_ok_and(|status| !status.success()) {
+    if pause || !status.is_ok_and(|status| status.success()) {
         use std::io::{BufRead as _, Write as _};
         print!("\nPress enter to return to bcode git… ");
         let _ = std::io::stdout().flush();

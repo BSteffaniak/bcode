@@ -16,6 +16,7 @@ use bmux_tui_runtime::{Command, Update};
 use crate::app::{App, Msg, UpdateExt as _};
 use crate::keymap::Action;
 use crate::popup::{Popup, TerminalRun};
+use crate::shell::ShellCommand;
 
 /// Commands shown in the command log, newest first.
 pub const LOG_ENTRIES: usize = 100;
@@ -37,7 +38,7 @@ impl App {
     /// `close_on_success`, the popup closes by itself when the command succeeds.
     pub(crate) fn run_in_terminal(
         &mut self,
-        command: String,
+        command: &ShellCommand,
         close_on_success: bool,
     ) -> Update<Msg> {
         // A first guess at the popup's size; the view asks for its real size once painted.
@@ -48,11 +49,17 @@ impl App {
                 .saturating_sub(4),
             (height.saturating_mul(4) / 5).saturating_sub(4),
         );
-        let (program, args) = crate::ops::shell_invocation(&command);
-        let process = PtyCommand::new(program)
+        let (program, args) = command.invocation();
+        let process = command
+            .variables()
+            .iter()
+            .fold(PtyCommand::new(program), |process, (name, value)| {
+                process.env(name, value)
+            })
             .args(args)
             .current_dir(self.repo.root())
             .spawn(size);
+        let command = command.shown().to_owned();
         match process {
             Ok(process) => {
                 self.pending.clear();

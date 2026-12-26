@@ -586,30 +586,6 @@ fn first_line_with(output: &str, needle: &str) -> Option<String> {
     output.contains(needle).then(|| output.trim().to_owned())
 }
 
-/// The user's shell and its arguments for running `command`.
-///
-/// The shell is `$SHELL`, else `sh`; on Windows it is `cmd`.
-#[must_use]
-pub fn shell_invocation(command: &str) -> (String, [String; 2]) {
-    if cfg!(windows) {
-        ("cmd".into(), ["/C".into(), command.into()])
-    } else {
-        (
-            std::env::var("SHELL").unwrap_or_else(|_| "sh".into()),
-            ["-c".into(), command.into()],
-        )
-    }
-}
-
-/// `command` run by the shell of [`shell_invocation`].
-#[must_use]
-pub fn shell_command(command: &str) -> std::process::Command {
-    let (program, args) = shell_invocation(command);
-    let mut process = std::process::Command::new(program);
-    process.args(args);
-    process
-}
-
 fn copy_to_clipboard(text: &str) -> Result<(), String> {
     use std::io::Write as _;
     let candidates: &[&[&str]] = if cfg!(target_os = "macos") {

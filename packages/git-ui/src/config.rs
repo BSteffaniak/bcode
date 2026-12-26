@@ -744,8 +744,9 @@ pub struct CustomCommand {
     #[serde(default = "default_custom_scope")]
     pub scope: String,
     /// Shell command template. Placeholders: `{file}`, `{branch}`, `{commit}`, `{remote}`,
-    /// `{tag}`, `{stash}`, `{current_branch}`, `{repo}` and `{prompt.<name>}`. Values are
-    /// inserted already shell-quoted (`''` when there is none), so do not quote placeholders.
+    /// `{tag}`, `{stash}`, `{current_branch}`, `{repo}` and `{prompt.<name>}`. The shell reads
+    /// each value from an environment variable, as one word (empty when there is none), so
+    /// placeholders need no quotes.
     pub command: String,
     /// Help text.
     #[serde(default)]

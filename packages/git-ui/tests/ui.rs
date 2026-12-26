@@ -544,6 +544,96 @@ fn custom_commands_run_with_placeholders() {
     assert!(!screen.contains("$ cp"), "{screen}");
 }
 
+/// A file name that every shell would act on if it were part of a command line; the first quote
+/// ends a quoted word in shells where `\` escapes within single quotes, the second in the others.
+#[cfg(unix)]
+const SHELL_FILE_NAME: &str = "a\\';touch ran;#';touch ran;#$(touch ran)`touch ran`\" b";
+
+#[cfg(unix)]
+#[test]
+fn custom_commands_get_file_names_as_data() {
+    let mut config = LoadedConfig::default();
+    config.ui.custom_commands = vec![bcode_git_ui::config::CustomCommand {
+        key: "ctrl+b".into(),
+        scope: "git.files".into(),
+        command: "cp {file} copy; cp '{file}' quoted".into(),
+        description: Some("Copy file".into()),
+        prompts: Vec::new(),
+        confirm: false,
+        interactive: false,
+        show_output: false,
+    }];
+    let mut harness = Harness::with_config(
+        |path| {
+            commit(path, SHELL_FILE_NAME, "a\n", "init");
+            std::fs::write(path.join(SHELL_FILE_NAME), "b\n").unwrap();
+        },
+        config,
+    );
+    harness.keys(&["ctrl+b"]);
+    harness.settle(120, 30);
+    for copy in ["copy", "quoted"] {
+        assert_eq!(
+            std::fs::read_to_string(harness.path().join(copy)).unwrap(),
+            "b\n"
+        );
+    }
+    assert!(!harness.path().join("ran").exists());
+}
+
+#[test]
+fn without_a_desktop_a_file_opens_in_the_terminal() {
+    use bcode_git_ui::popup::ExternalCommand;
+    let host = Arc::new(RecordingHost {
+        without_desktop: true,
+        ..RecordingHost::default()
+    });
+    let mut harness = Harness::with_forge(
+        |path| {
+            commit(path, "a b", "a\n", "init");
+            std::fs::write(path.join("a b"), "b\n").unwrap();
+        },
+        LoadedConfig::default(),
+        None,
+        None,
+        host.clone(),
+    );
+    harness.keys(&["o"]);
+    let external = harness.app.take_external().expect("external program");
+    let ExternalCommand::Program(program) = external.command else {
+        panic!("{external:?}");
+    };
+    assert_eq!(program.len(), 2);
+    assert_eq!(program[0], "opener");
+    assert!(Path::new(&program[1]).ends_with("a b"), "{program:?}");
+    assert!(host.opened.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_is_opened_by_its_path_without_a_shell() {
+    let host = Arc::new(RecordingHost::default());
+    let mut harness = Harness::with_forge(
+        |path| {
+            commit(path, SHELL_FILE_NAME, "a\n", "init");
+            std::fs::write(path.join(SHELL_FILE_NAME), "b\n").unwrap();
+        },
+        LoadedConfig::default(),
+        None,
+        None,
+        host.clone(),
+    );
+    harness.keys(&["o"]);
+    harness.settle(120, 30);
+    let opened = host.opened.lock().unwrap().clone();
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert!(
+        opened[0].starts_with('/') && opened[0].ends_with(&format!("/{SHELL_FILE_NAME}")),
+        "{opened:?}"
+    );
+    assert!(!harness.path().join("ran").exists());
+}
+
 #[test]
 fn renders_at_tiny_and_narrow_sizes_with_wide_characters() {
     let mut harness = Harness::new(|path| {
@@ -2430,11 +2520,22 @@ impl bcode_forge_models::PullRequestSource for FakeForge {
 #[derive(Default)]
 struct RecordingHost {
     opened: std::sync::Mutex<Vec<String>>,
+    without_desktop: bool,
 }
 
 impl bcode_git_ui::host::GitUiHost for RecordingHost {
     fn open_url(&self, url: &str) -> Result<(), String> {
         self.opened.lock().unwrap().push(url.to_owned());
+        Ok(())
+    }
+
+    fn terminal_file_opener(&self, path: &std::path::Path) -> Option<Vec<std::ffi::OsString>> {
+        self.without_desktop
+            .then(|| vec!["opener".into(), path.into()])
+    }
+
+    fn open_file(&self, path: &std::path::Path) -> Result<(), String> {
+        self.opened.lock().unwrap().push(path.display().to_string());
         Ok(())
     }
 }

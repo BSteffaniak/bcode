@@ -1438,7 +1438,7 @@ impl App {
             Then::Terminal {
                 command,
                 close_on_success,
-            } => self.run_in_terminal(command, close_on_success),
+            } => self.run_in_terminal(&command, close_on_success),
             Then::Layout(crate::panels::LayoutCommand::Reopen(index)) => {
                 self.focus(Window::Side(index));
                 Update::redraw().maybe(self.sync_main(false))

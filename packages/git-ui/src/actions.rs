@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::path::Path;
 
 use bcode_git::models::{
     Commit, CommitMessageSource, DiffLineKind, HeadState, RebaseAction, RebaseTodoItem,
@@ -19,7 +20,10 @@ use crate::app::{App, Msg, Row, ScreenMode, Staging, UpdateExt, View, Window};
 use crate::data::{FileNode, SectionKind};
 use crate::keymap::{Action, Scope, display_key};
 use crate::ops::{DraftCleanup, Op};
-use crate::popup::{External, Menu, MenuItem, Popup, Prompt, PromptKind, TextView, Then};
+use crate::popup::{
+    External, ExternalCommand, Menu, MenuItem, Popup, Prompt, PromptKind, TextView, Then,
+};
+use crate::shell::{ShellCommand, editor_invocation};
 
 /// Action run by Enter (or a repeated click) in a view.
 #[must_use]
@@ -40,18 +44,6 @@ pub const fn primary_action(view: View) -> Action {
     }
 }
 
-fn quote(value: &str) -> String {
-    if value
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || "-_./:@+=,".contains(ch))
-        && !value.is_empty()
-    {
-        value.to_owned()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
-
 fn editor(app: &App) -> String {
     app.config
         .editor
@@ -62,49 +54,9 @@ fn editor(app: &App) -> String {
         .unwrap_or_else(|| "vi".into())
 }
 
-fn edit_command(app: &App, path: &str, line: Option<u32>) -> External {
-    let editor = editor(app);
-    let program = editor
-        .split_whitespace()
-        .next()
-        .and_then(|program| std::path::Path::new(program).file_name())
-        .map_or_default(|name| name.to_string_lossy().into_owned());
-    let full = app.repo.root().join(path);
-    let target = quote(&full.to_string_lossy());
-    let command = match (line, program.as_str()) {
-        (
-            Some(line),
-            "vi" | "vim" | "nvim" | "nano" | "emacs" | "emacsclient" | "hx" | "kak" | "micro"
-            | "helix",
-        ) => {
-            format!("{editor} +{line} {target}")
-        }
-        (Some(line), "code" | "code-insiders" | "cursor" | "zed") => {
-            format!(
-                "{editor} --goto {}",
-                quote(&format!("{}:{line}", full.to_string_lossy()))
-            )
-        }
-        _ => format!("{editor} {target}"),
-    };
+fn edit_command(app: &App, path: &Path, line: Option<u32>) -> External {
     External {
-        command,
-        cwd: app.repo.root().to_owned(),
-        pause: false,
-    }
-}
-
-fn open_command(app: &App, path: &str) -> External {
-    let full = quote(&app.repo.root().join(path).to_string_lossy());
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(windows) {
-        "start \"\""
-    } else {
-        "xdg-open"
-    };
-    External {
-        command: format!("{opener} {full}"),
+        command: ExternalCommand::Program(editor_invocation(&editor(app), path, line)),
         cwd: app.repo.root().to_owned(),
         pause: false,
     }
@@ -350,11 +302,8 @@ impl App {
                         }
                         path
                     });
-                self.launch(External {
-                    command: format!("{} {}", editor(self), quote(&path.to_string_lossy())),
-                    cwd: self.repo.root().to_owned(),
-                    pause: false,
-                })
+                let external = edit_command(self, &path, None);
+                self.launch(external)
             }
 
             // ----- files -----
@@ -421,7 +370,7 @@ impl App {
                 ))),
             ),
             Action::FileCommitEditor => self.launch(External {
-                command: "git commit".into(),
+                command: ExternalCommand::Program(vec!["git".into(), "commit".into()]),
                 cwd: self.repo.root().to_owned(),
                 pause: false,
             }),
@@ -430,14 +379,26 @@ impl App {
             Action::FileEdit => {
                 let external = self
                     .selected_entry()
-                    .map(|entry| edit_command(self, &entry.path, None));
+                    .map(|entry| edit_command(self, &self.repo.root().join(&entry.path), None));
                 external.map_or_else(Update::none, |external| self.launch(external))
             }
             Action::FileOpen => {
-                let external = self
-                    .selected_entry()
-                    .map(|entry| open_command(self, &entry.path));
-                external.map_or_else(Update::none, |external| self.launch(external))
+                let Some(path) = self.selected_entry().map(|entry| entry.path.clone()) else {
+                    return Update::none();
+                };
+                let full = self.repo.root().join(&path);
+                if let Some(opener) = self.host.terminal_file_opener(&full) {
+                    return self.launch(External {
+                        command: ExternalCommand::Program(opener),
+                        cwd: self.repo.root().to_owned(),
+                        pause: false,
+                    });
+                }
+                match self.host.open_file(&full) {
+                    Ok(()) => self.toast(format!("Opened {path}"), false),
+                    Err(error) => self.toast(format!("Could not open {path}: {error}"), true),
+                }
+                Update::redraw()
             }
             Action::FileIgnore => self
                 .selected_files_pattern()
@@ -538,14 +499,11 @@ impl App {
                 Some(Row::Submodule(index)) => {
                     let path = self.repo.root().join(&self.snapshot.submodules[index].path);
                     self.launch(External {
-                        command: format!(
-                            "{} -C {}",
-                            std::env::current_exe().map_or_else(
-                                |_| "bcode-git".into(),
-                                |exe| quote(&exe.to_string_lossy())
-                            ),
-                            quote(&path.to_string_lossy())
-                        ),
+                        command: ExternalCommand::Program(vec![
+                            std::env::current_exe().map_or_else(|_| "bcode-git".into(), Into::into),
+                            "-C".into(),
+                            path.clone().into(),
+                        ]),
                         cwd: path,
                         pause: false,
                     })
@@ -1100,7 +1058,7 @@ impl App {
                     .and_then(|row| row.new_line);
                 let external = self
                     .selected_entry()
-                    .map(|entry| edit_command(self, &entry.path, line));
+                    .map(|entry| edit_command(self, &self.repo.root().join(&entry.path), line));
                 external.map_or_else(Update::none, |external| self.launch(external))
             }
 
@@ -2657,7 +2615,7 @@ pub fn submit_prompt(app: &mut App, prompt: Prompt) -> Update<Msg> {
         }]),
         PromptKind::Shell => {
             app.shell_history.push(&value);
-            app.run_in_terminal(value, false)
+            app.run_in_terminal(&value.into(), false)
         }
         PromptKind::RemoteCheckoutName(branch) => {
             let start = branch.full_name();
@@ -2689,6 +2647,52 @@ pub fn submit_prompt(app: &mut App, prompt: Prompt) -> Update<Msg> {
     }
 }
 
+/// The value of a custom command's `placeholder` (without its braces), empty when nothing fitting
+/// is selected; `None` when there is no such placeholder.
+fn placeholder_value(
+    app: &App,
+    placeholder: &str,
+    stash: Option<&str>,
+    prompts: &[(String, String)],
+) -> Option<String> {
+    let value = match placeholder {
+        "file" => app
+            .selected_entry()
+            .map(|entry| entry.path.clone())
+            .or_else(
+                || match (app.selected(View::CommitFiles), &app.commit_files) {
+                    (Some(Row::CommitFile(index)), Some(files)) => {
+                        Some(files.files[index].path.clone())
+                    }
+                    _ => None,
+                },
+            ),
+        "branch" => match app.selected(app.current_view()) {
+            Some(Row::Branch(index)) => Some(app.snapshot.branches[index].name.clone()),
+            Some(Row::RemoteBranch(index)) => Some(app.snapshot.remote_branches[index].full_name()),
+            _ => app.current_branch(),
+        },
+        "commit" => app.selected_commit().map(|commit| commit.oid),
+        "remote" => match app.selected(View::Remotes) {
+            Some(Row::Remote(index)) => Some(app.snapshot.remotes[index].name.clone()),
+            _ => app.remote.clone(),
+        },
+        "tag" => match app.selected(View::Tags) {
+            Some(Row::Tag(index)) => Some(app.snapshot.tags[index].name.clone()),
+            _ => None,
+        },
+        "stash" => stash.map(str::to_owned),
+        "current_branch" => app.current_branch(),
+        "repo" => Some(app.repo.root().to_string_lossy().into_owned()),
+        _ => {
+            let name = placeholder.strip_prefix("prompt.")?;
+            let (_, value) = prompts.iter().find(|(prompt, _)| prompt == name)?;
+            Some(value.clone())
+        }
+    };
+    Some(value.unwrap_or_default())
+}
+
 /// Run (or continue collecting prompts for) a custom command.
 pub fn custom_command(app: &mut App, index: usize, values: Vec<(String, String)>) -> Update<Msg> {
     let Some(command) = app.config.custom_commands.get(index).cloned() else {
@@ -2704,7 +2708,7 @@ pub fn custom_command(app: &mut App, index: usize, values: Vec<(String, String)>
             },
         );
     }
-    let mut text = command.command.clone();
+    let text = &command.command;
     let mut selector = None;
     if text.contains("{stash}")
         && let Some(Row::Stash(index)) = app.selected(View::Stash)
@@ -2717,72 +2721,25 @@ pub fn custom_command(app: &mut App, index: usize, values: Vec<(String, String)>
             }
         }
     }
-    let mut replace = |placeholder: &str, value: Option<String>| {
-        if text.contains(placeholder) {
-            text = text.replace(placeholder, &quote(&value.unwrap_or_default()));
-        }
-    };
-    replace(
-        "{file}",
-        app.selected_entry()
-            .map(|entry| entry.path.clone())
-            .or_else(
-                || match (app.selected(View::CommitFiles), &app.commit_files) {
-                    (Some(Row::CommitFile(index)), Some(files)) => {
-                        Some(files.files[index].path.clone())
-                    }
-                    _ => None,
-                },
-            ),
-    );
-    replace(
-        "{branch}",
-        match app.selected(app.current_view()) {
-            Some(Row::Branch(index)) => Some(app.snapshot.branches[index].name.clone()),
-            Some(Row::RemoteBranch(index)) => Some(app.snapshot.remote_branches[index].full_name()),
-            _ => app.current_branch(),
-        },
-    );
-    replace("{commit}", app.selected_commit().map(|commit| commit.oid));
-    replace(
-        "{remote}",
-        match app.selected(View::Remotes) {
-            Some(Row::Remote(index)) => Some(app.snapshot.remotes[index].name.clone()),
-            _ => app.remote.clone(),
-        },
-    );
-    replace(
-        "{tag}",
-        match app.selected(View::Tags) {
-            Some(Row::Tag(index)) => Some(app.snapshot.tags[index].name.clone()),
-            _ => None,
-        },
-    );
-    replace("{stash}", selector);
-    replace("{current_branch}", app.current_branch());
-    replace(
-        "{repo}",
-        Some(app.repo.root().to_string_lossy().into_owned()),
-    );
-    for (name, value) in &values {
-        replace(&format!("{{prompt.{name}}}"), Some(value.clone()));
-    }
+    let shell = ShellCommand::expand(text, |placeholder| {
+        placeholder_value(app, placeholder, selector.as_deref(), &values)
+    });
     let then = if command.interactive {
         Then::External(External {
-            command: text.clone(),
+            command: ExternalCommand::Shell(shell.clone()),
             cwd: app.repo.root().to_owned(),
             pause: true,
         })
     } else {
         Then::Terminal {
-            command: text.clone(),
+            command: shell.clone(),
             close_on_success: !command.show_output,
         }
     };
     if command.confirm {
         return app.apply(Then::Confirm {
             title: command.description.unwrap_or_else(|| "Run command".into()),
-            message: text,
+            message: shell.shown().to_owned(),
             then: Box::new(then),
         });
     }

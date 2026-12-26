@@ -656,7 +656,16 @@ bcode-git --import-lazygit --nested >> ~/.config/bcode/bcode.toml
 ```
 
 Custom command placeholders are `{file}`, `{branch}`, `{commit}`, `{remote}`, `{tag}`, `{stash}`,
-`{current_branch}`, `{repo}` and `{prompt.<name>}`. Values are shell-quoted.
+`{current_branch}`, `{repo}` and `{prompt.<name>}`. The command runs in `$SHELL` (`cmd` on Windows)
+and reads each value from an environment variable, so a file or branch name is never part of what
+the shell parses, and a placeholder needs no quotes. A `$SHELL` that does not read any value of
+`"$NAME"` as one word, such as Nushell, `csh` or `tcsh`, gives way to `sh` for commands with
+placeholders. In a `case` within `"$(…)"`, write patterns as `(x)`, not `x)`: the latter ends what
+counts as the substitution, and values after it are split at spaces. A command that starts
+another shell should pass the value on as an argument, as in `sh -c 'wc -l "$1"' sh {file}`; a
+placeholder within the inner command is parsed by the inner shell.
+On Windows, `cmd` reads commands with placeholders with delayed expansion, which drops a `!` of
+their own.
 
 ### Themes
 
