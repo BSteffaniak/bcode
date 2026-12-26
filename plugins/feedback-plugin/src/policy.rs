@@ -2,14 +2,18 @@
 //!
 //! ```toml
 //! [plugins.config."bcode.feedback"]
-//! agent_reports = "on"          # "off" stops feedback.report
-//! detectors = "on"              # "off" stops host-detected reports
+//! agent_reports = "on"          # "off" stops agent reports, including feedback.report
+//! detectors = "on"              # "off" stops detector reports
 //! max_new_per_session = 3       # new items one session's reports may create
 //! max_new_per_day = 20          # new items reports may create per rolling day
 //! attach_threshold = 850        # thousandths (or a fraction such as 0.85)
 //! review_threshold = 350
-//! audit_sample = 0              # thousandths of automatic decisions spot-checked
+//! audit_sample = 0              # thousandths of automatic attaches spot-checked
 //! ```
+//!
+//! An invalid value of the last five keys fails the reporting and settling tools, detector
+//! reports and every `feedback/v1` operation except resolving and reading the intake policy or
+//! an application's repository.
 
 use bcode_feedback_models::{
     AGENT_REPORTS_CONFIG_KEY, ATTACH_THRESHOLD_CONFIG_KEY, AUDIT_SAMPLE_CONFIG_KEY,

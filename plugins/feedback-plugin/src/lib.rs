@@ -5,8 +5,8 @@
 //! Feedback plugin: owns the feedback store inside the daemon.
 //!
 //! * `feedback/v1` serves typed store operations to clients such as `bcode feedback`
-//!   and `bcode-feedback`, acting as [`bcode_feedback_models::Actor::User`], except that the
-//!   agent note and resolve operations act as [`bcode_feedback_models::Actor::Agent`].
+//!   and `bcode-feedback`, acting as [`bcode_feedback_models::Actor::User`], except that triage,
+//!   agent notes, resolving and report settling act as [`bcode_feedback_models::Actor::Agent`].
 //! * `tool/v2` gives every session `feedback.*` tools acting as [`bcode_feedback_models::Actor::Agent`]. Tool
 //!   output redacts sensitive facet values.
 //!
