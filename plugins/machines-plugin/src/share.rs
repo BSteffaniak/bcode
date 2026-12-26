@@ -174,7 +174,8 @@ impl Share {
     }
 
     /// Give the machine all of this, in place of what it got before. When Bcode's settings were
-    /// edited there, `replace` decides whether the edited file is set aside or kept in use.
+    /// edited there, `replace` decides whether the edited file is set aside or none of the
+    /// configuration is sent.
     pub async fn send(
         &self,
         provider: &Provider<'_>,

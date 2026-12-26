@@ -45,7 +45,7 @@ pub struct MachinesConfig {
     /// published release.
     pub bcode: Option<PathBuf>,
     /// Whether a machine gets what this computer has: its Bcode configuration, Git name and
-    /// sign-ins. Without it a machine only gets what these settings name.
+    /// sign-ins. With `false` a machine only gets what these settings name.
     pub inherit: Option<bool>,
     /// Bcode configuration files to merge over the user's own, in order.
     pub config: Vec<PathBuf>,

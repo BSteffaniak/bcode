@@ -106,7 +106,7 @@ enum Operation {
     /// does.
     Setup {
         name: String,
-        /// Kind of machine, from the configuration [default: as it was created].
+        /// Kind of machine, from the configuration [default: as before].
         #[arg(long, value_name = "NAME")]
         profile: Option<String>,
         /// What Claude Code signs in with there.
@@ -116,8 +116,9 @@ enum Operation {
     /// Send your current configuration, Git identity and credentials to machines again.
     ///
     /// `open` and `start` do this by themselves when something changed. They do not notice new
-    /// output of a credential's command, and leave Bcode settings that were edited there; this sets
-    /// those aside as `bcode.toml.replaced`.
+    /// output of a credential's command, and send none of Bcode's configuration, such as
+    /// instructions and skills, where its settings were edited; this sets those aside as
+    /// `bcode.toml.replaced`.
     Sync {
         #[arg(required_unless_present = "all")]
         name: Option<String>,
@@ -473,8 +474,8 @@ pub(crate) fn settings_of(
     Ok((record, config))
 }
 
-/// Everything a machine gets, read before the machine is touched, so that something missing here
-/// shows first.
+/// What a machine gets, read before the machine is touched, so that something missing here shows
+/// first. What `bcode`, `files` and `setup` name is only read later.
 struct Wares {
     config: MachinesConfig,
     share: Share,
