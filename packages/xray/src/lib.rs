@@ -1006,6 +1006,7 @@ impl XrayObservation {
     ///
     /// Wake the receiver. Continue receiving through `xray.finalized` before closing a
     /// transport or finishing a recording. This never waits for execution or persistence.
+    /// After `FinalizePending`, call again: [`Self::recv`] ends only once a call succeeds.
     ///
     /// # Errors
     /// Returns unavailable state/observation, exhausted sequence space, or
