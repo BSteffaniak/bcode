@@ -935,6 +935,8 @@ pub enum ToolInvocationProjectionStatus {
 }
 
 /// Build renderer-neutral tool invocation projections from chronological session events.
+///
+/// The result is ordered by tool call id, not by time.
 #[must_use]
 pub fn build_tool_invocation_projections(events: &[SessionEvent]) -> Vec<ToolInvocationProjection> {
     let mut projections = BTreeMap::new();
@@ -5042,10 +5044,10 @@ pub struct ProviderToolCallProgress {
 
 /// Structured diagnostic payload for a [`SessionTraceEvent`].
 ///
-/// IMPORTANT: This enum is persisted with `bmux_codec`, whose binary enum
-/// representation is order-sensitive. Do not reorder existing variants or
-/// insert new variants between existing ones. Add new variants only at the end,
-/// and bump `CURRENT_SESSION_EVENT_SCHEMA_VERSION` when doing so.
+/// IMPORTANT: This enum's binary `bmux_codec` representation is order-sensitive.
+/// Do not reorder existing variants or insert new variants between existing ones.
+/// Add new variants only at the end, each as a storage feature
+/// (see [`event_storage_features`]), not as a new event schema version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionTracePayload {
@@ -5274,8 +5276,8 @@ pub enum TraceRedaction {
 /// user. Every other source is a resolved default and must not pin the session model when the
 /// session is later resumed.
 ///
-/// IMPORTANT: This enum is persisted. Add new variants only at the end and bump
-/// `CURRENT_SESSION_EVENT_SCHEMA_VERSION` when doing so.
+/// IMPORTANT: This enum is persisted. Add new variants only at the end, each as a storage feature
+/// (see [`event_storage_features`]), not as a new event schema version.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSelectionSource {
@@ -5336,13 +5338,10 @@ pub struct PermissionBatchCorrelation {
 
 /// Session event payload.
 ///
-/// IMPORTANT: This enum is persisted with `bmux_codec`, whose binary enum
-/// representation is order-sensitive. Do not reorder existing variants or
-/// insert new variants between existing ones. Add new variants only at the end,
-/// and bump `CURRENT_SESSION_EVENT_SCHEMA_VERSION` when doing so.
-///
-/// Reordering variants can make existing persisted `*.events` session files
-/// decode as the wrong event type or fail daemon startup.
+/// IMPORTANT: This enum's binary `bmux_codec` representation is order-sensitive.
+/// Do not reorder existing variants or insert new variants between existing ones.
+/// Add new variants only at the end, each as a storage feature
+/// (see [`event_storage_features`]), not as a new event schema version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionEventKind {

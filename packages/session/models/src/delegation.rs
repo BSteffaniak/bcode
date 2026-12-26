@@ -9,9 +9,9 @@
 //!
 //! The host interface `native-delegation/v1` ([`crate::native_delegation_bpdl`]) carries typed requests from an
 //! authenticated tool invocation of the parent. Delegation grants control only to active tool
-//! invocations of the child's canonical parent; it never grants decision authority over the
-//! child's permission requests or questions. Those are surfaced in the parent session's view
-//! and remain answerable only by the user.
+//! invocations of the child's canonical parent. The child's permission requests and questions are
+//! surfaced in the parent session's view, where the user can answer them; the parent may answer
+//! them only as far as the host allows (see [`NativeRespondRequest`]).
 
 use std::path::PathBuf;
 
@@ -596,7 +596,7 @@ impl NativeChildStatus {
     }
 }
 
-/// Kind of pending child interaction; every kind is answered by the user.
+/// Kind of pending child interaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativePendingKind {
@@ -731,7 +731,7 @@ pub struct NativeLaneFacts {
     pub uncovered_items: Vec<crate::outcome_ledger::LedgerSummaryItem>,
 }
 
-/// Outcome of interrupt.
+/// Outcome of interrupt or respond.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeControlResponse {
     /// Child summary after the control request.

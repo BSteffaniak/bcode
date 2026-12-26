@@ -153,7 +153,7 @@ pub enum SessionActivityCoverage {
 pub struct SessionActivityPage {
     /// Queried session's own activity.
     pub own: SessionActivity,
-    /// Bounded descendant observations.
+    /// Bounded observations of direct children only.
     pub descendants: Vec<SessionActivity>,
     /// Exclusive continuation identity, if further observations are available.
     pub next_after: Option<SessionId>,
