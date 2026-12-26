@@ -113,9 +113,10 @@ pub struct PolicyDiagnostic {
 
 /// Plugin-declared properties and facts that rules may reference.
 ///
-/// Namespaced keys that are not registered produce warnings. Values of
-/// registered properties that violate their schema are dropped with a
-/// warning, and registered properties apply only to their plugin's units.
+/// Namespaced keys that are not registered produce warnings, and unregistered
+/// properties apply to no unit. Values of registered properties that violate
+/// their schema are dropped with a warning, and registered properties apply
+/// only to their plugin's units.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicyRegistry {
     /// Registered plugin properties, by namespaced name.
@@ -143,6 +144,8 @@ impl PolicyRegistry {
     }
 
     /// This registry with the plugin-declared `schemas` registered.
+    ///
+    /// Resolution does not fill in property defaults; pass them as a rule layer.
     #[must_use]
     pub fn with_plugin_schemas(mut self, schemas: &PluginPresentationSchemas) -> Self {
         self.facts.extend(
@@ -559,7 +562,8 @@ pub const fn unit_failed(facts: &UnitFacts) -> bool {
 ///   group itself.
 ///
 /// Count markers for hidden units are the renderer's responsibility, driven by
-/// [`Disclosure::Hidden`].
+/// [`Disclosure::Hidden`] and
+/// [`hidden_marker`](ResolvedPresentation::hidden_marker).
 pub fn apply_visibility_floor(
     presentation: &mut ResolvedPresentation,
     facts: &UnitFacts,
