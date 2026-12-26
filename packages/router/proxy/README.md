@@ -57,7 +57,8 @@ brouter-proxy serve --backend http://127.0.0.1:8582 --port 8581
 ## Logging
 
 - `RUST_LOG=info` (default) - Request/response summary and backend output from `up`
-- `RUST_LOG=debug` or `trace` - The proxy adds no logs of its own; headers and bodies are not dumped
+- `RUST_LOG=debug` or `trace` - The proxy adds no logs of its own, but `up` passes the setting on to
+  `brouter`, which at `trace` logs full chat request bodies, including prompts
 
 `brouter` writes its logs to a file by default, `router/brouter.log` in the
 [Bcode state directory](../README.md#build-and-run), so they do not appear in the
@@ -99,6 +100,6 @@ breaks off, the proxy breaks off too, so the client sees an incomplete response.
 
 ## pi/opencode Integration
 
-1. Start both services: `BROUTER_LOG_FILE=off RUST_LOG=trace cargo run --package brouter_proxy -- up`
+1. Start both services: `BROUTER_LOG_FILE=off cargo run --package brouter_proxy -- up`
 2. Update provider configs to use port `8581`
 3. Run pi/opencode and observe multiplexed backend/proxy logs
