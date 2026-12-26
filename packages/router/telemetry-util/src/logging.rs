@@ -1,15 +1,21 @@
 //! Structured observability utilities for brouter.
 //!
-//! This module provides macros and functions for consistent, structured logging
-//! across all brouter components. Logs are designed to be:
-//! - Machine-parseable (JSON)
-//! - Human-readable (in dev mode)
-//! - Comprehensive (no guessing what happened)
+//! This module provides functions for masking secrets, a timer, and metadata
+//! types that implement [`Serialize`] for use in structured logs. It does not
+//! format or emit log records itself.
 
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
-/// Masks sensitive values in strings (API keys, tokens, etc.)
+/// Masks a sensitive value (API key, token, etc.)
+///
+/// The whole input is treated as the secret. A value of at most 8 bytes becomes
+/// `***`; a longer one keeps its first and last 4 bytes around `...`.
+///
+/// # Panics
+///
+/// Panics if the value is longer than 8 bytes and either cut falls inside a
+/// multi-byte character.
 #[must_use]
 pub fn mask_sensitive(value: &str) -> String {
     if value.len() <= 8 {
@@ -19,7 +25,17 @@ pub fn mask_sensitive(value: &str) -> String {
     }
 }
 
-/// Masks an API key in a URL query string
+/// Masks the value after the first `api_key=` in a URL
+///
+/// The value ends at the next `&` or `api_key=`, or at the end of the string,
+/// and is masked as by [`mask_sensitive`]. Text from that `&` up to any later
+/// `api_key=` is dropped from the result. Later `api_key=` values are **not**
+/// masked. A URL without `api_key=` is returned unchanged.
+///
+/// # Panics
+///
+/// Panics under the same conditions as [`mask_sensitive`], applied to the first
+/// value.
 #[must_use]
 pub fn mask_api_key_in_url(url: &str) -> String {
     if url.contains("api_key=") {
@@ -45,6 +61,7 @@ pub struct Timer {
 }
 
 impl Timer {
+    /// Starts a timer at the current instant
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -74,11 +91,15 @@ impl Default for Timer {
 pub struct ProviderRequestMeta {
     pub provider_id: String,
     pub provider_kind: String,
+    /// Identifier of the model within brouter
     pub model_id: String,
+    /// Model name sent to the provider
     pub upstream_model: String,
+    /// Base URL of the provider; serialized as given, without masking
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+    /// HTTP status code of the response
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,13 +154,18 @@ impl ProviderRequestMeta {
 #[derive(Debug, Clone, Serialize)]
 pub struct RoutingDecisionMeta {
     pub objective: String,
+    /// Kind of task detected in the prompt
     pub intent: String,
+    /// Depth of reasoning the request is judged to need
     pub reasoning_level: String,
     pub candidates_count: usize,
+    /// Score difference between the two highest-ranked candidates
     pub score_gap: f64,
+    /// Routing rule that triggered the decision, if any
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_triggered: Option<String>,
     pub selected_model: String,
+    /// Whether the LLM judge overrode the deterministic top pick
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judge_overridden: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -199,14 +225,19 @@ impl RoutingDecisionMeta {
 #[derive(Debug, Clone, Serialize)]
 pub struct JudgeInvocationMeta {
     pub judge_model: String,
+    /// Provider serving the judge model
     pub provider: String,
     pub candidate_count: usize,
     pub candidate_ids: Vec<String>,
+    /// Number of providers still considered available
     pub active_provider_count: usize,
+    /// Providers that have failed
     pub failed_providers: Vec<String>,
     pub prompt_length: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_length: Option<usize>,
+    /// Whether the judge response was parsed; `false` until
+    /// [`with_success`](Self::with_success) is called
     pub parse_success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chosen_model: Option<String>,
