@@ -19,8 +19,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, RwLock};
 
+#[cfg(test)]
+mod continuation_tests;
+mod scope;
+
 use crate::ServerState;
 use bcode_session_search::contract::{self, client};
+use scope::{ScopeCoverage, SearchScope, SessionTails};
 
 /// How long, and under which cancellation, one provider call may run.
 #[derive(Clone, Copy)]
@@ -103,7 +108,7 @@ const INCREMENTAL_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// Upper bound for per-session retry backoff after repeated retryable ingestion failures.
 const INCREMENTAL_RETRY_MAX_DELAY: Duration = Duration::from_mins(1);
 /// Consecutive retryable failures tolerated before a dirty session is parked until new commits.
-const INCREMENTAL_RETRY_MAX_ATTEMPTS: u32 = 8;
+const INCREMENTAL_RETRY_MAX_ATTEMPTS: u32 = 10;
 const MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAINTENANCE_PROVIDER_SLICES_BEFORE_YIELD: usize = 1;
 
@@ -922,56 +927,22 @@ pub async fn backfill_provider_with_cancellation(
                 canonical_tail_sequence: progress.canonical_tail_sequence,
                 error: None,
             },
-            Err(error) if error.deadline_reached() => {
+            Err(error) => {
                 let indexed_before = provider
                     .status
                     .coverage
                     .iter()
                     .find(|coverage| coverage.generation.session_id == session_id)
                     .and_then(|coverage| coverage.indexed_through_sequence);
-                let indexed_after = provider_status(state, &request.provider_id)
-                    .await
-                    .ok()
-                    .and_then(|status| {
-                        status
-                            .coverage
-                            .into_iter()
-                            .find(|coverage| coverage.generation.session_id == session_id)
-                            .and_then(|coverage| coverage.indexed_through_sequence)
-                    });
-                SessionSearchBackfillSessionResult {
+                failed_backfill_result(
+                    state,
                     session_id,
-                    outcome: SessionSearchBackfillOutcome::Incomplete,
-                    batches_applied: usize::from(indexed_after > indexed_before),
-                    indexed_through_sequence: indexed_after.or(indexed_before),
-                    canonical_tail_sequence: canonical_session_tail(state, session_id)
-                        .await
-                        .ok()
-                        .flatten(),
-                    error: None,
-                }
+                    &request.provider_id,
+                    indexed_before,
+                    error,
+                )
+                .await
             }
-            Err(error) => SessionSearchBackfillSessionResult {
-                session_id,
-                outcome: SessionSearchBackfillOutcome::Failed,
-                batches_applied: 0,
-                indexed_through_sequence: provider
-                    .status
-                    .coverage
-                    .iter()
-                    .find(|coverage| coverage.generation.session_id == session_id)
-                    .and_then(|coverage| coverage.indexed_through_sequence),
-                canonical_tail_sequence: None,
-                error: Some(SessionSearchServiceError {
-                    code: if error.retryable_error() {
-                        SearchErrorCode::ProviderUnavailable
-                    } else {
-                        SearchErrorCode::InvalidRequest
-                    },
-                    message: bounded_message(&error.to_string()),
-                    retryable: error.retryable_error(),
-                }),
-            },
         };
         let incomplete = session_result.outcome == SessionSearchBackfillOutcome::Incomplete;
         sessions.push(session_result);
@@ -1028,6 +999,64 @@ pub async fn backfill_provider_with_cancellation(
         sessions,
         status,
     })
+}
+
+/// Describe one session whose ingestion ended with `error`, keeping the batches applied before it.
+///
+/// A provider call that ran into the deadline may still have been applied, so that case reads the
+/// provider's durable checkpoint again.
+async fn failed_backfill_result(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+    provider_id: &str,
+    indexed_before: Option<u64>,
+    error: IngestionError,
+) -> SessionSearchBackfillSessionResult {
+    let (batches_applied, confirmed) = error.confirmed.map_or((0, indexed_before), |confirmed| {
+        (
+            confirmed.batches_applied,
+            confirmed.indexed_through_sequence,
+        )
+    });
+    if !error.deadline_reached() {
+        return SessionSearchBackfillSessionResult {
+            session_id,
+            outcome: SessionSearchBackfillOutcome::Failed,
+            batches_applied,
+            indexed_through_sequence: confirmed,
+            canonical_tail_sequence: None,
+            error: Some(SessionSearchServiceError {
+                code: if error.retryable_error() {
+                    SearchErrorCode::ProviderUnavailable
+                } else {
+                    SearchErrorCode::InvalidRequest
+                },
+                message: bounded_message(&error.to_string()),
+                retryable: error.retryable_error(),
+            }),
+        };
+    }
+    let durable = provider_status(state, provider_id)
+        .await
+        .ok()
+        .and_then(|status| {
+            status
+                .coverage
+                .into_iter()
+                .find(|coverage| coverage.generation.session_id == session_id)
+                .and_then(|coverage| coverage.indexed_through_sequence)
+        });
+    SessionSearchBackfillSessionResult {
+        session_id,
+        outcome: SessionSearchBackfillOutcome::Incomplete,
+        batches_applied: batches_applied.saturating_add(usize::from(durable > confirmed)),
+        indexed_through_sequence: durable.or(confirmed),
+        canonical_tail_sequence: canonical_session_tail(state, session_id)
+            .await
+            .ok()
+            .flatten(),
+        error: None,
+    }
 }
 
 async fn invoke_provider_maintenance<E>(
@@ -1178,6 +1207,33 @@ fn maintenance_call_error(
     }
 }
 
+/// Remove the records that an earlier projection revision left for a deleted session.
+///
+/// The caller removes the current ones last, because a provider rejects late ingestion of the
+/// generation that was removed last. Returns their fingerprint.
+async fn remove_outdated_projection(
+    state: &ServerState,
+    provider_id: &str,
+    session_id: bcode_session_models::SessionId,
+    canonical: &str,
+) -> String {
+    // The provider refuses this when it holds the current generation, which is removed next.
+    let _refused = call_provider::<client::RemoveSessionEndpoint, ()>(
+        state,
+        provider_id,
+        &client::RemoveSessionRequest {
+            request: RemoveSessionSearchRequest {
+                session_id,
+                expected_generation_fingerprint: Some(canonical.to_owned()),
+            }
+            .into(),
+        },
+        ProviderCall::Unbounded,
+    )
+    .await;
+    projected_generation_fingerprint(canonical)
+}
+
 pub(crate) async fn remove_session_from_providers(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
@@ -1194,6 +1250,12 @@ pub(crate) async fn remove_session_from_providers(
         .cloned()
         .unwrap_or_default();
     for provider_id in provider_ids {
+        let expected_generation_fingerprint = match &expected_generation_fingerprint {
+            Some(canonical) => {
+                Some(remove_outdated_projection(state, &provider_id, session_id, canonical).await)
+            }
+            None => None,
+        };
         let request = match bcode_plugin::endpoint_service_request::<client::RemoveSessionEndpoint>(
             &client::RemoveSessionRequest {
                 request: RemoveSessionSearchRequest {
@@ -1283,6 +1345,8 @@ struct DirtySessionRetry {
 pub(crate) struct SessionSearchDirtyQueue {
     state: Mutex<DirtySessionSearchState>,
     notify: std::sync::Arc<Notify>,
+    /// Where the sessions end, as far as this process has looked.
+    tails: SessionTails,
 }
 
 impl SessionSearchDirtyQueue {
@@ -1345,8 +1409,15 @@ impl SessionSearchDirtyQueue {
         state.sessions.insert(session_id);
     }
 
+    /// Have the worker compare every indexed session with its history again, because commits can
+    /// have gone unnoticed: at the start of the daemon, and when notifications were lost.
     pub(crate) async fn mark_rescan_required(&self) {
         self.state.lock().await.rescan_required = true;
+        self.notify.notify_one();
+    }
+
+    pub(crate) async fn take_rescan_required(&self) -> bool {
+        std::mem::take(&mut self.state.lock().await.rescan_required)
     }
 
     /// Drain the sessions that are due now; sessions still inside a retry backoff stay queued.
@@ -1413,6 +1484,15 @@ enum IngestionErrorKind {
 struct IngestionError {
     message: String,
     kind: IngestionErrorKind,
+    /// Batches that the provider had confirmed before the failure, when ingestion had begun.
+    confirmed: Option<ConfirmedIngestion>,
+}
+
+/// Progress that a provider confirmed for one session.
+#[derive(Debug, Clone, Copy)]
+struct ConfirmedIngestion {
+    batches_applied: usize,
+    indexed_through_sequence: Option<u64>,
 }
 
 impl IngestionError {
@@ -1420,6 +1500,7 @@ impl IngestionError {
         Self {
             message: error.to_string(),
             kind: IngestionErrorKind::Retryable,
+            confirmed: None,
         }
     }
 
@@ -1427,6 +1508,7 @@ impl IngestionError {
         Self {
             message: error.to_string(),
             kind: IngestionErrorKind::Permanent,
+            confirmed: None,
         }
     }
 
@@ -1434,7 +1516,13 @@ impl IngestionError {
         Self {
             message: error.to_string(),
             kind: IngestionErrorKind::Deadline,
+            confirmed: None,
         }
+    }
+
+    const fn after(mut self, confirmed: ConfirmedIngestion) -> Self {
+        self.confirmed = Some(confirmed);
+        self
     }
 
     const fn retryable_error(&self) -> bool {
@@ -1556,7 +1644,18 @@ async fn ingest_session_tail(
     session_id: bcode_session_models::SessionId,
 ) -> Result<(), IngestionError> {
     let inventory = list_providers(state).await;
-    let mut unavailable_provider = None;
+    // A provider that is skipped or fails misses this commit, so the session stays queued. The
+    // others ingest it now.
+    let mut missed = inventory
+        .failures
+        .iter()
+        .find(|failure| failure.error.retryable)
+        .map(|failure| {
+            IngestionError::retryable(format!(
+                "session-search provider {} did not answer: {}",
+                failure.plugin_id, failure.error.message
+            ))
+        });
     let providers = inventory
         .providers
         .into_iter()
@@ -1565,6 +1664,7 @@ async fn ingest_session_tail(
                 .capabilities
                 .features
                 .contains(&SearchFeature::IncrementalIngestion)
+                && provider.status.state != bcode_session_search::SearchProviderState::Disabled
         })
         .filter(|provider| {
             // A provider that already reports itself unable to accept writes cannot ingest this
@@ -1576,25 +1676,22 @@ async fn ingest_session_tail(
                     | bcode_session_search::SearchProviderState::Stale
             );
             if !accepts_writes {
-                unavailable_provider = Some((
-                    provider.plugin_id.clone(),
+                missed = Some(IngestionError::retryable(format!(
+                    "session-search provider {} is {:?}{}",
+                    provider.plugin_id,
                     provider.status.state,
-                    provider.status.degraded_reason.clone(),
-                ));
+                    provider
+                        .status
+                        .degraded_reason
+                        .as_ref()
+                        .map_or_default(|reason| format!(": {reason}"))
+                )));
             }
             accepts_writes
         })
         .collect::<Vec<_>>();
     if providers.is_empty() {
-        return match unavailable_provider {
-            // Every ingesting provider is currently unavailable; retry with backoff so the
-            // session is indexed once the provider recovers, without a hot loop.
-            Some((plugin_id, provider_state, reason)) => Err(IngestionError::retryable(format!(
-                "session-search provider {plugin_id} is {provider_state:?}{}",
-                reason.map_or_default(|reason| format!(": {reason}"))
-            ))),
-            None => Ok(()),
-        };
+        return missed.map_or(Ok(()), Err);
     }
     let summary = state
         .sessions
@@ -1628,7 +1725,7 @@ async fn ingest_session_tail(
         }
     }
     for provider in providers {
-        state
+        let result = state
             .session_search_work
             .run_ordinary(ingest_provider_pages(
                 state,
@@ -1640,9 +1737,72 @@ async fn ingest_session_tail(
                 true,
                 None,
             ))
-            .await?;
+            .await;
+        if let Err(error) = result
+            && missed
+                .as_ref()
+                .is_none_or(|missed| !missed.retryable_error())
+        {
+            missed = Some(error);
+        }
     }
-    Ok(())
+    missed.map_or(Ok(()), Err)
+}
+
+/// Sessions whose history one slice of a [`ChangeCheck`] looks up.
+const CHANGE_CHECK_SLICE: usize = 32;
+
+/// One pass over the indexed sessions that looks for commits which no notification announced.
+///
+/// The daemon can have been stopped before it ingested a commit, and another daemon can have
+/// written to a session. A session that was indexed to its end is queued again when it now goes
+/// on. History that was never indexed stays with the explicit backfill.
+#[derive(Debug, Default)]
+pub(crate) struct ChangeCheck {
+    after: Option<bcode_session_models::SessionId>,
+}
+
+impl ChangeCheck {
+    /// Check the next few sessions. Returns whether there are more.
+    pub(crate) async fn advance(&mut self, state: &ServerState) -> bool {
+        if state.sessions.wait_catalog_loaded().await.is_err() {
+            return false;
+        }
+        let mut indexed = BTreeMap::<_, Option<u64>>::new();
+        for coverage in list_providers(state)
+            .await
+            .providers
+            .into_iter()
+            .flat_map(|provider| provider.status.coverage)
+            .filter(|coverage| {
+                coverage.indexed_through_sequence >= coverage.generation.last_sequence
+            })
+        {
+            // The index that is furthest behind decides.
+            let through = indexed
+                .entry(coverage.generation.session_id)
+                .or_insert(coverage.indexed_through_sequence);
+            *through = (*through).min(coverage.indexed_through_sequence);
+        }
+        let mut looked_up = 0;
+        for (session_id, through) in indexed {
+            if self.after.is_some_and(|after| session_id <= after) {
+                continue;
+            }
+            if looked_up == CHANGE_CHECK_SLICE {
+                return true;
+            }
+            looked_up += 1;
+            self.after = Some(session_id);
+            if canonical_session_tail(state, session_id)
+                .await
+                .is_ok_and(|tail| tail > through)
+            {
+                state.session_search_dirty.mark_committed(session_id).await;
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -1653,7 +1813,7 @@ struct ProviderIngestionProgress {
     complete: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn ingest_provider_pages(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
@@ -1674,8 +1834,18 @@ async fn ingest_provider_pages(
         .coverage
         .iter()
         .find(|coverage| coverage.generation.session_id == session_id);
-    let generation = canonical_generation_fingerprint(summary);
-    if checkpoint.is_some_and(|coverage| coverage.generation.fingerprint != generation) {
+    let earlier_generation = canonical_generation_fingerprint(summary);
+    let generation = projected_generation_fingerprint(&earlier_generation);
+    let outdated_projection = checkpoint.is_some_and(|coverage| {
+        coverage.generation.fingerprint == earlier_generation
+            && provider
+                .capabilities
+                .features
+                .contains(&SearchFeature::RemoveSession)
+    });
+    if !outdated_projection
+        && checkpoint.is_some_and(|coverage| coverage.generation.fingerprint != generation)
+    {
         return Err(IngestionError::permanent(
             "provider checkpoint generation differs from canonical session identity; explicit rebuild is required",
         ));
@@ -1690,9 +1860,30 @@ async fn ingest_provider_pages(
             "provider checkpoint is ahead of the canonical session tail; explicit rebuild is required after canonical repair or truncation",
         ));
     }
-    let mut previous_sequence = checkpoint.and_then(|coverage| coverage.indexed_through_sequence);
+    let checkpoint = if outdated_projection {
+        // The index lacks records that the projection now derives. Only this session starts over,
+        // in the same bounded batches and slices as any other ingestion.
+        invoke_remove_session(
+            state,
+            provider,
+            session_id,
+            earlier_generation,
+            deadline,
+            cancellation,
+        )
+        .await?;
+        state
+            .metrics
+            .increment_counter("server.session_search.ingestion_projection_upgrade_total");
+        None
+    } else {
+        checkpoint
+    };
     let mut previous_text_bytes = checkpoint.map_or(0, |coverage| coverage.indexed_text_bytes);
-    let mut batches_applied = 0;
+    let mut confirmed = ConfirmedIngestion {
+        batches_applied: 0,
+        indexed_through_sequence: checkpoint.and_then(|coverage| coverage.indexed_through_sequence),
+    };
     for _ in 0..max_batches {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
@@ -1703,27 +1894,32 @@ async fn ingest_provider_pages(
             summary,
             provider,
             &generation,
-            previous_sequence,
+            confirmed.indexed_through_sequence,
             previous_text_bytes,
             deadline,
             cancellation,
         )
-        .await?
+        .await
+        .map_err(|error| error.after(confirmed))?
         else {
-            let canonical_tail_sequence = canonical_session_tail(state, session_id).await?;
+            let canonical_tail_sequence = canonical_session_tail(state, session_id)
+                .await
+                .map_err(|error| error.after(confirmed))?;
             return Ok(ProviderIngestionProgress {
-                batches_applied,
-                indexed_through_sequence: previous_sequence,
+                batches_applied: confirmed.batches_applied,
+                indexed_through_sequence: confirmed.indexed_through_sequence,
                 canonical_tail_sequence,
-                complete: previous_sequence == canonical_tail_sequence,
+                complete: confirmed.indexed_through_sequence == canonical_tail_sequence,
             });
         };
-        batches_applied += 1;
-        previous_sequence = Some(indexed_through_sequence);
+        confirmed.batches_applied += 1;
+        confirmed.indexed_through_sequence = Some(indexed_through_sequence);
         previous_text_bytes = indexed_text_bytes;
     }
-    let canonical_tail_sequence = canonical_session_tail(state, session_id).await?;
-    let complete = previous_sequence == canonical_tail_sequence;
+    let canonical_tail_sequence = canonical_session_tail(state, session_id)
+        .await
+        .map_err(|error| error.after(confirmed))?;
+    let complete = confirmed.indexed_through_sequence == canonical_tail_sequence;
     if !complete && requeue_incomplete {
         state.session_search_dirty.mark_committed(session_id).await;
         state
@@ -1731,8 +1927,8 @@ async fn ingest_provider_pages(
             .increment_counter("server.session_search.ingestion_slice_requeued_total");
     }
     Ok(ProviderIngestionProgress {
-        batches_applied,
-        indexed_through_sequence: previous_sequence,
+        batches_applied: confirmed.batches_applied,
+        indexed_through_sequence: confirmed.indexed_through_sequence,
         canonical_tail_sequence,
         complete,
     })
@@ -1742,7 +1938,9 @@ async fn canonical_session_tail(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
 ) -> Result<Option<u64>, IngestionError> {
-    Ok(state
+    // Taken before the read, so that an event appended meanwhile makes the stamp outdated.
+    let stamp = scope::read_stamp(state, session_id).await;
+    let tail = state
         .sessions
         .session_history_page(
             session_id,
@@ -1756,7 +1954,13 @@ async fn canonical_session_tail(
         .map_err(IngestionError::retryable)?
         .events
         .last()
-        .map(|event| event.sequence))
+        .map(|event| event.sequence);
+    state
+        .session_search_dirty
+        .tails
+        .remember(session_id, stamp, tail)
+        .await;
+    Ok(tail)
 }
 
 fn canonical_generation_fingerprint(summary: &bcode_session_models::SessionSummary) -> String {
@@ -1779,6 +1983,27 @@ fn canonical_generation_fingerprint(summary: &bcode_session_models::SessionSumma
         digest.update(b"native\0");
     }
     hex::encode(digest.finalize())
+}
+
+/// Fingerprint of the records that the current projection derives from a canonical session.
+fn projected_generation_fingerprint(canonical: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"bcode-session-search-projection-revision\0");
+    digest.update(bcode_session_search::projection::PROJECTION_REVISION.to_le_bytes());
+    digest.update(canonical.as_bytes());
+    hex::encode(digest.finalize())
+}
+
+/// Identity of the batch that starts at `first_sequence`.
+///
+/// Providers remember applied batch identities, so a re-ingested projection needs its own.
+fn ingestion_batch_id(
+    session_id: bcode_session_models::SessionId,
+    first_sequence: u64,
+    last_sequence: u64,
+) -> String {
+    let revision = bcode_session_search::projection::PROJECTION_REVISION;
+    format!("{session_id}:r{revision}:{first_sequence}:{last_sequence}")
 }
 
 fn apply_session_summary_attributes(
@@ -1835,13 +2060,14 @@ async fn ingest_provider_page(
     deadline: Option<Instant>,
     cancellation: Option<&bcode_plugin_sdk::ServiceCancellation>,
 ) -> Result<Option<(u64, u64)>, IngestionError> {
+    let first_sequence = previous_sequence.map_or(0, |sequence| sequence.saturating_add(1));
     let page = state
         .sessions
         .session_history_page(
             session_id,
             bcode_session_models::SessionHistoryQuery {
                 cursor: Some(bcode_session_models::SessionHistoryCursor {
-                    sequence: previous_sequence.map_or(0, |sequence| sequence.saturating_add(1)),
+                    sequence: first_sequence,
                 }),
                 limit: provider.capabilities.max_batch_records,
                 direction: bcode_session_models::SessionHistoryDirection::Forward,
@@ -1878,6 +2104,9 @@ async fn ingest_provider_page(
         );
     let mut records = Vec::new();
     let mut batch_text_bytes = 0_usize;
+    // The page may hold more text than one batch. The checkpoint then covers only the events that
+    // this batch really took, and the next batch starts with the first event left over.
+    let mut consumed_through = None;
     for event in &page.events {
         let projected =
             match bcode_session_search::projection::project_event(event, &projection_policy)
@@ -1893,7 +2122,10 @@ async fn ingest_provider_page(
                     })
                     .map(|record| apply_session_summary_attributes(record, summary))
                     .collect::<Vec<_>>(),
-                bcode_session_search::projection::EventProjection::Excluded(_) => continue,
+                bcode_session_search::projection::EventProjection::Excluded(_) => {
+                    consumed_through = Some(event.sequence);
+                    continue;
+                }
             };
         let projected_text_bytes = projected.iter().fold(0_usize, |total, record| {
             total.saturating_add(usize::try_from(record.indexed_bytes).unwrap_or(usize::MAX))
@@ -1908,6 +2140,7 @@ async fn ingest_provider_page(
         }
         records.extend(projected);
         batch_text_bytes = batch_text_bytes.saturating_add(projected_text_bytes);
+        consumed_through = Some(event.sequence);
     }
     if records.is_empty() {
         let Some(indexed_through_sequence) = page.events.last().map(|event| event.sequence) else {
@@ -1915,10 +2148,7 @@ async fn ingest_provider_page(
         };
         let request = ApplySearchRecordsRequest {
             provider_id: provider.plugin_id.clone(),
-            batch_id: format!(
-                "{session_id}:{}:{indexed_through_sequence}",
-                previous_sequence.map_or(0, |sequence| sequence.saturating_add(1))
-            ),
+            batch_id: ingestion_batch_id(session_id, first_sequence, indexed_through_sequence),
             generation: SearchCanonicalGeneration {
                 session_id,
                 fingerprint: generation.clone(),
@@ -1936,11 +2166,7 @@ async fn ingest_provider_page(
     let last_sequence = records.last().map(|record| record.locator.sequence);
     let request = ApplySearchRecordsRequest {
         provider_id: provider.plugin_id.clone(),
-        batch_id: format!(
-            "{session_id}:{}:{}",
-            previous_sequence.map_or(0, |sequence| sequence.saturating_add(1)),
-            last_sequence.unwrap_or(0)
-        ),
+        batch_id: ingestion_batch_id(session_id, first_sequence, last_sequence.unwrap_or(0)),
         generation: SearchCanonicalGeneration {
             session_id,
             fingerprint: generation,
@@ -1948,7 +2174,7 @@ async fn ingest_provider_page(
         },
         expected_previous_sequence: previous_sequence,
         expected_previous_session_text_bytes: previous_text_bytes,
-        indexed_through_sequence: page.events.last().map(|event| event.sequence),
+        indexed_through_sequence: consumed_through,
         records,
     };
     request.validate().map_err(IngestionError::permanent)?;
@@ -1969,6 +2195,49 @@ async fn ingest_provider_page(
     Ok(Some((indexed_through_sequence, indexed_text_bytes)))
 }
 
+fn ingestion_call(
+    deadline: Option<Instant>,
+    cancellation: Option<&bcode_plugin_sdk::ServiceCancellation>,
+) -> Result<ProviderCall<'_>, IngestionError> {
+    let Some(deadline) = deadline else {
+        return Ok(ProviderCall::Unbounded);
+    };
+    let Some(timeout) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(IngestionError::deadline(
+            "historical backfill deadline reached",
+        ));
+    };
+    Ok(
+        cancellation.map_or(ProviderCall::Timeout(timeout), |cancellation| {
+            ProviderCall::Cancellable(timeout, cancellation)
+        }),
+    )
+}
+
+async fn invoke_remove_session(
+    state: &ServerState,
+    provider: &SessionSearchProviderInfo,
+    session_id: bcode_session_models::SessionId,
+    expected_generation_fingerprint: String,
+    deadline: Option<Instant>,
+    cancellation: Option<&bcode_plugin_sdk::ServiceCancellation>,
+) -> Result<(), IngestionError> {
+    call_provider::<client::RemoveSessionEndpoint, ()>(
+        state,
+        &provider.plugin_id,
+        &client::RemoveSessionRequest {
+            request: RemoveSessionSearchRequest {
+                session_id,
+                expected_generation_fingerprint: Some(expected_generation_fingerprint),
+            }
+            .into(),
+        },
+        ingestion_call(deadline, cancellation)?,
+    )
+    .await
+    .map_err(classify_ingestion_call_error)
+}
+
 async fn invoke_apply_batch(
     state: &ServerState,
     provider: &SessionSearchProviderInfo,
@@ -1976,25 +2245,13 @@ async fn invoke_apply_batch(
     deadline: Option<Instant>,
     cancellation: Option<&bcode_plugin_sdk::ServiceCancellation>,
 ) -> Result<ApplySearchRecordsResponse, IngestionError> {
-    let call = if let Some(deadline) = deadline {
-        let Some(timeout) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(IngestionError::deadline(
-                "historical backfill deadline reached",
-            ));
-        };
-        cancellation.map_or(ProviderCall::Timeout(timeout), |cancellation| {
-            ProviderCall::Cancellable(timeout, cancellation)
-        })
-    } else {
-        ProviderCall::Unbounded
-    };
     let response = call_provider::<client::ApplyBatchEndpoint, ApplySearchRecordsResponse>(
         state,
         &provider.plugin_id,
         &client::ApplyBatchRequest {
             request: request.clone().into(),
         },
-        call,
+        ingestion_call(deadline, cancellation)?,
     )
     .await
     .map_err(classify_ingestion_call_error)?;
@@ -2317,22 +2574,29 @@ async fn search_provider_with_timeout(
         ProviderCall::Timeout(timeout),
     )
     .await
-    .map_err(|error| SessionSearchServiceError {
-        code: if matches!(
-            error,
-            bcode_plugin::PluginServiceCallError::Invoke(
-                bcode_plugin::PluginLoadError::ServiceInvocationTimeout { .. }
-            )
-        ) {
-            SearchErrorCode::DeadlineExceeded
-        } else {
-            SearchErrorCode::ProviderUnavailable
-        },
-        message: bounded_message(&error.to_string()),
-        retryable: true,
-    })?;
+    .map_err(|error| search_call_error(&error))?;
     validate_provider_response(plugin_id, request, &response)?;
     Ok(response)
+}
+
+fn search_call_error(error: &bcode_plugin::PluginServiceCallError) -> SessionSearchServiceError {
+    let (code, retryable) = match error {
+        bcode_plugin::PluginServiceCallError::Invoke(
+            bcode_plugin::PluginLoadError::ServiceInvocationTimeout { .. },
+        ) => (SearchErrorCode::DeadlineExceeded, true),
+        // The provider answered that this request, or its cursor, can never be served.
+        bcode_plugin::PluginServiceCallError::Service { code, .. }
+            if matches!(code.as_str(), "invalid_request" | "invalid_cursor") =>
+        {
+            (SearchErrorCode::InvalidRequest, false)
+        }
+        _ => (SearchErrorCode::ProviderUnavailable, true),
+    };
+    SessionSearchServiceError {
+        code,
+        message: bounded_message(&error.to_string()),
+        retryable,
+    }
 }
 
 fn validate_provider_response(
@@ -2522,6 +2786,12 @@ pub async fn search_federated_with_policy_and_routes(
             retryable: false,
         })?;
     let discovery = list_providers(state).await;
+    let discovered = discovery
+        .providers
+        .iter()
+        .map(|provider| (provider.plugin_id.clone(), provider.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let excluded_content = content_left_to_deep_search(request, &discovery, policy);
     let plan = plan_session_search_with_policy_and_routes(request, discovery, policy, routes);
     let per_provider_deadline = Duration::from_millis(plan.per_provider_deadline_ms.max(1));
     let mut failures = plan.failures;
@@ -2538,8 +2808,12 @@ pub async fn search_federated_with_policy_and_routes(
     }
     let deadline = Duration::from_millis(request.deadline_ms.unwrap_or(5_000).max(1));
     let started = Instant::now();
+    let step_deadline = provider_step_deadline(deadline.min(per_provider_deadline));
     let calls = providers.into_iter().map(|provider| {
-        let provider_request = request_for_provider(request, &provider, policy);
+        let provider_request = SessionSearchRequest {
+            deadline_ms: Some(step_deadline),
+            ..request_for_provider(request, &provider, policy)
+        };
         async move {
             let provider_started = Instant::now();
             let remaining = deadline.saturating_sub(started.elapsed());
@@ -2564,26 +2838,25 @@ pub async fn search_federated_with_policy_and_routes(
             )
         }
     });
-    let mut completed = join_all(calls).await;
+    let (mut completed, scope) = tokio::join!(
+        join_all(calls),
+        SearchScope::load(state, &request.filters, deadline.min(per_provider_deadline))
+    );
     completed.sort_by(|left, right| left.0.cmp(&right.0));
 
     let mut contributions = Vec::new();
     for (provider_id, elapsed_ms, result) in completed {
         match result {
             Ok(response) => {
-                contributions.push(FederatedProviderContribution {
-                    report: FederatedProviderReport {
-                        provider_id,
-                        outcome: response.outcome,
-                        elapsed_ms,
-                        query_complete: response.query_complete,
-                        coverage_complete: response.coverage_complete,
-                        next_cursor: response.next_cursor,
-                        searched_content: response.searched_content,
-                        excluded_content: response.excluded_content,
-                    },
-                    hits: response.hits,
-                });
+                let coverage = discovered
+                    .get(&provider_id)
+                    .map_or_default(|provider| scope.coverage(provider));
+                contributions.push(provider_contribution(
+                    provider_id,
+                    elapsed_ms,
+                    response,
+                    coverage,
+                ));
             }
             Err(error) => failures.push(SessionSearchProviderFailure {
                 plugin_id: provider_id,
@@ -2594,11 +2867,68 @@ pub async fn search_federated_with_policy_and_routes(
             }),
         }
     }
-    Ok(aggregate_federated_search(
-        contributions,
-        failures,
-        request.limit,
-    ))
+    Ok(FederatedSessionSearchResponse {
+        excluded_content,
+        ..aggregate_federated_search(contributions, failures)
+    })
+}
+
+fn provider_contribution(
+    provider_id: String,
+    elapsed_ms: u64,
+    response: SessionSearchResponse,
+    coverage: ScopeCoverage,
+) -> FederatedProviderContribution {
+    let mut omissions = coverage.omissions;
+    omissions.extend(response.omissions);
+    FederatedProviderContribution {
+        report: FederatedProviderReport {
+            provider_id,
+            outcome: response.outcome,
+            elapsed_ms,
+            query_complete: response.query_complete,
+            coverage_complete: response.coverage_complete && omissions.is_empty(),
+            next_cursor: response.next_cursor,
+            searched_content: response.searched_content,
+            excluded_content: response.excluded_content,
+            indexed_sessions: coverage.indexed_sessions,
+            progress: response.progress,
+            omissions,
+        },
+        hits: response.hits,
+    }
+}
+
+/// Time for one provider step within `call_deadline`, after which the host gives up on the call.
+///
+/// The provider ends its step first, because a call that the host gives up on loses the hits and
+/// the cursor of that step.
+fn provider_step_deadline(call_deadline: Duration) -> u64 {
+    u64::try_from(call_deadline.as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(3)
+        .saturating_div(4)
+        .max(1)
+}
+
+/// Command and tool output that a local provider holds and that this search does not read, because
+/// the request neither names it nor asks for a deep search.
+fn content_left_to_deep_search(
+    request: &SessionSearchRequest,
+    discovery: &ListSessionSearchProvidersResponse,
+    policy: &bcode_session_search::SessionSearchPlanPolicy,
+) -> Vec<bcode_session_search::SearchContentKind> {
+    if policy.is_deep() || !request.filters.content_kinds.is_empty() {
+        return Vec::new();
+    }
+    discovery
+        .providers
+        .iter()
+        .flat_map(|provider| provider.capabilities.content_kinds.iter().copied())
+        .filter(|kind| kind.is_large_output())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Add a stale-index failure to `response` for each provider with a hit that did not hydrate.
@@ -2788,16 +3118,7 @@ fn request_for_provider(
             .content_kinds
             .iter()
             .copied()
-            .filter(|content| {
-                matches!(
-                    policy.execution_class,
-                    bcode_session_search::SessionSearchExecutionClass::Deep
-                ) || !matches!(
-                    content,
-                    bcode_session_search::SearchContentKind::ShellOutput
-                        | bcode_session_search::SearchContentKind::ToolOutput
-                )
-            })
+            .filter(|content| policy.is_deep() || !content.is_large_output())
             .collect();
     } else {
         provider_request.filters.content_kinds = request
@@ -3081,6 +3402,8 @@ pub(crate) mod tests {
             searched_content: request.filters.content_kinds.iter().copied().collect(),
             excluded_content: Vec::new(),
             message: None,
+            progress: None,
+            omissions: Vec::new(),
         }
     }
 
@@ -3575,6 +3898,8 @@ pub(crate) mod tests {
             searched_content: vec![SearchContentKind::UserMessage],
             excluded_content: Vec::new(),
             message: None,
+            progress: None,
+            omissions: Vec::new(),
         }
     }
 
@@ -3758,6 +4083,7 @@ pub(crate) mod tests {
             coverage_complete: true,
             providers: Vec::new(),
             failures: Vec::new(),
+            excluded_content: Vec::new(),
         };
         let hydrated = vec![HydratedSessionSearchHit {
             hit,
@@ -3972,7 +4298,8 @@ pub(crate) mod tests {
         let state = state_with_providers(&[(FAST_PROVIDER_ID, TestProviderBehavior::Fast)]);
         let session_id = SessionId::new();
         remove_session_from_providers(&state, session_id, Some("generation".to_owned())).await;
-        assert_eq!(REMOVE_SESSION_CALLS.load(Ordering::SeqCst), 1);
+        // One call for the records of each projection.
+        assert_eq!(REMOVE_SESSION_CALLS.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -3983,7 +4310,8 @@ pub(crate) mod tests {
             state_with_providers(&[(FAST_PROVIDER_ID, TestProviderBehavior::RejectCleanup)]);
         remove_session_from_providers(&state, SessionId::new(), Some("generation".to_owned()))
             .await;
-        assert_eq!(REMOVE_SESSION_CALLS.load(Ordering::SeqCst), 1);
+        // One call for the records of each projection.
+        assert_eq!(REMOVE_SESSION_CALLS.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -5355,7 +5683,9 @@ pub(crate) mod tests {
             .push(bcode_session_search::SessionSearchCoverage {
                 generation: SearchCanonicalGeneration {
                     session_id: session.id,
-                    fingerprint: canonical_generation_fingerprint(&summary),
+                    fingerprint: projected_generation_fingerprint(
+                        &canonical_generation_fingerprint(&summary),
+                    ),
                     last_sequence: Some(canonical_tail),
                 },
                 content_kinds: BTreeSet::from([SearchContentKind::UserMessage]),

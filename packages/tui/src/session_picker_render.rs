@@ -96,6 +96,11 @@ pub fn render_picker_with_keymap(
         0
     };
     let bottom_y = bottom_y.saturating_sub(preview_reserved);
+    let bottom_y = if mode == SessionPickerMode::TranscriptSearch {
+        render_search_details(app, inner, list_y, bottom_y, frame, theme, keymap)
+    } else {
+        bottom_y
+    };
     let Some(list_area) = picker_list_area(inner, list_y, bottom_y) else {
         return;
     };
@@ -111,6 +116,56 @@ pub fn render_picker_with_keymap(
         // accent text identify it without a competing full-width color block.
         theme.raised.patch(theme.focused),
     );
+}
+
+/// Tell above `bottom_y` what the search read and left out. Returns the new end of the list.
+///
+/// Results keep at least two thirds of the rows. Without results the text takes them all.
+fn render_search_details(
+    app: &SessionPickerApp,
+    inner: Rect,
+    list_y: u16,
+    bottom_y: u16,
+    frame: &mut PaintCx<'_, '_>,
+    theme: &TuiTheme,
+    keymap: &super::keymap::BmuxKeyMap,
+) -> u16 {
+    let available = bottom_y.saturating_sub(list_y);
+    let limit = if app.selected_search_result().is_some() {
+        available / 3
+    } else {
+        available
+    };
+    let width = inner.width.saturating_sub(2);
+    if limit == 0 || width == 0 {
+        return bottom_y;
+    }
+    let mut rows = app
+        .search_details(|action| keymap.hint("session_search", action))
+        .into_iter()
+        .flat_map(|detail| {
+            bmux_tui::text::wrap_line_bounded(
+                &Line::from_spans(vec![Span::styled(detail, theme.muted)]),
+                bmux_tui::text::TextWrapGeometry::uniform(usize::from(width)),
+                bmux_tui::text::TextWrap::Word,
+            )
+        })
+        .collect::<Vec<_>>();
+    if rows.len() > usize::from(limit) {
+        // A cut text says so instead of passing for the whole.
+        rows.truncate(usize::from(limit) - 1);
+        rows.push(Line::from_spans(vec![Span::styled("…", theme.muted)]));
+    }
+    let height = u16::try_from(rows.len()).unwrap_or(limit);
+    let top = bottom_y - height;
+    for (y, row) in (top..bottom_y).zip(&rows) {
+        frame.write_line_with_fallback_style(
+            LocalRect::terminal(Rect::new(inner.x.saturating_add(1), y, width, 1)),
+            row,
+            Style::new(),
+        );
+    }
+    top
 }
 
 fn render_scope_controls(
@@ -201,10 +256,11 @@ fn header_line_with_keymap(mode: SessionPickerMode, keymap: &super::keymap::Bmux
         "tui.control.cancel"
     };
     let help = format!(
-        "  {} open/save  ·  {} cancel  ·  {} search  ·  {} new  ·  {} rename  ·  {} delete  ·  {} inventory  ·  {} migrate  ·  {} backfill  ·  {} cancel maintenance",
+        "  {} open/save  ·  {} cancel  ·  {} search  ·  {} go on  ·  {} new  ·  {} rename  ·  {} delete  ·  {} inventory  ·  {} migrate  ·  {} backfill  ·  {} cancel maintenance",
         keymap.hint(scope, control),
         keymap.hint(scope, cancel),
         keymap.hint("session_picker", "tui.session.search"),
+        keymap.hint("session_search", "tui.search.nextMatch"),
         keymap.hint("session_picker", "tui.session.new"),
         keymap.hint("session_picker", "tui.session.rename"),
         keymap.hint("session_picker", "tui.session.delete"),
@@ -281,6 +337,7 @@ mod tests {
             .map(|span| span.content.as_str())
             .collect::<String>();
         for expected in [
+            "alt+n go on",
             "alt+i inventory",
             "alt+g migrate",
             "alt+b backfill",
@@ -387,5 +444,61 @@ mod tests {
         let text = buffer_text(frame.buffer(), area);
         assert!(text.contains("Sessions"));
         assert_eq!(frame.buffer().area(), area);
+    }
+
+    #[test]
+    fn an_unfinished_search_tells_what_was_left_out_at_every_width() {
+        let response = bcode_session_search::FederatedSessionSearchResponse {
+            hits: Vec::new(),
+            query_complete: true,
+            coverage_complete: false,
+            providers: vec![bcode_session_search::FederatedProviderReport {
+                provider_id: "provider".to_owned(),
+                outcome: bcode_session_search::ProviderSearchOutcome::Complete,
+                elapsed_ms: 1,
+                query_complete: true,
+                coverage_complete: false,
+                next_cursor: None,
+                searched_content: vec![bcode_session_search::SearchContentKind::UserMessage],
+                excluded_content: Vec::new(),
+                indexed_sessions: Some(3),
+                progress: None,
+                omissions: vec![bcode_session_search::SearchOmission {
+                    reason: bcode_session_search::SearchOmissionReason::NotIndexed,
+                    count: 2,
+                }],
+            }],
+            failures: Vec::new(),
+            excluded_content: vec![bcode_session_search::SearchContentKind::ToolOutput],
+        };
+        let mut app = SessionPickerApp::new(Vec::new());
+        app.begin_search("needle").expect("search");
+        app.record_search_step(response, Vec::new(), "alt+n");
+        for width in [0, 1, 2, 5, 24, 120] {
+            for height in [0, 1, 6, 8, 24] {
+                let area = Rect::new(0, 0, width, height);
+                let mut buffer = Buffer::empty(area);
+                let mut frame = Frame::new(&mut buffer);
+                render_picker(
+                    &mut app,
+                    &mut bmux_tui::paint::PaintCx::new(&mut frame),
+                    &TuiTheme::for_theme_id("terminal-native"),
+                );
+                let text = buffer_text(frame.buffer(), area);
+                if width == 120 && height == 24 {
+                    for expected in [
+                        "not everything was searched",
+                        "Searched in 3 sessions: user messages.",
+                        "Not searched: tool output.",
+                        "Not in the search index yet: 2 sessions.",
+                        "alt+d and Enter search tool output too.",
+                        "alt+b brings the search index up to date.",
+                    ] {
+                        assert!(text.contains(expected), "missing {expected}: {text}");
+                    }
+                }
+                assert!(!text.contains("No transcript matches"));
+            }
+        }
     }
 }

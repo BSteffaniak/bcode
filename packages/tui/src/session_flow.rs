@@ -239,6 +239,11 @@ impl ActiveChat {
         self.pending_effects.replace(effect);
     }
 
+    /// Abort in-flight work with the same key as `effect`, which itself does not run.
+    pub fn cancel_effect(&mut self, effect: super::effects::TuiEffect) {
+        self.pending_effects.cancel(effect);
+    }
+
     /// Queue the latest background effect to run after in-flight work with the same key.
     pub fn queue_latest_effect(&mut self, effect: super::effects::TuiEffect) {
         self.pending_effects.queue_latest(effect);

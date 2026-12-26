@@ -1869,6 +1869,9 @@ struct PendingInput {
     blocked: usize,
 }
 
+/// Pause between the slices in which the daemon looks for commits that search has missed.
+const SESSION_SEARCH_CHANGE_CHECK_PAUSE: Duration = Duration::from_millis(250);
+
 impl ServerState {
     /// Create a fresh execution session in a registered worktree.
     ///
@@ -3024,6 +3027,9 @@ impl ServerState {
     fn spawn_session_search_ingestion_worker(state: Arc<Self>) -> tokio::task::JoinHandle<()> {
         let mut shutdown = state.subscribe_shutdown();
         tokio::spawn(async move {
+            // An earlier daemon can have ended before it ingested its last commits.
+            state.session_search_dirty.mark_rescan_required().await;
+            let mut change_check = None;
             loop {
                 if state.shutdown_requested.load(Ordering::SeqCst) {
                     break;
@@ -3032,11 +3038,26 @@ impl ServerState {
                     biased;
                     _ = shutdown.recv() => break,
                     () = state.session_search_dirty.notified() => {}
+                    () = tokio::time::sleep(SESSION_SEARCH_CHANGE_CHECK_PAUSE),
+                        if change_check.is_some() => {}
                 }
                 if state.shutdown_requested.load(Ordering::SeqCst) {
                     break;
                 }
                 session_search::process_dirty_sessions(&state).await;
+                if state.session_search_dirty.take_rescan_required().await {
+                    change_check = Some(session_search::ChangeCheck::default());
+                }
+                if let Some(check) = &mut change_check {
+                    let more = tokio::select! {
+                        biased;
+                        _ = shutdown.recv() => break,
+                        more = check.advance(&state) => more,
+                    };
+                    if !more {
+                        change_check = None;
+                    }
+                }
             }
         })
     }
@@ -47405,7 +47426,7 @@ library = "test"
         ));
     }
 
-    fn test_working_directory() -> PathBuf {
+    pub fn test_working_directory() -> PathBuf {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     }
 

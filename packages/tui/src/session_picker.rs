@@ -11,6 +11,10 @@ pub static SCOPE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_session_models::{SessionId, SessionSummary};
+use bcode_session_search::continuation::SearchRun;
+use bcode_session_search::{
+    HydratedSessionSearchHit, SessionSearchPlanPolicy, SessionSearchRequest,
+};
 use bcode_session_view::navigation::{SessionNavigationKey, SessionTreeRow, project_session_tree};
 use bmux_tui::prelude::Line as ListItem;
 use bmux_tui::prelude::{Line, Span, Style};
@@ -68,13 +72,11 @@ pub struct SessionPickerApp {
     status: String,
     empty_message: String,
     last_import: Option<(SessionSummary, Vec<bcode_ipc::SessionImportWarning>)>,
-    search_results: Vec<bcode_session_search::HydratedSessionSearchHit>,
-    search_query_complete: bool,
-    search_coverage_complete: bool,
-    search_provider_reports: usize,
-    search_failures: usize,
+    /// The search whose results are shown, with everything needed to go on.
+    search_run: Option<SearchRun>,
+    /// One step of the search is on its way to the daemon.
+    search_step_running: bool,
     search_controls: super::session_search::SessionSearchControls,
-    search_cursor: Option<bcode_session_search::SearchCursor>,
     search_preview: String,
     migration_confirmation_armed: bool,
     bulk_migration_operation_id: Option<String>,
@@ -102,13 +104,9 @@ impl SessionPickerApp {
             catalog_cursor: None,
             catalog_next_cursor: None,
             catalog_scope: CatalogScope::Directory,
-            search_results: Vec::new(),
-            search_query_complete: true,
-            search_coverage_complete: true,
-            search_provider_reports: 0,
-            search_failures: 0,
+            search_run: None,
+            search_step_running: false,
             search_controls: super::session_search::SessionSearchControls::default(),
-            search_cursor: None,
             search_preview: String::new(),
             migration_confirmation_armed: false,
             bulk_migration_operation_id: None,
@@ -381,63 +379,176 @@ impl SessionPickerApp {
 
     /// Enter transcript-search query mode.
     pub fn start_transcript_search(&mut self) {
-        self.search_results.clear();
-        self.search_cursor = None;
-        self.search_preview.clear();
+        self.reset_search();
         self.mode = SessionPickerMode::TranscriptSearch;
         self.list = FilteredListState::new(0);
         "Type a transcript query, then press Enter".clone_into(&mut self.status);
-        "No transcript search results".clone_into(&mut self.empty_message);
     }
 
-    /// Install one bounded terminal transcript-search result set.
-    pub fn set_search_results(
+    fn reset_search(&mut self) {
+        self.search_run = None;
+        self.search_step_running = false;
+        self.search_preview.clear();
+    }
+
+    /// Start a new search for `query` and return its first step for the daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns a concise error when the query or a control in it is invalid.
+    pub fn begin_search(
         &mut self,
-        response: &bcode_session_search::FederatedSessionSearchResponse,
-        hydrated: Vec<bcode_session_search::HydratedSessionSearchHit>,
+        query: &str,
+    ) -> Result<(SessionSearchRequest, SessionSearchPlanPolicy), String> {
+        let (request, policy) = self.search_for(query)?;
+        self.start_transcript_search();
+        self.search_run = Some(SearchRun::new(request.clone(), policy.clone()));
+        self.search_step_running = true;
+        "Searching transcripts…".clone_into(&mut self.status);
+        Ok((request, policy))
+    }
+
+    fn search_for(
+        &self,
+        query: &str,
+    ) -> Result<(SessionSearchRequest, SessionSearchPlanPolicy), String> {
+        let parsed =
+            super::session_search::parse_search_input(query, self.search_controls.clone())?;
+        let policy = parsed.controls.depth.policy();
+        Ok((parsed.controls.request(parsed.query, None), policy))
+    }
+
+    /// Whether the results shown answer `query` with the controls as they are now.
+    #[must_use]
+    pub fn shows_results_for(&self, query: &str) -> bool {
+        self.search_run.as_ref().is_some_and(|run| {
+            self.search_for(query)
+                .is_ok_and(|(request, policy)| run.request() == &request && run.policy() == &policy)
+        })
+    }
+
+    /// Go on with the search that is shown, whatever the input holds now.
+    ///
+    /// Returns the next step for the daemon, or `None` when a step is running or nothing is left.
+    pub fn continue_search(&mut self) -> Option<(SessionSearchRequest, SessionSearchPlanPolicy)> {
+        if self.search_step_running {
+            return None;
+        }
+        let run = self.search_run.as_ref()?;
+        let step = (run.next_request()?, run.policy().clone());
+        self.search_step_running = true;
+        "Searching further…".clone_into(&mut self.status);
+        Some(step)
+    }
+
+    /// The step that is running, if any.
+    #[must_use]
+    pub fn running_search_step(&self) -> Option<(SessionSearchRequest, SessionSearchPlanPolicy)> {
+        let run = self
+            .search_run
+            .as_ref()
+            .filter(|_| self.search_step_running)?;
+        Some((run.next_request()?, run.policy().clone()))
+    }
+
+    /// Add the answer to the running step. The selection stays on its result.
+    ///
+    /// `go_on` names the key that continues the search. An answer that no step waits for is dropped,
+    /// because its search was closed or cancelled.
+    pub fn record_search_step(
+        &mut self,
+        response: bcode_session_search::FederatedSessionSearchResponse,
+        hydrated: Vec<HydratedSessionSearchHit>,
+        go_on: &str,
     ) {
-        self.search_results = hydrated;
-        self.search_query_complete = response.query_complete;
-        self.search_coverage_complete = response.coverage_complete;
-        self.search_provider_reports = response.providers.len();
-        self.search_failures = response.failures.len();
-        self.search_cursor = response
-            .providers
-            .iter()
-            .find_map(|provider| provider.next_cursor.clone());
-        self.list = FilteredListState::new(self.search_results.len());
-        self.mode = SessionPickerMode::TranscriptSearch;
+        if !std::mem::take(&mut self.search_step_running) {
+            return;
+        }
+        let Some(run) = self.search_run.as_mut() else {
+            return;
+        };
+        run.record(response, hydrated);
+        self.list
+            .replace_indices((0..run.hydrated_hits().len()).collect());
         self.refresh_search_preview();
-        let query = if self.search_query_complete {
-            "query complete"
+        self.describe_search(go_on);
+    }
+
+    /// End the running step without an answer. The search can go on where it was.
+    pub fn stop_search_step(&mut self, reason: &str, go_on: &str) {
+        if !std::mem::take(&mut self.search_step_running) {
+            return;
+        }
+        let hint = if self
+            .search_run
+            .as_ref()
+            .is_some_and(SearchRun::can_continue)
+        {
+            format!(" {go_on} goes on.")
         } else {
-            "query incomplete"
+            String::new()
         };
-        let coverage = if self.search_coverage_complete {
-            "searchable coverage complete"
+        self.status = format!("{reason}{hint}");
+    }
+
+    fn describe_search(&mut self, go_on: &str) {
+        let Some(run) = &self.search_run else {
+            return;
+        };
+        let headline = run.summary().headline;
+        self.status = if run.can_continue() {
+            format!("{headline} {go_on} goes on.")
         } else {
-            "searchable coverage incomplete"
+            headline
         };
-        let failures = if self.search_failures == 0 {
-            "no provider failures".to_owned()
-        } else {
-            format!("{} provider failures", self.search_failures)
+    }
+
+    /// What was searched, what was left out and why, and the keys that would search more.
+    ///
+    /// `hint` names the key of an action. Empty until the first answer.
+    #[must_use]
+    pub fn search_details(&self, hint: impl Fn(&str) -> String) -> Vec<String> {
+        let Some(run) = self
+            .search_run
+            .as_ref()
+            .filter(|run| run.providers().next().is_some() || !run.failures().is_empty())
+        else {
+            return Vec::new();
         };
-        self.status = format!(
-            "{} results from {} providers; {query}; {coverage}; {failures}; {}. Press ? for details",
-            self.search_results.len(),
-            self.search_provider_reports,
-            self.search_controls.depth.explanation()
-        );
+        let summary = run.summary();
+        let mut details = summary.details;
+        if summary.deep_search_helps {
+            details.push(format!(
+                "{} and Enter search tool output too.",
+                hint("tui.search.deep")
+            ));
+        }
+        if summary.backfill_helps {
+            details.push(format!(
+                "{} brings the search index up to date.",
+                hint("tui.search.backfill")
+            ));
+        }
+        if summary.rebuild_helps {
+            details.push(
+                "To repair the index, run bcode session search-rebuild in a shell.".to_owned(),
+            );
+        }
+        details
+    }
+
+    /// Every result so far.
+    fn search_results(&self) -> &[HydratedSessionSearchHit] {
+        self.search_run
+            .as_ref()
+            .map_or(&[], SearchRun::hydrated_hits)
     }
 
     /// Return the selected transcript-search result.
     #[must_use]
-    pub fn selected_search_result(
-        &self,
-    ) -> Option<&bcode_session_search::HydratedSessionSearchHit> {
+    pub fn selected_search_result(&self) -> Option<&HydratedSessionSearchHit> {
         let index = self.list.selected_source_index()?;
-        self.search_results.get(index)
+        self.search_results().get(index)
     }
 
     /// Cycle discoverable match mode.
@@ -459,33 +570,6 @@ impl SessionPickerApp {
     pub fn cycle_search_sort(&mut self) {
         self.search_controls.cycle_sort();
         self.status = format!("Sort: {:?}", self.search_controls.sort);
-    }
-
-    /// Build the current bounded search request and explicit provider policy.
-    pub fn search_request(
-        &self,
-        query: &str,
-        continue_page: bool,
-    ) -> Result<
-        (
-            bcode_session_search::SessionSearchRequest,
-            bcode_session_search::SessionSearchPlanPolicy,
-        ),
-        String,
-    > {
-        let parsed =
-            super::session_search::parse_search_input(query, self.search_controls.clone())?;
-        let cursor = continue_page.then(|| self.search_cursor.clone()).flatten();
-        Ok((
-            parsed.controls.request(parsed.query, cursor),
-            parsed.controls.depth.policy(),
-        ))
-    }
-
-    /// Return whether another provider cursor is available.
-    #[must_use]
-    pub const fn has_next_search_page(&self) -> bool {
-        self.search_cursor.is_some()
     }
 
     /// Return bounded preview for the selected result.
@@ -537,9 +621,7 @@ impl SessionPickerApp {
 
     /// Leave transcript-search results and rebuild local catalog filtering.
     pub fn close_search_results(&mut self) {
-        self.search_results.clear();
-        self.search_cursor = None;
-        self.search_preview.clear();
+        self.reset_search();
         self.migration_confirmation_armed = false;
         self.mode = SessionPickerMode::Filter;
         self.list = FilteredListState::new(self.sessions.len());
@@ -551,11 +633,8 @@ impl SessionPickerApp {
     #[must_use]
     pub fn list_items(&self, muted: Style, attention: Style) -> Vec<ListItem> {
         if self.mode == SessionPickerMode::TranscriptSearch {
-            if self.search_results.is_empty() {
-                return vec![empty_item("No transcript matches", muted)];
-            }
             return self
-                .search_results
+                .search_results()
                 .iter()
                 .map(|result| {
                     let title = self
@@ -1469,6 +1548,33 @@ mod tests {
         }
     }
 
+    fn response(
+        hits: Vec<bcode_session_search::SessionSearchHit>,
+        query_complete: bool,
+        coverage_complete: bool,
+    ) -> bcode_session_search::FederatedSessionSearchResponse {
+        bcode_session_search::FederatedSessionSearchResponse {
+            hits,
+            query_complete,
+            coverage_complete,
+            providers: vec![bcode_session_search::FederatedProviderReport {
+                provider_id: "provider".to_owned(),
+                outcome: bcode_session_search::ProviderSearchOutcome::Complete,
+                elapsed_ms: 1,
+                query_complete,
+                coverage_complete,
+                next_cursor: None,
+                searched_content: vec![bcode_session_search::SearchContentKind::AssistantMessage],
+                excluded_content: Vec::new(),
+                indexed_sessions: None,
+                progress: None,
+                omissions: Vec::new(),
+            }],
+            failures: Vec::new(),
+            excluded_content: Vec::new(),
+        }
+    }
+
     use bmux_tui::event::{MouseButton, MouseEvent, MouseEventKind};
     use bmux_tui::geometry::Point;
 
@@ -1484,14 +1590,9 @@ mod tests {
             sample_search_result(bcode_session_search::SearchHitHydrationOutcome::Hydrated);
         second.hit.provider_rank = 2;
         second.hit.preview = Some("second preview".to_owned());
-        let response = bcode_session_search::FederatedSessionSearchResponse {
-            hits: vec![first.hit.clone(), second.hit.clone()],
-            query_complete: true,
-            coverage_complete: true,
-            providers: Vec::new(),
-            failures: Vec::new(),
-        };
-        app.set_search_results(&response, vec![first, second]);
+        let step = response(vec![first.hit.clone(), second.hit.clone()], true, true);
+        app.begin_search("needle").expect("search");
+        app.record_search_step(step, vec![first, second], "alt+n");
         let row = super::super::picker_mouse::picker_row_from_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             4,
@@ -1533,14 +1634,9 @@ mod tests {
         let mut second =
             sample_search_result(bcode_session_search::SearchHitHydrationOutcome::SessionMissing);
         second.hit.provider_rank = 2;
-        let response = bcode_session_search::FederatedSessionSearchResponse {
-            hits: vec![first.hit.clone(), second.hit.clone()],
-            query_complete: false,
-            coverage_complete: false,
-            providers: Vec::new(),
-            failures: Vec::new(),
-        };
-        app.set_search_results(&response, vec![first.clone(), second]);
+        let step = response(vec![first.hit.clone(), second.hit.clone()], false, false);
+        app.begin_search("needle").expect("search");
+        app.record_search_step(step, vec![first.clone(), second], "alt+n");
 
         assert_eq!(app.mode(), SessionPickerMode::TranscriptSearch);
         let items = app.list_items(Style::new(), Style::new());
@@ -1552,7 +1648,7 @@ mod tests {
             .collect::<String>();
         assert!(first_text.contains("Canonical title"));
         assert!(first_text.contains("@99"));
-        assert!(app.status().contains("query incomplete"));
+        assert!(app.status().contains("Not everything was searched"));
         assert_eq!(app.selected_search_result(), Some(&first));
         app.select_next();
         assert_eq!(
@@ -1565,59 +1661,15 @@ mod tests {
     }
 
     #[test]
-    fn transcript_status_keeps_query_coverage_and_failures_independent() {
+    fn a_search_that_is_not_complete_never_says_that_there_is_no_match() {
         let cases = [
+            (response(Vec::new(), true, true), "No match. All indexed"),
+            (response(Vec::new(), false, false), "not everything"),
+            (response(Vec::new(), true, false), "not everything"),
             (
-                true,
-                true,
-                0,
-                [
-                    "query complete",
-                    "searchable coverage complete",
-                    "no provider failures",
-                ],
-            ),
-            (
-                false,
-                true,
-                0,
-                [
-                    "query incomplete",
-                    "searchable coverage complete",
-                    "no provider failures",
-                ],
-            ),
-            (
-                true,
-                false,
-                0,
-                [
-                    "query complete",
-                    "searchable coverage incomplete",
-                    "no provider failures",
-                ],
-            ),
-            (
-                true,
-                true,
-                1,
-                [
-                    "query complete",
-                    "searchable coverage complete",
-                    "1 provider failures",
-                ],
-            ),
-        ];
-        for (query_complete, coverage_complete, failures, expected) in cases {
-            let mut app = SessionPickerApp::new(Vec::new());
-            let response = bcode_session_search::FederatedSessionSearchResponse {
-                hits: Vec::new(),
-                query_complete,
-                coverage_complete,
-                providers: Vec::new(),
-                failures: (0..failures)
-                    .map(|_| bcode_session_search::SessionSearchProviderFailure {
-                        plugin_id: "provider".to_owned(),
+                bcode_session_search::FederatedSessionSearchResponse {
+                    failures: vec![bcode_session_search::SessionSearchProviderFailure {
+                        plugin_id: "broken".to_owned(),
                         error: bcode_session_search::SessionSearchServiceError {
                             code: bcode_session_search::SearchErrorCode::ProviderUnavailable,
                             message: "unavailable".to_owned(),
@@ -1626,20 +1678,130 @@ mod tests {
                         stage: bcode_session_search::SessionSearchProviderStage::Execution,
                         elapsed_ms: 0,
                         content: Vec::new(),
-                    })
-                    .collect(),
-            };
-
-            app.set_search_results(&response, Vec::new());
-
-            for phrase in expected {
-                assert!(
-                    app.status().contains(phrase),
-                    "missing {phrase}: {}",
-                    app.status()
-                );
-            }
+                    }],
+                    ..response(Vec::new(), true, true)
+                },
+                "not everything",
+            ),
+            (
+                bcode_session_search::FederatedSessionSearchResponse {
+                    providers: Vec::new(),
+                    ..response(Vec::new(), false, false)
+                },
+                "Nothing was searched.",
+            ),
+        ];
+        for (response, expected) in cases {
+            let mut app = SessionPickerApp::new(Vec::new());
+            app.begin_search("needle").expect("search");
+            assert_eq!(app.status(), "Searching transcripts…");
+            app.record_search_step(response, Vec::new(), "alt+n");
+            assert!(app.status().contains(expected), "{}", app.status());
         }
+    }
+
+    fn deep_step(
+        index: &bcode_compressed_session_search_plugin::testing::SearchIndex,
+        request: &SessionSearchRequest,
+        cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    ) -> (
+        bcode_session_search::FederatedSessionSearchResponse,
+        Vec<HydratedSessionSearchHit>,
+    ) {
+        let response = index.step(request, cancellation).expect("step");
+        let hydrated = response
+            .hits
+            .iter()
+            .map(|hit| HydratedSessionSearchHit {
+                hit: hit.clone(),
+                ..sample_search_result(bcode_session_search::SearchHitHydrationOutcome::Hydrated)
+            })
+            .collect();
+        (response, hydrated)
+    }
+
+    #[test]
+    fn the_oldest_output_of_a_long_history_is_found_by_going_on() {
+        use bcode_compressed_session_search_plugin::testing::{PARTS_PER_STEP, SearchIndex};
+        let storage = tempfile::tempdir().expect("storage");
+        let mut index = SearchIndex::new(storage.path());
+        index
+            .append_long_history("needle", PARTS_PER_STEP * 2 + 1)
+            .expect("index");
+        let none = bcode_plugin_sdk::ServiceCancellation::default();
+        let mut app = SessionPickerApp::new(Vec::new());
+
+        let (request, _) = app.begin_search("deep:on needle").expect("search");
+        let (response, hydrated) = deep_step(&index, &request, &none);
+        app.record_search_step(response, hydrated, "alt+n");
+        assert_eq!(
+            app.status(),
+            "No match yet. 128 of 257 parts read. alt+n goes on."
+        );
+        assert!(app.selected_search_result().is_none());
+
+        // The user stops the second step. What it would have read is not lost.
+        app.continue_search().expect("second step");
+        assert!(app.continue_search().is_none(), "one step at a time");
+        assert!(app.running_search_step().is_some());
+        app.stop_search_step("Search stopped.", "alt+n");
+        assert_eq!(app.status(), "Search stopped. alt+n goes on.");
+        let late = deep_step(&index, &request, &none);
+        app.record_search_step(late.0, late.1, "alt+n");
+        assert_eq!(app.status(), "Search stopped. alt+n goes on.");
+
+        // New output appears before the search goes on.
+        index.append(&["another needle"]).expect("append");
+        let mut steps = 1;
+        while let Some((request, _)) = app.continue_search() {
+            let (response, hydrated) = deep_step(&index, &request, &none);
+            app.record_search_step(response, hydrated, "alt+n");
+            steps += 1;
+            assert!(steps < 10, "the search does not come to its end");
+        }
+        let sequences = app
+            .search_results()
+            .iter()
+            .map(|result| result.hit.locator.sequence)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(sequences, BTreeSet::from([1, 258]));
+        assert!(app.status().starts_with("2 matches."), "{}", app.status());
+        assert!(app.selected_search_result().is_some());
+    }
+
+    #[test]
+    fn going_on_keeps_the_selection_and_the_query_of_the_results() {
+        let mut app = SessionPickerApp::new(Vec::new());
+        let first = sample_search_result(bcode_session_search::SearchHitHydrationOutcome::Hydrated);
+        let second =
+            sample_search_result(bcode_session_search::SearchHitHydrationOutcome::Hydrated);
+        let third = sample_search_result(bcode_session_search::SearchHitHydrationOutcome::Hydrated);
+        let mut step = response(vec![first.hit.clone(), second.hit.clone()], false, false);
+        step.providers[0].next_cursor = Some(bcode_session_search::SearchCursor {
+            provider_id: "provider".to_owned(),
+            query_fingerprint: "query".to_owned(),
+            value: "next".to_owned(),
+        });
+        let (request, _) = app.begin_search("needle").expect("search");
+        app.record_search_step(step, vec![first, second.clone()], "alt+n");
+        app.select_next();
+        assert!(app.shows_results_for("needle"));
+        assert!(!app.shows_results_for("needle in other text"));
+
+        let (next, _) = app.continue_search().expect("next step");
+        assert_eq!(next.query, request.query);
+        app.record_search_step(
+            response(vec![third.hit.clone()], true, true),
+            vec![third],
+            "alt+n",
+        );
+        assert_eq!(app.search_results().len(), 3);
+        assert_eq!(app.selected_search_result(), Some(&second));
+
+        app.toggle_search_depth();
+        assert!(!app.shows_results_for("needle"));
+        app.close_search_results();
+        assert!(app.continue_search().is_none());
     }
 
     #[test]
@@ -1649,7 +1811,7 @@ mod tests {
         app.cycle_search_match_mode();
         app.toggle_search_depth();
         app.cycle_search_sort();
-        let (request, policy) = app.search_request("needle", false).expect("search request");
+        let (request, policy) = app.begin_search("needle").expect("search request");
         assert!(matches!(
             request.query,
             bcode_session_search::SessionSearchQuery::Text {
@@ -1667,16 +1829,12 @@ mod tests {
         );
 
         let hit = sample_search_result(bcode_session_search::SearchHitHydrationOutcome::Hydrated);
-        let response = bcode_session_search::FederatedSessionSearchResponse {
-            hits: vec![hit.hit.clone()],
-            query_complete: true,
-            coverage_complete: true,
-            providers: Vec::new(),
-            failures: Vec::new(),
-        };
-        app.set_search_results(&response, vec![hit]);
-        assert!(app.status().contains("searchable coverage complete"));
-        assert!(!app.status().contains("query_complete="));
+        let step = response(vec![hit.hit.clone()], true, true);
+        app.record_search_step(step, vec![hit], "alt+n");
+        assert_eq!(
+            app.status(),
+            "1 match. All indexed content in scope was searched."
+        );
         assert_ne!(app.search_preview(), "");
     }
 

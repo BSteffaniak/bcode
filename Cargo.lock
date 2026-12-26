@@ -1976,6 +1976,7 @@ dependencies = [
  "bcode_build_info",
  "bcode_client",
  "bcode_command",
+ "bcode_compressed_session_search_plugin",
  "bcode_config",
  "bcode_confined_fs",
  "bcode_daemon_lifecycle",
@@ -2298,6 +2299,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "uuid",
  "zstd 0.13.5",
 ]
 
@@ -4492,6 +4494,7 @@ dependencies = [
  "bcode_bundled_plugins",
  "bcode_client",
  "bcode_command",
+ "bcode_compressed_session_search_plugin",
  "bcode_config",
  "bcode_daemon_lifecycle",
  "bcode_fake_provider_plugin",

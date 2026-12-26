@@ -19,9 +19,9 @@ use bcode_session_search::{
     CURRENT_SEARCH_RECORD_VERSION, ProviderSearchOutcome, PurgeSessionSearchRequest,
     RebuildSessionSearchRequest, RebuildSessionSearchResponse, RemoveSessionSearchRequest,
     SearchContentKind, SearchCursor, SearchExecutionKind, SearchFeature, SearchField,
-    SearchProviderState, SessionSearchCapabilities, SessionSearchHit, SessionSearchLocator,
-    SessionSearchRequest, SessionSearchResponse, SessionSearchSort, SessionSearchStatus,
-    TextMatchMode, classify_batch_delivery, contract,
+    SearchOmission, SearchOmissionReason, SearchProviderState, SessionSearchCapabilities,
+    SessionSearchHit, SessionSearchLocator, SessionSearchRequest, SessionSearchResponse,
+    SessionSearchSort, SessionSearchStatus, TextMatchMode, classify_batch_delivery, contract,
 };
 use bmux_plugin_sdk::OperationId;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
@@ -744,7 +744,7 @@ impl TantivySearch {
                 error.to_string(),
             ));
         }
-        let offset = decode_search_offset(request)?;
+        let position = decode_search_position(request)?;
         if cancellation.is_cancelled() {
             return Err(author::Error::service(
                 "cancelled",
@@ -754,6 +754,17 @@ impl TantivySearch {
         let engine = self.ready_engine(config)?;
         let query = build_query(&engine, request)?;
         let searcher = engine.reader.searcher();
+        let view = index_view(&searcher);
+        let SearchPosition {
+            offset,
+            view: first_view,
+        } = position.unwrap_or_else(|| SearchPosition {
+            offset: 0,
+            view: view.clone(),
+        });
+        // Results are counted in the order of their relevance. Other documents change that order,
+        // so a result can have moved to a step that is already done.
+        let index_changed = first_view != view;
         let fields = engine.fields;
         let collector = TopDocs::with_limit(request.limit.saturating_add(1))
             .and_offset(offset)
@@ -794,7 +805,7 @@ impl TantivySearch {
         let next_cursor = has_more.then(|| SearchCursor {
             provider_id: PLUGIN_ID.to_owned(),
             query_fingerprint: search_query_fingerprint(request),
-            value: offset.saturating_add(request.limit).to_string(),
+            value: format!("{}:{first_view}", offset.saturating_add(request.limit)),
         });
         Ok(SessionSearchResponse {
             provider_id: PLUGIN_ID.to_owned(),
@@ -802,10 +813,19 @@ impl TantivySearch {
             hits,
             next_cursor,
             query_complete: true,
-            coverage_complete: coverage_complete_for_request(engine.as_ref(), request),
+            coverage_complete: !index_changed
+                && coverage_complete_for_request(engine.as_ref(), request),
             searched_content: requested_content(request, config),
             excluded_content: Vec::new(),
             message: None,
+            progress: None,
+            omissions: index_changed
+                .then_some(SearchOmission {
+                    reason: SearchOmissionReason::IndexChanged,
+                    count: 1,
+                })
+                .into_iter()
+                .collect(),
         })
     }
 
@@ -1769,27 +1789,60 @@ fn directory_size(root: &Path) -> u64 {
     })
 }
 
+/// Identify what a search looks for. How much one step may return, and how long it may take, can
+/// change between the steps.
 fn search_query_fingerprint(request: &SessionSearchRequest) -> String {
     let mut stable = request.clone();
     stable.cursor = None;
+    stable.limit = 0;
+    stable.deadline_ms = None;
     let bytes = serde_json::to_vec(&stable).expect("validated search request serializes");
     hex::encode(Sha256::digest(bytes))
 }
 
-fn decode_search_offset(request: &SessionSearchRequest) -> Result<usize, ProviderError> {
+/// Where a search goes on.
+struct SearchPosition {
+    /// Results that earlier steps returned.
+    offset: usize,
+    /// [`index_view`] of the first step.
+    view: String,
+}
+
+fn decode_search_position(
+    request: &SessionSearchRequest,
+) -> Result<Option<SearchPosition>, ProviderError> {
     let Some(cursor) = &request.cursor else {
-        return Ok(0);
+        return Ok(None);
     };
-    let expected = search_query_fingerprint(request);
-    if cursor.query_fingerprint != expected {
+    if cursor.query_fingerprint != search_query_fingerprint(request) {
         return Err(ProviderError::invalid_request(
             "search cursor does not match this query".to_owned(),
         ));
     }
     cursor
         .value
-        .parse::<usize>()
-        .map_err(|_| ProviderError::invalid_request("search cursor is invalid".to_owned()))
+        .split_once(':')
+        .and_then(|(offset, view)| {
+            Some(SearchPosition {
+                offset: offset.parse().ok()?,
+                view: view.to_owned(),
+            })
+        })
+        .map(Some)
+        .ok_or_else(|| ProviderError::invalid_request("search cursor is invalid".to_owned()))
+}
+
+/// Identify the documents that a searcher sees and their order.
+///
+/// It is the same in every process that has the index open, and differs after every commit that
+/// adds or removes documents and after every merge of segments.
+fn index_view(searcher: &tantivy::Searcher) -> String {
+    let mut digest = Sha256::new();
+    for segment in searcher.segment_readers() {
+        digest.update(segment.segment_id().uuid_string().as_bytes());
+        digest.update(segment.num_docs().to_le_bytes());
+    }
+    hex::encode(&digest.finalize()[..16])
 }
 
 fn bounded_preview(text: &str) -> (&str, bool) {
@@ -2743,6 +2796,61 @@ mod tests {
     }
 
     #[test]
+    fn an_index_that_changes_between_two_steps_makes_the_search_incomplete() {
+        let root = tempfile::tempdir().expect("root");
+        let config = config(root.path());
+        let plugin = TantivySearch::default();
+        let index = |session_id, batch: &str, text: &str| {
+            plugin
+                .apply_batch(
+                    &config,
+                    &apply_batch_request(session_id, batch, 1, text),
+                    &ServiceCancellation::default(),
+                )
+                .expect("index");
+        };
+        for number in 1..=3 {
+            index(
+                SessionId::new(),
+                &format!("batch-{number}"),
+                "needle in text",
+            );
+        }
+        let step = |cursor| {
+            let request = SessionSearchRequest {
+                limit: 1,
+                cursor,
+                ..request("needle")
+            };
+            plugin
+                .search(&config, &request, &ServiceCancellation::default())
+                .expect("step")
+        };
+        let first = step(None);
+        assert!(first.coverage_complete);
+        assert_eq!(first.omissions, []);
+
+        // The best match of all moves every result by one place.
+        index(SessionId::new(), "batch-4", "needle");
+        let mut next_cursor = first.next_cursor;
+        let mut steps = 0;
+        while let Some(cursor) = next_cursor {
+            let response = step(Some(cursor));
+            assert!(!response.coverage_complete);
+            assert_eq!(
+                response.omissions,
+                [SearchOmission {
+                    reason: SearchOmissionReason::IndexChanged,
+                    count: 1,
+                }]
+            );
+            next_cursor = response.next_cursor;
+            steps += 1;
+            assert!(steps < 10, "the search does not come to its end");
+        }
+    }
+
+    #[test]
     fn search_cursor_pages_without_duplicates_and_rejects_query_mismatch() {
         let root = tempfile::tempdir().expect("root");
         let config = config(root.path());
@@ -2778,6 +2886,23 @@ mod tests {
                 .iter()
                 .all(|second_hit| second_hit.locator != first_hit.locator)
         }));
+
+        // How much one step returns may change between the steps.
+        let last = plugin
+            .search(
+                &config,
+                &SessionSearchRequest {
+                    limit: 5,
+                    cursor: second.next_cursor,
+                    deadline_ms: Some(9_999),
+                    ..second_request
+                },
+                &ServiceCancellation::default(),
+            )
+            .expect("last page");
+        assert_eq!(last.hits.len(), 1);
+        assert_eq!(last.next_cursor, None);
+        assert_eq!(last.omissions, []);
 
         let mut mismatched = request("different");
         mismatched.limit = 2;

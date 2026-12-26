@@ -113,6 +113,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 bcode_agent_runtime     = { workspace = true }
+bcode_compressed_session_search_plugin = { workspace = true, features = ["testing"] }
 bcode_daemon_lifecycle  = { workspace = true }
 bcode_fake_provider_plugin = { workspace = true }
 bcode_filesystem_plugin = { workspace = true, features = ["tui"] }
