@@ -86,6 +86,7 @@ bcode machine github-login
 This opens your browser and saves a sign-in that machines share, apart from your own. It can work on
 your repositories and their workflows. A token piped in is saved instead, for example one limited to
 some repositories. Addresses such as `git@github.com:me/web` work there as well.
+`github-login --forget` deletes the saved sign-in; machines that have it keep it.
 
 Without it, machines get this computer's `gh` sign-in, but only when it could do no more than work on
 code. One that can delete repositories or administer an organization stays here, and `create` says
@@ -180,13 +181,14 @@ Layers can take an hour. They need to run only once when new machines start from
 bcode machine prepare base --profile web
 ```
 
-This creates `base`, or starts it again, adds the layers it does not have, and stops it. It is signed
+This creates `base`, or starts it again, adds the layers it does not have, and stops it; one that
+keeps nothing once it is off, such as a GitHub runner, is deleted after packing. It is signed
 in as any machine while the layers run, and signed out afterwards. Sign-ins that a layer or you made
 there by other means stay; do not make any.
 
 A layer that follows a branch does not run again when the branch moves: use `prepare --again` to run
 all of them once more, on top of what is there. New machines bring their checkouts up to date
-themselves, and build only what changed.
+themselves, without running finished layers again, so a later build covers only what changed.
 
 ### Packed
 
@@ -243,6 +245,7 @@ when something changed, and twice shortly before the end.
 * **Saved** are the Git checkouts in the home directory, up to three directories deep, with commits,
   branches and stashes that no remote has and with staged, changed and new files; and the sessions of
   Bcode, Claude Code and Codex. What Git ignores is not, nor is anything outside of checkouts.
+  Checkouts in hidden, `target` or `node_modules` directories are not looked for.
 * **Work in progress moves on by itself.** When an agent is working or a session is open as the end
   comes near, a machine like it takes over under the same name: agents are told to go on, and `open`
   shows the session there. A machine that nobody uses just ends.
@@ -316,8 +319,9 @@ A Claude subscription cannot go through the broker. Save a token for it once ins
 bcode machine claude-token
 ```
 
-This runs `claude setup-token`, which signs in with your browser, and saves the token it prints for
-you in `claude-token` in Bcode's configuration directory. From then on `create` and `setup` put it
+This runs `claude setup-token`, which signs in with your browser and prints a token. Paste it when
+asked, and it is saved for you in `claude-token` in Bcode's configuration directory. A token piped in
+is saved without running `claude`. From then on `create` and `setup` put it
 in Claude Code's settings on each machine, and Claude Code is signed in there, in Bcode and outside
 it. The token lasts a year and any number of machines can use it at once.
 
