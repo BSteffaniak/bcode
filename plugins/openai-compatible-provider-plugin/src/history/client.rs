@@ -17,7 +17,7 @@ pub enum HistoryAccessError {
     InvalidRequest,
     /// Credentials are missing, invalid, or require reconnect.
     AuthenticationRequired,
-    /// Expiring credentials have a refresh token; owning custody must refresh first.
+    /// Expiring or rejected credentials have a refresh token; owning custody must refresh first.
     RefreshRequired,
     /// Authenticated access was denied.
     AccessDenied,
@@ -106,7 +106,9 @@ impl HistoryClient {
     ///
     /// # Errors
     /// Rejects missing profile/scheme/account/token or expired credentials before retrieval,
-    /// then returns the same bounded access errors as [`Self::list`].
+    /// then returns the same bounded access errors as [`Self::list`], except that a rejected
+    /// token with an available refresh token reports [`HistoryAccessError::RefreshRequired`].
+    /// Returns [`HistoryAccessError::Cancelled`] once `cancellation` is signalled.
     pub async fn list_for_auth(
         &self,
         auth: &bcode_model::ProviderAuthContext,
@@ -135,6 +137,7 @@ impl HistoryClient {
     ///
     /// # Errors
     /// Returns normalized authentication, access, rate, transport, schema, or budget failures.
+    /// A `limit` outside 1 to 100, or an `offset` that overflows with it, is an invalid request.
     pub async fn list(
         &self,
         token: &str,
@@ -160,7 +163,9 @@ impl HistoryClient {
     ///
     /// # Errors
     /// Rejects invalid authentication before any request, then returns the bounded
-    /// access and graph validation errors of [`Self::conversation`].
+    /// access and graph validation errors of [`Self::conversation`]. A rejected token with an
+    /// available refresh token reports [`HistoryAccessError::RefreshRequired`], and a signalled
+    /// `cancellation` reports [`HistoryAccessError::Cancelled`].
     pub async fn conversation_for_auth(
         &self,
         auth: &bcode_model::ProviderAuthContext,
@@ -174,7 +179,8 @@ impl HistoryClient {
     /// Retrieve one explicit branch without modifying upstream selection.
     ///
     /// # Errors
-    /// Returns authentication/access/graph errors, including an absent requested node.
+    /// Returns authentication/access/graph errors, including an absent requested node. Also
+    /// fails for an invalid `id` or a signalled `cancellation`.
     pub async fn conversation_branch_for_auth(
         &self,
         auth: &bcode_model::ProviderAuthContext,

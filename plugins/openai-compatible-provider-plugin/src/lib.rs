@@ -116,8 +116,9 @@ const OPENAI_NAMESPACED_DIALECT_SETTING: &str = "openai.dialect";
 
 /// Typed provider-native options for the `OpenAI` Responses API.
 ///
-/// These fields are intentionally separate from provider-neutral model parameters. Unsupported
-/// options fail before network work instead of being silently ignored.
+/// These fields are intentionally separate from provider-neutral model parameters. The Chat
+/// Completions dialect rejects them before network work instead of silently ignoring them.
+/// Responses dialects send the set fields to the endpoint, which decides whether it supports them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenAiResponsesRequestOptions {
     /// Provider service tier.
@@ -126,7 +127,7 @@ pub struct OpenAiResponsesRequestOptions {
     /// Provider truncation policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncation: Option<OpenAiTruncation>,
-    /// Stable end-user identifier used by provider abuse monitoring.
+    /// Stable end-user identifier used by provider abuse monitoring. An empty value is rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safety_identifier: Option<String>,
     /// Provider-specific prompt cache retention policy.

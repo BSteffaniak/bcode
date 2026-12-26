@@ -1,6 +1,7 @@
 //! Provider-owned conversion of web conversation graphs into selected-branch snapshots.
 //!
-//! No network access, credential handling, or canonical persistence occurs here.
+//! The conversion itself performs no network access, credential handling, or canonical
+//! persistence. Remote retrieval with borrowed credentials lives in [`client`].
 
 /// Bounded provider-owned remote history access.
 pub mod client;
@@ -58,7 +59,8 @@ pub struct HistorySnapshot {
     pub conversation_id: String,
     /// Source title.
     pub title: Option<String>,
-    /// Selected leaf identity.
+    /// Identity of the node where the selected ancestry ends; an explicit selection need not be a
+    /// leaf.
     pub selected_node: String,
     /// Messages in parent-to-child order, regardless of timestamp ordering.
     pub messages: Vec<HistoryMessage>,
@@ -124,7 +126,8 @@ impl HistorySnapshot {
     /// Convert historical content into import events without granting execution authority.
     ///
     /// Tools and privileged/unknown roles become labelled assistant text, never tool
-    /// requests or trusted system messages. Source node IDs remain conversation-scoped.
+    /// requests or trusted system messages, as do assistant messages addressed to a
+    /// recipient other than `all`. Source node IDs remain conversation-scoped.
     /// Account scoping, revision publication and fidelity warnings belong to the caller.
     #[must_use]
     pub fn import_events(&self) -> Vec<bcode_session_import::ImportableSessionEvent> {
@@ -256,7 +259,8 @@ struct Node {
 ///
 /// # Errors
 /// Returns a normalized error for excess bytes, malformed schema, identity mismatch,
-/// missing ancestry, inconsistent node IDs, or cycles. No partial snapshot is returned.
+/// missing ancestry, inconsistent node IDs, cycles, or a selected message that is still being
+/// generated. No partial snapshot is returned.
 pub fn decode_history(
     bytes: &[u8],
     expected_id: &str,
@@ -271,7 +275,8 @@ pub fn decode_history(
 /// selection records the actual requested node, without changing upstream state.
 ///
 /// # Errors
-/// Returns the same bounded schema, identity and graph errors as [`decode_history`].
+/// Returns the same bounded size, schema, identity, graph and completion errors as
+/// [`decode_history`].
 /// An absent requested node is an invalid graph, not a fallback to another branch.
 pub fn decode_history_branch(
     bytes: &[u8],
