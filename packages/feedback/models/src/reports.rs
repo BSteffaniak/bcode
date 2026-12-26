@@ -513,7 +513,7 @@ pub struct Occurrence {
     pub matcher: Matcher,
     /// Match score in thousandths; 1000 for exact matches.
     pub score_permille: u16,
-    /// Why it matched, such as `fingerprint:tool_unavailable:page_create`.
+    /// Why it matched, such as `fingerprint=tool_unavailable:page_create`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signals: Vec<String>,
     /// The item it was on before a merge moved it, if one did.
@@ -767,7 +767,7 @@ impl MergeFeedbackRequest {
 pub struct UnmergeFeedbackRequest {
     /// The merged item to restore.
     pub item: FeedbackId,
-    /// Why.
+    /// Why. The store does not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

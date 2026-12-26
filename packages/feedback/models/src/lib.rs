@@ -430,7 +430,7 @@ pub struct FeedbackItem {
     pub id: FeedbackId,
     /// Application the feedback is about.
     pub app: String,
-    /// What the person said, verbatim.
+    /// What the person said, verbatim, or [`AgentReport::item_text`] when a report filed the item.
     pub text: String,
     /// Application-provided context.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -935,7 +935,8 @@ pub enum IncompatibleIntake {
     /// Start a fresh intake session this Bcode can write and deliver there.
     #[default]
     NewSession,
-    /// Block the item with the reason; a Bcode that can write the session delivers it.
+    /// Block the item with the reason; once a person asks again, a Bcode that can write the
+    /// session delivers it.
     Block,
 }
 
@@ -1078,7 +1079,7 @@ pub struct TriageDispatch {
     /// Failed delivery attempts since the request or the last admitted turn. When a turn ends
     /// without triaging the item, it becomes the number of turns in the current triage round.
     pub attempts: u32,
-    /// When triage was requested, in Unix milliseconds.
+    /// When triage was first requested, in Unix milliseconds.
     pub requested_at_ms: u64,
     /// When the delivery state last changed, in Unix milliseconds.
     pub updated_at_ms: u64,

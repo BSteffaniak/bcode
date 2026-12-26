@@ -1,8 +1,8 @@
 //! An item's timeline, the fields a person set themselves, answers to triage questions, and the
 //! requests that change an item after it was recorded.
 //!
-//! Every change after recording is kept as a [`FeedbackEvent`], so nothing a person or an agent
-//! wrote is lost: an edited text keeps its previous wording, and the item shows the latest.
+//! Every change after recording is kept as a [`FeedbackEvent`]: an edited text keeps its previous
+//! wording, and the item shows the latest. Replaced triage keeps only its title.
 //! Fields a person sets ([`TriageOverrides`]) take precedence over triage; an agent triaging the
 //! item again cannot change them.
 
@@ -77,14 +77,14 @@ pub enum FeedbackChange {
     },
     /// A file or directory was attached.
     Attached {
-        /// Its position on the item.
+        /// Its number on the item.
         ordinal: u32,
         /// Its name.
         name: String,
     },
     /// An attachment was removed and its stored copy deleted.
     Detached {
-        /// Its position on the item.
+        /// Its number on the item.
         ordinal: u32,
         /// Its name.
         name: String,
@@ -535,7 +535,7 @@ impl UpdateFeedbackRequest {
 pub struct DetachFeedbackRequest {
     /// The item.
     pub id: FeedbackId,
-    /// The attachment's position on the item.
+    /// The attachment's [`ordinal`](crate::FeedbackAttachment::ordinal), not its list position.
     pub ordinal: u32,
     /// Who removes it; only a person may. The `detach` service operation ignores this and uses
     /// [`Actor::User`].
