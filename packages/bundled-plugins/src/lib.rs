@@ -95,6 +95,9 @@ pub fn interaction_adapters(
 }
 
 /// Select the highest-priority renderer interaction adapter for an opaque exchange.
+///
+/// Any `platform_id` is accepted, as in [`interaction_adapters`], so a returned adapter does not
+/// show that the platform can render the exchange.
 #[must_use]
 pub fn interaction_adapter(
     producer_id: &str,
@@ -114,6 +117,8 @@ pub fn interaction_adapter(
 }
 
 /// Return a renderer-neutral interaction registry for one enabled statically bundled plugin.
+///
+/// "Enabled" means compiled in, as for [`tui_registry`].
 #[must_use]
 #[allow(clippy::missing_const_for_fn)]
 pub fn interaction_registry(
