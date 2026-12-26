@@ -4,7 +4,7 @@
 //! live, and runtime-work events to a [`SessionView`], and delivers each changed snapshot to a
 //! [`SessionViewSink`]. When the daemon asks for a resynchronization or the event stream fails, it
 //! reports `Reconnecting`, reattaches with backoff, and continues from the fresh attachment. It
-//! returns when the sink closes or the first attachment fails.
+//! returns when the sink closes, the first attachment fails, or the session no longer exists.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,8 +70,8 @@ impl std::fmt::Debug for SessionViewFollow {
 pub enum SessionViewFollowUpdate {
     /// Complete authoritative state; it replaces any earlier snapshot of the session.
     Snapshot(Box<SessionViewSnapshot>),
-    /// Following stopped because the first attachment or subscription failed, or the
-    /// subscription connection was lost.
+    /// Following stopped because the first attachment or subscription failed, the session no
+    /// longer exists (`session_not_found`), or the subscription connection was lost.
     Disconnected {
         /// Human-readable failure message.
         message: String,
@@ -106,7 +106,8 @@ impl SessionViewSink for tokio::sync::mpsc::Sender<SessionViewFollowUpdate> {
 /// Follow a session until `sink` closes.
 ///
 /// When the first attachment fails, `sink` receives [`SessionViewFollowUpdate::Disconnected`]
-/// and following stops. Later failures reattach with backoff instead.
+/// and following stops. Later failures reattach with backoff instead, except that a session
+/// which no longer exists ends following in the same way.
 ///
 /// Attaching to a session stored by an older Bcode first migrates it forward.
 pub async fn follow_session_view(
@@ -293,20 +294,29 @@ async fn follow_attached(
             if sink.is_closed() {
                 return Ok(());
             }
-            if let Ok(mut next_connection) = client.connect(&follow.client_name).await
-                && let Ok(next_view) = attach(client, &mut next_connection, follow).await
-            {
-                view = next_view;
-                if !deliver_snapshot(sink, &view).await {
-                    return Ok(());
+            if let Ok(mut next_connection) = client.connect(&follow.client_name).await {
+                match attach(client, &mut next_connection, follow).await {
+                    Ok(next_view) => {
+                        view = next_view;
+                        if !deliver_snapshot(sink, &view).await {
+                            return Ok(());
+                        }
+                        connection = next_connection;
+                        break;
+                    }
+                    Err(error) if is_gone(&error) => return Err(error),
+                    Err(_) => {}
                 }
-                connection = next_connection;
-                break;
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(MAX_RECONNECT_DELAY);
         }
     }
+}
+
+/// Whether the daemon says that the session does not exist, which no retry changes.
+fn is_gone(error: &ClientError) -> bool {
+    matches!(error, ClientError::Server { code, .. } if code == "session_not_found")
 }
 
 /// Daemon codes for a session whose stored history an older Bcode wrote: opening it (preparing it)
