@@ -1128,6 +1128,8 @@ struct ModelRequestAttempt {
     pricing_target: Option<Box<bcode_session_models::SessionPricingTarget>>,
     catalog_api_surface: Option<bcode_model::ModelApiSurface>,
     reuse_key: Option<String>,
+    /// Where the provider's opaque state is kept, if the request may reuse any.
+    provider_state_key: Option<String>,
     /// Canonical messages in the request, without request-only context.
     request_message_count: usize,
     /// Exact canonical event boundary captured while this request was projected.
@@ -21279,6 +21281,12 @@ async fn run_model_turn_round(
             .and_then(|json| serde_json::from_str(json).ok()),
         catalog_api_surface: catalog_identity.and_then(|identity| identity.api_surface),
         reuse_key: request.conversation_reuse.key.clone(),
+        provider_state_key: request.conversation_reuse.key.as_ref().and_then(|_| {
+            request
+                .metadata
+                .get(PROVIDER_STATE_KEY_METADATA_KEY)
+                .cloned()
+        }),
         request_message_count: request
             .metadata
             .get(CANONICAL_MESSAGE_COUNT_METADATA_KEY)
@@ -24139,10 +24147,10 @@ async fn update_provider_metadata_state(
     if key != "provider_state" {
         return;
     }
-    let Some(reuse_key) = state
+    let Some(state_key) = state
         .active_model_turn_snapshot(session_id)
         .await
-        .and_then(|turn| turn.reuse_key)
+        .and_then(|turn| turn.provider_state_key)
     else {
         return;
     };
@@ -24150,7 +24158,7 @@ async fn update_provider_metadata_state(
         return;
     };
     let mut provider_state = state.provider_state.lock().await;
-    let record = provider_state.records.entry(reuse_key).or_default();
+    let record = provider_state.records.entry(state_key).or_default();
     record.session_id = Some(session_id);
     record.provider_state = Some(provider_state_value);
     provider_state.save();
@@ -27636,6 +27644,9 @@ fn model_round_from_turn_id(turn_id: &str) -> Option<u32> {
         .and_then(|round| round.parse().ok())
 }
 
+/// Request metadata that names the record of the provider's opaque state.
+const PROVIDER_STATE_KEY_METADATA_KEY: &str = "provider_state_key";
+
 #[derive(Debug, Clone)]
 struct ConversationProjection {
     key: ProviderStateKey,
@@ -27677,8 +27688,26 @@ impl ConversationProjection {
         }
     }
 
+    /// Key of the stored response a request may continue. Such a response is bound to the prompt,
+    /// tools and parameters it was made with.
     fn reuse_key(&self) -> String {
         stable_json_hash(&self.key)
+    }
+
+    /// Key of the provider's opaque state.
+    ///
+    /// The state belongs to the conversation with one model of one account. It stays when prompt,
+    /// tools or parameters change, since the messages it belongs to stay as well.
+    fn provider_state_key(&self) -> String {
+        stable_json_hash(&(
+            "provider_state",
+            self.key.session_id,
+            &self.key.provider_plugin_id,
+            &self.key.model_id,
+            &self.key.auth_profile,
+            self.key.context_format_version,
+            &self.key.compatibility_key,
+        ))
     }
 
     fn metadata(&self) -> BTreeMap<String, String> {
@@ -27717,6 +27746,10 @@ impl ConversationProjection {
                 self.conversation_hash.clone(),
             ),
             ("conversation_reuse_key".to_string(), self.reuse_key()),
+            (
+                PROVIDER_STATE_KEY_METADATA_KEY.to_string(),
+                self.provider_state_key(),
+            ),
         ])
     }
 }
@@ -27746,10 +27779,15 @@ async fn plan_conversation_reuse(
     }
 
     let reuse_key = projection.reuse_key();
-    let (record, previous) = {
-        let mut provider_state = state.provider_state.lock().await;
-        let previous = provider_state.continuation_for_projection(&reuse_key, canonical_messages);
-        (provider_state.records.get(&reuse_key).cloned(), previous)
+    let (opaque_state, previous) = {
+        let mut store = state.provider_state.lock().await;
+        let previous = store.continuation_for_projection(&reuse_key, canonical_messages);
+        let opaque_state = |key: &str| store.records.get(key)?.provider_state.clone();
+        // Earlier versions kept the state in the record of the response to continue.
+        let opaque_state =
+            opaque_state(&projection.provider_state_key()).or_else(|| opaque_state(&reuse_key));
+        drop(store);
+        (opaque_state, previous)
     };
 
     bcode_model::ConversationReuseHints {
@@ -27765,7 +27803,7 @@ async fn plan_conversation_reuse(
             };
             u64::try_from(start).ok()
         }),
-        provider_state: record.and_then(|record| record.provider_state),
+        provider_state: opaque_state,
     }
 }
 
@@ -46734,6 +46772,7 @@ library = "test"
             pricing_target: None,
             catalog_api_surface: None,
             reuse_key: Some("reuse-key".to_owned()),
+            provider_state_key: Some("state-key".to_owned()),
             request_message_count: 4,
             context_through_sequence: 7,
             portable_context: "portable".to_owned(),
@@ -46788,6 +46827,7 @@ library = "test"
             })).unwrap()),
             catalog_provider_id: Some("provider-one".into()), catalog_entry_id: Some("model-one".into()),
             catalog_family: None, pricing_target: None, catalog_api_surface: None, reuse_key: None,
+            provider_state_key: None,
             request_message_count: 1, context_through_sequence: 0, portable_context: String::new(),
             local_estimate: bcode_session_models::LocalContextEstimate { tokens: 100, algorithm_version: 1 }, original_usage: None, managed_compaction_persisted: false,
         }
@@ -47014,6 +47054,43 @@ library = "test"
         });
 
         assert_ne!(first.reuse_key(), second.reuse_key());
+        assert_ne!(first.provider_state_key(), second.provider_state_key());
+    }
+
+    #[test]
+    fn opaque_state_key_ignores_prompt_tools_and_parameters() {
+        let session_id = SessionId::new();
+        let projection = |system_prompt, tools: &[bcode_model::ToolDefinition], effort| {
+            ConversationProjection::new(&ConversationProjectionInput {
+                session_id,
+                provider_plugin_id: "provider",
+                model_id: "model",
+                auth_profile: None,
+                context_format_version: None,
+                compatibility_key: None,
+                system_prompt,
+                tools,
+                parameters: &ModelParameters {
+                    reasoning_effort: effort,
+                    ..ModelParameters::default()
+                },
+                messages: &[],
+            })
+        };
+        let tool = bcode_model::ToolDefinition {
+            name: "lookup".to_owned(),
+            description: "Look something up".to_owned(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let first = projection("system", &[], None);
+        for changed in [
+            projection("other", &[], None),
+            projection("system", &[tool], None),
+            projection("system", &[], Some(ReasoningEffort::High)),
+        ] {
+            assert_ne!(first.reuse_key(), changed.reuse_key());
+            assert_eq!(first.provider_state_key(), changed.provider_state_key());
+        }
     }
 
     #[test]

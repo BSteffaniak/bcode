@@ -519,6 +519,7 @@ fn prepare_attempt(
             .as_ref()
             .and_then(|identity| identity.api_surface),
         reuse_key: None,
+        provider_state_key: None,
         request_message_count: request.messages.len(),
         context_through_sequence: 0,
         portable_context: String::new(),
