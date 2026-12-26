@@ -4,9 +4,9 @@
 
 //! Code review data layer for Bcode.
 //!
-//! The typed operations behind the `bcode.code_review/v1` plugin service, callable directly from
-//! Rust. The code review plugin adapts them to JSON service operations; a review UI in the same
-//! process calls them without encoding.
+//! The typed operations behind the `code-review/v1` plugin service, callable directly from Rust.
+//! The code review plugin adapts them to checked service frames; a review UI in the same process
+//! calls them without encoding.
 //!
 //! * [`document`] is the renderer-neutral review document: the keyed item sequence a review
 //!   front end virtualizes, with lazy per-file content, context expansion, annotations, viewed

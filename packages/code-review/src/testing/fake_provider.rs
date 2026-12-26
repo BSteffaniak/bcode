@@ -616,7 +616,7 @@ impl FakeProvider {
         .expect("encodes"))
     }
 
-    /// Operations answered so far (`operation` or `operation #number`).
+    /// Operations asked for so far, some with a detail (such as `operation #number`).
     ///
     /// # Panics
     ///

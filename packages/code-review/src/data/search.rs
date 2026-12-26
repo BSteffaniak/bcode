@@ -48,7 +48,7 @@ pub fn fuzzy_score(candidate: &str, query: &str) -> Option<u64> {
     Some(1_000_u64.saturating_add(spread))
 }
 
-/// Filter and rank `items` by `fuzzy_score` of `key`, keeping ties in input order.
+/// Filter and rank `items` by `fuzzy_score` of `key`, then its length, keeping ties in input order.
 fn ranked<T>(items: Vec<T>, query: &str, key: impl Fn(&T) -> &str) -> Vec<T> {
     let mut scored: Vec<(u64, usize, T)> = items
         .into_iter()

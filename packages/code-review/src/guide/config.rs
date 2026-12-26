@@ -115,7 +115,7 @@ pub struct TemplateSection {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateConfig {
-    /// The template it extends (a built-in or another configured one).
+    /// The template it extends (a built-in or another configured one); `default` when absent.
     #[serde(default)]
     pub extends: Option<String>,
     /// Section keys it requires; the extended template's when absent.

@@ -15,8 +15,7 @@
 //!   revision, for incremental virtual-list measurement.
 //!
 //! **Portability.** The document uses no terminal types. It lives in the data layer, which
-//! depends on no renderer, so any front end (terminal or otherwise) can drive it; it reads only
-//! `bcode_code_review_models`, the viewed-mark matcher, `regex`, and the standard library.
+//! depends on no renderer, so any front end (terminal or otherwise) can drive it.
 
 mod anchors;
 mod build;

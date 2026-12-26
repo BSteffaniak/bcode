@@ -158,8 +158,8 @@ pub fn refind(citation: &Citation, lines: &[String]) -> Option<ReviewLineInterva
 pub struct GuideFreshness {
     /// Each citation's freshness, by id.
     pub citations: BTreeMap<String, Freshness>,
-    /// Sections with a stale or gone citation of their own (or their findings'), in outline
-    /// order.
+    /// Sections with a stale or gone citation of their own (or their findings'), each followed by
+    /// its stale parts (`s1#overview`), in outline order (see [`stale_sections`]).
     pub stale_sections: Vec<String>,
 }
 

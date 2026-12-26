@@ -1,9 +1,9 @@
 //! Guide templates: the sections a guide must have and the sections it may add.
 //!
-//! Every guide has core sections (purpose, scope, reading order); adaptive sections from the
-//! catalog are included only with cited evidence. Built-in templates are `default` (explainer
-//! first: what the change does, before → after, how it works, a layer map for stacks and key
-//! concepts, then the walkthrough), `explain` (file-set and repository reviews with no diff),
+//! `default` and `explain` require core sections (purpose, scope, reading order); adaptive sections
+//! from the catalog are included only with cited evidence. Built-in templates are `default`
+//! (explainer first: what the change does, before → after, how it works, a layer map for stacks and
+//! key concepts, then the walkthrough), `explain` (file-set and repository reviews with no diff),
 //! `freeform` (only purpose is required) and `page` (the whole guide as one HTML page whose
 //! `<bc-section>` parts are its outline); configured templates extend them (see
 //! [`super::config`]). Sections of every template may use HTML bodies.
@@ -331,7 +331,8 @@ fn built_in(name: &str) -> Option<ResolvedTemplate> {
 /// The template `name`, resolved through its extends chain.
 ///
 /// Without a name it is the configured default (`explain` instead of `default` for a review
-/// without a diff). The configuration's `required_sections` apply to the default template.
+/// without a diff). The configuration's `required_sections` apply to the built-in `default`
+/// template itself, not to templates that extend it.
 ///
 /// # Errors
 ///

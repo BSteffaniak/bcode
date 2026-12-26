@@ -2292,6 +2292,9 @@ impl ReviewDocument {
 
     /// Anchor for a range of lines between two line or row keys of the same file (in either
     /// order). Both line numbers of every line in between are included.
+    ///
+    /// While the file shows only what changed since a comparison's baseline, only new-side line
+    /// numbers are, and a range ending on a removed line has no anchor.
     #[must_use]
     pub fn range_anchor(&self, from: &ItemKey, to: &ItemKey) -> Option<DocAnchor> {
         let file = from.file()?.clone();
