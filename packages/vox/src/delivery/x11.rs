@@ -76,7 +76,7 @@ impl X11Sink {
         for (typed, chord) in text.into_iter().enumerate() {
             cancel.check()?;
             session
-                .check_idle()
+                .check_idle(keyboard.num_lock)
                 .map_err(|error| after_typing(error, typed))?;
             key_chord(&mut session, chord, cancel)?;
         }
@@ -133,7 +133,7 @@ const fn keysym(character: char) -> u32 {
     }
 }
 
-/// Ask the server which keys produce which symbols.
+/// Ask the server which keys produce which symbols, and which modifier is Num Lock.
 fn read_keyboard(connection: &RustConnection<BoundedStream>) -> Result<Keyboard> {
     let none = MapPart::from(0_u16);
     let keymap = connection
@@ -177,8 +177,10 @@ fn read_keyboard(connection: &RustConnection<BoundedStream>) -> Result<Keyboard>
 #[derive(Debug)]
 struct Keyboard {
     /// The keys to press together for each symbol that the first group has without a modifier
-    /// or with Shift.
+    /// or with Shift, whether Num Lock is on or off.
     chords: BTreeMap<Keysym, Vec<u32>>,
+    /// The modifier that is Num Lock and nothing else, or 0.
+    num_lock: u16,
 }
 
 impl Keyboard {
@@ -192,6 +194,7 @@ impl Keyboard {
     ) -> Result<Self> {
         const SHIFT_KEYS: [Keysym; 2] = [0xffe1, 0xffe2];
         let shifts = &modifiers[..modifiers.len() / 8];
+        let num_lock = num_lock(first, keys, modifiers);
         let mut chords = BTreeMap::new();
         let mut shifted = Vec::new();
         let mut shift = None;
@@ -208,6 +211,9 @@ impl Keyboard {
                 .get(usize::from(key.kt_index[0]))
                 .ok_or_else(failure)?;
             let symbols = key.syms.get(..usize::from(key.width)).ok_or_else(failure)?;
+            if u16::from(kind.mods_mask) & num_lock != 0 {
+                continue;
+            }
             // Modifiers select a level of the key's type, and the first one unless it says
             // otherwise.
             let level = kind
@@ -234,8 +240,42 @@ impl Keyboard {
                     .or_insert_with(|| vec![u32::from(shift), u32::from(code)]);
             }
         }
-        Ok(Self { chords })
+        Ok(Self { chords, num_lock })
     }
+}
+
+/// The modifier bit of Num Lock, or 0 if there is none that can be ignored: it must belong to
+/// `Num_Lock` keys alone, and not be Shift, Lock or Control.
+fn num_lock(first: Keycode, keys: &[KeySymMap], modifiers: &[Keycode]) -> u16 {
+    const NUM_LOCK: Keysym = 0xff7f;
+    let width = modifiers.len() / 8;
+    if width == 0 {
+        return 0;
+    }
+    let is_num_lock = |code: &Keycode| {
+        code.checked_sub(first)
+            .and_then(|offset| keys.get(usize::from(offset)))
+            .is_some_and(|key| key.syms.first() == Some(&NUM_LOCK))
+    };
+    let mut found = 0;
+    for (row, codes) in modifiers.chunks_exact(width).enumerate() {
+        let mut codes = codes.iter().filter(|code| **code != 0);
+        if !codes.clone().any(is_num_lock) {
+            continue;
+        }
+        // In two rows, it switches a second modifier as well.
+        if row < 3 || found != 0 || !codes.all(is_num_lock) {
+            return 0;
+        }
+        found = 1 << row;
+    }
+    found
+}
+
+/// Whether modifiers or another group change what a key produces. Num Lock alone does not:
+/// [`Keyboard`] leaves out the keys that it affects.
+const fn alters_keys(effective: u16, latched: u16, locked: u16, group: u8, num_lock: u16) -> bool {
+    (effective | locked) & !num_lock != 0 || latched != 0 || group != 0
 }
 
 struct Session {
@@ -275,7 +315,7 @@ impl KeyEvents for Session {
 }
 impl Session {
     /// Refuse to type while the user or a lock would change what the keys produce.
-    fn check_idle(&self) -> Result<()> {
+    fn check_idle(&self, num_lock: u16) -> Result<()> {
         // Fail rather than turn literal text into a user's held-key chord.
         // A physical key may still change between this query and injection;
         // X11 cannot provide an atomic text-only injection guarantee.
@@ -294,14 +334,15 @@ impl Session {
             .map_err(|_| failure())?
             .reply()
             .map_err(|_| failure())?;
-        if u16::from(state.mods) != 0
-            || u16::from(state.latched_mods) != 0
-            || u16::from(state.locked_mods) != 0
-            || u8::from(state.group) != 0
-        {
+        if alters_keys(
+            state.mods.into(),
+            state.latched_mods.into(),
+            state.locked_mods.into(),
+            state.group.into(),
+            num_lock,
+        ) {
             return Err(Error::Unsupported(
-                "Caps Lock, Num Lock, another modifier or an alternate keyboard layout is active"
-                    .into(),
+                "Caps Lock, another modifier or an alternate keyboard layout is active".into(),
             ));
         }
         Ok(())
@@ -460,7 +501,11 @@ mod tests {
     }
 
     const SHIFT_L: Keysym = 0xffe1;
+    const NUM_LOCK: Keysym = 0xff7f;
     const SHIFT: usize = 0;
+    const CONTROL: usize = 2;
+    const MOD2: usize = 4;
+    const MOD3: usize = 5;
 
     /// A modifier map with two places for each modifier.
     fn modifiers(rows: &[(usize, &[Keycode])]) -> Vec<Keycode> {
@@ -526,6 +571,54 @@ mod tests {
         assert!(Keyboard::new(8, &types, &[key(0, 1, 2, &[1])], &[]).is_err());
         let keys = [key(0, 1, 1, &[1]), key(0, 1, 1, &[2])];
         assert!(Keyboard::new(255, &types, &keys, &[]).is_err());
+    }
+
+    /// Num Lock on key 9, `a` on key 10 and a keypad key with 7 on key 11.
+    fn with_num_lock(row: usize, codes: &[Keycode]) -> Keyboard {
+        let bit = ModMask::from(1_u16 << row);
+        let types = [kind(ModMask::SHIFT, true), kind(bit, true)];
+        let keys = [
+            key(0, 1, 1, &[SHIFT_L]),
+            key(0, 1, 1, &[NUM_LOCK]),
+            key(0, 1, 2, &[0x61, 0x41]),
+            key(1, 1, 2, &[0x37, 0xffb7]),
+        ];
+        Keyboard::new(8, &types, &keys, &modifiers(&[(SHIFT, &[8]), (row, codes)]))
+            .expect("valid keymap")
+    }
+
+    #[test]
+    fn num_lock_is_found_by_its_key_and_leaves_out_the_keypad() {
+        for row in [MOD2, MOD3] {
+            let keyboard = with_num_lock(row, &[9]);
+            assert_eq!(keyboard.num_lock, 1 << row);
+            assert_eq!(keyboard.chords[&keysym('a')], [10]);
+            assert_eq!(keyboard.chords[&keysym('A')], [8, 10]);
+            assert!(!keyboard.chords.contains_key(&keysym('7')));
+        }
+    }
+
+    #[test]
+    fn a_shared_modifier_is_never_num_lock() {
+        assert_eq!(with_num_lock(MOD3, &[9, 10]).num_lock, 0, "another key");
+        assert_eq!(with_num_lock(MOD3, &[9, 200]).num_lock, 0, "an unknown key");
+        assert_eq!(with_num_lock(CONTROL, &[9]).num_lock, 0, "Control");
+        assert_eq!(with_num_lock(MOD3, &[]).num_lock, 0, "no modifier");
+        let keys = [key(0, 1, 1, &[NUM_LOCK])];
+        let both = modifiers(&[(MOD2, &[8]), (MOD3, &[8])]);
+        assert_eq!(num_lock(8, &keys, &both), 0, "two modifiers");
+    }
+
+    #[test]
+    fn only_a_locked_num_lock_is_ignored() {
+        let num = 1 << MOD3;
+        let caps = u16::from(ModMask::LOCK);
+        assert!(!alters_keys(0, 0, 0, 0, num));
+        assert!(!alters_keys(num, 0, num, 0, num));
+        assert!(alters_keys(num, 0, num, 0, 0), "not known as Num Lock");
+        assert!(alters_keys(num | caps, 0, num | caps, 0, num), "Caps Lock");
+        assert!(alters_keys(num, num, 0, 0, num), "latched");
+        assert!(alters_keys(num, 0, num, 1, num), "another group");
     }
 
     #[test]
