@@ -11525,6 +11525,65 @@ command_policy = { version = 1, layers = [{ command = { z = "deny" } }, { comman
     }
 
     #[test]
+    fn stale_interactive_auth_pool_preference_falls_back_and_is_reported() {
+        let config: BcodeConfig = toml::from_str(
+            r#"
+[auth.pools.provider]
+profiles = ["one", "two"]
+preferred_profile = "two"
+"#,
+        )
+        .expect("config should parse");
+        let runtime = RuntimeAuthSubscriptions {
+            pools: BTreeMap::from([(
+                "provider".to_owned(),
+                RuntimeAuthSubscriptionPool {
+                    preferred_profile: Some("removed".to_owned()),
+                    ..RuntimeAuthSubscriptionPool::default()
+                },
+            )]),
+            ..RuntimeAuthSubscriptions::default()
+        };
+
+        let order = super::effective_auth_pool_order(&config, &runtime, "provider", None);
+
+        assert_eq!(order.profiles, vec!["two", "one"]);
+        assert_eq!(order.preferred_profile.as_deref(), Some("two"));
+        assert_eq!(order.preference_source.as_deref(), Some("declarative"));
+        assert!(
+            order
+                .degraded_reason
+                .is_some_and(|reason| reason.contains("removed"))
+        );
+    }
+
+    #[test]
+    fn model_ignore_rules_match_exact_ids_and_substring_patterns() {
+        let rules = super::EffectiveModelIgnoreRules {
+            config: super::ModelIgnoreConfig {
+                patterns: vec!["preview".to_owned()],
+                ..super::ModelIgnoreConfig::default()
+            },
+            state: super::ModelIgnoreConfig {
+                models: BTreeSet::from(["base".to_owned(), "base-preview".to_owned()]),
+                ..super::ModelIgnoreConfig::default()
+            },
+        };
+        for (model_id, expected) in [
+            ("base", Some(super::ModelIgnoreSource::State)),
+            ("other-preview-2", Some(super::ModelIgnoreSource::Config)),
+            ("base-preview", Some(super::ModelIgnoreSource::Both)),
+            ("base-2", None),
+        ] {
+            assert_eq!(
+                rules.is_ignored(model_id).map(|matched| matched.source),
+                expected,
+                "{model_id}"
+            );
+        }
+    }
+
+    #[test]
     fn remove_runtime_auth_profile_forgets_owned_metadata_only() {
         let member = |name: &str, owner: Option<&str>| super::RuntimeAuthSubscriptionProfile {
             auth_profile: name.to_owned(),
@@ -15049,6 +15108,21 @@ proactive_threshold_tokens = 0
     }
 
     #[test]
+    fn compaction_threshold_percent_must_be_between_1_and_100() {
+        for table in ["model.compaction", "model.compaction.models.test"] {
+            for (percent, valid) in [(0, false), (1, true), (100, true), (101, false)] {
+                let raw = format!("[{table}]\nproactive_threshold_percent = {percent}");
+                let value: toml::Value = toml::from_str(&raw).expect("TOML should parse");
+                assert_eq!(
+                    super::validate_config_value(value, "test config").is_ok(),
+                    valid,
+                    "{table}: {percent}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn auto_compaction_mode_is_overflow_only_for_host_policy() {
         assert!(!CompactionMode::Auto.is_proactive_enabled());
         assert!(CompactionMode::Auto.is_overflow_recovery_enabled());
@@ -15475,6 +15549,53 @@ command = { "cargo *" = "allow" }
     }
 
     #[test]
+    fn upsert_permission_rule_keeps_earlier_rules_and_rejects_unknown_categories() {
+        let _guard = ENV_LOCK.lock().expect("env lock should not be poisoned");
+        let root = unique_temp_dir();
+        std::fs::create_dir_all(&root).expect("temp root should be created");
+        let state_path = root.join("permissions.toml");
+        let previous_state = std::env::var_os("BCODE_PERMISSIONS_STATE");
+        unsafe {
+            std::env::set_var("BCODE_PERMISSIONS_STATE", &state_path);
+        }
+
+        let quoted = r#"grep "a\.b" *"#;
+        for (agent, category, pattern, action) in [
+            ("build", "command", quoted, "allow"),
+            ("build", "command", "cargo *", "allow"),
+            ("build", "web", "https://example.com/*", "ask"),
+            ("plan", "read", "/secret/**", "deny"),
+            ("build", "command", "cargo *", "deny"),
+        ] {
+            upsert_agent_permission_rule(agent, category, pattern.to_owned(), action)
+                .expect("state write should succeed");
+        }
+        let before = std::fs::read(&state_path).expect("state file should be written");
+        let rejected = upsert_agent_permission_rule("build", "bash", "*".to_owned(), "allow");
+        let after = std::fs::read(&state_path).expect("state file should remain");
+        let loaded = load_permissions_state_from(&state_path).expect("state file should load");
+        restore_env("BCODE_PERMISSIONS_STATE", previous_state);
+
+        assert!(matches!(
+            rejected,
+            Err(ConfigError::UnknownPermissionCategory(_))
+        ));
+        assert_eq!(before, after);
+        assert_eq!(
+            loaded["build"].permission.command,
+            BTreeMap::from([
+                (quoted.to_owned(), Action::Allow),
+                ("cargo *".to_owned(), Action::Deny),
+            ])
+        );
+        assert_eq!(
+            loaded["build"].permission.web["https://example.com/*"],
+            Action::Ask
+        );
+        assert_eq!(loaded["plan"].permission.read["/secret/**"], Action::Deny);
+    }
+
+    #[test]
     fn raw_agent_config_merge_recurses_key_by_key() {
         let mut base: toml::Value = toml::from_str(
             r##"
@@ -15778,6 +15899,107 @@ model_id = "second"
             );
             let selection = config.resolved_model_selection_with_environment(&environment);
             assert_eq!(selection.auth_profile.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn environment_provider_change_drops_the_configured_account_and_settings() {
+        let config: BcodeConfig = toml::from_str(
+            r#"
+[model]
+provider_plugin_id = "bcode.openai-compatible"
+model_id = "configured-model"
+auth_profile = "configured-account"
+auth_pool = "configured-pool"
+external_auth_binding = "configured-binding"
+
+[model.settings]
+base_url = "https://configured.example/v1"
+"#,
+        )
+        .expect("config should parse");
+        for (provider, retained) in [("openai", true), ("bedrock", false)] {
+            let environment = ConfigEnvironmentSnapshot::new(
+                BTreeMap::from([("BCODE_MODEL_PROVIDER".to_owned(), provider.into())]),
+                PathBuf::from("."),
+            );
+            let selection = config.resolved_model_selection_with_environment(&environment);
+            assert_eq!(selection.auth_profile.is_some(), retained, "{provider}");
+            assert_eq!(selection.auth_pool.is_some(), retained, "{provider}");
+            assert_eq!(
+                selection.external_auth_binding.is_some(),
+                retained,
+                "{provider}"
+            );
+            assert_eq!(
+                selection.settings.contains_key("base_url"),
+                retained,
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_profile_with_its_own_account_drops_the_default_external_connection() {
+        let config: BcodeConfig = toml::from_str(
+            r#"
+[model]
+external_auth_binding = "default-binding"
+
+[model.profiles.inherits]
+provider_plugin_id = "example.provider"
+
+[model.profiles.account]
+provider_plugin_id = "example.provider"
+auth_profile = "work"
+
+[model.profiles.pool]
+provider_plugin_id = "example.provider"
+auth_pool = "work-pool"
+"#,
+        )
+        .expect("config should parse");
+        for (profile, expected) in [
+            ("inherits", Some("default-binding")),
+            ("account", None),
+            ("pool", None),
+        ] {
+            let selection = config
+                .resolved_model_profile(profile)
+                .expect("declared profile");
+            assert_eq!(
+                selection.external_auth_binding.as_deref(),
+                expected,
+                "{profile}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_metadata_restricted_to_a_provider_ignores_other_providers() {
+        let mut config: BcodeConfig = toml::from_str(
+            r#"
+[model]
+model_id = "shared-model"
+
+[model.metadata.shared-model]
+provider_plugin_id = "example.provider"
+context_window = 1000
+"#,
+        )
+        .expect("config should parse");
+        let environment = ConfigEnvironmentSnapshot::new(BTreeMap::new(), PathBuf::from("."));
+        for (provider, expected) in [("example.provider", Some("1000")), ("other", None)] {
+            config.model.provider_plugin_id = Some(provider.to_owned());
+            let selection = config.resolved_model_selection_with_environment(&environment);
+            assert_eq!(
+                selection
+                    .settings
+                    .get("model_metadata.shared-model.context_window")
+                    .map(String::as_str),
+                expected,
+                "{provider}"
+            );
         }
     }
 
@@ -16211,5 +16433,24 @@ mod presentation_rule_state_tests {
             load_tui_presentation_rules_from(&path).expect("rules"),
             [rule("grep", "summary"), rule("read", "expanded")]
         );
+    }
+
+    #[test]
+    fn rules_over_the_limit_drop_the_oldest() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("tui.toml");
+        let rule = |index: usize| -> bcode_presentation_policy_models::PresentationRule {
+            toml::from_str(&format!(
+                "match = {{ kind = \"tool\", tool = \"tool{index}\" }}\nset = {{ disclosure = \"collapsed\" }}"
+            ))
+            .expect("rule")
+        };
+        add_tui_presentation_rules_at(&path, (0..MAX_TUI_PRESENTATION_RULES).map(rule))
+            .expect("fill");
+        add_tui_presentation_rule_at(&path, rule(MAX_TUI_PRESENTATION_RULES)).expect("overflow");
+        let stored = load_tui_presentation_rules_from(&path).expect("rules");
+        assert_eq!(stored.len(), MAX_TUI_PRESENTATION_RULES);
+        assert_eq!(stored.first(), Some(&rule(1)));
+        assert_eq!(stored.last(), Some(&rule(MAX_TUI_PRESENTATION_RULES)));
     }
 }
