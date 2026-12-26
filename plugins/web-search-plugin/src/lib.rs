@@ -1321,8 +1321,7 @@ async fn search_brave(
     let decoded = serde_json::from_str::<BraveSearchResponse>(&body)?;
     let results = decoded
         .web
-        .map(|web| web.results)
-        .unwrap_or_default()
+        .map_or_else(Vec::new, |web| web.results)
         .into_iter()
         .filter(|result| !result.url.is_empty())
         .take(max_results)
@@ -1453,8 +1452,7 @@ async fn search_perplexity(
     let content = decoded
         .choices
         .first()
-        .map(|choice| choice.message.content.clone())
-        .unwrap_or_default();
+        .map_or_else(String::new, |choice| choice.message.content.clone());
     let mut results: Vec<SearchResult> = decoded
         .citations
         .into_iter()
@@ -2026,8 +2024,7 @@ async fn extract_with_perplexity(
     Ok(decoded
         .choices
         .first()
-        .map(|choice| choice.message.content.clone())
-        .unwrap_or_default())
+        .map_or_else(String::new, |choice| choice.message.content.clone()))
 }
 
 async fn extract_with_gemini(
