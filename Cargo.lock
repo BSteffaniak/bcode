@@ -4741,6 +4741,7 @@ dependencies = [
  "bcode_plugin_sdk",
  "bcode_provider_auth_models",
  "bcode_tool",
+ "bcode_tool_runtime",
  "bcode_tui_components",
  "bmux_plugin_sdk",
  "bmux_tui",
@@ -4748,6 +4749,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]

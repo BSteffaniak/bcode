@@ -204,6 +204,14 @@ fn fetch_result_rows(payload: &Value, width: u16, style: ToolCardStyle) -> Vec<L
         bool_text(payload, "truncated"),
         style,
     );
+    for note in payload
+        .get("notes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        push_kv(&mut rows, "note", note.as_str(), style);
+    }
     rows.push(Line::raw(""));
     if let Some(text) = text(payload, "markdown").or_else(|| text(payload, "text")) {
         rows.extend(preview_rows(text, width, style));

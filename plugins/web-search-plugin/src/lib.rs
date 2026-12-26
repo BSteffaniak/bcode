@@ -5,6 +5,8 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
+mod reader_policy;
+mod redaction;
 #[cfg(feature = "frontend")]
 mod web_search_tui;
 
@@ -25,8 +27,11 @@ use bcode_tool::{
     ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult,
     ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolList,
 };
+use bcode_tool_runtime::{ProcessExecutionRequest, ProcessTermination, ToolExecutionRuntime};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use redaction::Redactor;
 use reqwest::Client;
+use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -35,6 +40,8 @@ use std::time::Duration;
 use thiserror::Error;
 
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+/// Rendering starts a browser, which takes much longer than a request.
+const DEFAULT_RENDER_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_MAX_RESULTS: usize = 8;
 const DEFAULT_FETCH_MAX_BYTES: usize = 256 * 1024;
 const MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
@@ -56,24 +63,27 @@ const WEB_INSPECT_RESULT_SCHEMA: &str = "bcode.web-search.inspect_result";
 struct ProgressReporter {
     events: ServiceEventEmitter,
     tool_call_id: String,
+    redactor: Redactor,
     sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ProgressReporter {
-    fn new(events: ServiceEventEmitter, tool_call_id: String) -> Self {
+    fn new(events: ServiceEventEmitter, tool_call_id: String, redactor: Redactor) -> Self {
         Self {
             events,
             tool_call_id,
+            redactor,
             sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
-    fn emit(&self, message: impl Into<String>) {
+    fn emit(&self, message: impl AsRef<str>) {
+        let message = self.redactor.text(message.as_ref());
         let sequence = self
             .sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .saturating_add(1);
-        let event = progress_lifecycle_event(&self.tool_call_id, sequence, message.into());
+        let event = progress_lifecycle_event(&self.tool_call_id, sequence, message);
         if let Ok(payload) =
             bcode_tool::encode_tool_event(&bcode_tool::TypedToolEvent::Lifecycle(event))
         {
@@ -99,15 +109,54 @@ fn progress_lifecycle_event(
 /// Plugin that serves the web tools and contributes authentication for the API-key search
 /// providers. `web.search` is listed only when a search provider can be selected.
 ///
-/// Unless `web_search.fetch.fallbacks` is non-empty and omits `jina_reader`, a non-rendered
-/// `web.fetch` also sends the URL to the third-party Jina reader (`r.jina.ai`) when the direct
-/// request fails, returns status 401, 403 or 429, or yields under 200 bytes of text.
+/// A non-rendered `web.fetch` also sends the URL to the third-party Jina reader (`r.jina.ai`) when
+/// the direct request fails, returns status 401, 403 or 429, or yields under 200 bytes of text.
+/// It does not do so for a local or private host, for a URL in which it recognises a secret, or when
+/// the page redirected through such an address, nor when `web_search.fetch.reader_service` is
+/// `false` or a non-empty `web_search.fetch.fallbacks` omits `jina_reader`. The result says when the reader was used.
 ///
 /// A `web.fetch` with a `prompt` sends the page text to Gemini or Perplexity when either has an
-/// API key, unless `provider` or, without one, `BCODE_WEB_FETCH_PROVIDER` is `content`.
+/// API key, unless `provider` or, without one, `BCODE_WEB_FETCH_PROVIDER` is `none` or `content`.
 #[derive(Default)]
 pub struct WebSearchPlugin {
     runtime: RetainedRuntime,
+    endpoints: Endpoints,
+}
+
+/// Where the services are reached. Only tests use others than the default ones.
+#[derive(Debug, Clone)]
+struct Endpoints {
+    brave: String,
+    tavily: String,
+    exa: String,
+    perplexity: String,
+    gemini: String,
+    serper: String,
+    serpapi: String,
+    duckduckgo: String,
+    jina: String,
+    /// Host names with the address they pretend to have and the server that answers for them.
+    #[cfg(test)]
+    hosts: BTreeMap<String, (std::net::IpAddr, std::net::SocketAddr)>,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Self {
+            brave: "https://api.search.brave.com/res/v1/web/search".to_owned(),
+            tavily: "https://api.tavily.com/search".to_owned(),
+            exa: exa::SEARCH_ENDPOINT.to_owned(),
+            perplexity: "https://api.perplexity.ai/chat/completions".to_owned(),
+            gemini: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
+                .to_owned(),
+            serper: "https://google.serper.dev/search".to_owned(),
+            serpapi: "https://serpapi.com/search.json".to_owned(),
+            duckduckgo: "https://html.duckduckgo.com/html/".to_owned(),
+            jina: "https://r.jina.ai/".to_owned(),
+            #[cfg(test)]
+            hosts: BTreeMap::new(),
+        }
+    }
 }
 
 impl Plugin for WebSearchPlugin {
@@ -289,62 +338,50 @@ impl WebSearchPlugin {
                 &invocation.arguments,
             ));
         }
-        match invocation.name.as_str() {
+        let redactor = call_redactor(&context.config, &credentials);
+        let response = match invocation.name.as_str() {
             "web.search" => {
-                self.invoke_search(
-                    &context.config,
-                    credentials,
-                    &context.cancellation,
-                    invocation,
-                    context.events.clone(),
-                    context.bridge.clone(),
-                )
-                .await
+                self.invoke_search(context, credentials, &redactor, invocation)
+                    .await
             }
             "web.fetch" => {
-                self.invoke_fetch(
-                    &context.config,
-                    credentials,
-                    &context.cancellation,
-                    invocation,
-                    context.events.clone(),
-                )
-                .await
+                self.invoke_fetch(context, credentials, &redactor, invocation)
+                    .await
             }
             "web.status" => invoke_status(&context.config, &credentials),
             "web.inspect" => invoke_inspect(invocation),
-            _ => ToolInvocationResponse {
-                output: format!("unsupported web tool: {}", invocation.name),
-                is_error: true,
-                content: Vec::new(),
-                full_output: None,
-                result: None,
-            },
-        }
+            name => tool_error(format!("unsupported web tool: {name}")),
+        };
+        redactor.response(response)
     }
 
     async fn invoke_search(
         &self,
-        config: &bcode_plugin_sdk::PluginConfigContext,
+        context: &NativeServiceContext,
         credentials: ProviderCredentials,
-        cancellation: &bcode_plugin_sdk::ServiceCancellation,
+        redactor: &Redactor,
         invocation: &ToolInvocationRequest,
-        events: ServiceEventEmitter,
-        bridge: ServiceBridge,
     ) -> ToolInvocationResponse {
         let request = match serde_json::from_value::<SearchRequest>(invocation.arguments.clone()) {
             Ok(request) => request,
             Err(error) => return tool_error(error.to_string()),
         };
-        let plugin_config = match config.typed_or_default::<WebSearchConfig>() {
-            Ok(config) => config,
+        let plugin_config = match context.config.typed_or_default::<WebSearchConfig>() {
+            Ok(config) => WebSearchConfig {
+                endpoints: self.endpoints.clone(),
+                ..config
+            },
             Err(error) => return tool_error(error.to_string()),
         };
         let runtime = match self.runtime.get() {
             Ok(runtime) => runtime,
             Err(error) => return tool_error(format!("web runtime unavailable: {error}")),
         };
-        let progress = ProgressReporter::new(events, invocation.tool_call_id.clone());
+        let progress = ProgressReporter::new(
+            context.events.clone(),
+            invocation.tool_call_id.clone(),
+            redactor.clone(),
+        );
         progress.emit(format!("search: query {}", request.query));
         match runtime
             .execute(run_cancellable(
@@ -353,11 +390,11 @@ impl WebSearchPlugin {
                     plugin_config,
                     credentials,
                     Some(progress),
-                    bridge,
+                    context.bridge.clone(),
                     invocation.tool_call_id.clone(),
                     invocation.preparation_descriptor.clone(),
                 ),
-                cancellation.clone(),
+                context.cancellation.clone(),
             ))
             .await
         {
@@ -369,30 +406,36 @@ impl WebSearchPlugin {
 
     async fn invoke_fetch(
         &self,
-        config: &bcode_plugin_sdk::PluginConfigContext,
+        context: &NativeServiceContext,
         credentials: ProviderCredentials,
-        cancellation: &bcode_plugin_sdk::ServiceCancellation,
+        redactor: &Redactor,
         invocation: &ToolInvocationRequest,
-        events: ServiceEventEmitter,
     ) -> ToolInvocationResponse {
         let request = match serde_json::from_value::<FetchRequest>(invocation.arguments.clone()) {
             Ok(request) => request,
             Err(error) => return tool_error(error.to_string()),
         };
-        let plugin_config = match config.typed_or_default::<WebSearchConfig>() {
-            Ok(config) => config,
+        let plugin_config = match context.config.typed_or_default::<WebSearchConfig>() {
+            Ok(config) => WebSearchConfig {
+                endpoints: self.endpoints.clone(),
+                ..config
+            },
             Err(error) => return tool_error(error.to_string()),
         };
         let runtime = match self.runtime.get() {
             Ok(runtime) => runtime,
             Err(error) => return tool_error(format!("web runtime unavailable: {error}")),
         };
-        let progress = ProgressReporter::new(events, invocation.tool_call_id.clone());
+        let progress = ProgressReporter::new(
+            context.events.clone(),
+            invocation.tool_call_id.clone(),
+            redactor.clone(),
+        );
         progress.emit(format!("fetch: requesting {}", request.url));
         match runtime
             .execute(run_cancellable(
                 fetch_async(request, plugin_config, credentials, Some(progress)),
-                cancellation.clone(),
+                context.cancellation.clone(),
             ))
             .await
         {
@@ -406,6 +449,52 @@ impl WebSearchPlugin {
             Ok(Err(error)) => tool_error(error.to_string()),
             Err(error) => tool_error(error.to_string()),
         }
+    }
+}
+
+/// Every secret this call could have used, wherever it is configured.
+fn call_redactor(
+    config: &bcode_plugin_sdk::PluginConfigContext,
+    credentials: &ProviderCredentials,
+) -> Redactor {
+    let mut secrets = credentials.keys.values().cloned().collect::<Vec<_>>();
+    for provider in web_auth_provider_contributions() {
+        for method in &provider.methods {
+            if let AuthMethodContribution::SecretFields { fields, .. } = method {
+                let names = fields.iter().flat_map(|field| &field.invocation_env);
+                secrets.extend(names.filter_map(|name| env::var(name).ok()));
+            }
+        }
+    }
+    match config.typed_or_default::<WebSearchConfig>() {
+        Ok(config) => secrets.extend(
+            config
+                .providers
+                .all()
+                .into_iter()
+                .filter_map(|provider| provider.api_key.as_ref()?.resolve_legacy()),
+        ),
+        // A key written where a reference belongs makes the settings invalid, and the error
+        // quotes it.
+        Err(_) => collect_strings(&config.config["providers"], &mut secrets),
+    }
+    Redactor::new(secrets)
+}
+
+fn collect_strings(value: &serde_json::Value, strings: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => strings.push(text.clone()),
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_strings(value, strings);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for value in map.values() {
+                collect_strings(value, strings);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -475,6 +564,8 @@ struct WebSearchConfig {
     model_native_available: bool,
     #[serde(default)]
     providers: WebSearchProviderConfig,
+    #[serde(skip)]
+    endpoints: Endpoints,
 }
 
 const fn default_allow_best_effort_no_key() -> bool {
@@ -491,6 +582,7 @@ impl Default for WebSearchConfig {
             fetch: None,
             model_native_available: false,
             providers: WebSearchProviderConfig::default(),
+            endpoints: Endpoints::default(),
         }
     }
 }
@@ -501,6 +593,9 @@ struct WebFetchConfig {
     max_bytes: Option<usize>,
     #[serde(default)]
     fallbacks: Vec<FetchFallback>,
+    /// Whether a page that cannot be read well may be read through a third-party reader service.
+    #[serde(default)]
+    reader_service: Option<bool>,
     #[serde(default)]
     rendered: Option<RenderedFetchConfig>,
 }
@@ -527,6 +622,9 @@ impl FetchFallback {
 struct RenderedFetchConfig {
     #[serde(default)]
     command: Option<String>,
+    /// How long the command may run. The `timeout_ms` of requests does not apply to it.
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -545,6 +643,20 @@ struct WebSearchProviderConfig {
     perplexity: ProviderConfig,
     #[serde(default)]
     gemini: ProviderConfig,
+}
+
+impl WebSearchProviderConfig {
+    const fn all(&self) -> [&ProviderConfig; 7] {
+        [
+            &self.brave,
+            &self.tavily,
+            &self.exa,
+            &self.serper,
+            &self.serpapi,
+            &self.perplexity,
+            &self.gemini,
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -723,6 +835,9 @@ struct FetchResponse {
     extraction: String,
     prompt: Option<String>,
     prompt_response: Option<String>,
+    /// What the reader must know about how the page was read, such as which services got it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -903,14 +1018,49 @@ enum WebError {
         "no web search provider configured; set BCODE_WEB_SEARCH_PROVIDER or a supported provider API key"
     )]
     MissingProvider,
-    #[error("network request failed: {0}")]
-    Network(#[from] reqwest::Error),
+    #[error("network request failed: {}", network_failure(.0))]
+    Network(#[source] reqwest::Error),
     #[error("provider returned HTTP {status}: {body}")]
     Http { status: u16, body: String },
     #[error("response decode failed: {0}")]
     Decode(#[from] serde_json::Error),
     #[error("tool cancelled")]
     Cancelled,
+    #[error(
+        "rendered fetch exceeded its time limit of {0} ms (web_search.fetch.rendered.timeout_ms); the render command was stopped"
+    )]
+    RenderTimeout(u128),
+    #[error("{error}\n{note}")]
+    Noted { error: Box<Self>, note: String },
+}
+
+impl WebError {
+    fn noted(self, note: String) -> Self {
+        if note.is_empty() {
+            return self;
+        }
+        Self::Noted {
+            error: Box::new(self),
+            note,
+        }
+    }
+}
+
+impl From<reqwest::Error> for WebError {
+    /// Leaves out the URL, which can hold a key.
+    fn from(error: reqwest::Error) -> Self {
+        Self::Network(error.without_url())
+    }
+}
+
+fn network_failure(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        "the request timed out".to_owned()
+    } else if error.is_connect() {
+        "could not connect".to_owned()
+    } else {
+        error.to_string()
+    }
 }
 
 fn normalize_search_request(request: &mut SearchRequest) {
@@ -1152,11 +1302,11 @@ async fn search_brave(
     )?;
     let max_results = max_results(&request, config);
     let query = scoped_query(&request);
-    let client = client(request.timeout_ms.or(config.timeout_ms))?;
+    let client = provider_client(request.timeout_ms, config)?;
     let mut builder = client
-        .get("https://api.search.brave.com/res/v1/web/search")
+        .get(&config.endpoints.brave)
         .header("Accept", "application/json")
-        .header("X-Subscription-Token", api_key)
+        .header("X-Subscription-Token", secret_header(&api_key)?)
         .query(&[("q", query.as_str()), ("count", &max_results.to_string())]);
     if let Some(region) = request.region.as_deref() {
         builder = builder.query(&[("country", region)]);
@@ -1167,7 +1317,7 @@ async fn search_brave(
     if let Some(safe_search) = request.safe_search.as_deref() {
         builder = builder.query(&[("safesearch", safe_search)]);
     }
-    let body = checked_text(builder.send().await?).await?;
+    let body = checked_text(builder.send().await?, &api_key).await?;
     let decoded = serde_json::from_str::<BraveSearchResponse>(&body)?;
     let results = decoded
         .web
@@ -1199,20 +1349,21 @@ async fn search_tavily(
         &["TAVILY_API_KEY"],
     )?;
     let max_results = max_results(&request, config);
-    let client = client(request.timeout_ms.or(config.timeout_ms))?;
+    let client = provider_client(request.timeout_ms, config)?;
     let body = json!({
-        "api_key": api_key,
         "query": scoped_query(&request),
         "max_results": max_results,
         "search_depth": "basic"
     });
     let text = checked_text(
         client
-            .post("https://api.tavily.com/search")
+            .post(&config.endpoints.tavily)
+            .bearer_auth(&api_key)
             .header("Accept", "application/json")
             .json(&body)
             .send()
             .await?,
+        &api_key,
     )
     .await?;
     let decoded = serde_json::from_str::<TavilySearchResponse>(&text)?;
@@ -1238,8 +1389,8 @@ async fn search_exa(
 ) -> Result<SearchResponse, WebError> {
     let api_key = credentials.exa_key(&config.providers.exa)?;
     let max_results = max_results(&request, config);
-    let client = client(request.timeout_ms.or(config.timeout_ms))?;
-    let results = exa::search(
+    let client = provider_client(request.timeout_ms, config)?;
+    let results = exa::search_at_endpoint(
         &client,
         &api_key,
         exa::SearchInput {
@@ -1251,6 +1402,7 @@ async fn search_exa(
             safe_search: request.safe_search.as_deref(),
             provider_options: request.provider_options,
         },
+        &config.endpoints.exa,
     )
     .await?
     .into_iter()
@@ -1277,7 +1429,7 @@ async fn search_perplexity(
         &["PERPLEXITY_API_KEY", "PPLX_API_KEY"],
     )?;
     let max_results = max_results(&request, config);
-    let client = client(request.timeout_ms.or(config.timeout_ms))?;
+    let client = provider_client(request.timeout_ms, config)?;
     let body = json!({
         "model": "sonar",
         "messages": [
@@ -1288,12 +1440,13 @@ async fn search_perplexity(
     });
     let text = checked_text(
         client
-            .post("https://api.perplexity.ai/chat/completions")
+            .post(&config.endpoints.perplexity)
             .header("Accept", "application/json")
-            .bearer_auth(api_key)
+            .bearer_auth(&api_key)
             .json(&body)
             .send()
             .await?,
+        &api_key,
     )
     .await?;
     let decoded = serde_json::from_str::<PerplexitySearchResponse>(&text)?;
@@ -1339,7 +1492,7 @@ async fn search_gemini(
         &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     )?;
     let max_results = max_results(&request, config);
-    let client = client(request.timeout_ms.or(config.timeout_ms))?;
+    let client = provider_client(request.timeout_ms, config)?;
     let prompt = format!(
         "Search the web for this query and return up to {max_results} concise results with URLs and snippets:\n{}",
         scoped_query(&request)
@@ -1350,12 +1503,13 @@ async fn search_gemini(
     });
     let text = checked_text(
         client
-            .post("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent")
-            .query(&[("key", api_key.as_str())])
+            .post(&config.endpoints.gemini)
+            .header("x-goog-api-key", secret_header(&api_key)?)
             .header("Accept", "application/json")
             .json(&body)
             .send()
             .await?,
+        &api_key,
     )
     .await?;
     let decoded = serde_json::from_str::<GeminiGenerateResponse>(&text)?;
@@ -1397,16 +1551,17 @@ async fn search_serper(
         &["SERPER_API_KEY"],
     )?;
     let max_results = max_results(&request, config);
-    let client = client(request.timeout_ms.or(config.timeout_ms))?;
+    let client = provider_client(request.timeout_ms, config)?;
     let body = json!({ "q": scoped_query(&request), "num": max_results });
     let text = checked_text(
         client
-            .post("https://google.serper.dev/search")
+            .post(&config.endpoints.serper)
             .header("Accept", "application/json")
-            .header("X-API-KEY", api_key)
+            .header("X-API-KEY", secret_header(&api_key)?)
             .json(&body)
             .send()
             .await?,
+        &api_key,
     )
     .await?;
     let decoded = serde_json::from_str::<SerperSearchResponse>(&text)?;
@@ -1438,10 +1593,11 @@ async fn search_serpapi(
         &["SERPAPI_API_KEY"],
     )?;
     let max_results = max_results(&request, config);
-    let client = client(request.timeout_ms.or(config.timeout_ms))?;
+    let client = provider_client(request.timeout_ms, config)?;
+    // SerpAPI documents no header for the key, so it stays in the URL.
     let text = checked_text(
         client
-            .get("https://serpapi.com/search.json")
+            .get(&config.endpoints.serpapi)
             .query(&[
                 ("engine", "google"),
                 ("q", scoped_query(&request).as_str()),
@@ -1450,6 +1606,7 @@ async fn search_serpapi(
             ])
             .send()
             .await?,
+        &api_key,
     )
     .await?;
     let decoded = serde_json::from_str::<SerpApiSearchResponse>(&text)?;
@@ -1474,13 +1631,14 @@ async fn search_duckduckgo_html(
     config: &WebSearchConfig,
 ) -> Result<SearchResponse, WebError> {
     let max_results = max_results(&request, config);
-    let client = client(request.timeout_ms.or(config.timeout_ms))?;
+    let client = provider_client(request.timeout_ms, config)?;
     let body = checked_text(
         client
-            .get("https://html.duckduckgo.com/html/")
+            .get(&config.endpoints.duckduckgo)
             .query(&[("q", scoped_query(&request).as_str())])
             .send()
             .await?,
+        "",
     )
     .await?;
     let results = parse_duckduckgo_html_results(&body)
@@ -1584,20 +1742,14 @@ async fn fetch_async(
         if let Some(progress) = &progress {
             progress.emit("fetch: using rendered fetch adapter");
         }
-        let mut response = fetch_rendered(&request, &config)?;
+        let mut response = fetch_rendered(&request, &config).await?;
         apply_prompt_extraction(&mut response, &request, &config, &credentials).await?;
         return Ok(response);
     }
-    let fallbacks = fetch_fallbacks(&config);
-    let plain_result = fetch_plain_async(&request, &config, progress.clone()).await;
-    let mut response = if should_try_jina(&fallbacks, &plain_result) {
-        if let Some(progress) = &progress {
-            progress.emit("fetch: trying Jina reader fallback");
-        }
-        match fetch_jina_reader_async(&request, &config, progress.clone()).await {
-            Ok(response) => response,
-            Err(_) => plain_result?,
-        }
+    let hops = RedirectHops::default();
+    let plain_result = fetch_plain_async(&request, &config, &hops, progress.clone()).await;
+    let mut response = if should_try_jina(&fetch_fallbacks(&config), &plain_result) {
+        fetch_through_reader(&request, &config, &hops, plain_result, progress.as_ref()).await?
     } else {
         plain_result?
     };
@@ -1610,6 +1762,131 @@ async fn fetch_async(
         ));
     }
     Ok(response)
+}
+
+/// The addresses a page fetch was redirected to, in order. They are known even when it failed.
+#[derive(Clone, Default)]
+struct RedirectHops(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl RedirectHops {
+    fn record(&self, address: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(address.to_owned());
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The default redirect policy, recording each address before it is requested.
+    fn policy(&self) -> reqwest::redirect::Policy {
+        let hops = self.clone();
+        let default = reqwest::redirect::Policy::default();
+        reqwest::redirect::Policy::custom(move |attempt| {
+            hops.record(attempt.url().as_str());
+            default.redirect(attempt)
+        })
+    }
+}
+
+/// The page as a reader service reads it, or `plain_result` when the address may not go there or
+/// the service fails. The result says which of these happened.
+async fn fetch_through_reader(
+    request: &FetchRequest,
+    config: &WebSearchConfig,
+    hops: &RedirectHops,
+    plain_result: Result<FetchResponse, WebError>,
+    progress: Option<&ProgressReporter>,
+) -> Result<FetchResponse, WebError> {
+    let note = if let Some(reason) = reader_refusal(request, hops, config).await {
+        format!("The address was not sent to a reader service because {reason}.")
+    } else {
+        if let Some(progress) = progress {
+            progress.emit("fetch: sending the address to the reader service r.jina.ai");
+        }
+        match fetch_jina_reader_async(request, config, progress).await {
+            Ok(mut response) => {
+                response.notes.push(
+                    "The address was sent to the reader service r.jina.ai, which returned this text."
+                        .to_owned(),
+                );
+                return Ok(response);
+            }
+            Err(error) => format!(
+                "The address was sent to the reader service r.jina.ai, which did not return the page: {error}"
+            ),
+        }
+    };
+    match plain_result {
+        Ok(mut response) => {
+            response.notes.push(note);
+            Ok(response)
+        }
+        Err(error) => Err(error.noted(note)),
+    }
+}
+
+/// Why the page may not be read through a reader service. A page is private when its own address
+/// or any address it redirected to is.
+async fn reader_refusal(
+    request: &FetchRequest,
+    hops: &RedirectHops,
+    config: &WebSearchConfig,
+) -> Option<&'static str> {
+    let mut addresses = vec![request.url.trim().to_owned()];
+    addresses.extend(hops.all());
+    if let Some(reason) = addresses
+        .iter()
+        .find_map(|address| reader_policy::refusal(address))
+    {
+        return Some(reason);
+    }
+    let limit = time_limit(request.timeout_ms, config);
+    tokio::time::timeout(limit, unreachable_publicly(&addresses, config))
+        .await
+        .unwrap_or(Some(UNCHECKED_HOST))
+}
+
+const UNCHECKED_HOST: &str = "its host name could not be checked";
+
+/// Why one of the hosts of `addresses` is not known to be public by the IP addresses it has.
+async fn unreachable_publicly(
+    addresses: &[String],
+    config: &WebSearchConfig,
+) -> Option<&'static str> {
+    for address in addresses {
+        let Some(resolved) = host_addresses(address, config).await else {
+            return Some(UNCHECKED_HOST);
+        };
+        if !resolved.iter().all(|ip| reader_policy::is_public_ip(*ip)) {
+            return Some("its host name leads to a local or private address");
+        }
+    }
+    None
+}
+
+/// The IP addresses of the host of `address`, or `None` when it has none.
+#[cfg_attr(not(test), allow(unused_variables))]
+async fn host_addresses(address: &str, config: &WebSearchConfig) -> Option<Vec<std::net::IpAddr>> {
+    let url = reqwest::Url::parse(address).ok()?;
+    let host = url.host_str()?;
+    #[cfg(test)]
+    if let Some((pretended, _)) = config.endpoints.hosts.get(host) {
+        return Some(vec![*pretended]);
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port_or_known_default()?;
+    let addresses = tokio::net::lookup_host((host, port))
+        .await
+        .ok()?
+        .map(|address| address.ip())
+        .collect::<Vec<_>>();
+    (!addresses.is_empty()).then_some(addresses)
 }
 
 async fn apply_prompt_extraction(
@@ -1627,21 +1904,47 @@ async fn apply_prompt_extraction(
         return Ok(());
     };
     let provider = fetch_extraction_provider(request, config, credentials);
-    let extracted = match provider.as_str() {
-        "perplexity" | "pplx" => {
-            extract_with_perplexity(prompt, response, request, config, credentials).await?
+    let (service, extracted) = match provider.as_str() {
+        "perplexity" | "pplx" => (
+            "Perplexity",
+            extract_with_perplexity(prompt, response, request, config, credentials).await,
+        ),
+        "gemini" | "google_gemini" => (
+            "Gemini",
+            extract_with_gemini(prompt, response, request, config, credentials).await,
+        ),
+        "none" | "content" => {
+            response.prompt_response = Some(
+                "The prompt was not sent to a model; use the returned page text to answer it."
+                    .to_owned(),
+            );
+            response.extraction = format!("{}+prompt_{provider}", response.extraction);
+            return Ok(());
         }
-        "gemini" | "google_gemini" => {
-            extract_with_gemini(prompt, response, request, config, credentials).await?
-        }
-        "none" | "content" => prompt_response(request, &response.text).unwrap_or_default(),
         _ => {
             return Err(WebError::InvalidRequest(format!(
                 "unsupported prompted fetch provider: {provider}"
             )));
         }
     };
-    response.prompt_response = Some(extracted);
+    let note = format!("The page content and the prompt were sent to {service}.");
+    match extracted {
+        Ok(extracted) => {
+            response.prompt_response = Some(extracted);
+            response.notes.push(note);
+        }
+        // Without a key nothing was sent.
+        Err(WebError::MissingProvider) => {
+            return Err(WebError::InvalidRequest(format!(
+                "no {service} API key is configured to answer the prompt"
+            ))
+            .noted(response.notes.join("\n")));
+        }
+        Err(error) => {
+            response.notes.push(note);
+            return Err(error.noted(response.notes.join("\n")));
+        }
+    }
     response.extraction = format!("{}+prompt_{provider}", response.extraction);
     Ok(())
 }
@@ -1654,6 +1957,8 @@ fn fetch_extraction_provider(
     let provider = request
         .provider
         .clone()
+        // Asking for the automatic choice leaves it to the user's setting.
+        .filter(|provider| !provider.trim().eq_ignore_ascii_case("auto"))
         .or_else(|| env_value(&["BCODE_WEB_FETCH_PROVIDER"]))
         .unwrap_or_else(|| "auto".to_string())
         .trim()
@@ -1697,23 +2002,24 @@ async fn extract_with_perplexity(
         credentials,
         &["PERPLEXITY_API_KEY", "PPLX_API_KEY"],
     )?;
-    let client = client(request.timeout_ms.or(config.timeout_ms))?;
+    let client = provider_client(request.timeout_ms, config)?;
     let content = bounded_prompt_content(&response.text);
     let body = json!({
         "model": "sonar",
         "messages": [
             { "role": "system", "content": "Answer the user's extraction prompt using only the provided fetched web content. Cite the source URL when useful." },
-            { "role": "user", "content": format!("URL: {}\nTitle: {}\n\nPrompt: {}\n\nFetched content:\n{}", response.final_url, response.title.as_deref().unwrap_or(""), prompt, content) }
+            { "role": "user", "content": format!("URL: {}\nTitle: {}\n\nPrompt: {}\n\nFetched content:\n{}", shared_address(response), response.title.as_deref().unwrap_or(""), prompt, content) }
         ]
     });
     let text = checked_text(
         client
-            .post("https://api.perplexity.ai/chat/completions")
+            .post(&config.endpoints.perplexity)
             .header("Accept", "application/json")
-            .bearer_auth(api_key)
+            .bearer_auth(&api_key)
             .json(&body)
             .send()
             .await?,
+        &api_key,
     )
     .await?;
     let decoded = serde_json::from_str::<PerplexitySearchResponse>(&text)?;
@@ -1737,27 +2043,39 @@ async fn extract_with_gemini(
         credentials,
         &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     )?;
-    let client = client(request.timeout_ms.or(config.timeout_ms))?;
+    let client = provider_client(request.timeout_ms, config)?;
     let content = bounded_prompt_content(&response.text);
     let body = json!({
         "contents": [{
             "parts": [{
-                "text": format!("Use only the fetched content below to answer the extraction prompt.\n\nURL: {}\nTitle: {}\nPrompt: {}\n\nFetched content:\n{}", response.final_url, response.title.as_deref().unwrap_or(""), prompt, content)
+                "text": format!("Use only the fetched content below to answer the extraction prompt.\n\nURL: {}\nTitle: {}\nPrompt: {}\n\nFetched content:\n{}", shared_address(response), response.title.as_deref().unwrap_or(""), prompt, content)
             }]
         }]
     });
     let text = checked_text(
         client
-            .post("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent")
-            .query(&[("key", api_key.as_str())])
+            .post(&config.endpoints.gemini)
+            .header("x-goog-api-key", secret_header(&api_key)?)
             .header("Accept", "application/json")
             .json(&body)
             .send()
             .await?,
+        &api_key,
     )
     .await?;
     let decoded = serde_json::from_str::<GeminiGenerateResponse>(&text)?;
     Ok(gemini_text(&decoded))
+}
+
+/// The page's address for a model provider, unless it may hold a secret.
+fn shared_address(response: &FetchResponse) -> &str {
+    let may_be_shared = reqwest::Url::parse(&response.final_url)
+        .is_ok_and(|url| !reader_policy::carries_secret(&url));
+    if may_be_shared {
+        &response.final_url
+    } else {
+        "(withheld: it may contain a password or token)"
+    }
 }
 
 fn bounded_prompt_content(text: &str) -> String {
@@ -1773,6 +2091,7 @@ fn bounded_prompt_content(text: &str) -> String {
 async fn fetch_plain_async(
     request: &FetchRequest,
     config: &WebSearchConfig,
+    hops: &RedirectHops,
     progress: Option<ProgressReporter>,
 ) -> Result<FetchResponse, WebError> {
     let max_bytes = request
@@ -1780,8 +2099,21 @@ async fn fetch_plain_async(
         .or_else(|| config.fetch.as_ref().and_then(|fetch| fetch.max_bytes))
         .unwrap_or(DEFAULT_FETCH_MAX_BYTES)
         .clamp(1, MAX_FETCH_BYTES);
-    let client = client(request.timeout_ms.or(config.timeout_ms))?;
-    let response = client.get(&request.url).send().await?;
+    let client = page_client(request.timeout_ms, config, hops)?;
+    let response = client.get(&request.url).send().await;
+    // The redirect policy is not asked about an address that the client cannot read. It then either
+    // fails or returns the redirect itself.
+    let unreadable_redirect = match &response {
+        Ok(response) => {
+            response.status().is_redirection()
+                && response.headers().contains_key(reqwest::header::LOCATION)
+        }
+        Err(error) => error.is_builder(),
+    };
+    if unreadable_redirect {
+        hops.record("");
+    }
+    let response = response?;
     let status = response.status();
     let final_url = response.url().to_string();
     if let Some(progress) = &progress {
@@ -1808,7 +2140,6 @@ async fn fetch_plain_async(
         let text = raw.into_owned();
         (plain_title(&text), text, None)
     };
-    let prompt_response = prompt_response(request, &text);
     Ok(FetchResponse {
         url: request.url.clone(),
         final_url,
@@ -1823,27 +2154,33 @@ async fn fetch_plain_async(
         content_format: "markdown".to_string(),
         extraction: "bcode_html".to_string(),
         prompt: request.prompt.clone(),
-        prompt_response,
+        prompt_response: None,
+        notes: Vec::new(),
     })
 }
 
 async fn fetch_jina_reader_async(
     request: &FetchRequest,
     config: &WebSearchConfig,
-    progress: Option<ProgressReporter>,
+    progress: Option<&ProgressReporter>,
 ) -> Result<FetchResponse, WebError> {
     let max_bytes = request
         .max_bytes
         .or_else(|| config.fetch.as_ref().and_then(|fetch| fetch.max_bytes))
         .unwrap_or(DEFAULT_FETCH_MAX_BYTES)
         .clamp(1, MAX_FETCH_BYTES);
-    let jina_url = jina_reader_url(&request.url);
-    let client = client(request.timeout_ms.or(config.timeout_ms))?;
+    let jina_url = jina_reader_url(&config.endpoints.jina, &request.url);
+    let client = provider_client(request.timeout_ms, config)?;
     let response = client.get(&jina_url).send().await?;
     let status = response.status();
     let final_url = response.url().to_string();
-    if let Some(progress) = &progress {
+    if let Some(progress) = progress {
         progress.emit(format!("fetch: Jina response {status} from {final_url}"));
+    }
+    if !status.is_success() {
+        return Err(WebError::InvalidRequest(format!(
+            "it answered HTTP {status}"
+        )));
     }
     let content_type = response
         .headers()
@@ -1851,12 +2188,14 @@ async fn fetch_jina_reader_async(
         .and_then(|value| value.to_str().ok())
         .map(ToString::to_string);
     let body = response.bytes().await?;
-    if let Some(progress) = &progress {
+    if let Some(progress) = progress {
         progress.emit(format!("fetch: received {} bytes", body.len()));
     }
     let truncated = body.len() > max_bytes;
     let text = String::from_utf8_lossy(&body[..body.len().min(max_bytes)]).to_string();
-    let prompt_response = prompt_response(request, &text);
+    if let Some(failure) = reader_reported_failure(&text) {
+        return Err(WebError::InvalidRequest(failure));
+    }
     Ok(FetchResponse {
         url: request.url.clone(),
         final_url,
@@ -1871,16 +2210,26 @@ async fn fetch_jina_reader_async(
         content_format: "markdown".to_string(),
         extraction: "jina_reader".to_string(),
         prompt: request.prompt.clone(),
-        prompt_response,
+        prompt_response: None,
+        notes: Vec::new(),
     })
 }
 
-fn jina_reader_url(url: &str) -> String {
-    let trimmed = url.trim();
-    if trimmed.starts_with("https://r.jina.ai/http://") {
-        return trimmed.to_string();
+/// Why the text of a successful reader response is not the page: the reader was itself refused the
+/// page and says so above the content, or there is no text.
+fn reader_reported_failure(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return Some("it returned no text".to_owned());
     }
-    format!("https://r.jina.ai/http://{trimmed}")
+    text.lines()
+        .take_while(|line| !line.starts_with("Markdown Content:"))
+        .take(10)
+        .find_map(|line| line.strip_prefix("Warning: Target URL returned error"))
+        .map(|status| format!("the page answered it with an error{status}"))
+}
+
+fn jina_reader_url(endpoint: &str, url: &str) -> String {
+    format!("{endpoint}http://{}", url.trim())
 }
 
 fn should_try_jina(
@@ -1898,38 +2247,29 @@ fn should_try_jina(
     })
 }
 
-fn prompt_response(request: &FetchRequest, _text: &str) -> Option<String> {
-    let prompt = request.prompt.as_deref()?.trim();
-    if prompt.is_empty() {
-        return None;
-    }
-    let provider = request.provider.as_deref().unwrap_or("auto");
-    Some(format!(
-        "Prompted extraction requested via provider '{provider}': {prompt}\n\nNo configured provider-backed extraction is available in web.fetch yet; use the returned page text/markdown to answer the prompt."
-    ))
-}
-
 fn fetch_fallbacks(config: &WebSearchConfig) -> Vec<FetchFallback> {
-    let configured = config
-        .fetch
-        .as_ref()
+    let fetch = config.fetch.as_ref();
+    let mut fallbacks = fetch
         .map(|fetch| fetch.fallbacks.clone())
-        .unwrap_or_default();
-    if configured.is_empty() {
-        vec![FetchFallback::Plain, FetchFallback::JinaReader]
-    } else {
-        configured
+        .filter(|fallbacks| !fallbacks.is_empty())
+        .unwrap_or_else(|| vec![FetchFallback::Plain, FetchFallback::JinaReader]);
+    if fetch.and_then(|fetch| fetch.reader_service) == Some(false) {
+        fallbacks.retain(|fallback| *fallback != FetchFallback::JinaReader);
     }
+    fallbacks
 }
 
-fn fetch_rendered(
+/// Run the configured render command. Dropping the returned future, as cancelling the tool does,
+/// ends the command and its children.
+async fn fetch_rendered(
     request: &FetchRequest,
     config: &WebSearchConfig,
 ) -> Result<FetchResponse, WebError> {
-    let command = config
+    let rendered = config
         .fetch
         .as_ref()
-        .and_then(|fetch| fetch.rendered.as_ref())
+        .and_then(|fetch| fetch.rendered.as_ref());
+    let command = rendered
         .and_then(|rendered| rendered.command.clone())
         .or_else(|| env_value(&["BCODE_WEB_RENDER_COMMAND"]))
         .ok_or_else(|| {
@@ -1938,24 +2278,41 @@ fn fetch_rendered(
                     .to_string(),
             )
         })?;
-    let output = std::process::Command::new(command)
-        .arg(&request.url)
-        .output()
-        .map_err(|error| WebError::InvalidRequest(error.to_string()))?;
-    if !output.status.success() {
-        return Err(WebError::InvalidRequest(
-            String::from_utf8_lossy(&output.stderr).to_string(),
-        ));
-    }
     let max_bytes = request
         .max_bytes
         .or_else(|| config.fetch.as_ref().and_then(|fetch| fetch.max_bytes))
         .unwrap_or(DEFAULT_FETCH_MAX_BYTES)
         .clamp(1, MAX_FETCH_BYTES);
-    let truncated = output.stdout.len() > max_bytes;
-    let raw = String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(max_bytes)]);
+    let runtime = ToolExecutionRuntime::new(1);
+    let run = runtime.run_process(ProcessExecutionRequest {
+        program: command,
+        args: vec![request.url.clone()],
+        cwd: None,
+        // The limit below also covers output that an escaped child of the command holds open.
+        timeout: None,
+        max_output_bytes: max_bytes,
+        inherit_environment: true,
+        environment: BTreeMap::new(),
+        remove_environment: Vec::new(),
+    });
+    let limit = Duration::from_millis(
+        rendered
+            .and_then(|rendered| rendered.timeout_ms)
+            .unwrap_or(DEFAULT_RENDER_TIMEOUT_MS)
+            .max(1),
+    );
+    let output = tokio::time::timeout(limit, run)
+        .await
+        .map_err(|_| WebError::RenderTimeout(limit.as_millis()))?
+        .map_err(|error| WebError::InvalidRequest(format!("render command failed: {error}")))?;
+    if output.termination != (ProcessTermination::Exited { code: 0 }) {
+        return Err(WebError::InvalidRequest(format!(
+            "render command failed: {}",
+            String::from_utf8_lossy(&output.stderr.bytes)
+        )));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout.bytes);
     let (title, text, markdown) = html_document_text(&raw);
-    let prompt_response = prompt_response(request, &text);
     Ok(FetchResponse {
         url: request.url.clone(),
         final_url: request.url.clone(),
@@ -1964,15 +2321,17 @@ fn fetch_rendered(
         content_type: Some("text/html; rendered=command".to_string()),
         text,
         markdown,
-        truncated,
+        truncated: output.stdout.truncated,
         rendered: true,
         fallback_used: "rendered_command".to_string(),
         content_format: "markdown".to_string(),
         extraction: "rendered_command".to_string(),
         prompt: request.prompt.clone(),
-        prompt_response,
+        prompt_response: None,
+        notes: Vec::new(),
     })
 }
+
 fn web_tool_definitions(
     config: &bcode_plugin_sdk::PluginConfigContext,
     credentials: &ProviderCredentials,
@@ -2062,19 +2421,17 @@ fn search_tool_definition() -> ToolDefinition {
 fn fetch_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "web.fetch".to_string(),
-        description:
-            "Fetch a URL over HTTP(S) and return bounded model-visible text plus response metadata."
-                .to_string(),
+        description: "Fetch a URL over HTTP(S) and return bounded model-visible text plus response metadata. When a public page cannot be read well, its address may be sent to the reader service r.jina.ai; this is not done for local or private hosts, or when a password or token is recognised in the address or in one it redirects to (a user part, a parameter with a telling name or a random-looking value, or a token of a well-known service). Other secrets, such as an unknown token in the path, are not recognised. `notes` in the result says when page content or an address went to another service.".to_string(),
         input_schema: json!({
             "type": "object",
             "required": ["url"],
             "properties": {
                 "url": { "type": "string" },
                 "max_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_FETCH_BYTES },
-                "timeout_ms": { "type": "integer", "minimum": 1 },
+                "timeout_ms": { "type": "integer", "minimum": 1, "description": "Time limit of each network request. Rendering has its own limit, set by web_search.fetch.rendered.timeout_ms (60 seconds by default)" },
                 "render": { "type": "boolean", "description": "Use the explicit rendered-fetch command adapter configured by BCODE_WEB_RENDER_COMMAND" },
-                "prompt": { "type": "string", "description": "Optional question or extraction prompt to carry alongside fetched content" },
-                "provider": { "type": "string", "description": "Reserved provider override for prompted extraction; plain fetch currently returns content plus prompt metadata" }
+                "prompt": { "type": "string", "description": "Optional question about the page. When a Gemini or Perplexity API key is configured, this sends the page's text (up to 40,000 characters), title and address together with the prompt to that provider, which answers in prompt_response. Leave it out, or set provider to none or content, to keep the page content from being sent" },
+                "provider": { "type": "string", "description": "Which provider receives the page content to answer the prompt: gemini, perplexity, none or content to send it to nobody, or auto (the default) for Gemini, then Perplexity, whichever has a key. Has no effect without a prompt" }
             }
         }),
     }
@@ -2509,22 +2866,70 @@ fn provider_key(
         .ok_or(WebError::MissingProvider)
 }
 
-fn client(timeout_ms: Option<u64>) -> Result<Client, WebError> {
-    Client::builder()
-        .timeout(Duration::from_millis(
-            timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).max(1),
-        ))
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(WebError::Network)
+fn time_limit(timeout_ms: Option<u64>, config: &WebSearchConfig) -> Duration {
+    Duration::from_millis(
+        timeout_ms
+            .or(config.timeout_ms)
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .max(1),
+    )
 }
 
-async fn checked_text(response: reqwest::Response) -> Result<String, WebError> {
+/// A client for pages. The addresses it is redirected to are recorded in `hops`.
+fn page_client(
+    timeout_ms: Option<u64>,
+    config: &WebSearchConfig,
+    hops: &RedirectHops,
+) -> Result<Client, WebError> {
+    build_client(timeout_ms, config, hops.policy())
+}
+
+/// A client for services that are given a key or an address. It follows no redirect, which would
+/// take them to another host.
+fn provider_client(timeout_ms: Option<u64>, config: &WebSearchConfig) -> Result<Client, WebError> {
+    build_client(timeout_ms, config, reqwest::redirect::Policy::none())
+}
+
+fn build_client(
+    timeout_ms: Option<u64>,
+    config: &WebSearchConfig,
+    redirect: reqwest::redirect::Policy,
+) -> Result<Client, WebError> {
+    let builder = Client::builder()
+        .timeout(time_limit(timeout_ms, config))
+        .redirect(redirect)
+        // The page a redirect leads to is not told the address, which can hold a token.
+        .referer(false)
+        .user_agent(USER_AGENT);
+    #[cfg(test)]
+    let builder = config
+        .endpoints
+        .hosts
+        .iter()
+        .fold(builder.no_proxy(), |builder, (host, (_, server))| {
+            builder.resolve(host, *server)
+        });
+    Ok(builder.build()?)
+}
+
+/// A header value that is not shown in debug output.
+fn secret_header(value: &str) -> Result<HeaderValue, WebError> {
+    let mut header = HeaderValue::from_str(value).map_err(|_| {
+        WebError::InvalidRequest("the API key holds characters a header cannot carry".to_owned())
+    })?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+/// The body of a successful response to a request made with `api_key`.
+async fn checked_text(response: reqwest::Response, api_key: &str) -> Result<String, WebError> {
     let status = response.status();
     let body = response.text().await?;
     if status.is_success() {
         Ok(body)
     } else {
+        // Redacted before it is cut, which could leave a part of the key.
+        let body = Redactor::new([api_key.to_owned()]).text(&body);
         Err(WebError::Http {
             status: status.as_u16(),
             body: truncate_chars(&body, 1_000),
@@ -2931,6 +3336,9 @@ bcode_plugin_sdk::declared_plugin!(
     )],
     frontend = product_registrations(),
 );
+#[cfg(test)]
+mod privacy_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3379,6 +3787,19 @@ mod tests {
     }
 
     #[test]
+    fn the_fetch_schema_says_where_page_content_goes() {
+        let definition = fetch_tool_definition();
+        let properties = &definition.input_schema["properties"];
+        for field in ["prompt", "provider"] {
+            let description = properties[field]["description"].as_str().expect("text");
+            assert!(description.contains("page content"), "{field}");
+            assert!(description.contains("Gemini"), "{field}");
+            assert!(description.contains("none"), "{field}");
+        }
+        assert!(definition.description.contains("r.jina.ai"));
+    }
+
+    #[test]
     fn conventional_exa_environment_fallback_is_available_and_redacted() {
         let _env = ExaEnvGuard::set(Some("environment-fallback-secret"));
         let config = WebSearchConfig {
@@ -3522,6 +3943,7 @@ mod tests {
                 extraction: "plain".to_string(),
                 prompt: None,
                 prompt_response: None,
+                notes: Vec::new(),
             },
             "test-fetch",
             "fetch",
@@ -3773,7 +4195,7 @@ mod tests {
     #[test]
     fn jina_reader_url_wraps_original_url() {
         assert_eq!(
-            jina_reader_url("https://example.com/docs"),
+            jina_reader_url(&Endpoints::default().jina, "https://example.com/docs"),
             "https://r.jina.ai/http://https://example.com/docs"
         );
     }

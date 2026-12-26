@@ -19,6 +19,7 @@ bcode_model_provider_runtime = { workspace = true }
 bcode_plugin_sdk = { workspace = true, features = ["tui"] }
 bcode_provider_auth_models = { workspace = true }
 bcode_tool = { workspace = true }
+bcode_tool_runtime = { workspace = true }
 bcode_tui_components = { workspace = true, features = [
     "tool-card",
 ], optional = true }
@@ -28,10 +29,11 @@ reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "time"] }
 
 [dev-dependencies]
 futures = { workspace = true, features = ["executor"] }
+tempfile = { workspace = true }
 tokio   = { workspace = true, features = ["rt"] }
 
 [features]

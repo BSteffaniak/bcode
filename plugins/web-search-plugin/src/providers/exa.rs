@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SEARCH_ENDPOINT: &str = "https://api.exa.ai/search";
+pub const SEARCH_ENDPOINT: &str = "https://api.exa.ai/search";
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_CONTENT_CHARACTERS: usize = 500;
@@ -165,15 +165,7 @@ pub struct SearchInput<'a> {
     pub provider_options: Option<Value>,
 }
 
-pub async fn search(
-    client: &Client,
-    api_key: &str,
-    input: SearchInput<'_>,
-) -> Result<Vec<NormalizedResult>, WebError> {
-    search_at_endpoint(client, api_key, input, SEARCH_ENDPOINT).await
-}
-
-async fn search_at_endpoint(
+pub async fn search_at_endpoint(
     client: &Client,
     api_key: &str,
     input: SearchInput<'_>,
@@ -184,7 +176,7 @@ async fn search_at_endpoint(
     let response = client
         .post(endpoint)
         .header("Accept", "application/json")
-        .header("x-api-key", api_key)
+        .header("x-api-key", crate::secret_header(api_key)?)
         .json(&body)
         .send()
         .await?;
@@ -212,7 +204,7 @@ async fn search_at_endpoint(
             code if code >= 500 => "Exa is temporarily unavailable".to_string(),
             _ => format!(
                 "Exa rejected the search request: {}",
-                sanitize_error_body(&response_body)
+                sanitize_error_body(&response_body, api_key)
             ),
         };
         return Err(WebError::Http {
@@ -240,8 +232,9 @@ async fn read_bounded_body(
         .map_err(|_| WebError::InvalidRequest("Exa returned non-UTF-8 content".to_string()))
 }
 
-fn sanitize_error_body(body: &str) -> String {
-    let text = html_text(body);
+fn sanitize_error_body(body: &str, api_key: &str) -> String {
+    // Redacted before it is cut, which could leave a part of the key.
+    let text = html_text(&crate::Redactor::new([api_key.to_owned()]).text(body));
     let text = text
         .split_whitespace()
         .filter(|part| !part.to_ascii_lowercase().contains("api_key"))
@@ -999,7 +992,7 @@ mod tests {
             .timeout(Duration::from_secs(30))
             .build()
             .expect("client");
-        let basic = search(
+        let basic = search_at_endpoint(
             &client,
             &api_key,
             SearchInput {
@@ -1011,6 +1004,7 @@ mod tests {
                 safe_search: None,
                 provider_options: None,
             },
+            SEARCH_ENDPOINT,
         )
         .await
         .expect("live basic Exa search");
@@ -1031,7 +1025,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let rich = search(
+        let rich = search_at_endpoint(
             &client,
             &api_key,
             SearchInput {
@@ -1047,6 +1041,7 @@ mod tests {
                     "max_characters": 500
                 })),
             },
+            SEARCH_ENDPOINT,
         )
         .await
         .expect("live filtered Exa search");
@@ -1127,7 +1122,7 @@ mod tests {
     #[test]
     fn provider_error_sanitization_is_bounded_and_removes_key_markers() {
         let body = format!("bad api_key=secret {}", "x".repeat(1_000));
-        let sanitized = sanitize_error_body(&body);
+        let sanitized = sanitize_error_body(&body, "test-key");
         assert!(!sanitized.contains("api_key"));
         assert!(sanitized.chars().count() <= 500);
     }
