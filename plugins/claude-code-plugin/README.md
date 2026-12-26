@@ -134,6 +134,10 @@ interrupts and tool-queue drains are never queued behind it.
   interaction, status reinspection on continuation, local-flow cancellation
   without logout or credential deletion. Sensitive auth input is rejected rather
   than sent as ordinary stream text.
+* A turn that ends with `usage_limit_reached` reports a [usage
+  limit](../../docs/managed-external-sessions.md#usage-limits), with the reset and the kind of limit from
+  the `rate_limit_event` before it. A rate limit or an overloaded server without such a limit stays
+  an ordinary failure.
 
 ## Integration gaps and constraints
 

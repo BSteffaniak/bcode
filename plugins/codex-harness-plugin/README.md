@@ -124,7 +124,7 @@ Normalization follows `docs/claude-code-native-parity-contract.md`:
 * `item/agentMessage/delta` and `item/reasoning/summaryTextDelta` become the transient `live`
   sidecar keyed by the same item id (bounded, coalesced; dropped rather than queued under
   pressure). The transport reader merges adjacent deltas and drops notifications the adapter
-  does not interpret (output deltas, diffs, rate limits, warnings), so streaming cannot
+  does not interpret (output deltas, diffs, warnings), so streaming cannot
   exhaust the bounded queue. A waiting observe holds a live-only page for up to 10 ms, and not
   at all after 80 ms without a live flush.
 * Pages with nothing to transfer carry no retention page and return the current cursor
@@ -135,6 +135,10 @@ Normalization follows `docs/claude-code-native-parity-contract.md`:
   `native_usage_limit`, `native_rate_limited`, `native_context_window`,
   `native_connection_failed`, `native_turn_failed`); native error text is never retained.
   Status, execution and acceptance evidence produce no transcript item.
+* A turn that ends with `usageLimitExceeded` also reports a [usage
+  limit](../../docs/managed-external-sessions.md#usage-limits), with the reset of the used-up window
+  from the last `account/rateLimits/updated`. Of those notifications only the used share and the
+  reset of the two windows are kept. `sessionBudgetExceeded` is not reset, and so is none.
 * A successful turn whose last message has no phase (providers without message phases) uses
   that message as foreground output only when no `final_answer` arrived; commentary never is.
 

@@ -13,6 +13,9 @@ remain `None` rather than being estimated or fabricated.
 Retry metadata is diagnostic and does not authorize an automatic retry. Retry/fallback policy owns
 that decision and must still honor whole-turn cancellation and safety constraints.
 
+Sessions of native agents are apart from this: when the usage limit of a subscription ends a turn,
+the session waits and [goes on after the reset](managed-external-sessions.md#usage-limits).
+
 ## Application-owned limiters
 
 `ApplicationRateLimiter` receives the complete transport-independent `AgentTurnRequest`, including
