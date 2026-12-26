@@ -921,3 +921,65 @@ async fn a_pooled_connection_whose_daemon_stopped_sends_once_more_on_a_fresh_one
     assert_eq!(server.requests.load(Ordering::SeqCst), 3);
     assert_eq!(server.client.daemon_presence(), crate::DaemonPresence::Live);
 }
+
+/// Invoke a command whose deadline the client gives up after about two seconds.
+async fn invoke_with_a_short_deadline(
+    client: &BcodeClient,
+) -> bcode_command::application::CommandInvocationOutcome {
+    use bcode_command::application::{CommandApplication as _, CommandInvocationRequest};
+    client
+        .invoke_command(CommandInvocationRequest {
+            plugin_id: "test.command".into(),
+            invocation_id: "short-deadline".into(),
+            agent_id: None,
+            launch_root: None,
+            deadline_ms: 1,
+            command: bcode_command::InvokeCommandRequest {
+                command_id: "effect".into(),
+                args: std::collections::BTreeMap::new(),
+                context: None,
+            },
+        })
+        .await
+        .outcome
+}
+
+#[tokio::test]
+async fn a_deadline_that_ends_before_the_command_is_sent_is_a_known_failure() {
+    use bcode_command::application::CommandInvocationOutcome;
+    // This daemon accepts the connection, but never answers the handshake.
+    let directory = tempfile::Builder::new()
+        .prefix("bcl-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket_dir = directory.path().join("private");
+    crate::ipc_test_support::create_socket_directory(&socket_dir).unwrap();
+    let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket_dir.join("slow.sock"));
+    let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
+    let client = BcodeClient::new(endpoint).with_connect_timeout(Duration::from_secs(60));
+    let accept = async {
+        let _stream = listener.accept().await.unwrap();
+        std::future::pending::<()>().await;
+    };
+    let outcome = tokio::select! {
+        outcome = invoke_with_a_short_deadline(&client) => outcome,
+        () = accept => unreachable!(),
+    };
+    let CommandInvocationOutcome::Failed(failure) = outcome else {
+        panic!("nothing was sent: {outcome:?}");
+    };
+    assert!(failure.message.contains("was not sent"), "{failure:?}");
+}
+
+#[tokio::test]
+async fn a_deadline_that_ends_after_the_command_is_sent_leaves_the_outcome_unknown() {
+    use bcode_command::application::CommandInvocationOutcome;
+    // Without permits the server reads the command and does not answer.
+    let server = Server::new(Reply::Pong);
+    let outcome = invoke_with_a_short_deadline(&server.client).await;
+    assert!(
+        matches!(outcome, CommandInvocationOutcome::Unknown(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+}

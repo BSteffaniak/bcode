@@ -2416,6 +2416,33 @@ mod runtime_context_auth_tests {
     }
 
     #[tokio::test]
+    async fn a_command_that_was_never_sent_has_failed() {
+        use bcode_command::application::{
+            CommandApplication as _, CommandInvocationOutcome, CommandInvocationRequest,
+        };
+        let mut client = BcodeClient::default_endpoint_without_runtime_context();
+        client.runtime_context_error = Some("Configuration unavailable".to_owned());
+        let result = client
+            .invoke_command(CommandInvocationRequest {
+                plugin_id: "test.command".into(),
+                invocation_id: "never-sent".into(),
+                agent_id: None,
+                launch_root: None,
+                deadline_ms: 1000,
+                command: bcode_command::InvokeCommandRequest {
+                    command_id: "effect".into(),
+                    args: BTreeMap::new(),
+                    context: None,
+                },
+            })
+            .await;
+        let CommandInvocationOutcome::Failed(failure) = result.outcome else {
+            panic!("a command that was never sent has a known outcome: {result:?}");
+        };
+        assert_eq!(failure.code, "session_transport_unavailable");
+    }
+
+    #[tokio::test]
     async fn invalid_runtime_context_blocks_connection_before_transport() {
         let mut client = BcodeClient::new(default_endpoint());
         client.runtime_context_error = Some("Configuration unavailable".to_owned());
@@ -12902,12 +12929,13 @@ impl bcode_session_import::application::ImportApplication for BcodeClient {
 // Connection-local command control; no caller authority crosses sockets.
 mod command_control {
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use tokio::sync::{mpsc, oneshot};
 
-    use super::{BcodeClient, ClientError};
+    use super::{BcodeClient, ClientConnection, ClientError};
     use bcode_ipc::{
         EnvelopeKind, Request, Response, ResponsePayload, decode_response, recv_envelope,
         request_envelope, send_envelope,
@@ -12989,6 +13017,36 @@ mod command_control {
         }
     }
 
+    /// A connection for `request`, attached to its session if it has one.
+    async fn connect(
+        client: &BcodeClient,
+        request: &bcode_command::application::CommandInvocationRequest,
+    ) -> Result<ClientConnection, ClientError> {
+        let mut connection = client.connect("bcode-command-context").await?;
+        if let Some(session) = request
+            .command
+            .context
+            .as_ref()
+            .and_then(bcode_command::CommandInvocationContext::session)
+        {
+            connection.attach_session_recent(session, 1).await?;
+        }
+        Ok(connection)
+    }
+
+    /// The result of an invocation that failed before the command was sent: it had no effects.
+    fn not_sent(
+        invocation_id: String,
+        error: ClientError,
+    ) -> bcode_command::application::CommandInvocationResult {
+        let mut failure = super::command_application_failure(error);
+        failure.message = format!("The command was not sent. {}", failure.message);
+        bcode_command::application::CommandInvocationResult {
+            invocation_id,
+            outcome: bcode_command::application::CommandInvocationOutcome::Failed(failure),
+        }
+    }
+
     pub async fn invoke(
         client: &BcodeClient,
         request: bcode_command::application::CommandInvocationRequest,
@@ -12999,16 +13057,9 @@ mod command_control {
             .register(&request.invocation_id, sender)?;
         let timeout = Duration::from_millis(request.deadline_ms.min(900_000))
             .saturating_add(Duration::from_secs(2));
+        let sent = AtomicBool::new(false);
         let work = async {
-            let mut connection = client.connect("bcode-command-context").await?;
-            if let Some(session) = request
-                .command
-                .context
-                .as_ref()
-                .and_then(bcode_command::CommandInvocationContext::session)
-            {
-                connection.attach_session_recent(session, 1).await?;
-            }
+            let connection = connect(client, &request).await?;
             let invoke_id = connection.next_request_id;
             let cancel_id = invoke_id
                 .checked_add(1)
@@ -13016,8 +13067,11 @@ mod command_control {
             let request = Request::InvokeApplicationCommand {
                 request: Box::new(request),
             };
+            let request = request_envelope(invoke_id, &request)?;
             let (mut reader, mut writer) = switchy_async::io::split(connection.stream);
-            send_envelope(&mut writer, &request_envelope(invoke_id, &request)?).await?;
+            // Even a send that fails may have reached the daemon.
+            sent.store(true, Ordering::Relaxed);
+            send_envelope(&mut writer, &request).await?;
             let mut cancel_reply = None;
             let mut cancel_sent = false;
             let mut terminal = None;
@@ -13070,8 +13124,14 @@ mod command_control {
                 return project(response);
             }
         };
-        tokio::time::timeout(timeout, work)
+        let result = tokio::time::timeout(timeout, work)
             .await
-            .map_err(|_| ClientError::RequestTimeout { timeout })?
+            .unwrap_or(Err(ClientError::RequestTimeout { timeout }));
+        match result {
+            Err(error) if !sent.load(Ordering::Relaxed) => {
+                Ok(not_sent(registration.id.clone(), error))
+            }
+            result => result,
+        }
     }
 }
