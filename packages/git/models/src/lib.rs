@@ -129,7 +129,8 @@ pub enum ChangeKind {
 }
 
 impl ChangeKind {
-    /// Decode a porcelain status letter.
+    /// Decode a porcelain status letter. Any other character, including `.`, is
+    /// [`Self::Unmodified`].
     #[must_use]
     pub const fn from_code(code: char) -> Self {
         match code {
@@ -144,7 +145,7 @@ impl ChangeKind {
         }
     }
 
-    /// Porcelain status letter.
+    /// Porcelain status letter; a space for [`Self::Unmodified`], as in `git status --short`.
     #[must_use]
     pub const fn code(self) -> char {
         match self {
@@ -222,16 +223,19 @@ pub struct StatusEntry {
     pub orig_path: Option<String>,
     /// Entry classification.
     pub kind: StatusEntryKind,
-    /// Change between `HEAD` and the index.
+    /// Change between `HEAD` and the index. For a conflicted path, our side of the `XY`
+    /// unmerged code instead.
     pub index: ChangeKind,
-    /// Change between the index and the worktree.
+    /// Change between the index and the worktree. For a conflicted path, their side of the
+    /// `XY` unmerged code instead.
     pub worktree: ChangeKind,
     /// Whether the path is a submodule.
     pub submodule: bool,
 }
 
 impl StatusEntry {
-    /// Whether the index differs from `HEAD` for this path.
+    /// Whether an ordinary, renamed or copied entry has a change between `HEAD` and the index.
+    /// Always `false` for conflicted paths.
     #[must_use]
     pub fn has_staged(&self) -> bool {
         matches!(
@@ -240,7 +244,8 @@ impl StatusEntry {
         ) && self.index != ChangeKind::Unmodified
     }
 
-    /// Whether the worktree differs from the index, including untracked files.
+    /// Whether the worktree differs from the index, including untracked files. Conflicted
+    /// paths always count; ignored ones never do.
     #[must_use]
     pub fn has_unstaged(&self) -> bool {
         match self.kind {
@@ -264,7 +269,8 @@ impl StatusEntry {
         matches!(self.kind, StatusEntryKind::Untracked)
     }
 
-    /// Whether the worktree side is (or index side was) an intent-to-add entry.
+    /// Whether this is an intent-to-add entry (`git add --intent-to-add`): unmodified in the
+    /// index and added in the worktree.
     #[must_use]
     pub fn is_intent_to_add(&self) -> bool {
         self.index == ChangeKind::Unmodified && self.worktree == ChangeKind::Added
@@ -294,7 +300,7 @@ pub struct StatusSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffFileStatus {
-    /// Content modified.
+    /// Changed in place (content, mode or type); also any status without its own variant.
     Modified,
     /// Newly added.
     Added,
@@ -323,9 +329,9 @@ pub enum DiffLineKind {
 pub struct DiffLine {
     /// Line kind.
     pub kind: DiffLineKind,
-    /// Old-side line number.
+    /// Old-side line number, absent for added lines.
     pub old_line: Option<u32>,
-    /// New-side line number.
+    /// New-side line number, absent for removed lines.
     pub new_line: Option<u32>,
     /// Content without the unified-diff marker or trailing newline.
     pub content: String,
@@ -364,9 +370,11 @@ impl DiffHunk {
 /// Parsed diff for one file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffFile {
-    /// Old path, absent for additions.
+    /// Old path. Absent for additions shown with `---`/`+++` lines; an added empty or binary
+    /// file still has one, so use `status` to detect additions.
     pub old_path: Option<String>,
-    /// New path, absent for deletions.
+    /// New path. Absent for deletions shown with `---`/`+++` lines; a deleted empty or binary
+    /// file still has one, so use `status` to detect deletions.
     pub new_path: Option<String>,
     /// File status.
     pub status: DiffFileStatus,
@@ -380,7 +388,7 @@ pub struct DiffFile {
     pub deletions: u32,
     /// Whether git reported a binary difference.
     pub is_binary: bool,
-    /// Raw extended header lines (`diff --git` through `+++`), for patch reconstruction.
+    /// Raw header lines, from `diff --git` up to the first hunk, for patch reconstruction.
     pub header: Vec<String>,
     /// Hunks in order.
     pub hunks: Vec<DiffHunk>,
@@ -452,7 +460,8 @@ impl std::iter::Sum for LineStats {
     }
 }
 
-/// A path changed by a commit or stash, from a name-status listing.
+/// A path changed by a commit, stash, revision range or the index, from a name-status
+/// listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangedFile {
     /// New path.
@@ -573,7 +582,8 @@ pub struct Tag {
     pub annotated: bool,
     /// Tag message subject or commit subject.
     pub summary: String,
-    /// Creation time, seconds since the Unix epoch.
+    /// Tagger time of an annotated tag, else committer time of the commit, in seconds since
+    /// the Unix epoch.
     pub time: i64,
 }
 
@@ -609,7 +619,8 @@ pub struct ReflogEntry {
     pub short_oid: String,
     /// Operation description.
     pub message: String,
-    /// Time, seconds since the Unix epoch.
+    /// Committer time of that commit (not when `HEAD` moved to it), seconds since the Unix
+    /// epoch.
     pub time: i64,
 }
 
@@ -641,7 +652,8 @@ pub struct Worktree {
 pub struct Submodule {
     /// Path relative to the superproject root.
     pub path: String,
-    /// Checked out commit.
+    /// Commit reported by git: the checked out one, or the recorded one when not
+    /// initialized. All zeros when conflicted.
     pub oid: String,
     /// State prefix.
     pub state: SubmoduleState,
@@ -844,7 +856,7 @@ impl CommitMessageSource {
         }
     }
 
-    /// Source with a configuration name.
+    /// Source with a configuration name, ignoring ASCII case and surrounding whitespace.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL
@@ -852,7 +864,8 @@ impl CommitMessageSource {
             .find(|source| source.name().eq_ignore_ascii_case(name.trim()))
     }
 
-    /// Whether the text is a draft someone wrote rather than one git generated.
+    /// Whether the source is a draft (environment, bcode or lazygit), whose `#` lines are
+    /// content. Git's message files and the commit template are not drafts.
     #[must_use]
     pub const fn is_draft(self) -> bool {
         matches!(self, Self::Env | Self::BcodeDraft | Self::LazygitDraft)
@@ -869,7 +882,8 @@ pub enum ResetMode {
     Mixed,
     /// Move `HEAD`, reset the index and worktree.
     Hard,
-    /// Like hard, but refuse to discard local changes that would be overwritten.
+    /// Move `HEAD`, reset the index and update files that differ between the two commits,
+    /// keeping other local changes; refuses if one of those files has local changes.
     Keep,
 }
 
