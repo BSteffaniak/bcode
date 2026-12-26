@@ -63,10 +63,6 @@ a specific model. `/v1/brouter/introspection` shows live/cache provider resource
 `/v1/brouter/status` summarizes active defaults. `/metrics` exposes basic
 Prometheus text metrics from telemetry events.
 
-Anthropic conversion does not forward tool definitions or `tool` messages, and
-streaming can lose output. Anthropic and `openai-codex` providers ignore
-`tool_choice` and `response_format`.
-
 ## Development
 
 Use a normal Rust toolchain for builds and tests, and Clippier for formatting
@@ -150,7 +146,6 @@ http://127.0.0.1:8080/v1
 ## Config validation
 
 ```sh
-cargo run -p brouter_cli -- print-example-config > brouter.toml
 cargo run -p brouter_cli -- check-config --config brouter.toml
 cargo run -p brouter_cli -- check-config --strict --json --config brouter.toml
 cargo run -p brouter_cli -- doctor --config brouter.toml
@@ -159,7 +154,8 @@ cargo run -p brouter_cli -- doctor --config brouter.toml
 `check-config` (or `validate`) reports what `serve` reports at the start. These
 are errors: unknown settings, unknown objectives, intents, presets and
 capabilities in rules and selectors, selectors without a condition, and numbers
-that make no sense. All of them are listed at once. These are warnings: settings
+that make no sense. An unknown setting is reported alone, the others are listed
+at once. These are warnings: settings
 without effect, references to unknown models and providers, missing environment
 variables, models without a context window or with only one known price, and
 similar. `--strict` turns warnings into a non-zero exit. `doctor` also checks
@@ -278,6 +274,10 @@ model = "qwen2.5-coder:7b"
 context_window = 32768
 capabilities = ["chat", "code", "local"]
 ```
+
+Unset the API key variables named in [Build and run](#build-and-run) first.
+brouter adds a provider for each one that is set, even with a config file, and
+could then send prompts to paid cloud models.
 
 A request is rejected when no model has every capability it needs. Add `tools`,
 `json` (for `response_format`), or `reasoning` (for prompts detected as
