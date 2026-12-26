@@ -549,7 +549,7 @@ pub fn stats(stats: &FeedbackStats, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The item's attachments, with where each is stored, and how many notes it has.
+/// The item's attachments, with where each is stored, and its latest notes.
 fn attachments_and_notes(out: &mut String, item: &FeedbackItem) {
     if !item.attachments.is_empty() {
         let _ = writeln!(out, "\nAttachments:");

@@ -5,7 +5,8 @@
 //! Feedback command line shared by `bcode feedback` and the standalone `bcode-feedback`.
 //!
 //! Every command goes through the daemon's `feedback/v1` service, acting for the
-//! person. `submit` records the item together with the decision to triage it, so neither is
+//! person, except that `resolve` and `note --as-agent` record an agent's work, as does the
+//! note `fix` and `investigate` leave about their session. `submit` records the item together with the decision to triage it, so neither is
 //! lost when triage cannot run now, then delivers it to the single intake session as a
 //! follow-up turn whose context blocks carry the item id, application and facets. What cannot
 //! be delivered now stays queued and the daemon delivers it later; `show` and `inbox` say
@@ -16,8 +17,8 @@
 //! Fields set with `set` stay the person's whatever later triage says.
 //!
 //! `fix` and `investigate` start an agent session on items, in the repository given with
-//! `--repo` or configured for the item's application, with a prompt carrying everything
-//! recorded about them. The session is noted on each item; the agent records what it found
+//! `--repo` or configured for the item's application, with a prompt carrying what is
+//! recorded about them, sensitive values withheld. The session is noted on each item; the agent records what it found
 //! and, when fixing, marks the item agent-resolved, which puts it in `inbox` to verify.
 //!
 //! Applications that do not link Bcode shell out to `bcode-feedback submit`, passing a
@@ -72,7 +73,7 @@ pub struct FeedbackCli {
 pub enum FeedbackCommand {
     /// Record feedback and hand it to the intake agent for triage.
     Submit(SubmitArgs),
-    /// List feedback, newest first.
+    /// List feedback, newest first unless --sort says otherwise.
     List(ListArgs),
     /// Show one item.
     Show {
@@ -82,8 +83,9 @@ pub enum FeedbackCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Items an agent resolved that await your verification, items with open questions, and
-    /// triaged items ready for an agent.
+    /// Items an agent resolved that await your verification, items with open questions,
+    /// triaged items ready for an agent, and untriaged items whose triage is blocked or
+    /// retrying, or that have no triage request.
     Inbox {
         /// Print JSON.
         #[arg(long)]
@@ -93,8 +95,9 @@ pub enum FeedbackCommand {
     ///
     /// The session works in a new worktree, named after the items, of the repository given
     /// with --repo or configured for the item's application (--no-worktree works in the
-    /// repository itself). It gets everything recorded about the items and is noted on each
-    /// item. It opens in the TUI unless --headless is given.
+    /// repository itself). It gets what is recorded about the items, with sensitive values
+    /// withheld, and is noted on each item. `bcode feedback` opens it in the TUI unless
+    /// --headless or --json is given or output is not a terminal.
     Fix(work::WorkArgs),
     /// Start an agent session that investigates items and records the cause and a proposed
     /// fix as notes, changing no files. It works in the repository itself, without a worktree.
@@ -228,7 +231,8 @@ pub enum FeedbackCommand {
 }
 
 impl FeedbackCommand {
-    /// Whether the command admits agent turns, so a launch's execution mode applies to it.
+    /// Whether the command is `fix` or `investigate`, to whose agent turns a launch's
+    /// execution mode applies.
     #[must_use]
     pub const fn admits_turns(&self) -> bool {
         matches!(self, Self::Fix(_) | Self::Investigate(_))
@@ -477,7 +481,8 @@ pub struct Execution {
 /// What the host should do after a command.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOutcome {
-    /// A session the command started, for the host to open interactively.
+    /// A session `fix` or `investigate` started, for the host to open interactively; absent
+    /// when the session runs in the background.
     pub open_session: Option<SessionId>,
 }
 
@@ -487,13 +492,17 @@ pub struct RunOutcome {
 /// installed Bcode's ([`BcodeClient::for_installed_bcode`]).
 ///
 /// # Errors
-/// Returns a printable message when the daemon, the feedback service, the intake session, or
-/// a started agent session cannot complete the command.
+/// Returns a printable message when the input is unusable (such as invalid request JSON, a
+/// missing attachment path or no repository to work in), or when the daemon, the feedback
+/// service, the intake session, a worktree or a started agent session cannot complete the
+/// command. After `submit` has recorded an item, a failed attachment or delivery is only
+/// reported on stderr.
 pub async fn run(cli: FeedbackCli, client: &BcodeClient) -> Result<RunOutcome, String> {
     run_with_execution(cli, client, Execution::default()).await
 }
 
-/// Run one command through `client`; agent turns it admits use `execution`.
+/// Run one command through `client`; the agent turns of `fix` and `investigate` use
+/// `execution`.
 ///
 /// # Errors
 /// See [`run`].
@@ -856,7 +865,7 @@ async fn inbox(client: &BcodeClient, json: bool) -> Result<(), String> {
     )
 }
 
-/// An untriaged item whose triage is blocked, retrying after failures, or was never asked for.
+/// An untriaged item whose triage is blocked, retrying after failures, or has no request.
 fn needs_attention(item: &FeedbackItem) -> bool {
     item.triage_dispatch.as_ref().is_none_or(|dispatch| {
         dispatch.state == TriageDispatchState::Blocked || dispatch.is_retrying()

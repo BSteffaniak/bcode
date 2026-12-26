@@ -1,5 +1,5 @@
-//! Commands that change an item after it was recorded: `edit`, `attach`, `detach`, `note`,
-//! `answer`, `set` and `history`.
+//! Commands that change an item after it was recorded (`edit`, `attach`, `detach`, `note`,
+//! `answer`, `set` and `resolve`), and `history`, which shows the changes.
 
 use std::collections::BTreeSet;
 use std::io::{IsTerminal as _, Read as _};
@@ -89,7 +89,8 @@ pub struct NoteArgs {
 pub struct AnswerArgs {
     /// Item id, such as fb-12.
     pub id: FeedbackId,
-    /// Which unanswered question, from 1, as `show` numbers them; needed when there are several.
+    /// Which unanswered question, from 1, as `show` numbers them; needed when there are several,
+    /// unless they are asked in the terminal.
     #[arg(long, short)]
     pub question: Option<u32>,
     /// Keep the current triage instead of triaging again with the answer.
@@ -669,7 +670,7 @@ fn read_stdin() -> Result<String, String> {
     Ok(input)
 }
 
-/// Let the person edit `text` in $VISUAL or $EDITOR (vi by default) and return the result.
+/// Let the person edit `current` in $VISUAL or $EDITOR (vi by default) and return the result.
 fn in_editor(current: &str) -> Result<String, String> {
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))

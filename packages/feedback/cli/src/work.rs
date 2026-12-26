@@ -50,7 +50,8 @@ pub struct WorkArgs {
     /// `investigate` changes no files and always works in the repository.
     #[arg(long)]
     pub no_worktree: bool,
-    /// Print the prompt the agent would get and start nothing, to hand it to another agent.
+    /// Print a prompt for the items and start nothing, not even a worktree, to hand it to
+    /// another agent.
     #[arg(long, conflicts_with_all = ["headless", "wait"])]
     pub print_prompt: bool,
     /// Print JSON.
