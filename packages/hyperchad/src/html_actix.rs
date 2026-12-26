@@ -161,11 +161,12 @@ pub fn init_with_snapshot(
     )
 }
 
-/// Initialize the HTML/Actix application builder from daemon state.
+/// Initialize the HTML/Actix application builder with a daemon-backed router.
 ///
 /// # Errors
 ///
-/// Returns an error when initial daemon state cannot be loaded.
+/// Returns an error when the state's client fails to ensure that a daemon is available
+/// (see [`bcode_client::BcodeClient::ensure_daemon_available`]).
 pub async fn init(state: &HyperChadAppState) -> Result<AppBuilder, ClientError> {
     state.client().ensure_daemon_available().await?;
     Ok(with_browser_runtime(

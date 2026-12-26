@@ -204,7 +204,8 @@ pub struct BrowserSessionSnapshot {
     pub schema_version: u16,
     /// Backend observation lifetime; replace local state when this changes.
     pub epoch: SessionId,
-    /// Stable within the epoch for an unchanged complete observation.
+    /// Stable within the epoch for an unchanged complete observation, until a control request
+    /// consumes it or the session leaves the bounded cache.
     pub revision: u64,
     /// Complete replacement, never a patch or durable resume token. Omitted when the request
     /// named the effective revision (`?policy=<revision>`): the browser already installed it.

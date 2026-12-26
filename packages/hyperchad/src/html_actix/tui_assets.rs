@@ -138,7 +138,10 @@ impl TuiAssets {
     ///
     /// # Errors
     ///
-    /// Returns an error for missing, empty, oversized, invalid WASM, or escaping files.
+    /// Returns an error if the directory cannot be opened; if a file is missing, unreadable,
+    /// linked, escaping, empty, oversized, invalid WASM or non-UTF-8 text; if the files exceed
+    /// the total size limit; or if the manifest is invalid, unsupported or does not match
+    /// them.
     pub fn load(directory: &Path) -> Result<Self, String> {
         use std::io::Read as _;
 
@@ -224,7 +227,8 @@ impl TuiAssets {
         })
     }
 
-    /// Mount only the validated concrete files, preserving the default HTML renderer.
+    /// Mount the validated files and a `compatibility.json` handshake under `tui/` and
+    /// `tui/v1/`, preserving the default HTML renderer.
     #[must_use]
     pub fn with_routes(self, mut builder: AppBuilder) -> AppBuilder {
         for prefix in ["tui", "tui/v1"] {

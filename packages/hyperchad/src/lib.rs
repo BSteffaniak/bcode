@@ -44,7 +44,8 @@ use bcode_session_view_models::{
 use hyperchad::router::{RoutePath, RouteRequest, Router};
 use serde::Deserialize;
 
-/// Number of recent history events projected into the initial `HyperChad` snapshot.
+/// Maximum transcript projection items in one history window, including the initial one.
+/// A window scans at most four times as many source events.
 pub const INITIAL_HISTORY_EVENT_LIMIT: usize = 500;
 
 /// Delay between failed daemon watcher reconnection attempts.
@@ -537,7 +538,7 @@ impl HyperChadAppState {
 
     /// Install a bounded presentation policy exported by the native TUI adapter.
     ///
-    /// An empty policy leaves browser defaults in effect for standalone hosts.
+    /// Without an installed policy, as in standalone hosts, browser defaults stay in effect.
     /// # Errors
     /// Returns an error for oversized, malformed or unsupported policy envelopes.
     pub fn with_browser_policy(mut self, policy: &str) -> Result<Self, &'static str> {
@@ -709,7 +710,8 @@ impl HyperChadAppState {
     ///
     /// # Errors
     ///
-    /// Returns an error when the daemon cannot be reached or rejects the catalog request.
+    /// Returns an error when the catalog request fails, or when loading the snapshot of the
+    /// most recently updated session fails (see [`Self::session_snapshot`]).
     pub async fn initial_state(
         &self,
     ) -> Result<(SessionViewSnapshot, Vec<SessionSummary>), ClientError> {
@@ -736,7 +738,8 @@ impl HyperChadAppState {
     ///
     /// # Errors
     ///
-    /// Returns an error when the daemon cannot be reached or rejects the attach request.
+    /// Returns an error when the daemon cannot be reached, rejects the attach request or a
+    /// follow-up state request, or when interaction state cannot be loaded.
     pub fn session_snapshot(
         &self,
         session_id: bcode_session_models::SessionId,
@@ -3631,6 +3634,10 @@ fn live_update_view(
 }
 
 /// Configure scoped live snapshot rendering through a `HyperChad` renderer.
+///
+/// # Panics
+///
+/// Panics if called outside a Tokio runtime.
 #[cfg(feature = "renderer-html-actix")]
 pub fn configure_live_updates<R>(renderer: &R, state: &HyperChadAppState)
 where
