@@ -14,7 +14,10 @@ pub struct SkillApplicationFailure {
 /// Discovery supplied by the owning application without exposing registry internals.
 /// Session activation and invocation remain session-owned operations.
 pub trait SkillApplication: Sync {
-    /// Read the current skill inventory and discovery diagnostics.
+    /// Read the skill inventory and discovery diagnostics.
+    ///
+    /// The owning application discovers them when it starts, so later changes to skill files are
+    /// missing. A session discovers skills from its own working directory and can offer others.
     ///
     /// When skills are disabled, the result is an empty inventory, not an error.
     ///
