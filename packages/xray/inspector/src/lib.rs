@@ -42,7 +42,7 @@ pub enum PairingMode {
     /// Any visitor who can reach the listener may open the selected observation.
     #[default]
     Open,
-    /// Require a short-lived single-use launch ticket or code.
+    /// Require a single-use launch ticket or code that expires 45 seconds after launch.
     Required,
 }
 
@@ -50,13 +50,15 @@ pub enum PairingMode {
 #[derive(Clone, Debug)]
 pub struct LaunchOptions {
     /// Developer-only external built asset override.
+    ///
+    /// Launch fails if this is set on a non-Unix platform.
     pub asset_dir: Option<PathBuf>,
     /// Leave browser opening to the caller; pairing remains available.
     pub no_open: bool,
     /// Explicit permission to request sensitive capture. Ignored by [`start_demo`], which
     /// always enables deep capture of its synthetic data.
     pub deep: bool,
-    /// Finite host lifetime; expiry only stops observation.
+    /// Finite host lifetime, from 1 to 86400; expiry only stops observation.
     pub lifetime_seconds: u64,
     /// Explicitly open browser on serving host even over SSH. No browser is opened for a
     /// non-loopback listener or when `no_open` is set.
@@ -65,7 +67,7 @@ pub struct LaunchOptions {
     pub host: std::net::IpAddr,
     /// Listener port; zero selects an available port.
     pub port: u16,
-    /// Exact browser-facing IP, required for wildcard binding.
+    /// Exact browser-facing IP, required for wildcard binding, in the address family of `host`.
     pub advertise_host: Option<std::net::IpAddr>,
     /// Optional browser pairing; localhost access is open by default.
     pub pairing: PairingMode,
@@ -132,6 +134,9 @@ impl Drop for InspectorHandle {
 }
 
 /// Launch using the caller's exact public client; never select an alternate daemon.
+///
+/// The inspector URL and any pairing code are printed to standard error; the handle exposes
+/// neither.
 /// # Errors
 /// Returns invalid options, rejected authorization, unavailable assets, or host setup failure.
 pub async fn start(
@@ -142,6 +147,8 @@ pub async fn start(
     launch(Some(client), session_id, options).await
 }
 /// Launch explicitly synthetic in-memory evidence with no daemon or provider access.
+///
+/// Prints to standard error like [`start`].
 /// # Errors
 /// Returns invalid options or unavailable local assets/hosting.
 pub async fn start_demo(options: LaunchOptions) -> Result<InspectorHandle, InspectorError> {
