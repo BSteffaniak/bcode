@@ -72,6 +72,10 @@ pub struct Deskewed {
 /// # Errors
 ///
 /// * Leptonica fails, or Leptonica is not linked in this build
+///
+/// # Panics
+///
+/// * if Leptonica is linked and `image.data` is longer than `width * height`
 // Only const without a linked Tesseract, where the stand-in just returns an error.
 #[cfg_attr(not(bcode_tesseract_linked), allow(clippy::missing_const_for_fn))]
 pub fn background_normalize(image: &GrayImage) -> Result<GrayImage> {
@@ -80,9 +84,15 @@ pub fn background_normalize(image: &GrayImage) -> Result<GrayImage> {
 
 /// Adaptive local contrast normalization (`pixContrastNorm`) with tile size `tile`.
 ///
+/// A `tile` below 5 is raised to 5.
+///
 /// # Errors
 ///
 /// * Leptonica fails, or Leptonica is not linked in this build
+///
+/// # Panics
+///
+/// * if Leptonica is linked and `image.data` is longer than `width * height`
 // Only const without a linked Tesseract, where the stand-in just returns an error.
 #[cfg_attr(not(bcode_tesseract_linked), allow(clippy::missing_const_for_fn))]
 pub fn contrast_normalize(image: &GrayImage, tile: u32) -> Result<GrayImage> {
@@ -91,11 +101,16 @@ pub fn contrast_normalize(image: &GrayImage, tile: u32) -> Result<GrayImage> {
 
 /// Sauvola local binarization; the output uses 0 for ink and 255 for paper.
 ///
-/// `window_half_size` is typically 8-25 pixels, `factor` 0.2-0.5.
+/// `window_half_size` is typically 8-25 pixels, `factor` 0.2-0.5. A
+/// `window_half_size` below 2 is raised to 2.
 ///
 /// # Errors
 ///
 /// * Leptonica fails, or Leptonica is not linked in this build
+///
+/// # Panics
+///
+/// * if Leptonica is linked and `image.data` is longer than `width * height`
 // Only const without a linked Tesseract, where the stand-in just returns an error.
 #[cfg_attr(not(bcode_tesseract_linked), allow(clippy::missing_const_for_fn))]
 pub fn sauvola_binarize(
@@ -111,6 +126,10 @@ pub fn sauvola_binarize(
 /// # Errors
 ///
 /// * Leptonica fails, or Leptonica is not linked in this build
+///
+/// # Panics
+///
+/// * if Leptonica is linked and `image.data` is longer than `width * height`
 // Only const without a linked Tesseract, where the stand-in just returns an error.
 #[cfg_attr(not(bcode_tesseract_linked), allow(clippy::missing_const_for_fn))]
 pub fn deskew(image: &GrayImage) -> Result<Deskewed> {
@@ -125,6 +144,10 @@ pub fn deskew(image: &GrayImage) -> Result<Deskewed> {
 /// # Errors
 ///
 /// * Leptonica fails, or Leptonica is not linked in this build
+///
+/// # Panics
+///
+/// * if Leptonica is linked and `image.data` is longer than `width * height`
 // Only const without a linked Tesseract, where the stand-in just returns an error.
 #[cfg_attr(not(bcode_tesseract_linked), allow(clippy::missing_const_for_fn))]
 pub fn dewarp(image: &GrayImage) -> Result<Option<GrayImage>> {

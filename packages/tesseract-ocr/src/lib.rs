@@ -68,7 +68,8 @@ pub enum Error {
     #[error("failed to load bundled tesseract runtime '{version}': {message}")]
     LoadBundledRuntime { version: String, message: String },
 
-    /// A bundled runtime root override was relative, missing, or could not be canonicalized.
+    /// The bundled runtime root is unavailable: the override was relative or could not be
+    /// canonicalized, or, without an override, no root was found in the artifact's resources.
     #[error("bundled tesseract runtime root is invalid or unavailable")]
     BundledRuntimePathUnavailable,
 
@@ -83,8 +84,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// A bundled Tesseract runtime selected at compile time.
 ///
 /// Static bundled builds link one Tesseract version into the binary and embed
-/// its tessdata; dynamic bundled builds load a version's library and tessdata
-/// from a runtime tree.
+/// its tessdata (unless built with `BCODE_TESSDATA_PREFIX`); dynamic bundled
+/// builds load a version's library and tessdata from a runtime tree.
 #[derive(Clone, Debug)]
 pub struct TesseractRuntime {
     version: &'static str,
@@ -168,7 +169,7 @@ impl TesseractEngineBuilder {
         self
     }
 
-    /// Sets the OCR language code.
+    /// Sets the OCR language code. Defaults to `eng`.
     #[must_use]
     pub fn language(mut self, language: impl Into<String>) -> Self {
         self.language = language.into();
@@ -196,7 +197,8 @@ impl TesseractEngineBuilder {
         self
     }
 
-    /// Sets a Tesseract configuration variable.
+    /// Adds a Tesseract configuration variable, applied at recognition rather
+    /// than at initialization.
     #[must_use]
     pub fn variable(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.variables.push((name.into(), value.into()));
@@ -245,7 +247,8 @@ impl ConfiguredTesseractEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if Tesseract recognition fails.
+    /// Returns an error if a variable contains a NUL byte or is rejected, or if
+    /// Tesseract fails recognition or returns no text.
     pub fn recognize(&self, image: ImageView<'_>) -> Result<String> {
         self.engine.recognize(image, &self.recognition_options)
     }
@@ -259,11 +262,14 @@ impl ConfiguredTesseractEngine {
 
 impl TesseractRuntime {
     /// Loads the default bundled Tesseract runtime.
-    /// Loads the default bundled Tesseract runtime.
+    ///
+    /// If the catalog default is not enabled, this loads the catalog latest, or
+    /// failing that the first enabled version.
     ///
     /// # Errors
     ///
-    /// Returns an error if no bundled runtime is available.
+    /// Returns an error if no bundled version is enabled, or if the chosen one
+    /// fails to load (see [`Self::load_version`]).
     pub fn load_default() -> Result<Self> {
         let default = catalog_alias("default");
         if available_bundled_versions().contains(&default.as_str()) {
@@ -284,7 +290,8 @@ impl TesseractRuntime {
     ///
     /// # Errors
     ///
-    /// Returns an error if the latest bundled runtime is not available.
+    /// Returns an error if the latest bundled version is not enabled or fails to
+    /// load (see [`Self::load_version`]).
     pub fn load_latest() -> Result<Self> {
         Self::load_version(&catalog_alias("latest"))
     }
@@ -295,7 +302,9 @@ impl TesseractRuntime {
     ///
     /// Returns an error if:
     /// * the version was not selected by Cargo features
-    /// * a dynamic runtime's directory, library, or tessdata cannot be found or loaded
+    /// * the dynamic runtime root is invalid or unavailable
+    /// * a dynamic runtime's directory, library, or tessdata cannot be found or loaded,
+    ///   or resolves outside its expected directory
     pub fn load_version(version: &str) -> Result<Self> {
         let version = available_bundled_versions()
             .iter()
@@ -377,7 +386,7 @@ impl TesseractRuntime {
     }
 
     /// Returns the tessdata directory used by a dynamic runtime. Static
-    /// runtimes embed their tessdata and return `None`.
+    /// runtimes return `None`.
     #[must_use]
     pub fn tessdata_dir(&self) -> Option<&Path> {
         match &self.backend {
@@ -469,7 +478,7 @@ fn bundled_runtime_root() -> Result<PathBuf> {
     artifact_runtime_root().ok_or(Error::BundledRuntimePathUnavailable)
 }
 
-/// Returns `bcode-runtimes/tesseract` from this artifact's resources, confined to them.
+/// Always `None`: artifact resources need the `artifact-resources` feature.
 #[cfg(not(feature = "artifact-resources"))]
 const fn artifact_runtime_root() -> Option<PathBuf> {
     None
@@ -635,6 +644,7 @@ fn catalog_alias(name: &str) -> String {
         .to_string()
 }
 
+/// Tesseract OCR engine mode (OEM), chosen at initialization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i32)]
 pub enum EngineMode {
@@ -649,7 +659,8 @@ pub enum EngineMode {
 }
 
 impl EngineMode {
-    /// Converts a raw Tesseract OEM value to an engine mode.
+    /// Converts a raw Tesseract OEM value to an engine mode. Unknown values
+    /// become [`Self::Default`].
     #[must_use]
     pub const fn from_raw(value: i32) -> Self {
         match value {
@@ -669,7 +680,7 @@ pub enum PageSegMode {
     OsdOnly = 0,
     /// Automatic page segmentation with orientation and script detection.
     AutoOsd = 1,
-    /// Automatic page segmentation without orientation/script detection.
+    /// Automatic page segmentation without orientation/script detection or OCR.
     AutoOnly = 2,
     /// Fully automatic page segmentation without orientation/script detection.
     Auto = 3,
@@ -687,16 +698,17 @@ pub enum PageSegMode {
     CircleWord = 9,
     /// Treat the image as a single character.
     SingleChar = 10,
-    /// Sparse text mode.
+    /// Sparse text mode: find as much text as possible, in no particular order.
     SparseText = 11,
     /// Sparse text mode with orientation and script detection.
     SparseTextOsd = 12,
-    /// Raw line mode.
+    /// Raw line mode: a single text line, bypassing Tesseract-specific workarounds.
     RawLine = 13,
 }
 
 impl PageSegMode {
-    /// Converts a raw Tesseract PSM value to a page segmentation mode.
+    /// Converts a raw Tesseract PSM value to a page segmentation mode. Unknown
+    /// values become [`Self::Auto`].
     #[must_use]
     pub const fn from_raw(value: i32) -> Self {
         match value {
@@ -721,7 +733,9 @@ impl PageSegMode {
 /// Initialization options for a Tesseract API session.
 #[derive(Clone, Debug)]
 pub struct InitOptions {
-    /// Optional tessdata directory. Defaults to `resolve_tessdata_dir()`.
+    /// Optional tessdata directory. Without one, a dynamic runtime uses its own
+    /// tessdata; a linked backend uses embedded traineddata for the language,
+    /// else the build-time `BCODE_TESSDATA_PREFIX`, else `resolve_tessdata_dir()`.
     pub datapath: Option<PathBuf>,
     /// Tesseract language code, such as `eng`.
     pub language: String,
@@ -730,6 +744,9 @@ pub struct InitOptions {
 }
 
 /// Borrowed raw image buffer passed to Tesseract.
+///
+/// Recognition does not check `bytes` against the dimensions: it must hold every
+/// row they describe, or Tesseract may read out of bounds.
 #[derive(Clone, Copy, Debug)]
 pub struct ImageView<'a> {
     /// Pixel buffer bytes.
@@ -747,9 +764,9 @@ pub struct ImageView<'a> {
 /// Per-recognition options.
 #[derive(Clone, Debug, Default)]
 pub struct RecognitionOptions {
-    /// Optional page segmentation mode.
+    /// Optional page segmentation mode. `None` keeps the engine's current mode.
     pub page_seg_mode: Option<PageSegMode>,
-    /// Tesseract configuration variables.
+    /// Tesseract configuration variables. They stay set on the engine afterwards.
     pub variables: Vec<(String, String)>,
 }
 
@@ -811,7 +828,8 @@ impl TesseractEngine {
         })
     }
 
-    /// Returns the linked Tesseract version string.
+    /// Returns the linked Tesseract version string, or an empty string if this
+    /// build does not link Tesseract.
     #[must_use]
     pub fn version() -> String {
         linked_version()
@@ -907,7 +925,8 @@ impl TesseractEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if Tesseract rejects options, fails recognition, or returns no text.
+    /// Returns an error if a variable contains a NUL byte or is rejected, or if
+    /// Tesseract fails recognition or returns no text.
     pub fn recognize(&self, image: ImageView<'_>, options: &RecognitionOptions) -> Result<String> {
         unsafe {
             match &self.backend {
@@ -1202,7 +1221,9 @@ fn linked_version() -> String {
     String::new()
 }
 
-/// Resolves the default tessdata directory for bundled Tesseract OCR.
+/// Resolves the fallback tessdata directory for linked backends:
+/// `TESSDATA_PREFIX` if set, otherwise a per-user bcode data directory, or
+/// `tessdata` relative to the current directory if none can be determined.
 #[must_use]
 pub fn resolve_tessdata_dir() -> PathBuf {
     if let Ok(prefix) = env::var("TESSDATA_PREFIX") {

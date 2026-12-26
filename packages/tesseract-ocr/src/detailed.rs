@@ -85,13 +85,15 @@ pub struct DetailedPage {
 /// Options for [`TesseractEngine::recognize_detailed`].
 #[derive(Clone, Debug, Default)]
 pub struct DetailedOptions {
-    /// Optional page segmentation mode.
+    /// Optional page segmentation mode. `None` keeps the engine's current mode.
     pub page_seg_mode: Option<PageSegMode>,
     /// Source resolution in pixels per inch (avoids Tesseract's resolution guess).
     pub source_ppi: Option<i32>,
-    /// Restrict recognition to this rectangle of the image.
+    /// Restrict recognition to this rectangle of the image. It is clamped to the
+    /// image, an empty result yields an empty page, and returned bounds remain
+    /// in full-image coordinates.
     pub rectangle: Option<BoundingBox>,
-    /// Tesseract configuration variables.
+    /// Tesseract configuration variables. They stay set on the engine afterwards.
     pub variables: Vec<(String, String)>,
 }
 
@@ -102,6 +104,7 @@ impl TesseractEngine {
     ///
     /// Returns an error if:
     /// * the engine uses a dynamically loaded runtime
+    /// * a variable contains a NUL byte
     /// * Tesseract rejects a variable or fails recognition
     pub fn recognize_detailed(
         &self,
