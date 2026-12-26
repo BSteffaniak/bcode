@@ -159,14 +159,14 @@ fn invoke_command(request: &InvokeCommandRequest) -> author::Result<InvokeComman
     }
 }
 
-/// Return the plugin-owned CLI grammar and invocation adapter for either packaging mode.
+/// Return the plugin-owned CLI grammar and invocation adapter.
 #[cfg(feature = "tui")]
 #[must_use]
 pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
-/// Component capabilities retained by the same shared plugin instance.
+/// Capabilities of the frontend component, which is separate from [`CodeReviewPlugin`].
 ///
 /// With the `tui` feature these are the `bcode review` command and the review keymap actions;
 /// without it there are none.
