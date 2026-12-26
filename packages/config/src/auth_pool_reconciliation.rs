@@ -6,6 +6,7 @@ use super::{ConfigError, RuntimeAuthSubscriptionPool, RuntimeAuthSubscriptions};
 ///
 /// `preserve_observations` runs under the registry lock, before membership changes. It must
 /// retain source observations so interruption before registry publication is retryable.
+/// A backup of the previous registry, `subscriptions-before-reconcile-*.json`, is left beside it.
 ///
 /// # Errors
 /// Rejects stale snapshots, a missing source pool or one equal to the destination, unknown

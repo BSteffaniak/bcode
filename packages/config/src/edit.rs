@@ -631,6 +631,7 @@ pub fn plan_context_auth_profile(
 
 /// Plan a complete default model selection in one atomic file replacement.
 /// The caller must resolve the model through the catalog before presenting this edit.
+/// Also removes `model.profile`.
 ///
 /// # Errors
 /// Returns an error for empty selection, invalid TOML, or inaccessible configuration.
@@ -644,6 +645,7 @@ pub fn plan_model_selection(
 
 /// Plan provider, model, and optional local account selection as one reviewed edit.
 /// Context selection never modifies global model defaults or sibling contexts.
+/// Also removes the target's `model.profile` and, when `auth_profile` is given, its `auth_pool`.
 ///
 /// # Errors
 /// Rejects invalid context/account IDs, empty targets, and malformed configuration.

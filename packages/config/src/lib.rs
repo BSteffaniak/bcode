@@ -91,6 +91,8 @@ impl ConfigEnvironmentSnapshot {
     }
 
     /// Create an isolated snapshot rooted at `root`.
+    ///
+    /// Its inline configuration sets `tools.shell.env.mode` to `inherit`.
     #[must_use]
     pub fn isolated(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
@@ -590,6 +592,10 @@ fn empty_toml_table() -> toml::Value {
 
 impl BcodeConfig {
     /// Resolve the active model profile to a concrete provider/model selection.
+    ///
+    /// Environment variables override the configuration; even a credential such as
+    /// `OPENAI_API_KEY` selects its provider unless `BCODE_MODEL_PROVIDER` or `BCODE_PROVIDER`
+    /// names one. A `model.profile` naming no declared profile yields only `model_profile`.
     #[must_use]
     pub fn resolved_model_selection(&self) -> ResolvedModelSelection {
         self.resolved_model_selection_with_environment(&ProcessConfigEnvironment)
@@ -882,12 +888,16 @@ fn provider_request_values_from_json(
 }
 
 /// Return a provider plugin ID explicitly or implicitly selected by environment variables.
+///
+/// A `BCODE_MODEL_PROVIDER` or `BCODE_PROVIDER` value naming no known provider is ignored.
 #[must_use]
 pub fn provider_plugin_id_from_environment() -> Option<String> {
     provider_plugin_id_from_config_environment(&ProcessConfigEnvironment)
 }
 
 /// Return a provider plugin ID selected by an explicit config environment.
+///
+/// A `BCODE_MODEL_PROVIDER` or `BCODE_PROVIDER` value naming no known provider is ignored.
 #[must_use]
 pub fn provider_plugin_id_from_config_environment(
     environment: &impl ConfigEnvironment,
@@ -2449,7 +2459,8 @@ pub struct WorktreeSetupConfig {
     /// Whether setup should run automatically after creating a worktree.
     #[serde(default = "default_worktree_setup_enabled")]
     pub enabled: bool,
-    /// Setup profile name for future profile-aware setup flows.
+    /// Profile of the repository's worktree setup configuration to apply. When omitted, every
+    /// discovered configuration applies.
     #[serde(default)]
     pub profile: Option<String>,
     /// Whether Bcode-created worktrees should automatically trust detected `.envrc` files.
@@ -2565,10 +2576,10 @@ pub struct PresentationStreamingConfig {
     /// Curve used to shape catch-up when the accepted-text backlog exceeds the nominal rate.
     #[serde(default)]
     pub curve: StreamingInterpolationCurveConfig,
-    /// Nominal number of grapheme clusters exposed per second.
+    /// Nominal number of grapheme clusters exposed per second, at most 10,000.
     #[serde(default = "default_streaming_presentation_graphemes_per_second")]
     pub graphemes_per_second: u32,
-    /// Maximum age of the accepted-text presentation backlog in milliseconds.
+    /// Maximum age of the accepted-text presentation backlog in milliseconds, at most 1,000.
     #[serde(default = "default_streaming_presentation_max_lag_ms")]
     pub max_lag_ms: u64,
     /// Assistant reply text.
@@ -2732,7 +2743,7 @@ pub struct StreamingPagesConfig {
     /// What a page shows while it is written: `inherit`, `render`, `source` or `hidden`.
     #[serde(default)]
     pub live: StreamingKindLiveConfig,
-    /// Minimum time between layouts of a streaming page, in milliseconds.
+    /// Minimum time between layouts of a streaming page, in milliseconds, at most 5,000.
     #[serde(default = "default_streaming_page_interval_ms")]
     pub interval_ms: u64,
 }
@@ -3132,7 +3143,7 @@ impl TuiVisualAdapterConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "render")]
 pub struct TuiRenderConfig {
-    /// Maximum terminal draws per second. Zero disables cadence limiting.
+    /// Maximum terminal draws per second, capped at 240. Zero disables cadence limiting.
     #[serde(default = "default_tui_render_max_fps")]
     pub max_fps: u16,
 }
@@ -3460,7 +3471,6 @@ pub enum TuiAccentTransitionMode {
     Transition,
 }
 
-/// Terminal UI mouse interaction configuration.
 /// Terminal UI configuration for provider-exposed reasoning / thinking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "thinking")]
@@ -3669,10 +3679,12 @@ impl Default for ToolExecutionConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "question")]
 pub struct QuestionToolConfig {
-    /// Whether the bundled question tool should be available.
+    /// Currently has no effect; to disable the question tool, list `question` in
+    /// `tools.disabled`.
     #[serde(default = "default_question_enabled")]
     pub enabled: bool,
-    /// Prompt steering level for asking questions, from 1 (rarely ask) to 10 (ask proactively).
+    /// Intended prompt steering level, from 1 (rarely ask) to 10 (ask proactively). Currently
+    /// has no effect.
     #[serde(default = "default_question_ask_aggressiveness")]
     pub ask_aggressiveness: u8,
 }
@@ -4050,7 +4062,7 @@ pub struct TuiMouseConfig {
     /// Whether dragging a transcript selection at a viewport edge autoscrolls.
     #[serde(default = "default_tui_selection_autoscroll")]
     pub selection_autoscroll: bool,
-    /// Terminal rows to scroll for each terminal mouse-wheel event.
+    /// Terminal rows to scroll for each terminal mouse-wheel event. Zero scrolls one row.
     #[serde(default = "default_tui_mouse_scroll_rows")]
     pub scroll_rows: usize,
     /// Maximum milliseconds between clicks in the same sequence.
@@ -5409,7 +5421,8 @@ pub enum PluginDefaultMode {
     /// Enable Bcode's distribution-provided bundled defaults unless disabled.
     #[default]
     Bundled,
-    /// Enable no bundled/default plugins unless explicitly listed in `enabled`.
+    /// Enable no bundled plugins unless listed in `enabled`. Model provider plugins (the built-in
+    /// ones and the selected one) are still enabled unless disabled.
     None,
     /// Enable every discovered plugin unless disabled.
     All,
@@ -5861,6 +5874,8 @@ pub fn upsert_agent_permission_rule(
 /// Configure OpenAI-compatible provider (`OpenAI`, xAI/Grok, etc.) authentication
 /// backed by an `sshenv` vault.
 ///
+/// Rewrites the file, losing settings; see [`set_openai_compatible_sshenv_auth_method`].
+///
 /// # Errors
 ///
 /// Returns an error when the config cannot be read, updated, or written.
@@ -5873,6 +5888,8 @@ pub fn set_openai_sshenv_auth(
 }
 
 /// Configure OpenAI-compatible provider authentication mode backed by an `sshenv` vault.
+///
+/// Rewrites the file, losing settings; see [`set_openai_compatible_sshenv_auth_method`].
 ///
 /// # Errors
 ///
@@ -5887,6 +5904,8 @@ pub fn set_openai_sshenv_auth_mode(
 }
 
 /// Configure an OpenAI-compatible provider auth profile backed by an `sshenv` vault.
+///
+/// Rewrites the file, losing settings; see [`set_openai_compatible_sshenv_auth_method`].
 ///
 /// # Errors
 ///
@@ -5930,6 +5949,11 @@ pub struct OpenAiCompatibleAuthConfigUpdate<'a> {
 }
 
 /// Configure an OpenAI-compatible provider auth profile with a registered auth method.
+///
+/// Writes to `BCODE_CONFIG`, else `bcode.toml` in [`default_config_dir`]. The whole file is
+/// rewritten: comments are lost and, unless the file has `contexts`, so are many settings, such
+/// as `daemon`, `worktree`, `tools.shell`, `auth.pools`, `auth.bindings` and model profiles'
+/// `auth_pool`.
 ///
 /// # Errors
 ///
@@ -6007,6 +6031,9 @@ pub fn set_openai_compatible_sshenv_auth_method(
 }
 
 /// Configure an `OpenAI` `ChatGPT` subscription auth profile and add it to a failover auth pool.
+///
+/// The pool is saved only if the file has `contexts`. Rewrites the file, losing settings; see
+/// [`set_openai_compatible_sshenv_auth_method`].
 ///
 /// # Errors
 ///
@@ -6153,6 +6180,8 @@ const fn auth_mode_setting(mode: &AuthMode) -> &'static str {
 }
 
 /// Configure a generic Bedrock model profile using AWS's default credential chain.
+///
+/// Rewrites the file, losing settings; see [`set_openai_compatible_sshenv_auth_method`].
 ///
 /// # Errors
 ///
@@ -6468,6 +6497,8 @@ pub fn try_load_runtime_auth_subscriptions() -> Result<RuntimeAuthSubscriptions,
 }
 
 /// Load runtime auth subscriptions from user state.
+///
+/// A missing, unreadable or malformed file yields an empty registry.
 #[must_use]
 pub fn load_runtime_auth_subscriptions() -> RuntimeAuthSubscriptions {
     let path = runtime_auth_subscriptions_path();
@@ -6760,6 +6791,8 @@ pub fn remove_runtime_auth_profile_from(
 
 /// Persist an interactive preferred profile for an auth pool without changing declarative config.
 ///
+/// A `profile` of `None` clears the preference.
+///
 /// # Errors
 ///
 /// Returns an error when the pool ID is empty, the pool/profile is unknown, configuration
@@ -6785,7 +6818,8 @@ pub fn set_runtime_auth_pool_preference(
 /// Validate and update a preference in caller-owned subscription state.
 ///
 /// Performs no configuration loading or persistence. The caller owns committing the
-/// updated registry and coordinating provider-auth routing state.
+/// updated registry and coordinating provider-auth routing state. A `profile` of `None` clears
+/// the preference.
 ///
 /// # Errors
 ///
@@ -8334,7 +8368,7 @@ pub fn clear_tui_streaming_presentation_override() -> Result<PathBuf, ConfigErro
     })
 }
 
-/// Maximum interactive structural rules retained in user state.
+/// Maximum interactive structural rules retained in user state; the oldest are dropped.
 pub const MAX_TUI_PRESENTATION_RULES: usize = 128;
 
 /// Load interactive structural presentation rules from user state.
@@ -10703,7 +10737,8 @@ pub fn load_config_with_environment_and_overrides(
 /// Load and merge configuration from the provided paths.
 ///
 /// Missing paths are ignored. Existing files are merged in the order provided.
-/// Process-scoped overrides are honored when present.
+/// Process-scoped overrides are honored when present; `BCODE_CONFIG`, `BCODE_CONFIG_TOML` and
+/// `BCODE_MODEL_PROFILE` are not read.
 ///
 /// # Errors
 ///
@@ -10715,7 +10750,8 @@ pub fn load_config_from_paths(paths: &[PathBuf]) -> Result<BcodeConfig, ConfigEr
 /// Load and merge configuration from paths with an explicit environment.
 ///
 /// Missing paths are ignored. Existing files are merged in the order provided.
-/// Process-scoped overrides are honored when present.
+/// Process-scoped overrides are honored when present; `BCODE_CONFIG`, `BCODE_CONFIG_TOML` and
+/// `BCODE_MODEL_PROFILE` are not read.
 ///
 /// # Errors
 ///

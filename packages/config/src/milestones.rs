@@ -12,19 +12,25 @@ pub struct MilestonesConfig {
     pub follow_title: bool,
     /// Named conversational model profile; no implicit small-model guess is made.
     pub model_profile: Option<String>,
-    /// Settled conversational turns before the first evaluation.
+    /// Settled conversational turns before the first evaluation. Zero invalidates the whole
+    /// configuration.
     pub first_turns: u32,
-    /// Newly settled conversational turns between subsequent evaluations.
+    /// Newly settled conversational turns between subsequent evaluations. Zero invalidates the
+    /// whole configuration.
     pub subsequent_turns: u32,
     /// Alternative first/subsequent threshold, counting only eligible normalized context tokens.
+    /// Zero invalidates the whole configuration.
     pub subsequent_tokens: u64,
     /// Minimum interval between evaluations, including no-milestone results.
     pub min_interval_secs: u64,
-    /// Bounded request context budget (not the complete conversational context).
+    /// Bounded request context budget (not the complete conversational context), from 1 to
+    /// 16,000; outside it, the whole configuration is invalid.
     pub max_input_tokens: u32,
-    /// Maximum generated output tokens.
+    /// Maximum generated output tokens, from 1 to 1,000; outside it, the whole configuration is
+    /// invalid.
     pub max_output_tokens: u32,
-    /// Global concurrently admitted auxiliary operations; excess work is not queued.
+    /// Global concurrently admitted auxiliary operations, from 1 to 32 (outside it, the whole
+    /// configuration is invalid); excess work is not queued.
     pub max_concurrent: u32,
     /// Durable per-session paid request allowance; zero deliberately prevents admission.
     pub max_requests_per_session: u64,

@@ -1150,7 +1150,8 @@ impl RecoveryRoots {
     /// The roots `config`'s `[config_recovery]` policy allows, for a launch in `cwd`.
     ///
     /// # Errors
-    /// Rejects a relative `cwd`, or a working or configured root that cannot be resolved.
+    /// Only when reads are confined: rejects a relative or unresolvable `cwd`. Configured
+    /// `allowed_roots` are not checked here.
     pub fn for_config(config: &BcodeConfig, cwd: &Path) -> Result<Self, ConfigRecoveryError> {
         Self::for_policy(&config.config_recovery, cwd)
     }
