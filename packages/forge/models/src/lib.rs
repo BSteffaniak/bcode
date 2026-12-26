@@ -33,6 +33,9 @@ impl RepositoryRef {
     /// `[user@]host:owner/repo(.git)`. `None` for other schemes, local paths and URLs without an
     /// owner and repository, but a path with a drive letter and forward slashes (`C:/dir/repo`)
     /// is read as scp-like.
+    ///
+    /// The host is lowercased and loses any port. Path segments after the second are ignored, so
+    /// a repository in a nested group is misread.
     #[must_use]
     pub fn from_remote_url(url: &str) -> Option<Self> {
         let url = url.trim();
@@ -250,7 +253,8 @@ pub struct PullRequestLookup {
 /// it. Walking these from any pull request finds its whole stack.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BranchPullRequests {
-    /// Open pull requests whose head branch is the branch, most recently updated first.
+    /// Open pull requests whose head branch is the branch, most recently updated first. May
+    /// include a fork's branch of the same name (see [`PullRequest::head_repository`]).
     pub with_head: Vec<PullRequest>,
     /// Open pull requests whose base branch is the branch, most recently updated first.
     pub with_base: Vec<PullRequest>,
@@ -315,7 +319,13 @@ pub trait PullRequestSource: Send + Sync {
     /// * [`ForgeError::Forbidden`] when the credentials may not do this.
     /// * [`ForgeError::Unavailable`] when the forge cannot be reached, fails on its side, or is
     ///   rate limiting.
-    /// * [`ForgeError::Failed`] when the request fails in another way.
+    /// * [`ForgeError::Failed`] when the request fails in another way. A source that uses a
+    ///   command-line client may also report missing or rejected credentials, or an unreachable
+    ///   forge, this way.
+    ///
+    /// # Panics
+    /// An implementation may panic when called in an asynchronous context; `bcode_forge`'s GitHub
+    /// source does when it uses HTTPS.
     fn pull_requests(&self, repository: &RepositoryRef) -> Result<PullRequestList, ForgeError>;
 }
 
