@@ -991,7 +991,7 @@ const MAX_TEMPLATE_FIELD_NAME: usize = 32;
 /// One piece of a header or summary template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemplateToken<'a> {
-    /// Text copied as is.
+    /// Literal text; may contain control characters, which one-line renderers must replace.
     Literal(&'a str),
     /// A `{name}` placeholder.
     Field(&'a str),
