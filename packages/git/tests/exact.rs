@@ -287,6 +287,31 @@ fn a_pull_configured_as_interactive_rebase_opens_no_editor() {
 }
 
 #[test]
+fn history_that_cannot_be_read_is_an_error() {
+    let repo = TempRepo::init();
+    let log = |revision: Option<&str>| {
+        repo.repo.log(&LogQuery {
+            revision: revision.map(str::to_owned),
+            ..LogQuery::default()
+        })
+    };
+    // Before the first commit there is no history, which is no error.
+    assert!(log(None).unwrap().is_empty());
+    assert!(log(Some("HEAD")).unwrap().is_empty());
+    let first = repo.commit("a", "1\n", "first");
+    assert_eq!(log(Some("HEAD")).unwrap().len(), 1);
+    let error = log(Some("gone")).unwrap_err().message();
+    assert!(error.contains("bad revision 'gone'"), "{error}");
+    // The branch exists, but not what it names.
+    let reference = repo.repo.paths().git_dir.join("refs/heads/main");
+    std::fs::write(&reference, "garbage\n").unwrap();
+    let error = log(None).unwrap_err().message();
+    assert!(error.contains("broken"), "{error}");
+    std::fs::write(&reference, first.replace(|_: char| true, "1") + "\n").unwrap();
+    log(None).unwrap_err();
+}
+
+#[test]
 fn tag_messages_arrive_as_typed() {
     let repo = TempRepo::init();
     repo.commit("a", "1\n", "first");

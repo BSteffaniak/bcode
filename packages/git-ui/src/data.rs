@@ -557,16 +557,16 @@ pub fn load_main(repo: &Repository, request: MainRequest, cx: &PresentContext) -
             )]
         }
         MainRequest::Log { revision } => {
-            let commits = repo
-                .log(&LogQuery {
-                    revision: Some(revision.clone()),
-                    limit: 200,
-                    ..LogQuery::default()
-                })
-                .unwrap_or_default();
             // A branch with a pull request starts with it.
             let mut rows = pull_request_rows(revision, cx);
-            rows.extend(log_rows(&commits, &BTreeSet::new(), cx));
+            match repo.log(&LogQuery {
+                revision: Some(revision.clone()),
+                limit: 200,
+                ..LogQuery::default()
+            }) {
+                Ok(commits) => rows.extend(log_rows(&commits, &BTreeSet::new(), cx)),
+                Err(error) => rows.extend(error_rows(&error, cx)),
+            }
             vec![plain(&format!("Log · {revision}"), rows)]
         }
     };
@@ -611,16 +611,23 @@ fn files_or_error(
     cx: &PresentContext,
 ) -> Vec<DiffFile> {
     diff.unwrap_or_else(|error| {
-        rows.push(error_row(&error.message(), cx));
+        rows.extend(error_rows(&error, cx));
         Vec::new()
     })
 }
 
-fn error_row(message: &str, cx: &PresentContext) -> DiffRow {
-    DiffRow::info(Line::from_spans(vec![Span::styled(
-        message.to_owned(),
-        cx.theme.error,
-    )]))
+/// Git's reason for a failure, a row for each of its lines.
+fn error_rows(error: &bcode_git::GitError, cx: &PresentContext) -> Vec<DiffRow> {
+    let message = error.message();
+    message
+        .lines()
+        .map(|line| {
+            DiffRow::info(Line::from_spans(vec![Span::styled(
+                line.to_owned(),
+                cx.theme.error,
+            )]))
+        })
+        .collect()
 }
 
 /// Where to read each side of a file: a revision spec, `None` when that side has none, and
@@ -742,7 +749,7 @@ fn file_sections(
         let files = match repo.diff(&target, &[path], cx.context) {
             Ok(files) => files,
             Err(error) => {
-                sections.push(plain(title, vec![error_row(&error.message(), cx)]));
+                sections.push(plain(title, error_rows(&error, cx)));
                 return;
             }
         };
@@ -1200,15 +1207,17 @@ fn summary_rows(repo: &Repository, cx: &PresentContext) -> Vec<DiffRow> {
     if let Ok(status) = repo.status() {
         rows.extend(status_summary(&status, cx));
     }
-    if let Some(last) = repo
-        .log(&LogQuery {
-            limit: 1,
-            ..LogQuery::default()
-        })
-        .ok()
-        .and_then(|commits| commits.into_iter().next())
-    {
-        rows.push(labeled(vec![
+    let last = repo.log(&LogQuery {
+        limit: 1,
+        ..LogQuery::default()
+    });
+    match last.map(|commits| commits.into_iter().next()) {
+        Ok(None) => {}
+        Err(error) => rows.push(labeled(vec![
+            label("●", "Last commit"),
+            Span::styled(error.message().replace('\n', " "), theme.error),
+        ])),
+        Ok(Some(last)) => rows.push(labeled(vec![
             label("●", "Last commit"),
             Span::styled(last.short_oid.clone(), theme.sha),
             Span::styled(format!(" {}", last.summary), theme.text),
@@ -1220,7 +1229,7 @@ fn summary_rows(repo: &Repository, cx: &PresentContext) -> Vec<DiffRow> {
                 ),
                 theme.muted,
             ),
-        ]));
+        ])),
     }
     let operation = repo.operation();
     if operation != RepoOperation::None {

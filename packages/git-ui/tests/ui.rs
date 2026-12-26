@@ -3917,6 +3917,32 @@ fn checking_out_the_name_of_a_file_keeps_its_changes() {
 }
 
 #[test]
+fn a_history_that_cannot_be_read_says_why() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "a", "a", "init");
+        git(path, &["checkout", "--quiet", "-b", "damaged"]);
+        commit(path, "a", "b", "lost");
+        let lost = git(path, &["rev-parse", "HEAD"]).trim().to_owned();
+        commit(path, "a", "c", "tip");
+        git(path, &["checkout", "--quiet", "main"]);
+        let object = format!(".git/objects/{}/{}", &lost[..2], &lost[2..]);
+        std::fs::remove_file(path.join(object)).unwrap();
+    });
+    harness.keys(&["3"]);
+    let screen = harness.screen(160, 40);
+    if !screen.contains("Log · damaged") {
+        harness.keys(&["j"]);
+    }
+    let screen = harness.screen(160, 40);
+    assert!(screen.contains("Log · damaged"), "{screen}");
+    assert!(screen.contains("Could not read"), "{screen}");
+    assert!(
+        screen.contains("│fatal: revision walk setup failed"),
+        "{screen}"
+    );
+}
+
+#[test]
 fn hunks_are_staged_without_context() {
     let mut harness = Harness::new(|path| {
         commit(path, "a", "x\ny\nx\ny\nx\ny\n", "init");

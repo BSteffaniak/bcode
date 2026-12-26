@@ -926,10 +926,10 @@ impl Repository {
         }
     }
 
-    /// Commit history.
+    /// Commit history. Empty for `HEAD` before the first commit.
     ///
     /// # Errors
-    /// * [`GitError`] when git fails or output is malformed.
+    /// * [`GitError`] when the revision does not exist, git fails or output is malformed.
     pub fn log(&self, query: &LogQuery) -> Result<Vec<Commit>, GitError> {
         let mut args: Vec<String> = vec![
             "log".into(),
@@ -945,13 +945,15 @@ impl Repository {
         if let Some(author) = &query.author {
             args.push(format!("--author={author}"));
         }
-        if query.revision.is_none() && !query.all && !self.has_head() {
-            return Ok(Vec::new());
-        }
+        // `HEAD` is left to git's default: only then does git tell a branch without commits from
+        // one it cannot read.
+        let revision = query
+            .revision
+            .as_deref()
+            .filter(|revision| *revision != "HEAD");
         if query.all {
             args.push("--all".into());
-        } else {
-            let revision = query.revision.as_deref().unwrap_or("HEAD");
+        } else if let Some(revision) = revision {
             args.push(not_option(revision)?.to_owned());
         }
         if query.path.is_some() {
@@ -965,8 +967,7 @@ impl Repository {
             Ok(output) => parse::parse_log(&output),
             // An unborn branch has no history.
             Err(GitError::Command { stderr, .. })
-                if stderr.contains("does not have any commits")
-                    || stderr.contains("unknown revision") =>
+                if stderr.contains("does not have any commits") =>
             {
                 Ok(Vec::new())
             }
