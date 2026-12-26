@@ -30,7 +30,10 @@ enum Operation {
     },
     /// Show the repositories in use, the usual one first.
     List,
-    /// Stop using a repository. Its workflow and machines stay as they are.
+    /// Stop using a repository.
+    ///
+    /// Its workflow stays and its machines run on, but `bcode machine` no longer finds them. Delete
+    /// those you are done with first.
     Forget {
         /// The repository, as OWNER/REPOSITORY.
         repository: String,
