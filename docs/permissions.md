@@ -277,13 +277,15 @@ For anything broader or lasting, use rules: `bcode permission add`, `approve --r
 Within a category, the **most specific** matching rule wins:
 
 1. Exact literal patterns outrank wildcard patterns.
-2. Among patterns of the same shape, the one with the longest literal content wins.
-3. Among patterns of equal specificity, the lexicographically smaller pattern wins (stable tiebreak).
+2. Among patterns of the same shape, the one with the longest literal content wins, then the longer pattern.
+3. Any remaining tie is decided by the order of the patterns: the lexicographically smaller path or URL pattern wins, and the larger `command` pattern.
 
-If no rule matches, the tool's side-effect falls back to:
+If no rule matches, the operation decides:
 
-* Read-only tools → `allow`.
-* Write/execute tools → `ask` if the tool is enabled for the agent, `deny` if disabled.
+* Reading a file and other read-only operations → `allow`.
+* Writing or editing a file, fetching a URL and other changes → `ask` if the tool is enabled for the agent, otherwise `deny`.
+* A shell command → `deny`. The built-in `plan` and `build` agents have a `"*"` rule that matches every command; a custom agent needs one of its own, such as `"*" = "ask"`, or it runs only the commands that its rules allow.
+* A shell redirection that writes to a file → `deny`, unless a `write` rule matches its path. One that reads a file → `allow`.
 
 Path globs use the same syntax as ripgrep (`globset`): `*` and `**` match any number of characters, including `/`; `?` matches a single character, `[...]` character classes, `{a,b}` alternation. A glob must match the whole path as the tool reports it. The bundled filesystem tools report absolute paths, so `src/**` does not match their files; write `**/src/**` or `/path/to/repository/src/**`.
 
@@ -440,8 +442,10 @@ Bcode starts from these built-in defaults:
 
 | Agent   | `command` permission rules                                                                                    | `read` | `write`           | `edit`            | `external_directory` |
 |---------|-------------------------------------------------------------------------------------------------------------|--------|-------------------|-------------------|----------------------|
-| `plan`  | `* = deny`, plus `allow`: `cargo check *`, `cargo test *`, `git diff *`, `git status *`, `ls *`, `rg *`     | allow  | deny (tool off)   | deny (tool off)   | allow                |
+| `plan`  | `* = deny`, plus `allow`: `cargo check`, `cargo test`, `git diff`, `git status` and `ls`, alone or with arguments, and `rg *`     | allow  | deny (tool off)   | deny (tool off)   | allow                |
 | `build` | `* = ask`                                                                                                   | allow  | unmatched → ask   | unmatched → ask   | allow                |
+
+Both agents also start with `web = { "*" = "ask" }`.
 
 `[agent.<id>]` sections in `bcode.toml` are merged over these defaults key by key, so configure only what should differ: a rule replaces the built-in rule with the same pattern, and every other rule, tool and agent keeps its default.
 
