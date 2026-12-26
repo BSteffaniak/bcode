@@ -2392,6 +2392,33 @@ mod runtime_context_auth_tests {
     }
 
     #[tokio::test]
+    async fn a_command_that_was_never_sent_has_failed() {
+        use bcode_command::application::{
+            CommandApplication as _, CommandInvocationOutcome, CommandInvocationRequest,
+        };
+        let mut client = BcodeClient::default_endpoint_without_runtime_context();
+        client.runtime_context_error = Some("Configuration unavailable".to_owned());
+        let result = client
+            .invoke_command(CommandInvocationRequest {
+                plugin_id: "test.command".into(),
+                invocation_id: "never-sent".into(),
+                agent_id: None,
+                launch_root: None,
+                deadline_ms: 1000,
+                command: bcode_command::InvokeCommandRequest {
+                    command_id: "effect".into(),
+                    args: BTreeMap::new(),
+                    context: None,
+                },
+            })
+            .await;
+        let CommandInvocationOutcome::Failed(failure) = result.outcome else {
+            panic!("a command that was never sent has a known outcome: {result:?}");
+        };
+        assert_eq!(failure.code, "session_transport_unavailable");
+    }
+
+    #[tokio::test]
     async fn invalid_runtime_context_blocks_connection_before_transport() {
         let mut client = BcodeClient::new(default_endpoint());
         client.runtime_context_error = Some("Configuration unavailable".to_owned());
@@ -12512,7 +12539,7 @@ mod command_control {
 
     use tokio::sync::{mpsc, oneshot};
 
-    use super::{BcodeClient, ClientError};
+    use super::{BcodeClient, ClientConnection, ClientError};
     use bcode_ipc::{
         EnvelopeKind, Request, Response, ResponsePayload, decode_response, recv_envelope,
         request_envelope, send_envelope,
@@ -12565,6 +12592,36 @@ mod command_control {
         }
     }
 
+    /// A connection for `request`, attached to its session if it has one.
+    async fn connect(
+        client: &BcodeClient,
+        request: &bcode_command::application::CommandInvocationRequest,
+    ) -> Result<ClientConnection, ClientError> {
+        let mut connection = client.connect("bcode-command-context").await?;
+        if let Some(session) = request
+            .command
+            .context
+            .as_ref()
+            .and_then(bcode_command::CommandInvocationContext::session)
+        {
+            connection.attach_session_recent(session, 1).await?;
+        }
+        Ok(connection)
+    }
+
+    /// The result of an invocation that failed before the command was sent: it had no effects.
+    fn not_sent(
+        invocation_id: String,
+        error: ClientError,
+    ) -> bcode_command::application::CommandInvocationResult {
+        bcode_command::application::CommandInvocationResult {
+            invocation_id,
+            outcome: bcode_command::application::CommandInvocationOutcome::Failed(
+                super::command_application_failure(error),
+            ),
+        }
+    }
+
     pub async fn invoke(
         client: &BcodeClient,
         request: bcode_command::application::CommandInvocationRequest,
@@ -12591,15 +12648,10 @@ mod command_control {
         let timeout = Duration::from_millis(request.deadline_ms.min(900_000))
             .saturating_add(Duration::from_secs(2));
         let work = async {
-            let mut connection = client.connect("bcode-command-context").await?;
-            if let Some(session) = request
-                .command
-                .context
-                .as_ref()
-                .and_then(bcode_command::CommandInvocationContext::session)
-            {
-                connection.attach_session_recent(session, 1).await?;
-            }
+            let connection = match connect(client, &request).await {
+                Ok(connection) => connection,
+                Err(error) => return Ok(not_sent(request.invocation_id, error)),
+            };
             let invoke_id = connection.next_request_id;
             let cancel_id = invoke_id
                 .checked_add(1)
