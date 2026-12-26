@@ -47,6 +47,8 @@ bcode --no-credential-discovery --json-errors auth-broker prepare \
   --audience bcode --timeout-secs 600
 ```
 
+To use the result, run Bcode with `--config-only /private/runner/scratch/broker.toml --profile github-broker`.
+
 `cli_registration()` contributes this local-only CLI without a daemon.
 The plugin also serves `auth-broker-setup/v1` (declared in
 `bpdl/auth-broker-setup.bpdl`), operation `prepare`, with
@@ -58,7 +60,7 @@ credentials are never arguments, service payloads, config values or output.
 
 The exchange uses bounded HTTPS requests without redirects or automatic retry.
 Returned lifetime cannot exceed 900 seconds; execution must fit actual remaining
-lease minus ten seconds. The 600-second default requires at least 610 seconds.
+lease minus ten seconds. The `run-bcode` Action's 600-second default requires at least 610 seconds.
 Too-long budgets return `execution_budget_exceeds_lease` before model start.
 The broker owns JWT verification, configured TTL and expiry reaping. There is no
 renewal or effect replay.
@@ -121,7 +123,7 @@ Errors and `Debug` never expose bearer tokens, response bodies or upstream auth.
 
 Offline tests cover HTTPS/lease rejection, secret-safe Debug, route confinement, cursor
 validation, private event rejection, text/tool delivery, tool-result continuation and uncertain cleanup retention. Offline tests include a bounded loopback HTTP mock exercising start -> tool poll ->
-string tool-result continuation -> cancel -> rejected finish -> verified explicit retry.
+string tool-result continuation -> rejected finish -> verified retry on deactivation, and, separately, cancellation.
 Every captured start body is decoded and semantically validated by the shared gateway
 contract. A regression test rejects object-valued tool output, and a malformed poll test
 requires cleanup uncertainty to surface while preserving retry identity/cursor. Loopback
