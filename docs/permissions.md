@@ -74,7 +74,7 @@ The same structural checks as the launch flag still apply in bypass: canonical o
 external_directory = "ask"
 command  = { "*" = "ask", "cargo *" = "allow", "git push *" = "deny" }
 read  = { "**" = "allow" }
-write = { "**" = "ask", "target/**" = "allow" }
+write = { "**" = "ask", "**/target/**" = "allow" }
 edit  = { "**" = "ask" }
 
 [agent.plan.tools]
@@ -238,7 +238,7 @@ If no rule matches, the tool's side-effect falls back to:
 * Read-only tools → `allow`.
 * Write/execute tools → `ask` if the tool is enabled for the agent, `deny` if disabled.
 
-Path globs use the same syntax as ripgrep (`globset`): `**` matches any number of path segments, `*` matches within a segment, `?` matches a single character, `[...]` character classes, `{a,b}` alternation.
+Path globs use the same syntax as ripgrep (`globset`): `*` and `**` match any number of characters, including `/`; `?` matches a single character, `[...]` character classes, `{a,b}` alternation. A glob must match the whole path as the tool reports it. The bundled filesystem tools report absolute paths, so `src/**` does not match their files; write `**/src/**` or `/path/to/repository/src/**`.
 
 ### Shell command analysis
 
@@ -281,7 +281,7 @@ Pattern bytes, grammar size, regex compilation, argv size, and matching work are
 
 An unknown argument value is data, not an implicit `ask`. With a known executable, a configured broad `"*" = "allow"` authorizes `exit "$result"`, while `ask` and `deny` retain their configured actions. No command-name exception or shell execution is used to decide permission.
 
-Analysis schema 3 preserves exactly-one quoted scalar arguments, including proven literal prefixes/suffixes, separately from zero-or-more arguments (unquoted splitting/globbing and `"$@"`). An unquoted path pattern with a literal beginning, such as `src/port*`, keeps that beginning: it is still zero or more words, but a rule word that cannot start that way does not match it. Quoted literal glob characters remain literal. POSIX scalar default/alternative/error/pattern-removal operands are recursively inspected for nested executable substitutions. Complex operators have conservative many-value shapes; unsupported array/indirection/arithmetic syntax fails closed until its executable work can be analyzed. Unsupported syntax never becomes an allow merely because policy is broad.
+Shell analysis preserves exactly-one quoted scalar arguments, including proven literal prefixes/suffixes, separately from zero-or-more arguments (unquoted splitting/globbing and `"$@"`). An unquoted path pattern with a literal beginning, such as `src/port*`, keeps that beginning: it is still zero or more words, but a rule word that cannot start that way does not match it. Quoted literal glob characters remain literal. POSIX scalar default/alternative/error/pattern-removal operands are recursively inspected for nested executable substitutions. Complex operators have conservative many-value shapes; unsupported array/indirection/arithmetic syntax fails closed until its executable work can be analyzed. Unsupported syntax never becomes an allow merely because policy is broad.
 
 The existing argv DSL is compiled to the same NFA and classified as:
 
@@ -363,14 +363,14 @@ Setting `tools = { "filesystem.write" = false, "filesystem.edit" = false }` addi
 
 ## Built-in defaults
 
-When no `[agent.*]` sections exist in `bcode.toml`, Bcode falls back to built-in defaults:
+Bcode starts from these built-in defaults:
 
 | Agent   | `command` permission rules                                                                                    | `read` | `write`           | `edit`            | `external_directory` |
 |---------|-------------------------------------------------------------------------------------------------------------|--------|-------------------|-------------------|----------------------|
 | `plan`  | `* = deny`, plus `allow`: `cargo check *`, `cargo test *`, `git diff *`, `git status *`, `ls *`, `rg *`     | allow  | deny (tool off)   | deny (tool off)   | allow                |
 | `build` | `* = ask`                                                                                                   | allow  | unmatched → ask   | unmatched → ask   | allow                |
 
-Any single `[agent.<id>]` section in `bcode.toml` replaces the full built-in set: define both plan and build explicitly if you want to customize one without losing the other.
+`[agent.<id>]` sections in `bcode.toml` are merged over these defaults key by key, so configure only what should differ: a rule replaces the built-in rule with the same pattern, and every other rule, tool and agent keeps its default.
 
 ## Custom agents
 
@@ -378,7 +378,7 @@ Any `[agent.<id>]` you declare is usable via `/agent <id>` in the TUI and the CL
 
 ### Authorization fact schema migration
 
-Shell authorization facts use schema version 3 and shell analysis uses schema version 2, requiring parser-owned symbolic argument shapes. Older/future authorization versions and older/future analysis are rejected; missing shape fields never default to a permissive interpretation. Rebuild shell, default-agents, and other native consumers together with the host. No durable session history is migrated by this change. Policy/profile digests include shell semantics version 5 as well as configuration: policies pinned to earlier semantics fail policy-identity verification and require explicit reauthorization, not silent reinterpretation.
+Shell authorization facts (`TOOL_POLICY_AUTHORIZATION_SCHEMA_VERSION`) and shell analysis (`SHELL_ANALYSIS_SCHEMA_VERSION`) are versioned and require parser-owned symbolic argument shapes. Older/future authorization versions and older/future analysis are rejected; missing shape fields never default to a permissive interpretation. Rebuild shell, default-agents, and other native consumers together with the host. No durable session history is migrated by this change. Policy/profile digests include the shell semantics version (`SHELL_POLICY_SEMANTICS_VERSION`) as well as configuration: policies pinned to earlier semantics fail policy-identity verification and require explicit reauthorization, not silent reinterpretation.
 
 Existing declarative command wildcard syntax does not need migration. Runtime rules that were remembered from raw full commands or broadened first words remain ordinary wildcard rules, but users should review and remove misleading entries. New prompts identify the executable subject; broaden behavior deliberately with explicit command rules rather than relying on old first-word derivation.
 
@@ -398,7 +398,7 @@ The rule is scoped to the currently selected agent, with category inferred from 
 * `filesystem.edit`  → `edit` (literal path).
 * `filesystem.{read,list,find,grep,stat,exists}` → `read` (literal path).
 
-Filesystem paths are persisted literally by default because implicit directory globs can grant unintended access. To broaden a persisted path rule, edit the state file (or `bcode.toml`) directly — for example, replace `"src/foo.rs" = "allow"` with `"src/**" = "allow"`.
+Filesystem paths are persisted literally by default because implicit directory globs can grant unintended access. To broaden a persisted path rule, edit the state file (or `bcode.toml`) directly — for example, replace `"/work/repo/src/foo.rs" = "allow"` with `"/work/repo/src/**" = "allow"`.
 
 The CLI equivalent also writes to the state file:
 
@@ -416,11 +416,11 @@ If your declarative config sets `"rm -rf /" = "ask"` and you then click **always
 
 ## Precedence
 
-The effective policy for an agent comes from these sources, merged in order (later sources override earlier ones per `(agent, category, pattern)`):
+The effective policy for an agent comes from these sources, merged in order (later sources override earlier ones key by key, so per `(agent, category, pattern)` for rules):
 
-1. Built-in `default_config()` — used only when every later source is empty for that agent.
+1. The [built-in defaults](#built-in-defaults).
 2. `$XDG_CONFIG_HOME/bcode/bcode.toml` (or `$HOME/.config/bcode/bcode.toml`) — declarative user config.
-3. `$CWD/.bcode/bcode.toml` — per-project declarative overrides.
-4. Runtime permissions state file (see [Runtime rule persistence](#runtime-rule-persistence)) — highest priority, per-rule overrides.
+3. `<repository>/bcode.toml`, then `<repository>/.bcode/bcode.toml` — per-project declarative overrides.
+4. Runtime permissions state file (see [Runtime rule persistence](#runtime-rule-persistence)) — highest priority.
 
-Per-agent entries replace wholesale across declarative files; there is no partial merge within a single `[agent.<id>]` block across `bcode.toml` files. The runtime state file, in contrast, merges per-rule: a rule in the state file overrides the same-pattern rule from declarative config but does not replace declarative rules for other patterns.
+A source never removes rules for other patterns that an earlier source set. To undo such a rule, set the same pattern to another action.
