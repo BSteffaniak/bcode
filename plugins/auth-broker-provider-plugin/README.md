@@ -16,7 +16,7 @@ bcode auth-broker connect --device ~/.config/bcode/broker-device.json \
 
 After `connect`, Claude Code and Codex use the broker whether Bcode or the user starts them. It
 writes each tool's own settings file, naming the broker and `bcode auth-broker token` as the
-command that supplies a short-lived token. A tool keeps the settings it already has, and `connect` changes nothing when one of them conflicts.
+command that supplies a short-lived token. A tool keeps the settings it already has, and `connect` writes neither Claude Code's nor Codex's file when one of them conflicts. Git is set up after them, so a conflict there leaves those files written.
 
 `--github` makes Git ask the broker for a GitHub token whenever it reaches `https://github.com`.
 For `gh`, pass one along:
@@ -33,10 +33,10 @@ it has used that many tokens. `bcode auth-broker usage --device …` shows the o
 used, by day and model.
 
 `machines list` and `machines remove <name>` complete the owner's commands. An owner's device is
-made with `init` too; its public key goes in the broker's configuration.
+made with `init` too; its public key goes in the [broker's configuration](../auth-broker-plugin/README.md#machine-relay), in an owner entry whose `id` is the `--name` given to `init`.
 
 The identity file holds the device's private key and is readable only by its user. Anyone who
-copies it is that machine until the owner removes it. Brokers must use HTTPS except on loopback.
+copies it is that machine until the owner removes it. Brokers must use HTTPS except on `127.0.0.1`.
 None of these commands needs a daemon.
 
 ## GitHub OIDC bootstrap (version one)
@@ -47,12 +47,13 @@ bcode --no-credential-discovery --json-errors auth-broker prepare \
   --audience bcode --timeout-secs 600
 ```
 
-`static_cli_registration()` contributes this local-only CLI without a daemon.
+`cli_registration()` contributes this local-only CLI without a daemon.
 The plugin also serves `auth-broker-setup/v1` (declared in
 `bpdl/auth-broker-setup.bpdl`), operation `prepare`, with
 `prepare-request { directory, broker_url, audience, timeout_secs }` and
 `prepare-response { profile }`. Unknown request fields fail closed. Both entry
-points share the Rust implementation. OIDC request URL/token are environment-only;
+points share the Rust implementation. OIDC request URL/token
+(`ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN`) are environment-only;
 credentials are never arguments, service payloads, config values or output.
 
 The exchange uses bounded HTTPS requests without redirects or automatic retry.
@@ -102,7 +103,8 @@ assistant tool calls and text-only tool results. Broker admission owns the upstr
 the gateway independently negotiates requested tool capabilities and rejects unsupported
 models/policy before start. Tool execution remains on the local Bcode client under its
 ordinary permissions, never on the broker. Images, reasoning, provider extensions,
-structured output and model-managed context remain unsupported. This is source-level
+structured output and model-managed context remain unsupported, as are `temperature`,
+`top_p` and stop sequences. This is source-level
 contract integration, not proof of a live coding-agent/provider deployment.
 
 HTTPS origins only; no redirects or URL credentials. Requests/responses are bounded to
