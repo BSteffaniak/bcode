@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, path::Path};
 /// Plugin configuration under `plugins.config."bcode.antigravity-harness"`.
 #[derive(Debug, Default, Deserialize)]
 pub struct Config {
-    /// Absolute working directory for account inspection and login. Defaults to the instance's
-    /// `gemini_dir` when absent.
+    /// Absolute working directory for account inspection and model discovery. Defaults to the
+    /// instance's `gemini_dir` when absent. The client-terminal login plan does not use it.
     #[serde(default)]
     pub auth_working_directory: Option<String>,
     /// Per-instance launch selection written by setup discovery.
@@ -76,7 +76,8 @@ impl Config {
             .map_or(Ok(()), |selected| selected.validate_for(instance))
     }
 
-    /// Absolute working directory for inspection and login, never the plugin process cwd.
+    /// Working directory for account inspection and model discovery: the configured one, or else
+    /// the instance's namespace; never the plugin process cwd.
     #[must_use]
     pub fn auth_working_directory<'a>(&'a self, instance: &'a HarnessInstance) -> &'a str {
         self.auth_working_directory

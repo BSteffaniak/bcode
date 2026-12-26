@@ -7,9 +7,9 @@
 //! step waiting for approval, and accepts the answer. This module discovers that port for one
 //! spawned process and parses the few responses the subagent bridge needs.
 //!
-//! The API is native-internal and unversioned: every parse is defensive, and a missing port,
-//! transport failure or unrecognized response is reported as [`LsError`] so the caller can fall
-//! back to telling the user what Bcode cannot see.
+//! The API is native-internal and unversioned: every parse is defensive, and a missing port
+//! (`None`), transport failure or unrecognized response ([`LsError`]) is reported so the caller
+//! can fall back to telling the user what Bcode cannot see.
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -138,7 +138,7 @@ impl Client {
     }
 }
 
-/// Split an HTTP/1.x response into its status and decoded body.
+/// Return the decoded body of an HTTP/1.x response, failing on a non-2xx status.
 fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>, LsError> {
     let split = raw
         .windows(4)

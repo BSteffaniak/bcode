@@ -2,7 +2,7 @@
 //!
 //! Readiness is probed via `session/list` on a short-lived ACP server:
 //! * A successful `session/list` response proves the native account is ready.
-//! * JSON-RPC error `-32000` ("Authentication required") reports `AuthenticationRequired`.
+//! * JSON-RPC error `-32000` ("Authentication required") reports `LoginRequired`.
 //! * A namespace directory that does not exist holds no login; it reports `LoginRequired`
 //!   without launching anything, so inspection never scaffolds a new namespace.
 //!
@@ -20,7 +20,9 @@ use serde_json::json;
 /// Inspect native account readiness without creating a session or touching credentials.
 ///
 /// # Errors
-/// * Returns configuration/protocol/disconnected errors if the ACP server cannot be initialized.
+/// * Returns `Unsupported` if the binding's custody is not native managed.
+/// * Returns the error of [`AcpServer::spawn`] or [`AcpServer::initialize`] if the ACP server
+///   cannot be started and initialized. A failed `session/list` probe is not an error.
 pub fn inspect_status(
     launch: &Launch,
     binding: &HarnessAuthBinding,
@@ -66,7 +68,8 @@ pub fn probe_readiness(server: &mut AcpServer) -> AuthReadiness {
         })
 }
 
-/// Whether a JSON-RPC error object indicates ACP authentication is required (`-32000`).
+/// Whether a JSON-RPC error object indicates ACP authentication is required: code `-32000`, or a
+/// message containing "authentication required" in any ASCII case.
 #[must_use]
 pub fn is_auth_required_error(error: Option<&serde_json::Value>) -> bool {
     let Some(err) = error else {

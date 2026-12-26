@@ -1,6 +1,7 @@
 //! Optional `harness-terminal-auth/v1` preparation: a namespace-bound plan for the
-//! client to run `agy acp --login` in its own terminal. Nothing is launched in the daemon, and a
-//! prepared plan is neither readiness nor permission; the host reinspects status afterwards.
+//! client to run `agy acp --login` in its own terminal. The login is not launched in the daemon
+//! (only `agy --version`, when no configured version exists), and a prepared plan is neither
+//! readiness nor permission; the host reinspects status afterwards.
 use crate::config::Config;
 use crate::transport::AcpError;
 use crate::{AUTH_PROVIDER_ID, PLUGIN_ID};

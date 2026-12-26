@@ -3,7 +3,7 @@
 //! Never calls back into the daemon synchronously: incoming MCP `tools/list` (when bound) and
 //! `tools/call` requests enqueue onto the bounded `harness-tool-queue/v1` queue, wait on a
 //! per-request condvar without holding plugin or queue locks, and return once the host completes
-//! or revokes the queue scope.
+//! the request or revokes the queue scope, or the wait times out.
 //!
 //! During `session/new` / `session/resume` (before the host's first `Submit` binds a live queue
 //! scope), `tools/list` immediately serves the non-authoritative `bridged_tools` advertisements
@@ -155,8 +155,8 @@ impl Queue {
         self.scope.as_ref()
     }
 
-    /// Bind an exact host-issued queue scope. Idempotent for an identical scope; rejects while
-    /// another scope is still bound.
+    /// Bind an exact host-issued queue scope. Idempotent for an identical scope; rejects an
+    /// invalid scope, or any other while one is still bound.
     pub fn bind(&mut self, scope: ManagedToolQueueScope) -> bool {
         if scope.validate().is_err() {
             return false;
@@ -528,6 +528,7 @@ impl Queue {
 }
 
 /// Ephemeral loopback Streamable HTTP MCP server bound to one Antigravity session's [`Queue`].
+/// Dropping it shuts down the queue and stops listening.
 pub struct McpBridgeServer {
     addr: SocketAddr,
     token: Arc<Zeroizing<String>>,

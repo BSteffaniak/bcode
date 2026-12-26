@@ -96,8 +96,9 @@ pub struct AcpSession {
 ///
 /// `native_session_possible` is `false` only when the failure provably happened before any
 /// native session was created (spawn, handshake, version/capability checks, an explicit
-/// `session/new` rejection) or when the request was an exact resume, which a retry repeats
-/// without creating anything new.
+/// `session/new` rejection), when the request was an exact resume, which a retry repeats
+/// without creating anything new, or when the agent rejected the `session/set_model` that
+/// follows a successful `session/new`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenFailure {
     /// Error category reported to the host.
@@ -115,14 +116,16 @@ impl OpenFailure {
     }
 }
 
-/// Model change to record once a pending `session/set_model` is acknowledged.
+/// A written `session/set_model` or `session/set_mode` call awaiting acknowledgement, with the
+/// model to record for a model change.
 pub struct PendingConfigure {
     call: PendingCall,
     model: Option<String>,
 }
 
 impl PendingConfigure {
-    /// Wait for the native acknowledgement without access to the session.
+    /// Wait for the native acknowledgement without access to the session. Returns the model to
+    /// pass to [`AcpSession::finish_configure`], which is `None` for a mode change.
     ///
     /// # Errors
     /// * Returns `Rejected` if the native agent refuses, or transport errors.
@@ -142,7 +145,8 @@ impl AcpSession {
     /// the exact native session. Optionally applies an exact selected model before returning.
     ///
     /// # Errors
-    /// * Fails closed on protocol mismatch, version mismatch on resume, auth failure, or transport
+    /// * Fails closed on invalid launch configuration, protocol mismatch, version mismatch or
+    ///   missing `session/resume` support on resume, auth failure, a rejected model, or transport
     ///   errors.
     pub fn open_with_model(
         launch: &Launch,
@@ -155,10 +159,11 @@ impl AcpSession {
     }
 
     /// Like [`Self::open_with_model`], also reporting whether a native session may exist and
-    /// optionally starting a loopback MCP tool bridge when bridged Bcode tools are advertised.
+    /// starting a loopback MCP tool bridge over `tool_queue` when one is given.
     ///
     /// # Errors
     /// * Same conditions as [`Self::open_with_model`].
+    /// * `Disconnected` if the tool bridge cannot be started.
     pub fn open_tracked(
         launch: &Launch,
         mut binding: HarnessSessionBinding,
@@ -354,7 +359,8 @@ impl AcpSession {
         self.server.readiness()
     }
 
-    /// Whether durable observations or a disconnect/gap are already staged locally.
+    /// Whether durable observations or a disconnect/gap are already staged locally, or queued
+    /// live updates are nearing their bound.
     #[must_use]
     pub fn locally_ready(&self) -> bool {
         !self.staged.is_empty()
@@ -388,7 +394,9 @@ impl AcpSession {
     /// Mint a retention page descriptor for one delivered batch of observations.
     ///
     /// # Errors
-    /// * Fails if a previous page is unacknowledged or bounds are exceeded.
+    /// * `Uncertain` if the host has supplied a retention context and a previous page is still
+    ///   unacknowledged.
+    /// * `Bounds` if the observations cannot be digested.
     pub fn retention_page(
         &mut self,
         observations: &[HarnessObservation],
@@ -411,7 +419,9 @@ impl AcpSession {
     /// Submit one user prompt as `NextTurn`.
     ///
     /// # Errors
-    /// * Rejects steering, stale generation, busy turn, pending callbacks, or disconnected transport.
+    /// * Rejects steering, another session or a stale generation, a submission id reused with
+    ///   different content, busy turn, pending permission requests, or disconnected transport.
+    /// * Fails if the prompt cannot be written.
     pub fn submit(&mut self, submission: &HarnessSubmission) -> Result<HarnessReceipt, AcpError> {
         if submission.session_id != self.binding.session_id
             || submission.generation != self.binding.generation
@@ -481,10 +491,16 @@ impl AcpSession {
         Ok(receipt)
     }
 
-    /// Answer an outstanding `session/request_permission` interaction.
+    /// Answer an outstanding `session/request_permission` interaction or waiting subagent
+    /// approval.
     ///
     /// # Errors
-    /// * Rejects unknown/withdrawn requests, wrong generation, or unsupported response kinds.
+    /// * `Stale` for another session or generation, unknown/withdrawn requests, or a response id
+    ///   reused with different content.
+    /// * `Protocol` for a response that does not fit the interaction, and `Unsupported` for
+    ///   unsupported response kinds or an approval the native request offers no option for.
+    /// * `Disconnected` if the transport is closed or the reply cannot be written.
+    /// * `Uncertain` if a subagent answer cannot be queued.
     pub fn respond(&mut self, response: &HarnessResponse) -> Result<(), AcpError> {
         if response.session_id != self.binding.session_id
             || response.generation != self.binding.generation
@@ -643,7 +659,8 @@ impl AcpSession {
     ///
     /// # Errors
     /// * Returns `Rejected` if the native agent refuses the setting, `Unsupported` for a mode
-    ///   the session does not offer, or `Disconnected` if closed.
+    ///   the session does not offer, `Disconnected` if closed, or `Uncertain` if no
+    ///   acknowledgement arrives in time.
     pub fn configure(&mut self, setting: &HarnessSessionSetting) -> Result<(), AcpError> {
         let pending = self.begin_configure(setting)?;
         let model = pending.wait()?;
@@ -795,7 +812,7 @@ impl AcpSession {
     /// Return current status for read-only reconciliation.
     ///
     /// # Errors
-    /// * Never mutates native state.
+    /// * Never returns an error.
     pub fn reconcile(&mut self) -> Result<HarnessExecutionStatus, AcpError> {
         self.pump_transport(16);
         Ok(self.status())

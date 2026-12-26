@@ -16,13 +16,14 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use zeroize::Zeroize;
 
-/// Maximum UTF-8 bytes accepted for one JSON-RPC line from stdout.
+/// Maximum UTF-8 bytes accepted for one JSON-RPC line, read from stdout or written to stdin.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum queued inbound events (notifications + server requests) before overflow fencing.
 pub const MAX_EVENT_QUEUE: usize = 512;
 /// Maximum total bytes of queued inbound events before overflow fencing.
 pub const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum stderr bytes retained (drained continuously, never blocks child).
+/// Maximum stderr bytes read from a short-lived CLI run. The ACP server's stderr is instead
+/// drained continuously and discarded.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Grace between a termination request and a forced kill, so the native CLI can finish
 /// `session/close` and flush its own state after stdin closes.
@@ -95,7 +96,8 @@ pub enum AcpError {
 ///
 /// The system's, or one a test holds, so that how slowly a loaded machine starts the native
 /// process cannot decide whether a deadline passed first. Waits re-read the clock at least
-/// every 100 ms, so moving an injected clock takes effect without waking anything.
+/// every 100 ms (the subagent bridge's port discovery about every 500 ms), so moving an injected
+/// clock takes effect without waking anything.
 #[derive(Clone, Default)]
 pub struct Clock(Option<Arc<dyn Fn() -> Instant + Send + Sync>>);
 
@@ -136,8 +138,11 @@ const CLOCK_SLICE: Duration = Duration::from_millis(100);
 #[derive(Debug, Clone)]
 pub struct Launch {
     pub executable: PathBuf,
+    /// Native configuration and credential namespace, passed to `agy acp` as `--gemini-dir`.
+    /// [`run_bounded_cli`] does not pass it.
     pub gemini_dir: PathBuf,
     pub working_directory: PathBuf,
+    /// Time allowed for each synchronous RPC reply, or for a whole short-lived CLI run.
     pub timeout: Duration,
     /// The clock [`Self::timeout`] and the transport's other deadlines are judged by.
     pub clock: Clock,
@@ -151,7 +156,8 @@ impl Launch {
     /// Validate absolute paths before spawning.
     ///
     /// # Errors
-    /// * Rejects relative paths, missing directories, or blank or oversized instructions.
+    /// * Returns `Configuration` for relative paths, or blank or oversized instructions. Whether
+    ///   the paths exist is not checked.
     pub fn validate(&self) -> Result<(), AcpError> {
         if !self.executable.is_absolute()
             || !self.gemini_dir.is_absolute()
@@ -182,8 +188,10 @@ impl Launch {
 /// Probe `agy --version` with a bounded timeout and sanitized environment.
 ///
 /// # Errors
-/// * Returns `Disconnected` if the executable fails to run or exits non-zero,
+/// * Returns `Disconnected` if the executable fails to run, times out or exits non-zero,
 ///   or `Protocol` if stdout is empty or malformed.
+/// * Returns `Configuration` for an invalid launch specification, or `Bounds` if stdout is
+///   oversized.
 pub fn probe_version(launch: &Launch) -> Result<String, AcpError> {
     let output = run_bounded_cli(launch, &["--version"])?;
     let version = output
@@ -203,7 +211,13 @@ pub fn probe_version(launch: &Launch) -> Result<String, AcpError> {
 /// and a hard timeout.
 ///
 /// # Errors
-/// * Returns `Disconnected` on spawn/timeout/non-zero exit, or `Bounds` if output is oversized.
+/// * Returns `Disconnected` on spawn/timeout/non-zero exit, or `Bounds` if stdout is oversized.
+/// * Returns `Configuration` for an invalid launch specification, or `Protocol` if stdout is not
+///   UTF-8.
+///
+/// # Panics
+/// * Panics if a pipe reader thread cannot be created, or if `launch.timeout` is too large to
+///   add to the current instant.
 pub fn run_bounded_cli(launch: &Launch, args: &[&str]) -> Result<String, AcpError> {
     let mut cmd = launch.base_command()?;
     cmd.args(args)
@@ -437,7 +451,8 @@ impl PendingCall {
     ///
     /// # Errors
     /// * Returns `Rejected` on JSON-RPC error, `Disconnected` on closed pipe, `Uncertain` on
-    ///   timeout or overflow.
+    ///   timeout or overflow, or `Protocol` if the reply has no `result`. A timeout also closes
+    ///   the transport.
     pub fn wait(self) -> Result<Value, AcpError> {
         let msg = self.wait_raw()?;
         if msg.get("error").is_some() {
@@ -449,7 +464,8 @@ impl PendingCall {
     /// Wait for the full JSON-RPC reply object.
     ///
     /// # Errors
-    /// * Returns `Disconnected` on closed pipe or `Uncertain` on timeout/overflow.
+    /// * Returns `Disconnected` on closed pipe or `Uncertain` on timeout/overflow. A timeout
+    ///   also closes the transport.
     pub fn wait_raw(self) -> Result<Value, AcpError> {
         let mut state = self.shared.0.lock().map_err(|_| AcpError::Uncertain)?;
         loop {
@@ -498,7 +514,11 @@ impl AcpServer {
     /// Spawn a fresh `agy acp --stdio --disable-telemetry` child process.
     ///
     /// # Errors
-    /// * Returns `Configuration` for invalid paths or `Disconnected` if spawning fails.
+    /// * Returns `Configuration` for an invalid launch specification or `Disconnected` if
+    ///   spawning fails.
+    ///
+    /// # Panics
+    /// * Panics if a supervisor or pipe reader thread cannot be created.
     pub fn spawn(launch: &Launch) -> Result<Self, AcpError> {
         let mut cmd = launch.base_command()?;
         cmd.args(["acp", "--stdio", "--disable-telemetry", "--gemini-dir"])
@@ -577,7 +597,9 @@ impl AcpServer {
     /// Perform the ACP `initialize` handshake and return the reported server version.
     ///
     /// # Errors
-    /// * Returns `Protocol` if `protocolVersion` or `agentInfo.version` is missing/invalid.
+    /// * Returns `Protocol` if `agentInfo.version` is missing/invalid. The reply's
+    ///   `protocolVersion` is not checked.
+    /// * Returns the errors of [`Self::call`] if the request fails.
     pub fn initialize(&mut self, _launch: &Launch) -> Result<String, AcpError> {
         let result = self.call(
             "initialize",
@@ -692,7 +714,9 @@ impl AcpServer {
     /// Send a synchronous JSON-RPC request and wait for its `result` (mapping `error` to `Rejected`).
     ///
     /// # Errors
-    /// * Returns `Rejected` on JSON-RPC error, `Disconnected` on closed pipe, `Uncertain` on timeout.
+    /// * Returns `Rejected` on JSON-RPC error, `Disconnected` on closed pipe, `Uncertain` on
+    ///   timeout or overflow, `Protocol` if the reply has no `result`, or `Bounds` if the request
+    ///   exceeds [`MAX_FRAME_BYTES`].
     pub fn call(&mut self, method: &str, params: &Value) -> Result<Value, AcpError> {
         self.begin_call(method, params)?.wait()
     }
@@ -700,7 +724,8 @@ impl AcpServer {
     /// Send a synchronous JSON-RPC request and return the full JSON-RPC reply object.
     ///
     /// # Errors
-    /// * Returns `Disconnected` on closed pipe or `Uncertain` on timeout/overflow.
+    /// * Returns `Disconnected` on closed pipe, `Uncertain` on timeout/overflow, or `Bounds` if
+    ///   the request exceeds [`MAX_FRAME_BYTES`].
     pub fn call_raw(&mut self, method: &str, params: &Value) -> Result<Value, AcpError> {
         self.begin_call(method, params)?.wait_raw()
     }
@@ -708,7 +733,8 @@ impl AcpServer {
     /// Write a JSON-RPC request whose reply is awaited separately through [`PendingCall`].
     ///
     /// # Errors
-    /// * Returns `Disconnected` if the transport is closed or writing fails.
+    /// * Returns `Disconnected` if the transport is closed or writing fails, or `Bounds` if the
+    ///   request exceeds [`MAX_FRAME_BYTES`].
     pub fn begin_call(&mut self, method: &str, params: &Value) -> Result<PendingCall, AcpError> {
         let id = self.next_rpc_id()?;
         {
@@ -738,7 +764,8 @@ impl AcpServer {
     /// Send a JSON-RPC request whose reply is not awaited (it is discarded when it arrives).
     ///
     /// # Errors
-    /// * Returns `Disconnected` if the transport is closed or writing fails.
+    /// * Returns `Disconnected` after [`Self::close`] or if writing fails, or `Bounds` if the
+    ///   request exceeds [`MAX_FRAME_BYTES`].
     pub fn send_request_detached(&mut self, method: &str, params: &Value) -> Result<(), AcpError> {
         let id = self.next_rpc_id()?;
         self.write_json(&json!({
@@ -753,7 +780,8 @@ impl AcpServer {
     /// as `InboundEvent::AsyncReply { id, message }`.
     ///
     /// # Errors
-    /// * Returns `Disconnected` if the transport is closed or writing fails.
+    /// * Returns `Disconnected` if the transport is closed or writing fails, or `Bounds` if the
+    ///   request exceeds [`MAX_FRAME_BYTES`].
     pub fn send_async_request(&mut self, method: &str, params: &Value) -> Result<u64, AcpError> {
         let id = self.next_rpc_id()?;
         {
@@ -791,7 +819,8 @@ impl AcpServer {
     /// Send a JSON-RPC notification (no `id`, no reply expected).
     ///
     /// # Errors
-    /// * Returns `Disconnected` if the transport is closed or writing fails.
+    /// * Returns `Disconnected` after [`Self::close`] or if writing fails, or `Bounds` if the
+    ///   notification exceeds [`MAX_FRAME_BYTES`].
     pub fn notify(&mut self, method: &str, params: &Value) -> Result<(), AcpError> {
         self.write_json(&json!({
             "jsonrpc": "2.0",
@@ -803,7 +832,8 @@ impl AcpServer {
     /// Send a JSON-RPC reply to an inbound server->client request (e.g. `session/request_permission`).
     ///
     /// # Errors
-    /// * Returns `Disconnected` if the transport is closed or writing fails.
+    /// * Returns `Disconnected` after [`Self::close`] or if writing fails, or `Bounds` if the
+    ///   reply exceeds [`MAX_FRAME_BYTES`].
     pub fn reply_result(&mut self, id: &Value, result: &Value) -> Result<(), AcpError> {
         self.write_json(&json!({
             "jsonrpc": "2.0",
@@ -815,7 +845,8 @@ impl AcpServer {
     /// Send a JSON-RPC error reply to an unsupported inbound server->client request.
     ///
     /// # Errors
-    /// * Returns `Disconnected` if the transport is closed or writing fails.
+    /// * Returns `Disconnected` after [`Self::close`] or if writing fails, or `Bounds` if the
+    ///   reply exceeds [`MAX_FRAME_BYTES`].
     pub fn reply_error(&mut self, id: &Value, code: i64, message: &str) -> Result<(), AcpError> {
         self.write_json(&json!({
             "jsonrpc": "2.0",
@@ -1132,7 +1163,8 @@ fn supervise_child(
     wake.notify();
 }
 
-/// Zeroize every string inside a `serde_json::Value` in place.
+/// Zeroize every string value inside a `serde_json::Value` in place; object keys are left as
+/// they are.
 pub fn wipe_value(value: &mut Value) {
     match value {
         Value::String(s) => s.zeroize(),

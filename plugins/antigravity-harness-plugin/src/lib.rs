@@ -507,7 +507,8 @@ impl AntigravityHarness {
         self.closed.store(true, Ordering::SeqCst);
     }
 
-    /// End every native session and tool queue, and wait until the processes are reaped.
+    /// End every native session and tool queue, and wait a bounded time for the processes to be
+    /// reaped.
     ///
     /// A session still opening is ended by its `open`, once the launch finishes.
     pub fn release(&self) {
