@@ -1707,15 +1707,19 @@ fn render_composer(app: &mut BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, t
     }
     let state = RefCell::new(app.composer_state().clone());
     let policy = composer_policy();
-    let placeholder = theme.composer.placeholder.map_or_else(
-        || {
-            app.managed_label().map_or_else(
-                || super::composer_submit::DEFAULT_PLACEHOLDER.to_owned(),
-                |label| format!("Ask {label}…"),
+    let placeholder = app
+        .limit_wait_text(&chrono::Local::now())
+        .unwrap_or_else(|| {
+            theme.composer.placeholder.map_or_else(
+                || {
+                    app.managed_label().map_or_else(
+                        || super::composer_submit::DEFAULT_PLACEHOLDER.to_owned(),
+                        |label| format!("Ask {label}…"),
+                    )
+                },
+                |placeholder| placeholder.as_str().to_owned(),
             )
-        },
-        |placeholder| placeholder.as_str().to_owned(),
-    );
+        });
     // Keyboard ownership is stable across cursor blink phases.
     let focused =
         !app.child_panel_focused() && !app.composer_submit.is_open() && !app.page_keyboard_focus();

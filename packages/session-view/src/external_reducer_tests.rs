@@ -905,6 +905,18 @@ fn agent_announcements_are_labelled_not_shown_and_compaction_is_counted() {
 }
 
 #[test]
+fn a_usage_limit_is_told_in_the_transcript() {
+    let mut fixture = Fixture::new();
+    let mut pair = Pair::new();
+    pair.durable(&fixture.configured());
+    let limit = bcode_harness_models::HarnessUsageLimit::new(Some(1_790_000_000), Some("x"));
+    pair.durable(&fixture.page(vec![("limit", limit.observation())]));
+    let snapshot = pair.ordinary.snapshot();
+    let told = format!("{:?}", snapshot.transcript.items);
+    assert!(told.contains("reached its usage limit"), "{told}");
+}
+
+#[test]
 fn a_question_is_one_card_that_hosts_its_controls_then_shows_the_answer() {
     let mut fixture = Fixture::new();
     let mut pair = Pair::new();

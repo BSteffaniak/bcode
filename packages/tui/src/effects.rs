@@ -837,6 +837,10 @@ async fn managed_slash_command(
             }
             ["/auth", ..] => return Err(ClientError::Protocol("Managed /auth is bound to the attached configured instance. Only /auth status is currently available; provider/account selectors and credential input are not accepted in chat".into())),
             ["/native", "interrupt"] | ["/stop"] => {
+                let cancel = bcode_plugin_sdk::managed_session::ManagedLimitAction::Cancel;
+                if commands.end_limit_wait(cancel).await? {
+                    return Ok(SlashCommandOutcome::Handled("Waits no longer for the usage limit; send a message to go on".into()));
+                }
                 request_native_interrupt(commands, generation, None).await?;
                 return Ok(SlashCommandOutcome::Handled("Stop requested; this does not confirm the agent stopped".into()));
             }
@@ -2126,6 +2130,8 @@ pub enum TuiEffectResult {
         withdrawal: Option<(String, bool)>,
         /// Held input and whether the withdrawal took effect.
         result: Result<bcode_plugin_sdk::managed_session::ManagedQueuedInput, ClientError>,
+        /// The usage limit that holds input back; absent when it was not read.
+        limit_wait: Option<Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>>,
     },
     /// Result for one managed native setting change.
     ManagedSessionConfigured {
@@ -2739,6 +2745,7 @@ impl TuiEffect {
             Self::LoadManagedQueue => TuiEffectResult::ManagedQueueLoaded {
                 withdrawal: None,
                 result: Err(client_error),
+                limit_wait: None,
             },
             Self::WithdrawManagedQueued {
                 submission_id,
@@ -2746,6 +2753,7 @@ impl TuiEffect {
             } => TuiEffectResult::ManagedQueueLoaded {
                 withdrawal: Some((submission_id, edit)),
                 result: Err(client_error),
+                limit_wait: None,
             },
             Self::ConfigureManagedSession {
                 mutation_id,
@@ -3452,6 +3460,7 @@ impl TuiEffect {
             Self::LoadManagedQueue => TuiEffectResult::ManagedQueueLoaded {
                 withdrawal: None,
                 result: commands.queued_input().await,
+                limit_wait: commands.limit_wait().await.ok(),
             },
             Self::WithdrawManagedQueued {
                 submission_id,
@@ -3459,6 +3468,7 @@ impl TuiEffect {
             } => TuiEffectResult::ManagedQueueLoaded {
                 result: commands.withdraw_queued_input(submission_id.clone()).await,
                 withdrawal: Some((submission_id, edit)),
+                limit_wait: None,
             },
             Self::RespondManagedInteraction {
                 generation: target,
