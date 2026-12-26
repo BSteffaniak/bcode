@@ -158,3 +158,46 @@ interface machine-provider {
     /// How to run commands on a machine.
     command reach(request: machine-command-request) -> machine-command;
 }
+
+/// What the account at the service can still use.
+///
+/// The interfaces from here on are optional. A plugin serves those it has something for, beside
+/// `machine-provider`. No interface changes once it is published, because plugins that were built
+/// with it would no longer be understood: what comes later gets an interface of its own.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-allowances {
+    /// What the account can still use.
+    record machine-allowance {
+        /// How much is left.
+        left: f64,
+        /// What it is counted in, such as `hours` or `USD`.
+        unit: string,
+        /// How much of it the account's running machines use up in an hour, when that is known.
+        @default used_per_hour: f64?,
+        /// Absolute UNIX-seconds time at which it is filled up again.
+        @default renews_at: u64?,
+    }
+
+    /// What the account can still use.
+    command allowance() -> machine-allowance;
+}
+
+/// Machines that sleep while nobody uses them: they are kept, cost little, and wake when they are
+/// used. `machine-provider` tells of one that it is `stopped`, so that whoever does not know this
+/// interface leaves it alone.
+///
+/// Reading never wakes a machine: neither this, nor `list-machines` or `get`. Only running a
+/// command with `reach`, and `start`, do.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-sleep {
+    /// The machines that sleep now.
+    record sleeping-machines {
+        /// The provider's own identifiers.
+        ids: list<string>,
+    }
+
+    /// Which machines sleep now rather than being off.
+    command asleep() -> sleeping-machines;
+}

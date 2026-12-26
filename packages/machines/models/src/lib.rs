@@ -4,7 +4,8 @@
 
 //! The contract between Bcode's machine commands and the services machines run on.
 //!
-//! It also holds a separate contract, [`store`], for services that keep files for machines.
+//! It also holds a separate contract, [`store`], for services that keep files for machines, and the
+//! state of machines and their agents, [`MachinesStatus`], that the machine commands tell.
 
 /// The contract generated from `bpdl/machine-provider.bpdl`.
 #[allow(
@@ -19,12 +20,20 @@ pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/machine_provider.rs"));
 }
 
-/// Interface identity, operations and endpoints of `machine-provider/v1`.
+mod status;
+
+pub use status::*;
+
+pub use bpdl::machine_allowances::MachineAllowance;
+/// Interface identity, operations and endpoints of `machine-provider/v1`, which every provider
+/// serves, and of the optional interfaces beside it.
 pub use bpdl::machine_provider as contract;
 pub use bpdl::machine_provider::{
     Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
     MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
 };
+pub use bpdl::machine_sleep::SleepingMachines;
+pub use bpdl::{machine_allowances as allowances, machine_sleep as sleep};
 
 /// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.
 #[allow(
@@ -41,3 +50,19 @@ pub mod store_bpdl {
 
 /// Interface identity, operations and endpoints of `file-store/v1`.
 pub use store_bpdl::file_store as store;
+
+#[cfg(test)]
+mod tests {
+    /// Plugins that were built with an interface send and expect its identity. A change of it locks
+    /// all of them out, so what is new needs an interface of its own.
+    #[test]
+    fn published_interfaces_stay_as_they_are() {
+        assert_eq!(
+            crate::contract::SERVICE_CONTRACT,
+            [
+                97, 211, 36, 155, 20, 145, 145, 126, 183, 98, 84, 112, 104, 249, 78, 227, 46, 104,
+                50, 2, 86, 255, 48, 58, 208, 151, 186, 66, 124, 177, 40, 200
+            ]
+        );
+    }
+}
