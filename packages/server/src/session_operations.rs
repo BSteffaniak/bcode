@@ -2372,6 +2372,7 @@ pub async fn delete(
     // Ending a session terminates the background jobs it started, before their logs go.
     super::background_jobs::end_session(state, session_id).await;
     super::background_interactions::end_session(state, session_id).await;
+    state.usage_limits.forget(session_id);
     if let Err(error) = super::session_artifact_dir(state, session_id).and_then(|root| {
         super::remove_session_artifact_dir(&root).map_err(|error| error.to_string())
     }) {
@@ -2720,6 +2721,11 @@ async fn resolved_activity_by_id(
         states.push(Status::Idle);
     }
     resolve_states(&mut states, recorded);
+    if state.usage_limits.waiting(session_id).is_some() {
+        // The recorded outcome is the failure that the limit caused.
+        states.retain(|status| is_live_activity(*status));
+        states.push(Status::LimitWait);
+    }
     bcode_session_models::SessionActivity {
         session_id,
         parent_id,

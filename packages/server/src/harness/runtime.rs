@@ -41,6 +41,8 @@ pub struct ManagedHarnessRuntime<S, T = HarnessPluginTransport> {
     transport: T,
     activity: super::activity::NativeActivity,
     approvals: super::native_policy::NativeApprovals,
+    /// Where a reached usage limit is noted, if anywhere.
+    limits: Option<std::sync::Arc<crate::usage_limits::UsageLimits>>,
     /// Status of the last page committed per session, so an idle poll that changes nothing
     /// is not written to history.
     committed_status: std::sync::Mutex<
@@ -63,9 +65,20 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             transport,
             activity: super::activity::NativeActivity::new(),
             approvals: super::native_policy::NativeApprovals::new(),
+            limits: None,
             committed_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             replaced_pages: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    /// Note in `limits` when a usage limit ends a turn.
+    #[must_use]
+    pub fn with_usage_limits(
+        mut self,
+        limits: std::sync::Arc<crate::usage_limits::UsageLimits>,
+    ) -> Self {
+        self.limits = Some(limits);
+        self
     }
 
     /// Managed sessions with live native foreground or unsettled background work, derived
@@ -546,6 +559,19 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         // the retention digest, so strip it before canonical commit. It is reattached only to
         // the in-memory result, where daemon ingestion publishes it as session live events.
         let live = std::mem::take(&mut page.live);
+        // Before the commit, so that whoever reads the page finds the wait. A page that fails to
+        // commit is offered again and changes nothing then.
+        if let Some(limits) = &self.limits
+            && (crate::usage_limits::reached(&page.observations).is_none()
+                || self.store.waits_for_limits(owner).await)
+        {
+            limits.observed(
+                owner.session_id,
+                &session.instance.auth,
+                &page.observations,
+                crate::current_unix_millis(),
+            );
+        }
         let mut host_decisions = Vec::new();
         if self.unchanged_idle_page(
             owner.session_id,

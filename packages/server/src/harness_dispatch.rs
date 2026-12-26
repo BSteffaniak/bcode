@@ -1621,6 +1621,10 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             .state
             .upgrade()
             .ok_or(ManagedHarnessError::Unavailable)?;
+        // It would only fail for the same reason.
+        if state.usage_limits.waiting(session_id).is_some() {
+            return Ok(false);
+        }
         let held = state
             .sessions
             .native_input_queue(session_id, bcode_session::NativeInputQueueChange::List)
@@ -1900,18 +1904,29 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             }
             HarnessRequestKind::Submit { submission, .. } => {
                 check(&submission.session_id, submission.generation)?;
-                if application.is_some()
-                    && let Some(held) = self
-                        .hold_while_busy(state, owner, &request_id, &submission)
-                        .await?
+                // Whoever sends something goes on before the usage limit is known to be reset.
+                let waited = state.usage_limits.turn_begins(owner.session_id);
+                let result = async {
+                    if application.is_some()
+                        && let Some(held) = self
+                            .hold_while_busy(state, owner, &request_id, &submission)
+                            .await?
+                    {
+                        return Ok(held);
+                    }
+                    if let Some(app) = &application {
+                        app.submit(owner.session_id, submission).await
+                    } else {
+                        self.runtime.submit(owner, submission).await
+                    }
+                }
+                .await;
+                if let Some(waited) = waited
+                    && not_delivered(&result)
                 {
-                    return Ok(held);
+                    state.usage_limits.turn_refused(owner.session_id, waited);
                 }
-                if let Some(app) = &application {
-                    app.submit(owner.session_id, submission).await
-                } else {
-                    self.runtime.submit(owner, submission).await
-                }
+                result
             }
             HarnessRequestKind::Respond { response, .. } => {
                 check(&response.session_id, response.generation)?;
@@ -1967,6 +1982,18 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
     }
 }
 
+/// Whether the agent certainly did not get the input that `result` answers.
+fn not_delivered(result: &Result<HarnessServiceResponse, ManagedHarnessError>) -> bool {
+    use bcode_harness_models::{HarnessFailure, HarnessServiceResponseKind as Kind};
+    match result {
+        Ok(response) => {
+            matches!(&response.kind, Kind::Failure { response } if *response != HarnessFailure::Uncertain)
+        }
+        Err(ManagedHarnessError::Uncertain | ManagedHarnessError::Deadline) => false,
+        Err(_) => true,
+    }
+}
+
 impl crate::ServerState {
     /// Install canonical persistence and admission atomically for this daemon. There is no
     /// default/fake store. Must run during startup before admitting managed operations.
@@ -1988,7 +2015,8 @@ impl crate::ServerState {
         }
         let backend = CanonicalBackend {
             state: Arc::downgrade(self),
-            runtime: ManagedHarnessRuntime::new(store, DaemonTransport(Arc::downgrade(self))),
+            runtime: ManagedHarnessRuntime::new(store, DaemonTransport(Arc::downgrade(self)))
+                .with_usage_limits(Arc::clone(&self.usage_limits)),
             admission,
             owners: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             tool_queues: crate::harness::ToolQueueHost::default(),
@@ -2818,6 +2846,22 @@ async fn dispatch_request(
             .await?;
             respond::<client::WithdrawQueuedInputEndpoint>(&queued)
         }
+        operation if operation == contract::OP_LIMIT_WAITS.as_str() => {
+            let query = decode::<client::LimitWaitsEndpoint>(request)?.request;
+            respond::<client::LimitWaitsEndpoint>(&dispatch_limit_waits(state, &caller, query)?)
+        }
+        operation if operation == contract::OP_END_LIMIT_WAIT.as_str() => {
+            let query = decode::<client::EndLimitWaitEndpoint>(request)?.request;
+            let session_id = SessionId::from(query.session_id);
+            admit_client_session(state, &caller, session_id).await?;
+            let waited = match query.action {
+                managed::ManagedLimitAction::GoOn => state
+                    .usage_limits
+                    .go_on_now(session_id, crate::current_unix_millis()),
+                managed::ManagedLimitAction::Cancel => state.usage_limits.cancel(session_id),
+            };
+            respond::<client::EndLimitWaitEndpoint>(&managed::ManagedEndLimitWait { waited })
+        }
         operation if operation == contract::OP_HISTORY.as_str() => {
             let query = decode::<client::HistoryEndpoint>(request)?.request;
             let page = dispatch_history(state, &caller, query).await?;
@@ -2825,6 +2869,38 @@ async fn dispatch_request(
         }
         _ => Err(failure(ManagedHarnessError::Invalid)),
     }
+}
+
+/// The waits for a usage limit that a client asks for. They name sessions and times only.
+fn dispatch_limit_waits(
+    state: &crate::ServerState,
+    caller: &ManagedCaller,
+    query: managed::ManagedLimitWaitsRequest,
+) -> Result<managed::ManagedLimitWaits, ErrorResponse> {
+    if !matches!(caller, ManagedCaller::Client(_)) {
+        return Err(failure(ManagedHarnessError::Unsupported));
+    }
+    let waits = query.session_id.map_or_else(
+        || state.usage_limits.all_waiting(),
+        |session| {
+            state
+                .usage_limits
+                .waiting(session.into())
+                .into_iter()
+                .collect()
+        },
+    );
+    Ok(managed::ManagedLimitWaits {
+        waits: waits
+            .into_iter()
+            .map(|wait| managed::ManagedLimitWait {
+                session_id: wait.session_id.into(),
+                resets_at_ms: wait.resets_at_ms,
+                continues_at_ms: wait.continues_at_ms,
+                window: wait.window,
+            })
+            .collect(),
+    })
 }
 
 async fn dispatch_history(

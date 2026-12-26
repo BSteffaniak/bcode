@@ -359,6 +359,33 @@ impl ManagedSessionCommandHandle {
             .await
     }
 
+    /// The wait of this session for a usage limit, if it waits.
+    /// # Errors
+    /// Returns authorization or transport failures.
+    pub async fn limit_wait(
+        &self,
+    ) -> Result<Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>, ClientError> {
+        Ok(self
+            .client
+            .inner
+            .managed_limit_waits(Some(self.session_id))
+            .await?
+            .pop())
+    }
+
+    /// Go on with this session although it waits for a usage limit, or cancel its wait.
+    /// # Errors
+    /// Returns authorization or transport failures.
+    pub async fn end_limit_wait(
+        &self,
+        action: bcode_plugin_sdk::managed_session::ManagedLimitAction,
+    ) -> Result<bool, ClientError> {
+        self.client
+            .inner
+            .end_managed_limit_wait(self.session_id, action)
+            .await
+    }
+
     /// Read this session's composer draft, without submitting input.
     /// # Errors
     /// Returns ordinary draft authorization or transport failures.

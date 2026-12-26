@@ -288,6 +288,13 @@ pub trait ManagedHarnessStore: Send + Sync {
         async {}
     }
 
+    /// Whether the session itself waits when a usage limit ended its turn. A child does not: its
+    /// parent is told that the turn failed, and decides.
+    fn waits_for_limits(&self, owner: &HarnessOwner) -> impl Future<Output = bool> + Send {
+        let _ = owner;
+        async { true }
+    }
+
     /// Indexed bounded canonical history remains available when plugins are disabled/offline.
     ///
     /// # Errors

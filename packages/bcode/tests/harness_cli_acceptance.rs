@@ -1576,6 +1576,61 @@ fn a_harness_works_on_messages_without_a_terminal_also_after_its_daemon_ended() 
 
 #[test]
 #[cfg(feature = "static-bundled-harness-plugin")]
+fn a_session_goes_on_after_its_usage_limit_also_when_its_daemon_was_restarted() {
+    let cli = Cli::registered("multi_turn");
+    let limit = cli.native.join("usage-limit");
+    let waits = |states: &[&str]| states == ["limit_wait"];
+    let listed = || {
+        let limits = cli.run(&cli.config, &["session", "limits", "--json"]);
+        assert!(limits.ok, "{}", limits.output);
+        limits.value["sessions"].as_array().unwrap().clone()
+    };
+    // Far away: it waits, is listed with the time, and somebody can end the wait.
+    std::fs::write(&limit, "7200").unwrap();
+    let session = cli.start_unattended("turn-1");
+    cli.await_effect("turn-1");
+    cli.await_activity(&session, waits);
+    let [wait] = &listed()[..] else {
+        panic!("one session waits")
+    };
+    assert_eq!(wait["session_id"], session.as_str());
+    let resets = wait["resets_at_ms"].as_u64().unwrap();
+    assert!(wait["continues_at_ms"].as_u64().unwrap() > resets);
+    let cancelled = cli.run(&cli.config, &["cancel", &session]);
+    assert!(cancelled.ok, "{}", cancelled.output);
+    cli.await_activity(&session, at_rest);
+    assert!(listed().is_empty());
+
+    // It waits again, and goes on by itself with the next daemon.
+    let sent = cli.run(&cli.config, &["send", &session, "turn-2"]);
+    assert!(sent.ok, "{} {}", sent.output, cli.daemon_warnings());
+    cli.await_activity(&session, waits);
+    std::fs::remove_file(&limit).unwrap();
+    cli.stop();
+    cli.await_daemon_exit();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !cli.run(&cli.config, &["server", "start"]).ok {
+        assert!(Instant::now() < deadline, "no daemon");
+    }
+    cli.await_activity(&session, waits);
+    assert!(!cli.native.join("turn-after-limit.effect").exists());
+    // Without waiting two hours for the reset.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let went_on = cli.run(&cli.config, &["session", "go-on", &session]);
+        if went_on.ok {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", went_on.output);
+    }
+    cli.await_effect("turn-after-limit");
+    cli.await_activity(&session, at_rest);
+    assert!(listed().is_empty());
+    cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
 fn a_model_that_the_harness_takes_without_listing_it_is_used() {
     let cli = Cli::registered("multi_turn");
     let refused = cli.start_with("--model=claude-missing-1", "turn-1");

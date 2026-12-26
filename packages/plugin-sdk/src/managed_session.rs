@@ -47,13 +47,15 @@ pub use bpdl::managed_session::{
     ManagedAuthCancellation, ManagedAuthContinueRequest, ManagedAuthFlowRequest,
     ManagedAuthInteraction, ManagedAuthRequest, ManagedCandidatesRequest,
     ManagedCandidatesResponse, ManagedDelegationBinding, ManagedDelegationBindingRequest,
-    ManagedDelegationBindingResponse, ManagedDelegationHistoryRequest, ManagedExecutionCatalog,
-    ManagedExecutionCatalogIssue, ManagedExecutionCatalogRequest, ManagedQueuedInput,
-    ManagedQueuedInputRequest, ManagedRegistrationCommitRequest, ManagedSelectedStartRequest,
-    ManagedSelectedStartResponse, ManagedSessionBindingRequest, ManagedSessionCall,
-    ManagedSessionHistoryRequest, ManagedSessionPollRequest, ManagedSessionRecoveryRequest,
-    ManagedSessionTargetSnapshot, ManagedTerminalPrepareRequest, ManagedTerminalRequest,
-    ManagedWithdrawQueuedInputRequest, QueuedNativeInput, ResolvedExecutionModel,
+    ManagedDelegationBindingResponse, ManagedDelegationHistoryRequest, ManagedEndLimitWait,
+    ManagedEndLimitWaitRequest, ManagedExecutionCatalog, ManagedExecutionCatalogIssue,
+    ManagedExecutionCatalogRequest, ManagedLimitAction, ManagedLimitWait, ManagedLimitWaits,
+    ManagedLimitWaitsRequest, ManagedQueuedInput, ManagedQueuedInputRequest,
+    ManagedRegistrationCommitRequest, ManagedSelectedStartRequest, ManagedSelectedStartResponse,
+    ManagedSessionBindingRequest, ManagedSessionCall, ManagedSessionHistoryRequest,
+    ManagedSessionPollRequest, ManagedSessionRecoveryRequest, ManagedSessionTargetSnapshot,
+    ManagedTerminalPrepareRequest, ManagedTerminalRequest, ManagedWithdrawQueuedInputRequest,
+    QueuedNativeInput, ResolvedExecutionModel,
 };
 
 /// `managed-session/v1`.

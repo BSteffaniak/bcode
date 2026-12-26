@@ -23,6 +23,8 @@ pub enum StatusKind {
     Running,
     /// Work awaits admission.
     Queued,
+    /// A usage limit ended the last turn, and its reset is waited for.
+    Limited,
     /// Work was interrupted.
     Interrupted,
     /// The last turn completed.
@@ -43,6 +45,7 @@ impl StatusKind {
             SessionActivityState::Failed => Self::Failed,
             SessionActivityState::Running => Self::Running,
             SessionActivityState::Queued => Self::Queued,
+            SessionActivityState::LimitWait => Self::Limited,
             SessionActivityState::Interrupted => Self::Interrupted,
             SessionActivityState::Settled => Self::Settled,
             SessionActivityState::Idle => Self::Idle,
@@ -59,6 +62,7 @@ impl StatusKind {
             Self::Failed => "failed",
             Self::Running => "running",
             Self::Queued => "queued",
+            Self::Limited => "waits for its usage limit",
             Self::Interrupted => "interrupted",
             Self::Settled => "done",
             Self::Idle => "idle",
@@ -76,6 +80,7 @@ impl StatusKind {
             Self::Failed => "✗",
             Self::Running => SPINNER[0],
             Self::Queued => "◌",
+            Self::Limited => "◔",
             Self::Interrupted => "◼",
             Self::Settled => "✓",
             Self::Idle => "○",
@@ -92,7 +97,7 @@ impl StatusKind {
             Self::Failed | Self::Interrupted => theme.tool_failed,
             Self::Running | Self::Queued => theme.tool_running,
             Self::Settled => theme.tool_ok,
-            Self::Idle | Self::Loading | Self::Unknown => theme.muted,
+            Self::Limited | Self::Idle | Self::Loading | Self::Unknown => theme.muted,
         }
     }
 }
