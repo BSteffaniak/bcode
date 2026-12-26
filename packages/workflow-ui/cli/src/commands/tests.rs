@@ -272,8 +272,14 @@ impl WorkflowCliHost for FakeHost {
                         &target,
                     )
                     .to_string(),
-                    outcome: bcode_workflow_ui::models::TriggerEventOutcome::Admitted {
-                        run_id: RunId::from("r42"),
+                    outcome: if target == "refused" {
+                        bcode_workflow_ui::models::TriggerEventOutcome::Rejected {
+                            reason: "bad input".into(),
+                        }
+                    } else {
+                        bcode_workflow_ui::models::TriggerEventOutcome::Admitted {
+                            run_id: RunId::from("r42"),
+                        }
                     },
                 }],
             })
@@ -373,6 +379,15 @@ async fn usage_and_infrastructure_failures_have_their_own_codes() {
     assert_eq!(outcome.code(), 4, "{err}");
     assert!(err.contains("r1 started"));
     assert!(err.contains("build running"));
+}
+
+#[tokio::test]
+async fn an_event_every_binding_refuses_fails_the_command() {
+    let host = FakeHost::new(Vec::new());
+    let (outcome, out, err) = exec(&host, &["signal", "refused"]).await;
+    assert_eq!(outcome, Outcome::Usage);
+    assert!(out.contains("rejected: bad input"), "{out}");
+    assert!(err.contains("refused it"), "{err}");
 }
 
 #[tokio::test]

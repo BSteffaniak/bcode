@@ -313,7 +313,8 @@ const fn health_label(health: &TriggerHealth) -> &'static str {
     }
 }
 
-/// Emit a named event and report the runs it reached.
+/// Emit a named event and report the runs it reached. Fails when bindings listen to the event
+/// and every one of them refused it.
 async fn emit_signal(
     host: &dyn WorkflowCliHost,
     name: String,
@@ -333,6 +334,14 @@ async fn emit_signal(
             TriggerEventOutcome::Rejected { reason } => format!("rejected: {reason}"),
         };
         line(out, &format!("{} {what}", binding.binding))?;
+    }
+    let refused = !emitted.emitted.is_empty()
+        && emitted
+            .emitted
+            .iter()
+            .all(|binding| matches!(binding.outcome, TriggerEventOutcome::Rejected { .. }));
+    if refused {
+        return Err(usage("every trigger bound to the event refused it"));
     }
     Ok(Outcome::Completed)
 }
