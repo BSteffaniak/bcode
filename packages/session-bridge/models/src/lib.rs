@@ -12,6 +12,9 @@
 //! * The bridge writes one [`BridgeFrame`] per line: a response to a request id, or an
 //!   unsolicited [`BridgeEvent`] (observation updates, tool invocations).
 //!
+//! Requests after `hello` are handled concurrently and responses may arrive out of order, so
+//! await a response before sending a request that depends on it.
+//!
 //! The first request must be [`BridgeRequest::Hello`], which negotiates the protocol version
 //! both sides support ([`negotiate`]). Within one version, a frame and its request reject unknown
 //! fields of their own (some objects nested in them, such as [`Origin`], ignore theirs), while
@@ -174,6 +177,9 @@ pub enum BridgeRequest {
         versions: VersionRange,
     },
     /// Create a session in the user's canonical store.
+    ///
+    /// `agent` and `model` are selected after creation: if either fails, the request fails but
+    /// the session remains.
     CreateSession {
         /// Optional session name.
         #[serde(default)]
@@ -202,7 +208,8 @@ pub enum BridgeRequest {
         /// Only sessions of this working directory; all directories when absent.
         #[serde(default)]
         working_directory: Option<String>,
-        /// Continuation from a previous page.
+        /// Continuation from a previous page with the same `text`, `origin` and
+        /// `working_directory`.
         #[serde(default)]
         cursor: Option<String>,
         /// Page size, at most [`MAX_LIST_LIMIT`].
@@ -288,12 +295,15 @@ pub enum BridgeRequest {
         remember: bool,
     },
     /// Register the application's tools and agent profiles, replacing earlier ones.
+    ///
+    /// Tools are registered first, so rejected `profiles` leave the new `tools` registered.
     RegisterTools {
         /// The application's namespace; tool names and profile ids start with `<provider_id>.`.
+        /// 1 to 64 bytes of `[a-z0-9._-]`.
         provider_id: String,
-        /// Tools the application runs.
+        /// Tools the application runs, at most 128.
         tools: Vec<ToolDescriptor>,
-        /// Agent profiles the application contributes.
+        /// Agent profiles the application contributes, at most 16.
         #[serde(default)]
         profiles: Vec<AgentProfile>,
     },
@@ -353,6 +363,7 @@ pub enum BridgeRequest {
         #[serde(default)]
         instructions: Option<String>,
         /// Claim the intake session for this bridge's registered tools before triage starts.
+        /// A failed claim, such as without registered tools, is not reported.
         #[serde(default)]
         claim: bool,
         /// Record only; do not triage, now or later, unless a person asks.
@@ -417,8 +428,9 @@ pub enum BridgeRequest {
         resolve: bcode_feedback_models::ResolveFeedbackRequest,
     },
     /// File a report from the application's agent or its own detector about a problem with
-    /// the application (protocol 5). It is saved at once and becomes an occurrence of a known
-    /// item or a new item; the response says which, or that the intake agent will decide.
+    /// the application (protocol 5). It is saved at once; the receipt says whether it became an
+    /// occurrence of a known item or a new item, is held by a cap on new items, or waits for
+    /// the intake agent.
     FeedbackReport {
         /// The report; its reporter is an agent or a detector, never a person.
         report: bcode_feedback_models::ReportFeedbackRequest,
@@ -663,15 +675,18 @@ pub enum BridgeEvent {
 /// permissions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
-    /// Stable application id, such as `bdata`.
+    /// Stable application id, such as `bdata`: 1 to 64 bytes of `[a-z0-9._-]`.
     pub app_id: String,
-    /// Label for pickers.
+    /// Label for pickers, 1 to 64 bytes without control characters.
     #[serde(default)]
     pub display_name: Option<String>,
     /// Secret-free context values, such as a connection label.
+    ///
+    /// At most 16 entries, with keys of 1 to 64 bytes and values of at most 256, without control
+    /// characters.
     #[serde(default)]
     pub context: BTreeMap<String, String>,
-    /// Whether normal pickers hide the session.
+    /// Whether normal pickers and [`BridgeRequest::ListSessions`] hide the session.
     #[serde(default)]
     pub background: bool,
 }
@@ -712,17 +727,17 @@ pub struct ContextBlock {
 /// A tool the application runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolDescriptor {
-    /// `<provider_id>.<tool>`.
+    /// `<provider_id>.<tool>` of `[a-z0-9._-]`, at most 128 bytes.
     pub name: String,
-    /// Description the model reads.
+    /// Description the model reads, at most 4 KiB.
     pub description: String,
-    /// JSON Schema of the arguments.
+    /// JSON Schema of the arguments, an object of at most 64 KiB.
     pub input_schema: serde_json::Value,
     /// Whether calls only read (`read_only`) or may change things (`mutating`, or
     /// `host_confirmed` when the application confirms them itself); mutating calls ask for
     /// permission unless the user's rules say otherwise.
     pub policy: ToolPolicy,
-    /// Longest a call may take before it fails as timed out.
+    /// Longest a call may take before it fails as timed out, from 1 to 600000 (10 minutes).
     pub max_duration_ms: u32,
 }
 
@@ -742,19 +757,19 @@ pub enum ToolPolicy {
 /// An agent profile the application contributes. It narrows `base_agent` and never grants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentProfile {
-    /// `<provider_id>.<name>`.
+    /// `<provider_id>.<name>` of `[a-z0-9._-]`, at most 128 bytes.
     pub id: String,
-    /// Display name.
+    /// Display name, 1 to 64 bytes.
     pub name: String,
-    /// Short description.
+    /// Short description, at most 1 KiB.
     #[serde(default)]
     pub description: String,
     /// Agent whose tools and permission policy the profile narrows.
     pub base_agent: String,
-    /// Instructions added after the base agent's.
+    /// Instructions added after the base agent's, at most 32 KiB.
     #[serde(default)]
     pub instructions: String,
-    /// Tools the profile may use.
+    /// Tools the profile may use, at most 256 without duplicates.
     pub tools: Vec<String>,
 }
 
@@ -776,6 +791,8 @@ pub struct ToolInvocation {
 }
 
 /// What an application tool produced.
+///
+/// Text beyond 1 MiB is truncated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ToolOutcome {
@@ -819,14 +836,16 @@ pub struct SessionSummary {
 pub struct SessionPage {
     /// The sessions.
     pub sessions: Vec<SessionSummary>,
-    /// Continue with this cursor; `None` at the end.
+    /// Continue with this cursor; `None` at the end. A page can hold fewer sessions than the
+    /// `limit`, even none, and still have a cursor.
     #[serde(default)]
     pub next_cursor: Option<String>,
     /// Examined sessions whose origin could not be read, so an origin filter could not
     /// classify them. They are not hidden from unfiltered listing.
     #[serde(default)]
     pub unclassified: usize,
-    /// Whether discovery was incomplete, so the page may miss sessions.
+    /// Whether discovery was incomplete, so the page may miss sessions. Currently always set
+    /// when the request named a `working_directory`.
     #[serde(default)]
     pub degraded: bool,
 }
