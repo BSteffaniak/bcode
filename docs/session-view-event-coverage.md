@@ -67,6 +67,7 @@ Required migration invariants:
 | `ContextCompacted` | Shared compaction history note. | transcript | Compaction styling and layout. | **Complete**. |
 | `SessionRenamed` | Session title. | non-transcript | Header and catalog title presentation. | **Complete**. |
 | `TraceEvent` | None in `SessionView`; trace data is not transcript semantics. | none | TUI diagnostics and transient activity side effects. | **Intentional no-op** in shared projection. |
+| `WorkSubmissionChanged` | Queued skill or compaction as a pending submission until it starts; cancelled work stays visible. | transcript | Pending-submission styling. | **Complete**. |
 | `SkillInvoked` | Typed skill invocation history. | transcript | Skill-note styling. | **Complete**. |
 | `SkillSuggested` | Typed skill suggestion history. | transcript | Skill-note styling. | **Complete**. |
 | `SkillActivated` | Typed active-skill state and history. | transcript | Activity and skill-note styling. | **Complete**. |

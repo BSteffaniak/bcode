@@ -109,6 +109,69 @@ fn validate_artifact_range_response(
     Ok(())
 }
 
+/// The submissions whose lifecycle records a bounded history window needs, queued skills and
+/// compactions included.
+fn submissions_referenced_by(
+    events: &[SessionEvent],
+) -> Result<std::collections::BTreeSet<bcode_session_models::SubmissionId>, ClientError> {
+    let mut ids = std::collections::BTreeSet::new();
+    for event in events {
+        match &event.kind {
+            SessionEventKind::SubmissionAccepted { submission } => {
+                ids.insert(submission.id.clone());
+            }
+            SessionEventKind::SubmissionCancelled { submission_id }
+            | SessionEventKind::SubmissionContextObserved { submission_id, .. }
+            | SessionEventKind::WorkSubmissionChanged { submission_id, .. } => {
+                ids.insert(submission_id.clone());
+            }
+            _ => {}
+        }
+        if ids.len() > 256 {
+            return Err(ClientError::Protocol("submission hydration window exceeds 256 identities; request a smaller history window".to_owned()));
+        }
+    }
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod submission_hydration_tests {
+    use bcode_session_models::{
+        SessionEvent, SessionEventKind, SessionId, SubmissionId, WorkSubmissionChange,
+    };
+
+    /// Attaching shows the stored state of queued work, as it does for messages.
+    #[test]
+    fn a_history_window_references_its_queued_work() {
+        let session_id = SessionId::new();
+        let changes = [
+            ("started", WorkSubmissionChange::Started),
+            ("cancelled", WorkSubmissionChange::Cancelled),
+            ("cancelled", WorkSubmissionChange::Cancelled),
+        ];
+        let events = changes
+            .into_iter()
+            .zip(1..)
+            .map(|((id, change), sequence)| SessionEvent {
+                schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+                session_id,
+                sequence,
+                timestamp_ms: sequence,
+                provenance: None,
+                kind: SessionEventKind::WorkSubmissionChanged {
+                    submission_id: SubmissionId(id.to_owned()),
+                    change: Box::new(change),
+                },
+            })
+            .collect::<Vec<_>>();
+        let ids = super::submissions_referenced_by(&events).unwrap();
+        assert_eq!(
+            ids.iter().map(|id| id.0.as_str()).collect::<Vec<_>>(),
+            ["cancelled", "started"]
+        );
+    }
+}
+
 #[cfg(test)]
 mod artifact_range_tests {
     use super::SessionArtifactRange;
@@ -5541,22 +5604,7 @@ impl BcodeClient {
         session_id: SessionId,
         events: &[SessionEvent],
     ) -> Result<Vec<bcode_session_models::SubmissionRecord>, ClientError> {
-        let mut ids = std::collections::BTreeSet::new();
-        for event in events {
-            match &event.kind {
-                SessionEventKind::SubmissionAccepted { submission } => {
-                    ids.insert(submission.id.clone());
-                }
-                SessionEventKind::SubmissionCancelled { submission_id }
-                | SessionEventKind::SubmissionContextObserved { submission_id, .. } => {
-                    ids.insert(submission_id.clone());
-                }
-                _ => {}
-            }
-            if ids.len() > 256 {
-                return Err(ClientError::Protocol("submission hydration window exceeds 256 identities; request a smaller history window".to_owned()));
-            }
-        }
+        let ids = submissions_referenced_by(events)?;
         let mut records = Vec::with_capacity(ids.len());
         for id in ids {
             let record = self.get_submission(session_id, id).await?.ok_or_else(|| {
@@ -7826,22 +7874,7 @@ impl ClientConnection {
         session_id: SessionId,
         events: &[SessionEvent],
     ) -> Result<Vec<bcode_session_models::SubmissionRecord>, ClientError> {
-        let mut ids = std::collections::BTreeSet::new();
-        for event in events {
-            match &event.kind {
-                SessionEventKind::SubmissionAccepted { submission } => {
-                    ids.insert(submission.id.clone());
-                }
-                SessionEventKind::SubmissionCancelled { submission_id }
-                | SessionEventKind::SubmissionContextObserved { submission_id, .. } => {
-                    ids.insert(submission_id.clone());
-                }
-                _ => {}
-            }
-            if ids.len() > 256 {
-                return Err(ClientError::Protocol("submission hydration window exceeds 256 identities; request a smaller history window".to_owned()));
-            }
-        }
+        let ids = submissions_referenced_by(events)?;
         let started = std::time::Instant::now();
         let count = ids.len();
         let mut records = Vec::with_capacity(ids.len());

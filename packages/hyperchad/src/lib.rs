@@ -3374,22 +3374,9 @@ async fn apply_watched_event_hydrated(
     event: SessionWatchEvent,
 ) -> Result<bool, ClientError> {
     let cancelled = match &event {
-        SessionWatchEvent::Durable(event) => match &event.kind {
-            bcode_session_models::SessionEventKind::SubmissionCancelled { submission_id }
-            | bcode_session_models::SessionEventKind::SubmissionPendingCancelled {
-                submission_id,
-                ..
-            }
-            | bcode_session_models::SessionEventKind::SubmissionRecoveryAuthorized {
-                submission_id,
-                ..
-            }
-            | bcode_session_models::SessionEventKind::SubmissionContextObserved {
-                submission_id,
-                ..
-            } => Some(submission_id.clone()),
-            _ => None,
-        },
+        SessionWatchEvent::Durable(event) => {
+            bcode_session_view::submission_needing_record(&event.kind).cloned()
+        }
         _ => None,
     };
     let refresh_queue = matches!(&event, SessionWatchEvent::Durable(event) if bcode_session_view::submission_queue_needs_refresh(&event.kind));

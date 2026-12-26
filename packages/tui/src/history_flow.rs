@@ -569,18 +569,7 @@ async fn hydrate_cancelled_submission(
     let BcodeEvent::Session(event) = event else {
         return true;
     };
-    let (bcode_session_models::SessionEventKind::SubmissionCancelled { submission_id }
-    | bcode_session_models::SessionEventKind::SubmissionPendingCancelled {
-        submission_id, ..
-    }
-    | bcode_session_models::SessionEventKind::SubmissionRecoveryAuthorized {
-        submission_id,
-        ..
-    }
-    | bcode_session_models::SessionEventKind::SubmissionContextObserved {
-        submission_id, ..
-    }) = &event.kind
-    else {
+    let Some(submission_id) = bcode_session_view::submission_needing_record(&event.kind) else {
         return true;
     };
     if let Ok(Some(record)) = client

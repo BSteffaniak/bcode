@@ -1021,3 +1021,69 @@ fn steering_activation_is_reported_to_revision_keyed_renderers() {
         submission_labels(&view)
     );
 }
+
+fn queue_compaction(history: &mut History, id: &str) {
+    history.push(SessionEventKind::WorkSubmissionChanged {
+        submission_id: bcode_session_models::SubmissionId(id.to_owned()),
+        change: Box::new(bcode_session_models::WorkSubmissionChange::Accepted {
+            submission: Box::new(bcode_session_models::PromptSubmission {
+                execution_descriptor: None,
+                id: bcode_session_models::SubmissionId(id.to_owned()),
+                client_id: ClientId::new(),
+                text: "/compact".to_owned(),
+                admission: TurnAdmissionMetadata::default(),
+                requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
+                target: bcode_session_models::SubmissionTarget::OwnTurn {
+                    turn_id: bcode_session_models::TurnId("own".to_owned()),
+                },
+                redirected_from: None,
+                steering_refusal: None,
+                work: Some(Box::new(bcode_session_models::SubmissionWork::Compaction)),
+            }),
+        }),
+    });
+}
+
+/// Work accepted in an older page and started in the window ran long ago: paging its acceptance
+/// in must not show it as waiting for good.
+#[test]
+fn an_older_page_does_not_bring_back_queued_work_that_started_later() {
+    let mut history = History::new(3, 11);
+    let first_page = history.events.len();
+    history.turn(3, &mut Lcg(1));
+    queue_compaction(&mut history, "ran");
+    queue_compaction(&mut history, "waits");
+    let window = history.events.len();
+    history.turn(4, &mut Lcg(2));
+    history.push(SessionEventKind::WorkSubmissionChanged {
+        submission_id: bcode_session_models::SubmissionId("ran".to_owned()),
+        change: Box::new(bcode_session_models::WorkSubmissionChange::Started),
+    });
+    let after_start = history.events.len();
+    history.turn(5, &mut Lcg(3));
+
+    let queued = |view: &SessionView| {
+        items(view)
+            .iter()
+            .filter(|item| item.id.get().starts_with("submission:"))
+            .map(|item| item.id.get().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut view = SessionView::new();
+    view.replace_history_window(&history.events[window..]);
+    view.prepend_history_page(&history.events[first_page..window])
+        .unwrap();
+    assert_eq!(queued(&view), ["submission:waits"]);
+    let combined = rebuilt(&history.events[first_page..]);
+    assert_eq!(items(&view), items(&combined));
+
+    // The same when the page that holds the start was paged in, or evicted and paged in again.
+    let start = history.events[after_start].sequence;
+    view.evict_before_sequence(start);
+    assert_eq!(queued(&view), Vec::<String>::new());
+    view.prepend_history_page(&history.events[window..after_start])
+        .unwrap();
+    view.prepend_history_page(&history.events[first_page..window])
+        .unwrap();
+    assert_eq!(queued(&view), ["submission:waits"]);
+}

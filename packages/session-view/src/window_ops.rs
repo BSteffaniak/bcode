@@ -131,7 +131,20 @@ pub(crate) struct WindowTracking {
     turn_starts: BTreeSet<u64>,
     /// Canonical sequence at which each resident durable item was first observed (creation).
     origins: BTreeMap<TranscriptViewItemId, u64>,
+    /// Queued skills and compactions known to have started, with where they did. Their queued
+    /// item is gone, and an older page must not bring it back with their acceptance.
+    started_work: BTreeMap<bcode_session_models::SubmissionId, u64>,
     counters: WindowOpCounters,
+}
+
+impl WindowTracking {
+    pub(crate) fn note_started_work(
+        &mut self,
+        id: bcode_session_models::SubmissionId,
+        sequence: u64,
+    ) {
+        self.started_work.insert(id, sequence);
+    }
 }
 
 impl SessionView {
@@ -217,6 +230,12 @@ impl SessionView {
         let mut sub = self.window_sub_projection();
         for event in events {
             sub.apply_window_event(event);
+        }
+        for id in self.window.started_work.keys() {
+            sub.remove_submission_item(id);
+            sub.window
+                .origins
+                .remove(&TranscriptViewItemId::new(format!("submission:{}", id.0)));
         }
         sub.observe_origins(true);
         self.window.counters.events_reduced = self
@@ -352,6 +371,9 @@ impl SessionView {
             );
         }
         self.window.turn_starts.retain(|start| *start >= first_kept);
+        self.window
+            .started_work
+            .retain(|_, started| *started >= first_kept);
         self.finish_eviction(&mut changes, removed, false);
         changes
     }
@@ -399,6 +421,9 @@ impl SessionView {
         self.window
             .turn_starts
             .retain(|start| *start < first_evicted);
+        self.window
+            .started_work
+            .retain(|_, started| *started < first_evicted);
         self.finish_eviction(&mut changes, removed, true);
         changes
     }
@@ -700,6 +725,7 @@ impl SessionView {
         }
         self.window.turn_starts.extend(sub_window.turn_starts);
         self.window.origins.extend(sub_window.origins);
+        self.window.started_work.extend(sub_window.started_work);
         ids
     }
 
@@ -726,6 +752,7 @@ impl SessionView {
         tracking.first = rebuilt.first;
         tracking.turn_starts = rebuilt.turn_starts;
         tracking.origins = rebuilt.origins;
+        tracking.started_work = rebuilt.started_work;
         tracking.tail_unaligned = false;
         tracking.counters.events_reduced = tracking
             .counters

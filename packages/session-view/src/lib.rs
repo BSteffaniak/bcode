@@ -30,7 +30,7 @@ pub mod window_ops;
 
 #[cfg(feature = "client")]
 pub use actions::{execute_session_view_action, hydrate_submission_queue};
-pub use queue_refresh::submission_queue_needs_refresh;
+pub use queue_refresh::{submission_needing_record, submission_queue_needs_refresh};
 
 use bcode_session_models::{
     SessionEvent, SessionEventKind, SessionId, SessionLiveEvent, SessionLiveEventKind,
@@ -1121,6 +1121,21 @@ pub fn attributed_producer(
         .map(|origin| origin.producer.as_str())
 }
 
+fn accepted_submission_view_fields(
+    submission: &bcode_session_models::PromptSubmission,
+) -> SubmissionViewFields<'_> {
+    (
+        &submission.id.0,
+        submission.text.as_str(),
+        submission_label(
+            &submission.admission,
+            Some(pending_submission_label(submission)),
+        ),
+        None,
+        attributed_producer(&submission.admission),
+    )
+}
+
 fn submission_view_fields(
     event: &SessionEvent,
 ) -> Result<
@@ -1128,17 +1143,15 @@ fn submission_view_fields(
     bcode_session_view_models::retention::ObservationRetentionExceeded,
 > {
     use bcode_session_view_models::retention::ObservationRetentionExceeded;
+    if let SessionEventKind::WorkSubmissionChanged { change, .. } = &event.kind
+        && let bcode_session_models::WorkSubmissionChange::Accepted { submission } = change.as_ref()
+    {
+        return Ok(accepted_submission_view_fields(submission));
+    }
     match &event.kind {
-        SessionEventKind::SubmissionAccepted { submission } => Ok((
-            &submission.id.0,
-            submission.text.as_str(),
-            submission_label(
-                &submission.admission,
-                Some(pending_submission_label(submission)),
-            ),
-            None,
-            attributed_producer(&submission.admission),
-        )),
+        SessionEventKind::SubmissionAccepted { submission } => {
+            Ok(accepted_submission_view_fields(submission))
+        }
         SessionEventKind::SubmissionActivated {
             submission_id,
             turn_id,
@@ -4129,6 +4142,104 @@ mod text_update_retention_tests {
         }
     }
 
+    /// Queued work is a pending item until it starts, in the ordinary and the bounded reducer.
+    #[test]
+    fn queued_work_shows_as_a_pending_submission_until_it_starts() {
+        use bcode_session_models::{
+            ClientId, PromptSubmission, SubmissionId, SubmissionPlacement, SubmissionStatus,
+            SubmissionTarget, SubmissionWork, TurnAdmissionMetadata, TurnId, WorkSubmissionChange,
+            WorkSubmissionOutcome,
+        };
+        let limits = || ObservationRetentionLimits {
+            value_nodes: 512,
+            ..limits()
+        };
+        let session_id = SessionId::new();
+        let mut ordinary = SessionView::default();
+        let mut bounded = SessionView::default();
+        let mut retained = bounded.observation_retention_usage(limits()).unwrap();
+        let mut sequence = 0;
+        let mut apply = |id: &str, change| {
+            sequence += 1;
+            let event = SessionEvent {
+                schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+                session_id,
+                sequence,
+                timestamp_ms: sequence,
+                provenance: None,
+                kind: SessionEventKind::WorkSubmissionChanged {
+                    submission_id: SubmissionId(id.into()),
+                    change: Box::new(change),
+                },
+            };
+            ordinary.apply_event(&event);
+            bounded
+                .apply_event_bounded(&event, &mut retained, limits())
+                .unwrap();
+            assert_eq!(bounded.snapshot(), ordinary.snapshot());
+            let actual = bounded.observation_retention_usage(limits()).unwrap();
+            assert_eq!(retained.scalar_capacity_bytes, actual.scalar_capacity_bytes);
+            assert_eq!(retained.collection_entries, actual.collection_entries);
+            assert_eq!(retained.value_nodes, actual.value_nodes);
+            ordinary
+                .snapshot()
+                .transcript
+                .items
+                .iter()
+                .map(|item| match &item.kind {
+                    TranscriptViewItemKind::UserMessage { message } => (
+                        message.text.clone(),
+                        matches!(message.submission_status, Some(SubmissionStatus::Pending)),
+                    ),
+                    other => panic!("unexpected item {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let accepted = |id: &str| WorkSubmissionChange::Accepted {
+            submission: Box::new(PromptSubmission {
+                id: SubmissionId(id.into()),
+                client_id: ClientId::new(),
+                text: "/compact".into(),
+                admission: TurnAdmissionMetadata::default(),
+                requested_placement: SubmissionPlacement::FollowUp,
+                target: SubmissionTarget::OwnTurn {
+                    turn_id: TurnId("turn".into()),
+                },
+                execution_descriptor: None,
+                redirected_from: None,
+                steering_refusal: None,
+                work: Some(Box::new(SubmissionWork::Compaction)),
+            }),
+        };
+        let waiting = ("/compact".to_owned(), true);
+        let cancelled = ("/compact".to_owned(), false);
+        assert_eq!(
+            apply("runs", accepted("runs")),
+            std::slice::from_ref(&waiting)
+        );
+        assert_eq!(
+            apply("goes", accepted("goes")),
+            [waiting.clone(), waiting.clone()]
+        );
+        assert_eq!(
+            apply("goes", WorkSubmissionChange::Cancelled),
+            [waiting, cancelled.clone()]
+        );
+        assert_eq!(
+            apply("runs", WorkSubmissionChange::Started),
+            std::slice::from_ref(&cancelled)
+        );
+        assert_eq!(
+            apply(
+                "runs",
+                WorkSubmissionChange::Finished {
+                    outcome: WorkSubmissionOutcome::Ended,
+                }
+            ),
+            [cancelled]
+        );
+    }
+
     #[test]
     fn bounded_ordered_stream_preserves_gap_terminal_and_atomic_admission() {
         use bcode_session_models::{
@@ -6827,6 +6938,18 @@ impl SessionView {
         limits: bcode_session_view_models::retention::ObservationRetentionLimits,
     ) -> Result<(), bcode_session_view_models::retention::ObservationRetentionExceeded> {
         match &event.kind {
+            SessionEventKind::WorkSubmissionChanged {
+                submission_id,
+                change,
+            } => {
+                return self.apply_work_submission_bounded(
+                    event,
+                    submission_id,
+                    change,
+                    retained,
+                    limits,
+                );
+            }
             SessionEventKind::RalphLifecycle { .. } => {
                 return self.apply_ralph_lifecycle_bounded(event, retained, limits);
             }
@@ -7397,6 +7520,76 @@ impl SessionView {
         self.finish_admitted_event(event);
         *retained = committed;
         Ok(())
+    }
+
+    /// Show queued work like a queued message until it starts. What it does then has events of
+    /// its own, so the queued item goes away instead of standing beside them.
+    fn apply_work_submission_bounded(
+        &mut self,
+        event: &SessionEvent,
+        submission_id: &bcode_session_models::SubmissionId,
+        change: &bcode_session_models::WorkSubmissionChange,
+        retained: &mut bcode_session_view_models::retention::ObservationRetentionUsage,
+        limits: bcode_session_view_models::retention::ObservationRetentionLimits,
+    ) -> Result<(), bcode_session_view_models::retention::ObservationRetentionExceeded> {
+        use bcode_session_models::WorkSubmissionChange as Change;
+        match change {
+            Change::Accepted { .. } => self.apply_submission_bounded(event, retained, limits),
+            Change::Cancelled | Change::PendingCancelled { .. } => {
+                self.apply_submission_cancelled_bounded(event, submission_id, retained, limits)
+            }
+            Change::ContextObserved { issue } => self.apply_submission_context_bounded(
+                event,
+                submission_id,
+                *issue,
+                retained,
+                limits,
+            ),
+            Change::Started | Change::Finished { .. } | Change::RecoveryAuthorized { .. } => {
+                if matches!(change, Change::Started) {
+                    self.window
+                        .note_started_work(submission_id.clone(), event.sequence);
+                }
+                if matches!(change, Change::Started)
+                    && let Some(index) = self.submission_item_index(submission_id)
+                {
+                    let mut next = *retained;
+                    next.try_release(
+                        bcode_session_view_models::retention::inspect_transcript_item(
+                            &self.snapshot.transcript.items[index],
+                            limits,
+                        )?,
+                    )?;
+                    self.remove_submission_item(submission_id);
+                    *retained = next;
+                }
+                self.snapshot.session_id = Some(event.session_id);
+                if event.sequence != 0 {
+                    self.snapshot.latest_sequence = Some(event.sequence);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn submission_item_index(
+        &self,
+        submission_id: &bcode_session_models::SubmissionId,
+    ) -> Option<usize> {
+        self.snapshot.transcript.items.iter().position(|item| {
+            item.id
+                .get()
+                .strip_prefix("submission:")
+                .is_some_and(|id| id == submission_id.0)
+        })
+    }
+
+    fn remove_submission_item(&mut self, submission_id: &bcode_session_models::SubmissionId) {
+        if let Some(index) = self.submission_item_index(submission_id) {
+            drop(self.snapshot.transcript.items.remove(index));
+            self.snapshot.transcript.revision = self.snapshot.transcript.revision.saturating_add(1);
+            self.bump_revision();
+        }
     }
 
     fn apply_submission_cancelled_bounded(
@@ -11152,6 +11345,109 @@ impl SessionView {
             .collect()
     }
 
+    fn apply_submission_accepted(
+        &mut self,
+        event: &SessionEvent,
+        submission: &bcode_session_models::PromptSubmission,
+    ) {
+        let id = TranscriptViewItemId::new(format!("submission:{}", submission.id.0));
+        if !self
+            .snapshot
+            .transcript
+            .items
+            .iter()
+            .any(|item| item.id == id)
+        {
+            let mut message = ChatMessageView::markdown(submission.text.clone());
+            message.submission_status = Some(bcode_session_models::SubmissionStatus::Pending);
+            message.display_label = submission_label(
+                &submission.admission,
+                Some(pending_submission_label(submission)),
+            );
+            message.attributed_producer =
+                attributed_producer(&submission.admission).map(str::to_owned);
+            self.push_item(
+                id,
+                event.sequence,
+                Some(event.timestamp_ms),
+                false,
+                TranscriptViewItemKind::UserMessage { message },
+            );
+        }
+    }
+
+    fn apply_submission_cancelled(
+        &mut self,
+        event: &SessionEvent,
+        submission_id: &bcode_session_models::SubmissionId,
+    ) {
+        self.clear_submission_queue_item(submission_id);
+        let id = TranscriptViewItemId::new(format!("submission:{}", submission_id.0));
+        let message = self
+            .snapshot
+            .transcript
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| match &item.kind {
+                TranscriptViewItemKind::UserMessage { message } => Some(message.clone()),
+                _ => None,
+            });
+        if message.as_ref().is_some_and(|message| {
+            matches!(
+                message.submission_status,
+                Some(
+                    bcode_session_models::SubmissionStatus::Activated { .. }
+                        | bcode_session_models::SubmissionStatus::Cancelled { .. }
+                )
+            )
+        }) {
+            return;
+        }
+        let mut message = message.unwrap_or_else(|| ChatMessageView::plain("Submission cancelled"));
+        message.submission_status = Some(bcode_session_models::SubmissionStatus::Cancelled {
+            event_sequence: event.sequence,
+        });
+        message.display_label = Some("Cancelled before activation".to_owned());
+        self.upsert_item(
+            id,
+            event.sequence,
+            Some(event.timestamp_ms),
+            false,
+            TranscriptViewItemKind::UserMessage { message },
+        );
+    }
+
+    /// See [`Self::apply_work_submission_bounded`].
+    fn apply_work_submission(
+        &mut self,
+        event: &SessionEvent,
+        submission_id: &bcode_session_models::SubmissionId,
+        change: &bcode_session_models::WorkSubmissionChange,
+    ) {
+        use bcode_session_models::WorkSubmissionChange as Change;
+        match change {
+            Change::Accepted { submission } => self.apply_submission_accepted(event, submission),
+            Change::Cancelled | Change::PendingCancelled { .. } => {
+                self.apply_submission_cancelled(event, submission_id);
+            }
+            Change::ContextObserved { issue } => self.apply_submission_context(
+                submission_id,
+                bcode_session_models::SubmissionContextObservation {
+                    issue: *issue,
+                    event_sequence: event.sequence,
+                },
+            ),
+            Change::Started => {
+                self.window
+                    .note_started_work(submission_id.clone(), event.sequence);
+                self.clear_submission_queue_item(submission_id);
+                self.remove_submission_item(submission_id);
+            }
+            Change::Finished { .. } | Change::RecoveryAuthorized { .. } => {}
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn apply_event_unrestricted(&mut self, event: &SessionEvent) {
         self.snapshot.session_id = Some(event.session_id);
@@ -11253,32 +11549,12 @@ impl SessionView {
                     });
             }
             SessionEventKind::SubmissionAccepted { submission } => {
-                let id = TranscriptViewItemId::new(format!("submission:{}", submission.id.0));
-                if !self
-                    .snapshot
-                    .transcript
-                    .items
-                    .iter()
-                    .any(|item| item.id == id)
-                {
-                    let mut message = ChatMessageView::markdown(submission.text.clone());
-                    message.submission_status =
-                        Some(bcode_session_models::SubmissionStatus::Pending);
-                    message.display_label = submission_label(
-                        &submission.admission,
-                        Some(pending_submission_label(submission)),
-                    );
-                    message.attributed_producer =
-                        attributed_producer(&submission.admission).map(str::to_owned);
-                    self.push_item(
-                        id,
-                        event.sequence,
-                        Some(event.timestamp_ms),
-                        false,
-                        TranscriptViewItemKind::UserMessage { message },
-                    );
-                }
+                self.apply_submission_accepted(event, submission);
             }
+            SessionEventKind::WorkSubmissionChanged {
+                submission_id,
+                change,
+            } => self.apply_work_submission(event, submission_id, change),
             SessionEventKind::SubmissionActivated {
                 submission_id,
                 turn_id,
@@ -11331,43 +11607,7 @@ impl SessionView {
             }
             SessionEventKind::SubmissionCancelled { submission_id }
             | SessionEventKind::SubmissionPendingCancelled { submission_id, .. } => {
-                self.clear_submission_queue_item(submission_id);
-                let id = TranscriptViewItemId::new(format!("submission:{}", submission_id.0));
-                let message = self
-                    .snapshot
-                    .transcript
-                    .items
-                    .iter()
-                    .find(|item| item.id == id)
-                    .and_then(|item| match &item.kind {
-                        TranscriptViewItemKind::UserMessage { message } => Some(message.clone()),
-                        _ => None,
-                    });
-                if message.as_ref().is_some_and(|message| {
-                    matches!(
-                        message.submission_status,
-                        Some(
-                            bcode_session_models::SubmissionStatus::Activated { .. }
-                                | bcode_session_models::SubmissionStatus::Cancelled { .. }
-                        )
-                    )
-                }) {
-                    return;
-                }
-                let mut message =
-                    message.unwrap_or_else(|| ChatMessageView::plain("Submission cancelled"));
-                message.submission_status =
-                    Some(bcode_session_models::SubmissionStatus::Cancelled {
-                        event_sequence: event.sequence,
-                    });
-                message.display_label = Some("Cancelled before activation".to_owned());
-                self.upsert_item(
-                    id,
-                    event.sequence,
-                    Some(event.timestamp_ms),
-                    false,
-                    TranscriptViewItemKind::UserMessage { message },
-                );
+                self.apply_submission_cancelled(event, submission_id);
             }
             SessionEventKind::UserMessage {
                 text, admission, ..
@@ -17195,6 +17435,17 @@ impl SessionView {
             bcode_session_models::SubmissionStatus::Pending
         ) {
             self.clear_submission_queue_item(&record.receipt.submission_id);
+        }
+        if record.submission.work.is_some()
+            && let bcode_session_models::SubmissionStatus::Activated {
+                conversation_sequence,
+                ..
+            } = record.status
+        {
+            self.window
+                .note_started_work(record.receipt.submission_id.clone(), conversation_sequence);
+            self.remove_submission_item(&record.receipt.submission_id);
+            return;
         }
         let id = TranscriptViewItemId::new(format!("submission:{}", record.submission.id.0));
         let sequence = match record.status {

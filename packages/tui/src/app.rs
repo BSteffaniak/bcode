@@ -4365,6 +4365,20 @@ impl BmuxApp {
                     }
                 }
             }
+            SessionEventKind::WorkSubmissionChanged { change, .. }
+                if application.live_activity() =>
+            {
+                use bcode_session_models::WorkSubmissionChange as Change;
+                match change.as_ref() {
+                    Change::Accepted { submission } => {
+                        self.set_status(format!("{} is queued", submission.text));
+                    }
+                    Change::Cancelled | Change::PendingCancelled { .. } => {
+                        self.set_status("Cancelled before it started".to_owned());
+                    }
+                    _ => {}
+                }
+            }
             SessionEventKind::UserMessage {
                 text, admission, ..
             } => {
