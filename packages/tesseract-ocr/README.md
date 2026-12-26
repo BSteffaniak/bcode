@@ -13,13 +13,17 @@ Safe Tesseract OCR wrapper with system/linked and bundled runtime support.
 
 ## Bundled linkage
 
-Bundled builds compile Leptonica and Tesseract from checksum-verified catalog sources.
+Bundled builds compile Leptonica and Tesseract from checksum-verified catalog sources, which needs
+CMake and a C++ toolchain.
 
 Static linkage is the default. Exactly one version is linked into the binary and the catalog
-tessdata is embedded with it, so OCR works with no files beside the executable. A linked engine
-without an explicit datapath initializes an embedded language from memory; other languages and
-`+`-joined combinations read `<language>.traineddata` from `TESSDATA_PREFIX` or the platform
-tessdata directory.
+tessdata (`eng` and `tur`) is embedded with it, so OCR works with no files beside the executable. A
+linked engine without an explicit datapath initializes an embedded language from memory; other
+languages and `+`-joined combinations read `<language>.traineddata` from `TESSDATA_PREFIX`, or else
+from bcode's per-user data directory (`~/.local/share/bcode/tessdata` on Linux,
+`~/Library/Application Support/bcode/tessdata` on macOS, `%APPDATA%\bcode\tessdata` on Windows).
+System and vendored builds embed no tessdata, so this applies to every language there, and the
+system Tesseract's own tessdata directory is not used by default.
 
 `bundled-tesseract-dynamic` instead builds each selected version as a shared library with its own
 tessdata directory and loads it at runtime. Selecting more than one version requires dynamic
@@ -55,11 +59,14 @@ let text = engine.recognize(ImageView {
 The builder defaults to `RuntimeSelection::BundledDefault`. With system or vendored Tesseract, select
 `RuntimeSelection::Linked`.
 
+Recognition does not check `bytes` against the `ImageView` dimensions: the buffer must hold every
+row they describe, or Tesseract may read out of bounds.
+
 ## Runtime lookup
 
 Dynamic bundled runtime lookup order:
 
-1. `BCODE_TESSERACT_RUNTIME_ROOT`
+1. `BCODE_TESSERACT_RUNTIME_ROOT` (must be an absolute path)
 2. `bcode-runtimes/tesseract` in the artifact's resources: beside the executable, or in the
    daemon's pinned resource snapshot (see `bcode_plugin_sdk::artifact_resources`)
 
@@ -89,7 +96,7 @@ cargo run --package bcode_tesseract_ocr --bin tesseract-smoke --features bundled
 Static builds need no packaging step. For dynamic builds:
 
 ```sh
-cargo build --package bcode --no-default-features --features bundled-ocr-tesseract-default,bundled-ocr-tesseract-dynamic
+cargo build --package bcode --no-default-features --features app,bundled-ocr-tesseract-default,bundled-ocr-tesseract-dynamic
 cargo xtask package-tesseract-runtimes --binary target/debug/bcode
 cargo xtask smoke-test-tesseract --binary target/debug/bcode
 ```
