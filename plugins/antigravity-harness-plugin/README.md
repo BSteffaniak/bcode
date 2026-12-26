@@ -50,8 +50,8 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
 * Native process loss reports a completeness gap after every frame received before the loss is
   normalized; no terminal outcome is invented for an in-flight turn.
 * An open that fails before any native session could exist (spawn, handshake, version or
-  capability mismatch, `session/new` rejection, resume) can be retried; otherwise it stays
-  uncertain until a later generation supersedes it.
+  capability mismatch, `session/new` rejection, resume), or because `agy` rejects the selected
+  model, can be retried; otherwise it stays uncertain until a later generation supersedes it.
 * Native processes receive only a non-credential environment allowlist (locale, user
   directories, proxy and trust-store selection, session bus); API-key variables are dropped.
 
@@ -91,7 +91,10 @@ absolute, and `executable` and `gemini_dir` must match the harness instance. The
 top-level `auth_working_directory` (absolute; default: the instance's Gemini directory) is the
 working directory for account inspection, login status checks and `agy models`.
 
-Update `exact_version` after upgrading `agy`: a stale value blocks the sign-in handoff. A session
+Update `exact_version` after upgrading `agy`: a stale value blocks the sign-in handoff and
+resuming sessions opened with the new version. Setup saves this value too, but running it again
+does not update it; instead, declare the instance in `bcode.toml` under the same ID
+(`antigravity-harness`, unless that was taken), which replaces the saved entry. A session
 can be resumed only with the `agy` version recorded in its binding.
 
 ## Tests
