@@ -393,8 +393,8 @@ pub fn validate_suite(suite: &EvalSuite) -> Result<(), EvalError> {
 ///
 /// # Errors
 ///
-/// Returns an error when suite loading, workspace preparation, judging, or report writing fails.
-/// A variant's execution failure is recorded as a failed repetition, not returned.
+/// Returns an error when suite loading or report writing fails. A repetition that cannot be
+/// prepared, executed or judged is recorded with that outcome, not returned.
 ///
 /// # Panics
 ///
