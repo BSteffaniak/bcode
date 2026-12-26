@@ -9,7 +9,8 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 #[derive(Debug, Parser)]
 #[command(name = "git", about = "Interactive git client (lazygit-style)")]
 struct GitCli {
-    /// Run as if started in this directory.
+    /// Run as if started in this directory, except that relative --config and --import-lazygit
+    /// paths still resolve against the current directory.
     #[arg(short = 'C', long = "path", value_name = "DIR")]
     path: Option<PathBuf>,
     /// Extra configuration file, layered above every other bcode-git file.
@@ -21,7 +22,8 @@ struct GitCli {
     /// Print which configuration files are read, in order, and exit.
     #[arg(long)]
     print_config_paths: bool,
-    /// Print the effective configuration as a bcode-git config file and exit.
+    /// Print the effective configuration, without keybindings and theme from the tui sections of
+    /// bcode.toml, as a bcode-git config file and exit.
     #[arg(long)]
     print_config: bool,
     /// Print settings converted from a lazygit config.yml (found automatically when no path
