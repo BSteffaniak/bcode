@@ -534,6 +534,7 @@ impl XrayHub {
     ///
     /// Returns false on lock contention and records conservative hub-wide uncertainty
     /// in finalization, since the caller may omit an event before reaching `emit`.
+    /// Run-scoped observations never match; use [`Self::correlation_active`] for a run.
     #[must_use]
     pub fn capture_active(&self, session_id: &str) -> bool {
         self.active(session_id, false)
@@ -543,6 +544,7 @@ impl XrayHub {
     ///
     /// Delivery and payload IO do not contend with these lifecycle-only hints.
     /// Lifecycle contention is counted as uncertainty even without a later `emit`.
+    /// Run-scoped observations never match, as in [`Self::capture_active`].
     #[must_use]
     pub fn deep_capture_active(&self, session_id: &str) -> bool {
         self.active(session_id, true)
