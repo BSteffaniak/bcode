@@ -2,12 +2,13 @@
 //! local native registrations (`harness-registrations/v1`). Preparation grants no execution
 //! authority.
 //!
-//! Configuration is `{ enabled, default_instance?, instances: { reference: { enabled, instance } },
-//! native? }`, where `native` holds the settings for delegated Bcode children.
+//! Configuration is `{ enabled?, default_instance?, instances?: { reference: { enabled, instance } },
+//! native? }`, where `native` holds the settings for delegated Bcode children. Without `enabled` and
+//! `instances`, external instances are enabled and none is declared.
 //! Each strict `instance` contains the portable identity fields (`instance_id`, `plugin_id`,
 //! `executable`, `config_namespace`, `auth`); `auth` contains only provider/profile/namespace/custody
-//! references. Keys must equal instance IDs. Defaults must name enabled entries. Missing settings
-//! are not defaults, except in `native`: Bcode children are enabled by default, whatever the
+//! references. Keys must equal instance IDs. Defaults must name enabled entries. Settings missing from
+//! an entry of `instances` are not defaults. Bcode children are enabled by default, whatever the
 //! top-level `enabled` says. Paths and native plugin availability remain host/native admission
 //! concerns.
 //! The host must register this service only for the enabled generic plugin and must re-admit the
@@ -35,13 +36,19 @@ const MAX_REQUEST_BYTES: usize = 4096;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    #[serde(default = "enabled_by_default")]
     enabled: bool,
     #[serde(default)]
     default_instance: Option<String>,
+    #[serde(default)]
     instances: BTreeMap<String, InstanceSettings>,
     /// Native Bcode child settings, validated by [`crate::native::settings`].
     #[serde(default, rename = "native")]
     _native: Option<serde_json::Value>,
+}
+
+const fn enabled_by_default() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -186,8 +193,11 @@ fn prepare_instance_setup(
         };
     let reference = instance.instance_id.clone();
     let instances = configuration
-        .get_mut("instances")
-        .and_then(serde_json::Value::as_object_mut)
+        .as_object_mut()
+        .ok_or(Failure::InvalidConfiguration)?
+        .entry("instances")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
         .ok_or(Failure::InvalidConfiguration)?;
     // Setup cannot overwrite/re-enable an existing instance. Reusing an identical enabled
     // entry is harmless; changed account/custody/namespace needs a separate reviewed editor.

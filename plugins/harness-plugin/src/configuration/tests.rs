@@ -414,3 +414,83 @@ fn registration_resolution_accepts_configuration_payload_not_small_control_budge
     let oversized = json!({"preserved": "x".repeat(MAX_CONFIG_BYTES)});
     assert_eq!(code(resolve(&oversized)), "invalid_request");
 }
+
+/// The contents of the fenced TOML blocks of a document, as one configuration.
+fn documented(document: &str) -> Value {
+    let examples = document
+        .split("```toml\n")
+        .skip(1)
+        .map(|rest| rest.split("```").next().unwrap())
+        .collect::<String>();
+    assert_ne!(examples, "");
+    toml::from_str(&examples).unwrap()
+}
+
+/// The examples for Claude Code are loaded by a test of its plugin, which owns their type.
+#[test]
+fn documented_examples_are_valid_configuration() {
+    for (name, document) in [
+        ("harness", include_str!("../../README.md")),
+        (
+            "codex",
+            include_str!("../../../codex-harness-plugin/README.md"),
+        ),
+        (
+            "antigravity",
+            include_str!("../../../antigravity-harness-plugin/README.md"),
+        ),
+        (
+            "native delegation",
+            include_str!("../../../../docs/native-delegation.md"),
+        ),
+    ] {
+        let mut document = documented(document);
+        let plugins = document["plugins"]["config"].as_object_mut().unwrap();
+        let harness = plugins.remove(crate::PLUGIN_ID).unwrap();
+        crate::native::settings(&harness).unwrap();
+        let catalog = catalog_of(harness).unwrap_or_else(|failure| panic!("{name}: {failure:?}"));
+        for (plugin, config) in plugins {
+            for instance in catalog.instances.values() {
+                match plugin.as_str() {
+                    "bcode.codex-harness" => {
+                        serde_json::from_value::<bcode_codex_harness_plugin::config::Config>(
+                            config.clone(),
+                        )
+                        .unwrap()
+                        .validate_instance(instance)
+                        .unwrap();
+                    }
+                    "bcode.antigravity-harness" => {
+                        serde_json::from_value::<bcode_antigravity_harness_plugin::config::Config>(
+                            config.clone(),
+                        )
+                        .unwrap()
+                        .validate_instance(instance)
+                        .unwrap();
+                    }
+                    other => assert_eq!(other, "bcode.claude-code", "{name}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_for_bcode_children_need_no_external_instance() {
+    let config = json!({"native": {"max_depth": 2}});
+    let settings = crate::native::settings(&config).unwrap();
+    assert!(settings.enabled);
+    assert_eq!(settings.limits.max_depth, Some(2));
+    let catalog = catalog_of(config.clone()).unwrap();
+    assert!(catalog.instances.is_empty() && catalog.default_instance.is_none());
+    // Setup adds the first external instance beside them.
+    let setup = prepare_native(config, native_setup_request()).unwrap();
+    assert_eq!(
+        setup.harness.configuration["native"],
+        json!({"max_depth": 2})
+    );
+    assert_eq!(
+        catalog_of(setup.harness.configuration).unwrap().instances["primary"],
+        primary()
+    );
+}

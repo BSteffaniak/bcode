@@ -15,8 +15,8 @@ The bundled default agents do not offer `harness.start`, `inspect` or `followup`
 
 External agents are declared under `[plugins.config."bcode.harness"]` or registered through
 Setup (see [`docs/managed-external-sessions.md`](../../docs/managed-external-sessions.md#declarative-configuration-and-local-native-registrations)).
-`enabled` and `instances` are required, `default_instance` is optional and must name an enabled
-entry, each key must equal its `instance_id`, and unknown fields are rejected:
+`enabled` (default true) turns external agents off, `default_instance` is optional and must name an
+enabled entry of `instances`, each key must equal its `instance_id`, and unknown fields are rejected:
 
 ```toml
 [plugins.config."bcode.harness"]

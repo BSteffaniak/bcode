@@ -29,7 +29,10 @@ sha2                         = { workspace = true }
 uuid                         = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
+bcode_antigravity_harness_plugin = { workspace = true }
+bcode_codex_harness_plugin       = { workspace = true }
+tempfile                         = { workspace = true }
+toml                             = { workspace = true }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one

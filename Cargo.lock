@@ -2955,6 +2955,8 @@ dependencies = [
 name = "bcode_harness_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_antigravity_harness_plugin",
+ "bcode_codex_harness_plugin",
  "bcode_command",
  "bcode_confined_fs",
  "bcode_harness_models",
@@ -2968,6 +2970,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.11.1",
  "tempfile",
+ "toml 1.2.2+spec-1.1.0",
  "uuid",
 ]
 

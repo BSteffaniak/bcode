@@ -1539,3 +1539,21 @@ async fn a_waiting_observe_ends_when_its_call_is_cancelled_or_nothing_is_retaine
     wait_for_observations(&state, &request, &cancellation).await;
     drop(held);
 }
+
+#[test]
+fn documented_examples_are_valid_configuration() {
+    for document in [
+        include_str!("../README.md"),
+        include_str!("../../harness-plugin/README.md"),
+    ] {
+        let examples = document
+            .split("```toml\n")
+            .skip(1)
+            .map(|rest| rest.split("```").next().unwrap())
+            .collect::<String>();
+        let examples: serde_json::Value = toml::from_str(&examples).unwrap();
+        let config = examples["plugins"]["config"]["bcode.claude-code"].clone();
+        let config: config::Config = serde_json::from_value(config).unwrap();
+        assert!(config.instances.contains_key("claude"));
+    }
+}
