@@ -1098,30 +1098,37 @@ fn write_agent_policy_overlay(
     if variant.allowed_tools.is_empty() {
         return Ok(None);
     }
-    let agent_id = toml_string(variant_agent_id(variant));
     let variant_dir = variant_artifact_dir(rep_dir);
     fs::create_dir_all(variant_dir)?;
     let path = variant_dir.join("permissions.toml");
-    let mut tool_entries = disabled
-        .iter()
-        .map(|tool| (tool.clone(), false))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    tool_entries.extend(
-        variant
-            .allowed_tools
-            .iter()
-            .map(|tool| (tool.clone(), true)),
-    );
-    let allowed = tool_entries
-        .iter()
-        .map(|(tool, enabled)| format!("{} = {enabled}", toml_string(tool)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let state = format!(
-        "[agent.{agent_id}.tools]\n{allowed}\n\n[agent.{agent_id}.permission.command]\n\"*\" = \"ask\"\n\n[agent.{agent_id}.permission.read]\n\"*\" = \"allow\"\n\n[agent.{agent_id}.permission.write]\n\"*\" = \"ask\"\n\n[agent.{agent_id}.permission.edit]\n\"*\" = \"ask\"\n"
-    );
+    let state = agent_policy_state(variant_agent_id(variant), &variant.allowed_tools, disabled)?;
     fs::write(&path, state)?;
     Ok(Some(path))
+}
+
+/// A permissions state file that gives `agent_id` the allowed tools and takes the disabled ones.
+fn agent_policy_state<'a>(
+    agent_id: &str,
+    allowed: impl IntoIterator<Item = &'a String>,
+    disabled: &std::collections::BTreeSet<String>,
+) -> Result<String, EvalError> {
+    let mut tools = toml::Table::new();
+    tools.extend(disabled.iter().map(|tool| (tool.clone(), false.into())));
+    tools.extend(allowed.into_iter().map(|tool| (tool.clone(), true.into())));
+    let any = |action: &str| toml::Table::from_iter([("*".to_owned(), action.into())]);
+    let permission = toml::Table::from_iter([
+        ("command".to_owned(), any("ask").into()),
+        ("read".to_owned(), any("allow").into()),
+        ("write".to_owned(), any("ask").into()),
+        ("edit".to_owned(), any("ask").into()),
+    ]);
+    let agent = toml::Table::from_iter([
+        ("tools".to_owned(), tools.into()),
+        ("permission".to_owned(), permission.into()),
+    ]);
+    let agents = toml::Table::from_iter([(agent_id.to_owned(), agent.into())]);
+    let state = toml::Table::from_iter([("agent".to_owned(), agents.into())]);
+    toml::to_string(&state).map_err(|error| EvalError::Validation(error.to_string()))
 }
 
 /// The tools the running daemon enables for a variant's agent.
@@ -5302,6 +5309,25 @@ mod orchestration_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_agent_policy_state_loads_with_any_names() {
+        let name = "a.b \"c\"\n\u{1b}".to_owned();
+        let disabled = [name.clone(), "off".to_owned()].into();
+        let allowed = [name.clone()];
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("permissions.toml");
+        std::fs::write(
+            &path,
+            agent_policy_state(&name, &allowed, &disabled).unwrap(),
+        )
+        .unwrap();
+        let agents = bcode_config::load_permissions_state_from(&path).unwrap();
+        // An allowed tool wins over a disabled one.
+        assert!(agents[&name].tools[&name] && !agents[&name].tools["off"]);
+        assert_eq!(agents[&name].permission.read.len(), 1);
+        assert_eq!(agents[&name].permission.command.len(), 1);
+    }
+
     #[test]
     fn bare_suite_filename_uses_current_directory_not_empty_parent() {
         let parent = super::parent_dir(std::path::Path::new("suite.toml"));
