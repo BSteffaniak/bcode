@@ -6,6 +6,7 @@
 mod diagnostics;
 mod event_credit;
 pub mod harness;
+mod held_invocation;
 pub mod interaction_controller;
 mod invocation_callbacks;
 mod json_service;
@@ -40,6 +41,7 @@ pub use bcode_provider_auth_models::{
     AuthContractError, AuthMethodContribution, AuthProviderContribution,
 };
 pub use bmux_plugin::ARTIFACT_RECEIPT_FILE;
+pub use held_invocation::{HeldInvocationPlace, MAX_HELD_INVOCATIONS};
 pub use json_service::{JsonServiceCall, JsonServiceSchemas};
 pub use notification_stream::{MAX_NOTIFICATION_STREAMS, PluginNotificationStream};
 pub use preload::{check_manifest_before_load, check_registered_plugin_before_load};
@@ -1692,6 +1694,7 @@ impl LoadedPlugin {
         if let LoadedPluginBackend::Test(backend) = &self.backend {
             let _ = (credit, on_bridge);
             let mut context = context;
+            context.cancellation = cancellation.clone();
             context.host = bcode_plugin_sdk::InvocationHostPort::serving(
                 Arc::new(shared_invocation_host::AuthorizedHost::new(
                     authority.clone(),
@@ -4069,6 +4072,7 @@ pub struct PluginRuntimeHost {
     resources: Arc<PluginResourceLimiter>,
     query_resources: Arc<PluginResourceLimiter>,
     notification_streams: Arc<notification_stream::NotificationStreams>,
+    held_invocations: Arc<held_invocation::HeldInvocations>,
     metrics: bcode_metrics::MetricsRegistry,
 }
 
@@ -5364,6 +5368,7 @@ impl PluginRuntimeHost {
         self.resources.close();
         self.query_resources.close();
         self.notification_streams.close();
+        self.held_invocations.close();
         for dispatcher in self.event_dispatchers.values() {
             dispatcher.shutdown.send_replace(true);
         }
@@ -5477,6 +5482,7 @@ impl From<PluginHost> for PluginRuntimeHost {
             resources: Arc::default(),
             query_resources: Arc::default(),
             notification_streams: Arc::default(),
+            held_invocations: Arc::default(),
             metrics: bcode_metrics::MetricsRegistry::disabled(),
         }
     }
