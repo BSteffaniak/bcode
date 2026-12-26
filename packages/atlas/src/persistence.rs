@@ -42,10 +42,11 @@ pub enum PersistenceError {
     /// The state file could not be read, parsed or written.
     #[error(transparent)]
     State(#[from] LayersError),
-    /// The stored state has a version this build does not know; it is left untouched.
+    /// The stored state, or the state to save, has a version this build does not know; nothing
+    /// is written.
     #[error("stored Atlas view state has unsupported version {found}")]
     Unsupported {
-        /// The stored version.
+        /// The unknown version.
         found: u32,
     },
     /// The view state could not be represented in the state file.
@@ -151,8 +152,8 @@ fn merge_unknown(prior: &toml::Table, next: &mut toml::Table) {
 ///
 /// # Errors
 ///
-/// * [`PersistenceError::Unsupported`] when the file holds a version this build does not
-///   know (nothing is written).
+/// * [`PersistenceError::Unsupported`] when `state` or the file holds a version this build
+///   does not know (nothing is written).
 /// * [`PersistenceError::Serialize`] when `state` cannot be represented.
 /// * [`PersistenceError::State`] when the file cannot be read, parsed or written.
 pub fn save_view_state(path: &Path, state: &AtlasViewState) -> Result<(), PersistenceError> {

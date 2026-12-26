@@ -28,14 +28,16 @@ use super::host::{self, AtlasPluginHost, PluginCallError};
 /// Bounds and timing of plugin contribution work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PluginLimits {
-    /// Nodes kept per plugin; further nodes are dropped and counted.
+    /// Nodes kept per plugin; further nodes are not kept, and those already read are counted
+    /// as dropped.
     pub max_nodes_per_plugin: usize,
     /// Pages read per node refresh.
     pub max_pages: usize,
     /// Nodes requested per page, at most [`MAX_NODE_PAGE`].
     pub page_size: usize,
-    /// Shortest interval between node re-reads caused by the plane's scope changing (sessions
-    /// appearing in new directories), in milliseconds. Notifications are never delayed.
+    /// Shortest interval between node re-reads caused by the plane's scope changing (its
+    /// working directories or visible sessions), in milliseconds. Notifications are never
+    /// delayed.
     pub scope_settle_ms: u64,
     /// Sessions per group or decorate request, at most [`MAX_SUBJECTS`].
     pub subject_batch: usize,
@@ -165,7 +167,8 @@ pub struct PluginCompletion {
 }
 
 /// Run one task against `host`. Node refreshes read at most [`PluginLimits::max_pages`] pages
-/// and [`PluginLimits::max_nodes_per_plugin`] nodes.
+/// (at least one) and stop after the page that reaches
+/// [`PluginLimits::max_nodes_per_plugin`] nodes.
 pub async fn run_task<H: AtlasPluginHost>(
     host: &H,
     task: PluginTask,
@@ -277,9 +280,9 @@ pub struct ProviderStatus<'a> {
     pub contributions: Option<&'a AtlasContributions>,
     /// The state of its notification stream, as last pushed.
     pub stream: Option<&'a PluginNotificationStatus>,
-    /// The last failure, cleared by the next success.
+    /// The last failure, cleared by the next successful description or node read.
     pub issue: Option<&'a str>,
-    /// Nodes dropped from the last refresh for being invalid or over the limit.
+    /// Nodes dropped from the last refresh for being invalid, duplicated or over the limit.
     pub dropped_nodes: usize,
 }
 
@@ -287,7 +290,8 @@ pub struct ProviderStatus<'a> {
 ///
 /// A synchronous state machine in the style of [`crate::coordinator::Coordinator`]:
 /// [`Self::apply_notifications`] takes the pushed provider list and changes,
-/// [`Self::tasks`] says which calls to make (at most one in flight per provider and kind),
+/// [`Self::tasks`] says which calls to make (at most one in flight per provider and kind, and
+/// per grouper for grouping),
 /// [`run_task`] makes one, and [`Self::complete`] applies the answer, writing plugin nodes
 /// into the [`WorldGraph`]. A plugin that is no longer listed loses every node, zone
 /// assignment and decoration it contributed.

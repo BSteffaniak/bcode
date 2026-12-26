@@ -1,17 +1,21 @@
 //! Placement and layout: which frames exist and where every node sits, in world units.
 //!
 //! The output is a [`Layout`]: one [`Frame`] per coordinate frame (the root frame and one
-//! per session panel) and one [`NodePlacement`] per node, each rectangle expressed in the frame
+//! per session or plugin panel) and one [`NodePlacement`] per node, each rectangle expressed in the frame
 //! that contains the node. A renderer flattens a window of these frames through their
 //! transforms; camera anchoring and re-rooting belong to the renderer and the plane.
 //!
 //! # Stability
 //!
-//! Auto-arrangement remembers each node's grid slot per zone, so data that arrives later never
-//! moves a node that was already placed: new sessions take the next free slot, and zones sit
-//! side by side so a growing zone extends downward without shifting its neighbours. Pins and
-//! size overrides from the active [`NamedView`] override the arrangement. A full rearrangement
-//! that compacts holes happens only on [`LayoutEngine::reset`].
+//! Under the inline and gallery policies, auto-arrangement remembers each top-level node's
+//! grid slot per zone, so a new node takes the next slot instead of reordering those already
+//! placed. Zones sit side by side in the order they were first seen. Positions can still
+//! shift: a column, row or zone that changes size moves what follows it (filling further
+//! columns widens a zone and moves the zones to its right). Unmeasured nested children are
+//! repacked when their number changes, and the external-graph policy is arranged by
+//! `bmux_arrange`. Pins and size overrides from the active [`NamedView`] override the
+//! arrangement. A full rearrangement that compacts holes happens only on
+//! [`LayoutEngine::reset`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,7 +84,7 @@ pub struct LayoutConfig {
     pub panel_inset: f64,
     /// Default inline slot height, in parent cells.
     pub inline_slot_height: f64,
-    /// Fraction of the panel width taken by the side gallery.
+    /// Fraction of the panel body's width taken by the side gallery.
     pub gallery_fraction: f64,
     /// Fraction of the panel body used by the inline fallback region (at the bottom).
     pub inline_fallback_fraction: f64,
@@ -309,7 +313,8 @@ impl LayoutEngine {
             .map_or(self.config.inline_slot_height, |size| size.height)
     }
 
-    /// Natural size of a session panel under `policy`.
+    /// Size of `node`'s panel: its natural size when `nested`, otherwise the view's size
+    /// override for its child placement policy, if any.
     #[must_use]
     pub fn panel_size(&self, view: &NamedView, node: &NodeId, nested: bool) -> Size {
         let policy = view.settings.child_placement;
@@ -330,7 +335,13 @@ impl LayoutEngine {
         }
     }
 
-    /// Lay out every visible resident node.
+    /// Lay out every visible resident node. A session below one the filters hide is not
+    /// placed.
+    ///
+    /// # Panics
+    ///
+    /// When a session child has a measured or pinned slot and [`LayoutConfig::panel_size`] has
+    /// a NaN width, or a width over 40 times its height (taken as at least 1).
     pub fn layout(&mut self, input: &LayoutInput<'_>) -> Layout {
         let mut layout = Layout::default();
         layout.frames.insert(
@@ -707,6 +718,10 @@ impl LayoutEngine {
     /// outside its subtree) cannot depend on those slots, so this is the same result as a
     /// whole layout pass for a fraction of its work. A child whose natural size changed with
     /// its slot has its own children placed again too. Returns every node placed.
+    ///
+    /// # Panics
+    ///
+    /// Under the same conditions as [`Self::layout`].
     pub fn place_children(
         &self,
         input: &LayoutInput<'_>,

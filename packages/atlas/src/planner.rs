@@ -142,19 +142,22 @@ pub enum Visibility {
 /// The plan for one node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodePlan {
-    /// Most urgent visibility.
+    /// Drawn when drawn; otherwise the target or predicted camera needing the more detailed
+    /// band (target on a tie), or warm.
     pub visibility: Visibility,
     /// Band in the drawn camera, when drawn.
     pub band: Option<DetailBand>,
     /// Band the node will need in the target or predicted camera.
     pub upcoming_band: Option<DetailBand>,
-    /// Tier its bands want.
+    /// Tier its bands want, except that a selected session wants live, other sessions at most
+    /// window, and other nodes only catalog.
     pub wanted: DataTier,
     /// Tier granted within budget.
     pub granted: DataTier,
     /// Tier to draw now from resident data; `Some` for every drawn node.
     pub draw: Option<DataTier>,
-    /// When the node last wanted more than the catalog tier.
+    /// When the node last wanted more than the catalog tier; if it never has, when it was
+    /// first planned.
     pub last_wanted_ms: u64,
 }
 

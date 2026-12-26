@@ -2,7 +2,7 @@
 //!
 //! [`AtlasDataSource`] names every daemon operation the coordinator needs. Today's
 //! implementation ([`crate::client_source`], feature `client`) maps them onto the existing
-//! bounded client calls. Contracts the daemon does not offer yet are optional methods with a
+//! bounded client calls. Contracts a source need not offer are optional methods with a
 //! fallback: a source advertises them through [`SourceCapabilities`], and the coordinator uses
 //! them when present and the existing APIs otherwise.
 
@@ -46,10 +46,10 @@ pub struct SourceCapabilities {
 }
 
 impl SourceCapabilities {
-    /// The limits of the daemon contracts available today: 8 server-projected observations
-    /// per client, activity watches of 16 targets and 8 child windows with 64 watches per
-    /// client, child pages of 1–128 candidates, milestone pages of 1–200 entries, and no
-    /// glance batch, catalog deltas or subtree probe.
+    /// Baseline daemon limits: 8 server-projected observations per client, activity watches of
+    /// 16 targets and 8 child windows with 64 watches per client, child pages of 1–128
+    /// candidates, milestone pages of 1–200 entries, and no glance batch, catalog deltas or
+    /// subtree probe (the client data source adds those three).
     pub const CURRENT_DAEMON: Self = Self {
         max_windows: 8,
         max_activity_watches: 64,
@@ -176,7 +176,7 @@ pub struct SubtreeProbe {
     pub child_count: Option<u64>,
     /// Whether any descendants exist, when known.
     pub has_descendants: Option<bool>,
-    /// Activity facts observed anywhere in the subtree.
+    /// Activity facts observed in the probed part of the subtree.
     pub aggregate_states: Vec<SessionActivityState>,
     /// Whether the probe covered the whole subtree.
     pub complete: bool,
@@ -198,6 +198,10 @@ pub trait AtlasDataSource: Send + Sync + 'static {
 
     /// Negotiate subscription budgets. Sources without negotiation return their fixed
     /// [`Self::capabilities`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when a source that negotiates cannot obtain a grant; the default never fails.
     fn negotiate(
         &self,
         request: BudgetRequest,
@@ -207,6 +211,10 @@ pub trait AtlasDataSource: Send + Sync + 'static {
     }
 
     /// Read one bounded catalog page.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the source cannot read the page.
     fn list_catalog_page(
         &self,
         scope: SessionDiscoveryScope,
@@ -216,24 +224,40 @@ pub trait AtlasDataSource: Send + Sync + 'static {
     ) -> impl Future<Output = Result<SessionCatalogPage, SourceError>> + Send;
 
     /// Subscribe to catalog changes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the subscription cannot be opened.
     fn watch_catalog(
         &self,
         scope: SessionDiscoveryScope,
     ) -> impl Future<Output = Result<Self::CatalogWatch, SourceError>> + Send;
 
     /// Wait for the next catalog change. The watch is handed back for the next wait.
+    ///
+    /// # Errors
+    ///
+    /// The returned result is an error when the subscription fails or closes.
     fn next_catalog_change(
         &self,
         watch: Self::CatalogWatch,
     ) -> impl Future<Output = (Self::CatalogWatch, Result<CatalogChange, SourceError>)> + Send;
 
     /// Read one bounded page of a session's direct children.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the source rejects the query or cannot read the page.
     fn query_children(
         &self,
         query: SessionChildQuery,
     ) -> impl Future<Output = Result<SessionChildPage, SourceError>> + Send;
 
     /// Read one bounded activity observation.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the source cannot observe the session.
     fn session_activity(
         &self,
         session_id: SessionId,
@@ -241,24 +265,40 @@ pub trait AtlasDataSource: Send + Sync + 'static {
     ) -> impl Future<Output = Result<SessionActivityPage, SourceError>> + Send;
 
     /// Open a non-owning activity watch.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the source rejects the scope, has no capacity left or cannot be reached.
     fn open_activity_watch(
         &self,
         scope: SessionActivityWatchScope,
     ) -> impl Future<Output = Result<SessionActivityWatchHandle, SourceError>> + Send;
 
     /// Wait for a watch's next delivery.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the watch is unknown, closed or lost.
     fn pull_activity_watch(
         &self,
         handle: SessionActivityWatchHandle,
     ) -> impl Future<Output = Result<SessionActivityWatchDelivery, SourceError>> + Send;
 
     /// Close an activity watch; `false` when it was already closed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the source cannot process the close.
     fn close_activity_watch(
         &self,
         handle: SessionActivityWatchHandle,
     ) -> impl Future<Output = Result<bool, SourceError>> + Send;
 
     /// Read one bounded milestone page.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the source rejects the query or cannot read the page.
     fn milestones(
         &self,
         session_id: SessionId,
@@ -266,6 +306,10 @@ pub trait AtlasDataSource: Send + Sync + 'static {
     ) -> impl Future<Output = Result<SessionMilestonePage, SourceError>> + Send;
 
     /// Follow a bounded projection window of a session.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the source cannot open the follow, for example for lack of capacity.
     fn open_window(
         &self,
         session_id: SessionId,
@@ -275,6 +319,11 @@ pub trait AtlasDataSource: Send + Sync + 'static {
     /// Read card-band data for several sessions in one bounded request.
     ///
     /// Optional: advertised by [`SourceCapabilities::glance_batch`].
+    ///
+    /// # Errors
+    ///
+    /// The default returns [`SourceError::Unsupported`]. Implementations fail when the batch
+    /// as a whole cannot be read.
     fn glance_batch(
         &self,
         sessions: Vec<SessionId>,
@@ -286,6 +335,11 @@ pub trait AtlasDataSource: Send + Sync + 'static {
     /// Probe the subtrees of several sessions without recursion.
     ///
     /// Optional: advertised by [`SourceCapabilities::subtree_probe`].
+    ///
+    /// # Errors
+    ///
+    /// The default returns [`SourceError::Unsupported`]. Implementations fail when the batch
+    /// as a whole cannot be probed.
     fn probe_subtrees(
         &self,
         sessions: Vec<SessionId>,

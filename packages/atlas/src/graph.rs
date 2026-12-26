@@ -57,8 +57,8 @@ pub struct ChildListing {
 
 /// The most recent milestones read for a session.
 ///
-/// Milestone pages are publication-ordered from a cursor, so the outline is read forward in
-/// bounded pages and keeps only the newest entries.
+/// The coordinator reads one bounded page of the latest milestones. Applying a page appends
+/// the entries newer than those held and keeps only the newest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOutline {
     /// Most recent milestones, oldest first, bounded by [`GraphLimits::max_outline_milestones`].
@@ -451,7 +451,8 @@ impl WorldGraph {
         self.protected = ids.into_iter().collect();
     }
 
-    /// Apply one update, then evict down to the session limit. Returns evicted sessions.
+    /// Apply one update, then evict toward the session limit, sparing protected sessions and
+    /// parents of resident children. Returns evicted sessions.
     pub fn apply(&mut self, update: WorldUpdate) -> Vec<SessionId> {
         self.tick += 1;
         self.revision += 1;

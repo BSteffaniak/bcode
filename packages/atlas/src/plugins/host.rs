@@ -36,7 +36,8 @@ pub enum PluginCallError {
         /// Public diagnostic.
         message: String,
     },
-    /// The response did not decode as the contract's type.
+    /// A message did not encode or decode as the contract's type, or a response's content was
+    /// invalid.
     #[error("malformed plugin response: {0}")]
     Malformed(String),
 }
@@ -56,12 +57,20 @@ pub trait AtlasPluginHost: Send + Sync + 'static {
     /// Subscribe to the providers and their change notifications (see
     /// [`bcode_plugin_models::notification`]). Every item is a complete replacement listing
     /// every enabled provider.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the host cannot open the subscription.
     fn subscribe(
         &self,
     ) -> impl Future<Output = Result<PluginNotifications, PluginCallError>> + Send;
 
     /// Invoke `operation` of `plugin`'s Atlas service with a checked request frame, returning
     /// the checked response frame.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the call cannot be routed or the plugin's service answers with an error.
     fn call(
         &self,
         plugin: String,

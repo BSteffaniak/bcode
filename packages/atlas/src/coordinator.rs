@@ -7,8 +7,11 @@
 //! an [`crate::source::AtlasDataSource`]; tests can drive the coordinator directly.
 //!
 //! Every command is bounded and non-mutating: catalog, child, activity, milestone, glance and
-//! window reads only. Nothing here repairs, reindexes or replays session history. Failures
-//! back off and are retried by later reconciliations rather than in a tight loop.
+//! window reads only. Nothing here repairs, reindexes or replays session history. Failed
+//! catalog, catalog-watch, child, milestone, glance and window operations back off rather than
+//! being retried in a tight loop. A failed activity watch is reopened by the next
+//! reconciliation that wants it. A failed subtree probe is not retried, and a failed re-read
+//! of an already loaded catalog's first page waits for the next change.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -140,7 +143,7 @@ pub enum Completion {
     Milestones {
         /// Session.
         session: SessionId,
-        /// Whether the page was full, so more may follow immediately.
+        /// The requested page size; the coordinator ignores it.
         limit: usize,
         /// The page or failure.
         result: Result<SessionMilestonePage, SourceError>,
@@ -166,7 +169,8 @@ pub enum Completion {
         /// Success or failure.
         result: Result<(), SourceError>,
     },
-    /// A command was abandoned because its resource closed first; nothing to apply.
+    /// Nothing to apply: an activity watch was closed, or a watch or window that finished
+    /// opening after it was closed was discarded.
     Cancelled,
 }
 
@@ -190,9 +194,11 @@ pub struct CoordinatorConfig {
     pub catalog_page: usize,
     /// Child page size (clamped to 1..=source maximum).
     pub child_page: usize,
-    /// Child pages read per expanded parent before more are requested explicitly.
+    /// Cap on the child pages read for an expanded parent, counted from the coordinator's own
+    /// read of the first page. A listing already loaded when the parent is expanded is not
+    /// capped.
     pub child_pages_per_expansion: usize,
-    /// Milestones kept per outline.
+    /// Milestones requested per outline read (clamped to 1..=source maximum).
     pub outline_milestones: usize,
     /// Outline refresh interval.
     pub outline_refresh_ms: u64,
@@ -200,7 +206,8 @@ pub struct CoordinatorConfig {
     pub glance_refresh_ms: u64,
     /// Delay before retrying a failed operation.
     pub retry_after_ms: u64,
-    /// Resident items per window follow and per live follow.
+    /// Budgets; the coordinator applies the window and activity-target limits and the resident
+    /// items per window and live follow.
     pub budgets: ResidencyBudgets,
 }
 
@@ -266,10 +273,10 @@ enum Retry {
     Catalog,
 }
 
-/// Turns tier plans into bounded subscriptions and requests.
 /// Sessions glanced again, at most, after one catalog change without a delta.
 const MAX_REVALIDATED_SESSIONS: usize = 512;
 
+/// Turns tier plans into bounded subscriptions and requests.
 #[derive(Debug)]
 pub struct Coordinator {
     config: CoordinatorConfig,
@@ -352,6 +359,11 @@ impl Coordinator {
 
     /// Report that a window follow ended on its own (for example, its connection dropped).
     /// It is reopened by a later reconciliation after the retry delay.
+    ///
+    /// # Panics
+    ///
+    /// With overflow checks enabled, when the current time plus
+    /// [`CoordinatorConfig::retry_after_ms`] overflows.
     pub fn window_lost(&mut self, session: SessionId) {
         if self.windows.remove(&session).is_some() {
             self.back_off(Retry::Window, Some(session));
@@ -747,6 +759,11 @@ impl Coordinator {
 
     /// Consume one completion. Apply [`Step::updates`] to the world graph in order and submit
     /// [`Step::commands`].
+    ///
+    /// # Panics
+    ///
+    /// With overflow checks enabled, when ten times [`CoordinatorConfig::glance_refresh_ms`]
+    /// overflows, or a failure's `now_ms` plus [`CoordinatorConfig::retry_after_ms`] does.
     #[allow(clippy::too_many_lines)]
     pub fn complete(&mut self, completion: Completion, now_ms: u64) -> Step {
         self.now_ms = now_ms;

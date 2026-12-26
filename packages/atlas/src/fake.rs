@@ -1,8 +1,9 @@
 //! An in-memory data source for tests and offline development.
 //!
-//! [`FakeDataSource`] holds sessions, activity and milestones in memory, serves them with the
-//! same bounds as the daemon (from its [`SourceCapabilities`]), and records high-water marks of
-//! concurrently held resources so tests can assert that budgets are never exceeded.
+//! [`FakeDataSource`] holds sessions, activity and milestones in memory, enforces the
+//! child-page, milestone-page, activity-watch, window and glance-batch bounds of its
+//! [`SourceCapabilities`], and records high-water marks of concurrently held resources so
+//! tests can assert that budgets are never exceeded.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -103,7 +104,7 @@ pub struct FakeDataSource {
 }
 
 impl FakeDataSource {
-    /// An empty source with today's daemon capabilities.
+    /// An empty source with [`SourceCapabilities::CURRENT_DAEMON`].
     #[must_use]
     pub fn new() -> Self {
         Self::with_capabilities(SourceCapabilities::CURRENT_DAEMON)
@@ -169,7 +170,9 @@ impl FakeDataSource {
         self.change(|state| state.milestones.entry(session).or_default().push(entry));
     }
 
-    /// Make an operation (by method name) fail until cleared.
+    /// Make an operation (by method name) fail until cleared. This affects
+    /// `list_catalog_page`, `watch_catalog`, `query_children`, `session_activity`,
+    /// `open_activity_watch`, `milestones` and `open_window`; other names have no effect.
     pub fn set_failing(&self, operation: &'static str, failing: bool) {
         let mut state = lock(&self.state);
         if failing {

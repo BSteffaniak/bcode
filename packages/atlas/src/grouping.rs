@@ -58,6 +58,10 @@ pub fn project_and_worktree(directory: &Path) -> (String, Option<String>) {
 }
 
 /// Civil `(year, month, day)` of a day count since the Unix epoch (proleptic Gregorian, UTC).
+///
+/// # Panics
+///
+/// With overflow checks enabled, when `days` is within 719,468 of [`i64::MAX`].
 #[must_use]
 pub const fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -170,8 +174,8 @@ pub fn zone_label(segment: &str) -> &str {
 
 /// Whether a session passes the view's filters.
 ///
-/// Facts that are not observed yet never hide a session: a session without activity data is
-/// neither idle nor failed until an observation says so.
+/// A session without activity data is neither idle nor failed until an observation says so:
+/// hiding idle sessions keeps it, but showing only failed ones hides it.
 #[must_use]
 pub fn passes_filters(node: &SessionNode, filters: &ViewFilters, now_ms: u64) -> bool {
     let summary = &node.summary;
