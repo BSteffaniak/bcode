@@ -40,7 +40,7 @@ pub struct ExportOptions<'a> {
     pub links: LinkStyle,
     /// Whether unverified citations are included.
     pub include_unverified: bool,
-    /// Sections to export (with their children); every section when empty.
+    /// Sections to export, with everything below them; every section when empty.
     pub sections: Vec<String>,
 }
 
@@ -102,20 +102,7 @@ pub fn render_markdown(version: &GuideVersion, options: &ExportOptions<'_>) -> S
             options.include_unverified || citation.verification.is_verified()
         })
     };
-    let roots: Vec<(Vec<usize>, &Section)> = if options.sections.is_empty() {
-        version
-            .outline
-            .iter()
-            .enumerate()
-            .map(|(index, section)| (vec![index + 1], section))
-            .collect()
-    } else {
-        numbered(&version.outline, &[])
-            .into_iter()
-            .filter(|(_, section)| options.sections.contains(&section.id))
-            .collect()
-    };
-    for (number, section) in roots {
+    for (number, section) in chosen(&version.outline, &options.sections) {
         write_section(
             &mut out,
             section,
@@ -144,15 +131,28 @@ pub fn render_markdown(version: &GuideVersion, options: &ExportOptions<'_>) -> S
     out
 }
 
-/// Every section with its outline number, depth first.
-fn numbered<'a>(sections: &'a [Section], prefix: &[usize]) -> Vec<(Vec<usize>, &'a Section)> {
-    let mut out = Vec::new();
-    for (index, section) in sections.iter().enumerate() {
-        let mut number = prefix.to_vec();
-        number.push(index + 1);
-        out.push((number.clone(), section));
-        out.extend(numbered(&section.children, &number));
+/// The sections an export contains, each with its outline number, depth first: those `ids` name
+/// with everything below them (each section once), or every section when `ids` is empty.
+fn chosen<'a>(outline: &'a [Section], ids: &[String]) -> Vec<(Vec<usize>, &'a Section)> {
+    fn walk<'a>(
+        sections: &'a [Section],
+        prefix: &[usize],
+        taken: bool,
+        ids: &[String],
+        out: &mut Vec<(Vec<usize>, &'a Section)>,
+    ) {
+        for (index, section) in sections.iter().enumerate() {
+            let mut number = prefix.to_vec();
+            number.push(index + 1);
+            let taken = taken || ids.contains(&section.id);
+            if taken {
+                out.push((number.clone(), section));
+            }
+            walk(&section.children, &number, taken, ids, out);
+        }
     }
+    let mut out = Vec::new();
+    walk(outline, &[], ids.is_empty(), ids, &mut out);
     out
 }
 
@@ -241,11 +241,6 @@ fn write_section(
         if !section.findings.is_empty() {
             out.push('\n');
         }
-    }
-    for (index, child) in section.children.iter().enumerate() {
-        let mut child_number = number.to_vec();
-        child_number.push(index + 1);
-        write_section(out, child, &child_number, included, numbers, order);
     }
 }
 
@@ -417,15 +412,7 @@ pub fn render_html(version: &GuideVersion, options: &ExportOptions<'_>) -> Strin
         page_style(),
         escape(&title)
     );
-    let roots: Vec<(Vec<usize>, &Section)> = if options.sections.is_empty() {
-        numbered(&version.outline, &[])
-    } else {
-        numbered(&version.outline, &[])
-            .into_iter()
-            .filter(|(_, section)| options.sections.contains(&section.id))
-            .collect()
-    };
-    for (number, section) in roots {
+    for (number, section) in chosen(&version.outline, &options.sections) {
         page_section(&mut out, &number, section, &badge, &options.repositories);
     }
     let order = numbers.borrow().1.clone();
@@ -909,5 +896,69 @@ mod tests {
             page.contains("<a class=\"bc-file\" title=\"net/budget.rs:50\">refill</a>"),
             "{page}"
         );
+    }
+
+    /// A section titled `id`, with `children`.
+    fn titled(id: &str, children: Vec<Section>) -> Section {
+        let mut section = version().outline.remove(0);
+        section.id = id.to_owned();
+        section.title = format!("Title {id}");
+        section.body = format!("Body {id}");
+        section.findings.clear();
+        section.citations.clear();
+        section.children = children;
+        section
+    }
+
+    #[test]
+    fn a_chosen_section_exports_with_everything_below_it_once() {
+        let mut version = version();
+        version.outline = vec![
+            titled(
+                "a",
+                vec![
+                    titled("a1", vec![titled("a1x", Vec::new())]),
+                    titled("a2", Vec::new()),
+                ],
+            ),
+            titled("b", vec![titled("b1", Vec::new())]),
+        ];
+        let exported = |sections: &[&str]| -> Vec<Vec<&'static str>> {
+            let options = ExportOptions {
+                title: "Guide",
+                sections: sections.iter().map(|id| (*id).to_owned()).collect(),
+                ..ExportOptions::default()
+            };
+            [
+                render_markdown(&version, &options),
+                render_html(&version, &options),
+            ]
+            .iter()
+            .map(|text| {
+                ["a", "a1", "a1x", "a2", "b", "b1"]
+                    .into_iter()
+                    .flat_map(|id| {
+                        let body = format!("Body {id}");
+                        let whole = text
+                            .match_indices(&body)
+                            .filter(|(at, _)| {
+                                !text[at + body.len()..]
+                                    .starts_with(|next: char| next.is_alphanumeric())
+                            })
+                            .count();
+                        std::iter::repeat_n(id, whole)
+                    })
+                    .collect()
+            })
+            .collect()
+        };
+        for (chosen, contents) in [
+            (&["a"][..], &["a", "a1", "a1x", "a2"][..]),
+            (&["a1"], &["a1", "a1x"]),
+            (&["a", "a1", "b1"], &["a", "a1", "a1x", "a2", "b1"]),
+            (&[], &["a", "a1", "a1x", "a2", "b", "b1"]),
+        ] {
+            assert_eq!(exported(chosen), [contents, contents], "{chosen:?}");
+        }
     }
 }
