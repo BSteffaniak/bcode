@@ -1309,6 +1309,7 @@ mod tests {
             capabilities: vec![ModelCapability::Chat],
             attributes: BTreeMap::new(),
             display_badges: Vec::new(),
+            max_estimated_cost: None,
             metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
         };
 
@@ -1334,6 +1335,7 @@ mod tests {
             capabilities: vec![ModelCapability::Chat],
             attributes: BTreeMap::new(),
             display_badges: Vec::new(),
+            max_estimated_cost: None,
             metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
         };
         let provider = ProviderConfig {
@@ -1377,6 +1379,7 @@ mod tests {
             capabilities: vec![ModelCapability::Chat, ModelCapability::Reasoning],
             attributes: BTreeMap::new(),
             display_badges: Vec::new(),
+            max_estimated_cost: None,
             metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
         };
         let provider = ProviderConfig {
@@ -1492,6 +1495,7 @@ mod tests {
             capabilities: vec![ModelCapability::Chat],
             attributes: BTreeMap::new(),
             display_badges: Vec::new(),
+            max_estimated_cost: None,
             metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
         };
 

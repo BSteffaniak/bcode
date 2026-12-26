@@ -1626,6 +1626,7 @@ async fn maybe_invoke_judge(
             capabilities: vec![],
             attributes: BTreeMap::new(),
             display_badges: vec![],
+            max_estimated_cost: None,
             metadata: ResolvedModelMetadata::default(),
         });
 

@@ -94,6 +94,17 @@ impl ChatCompletionRequest {
     pub fn is_streaming(&self) -> bool {
         self.stream.unwrap_or(false)
     }
+
+    /// Returns the limit of output tokens: `max_completion_tokens` if it is a whole
+    /// number, else `max_tokens`. A number beyond `u32` counts as the largest one.
+    #[must_use]
+    pub fn output_token_limit(&self) -> Option<u32> {
+        self.extra
+            .get("max_completion_tokens")
+            .and_then(Value::as_u64)
+            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
+            .or(self.max_tokens)
+    }
 }
 
 /// A single chat message.
@@ -305,6 +316,35 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn the_newer_output_limit_has_precedence() {
+        for (limits, expected) in [
+            (json!({}), None),
+            (json!({"max_tokens": 7}), Some(7)),
+            (json!({"max_completion_tokens": 9}), Some(9)),
+            (
+                json!({"max_tokens": 7, "max_completion_tokens": 9}),
+                Some(9),
+            ),
+            (
+                json!({"max_tokens": 7, "max_completion_tokens": null}),
+                Some(7),
+            ),
+            (
+                json!({"max_completion_tokens": 5_000_000_000_u64}),
+                Some(u32::MAX),
+            ),
+        ] {
+            let mut request = json!({"model": "brouter/auto", "messages": []});
+            for (name, value) in limits.as_object().expect("limits are an object") {
+                request[name] = value.clone();
+            }
+            let request: ChatCompletionRequest =
+                serde_json::from_value(request).expect("request should deserialize");
+            assert_eq!(request.output_token_limit(), expected, "{limits}");
+        }
+    }
 
     #[test]
     fn reasoning_effort_accepts_canonical_aliases() {

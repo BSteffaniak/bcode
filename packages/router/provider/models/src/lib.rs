@@ -158,6 +158,11 @@ pub struct RouteableModel {
     pub attributes: BTreeMap<String, String>,
     /// Labels for showing alongside the model in routing output.
     pub display_badges: Vec<String>,
+    /// Highest estimated cost in US dollars of one request to this model, or
+    /// `None` for no limit. It is the lowest of the limits that apply, and also
+    /// set for aliases and virtual variants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_estimated_cost: Option<f64>,
     /// Provenance of the context window, cost, and capabilities, plus the
     /// maximum output tokens and its provenance.
     pub metadata: ResolvedModelMetadata,

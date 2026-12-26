@@ -4,6 +4,8 @@
 
 //! HTTP server for brouter.
 
+mod budget;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -57,6 +59,8 @@ use thiserror::Error;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::{debug, warn};
 
+use crate::budget::{release_budget_reservation, reserve_budget};
+
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// HTTP server startup error.
@@ -105,13 +109,12 @@ struct AppState {
     provider_health: Arc<Mutex<BTreeMap<ProviderId, ProviderHealth>>>,
     provider_failure_threshold: u32,
     provider_cooldown_ms: u64,
-    max_estimated_cost: Option<f64>,
     max_session_estimated_cost: Option<f64>,
-    model_budgets: BTreeMap<ModelId, f64>,
-    provider_budgets: BTreeMap<ProviderId, f64>,
     groups: BTreeMap<String, Vec<ModelId>>,
     default_profile: Option<String>,
     session_state: Arc<Mutex<BTreeMap<String, SessionState>>>,
+    /// Estimated cost by session that is held but not in telemetry.
+    session_reservations: Arc<Mutex<BTreeMap<String, f64>>>,
     telemetry_database_path: Option<PathBuf>,
     introspection_cache_path: Option<String>,
     runtime_refresh_lock: Arc<AsyncMutex<()>>,
@@ -127,13 +130,6 @@ struct ProviderHealth {
 struct SessionState {
     seen: bool,
     context_tokens: u32,
-    reserved_estimated_cost: f64,
-}
-
-#[derive(Debug, Clone, Default)]
-struct BudgetReservation {
-    session_id: Option<String>,
-    estimated_cost: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -225,26 +221,7 @@ fn build_app_with_api_key_and_introspection(
         provider_health: Arc::new(Mutex::new(BTreeMap::new())),
         provider_failure_threshold: config.router.provider_failure_threshold,
         provider_cooldown_ms: config.router.provider_cooldown_ms,
-        max_estimated_cost: config.router.max_estimated_cost,
         max_session_estimated_cost: config.router.max_session_estimated_cost,
-        model_budgets: config
-            .models
-            .iter()
-            .filter_map(|(id, model)| {
-                model
-                    .max_estimated_cost
-                    .map(|budget| (ModelId::new(id.clone()), budget))
-            })
-            .collect(),
-        provider_budgets: config
-            .providers
-            .iter()
-            .filter_map(|(id, provider)| {
-                provider
-                    .max_estimated_cost
-                    .map(|budget| (ProviderId::new(id.clone()), budget))
-            })
-            .collect(),
         groups: config
             .router
             .groups
@@ -258,6 +235,7 @@ fn build_app_with_api_key_and_introspection(
             .collect(),
         default_profile: config.router.default_profile.clone(),
         session_state: Arc::new(Mutex::new(BTreeMap::new())),
+        session_reservations: Arc::default(),
         telemetry_database_path: telemetry_database_path(config),
         introspection_cache_path: config.router.metadata.cache_path.clone(),
         runtime_refresh_lock: Arc::new(AsyncMutex::new(())),
@@ -1086,6 +1064,7 @@ async fn forward_streaming_with_fallbacks(
     decision: &RoutingDecision,
     request_id: &str,
 ) -> Response {
+    let session_id = session_id(headers, request);
     let mut last_error = None;
 
     for candidate in &decision.candidates {
@@ -1104,13 +1083,13 @@ async fn forward_streaming_with_fallbacks(
         }
 
         let reservation =
-            match reserve_budget(state, headers, request, &model, candidate.estimated_cost).await {
+            match reserve_budget(state, session_id.as_deref(), candidate.estimated_cost).await {
                 Ok(Some(reservation)) => reservation,
                 Ok(None) => {
                     last_error = Some(error_response(
                         StatusCode::TOO_MANY_REQUESTS,
                         format!(
-                            "model {} exceeds configured max estimated cost",
+                            "the session has no budget left for model {}",
                             candidate.model_id
                         ),
                         "provider_error",
@@ -1174,7 +1153,7 @@ async fn forward_streaming_with_fallbacks(
                         request_id,
                         &attempt_event_id,
                         HeaderContext {
-                            session_id: session_id(headers, request).as_deref(),
+                            session_id: session_id.as_deref(),
                             session_source: session_source(headers, request),
                             usage: None,
                             session_context_tokens: None,
@@ -1281,6 +1260,7 @@ async fn forward_with_fallbacks(
     decision: &RoutingDecision,
     request_id: &str,
 ) -> Response {
+    let session_id = session_id(headers, request);
     let mut last_error = None;
     let mut last_response = None;
 
@@ -1300,13 +1280,13 @@ async fn forward_with_fallbacks(
         }
 
         let reservation =
-            match reserve_budget(state, headers, request, &model, candidate.estimated_cost).await {
+            match reserve_budget(state, session_id.as_deref(), candidate.estimated_cost).await {
                 Ok(Some(reservation)) => reservation,
                 Ok(None) => {
                     last_error = Some(error_response(
                         StatusCode::TOO_MANY_REQUESTS,
                         format!(
-                            "model {} exceeds configured max estimated cost",
+                            "the session has no budget left for model {}",
                             candidate.model_id
                         ),
                         "provider_error",
@@ -1378,7 +1358,7 @@ async fn forward_with_fallbacks(
                         request_id,
                         &attempt_event_id,
                         HeaderContext {
-                            session_id: session_id(headers, request).as_deref(),
+                            session_id: session_id.as_deref(),
                             session_source: session_source(headers, request),
                             usage: Some(&usage),
                             session_context_tokens: context_tokens,
@@ -1481,68 +1461,6 @@ fn refresh_after_quota_error(state: &AppState, status: StatusCode) {
             tracing::warn!(%error, "quota-triggered introspection refresh failed");
         }
     });
-}
-
-async fn reserve_budget(
-    state: &AppState,
-    headers: &HeaderMap,
-    request: &ChatCompletionRequest,
-    model: &RouteableModel,
-    estimated_cost: f64,
-) -> Result<Option<BudgetReservation>, TelemetryError> {
-    let request_budget_allows = state
-        .max_estimated_cost
-        .is_none_or(|max_estimated_cost| estimated_cost <= max_estimated_cost)
-        && state
-            .provider_budgets
-            .get(&model.provider)
-            .is_none_or(|max_estimated_cost| estimated_cost <= *max_estimated_cost)
-        && state
-            .model_budgets
-            .get(&model.id)
-            .is_none_or(|max_estimated_cost| estimated_cost <= *max_estimated_cost);
-    if !request_budget_allows {
-        return Ok(None);
-    }
-    let Some(max_session_cost) = state.max_session_estimated_cost else {
-        return Ok(Some(BudgetReservation::default()));
-    };
-    let Some(session_id) = session_id(headers, request) else {
-        return Ok(Some(BudgetReservation::default()));
-    };
-    let session_cost = state
-        .telemetry
-        .events()
-        .await?
-        .iter()
-        .filter(|event| event.session_id.as_ref() == Some(&session_id))
-        .map(|event| event.estimated_cost)
-        .sum::<f64>();
-    let Ok(mut sessions) = state.session_state.lock() else {
-        return Ok(Some(BudgetReservation::default()));
-    };
-    let session = sessions.entry(session_id.clone()).or_default();
-    if session_cost + session.reserved_estimated_cost + estimated_cost > max_session_cost {
-        return Ok(None);
-    }
-    session.reserved_estimated_cost += estimated_cost;
-    Ok(Some(BudgetReservation {
-        session_id: Some(session_id),
-        estimated_cost,
-    }))
-}
-
-fn release_budget_reservation(state: &AppState, reservation: BudgetReservation) {
-    let Some(session_id) = reservation.session_id else {
-        return;
-    };
-    let Ok(mut sessions) = state.session_state.lock() else {
-        return;
-    };
-    if let Some(session) = sessions.get_mut(&session_id) {
-        session.reserved_estimated_cost =
-            (session.reserved_estimated_cost - reservation.estimated_cost).max(0.0);
-    }
 }
 
 fn provider_in_cooldown(state: &AppState, provider_id: &ProviderId) -> bool {
@@ -2232,6 +2150,7 @@ async fn invoke_llm_judge(
                 capabilities: vec![],
                 attributes: BTreeMap::new(),
                 display_badges: vec![],
+                max_estimated_cost: None,
                 metadata: ResolvedModelMetadata::default(),
             });
 
@@ -2521,7 +2440,16 @@ fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn router_error_response(error: &RouterError) -> (StatusCode, Json<ErrorResponse>) {
-    error_response(StatusCode::BAD_REQUEST, error.to_string(), "routing_error")
+    match error {
+        RouterError::NoCandidate => {
+            error_response(StatusCode::BAD_REQUEST, error.to_string(), "routing_error")
+        }
+        RouterError::OverBudget => error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            error.to_string(),
+            "provider_error",
+        ),
+    }
 }
 
 fn telemetry_error_response(error: &TelemetryError) -> (StatusCode, Json<ErrorResponse>) {

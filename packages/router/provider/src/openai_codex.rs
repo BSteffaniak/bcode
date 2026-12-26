@@ -176,6 +176,7 @@ fn introspection_model(provider_id: &ProviderId) -> RouteableModel {
         capabilities: vec![ModelCapability::Chat],
         attributes: BTreeMap::new(),
         display_badges: Vec::new(),
+        max_estimated_cost: None,
         metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
     }
 }
@@ -1525,6 +1526,7 @@ mod tests {
             capabilities: vec![ModelCapability::Chat],
             attributes: std::collections::BTreeMap::new(),
             display_badges: Vec::new(),
+            max_estimated_cost: None,
             metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
         }
     }

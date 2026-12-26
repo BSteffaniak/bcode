@@ -872,7 +872,20 @@ pub fn routeable_models_with_introspection(
         append_fallback_catalog_models(config, &catalog, &mut models);
     }
     append_virtual_variants(config, &mut models);
+    for model in &mut models {
+        let provider = config.providers.get(model.provider.as_str());
+        model.max_estimated_cost = lowest_limit([
+            model.max_estimated_cost,
+            provider.and_then(|provider| provider.max_estimated_cost),
+            config.router.max_estimated_cost,
+        ]);
+    }
     models
+}
+
+/// Returns the lowest limit that is set.
+fn lowest_limit(limits: [Option<f64>; 3]) -> Option<f64> {
+    limits.into_iter().flatten().reduce(f64::min)
 }
 
 fn append_virtual_variants(config: &BrouterConfig, models: &mut Vec<RouteableModel>) {
@@ -1014,6 +1027,7 @@ fn fallback_catalog_model_to_routeable(
             "true".to_string(),
         )]),
         display_badges: Vec::new(),
+        max_estimated_cost: None,
         metadata: ResolvedModelMetadata {
             context_window: catalog_provenance(catalog_model),
             max_output_tokens: catalog_model.max_output_tokens,
@@ -1086,6 +1100,7 @@ fn catalog_model_to_routeable(
         capabilities,
         attributes: discovered_attributes(config, snapshot, catalog_model),
         display_badges: Vec::new(),
+        max_estimated_cost: None,
         metadata: ResolvedModelMetadata {
             context_window: catalog_model.fields.context_window.provenance.clone(),
             max_output_tokens: catalog_model.fields.max_output_tokens.value,
@@ -1130,6 +1145,7 @@ fn model_config_to_routeable(
         capabilities: resolved.capabilities,
         attributes: model.attributes.clone(),
         display_badges: model.display_badges.clone(),
+        max_estimated_cost: model.max_estimated_cost,
         metadata: resolved.metadata,
     }
 }
@@ -1841,6 +1857,43 @@ mod tests {
         let (input, output) = prices("free");
         assert_eq!(input, 0.0);
         assert!(output > 0.0, "the catalog knows the output price");
+    }
+
+    #[test]
+    fn the_lowest_budget_applies_to_aliases_and_variants_too() {
+        let config = parsed(
+            r#"
+            [router]
+            max_estimated_cost = 5.0
+            [router.aliases]
+            nick = "cheap"
+            [providers.box]
+            base_url = "http://localhost:1/v1"
+            max_estimated_cost = 3.0
+            [providers.box.controls.virtual_variants]
+            reasoning_efforts = ["low"]
+            [models.cheap]
+            provider = "box"
+            model = "a"
+            max_estimated_cost = 1.0
+            [models.other]
+            provider = "box"
+            model = "b"
+            [models.elsewhere]
+            provider = "free"
+            model = "c"
+            [providers.free]
+            base_url = "http://localhost:2/v1"
+            "#,
+        );
+        let models = routeable_models(&config);
+        let budget = |id| model(&models, id).max_estimated_cost;
+
+        for id in ["cheap", "nick", "nick__reasoning_effort_low"] {
+            assert_eq!(budget(id), Some(1.0), "{id}");
+        }
+        assert_eq!(budget("other"), Some(3.0));
+        assert_eq!(budget("elsewhere"), Some(5.0));
     }
 
     #[test]

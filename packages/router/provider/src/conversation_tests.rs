@@ -864,6 +864,7 @@ pub fn model() -> RouteableModel {
         capabilities: vec![ModelCapability::Chat],
         attributes: BTreeMap::new(),
         display_badges: Vec::new(),
+        max_estimated_cost: None,
         metadata: brouter_catalog_models::ResolvedModelMetadata {
             max_output_tokens: Some(64_000),
             ..brouter_catalog_models::ResolvedModelMetadata::default()

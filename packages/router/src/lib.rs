@@ -35,11 +35,10 @@ pub use llm_judge::{
 pub enum RouterError {
     #[error("no configured model can satisfy the request")]
     NoCandidate,
-    #[error("LLM judge call failed: {source}")]
-    /// An LLM judge call failed. No function in this crate returns this variant.
-    Judge {
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
+    /// There are eligible models, but each is over its
+    /// [`RouteableModel::max_estimated_cost`].
+    #[error("every eligible model exceeds its configured max estimated cost")]
+    OverBudget,
 }
 
 /// Deterministic prompt router.
@@ -141,7 +140,8 @@ impl Router {
     ///
     /// Returns [`RouterError::NoCandidate`] when no model that the request allows
     /// is eligible: it must have the required capabilities, attributes, and
-    /// context window, and be local if the objective is local-only.
+    /// context window, and be local if the objective is local-only. Returns
+    /// [`RouterError::OverBudget`] when all eligible models cost too much.
     pub fn route_chat(
         &self,
         request: &ChatCompletionRequest,
@@ -249,7 +249,8 @@ impl Router {
     ///
     /// Returns [`RouterError::NoCandidate`] when no configured model is eligible:
     /// it must have the required capabilities, attributes, and context window,
-    /// and be local if the objective is local-only.
+    /// and be local if the objective is local-only. Returns
+    /// [`RouterError::OverBudget`] when all eligible models cost too much.
     pub fn route_features(&self, features: PromptFeatures) -> Result<RoutingDecision, RouterError> {
         let mut features = features;
         let objective = self.apply_rules("", &mut features);
@@ -265,7 +266,7 @@ impl Router {
         profile: Option<&RoutingProfile>,
         dynamic_policy_effects: &[DynamicPolicyEffect],
     ) -> Result<RoutingDecision, RouterError> {
-        let (mut candidates, excluded_candidates) = self.scored_candidates(
+        let (mut candidates, excluded_candidates, over_budget) = self.scored_candidates(
             &features,
             objective,
             allowed_models,
@@ -273,7 +274,11 @@ impl Router {
             dynamic_policy_effects,
         );
         candidates.sort_by(compare_candidate_scores);
-        let selected = candidates.first().ok_or(RouterError::NoCandidate)?;
+        let selected = candidates.first().ok_or(if over_budget {
+            RouterError::OverBudget
+        } else {
+            RouterError::NoCandidate
+        })?;
         let selected_model = selected.model_id.clone();
         let reasons = selected.reasons.clone();
         Ok(RoutingDecision {
@@ -288,6 +293,8 @@ impl Router {
         })
     }
 
+    /// Returns the candidates, the excluded models, and whether a model was
+    /// excluded for its cost alone.
     fn scored_candidates(
         &self,
         features: &PromptFeatures,
@@ -295,9 +302,10 @@ impl Router {
         allowed_models: Option<&[ModelId]>,
         profile: Option<&RoutingProfile>,
         dynamic_policy_effects: &[DynamicPolicyEffect],
-    ) -> (Vec<ScoredCandidate>, Vec<ExcludedCandidate>) {
+    ) -> (Vec<ScoredCandidate>, Vec<ExcludedCandidate>, bool) {
         let mut candidates = Vec::new();
         let mut excluded = Vec::new();
+        let mut over_budget = false;
         for model in &self.models {
             if let Some(reason) = candidate_exclusion_reason(
                 model,
@@ -314,11 +322,24 @@ impl Router {
                 continue;
             }
             let mut candidate = score_model(model, features, objective, self.weights);
+            if let Some(limit) = model.max_estimated_cost
+                && candidate.estimated_cost > limit
+            {
+                over_budget = true;
+                excluded.push(ExcludedCandidate {
+                    model_id: model.id.clone(),
+                    reason: format!(
+                        "estimated cost ${} exceeds the configured limit of ${limit}",
+                        candidate.estimated_cost
+                    ),
+                });
+                continue;
+            }
             apply_soft_denies(model, profile, self.weights, &mut candidate);
             apply_dynamic_penalties(model, dynamic_policy_effects, &mut candidate);
             candidates.push(candidate);
         }
-        (candidates, excluded)
+        (candidates, excluded, over_budget)
     }
 
     fn apply_rules(&self, lower_prompt: &str, features: &mut PromptFeatures) -> RoutingObjective {
@@ -463,7 +484,7 @@ fn analyze_prompt_texts(
     }
 
     let estimated_input_tokens = estimate_tokens(token_prompt);
-    let estimated_output_tokens = request.max_tokens.unwrap_or(1_024);
+    let estimated_output_tokens = request.output_token_limit().unwrap_or(1_024);
 
     PromptFeatures {
         intent,
@@ -1198,6 +1219,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_estimate_uses_the_newer_output_limit() {
+        let mut request = chat_request("hello");
+        request.max_tokens = Some(10);
+        request
+            .extra
+            .insert("max_completion_tokens".to_string(), 3_000.into());
+
+        let features = analyze_chat_request(&request, true);
+
+        assert_eq!(features.estimated_output_tokens, 3_000);
+        assert!(features.required_context_tokens > 3_000);
+    }
+
+    #[test]
+    fn models_over_their_cost_limit_are_no_candidates() {
+        let mut models = test_models();
+        for model in &mut models {
+            model.output_cost_per_million = 10.0;
+            // The estimate is a little more than one cent.
+            model.max_estimated_cost = Some(0.01);
+        }
+        let route = |models: Vec<RouteableModel>| {
+            Router::new(models, RoutingObjective::Balanced).route_chat(&chat_request("hello"), true)
+        };
+        assert!(matches!(
+            route(models.clone()),
+            Err(RouterError::OverBudget)
+        ));
+        models[0].max_estimated_cost = Some(0.02);
+        let decision = route(models).expect("one model is cheap enough");
+        assert_eq!(decision.candidates.len(), 1);
+        assert_eq!(decision.selected_model, ModelId::new("general"));
+        assert!(decision.excluded_candidates[0].reason.contains("cost"));
+    }
+
     fn priority_trigger_router() -> Router {
         Router::new_with_rules(
             priority_lane_models(),
@@ -1272,6 +1329,7 @@ mod tests {
                 capabilities: vec![ModelCapability::Chat, ModelCapability::Reasoning],
                 attributes: BTreeMap::from([("latency_class".to_string(), "standard".to_string())]),
                 display_badges: vec!["standard".to_string()],
+                max_estimated_cost: None,
                 metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
             },
             RouteableModel {
@@ -1285,6 +1343,7 @@ mod tests {
                 capabilities: vec![ModelCapability::Chat, ModelCapability::Reasoning],
                 attributes: BTreeMap::from([("latency_class".to_string(), "priority".to_string())]),
                 display_badges: vec!["priority".to_string()],
+                max_estimated_cost: None,
                 metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
             },
         ]
@@ -1303,6 +1362,7 @@ mod tests {
                 capabilities: vec![ModelCapability::Chat],
                 attributes: BTreeMap::new(),
                 display_badges: Vec::new(),
+                max_estimated_cost: None,
                 metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
             },
             RouteableModel {
@@ -1316,6 +1376,7 @@ mod tests {
                 capabilities: vec![ModelCapability::Chat],
                 attributes: BTreeMap::new(),
                 display_badges: Vec::new(),
+                max_estimated_cost: None,
                 metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
             },
         ]
@@ -1334,6 +1395,7 @@ mod tests {
                 capabilities: vec![ModelCapability::Chat, ModelCapability::Local],
                 attributes: BTreeMap::new(),
                 display_badges: Vec::new(),
+                max_estimated_cost: None,
                 metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
             },
             RouteableModel {
@@ -1347,6 +1409,7 @@ mod tests {
                 capabilities: vec![ModelCapability::Chat, ModelCapability::Code],
                 attributes: BTreeMap::new(),
                 display_badges: Vec::new(),
+                max_estimated_cost: None,
                 metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
             },
         ]

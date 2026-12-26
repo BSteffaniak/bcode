@@ -1114,8 +1114,8 @@ pub struct ModelConfig {
     /// Badges reported in response headers in place of ones derived from `attributes`.
     #[serde(default)]
     pub display_badges: Vec<String>,
-    /// Highest estimated cost allowed for one chat completion attempt on this model. Not applied
-    /// to its aliases or virtual variants.
+    /// Highest estimated cost allowed for one chat completion attempt on this model, also under
+    /// its aliases and as a virtual variant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_estimated_cost: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

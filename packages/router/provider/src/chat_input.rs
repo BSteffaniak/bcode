@@ -108,15 +108,15 @@ pub fn reject_untranslatable_options(request: &ChatCompletionRequest) -> Result<
 
 /// Returns the output limit, given by its current or its older name.
 pub fn output_limit(request: &ChatCompletionRequest) -> Result<Option<u32>, String> {
-    let newer = option(request, "max_completion_tokens")
-        .map(|value| {
-            value
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok())
-                .ok_or_else(|| "`max_completion_tokens` must be a whole number".to_string())
-        })
-        .transpose()?;
-    Ok(newer.or(request.max_tokens))
+    let is_limit = |value: &Value| {
+        value
+            .as_u64()
+            .is_some_and(|limit| u32::try_from(limit).is_ok())
+    };
+    if option(request, "max_completion_tokens").is_some_and(|value| !is_limit(value)) {
+        return Err("`max_completion_tokens` must be a whole number".to_string());
+    }
+    Ok(request.output_token_limit())
 }
 
 /// Returns the texts that end the output.
