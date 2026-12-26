@@ -443,7 +443,8 @@ pub struct AtlasBadge {
     pub label: String,
     /// Semantic role resolved by the renderer's theme; `None` is plain text.
     pub role: Option<SerializedTuiStyleRole>,
-    /// Longer explanation for hover or detail bands, at most [`MAX_DETAIL_BYTES`].
+    /// Longer explanation for hover or detail bands, at most [`MAX_DETAIL_BYTES`]. The terminal
+    /// frontend does not show it yet.
     pub detail: Option<String>,
 }
 
@@ -609,7 +610,8 @@ impl<'a> BandSection<'a> {
 /// What activating (snapping, or pressing Enter on) a node does beyond flying to it.
 ///
 /// Commands and surfaces are resolved against the contributing plugin's own declarations; a
-/// renderer that cannot open the target only flies to the node.
+/// renderer that cannot open the target only flies to the node. The terminal frontend does not
+/// act on any activation yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeActivation {
     /// Fly to and select a session.
