@@ -75,7 +75,8 @@ runs elsewhere, so the client sends it absolute paths and the daemon refuses rel
 not trusted, as warnings on standard error.
 
 `remove` also clears the registration of a worktree whose directory you deleted yourself. It refuses
-when a commit there is on no branch or tag, unless you pass `--force`.
+when a commit there is on no branch or tag, or when a Git operation such as a rebase is unfinished
+there, unless you pass `--force`.
 
 ## TUI
 

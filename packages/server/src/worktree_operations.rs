@@ -76,8 +76,12 @@ pub fn normalize_error(
         bcode_worktree::WorktreeError::InvalidRequest(_) => {
             ("worktree_invalid_request", "worktree request is invalid")
         }
-        bcode_worktree::WorktreeError::RemoveRefused(_) => {
-            ("worktree_remove_refused", "worktree removal was refused")
+        // A refusal is one of a fixed set of texts, which name no path.
+        bcode_worktree::WorktreeError::RemoveRefused(refusal) => {
+            return bcode_worktree_models::application::WorktreeApplicationFailure {
+                code: "worktree_remove_refused".into(),
+                message: refusal.to_string(),
+            };
         }
         bcode_worktree::WorktreeError::Setup(_) => {
             ("worktree_setup_failed", "worktree setup failed")
@@ -114,10 +118,6 @@ mod tests {
             (
                 bcode_worktree::WorktreeError::InvalidRequest("secret-path".into()),
                 "worktree_invalid_request",
-            ),
-            (
-                bcode_worktree::WorktreeError::RemoveRefused("secret-path".into()),
-                "worktree_remove_refused",
             ),
             (
                 bcode_worktree::WorktreeError::Setup("credential-output".into()),
