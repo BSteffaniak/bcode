@@ -784,7 +784,9 @@ impl ProductHostSession {
     /// for header/failure metadata. Identity/tombstone metadata is charged separately.
     ///
     /// # Errors
-    /// Rejects conflicting retries, insufficient failure capacity, or session limits.
+    /// Rejects an all-zero `request_id`, a retry with a different reservation, insufficient
+    /// failure capacity, or session limits. A retry with the same reservation returns the
+    /// original job and ignores `outcome`.
     pub fn begin_reserved_job_once<T: Send + Sync + 'static>(
         &self,
         request_id: [u8; 16],
@@ -858,7 +860,8 @@ impl ProductHostSession {
         Ok(page)
     }
 
-    /// Read a bounded recovery page, including released keyed tombstones.
+    /// Read a recovery page of at most 100 jobs begun under a request key, including released
+    /// tombstones. Jobs from [`Self::begin_job`] are not listed.
     /// Cursor IDs are observations within this session, never authority.
     ///
     /// # Errors
@@ -1161,7 +1164,9 @@ impl ProductHostJob {
     /// matching retries return the original observation index, never replay work.
     ///
     /// # Errors
-    /// Rejects conflicting duplicates, closed children, and exhausted reservations.
+    /// Rejects an all-zero `request_id`, a routing identifier that is empty, longer than 256
+    /// bytes or has control characters, an oversized request, conflicting duplicates, closed
+    /// children, and exhausted reservations.
     pub fn start_callback_once(
         &self,
         request_id: [u8; 16],
@@ -1438,6 +1443,7 @@ impl ProductHostJob {
     }
 
     /// Acknowledge an exact terminal receipt without removing its retry tombstone.
+    /// This discards the retained result, so read it first.
     /// Release of the joined job remains a separate explicit lifecycle operation.
     ///
     /// # Errors
@@ -1593,6 +1599,7 @@ impl ProductHostJob {
 
     /// Return callbacks bound to this child, never the originating frontend invocation.
     /// These callbacks reject new admission after child/session/activation closure.
+    /// Only asynchronous calls are served.
     #[must_use]
     pub fn services(&self) -> bmux_plugin_sdk::definition::PluginHostServices {
         let inner = Arc::clone(&self.inner);
@@ -1751,6 +1758,7 @@ impl ProductHostJob {
 
     /// Observe settlement without cancelling producers. Closing fences new work;
     /// runtime cleanup starts only after every admitted producer has returned.
+    /// `false` means producers are still running.
     ///
     /// # Errors
     /// Reports poisoned bookkeeping or incomplete runtime cleanup.

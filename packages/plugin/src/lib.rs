@@ -3023,6 +3023,8 @@ pub enum PluginInvocationSettlement {
 ///
 /// Dropping before receiving the final response requests nonblocking cancellation. This
 /// does not acknowledge termination; the executor retains ownership of running work.
+///
+/// The plugin's event emits wait while 256 events or 1 MiB are undelivered, so keep taking them.
 #[derive(Debug)]
 pub struct StreamingServiceInvocation {
     response: oneshot::Receiver<Result<ServiceResponse, PluginLoadError>>,

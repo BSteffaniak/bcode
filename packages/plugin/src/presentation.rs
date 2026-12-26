@@ -396,7 +396,8 @@ impl PluginPresentationDeclaration {
 
     /// The usable part of this declaration for the plugin `plugin_id`.
     ///
-    /// `provides_tools` says whether the plugin provides `tool/v2`. Entries are dropped,
+    /// `provides_tools` says whether the plugin provides `tool/v2` or the harness service (for
+    /// the native agent's own tools). Entries are dropped,
     /// each with a diagnostic appended to the decoding diagnostics, when:
     /// * tools are declared by a plugin that provides no tools;
     /// * they exceed [`MAX_PRESENTATION_TOOLS`] tools or [`MAX_RULES_PER_LAYER`] rules;
