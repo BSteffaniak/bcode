@@ -1947,9 +1947,10 @@ pub fn validate_catalog(catalog: &CatalogDocument) -> Result<()> {
 
 /// Reject reasoning declarations whose defaults name values the model does not advertise.
 ///
-/// The host requests a model's default effort and summary when a session has not selected one.
-/// A default outside the advertised values is silently dropped by request resolution, which for
-/// summaries means the provider returns only opaque reasoning state and no readable reasoning.
+/// The host requests a model's default summary when a session has not selected one. A default
+/// outside the advertised values is silently dropped by request resolution, so the provider
+/// returns only opaque reasoning state and no readable reasoning. The default effort is only
+/// suggested to users, not requested on its own.
 fn validate_reasoning_declaration(
     provider_id: &str,
     model_id: &str,
