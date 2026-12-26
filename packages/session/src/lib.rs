@@ -75,6 +75,7 @@ pub(crate) mod db_user_input_history;
 pub(crate) mod db_validation;
 mod derivation;
 mod glance;
+mod glance_work;
 mod turn_continuation;
 pub use turn_continuation::{turn_continuation_descriptor_digest, turn_continuation_source_ref};
 mod durable_interaction;

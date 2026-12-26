@@ -107,6 +107,11 @@ impl SessionDb {
                     .await?,
             );
         }
+        let (work, model) = self.glance_work().await?;
+        projection.work = work;
+        if projection.model_id.is_none() {
+            projection.model_id = model;
+        }
         Ok(projection)
     }
 }
