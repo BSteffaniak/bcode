@@ -158,7 +158,7 @@ impl SessionRelocationPlan {
 pub struct SessionRelocationFailure {
     /// Session whose relocation failed.
     pub session_id: SessionId,
-    /// What failed, and where the session is complete.
+    /// What failed, in some cases with a note that the session is complete at the destination.
     pub error: String,
 }
 

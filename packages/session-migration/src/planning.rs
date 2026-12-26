@@ -171,7 +171,7 @@ pub enum MigrationPlanError {
     /// The source or requested target is an unpublished, reserved writer contract.
     #[error("session writer epoch {writer_epoch} is reserved and unsupported")]
     ReservedWriter {
-        /// Reserved writer observed in storage.
+        /// Reserved writer epoch, from the source or the requested target.
         writer_epoch: u32,
     },
     /// The migration graph has no usable edge from a required writer epoch: none is registered,
@@ -180,7 +180,7 @@ pub enum MigrationPlanError {
         "no session migration step from writer epoch {writer_epoch} to target epoch {target_writer_epoch}"
     )]
     MissingStep {
-        /// Writer epoch with no registered transition.
+        /// Writer epoch with no usable transition.
         writer_epoch: u32,
         /// Requested final epoch.
         target_writer_epoch: u32,

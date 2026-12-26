@@ -255,7 +255,8 @@ impl SessionMigrationOperations {
 
     /// Start or join shared work and report whether this caller supplied the admitted runner.
     ///
-    /// A joined caller must not cancel work owned by the admitted caller.
+    /// A joined caller must not cancel work owned by the admitted caller. The joined operation may
+    /// already have finished, even as failed; see [`Self::start_or_join`].
     ///
     /// # Panics
     ///
