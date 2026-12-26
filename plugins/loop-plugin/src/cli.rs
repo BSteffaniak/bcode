@@ -80,7 +80,7 @@ struct GoalArgs {
     /// The judgement model.
     #[arg(long, requires = "judge_provider")]
     judge_model: Option<String>,
-    /// The judgement account; empty selects the daemon's environment credentials.
+    /// The judgement account (default: the daemon's environment credentials).
     #[arg(long, requires = "judge_provider")]
     judge_account: Option<String>,
     /// The completion probability the judgement model must reach, in percent (default 90).
