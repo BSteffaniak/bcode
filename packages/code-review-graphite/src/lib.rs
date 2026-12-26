@@ -88,6 +88,9 @@ struct Metadata {
 /// there are none): parent links and warnings. A repository without Graphite metadata answers
 /// nothing.
 ///
+/// A seed Graphite does not track, such as the trunk, connects to no branch, and the request's
+/// `trunk` is ignored. Links and annotations are each cut off at [`REVIEW_DISCOVERY_MAX_ITEMS`].
+///
 /// # Errors
 ///
 /// * [`GraphiteError::Git`] when git cannot be started, listing the metadata refs or local
