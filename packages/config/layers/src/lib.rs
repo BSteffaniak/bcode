@@ -458,9 +458,9 @@ impl<E> From<bmux_config_composition::Error> for TransformError<E> {
 /// Read and merge raw configuration layers.
 ///
 /// Precedence (lowest first) is: base config, the provided `paths` (missing
-/// files are skipped), env config file, env raw TOML, CLI config file, CLI raw
-/// TOML. When `exclusive_config_path` is set, only that required file and the
-/// CLI raw TOML are read.
+/// files of either are skipped), env config file, env raw TOML, CLI config
+/// file, CLI raw TOML. When `exclusive_config_path` is set, only that required
+/// file and the CLI raw TOML are read.
 ///
 /// `transform` is invoked once per file-backed document with the file path and
 /// its parsed value, before layers are merged. Inline TOML layers are not passed
