@@ -522,7 +522,8 @@ pub fn parse_local(
 /// The caller converts its local result into `CliOutcome` before transport.
 ///
 /// # Errors
-/// Returns a fixed parse diagnostic, or the handler's explicit error value.
+/// Returns a fixed parse diagnostic (also for help requests), or the handler's explicit
+/// error value.
 ///
 /// # Panics
 /// With debug assertions enabled, clap panics on an invalid command declaration.

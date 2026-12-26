@@ -24,8 +24,10 @@ pub struct CommandInvocationRequest {
     /// Enabled plugin owning the command service.
     pub plugin_id: String,
     /// Unique identity within this caller connection; reuse is rejected by the owner.
+    /// 1 to 256 bytes without control characters.
     pub invocation_id: String,
-    /// Optional enabled-agent hint; not permission authority.
+    /// Optional enabled-agent hint; not permission authority. With a session, it must name
+    /// the session's selected agent.
     pub agent_id: Option<String>,
     /// Optional workspace hint. The daemon does not act on it: it takes the directory from the
     /// session, or without one from the client's runtime context.
@@ -34,6 +36,9 @@ pub struct CommandInvocationRequest {
     /// Clients default to 30,000 and must explicitly opt in to longer operations.
     pub deadline_ms: u64,
     /// Existing command-owned input, including optional canonical session context.
+    ///
+    /// Of `context`, the daemon keeps only the session. It rejects a `command_id` over
+    /// 256 bytes, more than 1,024 `args`, or over 128 KiB of argument keys and values.
     pub command: InvokeCommandRequest,
 }
 
@@ -53,9 +58,11 @@ pub enum CommandInvocationOutcome {
     /// Plugin returned a valid command response; `success` remains authoritative.
     Completed(InvokeCommandResponse),
     /// Host routing, request encoding, plugin execution or cancellation failed.
+    /// This includes an expired deadline; effects may have committed.
     Failed(CommandApplicationFailure),
     /// No trustworthy settled owner response arrived. Effects may have committed.
     /// This does not establish cancellation, rollback, or safe replay.
+    /// A response that is invalid or over 1 MiB is reported this way.
     Unknown(CommandApplicationFailure),
 }
 

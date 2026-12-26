@@ -1,8 +1,8 @@
 //! Bcode-owned CLI extension policy and results, independent of clap and ABI layout.
 //!
-//! The component extension contracts that carry them (`cli-describe/v1`,
-//! `cli-classify/v1` and `cli-invoke/v1`) are declared in BPDL by the plugin SDK, which
-//! converts these types to and from their records.
+//! The component extension contracts (`cli-describe/v1`, `cli-classify/v1` and
+//! `cli-invoke/v1`) are declared in BPDL by the plugin SDK, which converts the descriptor,
+//! argv, classification and outcome types to and from their records.
 
 use std::{collections::BTreeMap, path::PathBuf};
 

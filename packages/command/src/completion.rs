@@ -30,6 +30,8 @@ pub struct CompletionMatchRank {
 }
 
 /// Normalize completion text without imposing renderer-specific geometry.
+///
+/// Strips leading slashes, lowercases and collapses whitespace.
 #[must_use]
 pub fn normalize_completion(value: &str) -> String {
     value
@@ -41,6 +43,8 @@ pub fn normalize_completion(value: &str) -> String {
 }
 
 /// Rank a completion by name first, falling back to its description.
+///
+/// An empty query matches every name, shorter names first.
 #[allow(
     clippy::must_use_candidate,
     reason = "Option is already must-use; repository policy forbids redundant function attributes"

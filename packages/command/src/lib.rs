@@ -285,8 +285,8 @@ impl CommandWorkspaceRequirement {
 
 /// Why a command may not be dispatched against the current session context.
 ///
-/// Hosts evaluate this before performing any command side effect so declared applicability is
-/// enforced uniformly instead of being re-implemented by each command owner.
+/// The TUI evaluates this before dispatch. The daemon's [`application::CommandApplication`]
+/// does not, so a command owner must still handle an inapplicable session context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandSessionRefusal {
     /// The command requires an active session and none is available.
