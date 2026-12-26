@@ -2,9 +2,10 @@
 //!
 //! A continuation is a new run of the same template whose `continues` parameter names the
 //! earlier run and carries what it established: for a goal its plan, the user's answers to
-//! the planner, the checkpoints, evidence and the evaluator's last handoff; for a loop the
-//! evidence and handoff. The earlier run is only read, never changed. The new run keeps the
-//! earlier run's parameters, session and working directory, with a fresh iteration allowance.
+//! the planner, the checkpoints, evidence, summary and the evaluator's last handoff; for a loop
+//! the evidence, summary and handoff. The earlier run is only read, never changed. The new run
+//! keeps the earlier run's parameters, session and working directory, with a fresh iteration
+//! allowance.
 
 use bcode_workflow_models::{RunStatus, TaskOutcome, TaskRecord};
 use bcode_workflow_plugin_models::StartRunRequest;
@@ -164,8 +165,8 @@ fn carry_goal(
 ///
 /// # Errors
 ///
-/// * The run is not a loop or goal run, is still active, already reached its objective, or
-///   (for a goal) ended before it had a plan.
+/// * The run is not a loop or goal run, is still active, already reached its objective, has
+///   no parameters, or (for a goal) ended before it had a plan.
 pub fn continuation(
     snapshot: &RunSnapshot,
     max_iterations: Option<u64>,

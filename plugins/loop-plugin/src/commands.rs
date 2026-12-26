@@ -213,7 +213,8 @@ fn parse_shared(arguments: &str, usage: &str) -> Option<Result<Action, String>> 
 ///
 /// # Errors
 ///
-/// * A usage message for a missing prompt or stop condition, or an unknown flag.
+/// * A message for a missing prompt or stop condition, an unknown or empty option, a `--max`
+///   outside 1 to 200, conflicting or empty pre-approval options, or a malformed `continue`.
 pub fn parse_loop(arguments: &str) -> Result<Action, String> {
     if let Some(action) = parse_shared(arguments, LOOP_USAGE) {
         return action;
@@ -249,7 +250,9 @@ pub fn parse_loop(arguments: &str) -> Result<Action, String> {
 ///
 /// # Errors
 ///
-/// * A usage message for a missing objective or an unknown flag.
+/// * A message for a missing objective, an unknown or empty option, a `--max` outside 1 to
+///   200, conflicting or empty pre-approval options, `answer` without text, or a malformed
+///   `continue`.
 pub fn parse_goal(arguments: &str) -> Result<Action, String> {
     if let Some(action) = parse_shared(arguments, GOAL_USAGE) {
         return action;
@@ -499,7 +502,7 @@ pub async fn respond(request: &InvokeCommandRequest) -> InvokeCommandResponse {
     }
 }
 
-/// The parameters of a start, for tests and the command line.
+/// The parameters of a start; `None` for any other action.
 #[must_use]
 pub const fn params_of(action: &Action) -> Option<&Value> {
     match action {

@@ -1,7 +1,8 @@
 //! Loop-owned advisory classification of settled tool results.
 //!
 //! The application supplies a transient, potentially sensitive bounded excerpt, never arguments
-//! or artifact contents. Only fixed diagnostic indicators leave this plugin for judgement.
+//! or artifact contents. Only fixed diagnostic indicators and boolean facts about the result are
+//! sent for judgement.
 //! Classification never replaces a tool result or grants retry, permission, or completion authority.
 
 use bcode_model::judgement::{
@@ -58,7 +59,8 @@ const fn no_advice(trigger: Option<TriggerDisposition>) -> TriageResponse {
 /// produce an absent advisory. The cancellation-aware bridge owns dispatch and transport.
 ///
 /// # Errors
-/// Returns `invalid_request` for an unsupported or oversized request.
+/// Returns `invalid_request` for an unsupported or oversized request, or a blank invocation ID
+/// or tool name.
 pub fn respond(
     context: &NativeServiceContext,
     input: &TriageRequest,
@@ -94,6 +96,9 @@ fn valid_input(input: &TriageRequest) -> bool {
 /// No output fragments, identifiers, paths, tool names or argument values are returned. Matches
 /// are observations, not proof of their claimed cause. Oversized input fails closed. Trusted
 /// partial-result facts are added separately by the caller of this extractor.
+///
+/// Of an excerpt that is a JSON object, only the `output` of a terminal result envelope is
+/// matched; any other object yields no indicators.
 #[must_use]
 pub fn diagnostic_indicators(excerpt: &str) -> BTreeSet<&'static str> {
     if excerpt.len() > MAX_EXCERPT_BYTES {

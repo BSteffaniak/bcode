@@ -270,12 +270,13 @@ impl<A: PluginApplication> Workflows<A> {
     }
 
     /// Start the run that continues the finished `template` run `run`, granting
-    /// `max_iterations`; it works in `workspace` when `run` recorded no directory.
+    /// `max_iterations`. It acts with `launch`'s model selection, and works in `launch`'s
+    /// workspace when `run` recorded no directory.
     ///
     /// # Errors
     ///
-    /// * Why `run` cannot be continued, or the service's refusal or a transport failure, as
-    ///   text.
+    /// * Why `run` cannot be continued, that the model selection cannot be recorded, or the
+    ///   service's refusal or a transport failure, as text.
     pub async fn continue_run(
         &self,
         template: &str,
@@ -297,7 +298,8 @@ impl<A: PluginApplication> Workflows<A> {
         self.start(&request).await
     }
 
-    /// The newest run of `template` associated with `session`.
+    /// The newest run of `template` associated with `session`, searching only the 200 newest
+    /// runs of the service.
     ///
     /// # Errors
     ///

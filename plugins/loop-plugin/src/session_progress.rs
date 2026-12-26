@@ -16,7 +16,7 @@ pub use bcode_plugin_sdk::loop_advisory::progress_contract::{
     ProgressScope, TriggerDisposition,
 };
 
-/// Maximum encoded observation or optional judgement request size.
+/// Maximum encoded progress request or optional judgement request size.
 pub const MAX_INPUT_BYTES: usize = 16_384;
 /// Maximum number of recent observations; not a session lifetime limit.
 pub const MAX_OBSERVATIONS: usize = 8;
@@ -220,7 +220,8 @@ fn apply_optional(input: &ProgressRequest, response: OptionalResponse) -> Progre
 /// judgement answers without advice.
 ///
 /// # Errors
-/// Returns `invalid_request` for an unsupported or oversized request.
+/// Returns `invalid_request` for an unsupported or oversized request, one with blank text or a
+/// zero sequence, or one whose observations are not in increasing sequence order.
 pub fn respond(
     context: &NativeServiceContext,
     input: &ProgressRequest,

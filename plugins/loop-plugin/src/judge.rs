@@ -2,9 +2,11 @@
 //! stop, from a read-only evaluator's verdict.
 //!
 //! The judge never grants completion the evaluator did not claim. It withholds a claimed
-//! completion that lacks bounded, concrete evidence or leaves a checkpoint open, and, when the
-//! run asks for it, one that a judgement model does not confirm. It also stops loops that are
-//! blocked from outside, that stop making progress, or that reach their iteration allowance.
+//! completion that has no evidence, blank evidence or more than [`MAX_EVIDENCE_BYTES`] of it,
+//! or that leaves a checkpoint open, and, when the run asks for it, one that a judgement model
+//! does not confirm (when the model cannot answer, [`JudgementFailure`] decides). It also stops
+//! loops that are blocked from outside, that stop making progress, or that reach their
+//! iteration allowance.
 
 use std::collections::BTreeMap;
 
@@ -66,7 +68,7 @@ pub struct Checkpoint {
     /// Whether the evaluator found it done, with evidence.
     #[serde(default)]
     pub done: bool,
-    /// What showed it done, or the planner's `done_when` before any evaluation.
+    /// The evaluator's evidence for the milestone, when it gave any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
 }
@@ -109,13 +111,15 @@ pub enum JudgementFailure {
 /// An opt-in judgement model that must confirm a claimed completion.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JudgementPolicy {
-    /// The provider plugin; the configured judgement selection when absent.
+    /// The provider plugin; the configured judgement selection is used unless both this and
+    /// `model_id` are set.
     #[serde(default)]
     pub provider_plugin_id: Option<String>,
-    /// The model; required with a provider.
+    /// The model; ignored without a provider.
     #[serde(default)]
     pub model_id: Option<String>,
-    /// The account; empty selects the daemon's environment credentials.
+    /// The account, used only with a provider and model; empty selects the daemon's
+    /// environment credentials.
     #[serde(default)]
     pub auth_profile: Option<String>,
     /// The completion probability the model must reach.

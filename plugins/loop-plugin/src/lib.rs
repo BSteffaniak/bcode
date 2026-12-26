@@ -10,7 +10,9 @@
 //! * [`judge`]: the `loop.judge` workflow step (`workflow-step/v1`) the templates run
 //!   after every iteration;
 //! * [`commands`]: `/loop` and `/goal`, which start those templates through the workflow
-//!   service, and `bcode goal` on the command line;
+//!   service;
+//! * [`cli_registration`]: `bcode goal` on the command line;
+//! * [`runs`]: starting, following and stopping runs through the workflow service;
 //! * [`continuation`]: continuing a finished run and answering a goal's clarification;
 //! * [`session_progress`] and [`tool_result_triage`]: advisory services for ordinary sessions.
 
