@@ -1320,7 +1320,6 @@ impl ToolInvoker for PinnedInvoker<'_> {
             let mut invoker = ServerToolInvoker::new(
                 self.state,
                 self.grant.owner.session_id,
-                &self.grant.working_directory,
                 &self.retained.cancellation,
             )
             .with_invocation_provenance(self.grant.provenance());

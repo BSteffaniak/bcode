@@ -29365,11 +29365,7 @@ async fn invocation_service_host_context_with(
 struct ServerToolInvoker<'a> {
     state: &'a Arc<ServerState>,
     session_id: SessionId,
-    working_directory: &'a Path,
     cancel_state: &'a TurnCancelState,
-    output_positions:
-        Option<&'a BTreeMap<String, (String, bcode_session_models::TurnOutputPosition)>>,
-    persist_requests: bool,
     persist_lifecycle: bool,
     /// Explicit host provenance for non-model invocations; never inferred from a model turn.
     invocation_provenance: Option<PluginInvocationScope>,
@@ -29380,16 +29376,12 @@ impl<'a> ServerToolInvoker<'a> {
     const fn new(
         state: &'a Arc<ServerState>,
         session_id: SessionId,
-        working_directory: &'a Path,
         cancel_state: &'a TurnCancelState,
     ) -> Self {
         Self {
             state,
             session_id,
-            working_directory,
             cancel_state,
-            output_positions: None,
-            persist_requests: false,
             persist_lifecycle: true,
             invocation_provenance: None,
             record_dispatch_start: true,
@@ -29409,12 +29401,7 @@ impl<'a> ServerToolInvoker<'a> {
         }
     }
 
-    const fn for_production_batch(
-        mut self,
-        output_positions: &'a BTreeMap<String, (String, bcode_session_models::TurnOutputPosition)>,
-    ) -> Self {
-        self.output_positions = Some(output_positions);
-        self.persist_requests = true;
+    const fn for_production_batch(mut self) -> Self {
         self.persist_lifecycle = false;
         self
     }
@@ -29423,7 +29410,7 @@ impl<'a> ServerToolInvoker<'a> {
     /// offered to this turn; a re-registration during the turn never changes how its calls are
     /// authorized. A provider that is no longer connected fails at invocation as unavailable,
     /// so the call is still authorized and recorded like any other.
-    async fn prepare_client_tool(
+    fn prepare_client_tool(
         &self,
         tool: &RegisteredTool,
         read_only: bool,
@@ -29443,33 +29430,12 @@ impl<'a> ServerToolInvoker<'a> {
             } else {
                 bcode_tool::client_tool::ClientToolPolicy::Mutating
             });
-        let preparation =
-            client_tools::preparation(request, &tool.definition, policy).map_err(|message| {
-                RuntimeError::ToolPreparation {
-                    tool_name: tool_name.clone(),
-                    message,
-                }
-            })?;
-        if self.persist_requests {
-            append_tool_request_event(
-                self.state,
-                self.session_id,
-                self.output_positions.and_then(|positions| {
-                    positions.get(&request.invocation.invocation_id).cloned()
-                }),
-                AppendToolCallRequestedInput {
-                    tool_call_id: request.invocation.invocation_id.clone(),
-                    tool_name: tool_name.clone(),
-                    arguments_json: serde_json::to_string(&request.invocation.arguments)
-                        .unwrap_or_default(),
-                    producer_plugin_id: None,
-                    working_directory: None,
-                },
-                self.working_directory,
-            )
-            .await;
-        }
-        Ok(preparation)
+        client_tools::preparation(request, &tool.definition, policy).map_err(|message| {
+            RuntimeError::ToolPreparation {
+                tool_name: tool_name.clone(),
+                message,
+            }
+        })
     }
 }
 
@@ -29544,9 +29510,7 @@ impl ToolInvoker for ServerToolInvoker<'_> {
     ) -> RuntimeFuture<'a, ToolPreparationResponse> {
         Box::pin(async move {
             if let ToolSource::Client { read_only, .. } = &tool.source {
-                return self
-                    .prepare_client_tool(tool, *read_only, request, scope)
-                    .await;
+                return self.prepare_client_tool(tool, *read_only, request, scope);
             }
             let ToolSource::Plugin { plugin_id } = &tool.source else {
                 return Err(RuntimeError::ToolPreparation {
@@ -29583,25 +29547,6 @@ impl ToolInvoker for ServerToolInvoker<'_> {
                 tool_name: request.invocation.tool_name.clone(),
                 message,
             })?;
-            if self.persist_requests {
-                append_tool_request_event(
-                    self.state,
-                    self.session_id,
-                    self.output_positions.and_then(|positions| {
-                        positions.get(&request.invocation.invocation_id).cloned()
-                    }),
-                    AppendToolCallRequestedInput {
-                        tool_call_id: request.invocation.invocation_id.clone(),
-                        tool_name: request.invocation.tool_name.clone(),
-                        arguments_json: serde_json::to_string(&request.invocation.arguments)
-                            .unwrap_or_default(),
-                        producer_plugin_id: Some(plugin_id.clone()),
-                        working_directory: None,
-                    },
-                    self.working_directory,
-                )
-                .await;
-            }
             Ok(preparation)
         })
     }
@@ -31741,6 +31686,45 @@ fn execute_model_tool_batch_with_catalog<'a>(
     })
 }
 
+/// Record every call of a batch, in the order of the model, before any of them is prepared.
+///
+/// A call that fails in preparation, or names no known tool, then keeps its place in history and
+/// its error answers it like any other result.
+async fn record_model_tool_calls(
+    state: &ServerState,
+    session_id: SessionId,
+    catalog: &UnifiedToolCatalog,
+    calls: &[bcode_model::ToolCall],
+    output_positions: &BTreeMap<String, (String, bcode_session_models::TurnOutputPosition)>,
+    working_directory: &std::path::Path,
+) {
+    for call in calls {
+        let tool = catalog.find_tool(&call.name);
+        let arguments = tool.as_ref().map_or_else(
+            || call.arguments.clone(),
+            |tool| bcode_agent_runtime::canonical_tool_call(call, &tool.definition).arguments,
+        );
+        let producer_plugin_id = tool.and_then(|tool| match tool.source {
+            ToolSource::Plugin { plugin_id } => Some(plugin_id),
+            _ => None,
+        });
+        append_tool_request_event(
+            state,
+            session_id,
+            output_positions.get(&call.id).cloned(),
+            AppendToolCallRequestedInput {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                arguments_json: serde_json::to_string(&arguments).unwrap_or_default(),
+                producer_plugin_id,
+                working_directory: None,
+            },
+            working_directory,
+        )
+        .await;
+    }
+}
+
 fn dispatch_prepared_model_tool_batch<'a>(
     input: ModelToolBatchInput<'a, '_>,
     catalog: UnifiedToolCatalog,
@@ -31763,6 +31747,15 @@ fn dispatch_prepared_model_tool_batch<'a>(
     let allow_user_questions = execution.allow_user_questions;
     let pre_approved_tools = execution.pre_approved_tools.clone();
     Box::pin(async move {
+        record_model_tool_calls(
+            state,
+            session_id,
+            &catalog,
+            &calls,
+            output_positions,
+            &working_directory,
+        )
+        .await;
         let sink_capacity = calls.len().saturating_mul(256).max(1_024);
         let (sink, sink_receiver) = SessionInvocationSink::new(sink_capacity);
         let sink_drain = drain_session_invocation_sink(state, session_id, sink_receiver);
@@ -31772,8 +31765,7 @@ fn dispatch_prepared_model_tool_batch<'a>(
             sink.clone(),
         );
         let invoker =
-            ServerToolInvoker::new(state, session_id, &working_directory, cancel_state.as_ref())
-                .for_production_batch(output_positions);
+            ServerToolInvoker::new(state, session_id, cancel_state.as_ref()).for_production_batch();
         let coordinator = ServerAuthorizationCoordinator {
             allow_user_questions,
             pre_approved_tools: &pre_approved_tools,
@@ -32029,7 +32021,6 @@ async fn execute_model_tool(
     state: &Arc<ServerState>,
     session_id: SessionId,
     call: bcode_model::ToolCall,
-    working_directory: std::path::PathBuf,
     tool: RegisteredTool,
     preparation: ToolPreparationResponse,
     cancel_state: Arc<TurnCancelState>,
@@ -32056,7 +32047,6 @@ async fn execute_model_tool(
     let (invoker,) = (ServerToolInvoker::new(
         state,
         session_id,
-        &working_directory,
         cancel_state.as_ref(),
     ),);
     let result = invoker
@@ -41584,7 +41574,7 @@ abi_version = 5
         finish_server_registered_tool(
             &ServerToolInvoker {
                 persist_lifecycle: false,
-                ..ServerToolInvoker::new(state, SessionId::new(), Path::new("."), cancel)
+                ..ServerToolInvoker::new(state, SessionId::new(), cancel)
             },
             call,
             result,
@@ -41937,7 +41927,7 @@ abi_version = 5
             .unwrap()
             .insert(session, window);
         let cancel = TurnCancelState::default();
-        let invoker = ServerToolInvoker::new(&state, session, Path::new("."), &cancel);
+        let invoker = ServerToolInvoker::new(&state, session, &cancel);
         let call = bcode_model::ToolCall {
             id: "progress-call".into(),
             name: "fixture.test".into(),
@@ -57184,7 +57174,6 @@ library = "libbcode_shell_plugin.dylib"
             &state,
             session.id,
             call,
-            root,
             tool,
             preparation,
             Arc::new(TurnCancelState::default()),
@@ -60282,7 +60271,6 @@ library = "libbcode_shell_plugin.dylib"
         state: &Arc<ServerState>,
         session_id: SessionId,
         call: bcode_model::ToolCall,
-        working_directory: PathBuf,
         expected_plugin_id: &str,
         cancel_state: Arc<TurnCancelState>,
     ) -> Option<ToolFinishedEventInput> {
@@ -60293,16 +60281,7 @@ library = "libbcode_shell_plugin.dylib"
             &tool.source,
             ToolSource::Plugin { plugin_id } if plugin_id == expected_plugin_id
         ));
-        execute_model_tool(
-            state,
-            session_id,
-            call,
-            working_directory,
-            tool,
-            preparation,
-            cancel_state,
-        )
-        .await
+        execute_model_tool(state, session_id, call, tool, preparation, cancel_state).await
     }
 
     #[cfg(unix)]
@@ -60382,7 +60361,6 @@ library = "libbcode_shell_plugin.dylib"
             &state,
             session_id,
             call,
-            workspace.path().to_path_buf(),
             tool,
             preparation,
             Arc::new(TurnCancelState::default()),
@@ -60462,7 +60440,6 @@ library = "libbcode_shell_plugin.dylib"
             &state,
             SessionId::new(),
             call,
-            workspace.path().to_path_buf(),
             tool,
             preparation,
             Arc::new(TurnCancelState::default()),
@@ -60502,7 +60479,6 @@ library = "libbcode_shell_plugin.dylib"
                 name: "filesystem.list".to_owned(),
                 arguments: serde_json::json!({"path": workspace.path(), "max_entries": 10}),
             },
-            workspace.path().to_path_buf(),
             "bcode.filesystem",
             Arc::new(TurnCancelState::default()),
         )
@@ -60568,7 +60544,6 @@ library = "libbcode_shell_plugin.dylib"
                 name: "shell.run".to_owned(),
                 arguments: serde_json::json!({"command": "printf server-contribution"}),
             },
-            workspace.path().to_path_buf(),
             "bcode.shell",
             Arc::new(TurnCancelState::default()),
         )
@@ -60679,7 +60654,6 @@ library = "libbcode_shell_plugin.dylib"
                     "steps": [{"ex": "%s/foo/bar/"}]
                 }),
             },
-            workspace.path().to_path_buf(),
             "bcode.vim-edit",
             Arc::new(TurnCancelState::default()),
         )
@@ -60779,7 +60753,6 @@ library = "libbcode_shell_plugin.dylib"
                 name: "shell.run".to_owned(),
                 arguments: serde_json::json!({"command": "false"}),
             },
-            workspace.path().to_path_buf(),
             "bcode.shell",
             Arc::new(TurnCancelState::default()),
         )
@@ -60846,7 +60819,6 @@ library = "libbcode_shell_plugin.dylib"
             &state,
             session_id,
             call,
-            workspace.path().to_path_buf(),
             "bcode.shell",
             Arc::clone(&cancel_state),
         );
@@ -60970,12 +60942,7 @@ library = "libbcode_shell_plugin.dylib"
         };
         let turn_scope = TurnScope::without_events("server-scope-cancel", TurnGeneration::new(1));
         let invocation_scope = InvocationScope::new(turn_scope, call.id.clone());
-        let (invoker,) = (ServerToolInvoker::new(
-            &state,
-            session_id,
-            workspace.path(),
-            &cancel_state,
-        ),);
+        let (invoker,) = (ServerToolInvoker::new(&state, session_id, &cancel_state),);
         let invoke = invoker.invoke_tool(&tool, &invocation, &invocation_scope);
         let cancel = async {
             loop {
@@ -62015,6 +61982,16 @@ library = "libbcode_shell_plugin.dylib"
             .session_history(session_id)
             .await
             .expect("registry mixed history");
+        let requested = history
+            .iter()
+            .filter_map(|event| match &event.kind {
+                SessionEventKind::ToolCallRequested { tool_call_id, .. } => {
+                    Some(tool_call_id.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(requested, ["unknown-first", "known-second"]);
         assert!(history.iter().any(|event| matches!(
             &event.kind,
             SessionEventKind::ToolInvocationResultRecorded { record }
@@ -77127,16 +77104,8 @@ library = "libbcode_shell_plugin.dylib"
         let _ = coordinator;
         cancel_state.close();
 
-        let result = execute_model_tool(
-            &state,
-            session.id,
-            call,
-            test_working_directory(),
-            tool,
-            preparation,
-            cancel_state,
-        )
-        .await;
+        let result =
+            execute_model_tool(&state, session.id, call, tool, preparation, cancel_state).await;
 
         assert!(result.is_none());
         let history = state
