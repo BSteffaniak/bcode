@@ -494,7 +494,9 @@ impl ThemeCheck {
 /// Check `base` with `overlays` from `catalog` in both variants.
 ///
 /// Variants that resolve identically are reported once. `role_namespaces`
-/// lists plugin-owned style role namespaces that are not unknown.
+/// lists plugin-owned style role namespaces that are not unknown; register them
+/// on `catalog` too ([`ThemeCatalog::register_role_namespace`]), or resolver
+/// warnings still report their roles.
 /// `presentation` returns structural presentation diagnostics for one
 /// resolution (callers compile the theme's rule layers with the policy
 /// engine); it is called once per distinct resolution.

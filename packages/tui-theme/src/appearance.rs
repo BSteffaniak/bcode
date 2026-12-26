@@ -404,7 +404,8 @@ pub fn resolve_appearance(
 /// Everything an appearance resolves from, as a program reads it.
 #[derive(Debug, Clone, Default)]
 pub struct AppearanceSources {
-    /// Configured `[tui.theme]` selection.
+    /// Configured `[tui.theme]` selection, with any saved per-theme contrast values folded in
+    /// ([`crate::adjustment::ContrastPreferences::apply_saved`]).
     pub configured: ThemePreferences,
     /// Bcode's choices saved in user state.
     pub saved: SavedAppearance,
@@ -420,11 +421,13 @@ pub struct AppearanceSources {
     pub project_root: PathBuf,
     /// Set when the program's own configuration pins the palette (for example
     /// `bcode-git.toml [theme] name`): names what pins it. Every saved palette is then
-    /// ignored; the saved profile still applies.
+    /// ignored; the saved profile still applies. The pinned palette itself goes in
+    /// [`Self::configured`].
     pub theme_pinned_by: Option<String>,
     /// Set when the program's own configuration pins the profile (for example the review's
     /// `[plugins.config."bcode.code_review".theme] profile`): names what pins it. Every saved
-    /// profile is then ignored; the saved palette still applies.
+    /// profile is then ignored; the saved palette still applies. The pinned profile itself goes
+    /// in [`Self::configured`].
     pub profile_pinned_by: Option<String>,
 }
 

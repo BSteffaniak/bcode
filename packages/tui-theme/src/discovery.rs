@@ -46,7 +46,7 @@ impl ThemeDiscoveryRoot {
 /// Bounded diagnostic from one ignored external theme candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeDiscoveryDiagnostic {
-    /// Candidate path.
+    /// Candidate or root path; empty when the diagnostic concerns the whole pass.
     pub path: PathBuf,
     /// Secret-safe failure description.
     pub message: String,
@@ -64,7 +64,7 @@ pub struct ThemeExternalSource {
 /// Result of one deterministic theme discovery pass.
 #[derive(Debug, Clone)]
 pub struct DiscoveredThemes {
-    /// Bundled and valid external definitions in final precedence order.
+    /// Bundled and valid external definitions, one per id, after precedence.
     pub catalog: ThemeCatalog,
     /// Accepted external source keyed by final stable theme id.
     pub sources: BTreeMap<String, ThemeExternalSource>,
@@ -76,7 +76,8 @@ pub struct DiscoveredThemes {
 ///
 /// Precedence, lowest first, is bundled (not a root in this list), user,
 /// project, explicit. Later valid definitions replace earlier definitions with
-/// the same stable id.
+/// the same stable id. Within one class, "later" means by canonical path, not
+/// by the order of `explicit`.
 #[must_use]
 pub fn default_theme_roots(
     user_config_dir: &Path,

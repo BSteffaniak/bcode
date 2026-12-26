@@ -646,7 +646,8 @@ pub struct TuiChrome {
     pub borders: TuiBorders,
     /// Focus effect.
     pub focus: FocusEffect,
-    /// Gradient colors for focus effects; empty uses the focused border color.
+    /// Gradient colors for focus effects, which use the first two RGB ones; with fewer than
+    /// two, the focused border style applies.
     pub focus_colors: Vec<Color>,
     /// Icon set.
     pub icons: IconSet,

@@ -27,7 +27,8 @@ pub const ACCEPTED_SCHEMA_VERSION: u32 = 1;
 /// as worse or improved. Ratios are recorded truncated to two decimals, so any
 /// change of a hundredth or more is reported.
 pub const RATIO_EPSILON: f64 = 0.005;
-/// Largest accepted-findings file read.
+/// Largest accepted-findings file to read. Callers enforce it;
+/// [`AcceptedFindings::parse`] does not.
 pub const MAX_ACCEPTED_FILE_BYTES: usize = 1024 * 1024;
 
 /// Accepted findings for the bundled themes.

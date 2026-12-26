@@ -219,12 +219,18 @@ fn surface_chrome(style: Option<BorderStyle>, chrome: &TuiChrome) -> ComponentCh
 }
 
 /// Chrome for panels, panes, pickers, and inputs.
+///
+/// A border style without a [`border_set`] keeps the component's default glyphs, as an unset
+/// one does.
 #[must_use]
 pub fn component_chrome(theme: &ResolvedThemeDefinition) -> ComponentChrome {
     surface_chrome(theme.chrome.borders.panel, &theme.chrome)
 }
 
 /// Chrome for dialogs and modals.
+///
+/// A border style without a [`border_set`] keeps the component's default glyphs, as an unset
+/// one does.
 #[must_use]
 pub fn dialog_chrome(theme: &ResolvedThemeDefinition) -> ComponentChrome {
     surface_chrome(theme.chrome.borders.dialog, &theme.chrome)

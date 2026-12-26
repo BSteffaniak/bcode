@@ -33,7 +33,7 @@ pub struct ThemeCatalogEntry {
     pub has_dark_variant: bool,
     /// Whether a light variant patch is available.
     pub has_light_variant: bool,
-    /// Validation state for this accepted catalog definition.
+    /// `valid` for every accepted definition, resolvable or not.
     pub validation: String,
     /// Whether this is the active selection.
     pub selected: bool,
@@ -42,7 +42,7 @@ pub struct ThemeCatalogEntry {
 /// One bounded effective catalog plus rejected-candidate diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeCatalogView {
-    /// Selectable, fully validated definitions.
+    /// Selectable definitions that parsed; resolving one can still fail.
     pub entries: Vec<ThemeCatalogEntry>,
     /// Bounded secret-safe rejected candidate summaries.
     pub diagnostics: Vec<String>,
@@ -563,6 +563,8 @@ impl AppearanceSelection {
 
     /// The choices to save in user state for this selection, over `prior`: an axis the user
     /// changed replaces its saved choice; an unchanged axis keeps it.
+    ///
+    /// The theme default row saves no profile, so a configured profile still applies.
     #[must_use]
     pub fn saved_choice(&self, prior: &SavedAppearance) -> SavedAppearance {
         SavedAppearance {
@@ -690,6 +692,8 @@ fn saved_choices(resolution: &AppearanceResolution) -> SavedChoices {
 ///
 /// Contrast edited in the picker is per theme and shared with every program
 /// ([`Self::apply_with_contrast`]).
+///
+/// The callbacks its methods take run under its lock, so they must not call back into it.
 #[derive(Debug)]
 pub struct LiveAppearance {
     state: Mutex<LiveState>,

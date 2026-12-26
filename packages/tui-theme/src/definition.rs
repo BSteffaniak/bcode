@@ -405,7 +405,8 @@ impl ThemeCatalog {
             .map(|(_, source)| *source)
     }
 
-    /// Register a plugin-owned role namespace so its roles are not reported as unknown.
+    /// Register a plugin-owned role namespace so resolution does not warn about its roles.
+    /// [`crate::check::check_theme`] needs it passed too.
     pub fn register_role_namespace(&mut self, namespace: impl Into<String>) {
         let namespace = namespace.into();
         if !self.role_namespaces.contains(&namespace) {
@@ -420,6 +421,9 @@ impl ThemeCatalog {
     }
 
     /// Resolve one base plus ordered overlays into concrete terminal styles.
+    ///
+    /// Each theme applies once: listing one again that was already applied, as a parent or an
+    /// earlier layer, does not raise its precedence.
     ///
     /// # Errors
     ///
