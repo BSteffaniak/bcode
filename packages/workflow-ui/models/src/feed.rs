@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 
 /// How current a feed's latest snapshot is.
 ///
-/// A feed starts without a snapshot (the UI shows it as loading). Once one arrives the host
-/// reports changes of trust in it: still live, stale (the source stopped answering but the
-/// connection holds), disconnected, or resynchronizing (reconnected and catching up). The
-/// last snapshot stays on screen in every state.
+/// A feed starts without a snapshot (the UI shows it as loading). The host reports changes
+/// of trust in it, possibly before the first one arrives: still live, stale (the source
+/// stopped answering but the connection holds), disconnected, or resynchronizing (reconnected
+/// and catching up). The last snapshot stays on screen in every state.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum FeedState {
@@ -19,7 +19,8 @@ pub enum FeedState {
         /// Why.
         reason: String,
     },
-    /// The source is unreachable; nothing new will arrive until it reconnects.
+    /// The source is unreachable, refused the request or closed the feed; nothing new arrives
+    /// unless it reconnects, which it may never do.
     Disconnected {
         /// Why.
         reason: String,

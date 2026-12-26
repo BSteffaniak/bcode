@@ -57,7 +57,7 @@ impl RunSnapshot {
         })
     }
 
-    /// What the task executing `step_key` waits on a person for, if anything.
+    /// What the latest task executing `step_key` waits on a person for, if anything.
     #[must_use]
     pub fn step_waiting_on(&self, step_key: &StepKey) -> Option<PersonWait> {
         self.task_of_step(step_key)

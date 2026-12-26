@@ -14,7 +14,8 @@ pub struct StartRun {
     /// The run input.
     #[serde(default)]
     pub input: Value,
-    /// Exact tools the person launching the run pre-approved for its agent steps' turns.
+    /// Exact tools the person launching the run pre-approved for its agent steps' turns. The
+    /// workflow service rejects patterns, duplicates and more than 256 names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_approved_tools: Vec<String>,
 }

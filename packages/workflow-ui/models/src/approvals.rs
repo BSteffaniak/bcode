@@ -5,7 +5,8 @@
 //!
 //! The preview is best effort and grants nothing: the policy owner lists the tools whose rules
 //! make them ask for each distinct agent (profile and tool allowlist) the definition's agent
-//! steps use. Agents a script or a later plan revision starts use the default agent.
+//! steps use. A script's agents are listed only as the default agent, though they may name
+//! another profile, and a later plan revision's are not previewed; a pre-approval covers both.
 
 pub use crate::{
     AgentApprovals, ApprovalLikelihood, ApprovalPreview, ApprovalTool, PreviewApprovalsRequest,
