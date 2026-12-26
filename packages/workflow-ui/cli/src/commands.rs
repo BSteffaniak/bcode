@@ -382,6 +382,10 @@ async fn deliver_signal(
 
 /// Run `command` (the UI when `None`) against `host`, writing results to `out` and progress
 /// and errors to `err`; returns the outcome (the exit code).
+///
+/// # Panics
+///
+/// * When the interactive UI is opened on a current-thread Tokio runtime.
 pub async fn execute(
     command: Option<WorkflowsCommand>,
     host: Arc<dyn WorkflowCliHost>,

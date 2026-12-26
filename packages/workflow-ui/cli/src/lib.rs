@@ -4,8 +4,8 @@
 
 //! The one command-line parser and runner of `bcode workflows` and `bcode-workflows`.
 //!
-//! Both entry points parse [`WorkflowsArgs`] and call [`execute`] with a [`WorkflowCliHost`]:
-//! the in-process host of `bcode workflows`, or a daemon-client host of `bcode-workflows`.
+//! Both entry points parse [`WorkflowsArgs`] and call [`execute`] with a [`WorkflowCliHost`],
+//! which for both `bcode workflows` and `bcode-workflows` is a daemon-client host.
 //! The interactive UI (`ui`, the default) runs `bcode_workflow_ui::run` over the same host.
 //!
 //! # Exit codes
@@ -21,6 +21,10 @@
 //! | 4 | infrastructure error (the host failed, or its feed closed) |
 //!
 //! Other commands exit 0 on success and 3 or 4 on failure by the same rules.
+//!
+//! A request refused through a feed rather than by a call exits 4, not 3: with the
+//! daemon-client host, `inspect` or `watch` of an unknown run does. `bcode workflows` has its
+//! arguments parsed by `bcode`, so an argument error there exits 2.
 
 mod commands;
 
@@ -91,12 +95,23 @@ pub struct EmittedSignal {
 /// What the command line needs beyond the UI host.
 pub trait WorkflowCliHost: WorkflowUiHost {
     /// Load and validate the definition at `path` without registering it; its diagnostics
-    /// (empty when it is valid).
+    /// (none of them an error when it is valid).
+    ///
+    /// # Errors
+    ///
+    /// * The future fails with a [`HostError`] when the host cannot validate the file, such as
+    ///   when it does not exist.
     fn validate(&self, path: PathBuf) -> HostFuture<Vec<Diagnostic>>;
 
     /// Emit a named event to the `signal` trigger bindings `target` names (a signal name, or
     /// a binding identity `<workflow>#<binding>`). `event_id` makes the emission idempotent;
     /// the host picks one when it is absent.
+    ///
+    /// # Errors
+    ///
+    /// * The future fails with a [`HostError`] when the host has no trigger ingress (as in the
+    ///   default implementation), no binding matches `target`, a matching binding accepts no
+    ///   external events, or the event cannot be admitted.
     fn emit_signal(
         &self,
         target: String,
@@ -109,12 +124,22 @@ pub trait WorkflowCliHost: WorkflowUiHost {
 
     /// What the agents of a run of the catalog entry `definition` will likely ask a person
     /// about. Read-only.
+    ///
+    /// # Errors
+    ///
+    /// * The future fails with a [`HostError`] when the host cannot preview permissions (as in
+    ///   the default implementation) or cannot load `definition`.
     fn preview_approvals(&self, definition: String) -> HostFuture<ApprovalPreview> {
         let _ = definition;
         Box::pin(async { Err(HostError::failed("this host cannot preview permissions")) })
     }
 
     /// Every trigger binding's status.
+    ///
+    /// # Errors
+    ///
+    /// * The future fails with a [`HostError`] when the host has no triggers (as in the default
+    ///   implementation) or cannot read their status.
     fn trigger_status(&self) -> HostFuture<Vec<TriggerStatus>> {
         Box::pin(async { Err(HostError::failed("this host has no triggers")) })
     }
@@ -168,7 +193,8 @@ pub enum WorkflowsCommand {
         /// Wait for the run to end and exit with its outcome.
         #[arg(long)]
         wait: bool,
-        /// Print no progress while waiting, only the result.
+        /// Print no progress while waiting, only the result. Also leaves out the permission
+        /// preview's advice.
         #[arg(long)]
         headless: bool,
         /// Pre-approve these exact tools for this run's agent turns only: they do not ask
@@ -249,6 +275,10 @@ pub enum WorkflowsCommand {
 }
 
 /// Parse the process arguments and run them against `host`.
+///
+/// # Panics
+///
+/// * When the interactive UI is opened on a current-thread Tokio runtime.
 pub async fn run(host: Arc<dyn WorkflowCliHost>) -> ExitCode {
     let args = match WorkflowsArgs::try_parse() {
         Ok(args) => args,
