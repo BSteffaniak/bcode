@@ -95,9 +95,10 @@ it for every running machine you set up from this computer. Only `bcode machine 
 [`files`](#configuration) you list again and repeats your `setup` script.
 
 New sessions there use what was sent. For that, Bcode on the machine is restarted when it has nothing
-to do. While an agent works, it is left alone and you are told: new sessions then have the new
-settings, except for environment variables, and are refused if the set of plugins changed. Repeat
-`sync` when the work is done.
+to do. While an agent works, it is left alone and you are told which session is in the way: new
+sessions then have the new settings, except for environment variables. If the set of plugins changed,
+they only start when the work is done, without anything else to do. For changed environment variables,
+repeat `sync` then.
 
 ### Instructions
 
