@@ -554,6 +554,7 @@ pub enum AgentRuntimeStreamItem {
 ///
 /// Runtime-created streams use a bounded queue. If the consumer fills that queue, the runtime
 /// cancels the turn and emits [`RuntimeError::StreamBufferFull`] through the terminal slot.
+/// Dropping the stream before its turn completes cancels the request's [`CancellationToken`].
 #[derive(Debug)]
 pub struct AgentRuntimeStream {
     receiver: mpsc::Receiver<AgentRuntimeStreamItem>,
@@ -679,6 +680,7 @@ pub enum AgentLoopStreamItem {
 ///
 /// Runtime-created streams use a bounded queue. If the consumer fills that queue, the runtime
 /// cancels the turn and emits [`RuntimeError::StreamBufferFull`] through the terminal slot.
+/// Dropping the stream before its turn completes cancels the request's [`CancellationToken`].
 #[derive(Debug)]
 pub struct AgentLoopStream {
     receiver: mpsc::Receiver<AgentLoopStreamItem>,
@@ -951,7 +953,10 @@ pub trait ModelProviderInvoker: Send {
     /// provider's work promptly and return. Dropping the returned future must also request
     /// cancellation of any externally dispatched work without blocking; dropping is not an
     /// acknowledgment that such work stopped. The runtime treats completion of this future as
-    /// the provider's release acknowledgment.
+    /// the provider's release acknowledgment. After cancellation or
+    /// [`ProviderTurnEvent::TurnFinished`], it waits two seconds for that completion, then drops
+    /// the future; after `TurnFinished` this fails the turn with
+    /// [`RuntimeError::ProviderExecutionUnverified`].
     ///
     /// # Errors
     /// Returns an error when the turn cannot be started or its invocation fails outside the
@@ -1096,7 +1101,8 @@ impl Default for ToolResultPolicy {
 }
 
 impl ToolResultPolicy {
-    /// Create the default bounded policy.
+    /// Create the default bounded policy: 64 KiB per text field, 5 MiB per inline image, and 64
+    /// content items.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -1245,6 +1251,11 @@ pub struct ProviderRoundPlanContext<'a> {
 }
 
 /// Directive returned by a host-owned provider round planner.
+///
+/// The runtime replaces a returned request's `timeout`, `cancellation`, and
+/// `tool_call_policy.parallel` with its own values, and ignores changes to `max_tool_rounds` and
+/// `max_repeated_tool_batches`. Later rounds are proposed with the runtime's own message history,
+/// so rewritten `messages`, such as compacted ones, apply only to the current round.
 #[derive(Debug)]
 pub enum ProviderRoundPlan {
     /// Start provider work immediately with a complete request.
@@ -1561,7 +1572,8 @@ impl ToolCatalog for EmptyToolCatalog {
 pub enum PermissionDecision {
     /// Permit tool execution.
     Allow,
-    /// Ask the host/user whether tool execution should proceed.
+    /// Require host/user approval. This crate's authorization adapters do not prompt for it; the
+    /// call fails with [`RuntimeError::PermissionRequired`].
     Ask(String),
     /// Deny tool execution with a reason.
     Deny(String),
@@ -1613,6 +1625,8 @@ pub trait PermissionPolicy: Send + Sync {
 }
 
 /// In-memory source-aware tool catalog.
+///
+/// Registering a tool name again replaces the earlier tool.
 #[derive(Debug, Clone, Default)]
 pub struct UnifiedToolCatalog {
     tools: BTreeMap<String, RegisteredTool>,
@@ -1930,6 +1944,9 @@ impl AgentRuntime {
     /// Provider rounds, complete-batch preparation and authorization, ordered tool results, and
     /// continuation all share the same lifecycle and whole-turn timeout.
     ///
+    /// The provider is asked for parallel tool calls only if `options.parallel` is set and
+    /// `request.tool_call_policy.parallel` is `Some(true)`.
+    ///
     /// # Errors
     ///
     /// Returns an error when provider execution, tool orchestration, host observation, scope
@@ -2005,6 +2022,10 @@ impl AgentRuntime {
     ///
     /// This lower-level entry point is intended for hosts that own scope allocation. It contains
     /// the same provider-round and tool-continuation loop as [`Self::run_provider_tool_loop`].
+    ///
+    /// Cancellation or timeout during a tool batch closes the scope and signals its cancellation
+    /// handles only if this runtime owns it, as with [`Self::begin_turn_scope`]. Otherwise the
+    /// host must close the scope itself.
     ///
     /// # Errors
     ///
@@ -2245,6 +2266,10 @@ impl AgentRuntime {
     /// to an explicitly configured `max_concurrency`; dependencies belong in later provider rounds. Results retain provider order regardless of
     /// completion order. `host_context` remains opaque to the runtime and is forwarded unchanged
     /// to every preparation request.
+    ///
+    /// `host_context` accepts at most 32 entries with unique `(schema, schema_version)` pairs,
+    /// non-empty schema names of at most 128 bytes, and non-zero versions. Each JSON-encoded
+    /// payload is limited to 64 KiB and the whole encoded context to 256 KiB.
     ///
     /// # Errors
     ///

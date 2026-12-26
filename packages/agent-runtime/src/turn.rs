@@ -319,6 +319,9 @@ pub trait TurnEventSink: Send + Sync {
     /// Accept an event from a running turn scope, or a `Cancelled` invocation lifecycle event after
     /// the scope has closed for cancellation.
     ///
+    /// The turn's publication lock is held during this call, so emitting to, cancelling,
+    /// completing, or superseding that turn from inside it deadlocks.
+    ///
     /// Returns `false` when the sink can no longer accept publication.
     fn emit(&self, event: ScopedTurnEvent) -> bool;
 }
@@ -1198,7 +1201,8 @@ impl InvocationScope {
     }
 
     /// Record that a nested executor returned without proving physical settlement.
-    /// This is monotonic and cannot be cleared by a later presentation result.
+    /// This is monotonic and cannot be cleared by a later presentation result. The provider/tool
+    /// loop then ends with [`crate::RuntimeError::ToolEffectsUnresolved`].
     pub fn mark_settlement_unresolved(&self) {
         self.settlement_unresolved.store(true, Ordering::Release);
     }
