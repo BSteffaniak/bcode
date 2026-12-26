@@ -1451,14 +1451,6 @@ impl ReleasedEventVariantDescriptor {
 /// Classify one persisted event kind/schema pair against released migration inventory.
 #[must_use]
 pub fn classify_event_kind_schema(kind: &str, schema: u16) -> ReleasedEventKindClassification {
-    if NEVER_RELEASED_EVENT_SCHEMAS.contains(&schema)
-        || matches!(
-            kind,
-            "durable_interaction_committed" | "turn_continuation_committed"
-        )
-    {
-        return ReleasedEventKindClassification::Unknown;
-    }
     if schema == CURRENT_EVENT_SCHEMA
         && bcode_session_models::CURRENT_PERSISTED_SESSION_EVENT_KINDS.contains(&kind)
     {
@@ -1561,6 +1553,10 @@ fn released_event_schema_range(kind: &str) -> (u16, u16) {
             (11, live)
         }
         "runtime_work_progress" => (18, live),
+        "page_resources_resolved"
+        | "delegation_queue_changed"
+        | "outcome_ledger_changed"
+        | "work_submission_changed" => (61, CURRENT_EVENT_SCHEMA),
         "session_derived" => (46, CURRENT_EVENT_SCHEMA),
         "session_forked" => (22, 52),
         "session_imported" => (16, live),
@@ -1644,6 +1640,10 @@ pub const RELEASED_EVENT_VARIANTS: &[ReleasedEventVariantDescriptor] = &[
     ReleasedEventVariantDescriptor {
         kind: "context_usage_observed",
         treatment: ReleasedEventTreatment::ExplicitConversion,
+    },
+    ReleasedEventVariantDescriptor {
+        kind: "delegation_queue_changed",
+        treatment: ReleasedEventTreatment::CurrentEquivalent,
     },
     ReleasedEventVariantDescriptor {
         kind: "execution_session_created",
@@ -1744,6 +1744,14 @@ pub const RELEASED_EVENT_VARIANTS: &[ReleasedEventVariantDescriptor] = &[
     ReleasedEventVariantDescriptor {
         kind: "opaque_event",
         treatment: ReleasedEventTreatment::RetiredKnown,
+    },
+    ReleasedEventVariantDescriptor {
+        kind: "outcome_ledger_changed",
+        treatment: ReleasedEventTreatment::CurrentEquivalent,
+    },
+    ReleasedEventVariantDescriptor {
+        kind: "page_resources_resolved",
+        treatment: ReleasedEventTreatment::CurrentEquivalent,
     },
     ReleasedEventVariantDescriptor {
         kind: "permission_requested",
@@ -1939,6 +1947,10 @@ pub const RELEASED_EVENT_VARIANTS: &[ReleasedEventVariantDescriptor] = &[
     },
     ReleasedEventVariantDescriptor {
         kind: "user_message",
+        treatment: ReleasedEventTreatment::CurrentEquivalent,
+    },
+    ReleasedEventVariantDescriptor {
+        kind: "work_submission_changed",
         treatment: ReleasedEventTreatment::CurrentEquivalent,
     },
     ReleasedEventVariantDescriptor {
@@ -2824,9 +2836,12 @@ mod tests {
         let current = bcode_session_models::CURRENT_PERSISTED_SESSION_EVENT_KINDS
             .iter()
             .copied()
+            // They have no released historical writer and are known at the current schema alone.
             .filter(|kind| {
-                classify_event_kind_schema(kind, CURRENT_EVENT_SCHEMA)
-                    == ReleasedEventKindClassification::Current
+                !matches!(
+                    *kind,
+                    "durable_interaction_committed" | "turn_continuation_committed"
+                )
             })
             .collect::<BTreeSet<_>>();
         let inventoried = RELEASED_EVENT_VARIANTS
@@ -3222,6 +3237,17 @@ mod tests {
     }
 
     #[test]
+    fn the_health_check_knows_every_kind_that_this_build_writes() {
+        for kind in bcode_session_models::CURRENT_PERSISTED_SESSION_EVENT_KINDS {
+            assert_eq!(
+                classify_event_kind_schema(kind, CURRENT_EVENT_SCHEMA),
+                ReleasedEventKindClassification::Current,
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
     fn reserved_schema_and_unpublished_families_are_never_classified_as_released() {
         for kind in bcode_session_models::CURRENT_PERSISTED_SESSION_EVENT_KINDS {
             assert_eq!(
@@ -3233,7 +3259,7 @@ mod tests {
             "durable_interaction_committed",
             "turn_continuation_committed",
         ] {
-            for schema in [55, 56, 57, CURRENT_EVENT_SCHEMA] {
+            for schema in [55, 56, 57, CURRENT_EVENT_SCHEMA - 1] {
                 assert_eq!(
                     classify_event_kind_schema(kind, schema),
                     ReleasedEventKindClassification::Unknown
