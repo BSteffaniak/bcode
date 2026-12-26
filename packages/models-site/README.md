@@ -14,7 +14,8 @@ cargo run --offline --locked -p bcode_models_site -- catalog --output dist
 HyperChad startup, network discovery, remote caches and `BCODE_MODEL_CATALOG_LIVE_DIR`.
 Use `gen --output dist` instead for the full site with optional live snapshots.
 To include them, set `BCODE_MODEL_CATALOG_LIVE_DIR` to the directory holding the
-snapshot `.json` files; `gen` has no `--live` flag.
+snapshot `.json` files; `gen` has no `--live` flag. Snapshots are merged into the `v1` JSON
+files and copied to `v1/live/`; the HTML page still shows only the curated catalog.
 
 The canonical catalog writer emits `dist/v1/catalog.json` (the curated
 `CatalogDocument` used by the worker for `/api/v1/catalog`), `providers.json`,
@@ -25,5 +26,6 @@ worker, map `/api/v1/catalog` to `/v1/catalog.json`.
 Use a fresh output tree for each export: `catalog` refuses an existing `v1`
 rather than mixing in stale files. Publish only after successful exit; discard
 partial output on failure. For byte-identical exports keep sources, build
-revision (`BCODE_BUILD_GIT_REVISION` at compile time or Git HEAD) and
+revision (`BCODE_BUILD_GIT_REVISION` at compile time, at least 8 hex digits or it is ignored,
+or Git HEAD) and
 `BCODE_MODEL_CATALOG_GENERATED_AT` (defaults to `1970-01-01T00:00:00Z`) fixed.
