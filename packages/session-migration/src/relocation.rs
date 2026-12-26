@@ -75,7 +75,7 @@ pub enum SessionRelocationBlock {
     /// Never resolved automatically: two canonical roots claiming one session ID is exactly the
     /// ambiguity that must be surfaced rather than merged.
     DestinationConflict,
-    /// The source canonical storage is missing or unreadable.
+    /// The source canonical storage is missing, or reading the source or destination failed.
     Unreadable,
     /// The session contains a symbolic link or special file, which is never dropped silently.
     UnsupportedFile,
