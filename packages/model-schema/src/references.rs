@@ -13,9 +13,10 @@ use serde_json::Value;
 ///
 /// # Errors
 /// Rejects unsupported dialects, recursive/external/unresolved references, semantic
-/// reference siblings, annotations beside a reference to a boolean schema, `$id`, `$anchor`,
-/// `$dynamicRef` or `$dynamicAnchor`, an exhausted `max_bytes` budget, and more than 128
-/// levels of nesting, counting followed references.
+/// reference siblings (including `$defs`, `definitions` and `$schema`), annotations beside a
+/// reference to a boolean schema, `$id`, `$anchor`, `$dynamicRef` or `$dynamicAnchor`, an
+/// exhausted `max_bytes` budget, and more than 128 levels of nesting, counting followed
+/// references.
 pub fn inline_local_references(
     schema: &Value,
     max_bytes: usize,

@@ -143,8 +143,10 @@ impl SchemaPortabilityError {
     /// JSON pointer identifying the rejected location.
     ///
     /// Errors from [`ObjectMapEncoding::decode`] point into the value being decoded, not the
-    /// schema. [`inline_local_references`] reports only the empty pointer or `/$ref`, wherever
-    /// in the schema it failed.
+    /// schema. [`inline_local_references`] reports only the empty pointer, `/$ref` or `/$schema`,
+    /// wherever in the schema it failed. [`normalize`] points into the schema as rewritten, so
+    /// under [`ObjectPropertyPolicy::RequireAllAndClose`] a pointer can contain an `anyOf/0`
+    /// that the source lacks.
     #[must_use]
     pub fn path(&self) -> &str {
         &self.path

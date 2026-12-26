@@ -57,6 +57,11 @@ impl ObjectMapEncoding {
 
     /// Decode a provider value into the canonical representation.
     ///
+    /// `null`s that stand for omitted optional properties are not removed, and one in place of a
+    /// non-nullable map is an error. Remove them first with
+    /// [`omit_null_optional_properties`](crate::omit_null_optional_properties), passing
+    /// [`schema`](Self::schema).
+    ///
     /// # Errors
     /// Rejects malformed maps or records, duplicate keys, unresolved references, unsupported
     /// composition and excessive nesting. Composition can be rejected even when
