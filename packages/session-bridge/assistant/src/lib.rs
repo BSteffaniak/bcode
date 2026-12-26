@@ -361,8 +361,11 @@ impl<T: Tools> Assistant<T> {
         Ok(())
     }
 
-    /// The application's saved conversations, newest first and at most 100; also sent as
+    /// The application's saved conversations, newest first; also sent as
     /// [`AssistantEvent::Conversations`].
+    ///
+    /// Older ones can be missing: only the 100 most recently active Bcode sessions, of any
+    /// application, are searched.
     ///
     /// # Errors
     ///
@@ -388,7 +391,8 @@ impl<T: Tools> Assistant<T> {
 
     /// Send a message (starting a conversation when none is open) with
     /// `context` for the model to read, and with `model` and reasoning `effort`
-    /// (Bcode's defaults when `None`). Returns the turn id.
+    /// (when `None`, those selected in the conversation, else Bcode's defaults). Returns the
+    /// turn id.
     ///
     /// # Errors
     ///
@@ -455,8 +459,10 @@ impl<T: Tools> Assistant<T> {
             .map_err(|e| e.to_string())
     }
 
-    /// Answer a Bcode permission prompt; `remember` stores the answer as a
-    /// Bcode rule ("always"/"never").
+    /// Answer a Bcode permission prompt.
+    ///
+    /// `remember` stores the answer for later calls only when an active skill's policy caused
+    /// the prompt; for other prompts it has no effect and is not reported.
     ///
     /// # Errors
     ///

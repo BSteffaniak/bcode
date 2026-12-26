@@ -309,8 +309,11 @@ impl Bridge {
         Ok(())
     }
 
-    /// The application's conversations, newest activity first and at most 100; only those
-    /// about `context` when it is given and not empty.
+    /// The application's conversations, newest activity first; only those about `context` when
+    /// it is given and not empty.
+    ///
+    /// Older ones can be missing: only the 100 most recently active Bcode sessions, of any
+    /// application, are searched.
     ///
     /// # Errors
     ///
@@ -350,8 +353,8 @@ impl Bridge {
     }
 
     /// Send a message with its context blocks, as the application's agent, with
-    /// `choice`'s model (Bcode's default when `None`). Unclaimed
-    /// conversations are claimed first. Returns the turn id.
+    /// `choice`'s model (when `None`, the one selected in the conversation, else Bcode's
+    /// default). Unclaimed conversations are claimed first. Returns the turn id.
     ///
     /// # Errors
     ///
@@ -397,8 +400,10 @@ impl Bridge {
         Ok(self.client.cancel_turn(session_id).await?)
     }
 
-    /// Answer a Bcode permission request; `remember` stores the answer as a
-    /// Bcode rule.
+    /// Answer a Bcode permission request.
+    ///
+    /// `remember` stores the answer for later calls only when an active skill's policy caused
+    /// the request; for other requests it has no effect and is not reported.
     ///
     /// # Errors
     ///
