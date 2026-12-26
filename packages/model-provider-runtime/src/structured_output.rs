@@ -87,8 +87,10 @@ impl StructuredOutputWireEncoding {
     ///
     /// # Errors
     ///
-    /// Returns a message for malformed map records, a missing or extended result envelope, or
-    /// excessive nesting. The caller still validates the result against the canonical schema.
+    /// Returns a message for malformed map records, a missing or extended result envelope,
+    /// excessive nesting, or a schema using `allOf`, `oneOf` or an `anyOf` other than a nullable
+    /// pair, which [`Self::compile`] accepts when the schema has no dynamic maps. The caller still
+    /// validates the result against the canonical schema.
     pub fn decode(&self, value: Value) -> Result<Value, String> {
         let value = bcode_model_schema::omit_null_optional_properties(self.maps.schema(), value);
         let value = self.maps.decode(value).map_err(|error| error.to_string())?;

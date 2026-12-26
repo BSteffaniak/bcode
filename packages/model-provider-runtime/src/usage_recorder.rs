@@ -93,6 +93,9 @@ impl<'a> UsageRecorder<'a> {
     }
 
     /// Inspect billing data before typed response decoding. Unknown fields remain untouched.
+    ///
+    /// Do not pass stream markers such as `[DONE]`: input that is not a JSON object discards the
+    /// usage normalized so far and records a capture failure.
     pub fn observe_json(&mut self, json: &str) -> UsageObservation {
         if self.published {
             return UsageObservation::Absent;

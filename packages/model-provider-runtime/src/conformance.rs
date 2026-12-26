@@ -715,13 +715,13 @@ pub struct ProviderEventSummary {
     pub request_projections: Vec<ProviderRequestProjection>,
 }
 
-/// Exercise the baseline provider contract and every capability advertised by the selected model.
+/// Exercise the baseline provider contract and the advertised capabilities listed below.
 ///
 /// The supplied context must point at a deterministic test endpoint or account: this function may
 /// make model requests. The suite always validates discovery, configuration, one streaming turn,
-/// lifecycle cleanup, and normalized usage. It additionally checks tool calling (including
-/// optional and parallel calls), prompt caching, native web search, structured JSON, and
-/// cancellation when those capabilities are advertised.
+/// and normalized usage. It additionally checks tool calling (including optional arguments and
+/// parallel calls), prompt caching, native web search, structured JSON, and cancellation when
+/// those capabilities are advertised.
 ///
 /// # Errors
 ///
