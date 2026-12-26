@@ -97,23 +97,72 @@ Command templates receive concrete environment variables:
 
 This keeps the eval package leaf-only while still allowing full product behavior to be evaluated through normal public interfaces.
 
+`BCODE_EVAL_RUN_ID` is the id of the run and its output directory, not of the suite.
+
+A repetition that cannot be prepared, executed or judged is recorded with that outcome, and the
+others still run. Only a run directory that cannot be written ends a run early. `fail_fast` and a
+caller's exhausted execution budget stop admitting repetitions; the summary lists those that never
+ran.
+
+## Outcomes
+
+Repetitions, judges, comparisons, regression reports and runs carry an `outcome`:
+
+* `passed`: it ran and met every requirement. Nothing else counts as a pass.
+* `failed`: it ran and missed a requirement.
+* `timed_out`: it ran into its time limit, whatever the judges say about what it left behind.
+* `grader_error`: it ran, but grading it broke, such as a missing expected file or an invalid regex.
+* `not_measured`: it did not run, or the value to judge was never recorded.
+
+A repetition takes the outcome of its execution unless that passed. Then a required judge that
+failed decides before one that broke, and that before one without a value. A judge command that
+runs into its own limit fails the repetition. An agent turn that ends in an error, is cancelled or
+reaches the tool-round limit failed; one without an available provider was not measured. A
+negative control of a workflow passes only when the run completed without claiming success; one
+that crashed was not measured.
+
+A group, such as a run, passed only when everything in it passed. Otherwise it takes the first
+outcome in the order above that occurs in it. Required comparisons count like repetitions.
+
+`passed` stays in the result file and is true only for the outcome `passed`. `pass_rate` is the
+share of passes among the repetitions that ran. Result files without `outcome` still load: the
+outcome is derived from what they recorded, which can take back a pass that an older runner gave to
+a command over its time limit or to an agent whose model turn ended in an error. Their latency
+included judging. It is loaded as `wall_time_with_judging_ms` and compared with no other.
+
+**`bcode eval run` exits non-zero whenever the run did not pass, without any flag.** A script or CI
+step that only wants the report has to accept these statuses:
+
+| Status | Meaning |
+|---:|---|
+| 0 | the run passed |
+| 10 | it failed |
+| 11 | it timed out |
+| 12 | grading broke |
+| 13 | something was not measured |
+| 1 to 4 | the command itself did not work |
+
+`eval compare --fail-under-pass-rate` and `eval regressions --fail-on-regression` use the same
+statuses. A regression check that could not be made, such as for a variant without a baseline or a
+limited metric that one side lacks, is not measured, so it does not exit with 0.
+
 ## Judges
 
 Judges are composable and structured. Implemented judges:
 
 * `exact_diff`: compares the post-run git diff against an expected patch file.
 * `command`: runs validation commands in the isolated workspace.
-* `file_snapshot`: compares a workspace file to an expected file.
+* `file_snapshot`: compares a workspace file to an expected file. A missing workspace file fails.
 * `regex`: asserts a regex appears or does not appear in a target file, stdout, stderr, or diff.
 * `metric_threshold`: enforces numeric metric bounds.
 
-Each judge emits a structured result with pass/fail, optional score, diagnostics, measurements, and artifacts.
+Each judge emits a structured result with an outcome, optional score, diagnostics, measurements, and artifacts.
 
 ## Measurements
 
 Measurements are raw, durable, and namespaced by string keys. Standard metrics include:
 
-* `wall_time_ms`
+* `wall_time_ms`: the execution without judging, recorded before the judges run
 * `command_exit_code`
 * `stdout_bytes`
 * `stderr_bytes`
@@ -121,6 +170,7 @@ Measurements are raw, durable, and namespaced by string keys. Standard metrics i
 * `diff_files_changed`
 * `diff_additions`
 * `diff_deletions`
+* token counts of an agent, each only when the provider reported it
 * judge-specific timing and pass/fail metrics
 
 Future agent/session adapters should map existing provider/tool/session telemetry into eval measurements without changing core types.
@@ -136,6 +186,12 @@ Each generation records:
 * optional eval run artifact directory
 * metric deltas versus parent and baseline
 * verdict and promotion eligibility
+
+A generation is compared with its parent only when both have a run. Without a parent run the
+verdict is `no_baseline`; repetitions without a verdict on either side make it `needs_review`, and
+so does a run that missed a required comparison or another gate although its repetitions improved.
+Neither is recommended for promotion. A reviewer can promote any generation that has a run with a
+pass and a parent with a run, and no other.
 
 A campaign keeps absolute run paths and can itself be moved.
 
@@ -165,6 +221,9 @@ Runs are stored under an output root, defaulting to `target/bcode-evals/runs`.
 The layout is intentionally database-free so failures are inspectable with ordinary tools.
 
 ## Scoring and Comparison
+
+A metric that no repetition recorded is shown as `n/a` and earns no score, unlike a measured zero.
+A comparison without a baseline says so instead of comparing with zero.
 
 Correctness should usually gate success. Aggregate reports preserve per-judge pass/fail and raw metrics, then compute weighted variant scores from correctness, efficiency, speed, cost, and stability dimensions.
 

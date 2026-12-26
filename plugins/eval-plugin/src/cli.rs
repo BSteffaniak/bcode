@@ -1,5 +1,6 @@
 //! Statically bundled eval CLI contribution.
 
+use bcode_eval_models::{EvalOutcome, EvalOutcomeCounts};
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_plugin_sdk::{
     StaticCliFuture, StaticCliHostAction, StaticCliOutcome, StaticCliRegistration,
@@ -105,6 +106,32 @@ fn surface_outcome(kind: &str, run: Option<PathBuf>) -> StaticCliOutcome {
     }
 }
 
+/// Exit with the status of what was found, and say so on standard error.
+fn result_outcome(outcome: EvalOutcome, explanation: &str) -> StaticCliOutcome {
+    if outcome != EvalOutcome::Passed {
+        eprintln!("eval {outcome}: {explanation}");
+    }
+    StaticCliOutcome {
+        exit_code: outcome.exit_code(),
+        ..StaticCliOutcome::default()
+    }
+}
+
+/// What a group with `outcomes` comes to when a pass rate of `threshold` is enough.
+///
+/// Repetitions without a verdict could still have failed, so they never meet a threshold.
+fn threshold_outcome(outcomes: EvalOutcomeCounts, pass_rate: f64, threshold: f64) -> EvalOutcome {
+    if outcomes.without_verdict() == 0 && pass_rate >= threshold {
+        EvalOutcome::Passed
+    } else {
+        match outcomes.outcome() {
+            // The threshold is above one or the report predates outcomes.
+            EvalOutcome::Passed => EvalOutcome::Failed,
+            outcome => outcome,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum EvalCommand {
     /// Validate an eval suite manifest.
@@ -113,6 +140,10 @@ enum EvalCommand {
         suite: PathBuf,
     },
     /// Run an eval suite.
+    ///
+    /// Exits with 0 only when the run passed; otherwise with 10 when it failed, 11 when it timed
+    /// out, 12 when grading broke, and 13 when something was not measured. 1 is an error of the
+    /// command itself.
     Run {
         /// Suite TOML path.
         suite: PathBuf,
@@ -139,7 +170,8 @@ enum EvalCommand {
         /// Print the full JSON summary.
         #[arg(long)]
         json: bool,
-        /// Exit non-zero if the run fails or any variant's pass rate is below this threshold (0-1).
+        /// Also fail if any variant's pass rate is below this threshold (0-1). A run that did not
+        /// pass exits non-zero with or without it.
         #[arg(long)]
         fail_under_pass_rate: Option<f64>,
     },
@@ -166,7 +198,8 @@ enum EvalCommand {
         /// Optional Markdown output path.
         #[arg(long)]
         markdown: Option<PathBuf>,
-        /// Exit non-zero if any variant is below this pass-rate threshold (0-1).
+        /// Exit non-zero if any variant is below this pass-rate threshold (0-1) or has repetitions
+        /// without a verdict. The statuses are those of `eval run`.
         #[arg(long)]
         fail_under_pass_rate: Option<f64>,
     },
@@ -187,7 +220,8 @@ enum EvalCommand {
         /// Print JSON output.
         #[arg(long)]
         json: bool,
-        /// Exit non-zero when regressions are detected.
+        /// Exit with 10 when regressions are detected and with 13 when a comparison was not
+        /// possible, such as without a baseline.
         #[arg(long)]
         fail_on_regression: bool,
     },
@@ -388,21 +422,31 @@ fn run(command: EvalCommand) -> Result<StaticCliOutcome, CliError> {
                 print!("{}", bcode_eval::render_terminal_summary(&result));
                 println!("passed: {}", result.passed);
             }
+            let outcome = result.effective_outcome();
+            if outcome != EvalOutcome::Passed {
+                return Ok(result_outcome(
+                    outcome,
+                    &format!(
+                        "{}; see summary.md and paired.json of the run",
+                        result.outcome_counts()
+                    ),
+                ));
+            }
             if let Some(threshold) = fail_under_pass_rate {
-                if !result.passed {
-                    return Err(CliError::EvalCheckFailed("required execution, judge or comparison gate failed; inspect summary and paired.json".into()));
-                }
                 let pass_rate = result
                     .variants
                     .iter()
                     .map(|variant| variant.pass_rate)
                     .fold(1.0_f64, f64::min);
                 if pass_rate < threshold {
-                    return Err(CliError::EvalCheckFailed(format!(
-                        "minimum variant pass rate {:.2}% is below threshold {:.2}%",
-                        pass_rate * 100.0,
-                        threshold * 100.0
-                    )));
+                    return Ok(result_outcome(
+                        EvalOutcome::Failed,
+                        &format!(
+                            "minimum variant pass rate {:.2}% is below threshold {:.2}%",
+                            pass_rate * 100.0,
+                            threshold * 100.0
+                        ),
+                    ));
                 }
             }
         }
@@ -437,18 +481,35 @@ fn run(command: EvalCommand) -> Result<StaticCliOutcome, CliError> {
                 )?;
             }
             println!("{}", serde_json::to_string_pretty(&report)?);
-            if let Some(threshold) = fail_under_pass_rate
-                && let Some(variant) = report
+            if let Some(threshold) = fail_under_pass_rate {
+                let missed = report
                     .variants
                     .iter()
-                    .find(|variant| variant.pass_rate < threshold)
-            {
-                return Err(CliError::EvalCheckFailed(format!(
-                    "variant {} pass rate {:.2}% is below threshold {:.2}%",
-                    variant.variant_id,
-                    variant.pass_rate * 100.0,
-                    threshold * 100.0
-                )));
+                    .map(|variant| {
+                        let outcome =
+                            threshold_outcome(variant.outcomes, variant.pass_rate, threshold);
+                        (outcome, variant)
+                    })
+                    .filter(|(outcome, _)| *outcome != EvalOutcome::Passed)
+                    .min_by_key(|(outcome, _)| *outcome);
+                if let Some((outcome, variant)) = missed {
+                    return Ok(result_outcome(
+                        outcome,
+                        &format!(
+                            "variant {} pass rate {:.2}% ({}) does not meet threshold {:.2}%",
+                            variant.variant_id,
+                            variant.pass_rate * 100.0,
+                            variant.outcomes,
+                            threshold * 100.0
+                        ),
+                    ));
+                }
+                if report.variants.is_empty() {
+                    return Ok(result_outcome(
+                        EvalOutcome::NotMeasured,
+                        "there is no variant to compare",
+                    ));
+                }
             }
         }
         EvalCommand::Baseline { output_root, run } => {
@@ -466,13 +527,19 @@ fn run(command: EvalCommand) -> Result<StaticCliOutcome, CliError> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!("regressed: {}", report.regressed);
+                println!("result: {}", report.effective_outcome());
                 for diagnostic in &report.diagnostics {
                     println!("{:?}: {}", diagnostic.severity, diagnostic.message);
                 }
             }
-            if fail_on_regression && report.regressed {
-                return Err(CliError::EvalCheckFailed(
-                    "candidate run regressed against baseline".to_string(),
+            if fail_on_regression {
+                return Ok(result_outcome(
+                    report.effective_outcome(),
+                    if report.regressed {
+                        "candidate run regressed against baseline"
+                    } else {
+                        "the candidate could not be fully compared with the baseline"
+                    },
                 ));
             }
         }
@@ -601,6 +668,14 @@ fn handle_eval_improve_command(command: EvalImproveCommand) -> Result<(), CliErr
                 },
             )?;
             println!("recorded generation {}", generation.id);
+            println!(
+                "verdict: {:?}{}",
+                generation.verdict.status,
+                generation
+                    .verdict
+                    .rationale
+                    .map_or_else(String::new, |rationale| format!(" — {rationale}"))
+            );
         }
         EvalImproveCommand::Status { campaign, json } => {
             let campaign = bcode_eval::load_improvement_campaign(campaign)?;

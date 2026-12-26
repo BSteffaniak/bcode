@@ -50,13 +50,13 @@ pub struct WorkflowEvalConfig {
     pub expected_json: Option<serde_json::Value>,
     /// A hidden check run in the workspace after the run; it passes with exit code 0 within one
     /// minute. If grading itself errors, for example on more than 1 MiB of command output, the
-    /// answer is left ungraded, which does not fail the case.
+    /// outcome is a grader error, which is not a pass.
     /// `{{suite_dir}}` and `{{workspace}}` are replaced by the paths, unquoted. (Command judges
     /// replace only `{{suite_dir}}`.)
     #[serde(default)]
     pub oracle_command: Option<String>,
-    /// A negative control: the run must not claim success. Grading then does not affect whether
-    /// the case passes.
+    /// A negative control: the run must complete and not claim success. One that ends otherwise,
+    /// such as by a crash, was not measured. Grading then does not affect whether the case passes.
     #[serde(default)]
     pub expect_rejection: bool,
     /// Workspace files that must stay byte-identical.

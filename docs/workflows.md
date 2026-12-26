@@ -902,8 +902,8 @@ expect_rejection = false                 # a negative control must not claim suc
 ```
 
 A repetition passes when the run claims success, the preserved files are unchanged and the
-grading (when any is configured) passes; a negative control passes when the run does not claim
-success. `workflow.false_completion` is a claimed success that grading, preservation or the
+grading (when any is configured) passes; a negative control passes when the run completes and does
+not claim success, and one that crashes was not measured. `workflow.false_completion` is a claimed success that grading, preservation or the
 control contradicts. `scripts/check-swarm-eval.sh` runs the offline suites in
 [`fixtures/evals/swarm`](../fixtures/evals/swarm) and
 [`fixtures/evals/workflow`](../fixtures/evals/workflow) against the fake provider; the coding

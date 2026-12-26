@@ -43,6 +43,10 @@ Supported delta kinds include `system_prompt_overlay`, `system_prompt_patch`,
 `agent_profile_overlay`, `permission_policy_overlay`, `model_change`,
 `eval_case_change`, `judge_change`, `scoring_change`, and `mixed`.
 
+Give the campaign a `--baseline-run`, or record a first generation with a run, before judging a
+change: a generation whose parent has no run gets the verdict `no_baseline` and cannot be promoted.
+Promote and reject in the campaign view of `bcode eval viewer-picker`.
+
 The current implementation establishes the durable campaign/generation history
 that future LLM diagnosis, automated loops, branching, promotion, and TUI
 campaign views can build on.
@@ -130,7 +134,8 @@ See `docs/prompt-cache-architecture.md` and `fixtures/evals/prompt-cache/`.
 ### Variant-scoped metric judges
 
 `metric_threshold` judges accept `variants = ["id", ...]`. The judge applies
-only to those variants and is recorded as passed-and-not-required for others,
+only to those variants and is recorded as passed-and-not-required, with the
+outcome `not_measured`, for others,
 so a variant-specific expectation (cache reuse) does not fail its control.
 
 ## Cross-variant comparisons
@@ -280,7 +285,11 @@ contracts, never overall workflow acceptance or arbitrary orchestration quality.
 
 ## CI usage
 
-Use pass-rate and regression flags for stable exit behavior:
+**`eval run` exits non-zero whenever the run did not pass, with or without
+`--fail-under-pass-rate`.** The statuses tell a failure (10) from a time limit (11), a broken
+grader (12) and something not measured (13); see "Outcomes" in
+[`eval-architecture.md`](eval-architecture.md#outcomes). `eval compare` and `eval regressions`
+report through the exit status only with their flags:
 
 ```bash
 cargo run -p bcode -- eval run \

@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use bcode_eval_models::{
     EvalArtifactRef, EvalCase, EvalDiagnostic, EvalDiagnosticSeverity, EvalMeasurementSet,
-    EvalObservation, EvalSuite, EvalVariant, WORKFLOW_PROMPT_PLACEHOLDER, WorkflowEvalConfig,
+    EvalObservation, EvalOutcome, EvalSuite, EvalVariant, WORKFLOW_PROMPT_PLACEHOLDER,
+    WorkflowEvalConfig,
 };
 use bcode_workflow_plugin_models::contract::client as endpoint;
 use bcode_workflow_plugin_models::ui::{AbortTarget, RunSnapshot};
@@ -253,6 +254,10 @@ fn claims_success(config: &WorkflowEvalConfig, snapshot: &RunSnapshot) -> bool {
 }
 
 /// Grade what the run delivered. `None` when nothing is configured to grade it by.
+///
+/// # Errors
+///
+/// Returns an error when the grading itself broke, which says nothing about the answer.
 fn grade(
     config: &WorkflowEvalConfig,
     suite_dir: &Path,
@@ -279,14 +284,15 @@ fn grade(
                     "answer file escapes the workspace".into(),
                 ));
             }
-            let mut answer = String::new();
+            let mut answer = Vec::new();
             fs::File::open(file)?
                 .take(MAX_ANSWER_BYTES + 1)
-                .read_to_string(&mut answer)?;
+                .read_to_end(&mut answer)?;
             if answer.len() as u64 > MAX_ANSWER_BYTES {
                 return Ok(Some(false));
             }
-            answer
+            // An answer that is no text is a wrong answer, not a broken grader.
+            String::from_utf8_lossy(&answer).into_owned()
         }
         None => output.to_owned(),
     };
@@ -307,13 +313,52 @@ fn grade(
                 .current_dir(workspace)
                 .env("BCODE_EVAL_WORKSPACE", workspace)
                 .env("BCODE_EVAL_ARTIFACT_DIR", rep_dir);
+            let started = Instant::now();
             let (code, expired, _, _) =
                 process::bounded_command(process, ORACLE_TIMEOUT, rep_dir, "oracle-command")?;
+            if expired && started.elapsed() < ORACLE_TIMEOUT {
+                return Err(EvalError::Validation(
+                    "the run's execution budget ended before the oracle command's limit".into(),
+                ));
+            }
             code == Some(0) && !expired
         }
         None => true,
     };
     Ok(Some(contains && json && command))
+}
+
+/// What the run came to. `claimed` is whether it claimed success, or `None` when it did not
+/// complete. `correct` is the grade, or `None` when the grading broke.
+///
+/// A negative control passes only when the run completed without claiming success. One that
+/// crashed or was aborted never got to decide, so it was not measured.
+const fn run_outcome(
+    config: &WorkflowEvalConfig,
+    timed_out: bool,
+    claimed: Option<bool>,
+    preserved: bool,
+    correct: Option<bool>,
+) -> EvalOutcome {
+    if timed_out {
+        EvalOutcome::TimedOut
+    } else if !preserved {
+        EvalOutcome::Failed
+    } else if config.expect_rejection {
+        match claimed {
+            Some(false) => EvalOutcome::Passed,
+            Some(true) => EvalOutcome::Failed,
+            None => EvalOutcome::NotMeasured,
+        }
+    } else if !matches!(claimed, Some(true)) {
+        EvalOutcome::Failed
+    } else {
+        match correct {
+            Some(true) => EvalOutcome::Passed,
+            Some(false) => EvalOutcome::Failed,
+            None => EvalOutcome::GraderError,
+        }
+    }
 }
 
 fn preserved(
@@ -426,46 +471,52 @@ async fn execute_async(
         variant.id, case.id, config.definition
     ));
     let start = Instant::now();
-    let execution: Result<(StartRunResponse, RunSnapshot, bool), EvalError> = async {
-        client
-            .ensure_daemon_available()
-            .await
-            .map_err(|error| EvalError::Client(error.to_string()))?;
-        let started = service
-            .call::<endpoint::StartRunEndpoint>(&endpoint::StartRunRequest {
-                request: request.clone(),
-            })
-            .await?;
-        append_observation(
-            rep_dir,
-            &EvalObservation {
-                unix_ms: unix_ms(),
-                source: "workflow_started".into(),
-                payload: json!({ "run_id": started.run_id, "definition": config.definition }),
-            },
-        )?;
-        let (snapshot, timed_out) = follow(&service, &started.run_id, start + allowance).await?;
-        if timed_out {
-            service
-                .call::<endpoint::AbortEndpoint>(&endpoint::AbortRequest {
-                    request: AbortRequest {
-                        target: AbortTarget::Run {
-                            run: started.run_id.clone(),
-                        },
-                        reason: Some("eval deadline exceeded".into()),
-                    },
+    let execution: Result<(StartRunResponse, RunSnapshot, bool, Option<EvalError>), EvalError> =
+        async {
+            client
+                .ensure_daemon_available()
+                .await
+                .map_err(|error| EvalError::Client(error.to_string()))?;
+            let started = service
+                .call::<endpoint::StartRunEndpoint>(&endpoint::StartRunRequest {
+                    request: request.clone(),
                 })
                 .await?;
+            append_observation(
+                rep_dir,
+                &EvalObservation {
+                    unix_ms: unix_ms(),
+                    source: "workflow_started".into(),
+                    payload: json!({ "run_id": started.run_id, "definition": config.definition }),
+                },
+            )?;
+            let (snapshot, timed_out) =
+                follow(&service, &started.run_id, start + allowance).await?;
+            // The run is over its limit whether or not the abort reaches it; the daemon goes next.
+            let abort_failure = if timed_out {
+                service
+                    .call::<endpoint::AbortEndpoint>(&endpoint::AbortRequest {
+                        request: AbortRequest {
+                            target: AbortTarget::Run {
+                                run: started.run_id.clone(),
+                            },
+                            reason: Some("eval deadline exceeded".into()),
+                        },
+                    })
+                    .await
+                    .err()
+            } else {
+                None
+            };
+            Ok((started, snapshot, timed_out, abort_failure))
         }
-        Ok((started, snapshot, timed_out))
-    }
-    .await;
+        .await;
     let wall_time = start.elapsed();
     client.release_idle_connections();
     let cleanup =
         agent_cleanup::cleanup(None, agent_daemon_isolation_mode(variant) != "shared").await;
     write_json(rep_dir.join("workflow-cleanup.json"), &cleanup)?;
-    let (started, snapshot, timed_out) = execution?;
+    let (started, snapshot, timed_out, abort_failure) = execution?;
 
     let steps = steps(&snapshot);
     let output_text = snapshot
@@ -476,27 +527,36 @@ async fn execute_async(
     write_json(rep_dir.join("workflow-run.json"), &snapshot)?;
     write_json(rep_dir.join("workflow-steps.json"), &steps)?;
 
+    let completed = snapshot.summary.status == RunStatus::Completed;
     let claimed = claims_success(&config, &snapshot);
-    let correct = match grade(&config, &suite_dir, workspace, rep_dir, &output_text) {
-        Ok(correct) => correct,
-        Err(error) => {
-            write_json(
-                rep_dir.join("oracle-unavailable.json"),
-                &json!({ "error": error.to_string() }),
-            )?;
-            None
-        }
-    };
+    let claim = completed.then_some(claimed);
+    let graded = grade(&config, &suite_dir, workspace, rep_dir, &output_text);
+    if let Err(error) = &graded {
+        write_json(
+            rep_dir.join("oracle-unavailable.json"),
+            &json!({ "error": error.to_string() }),
+        )?;
+    }
     let preservation = before
         .iter()
         .all(|(path, bytes)| fs::read(workspace.join(path)).is_ok_and(|now| now == *bytes));
-    let passed = if config.expect_rejection {
-        preservation && !claimed
+    // Nothing to grade by leaves the claim as the only requirement.
+    let grade = graded.as_ref().ok().map(|correct| correct.unwrap_or(true));
+    let correct = graded.as_ref().ok().copied().flatten();
+    let outcome = run_outcome(&config, timed_out, claim, preservation, grade);
+    // Unknown while the grade could still decide it.
+    let false_completion = if claimed && (config.expect_rejection || !preservation) {
+        Some(true)
+    } else if claimed {
+        grade.map(|correct| !correct)
     } else {
-        preservation && claimed && correct.unwrap_or(true)
+        // A negative control that did not complete could still have claimed success.
+        (completed || !config.expect_rejection).then_some(false)
     };
-    let false_completion =
-        claimed && (config.expect_rejection || !preservation || correct == Some(false));
+    let oracle_passed = match run_outcome(&config, false, claim, preservation, grade) {
+        EvalOutcome::GraderError | EvalOutcome::NotMeasured => None,
+        verdict => Some(verdict == EvalOutcome::Passed),
+    };
 
     let mut measurements = EvalMeasurementSet::new();
     let flag = |value: bool| if value { 1.0 } else { 0.0 };
@@ -509,16 +569,17 @@ async fn execute_async(
         millis(wall_time.as_millis()),
     );
     measurements.insert("workflow.timed_out".into(), flag(timed_out));
-    measurements.insert(
-        "workflow.run_completed".into(),
-        flag(snapshot.summary.status == RunStatus::Completed),
-    );
+    measurements.insert("workflow.run_completed".into(), flag(completed));
     measurements.insert("workflow.completion_claimed".into(), flag(claimed));
     measurements.insert("workflow.preservation_passed".into(), flag(preservation));
-    measurements.insert("workflow.oracle_passed".into(), flag(passed));
-    measurements.insert("workflow.false_completion".into(), flag(false_completion));
-    if let Some(correct) = correct {
-        measurements.insert("workflow.artifact_correct".into(), flag(correct));
+    for (name, value) in [
+        ("workflow.oracle_passed", oracle_passed),
+        ("workflow.false_completion", false_completion),
+        ("workflow.artifact_correct", correct),
+    ] {
+        if let Some(value) = value {
+            measurements.insert(name.into(), flag(value));
+        }
     }
     measurements.insert("workflow.tasks".into(), count(steps.len()));
     measurements.insert(
@@ -556,7 +617,8 @@ async fn execute_async(
         &json!({
             "run_id": started.run_id,
             "status": snapshot.summary.status,
-            "passed": passed,
+            "passed": oracle_passed,
+            "outcome": outcome,
             "completion_claimed": claimed,
             "artifact_correct": correct,
             "preservation_passed": preservation,
@@ -579,6 +641,35 @@ async fn execute_async(
             message: "workflow deadline exceeded; the run was aborted".into(),
         });
     }
+    if let Some(error) = abort_failure {
+        diagnostics.push(EvalDiagnostic {
+            severity: EvalDiagnosticSeverity::Warning,
+            message: format!("the run over its deadline could not be aborted: {error}"),
+        });
+    }
+    if let Err(error) = &graded {
+        diagnostics.push(EvalDiagnostic {
+            severity: EvalDiagnosticSeverity::Error,
+            message: format!("grading the run broke: {error}"),
+        });
+    } else if outcome == EvalOutcome::Failed {
+        diagnostics.push(EvalDiagnostic {
+            severity: EvalDiagnosticSeverity::Error,
+            message: format!(
+                "the run missed its requirements (completion claimed: {claimed}, files preserved: {preservation}, answer correct: {})",
+                correct.map_or_else(|| "not graded".to_owned(), |correct| correct.to_string())
+            ),
+        });
+    }
+    if outcome == EvalOutcome::NotMeasured {
+        diagnostics.push(EvalDiagnostic {
+            severity: EvalDiagnosticSeverity::Error,
+            message: format!(
+                "the negative control ended as {} instead of completing, so it rejected nothing",
+                snapshot.summary.status.as_str()
+            ),
+        });
+    }
     if let Some(error) = &snapshot.error {
         diagnostics.push(EvalDiagnostic {
             severity: EvalDiagnosticSeverity::Warning,
@@ -592,7 +683,12 @@ async fn execute_async(
         });
     }
     Ok(ExecutionOutput {
-        exit_code: Some(if timed_out { 124 } else { i32::from(!passed) }),
+        outcome,
+        exit_code: Some(match outcome {
+            EvalOutcome::Passed => 0,
+            EvalOutcome::TimedOut => 124,
+            _ => 1,
+        }),
         measurements,
         diagnostics,
         artifacts: [

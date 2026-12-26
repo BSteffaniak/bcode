@@ -4,7 +4,9 @@
 
 //! Serializable schema types for Bcode eval suites, runs, and reports.
 
+mod outcome;
 mod workflow;
+pub use outcome::{EvalOutcome, EvalOutcomeCounts, EvalPlannedRepetition};
 pub use workflow::{WORKFLOW_PROMPT_PLACEHOLDER, WorkflowEvalConfig};
 
 use serde::{Deserialize, Serialize};
@@ -125,8 +127,12 @@ pub struct EvalComparisonResult {
     /// Observed ratio, when both values were present and the baseline was non-zero.
     #[serde(default)]
     pub ratio: Option<f64>,
-    /// Whether the criterion held.
+    /// Whether the criterion held. False also when a value was missing; see `outcome`.
     pub passed: bool,
+    /// What it came to. Absent in results written before outcomes were recorded; use
+    /// `effective_outcome`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<EvalOutcome>,
     /// Whether this criterion was required.
     pub required: bool,
     /// Human-readable explanation.
@@ -546,7 +552,7 @@ pub enum EvalJudgeConfig {
     },
     /// Run a command in the workspace.
     ///
-    /// More than 1 MiB on stdout or stderr aborts the run instead of failing the judge.
+    /// More than 1 MiB on stdout or stderr is a grader error.
     Command {
         /// Command to execute with `sh -c`; `{{suite_dir}}` is replaced by the suite directory.
         command: String,
@@ -562,7 +568,7 @@ pub enum EvalJudgeConfig {
     },
     /// Compare a workspace file against an expected file.
     ///
-    /// A missing or non-UTF-8 file aborts the run instead of failing the judge.
+    /// A missing workspace file fails the judge. A missing expected file is a grader error.
     FileSnapshot {
         /// Workspace-relative file path.
         path: PathBuf,
@@ -589,7 +595,7 @@ pub enum EvalJudgeConfig {
     MetricThreshold {
         /// Metric key.
         ///
-        /// A missing metric fails the judge. `wall_time_ms` and measurements from judges are
+        /// A missing metric is not measured, which does not pass. Measurements from judges are
         /// recorded after judging, so they are always missing here.
         metric: String,
         /// Inclusive minimum value.
@@ -612,7 +618,7 @@ pub enum EvalJudgeConfig {
 
 /// Regex judge target.
 ///
-/// Judging a target that the repetition did not write aborts the run.
+/// Judging a target that the repetition did not write is a grader error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvalRegexTarget {
@@ -700,7 +706,14 @@ pub struct EvalJudgeResult {
     /// Judge kind label.
     pub kind: String,
     /// Whether the judge passed.
+    ///
+    /// A judge that does not apply to the variant is recorded as passed and not required, with
+    /// the outcome [`EvalOutcome::NotMeasured`].
     pub passed: bool,
+    /// What it came to. Absent in results written before outcomes were recorded; use
+    /// `effective_outcome`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<EvalOutcome>,
     /// Whether the judge is required for correctness.
     pub required: bool,
     /// Optional normalized score.
@@ -726,17 +739,21 @@ pub struct EvalRepetitionResult {
     pub variant_id: String,
     /// One-based repetition index.
     pub repetition: u32,
-    /// Whether execution and required judges passed.
-    ///
-    /// A timed-out command does not fail execution; check the `command.timed_out` measurement.
+    /// Whether the outcome is [`EvalOutcome::Passed`]: execution ended in time without an error
+    /// and every required judge passed.
     pub passed: bool,
+    /// What it came to. Absent in results written before outcomes were recorded; use
+    /// `effective_outcome`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<EvalOutcome>,
     /// Execution exit code.
     ///
     /// Command variants report the process status, absent if it timed out. Other executors, and
     /// executions that end in an error, report a synthesized code.
     #[serde(default)]
     pub exit_code: Option<i32>,
-    /// Wall time in milliseconds, including judging.
+    /// Wall time of the execution in milliseconds, without judging. Results without a recorded
+    /// `outcome` include judging.
     pub wall_time_ms: u128,
     /// Resolved timeout settings for newly labeled results; not every executor enforces them.
     ///
@@ -767,7 +784,9 @@ pub struct EvalCaseRunResult {
     pub variant_id: String,
     /// Repetition results.
     pub repetitions: Vec<EvalRepetitionResult>,
-    /// Pass rate from zero to one.
+    /// Passed repetitions among those that ran, from zero to one.
+    ///
+    /// Every other outcome counts as no pass; `outcome_counts` tells them apart.
     pub pass_rate: f64,
 }
 
@@ -778,7 +797,12 @@ pub struct EvalVariantRunResult {
     pub variant_id: String,
     /// Case results.
     pub cases: Vec<EvalCaseRunResult>,
-    /// Pass rate from zero to one.
+    /// Planned repetitions that never ran, because the run stopped early.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_run: Vec<EvalPlannedRepetition>,
+    /// Passed repetitions among those that ran, from zero to one.
+    ///
+    /// Every other outcome counts as no pass; `outcome_counts` tells them apart.
     pub pass_rate: f64,
     /// Mean of each measurement over the repetitions that report it.
     pub measurements: EvalMeasurementSet,
@@ -817,6 +841,10 @@ pub struct EvalRunResult {
     ///
     /// When suite metadata sets `require_paired_quality`, the paired quality report must pass too.
     pub passed: bool,
+    /// What it came to. Absent in results written before outcomes were recorded; use
+    /// `effective_outcome`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<EvalOutcome>,
 }
 
 /// Comparison between two or more runs.
@@ -824,12 +852,12 @@ pub struct EvalRunResult {
 pub struct EvalComparisonReport {
     /// Compared run ids.
     pub run_ids: Vec<String>,
-    /// Variant with the highest overall score; `None` without variants.
+    /// Variant with the highest overall score among those with a passed repetition.
     #[serde(default)]
     pub winner: Option<String>,
     /// One summary per variant id; when runs share an id, the last run's values are kept.
     pub variants: Vec<EvalComparisonVariant>,
-    /// Diagnostics/regression notes; `compare_runs` leaves this empty.
+    /// Notes on the comparison, such as a missing baseline.
     #[serde(default)]
     pub diagnostics: Vec<EvalDiagnostic>,
 }
@@ -841,6 +869,9 @@ pub struct EvalComparisonVariant {
     pub variant_id: String,
     /// Pass rate.
     pub pass_rate: f64,
+    /// Repetitions by outcome; empty in reports written before outcomes were recorded.
+    #[serde(default)]
+    pub outcomes: EvalOutcomeCounts,
     /// Overall score.
     pub overall_score: f64,
     /// Aggregate measurements.
@@ -865,8 +896,14 @@ pub struct EvalRegressionReport {
     pub baseline_run_id: String,
     /// Candidate run id.
     pub candidate_run_id: String,
-    /// Whether regressions were detected.
+    /// Whether regressions were detected. False does not mean the candidate held up; see
+    /// `outcome`.
     pub regressed: bool,
+    /// [`EvalOutcome::Failed`] for a regression, [`EvalOutcome::NotMeasured`] when nothing could
+    /// be compared or the candidate has repetitions without a verdict. Absent in older reports;
+    /// use `effective_outcome`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<EvalOutcome>,
     /// Diagnostics.
     pub diagnostics: Vec<EvalDiagnostic>,
 }
@@ -938,10 +975,10 @@ pub struct EvalImprovementGeneration {
     /// Eval run directory for this generation, when available.
     #[serde(default)]
     pub run_dir: Option<PathBuf>,
-    /// Comparison against parent; `None` when this generation has no run.
+    /// Comparison against parent; `None` when this generation or its parent has no run.
     #[serde(default)]
     pub vs_parent: Option<EvalImprovementMetricDeltaSet>,
-    /// Comparison against baseline; `None` when this generation has no run.
+    /// Comparison against baseline; `None` when this generation or the baseline has no run.
     #[serde(default)]
     pub vs_baseline: Option<EvalImprovementMetricDeltaSet>,
     /// Verdict for this generation.
@@ -1032,9 +1069,10 @@ pub struct EvalImprovementVerdict {
     /// Human-readable rationale.
     #[serde(default)]
     pub rationale: Option<String>,
-    /// Whether this generation is eligible for promotion.
+    /// Whether this generation improved on its parent, which recommends it for promotion.
     ///
-    /// Advisory: `decide_improvement_generation` does not check it.
+    /// A reviewer may promote a generation without it, but `decide_improvement_generation`
+    /// refuses one that was never compared with a parent.
     pub promotable: bool,
     /// Actor responsible for a terminal human decision.
     #[serde(default)]
@@ -1058,6 +1096,8 @@ pub enum EvalImprovementVerdictStatus {
     Mixed,
     /// Needs human review or additional evals.
     NeedsReview,
+    /// There is no parent run to compare with, so nothing is known about an improvement.
+    NoBaseline,
     /// Rejected.
     Rejected,
     /// Promoted.
@@ -1070,7 +1110,7 @@ pub type EvalImprovementMetricDeltaSet = BTreeMap<String, EvalImprovementMetricD
 /// One metric delta value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalImprovementMetricDelta {
-    /// Previous value; zero when there is no previous run or it lacks the metric.
+    /// Previous value; `None` when the previous run lacks the metric.
     #[serde(default)]
     pub before: Option<f64>,
     /// Current value.
@@ -1079,7 +1119,7 @@ pub struct EvalImprovementMetricDelta {
     /// Absolute delta, `after - before`.
     #[serde(default)]
     pub absolute: Option<f64>,
-    /// Percent delta; `None` when `before` is zero or `after` is absent.
+    /// Percent delta; `None` when `before` is zero or a value is absent.
     #[serde(default)]
     pub percent: Option<f64>,
 }

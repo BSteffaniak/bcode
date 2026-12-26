@@ -152,3 +152,56 @@ fn grading_reads_the_delivered_answer() {
         Some(false)
     );
 }
+
+#[test]
+fn a_broken_grader_is_neither_a_pass_nor_a_failure() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let config = WorkflowEvalConfig {
+        definition: "loop".into(),
+        expected_contains: vec!["complete".into()],
+        answer_file: Some("../answer".into()),
+        ..WorkflowEvalConfig::default()
+    };
+    let path = workspace.path();
+    assert!(grade(&config, path, path, path, "complete").is_err());
+
+    let outcome = |timed_out, claimed, preserved, grade| {
+        run_outcome(&config, timed_out, Some(claimed), preserved, grade)
+    };
+    assert_eq!(outcome(false, true, true, None), EvalOutcome::GraderError);
+    assert_eq!(outcome(false, true, true, Some(true)), EvalOutcome::Passed);
+    assert_eq!(outcome(false, true, true, Some(false)), EvalOutcome::Failed);
+    // Without the grade the run already missed a requirement.
+    assert_eq!(outcome(false, false, true, None), EvalOutcome::Failed);
+    assert_eq!(outcome(false, true, false, None), EvalOutcome::Failed);
+    assert_eq!(outcome(true, true, true, Some(true)), EvalOutcome::TimedOut);
+
+    let rejecting = WorkflowEvalConfig {
+        expect_rejection: true,
+        ..config
+    };
+    for (claimed, expected) in [(false, EvalOutcome::Passed), (true, EvalOutcome::Failed)] {
+        assert_eq!(
+            run_outcome(&rejecting, false, Some(claimed), true, None),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_negative_control_passes_only_when_the_run_completed() {
+    let mut config = WorkflowEvalConfig {
+        definition: "loop".into(),
+        expect_rejection: true,
+        ..WorkflowEvalConfig::default()
+    };
+    let outcome = |config: &WorkflowEvalConfig, claimed, preserved| {
+        run_outcome(config, false, claimed, preserved, Some(true))
+    };
+    assert_eq!(outcome(&config, Some(false), true), EvalOutcome::Passed);
+    assert_eq!(outcome(&config, None, true), EvalOutcome::NotMeasured);
+    // What a crashed run did to a preserved file is known all the same.
+    assert_eq!(outcome(&config, None, false), EvalOutcome::Failed);
+    config.expect_rejection = false;
+    assert_eq!(outcome(&config, None, true), EvalOutcome::Failed);
+}

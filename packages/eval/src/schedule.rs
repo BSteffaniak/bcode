@@ -1,7 +1,7 @@
 //! Reproducible interleaved experiment ordering.
 use super::{
-    EvalCaseRunResult, EvalError, EvalObservation, EvalSuite, EvalVariantRunResult, Path,
-    aggregate_variant, append_observation, fs, pass_rate, run_repetition, unix_ms, write_json,
+    EvalCaseRunResult, EvalError, EvalVariantRunResult, RunContext, aggregate_variant, pass_rate,
+    repetition, write_json,
 };
 
 fn shuffle(values: &mut [usize], state: &mut u64) {
@@ -41,12 +41,8 @@ fn order(
     tasks
 }
 
-pub fn run(
-    suite: &EvalSuite,
-    suite_dir: &Path,
-    output: &Path,
-    seed: u64,
-) -> Result<Vec<EvalVariantRunResult>, EvalError> {
+pub fn run(context: RunContext<'_>, seed: u64) -> Result<Vec<EvalVariantRunResult>, EvalError> {
+    let suite = context.suite;
     let tasks = order(
         suite.cases.len(),
         suite.variants.len(),
@@ -55,34 +51,17 @@ pub fn run(
         suite.run.randomize_case_order,
     );
     write_json(
-        output.join("schedule.json"),
+        context.output_dir.join("schedule.json"),
         &serde_json::json!({"schema_version":1,"seed":seed,"tasks":tasks}),
     )?;
     let mut results = std::collections::BTreeMap::<(usize, usize), Vec<_>>::new();
     for (case_index, variant_index, repetition) in tasks {
+        if !repetition::admits_repetition() {
+            break;
+        }
         let case = &suite.cases[case_index];
         let variant = &suite.variants[variant_index];
-        let directory = output
-            .join("cases")
-            .join(&case.id)
-            .join("variants")
-            .join(&variant.id)
-            .join("repetitions")
-            .join(format!("{repetition:04}"));
-        fs::create_dir_all(&directory)?;
-        let result = run_repetition(
-            suite, suite_dir, output, &directory, case, variant, repetition,
-        )?;
-        write_json(directory.join("result.json"), &result)?;
-        write_json(directory.join("metrics.json"), &result.measurements)?;
-        append_observation(
-            &directory,
-            &EvalObservation {
-                unix_ms: unix_ms(),
-                source: "repetition_finished".into(),
-                payload: serde_json::to_value(&result)?,
-            },
-        )?;
+        let result = repetition::run(context, case, variant, repetition)?;
         let failed = !result.passed;
         results
             .entry((variant_index, case_index))

@@ -1,8 +1,9 @@
 //! Plugin-local eval artifact loading and aggregation.
 
+pub use bcode_eval::best_variant;
 use bcode_eval_models::{
-    EvalImprovementCampaign, EvalImprovementGeneration, EvalRepetitionResult, EvalRunResult,
-    EvalSuite, EvalVariantRunResult,
+    EvalImprovementCampaign, EvalImprovementGeneration, EvalOutcome, EvalOutcomeCounts,
+    EvalRepetitionResult, EvalRunResult, EvalSuite, EvalVariantRunResult,
 };
 use bcode_plugin_sdk::path::display_from_current_dir;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -37,7 +38,7 @@ impl EvalRunData {
         let run_dir = summary_path
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let result = serde_json::from_str::<EvalRunResult>(&fs::read_to_string(&summary_path)?)?;
+        let result = bcode_eval::load_run_result(&summary_path)?;
         let suite = fs::read_to_string(run_dir.join("suite.snapshot.toml"))
             .ok()
             .and_then(|text| toml::from_str::<EvalSuite>(&text).ok());
@@ -243,10 +244,10 @@ pub struct EvalCaseHistoryCell {
     pub generation_id: String,
     /// Average pass rate across variants containing the case.
     pub pass_rate: f64,
+    /// Repetitions by outcome.
+    pub outcomes: EvalOutcomeCounts,
     /// Average judge score across repetitions when available.
     pub score: Option<f64>,
-    /// Repetition count.
-    pub repetitions: usize,
 }
 
 /// Campaign history for one case.
@@ -267,14 +268,14 @@ pub fn campaign_case_history(data: &EvalCampaignData) -> Vec<EvalCaseHistoryRow>
         let Some(run) = data.generation_run(generation) else {
             continue;
         };
-        let mut cases = BTreeMap::<String, (f64, usize, f64, usize, usize)>::new();
+        let mut cases = BTreeMap::<String, (f64, usize, f64, usize, EvalOutcomeCounts)>::new();
         for variant in &run.result.variants {
             for case in &variant.cases {
                 let entry = cases.entry(case.case_id.clone()).or_default();
                 entry.0 += case.pass_rate;
                 entry.1 = entry.1.saturating_add(1);
                 for repetition in &case.repetitions {
-                    entry.4 = entry.4.saturating_add(1);
+                    entry.4.add(repetition.effective_outcome());
                     for judge in &repetition.judges {
                         if let Some(score) = judge.score {
                             entry.2 += score;
@@ -284,12 +285,12 @@ pub fn campaign_case_history(data: &EvalCampaignData) -> Vec<EvalCaseHistoryRow>
                 }
             }
         }
-        for (case_id, (pass_total, variants, score_total, scores, repetitions)) in cases {
+        for (case_id, (pass_total, variants, score_total, scores, outcomes)) in cases {
             rows.entry(case_id).or_default().push(EvalCaseHistoryCell {
                 generation_id: generation.id.clone(),
                 pass_rate: pass_total / len_as_f64(variants),
+                outcomes,
                 score: (scores > 0).then(|| score_total / len_as_f64(scores)),
-                repetitions,
             });
         }
     }
@@ -368,30 +369,29 @@ pub fn discover_campaigns(root: impl AsRef<Path>) -> Vec<EvalCampaignSummary> {
     campaigns
 }
 
-/// Average pass rate across variants.
+/// Average pass rate across variants; `None` when no repetition has a verdict.
 #[must_use]
-pub fn run_pass_rate(result: &EvalRunResult) -> f64 {
-    if result.variants.is_empty() {
-        return 0.0;
-    }
-    let variant_count =
-        u32::try_from(result.variants.len()).map_or_else(|_| f64::from(u32::MAX), f64::from);
-    result
-        .variants
-        .iter()
-        .map(|variant| variant.pass_rate)
-        .sum::<f64>()
-        / variant_count
+pub fn run_pass_rate(result: &EvalRunResult) -> Option<f64> {
+    (result.outcome_counts().verdicts() > 0).then(|| {
+        result
+            .variants
+            .iter()
+            .map(|variant| variant.pass_rate)
+            .sum::<f64>()
+            / len_as_f64(result.variants.len())
+    })
 }
 
-/// Best overall score across variants.
+/// Best overall score across variants; `None` when no repetition has a verdict.
 #[must_use]
-pub fn run_best_score(result: &EvalRunResult) -> f64 {
-    result
-        .variants
-        .iter()
-        .map(|variant| variant.score.overall)
-        .fold(0.0_f64, f64::max)
+pub fn run_best_score(result: &EvalRunResult) -> Option<f64> {
+    (result.outcome_counts().verdicts() > 0).then(|| {
+        result
+            .variants
+            .iter()
+            .map(|variant| variant.score.overall)
+            .fold(0.0_f64, f64::max)
+    })
 }
 
 /// Average variant measurement value for a run.
@@ -420,8 +420,8 @@ pub struct EvalRunSummary {
     pub run_id: String,
     /// Suite id.
     pub suite_id: String,
-    /// Whether the run passed.
-    pub passed: bool,
+    /// What the run came to.
+    pub outcome: EvalOutcome,
     /// Variant count.
     pub variants: usize,
     /// Best variant id.
@@ -457,7 +457,7 @@ pub fn discover_runs(root: impl AsRef<Path>) -> Vec<EvalRunSummary> {
             run_dir: path,
             run_id: data.result.manifest.run_id.clone(),
             suite_id: data.result.manifest.suite_id.clone(),
-            passed: data.result.passed,
+            outcome: data.result.effective_outcome(),
             variants: data.result.variants.len(),
             winner: best_variant(&data.result).map(|variant| variant.variant_id.clone()),
             modified_ms,
@@ -472,69 +472,30 @@ pub fn discover_runs(root: impl AsRef<Path>) -> Vec<EvalRunSummary> {
     runs
 }
 
-/// Metrics for a variant.
-#[derive(Debug, Clone, Default)]
-pub struct VariantMetrics {
-    /// Repetition count.
-    pub repetitions: usize,
-    /// Average wall time in milliseconds.
-    pub avg_wall_ms: f64,
-    /// Total tokens.
-    pub total_tokens: f64,
-    /// Average tokens per repetition.
-    pub avg_tokens: f64,
-    /// Total tool calls.
-    pub tool_calls: f64,
-    /// Average tool calls per repetition.
-    pub avg_tool_calls: f64,
-    /// Total tool errors.
-    pub tool_errors: f64,
-    /// Permission prompts.
-    pub permission_prompts: f64,
-}
-
-/// Aggregate metrics for one variant.
+/// Return total metric for a variant; `None` when no repetition reports it.
 #[must_use]
-pub fn variant_metrics(variant: &EvalVariantRunResult) -> VariantMetrics {
-    let repetitions = variant_repetitions(variant);
-    let count = len_as_f64(repetitions.len().max(1));
-    let total_tokens = sum_refs_metric(&repetitions, "total_tokens");
-    let tool_calls = sum_refs_metric(&repetitions, "tool_call_count");
-    VariantMetrics {
-        repetitions: repetitions.len(),
-        avg_wall_ms: sum_refs_metric(&repetitions, "wall_time_ms") / count,
-        total_tokens,
-        avg_tokens: total_tokens / count,
-        tool_calls,
-        avg_tool_calls: tool_calls / count,
-        tool_errors: sum_refs_metric(&repetitions, "tool_error_count"),
-        permission_prompts: sum_refs_metric(&repetitions, "permission_prompt_count"),
-    }
-}
-
-/// Return total metric for a variant.
-#[must_use]
-pub fn sum_variant_metric(variant: &EvalVariantRunResult, metric: &str) -> f64 {
+pub fn sum_variant_metric(variant: &EvalVariantRunResult, metric: &str) -> Option<f64> {
     variant
         .cases
         .iter()
         .flat_map(|case| case.repetitions.iter())
         .filter_map(|repetition| repetition.measurements.get(metric).copied())
-        .sum()
+        .reduce(|sum, value| sum + value)
 }
 
-/// Return the average of a metric over a case's repetitions. A repetition without the metric counts
-/// as zero, and an empty slice gives zero.
+/// Return the average of a metric over the measured repetitions that report it; `None` when none
+/// does.
 #[must_use]
-pub fn case_avg_metric(repetitions: &[EvalRepetitionResult], metric: &str) -> f64 {
-    if repetitions.is_empty() {
-        return 0.0;
-    }
-    repetitions
-        .iter()
+pub fn avg_metric<'a>(
+    repetitions: impl IntoIterator<Item = &'a EvalRepetitionResult>,
+    metric: &str,
+) -> Option<f64> {
+    let values = repetitions
+        .into_iter()
+        .filter(|repetition| repetition.effective_outcome() != EvalOutcome::NotMeasured)
         .filter_map(|repetition| repetition.measurements.get(metric).copied())
-        .sum::<f64>()
-        / len_as_f64(repetitions.len())
+        .collect::<Vec<_>>();
+    (!values.is_empty()).then(|| values.iter().sum::<f64>() / len_as_f64(values.len()))
 }
 
 fn len_as_f64(len: usize) -> f64 {
@@ -563,32 +524,6 @@ pub fn format_duration_ms(value: f64) -> String {
     } else {
         format!("{value:.0}ms")
     }
-}
-
-/// Best variant by score.
-#[must_use]
-pub fn best_variant(result: &EvalRunResult) -> Option<&EvalVariantRunResult> {
-    result.variants.iter().max_by(|left, right| {
-        left.score
-            .overall
-            .partial_cmp(&right.score.overall)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    })
-}
-
-fn variant_repetitions(variant: &EvalVariantRunResult) -> Vec<&EvalRepetitionResult> {
-    variant
-        .cases
-        .iter()
-        .flat_map(|case| case.repetitions.iter())
-        .collect()
-}
-
-fn sum_refs_metric(repetitions: &[&EvalRepetitionResult], metric: &str) -> f64 {
-    repetitions
-        .iter()
-        .filter_map(|repetition| repetition.measurements.get(metric).copied())
-        .sum()
 }
 
 /// Count the distinct contents of the repetitions' `diff` artifacts. Relative artifact paths are
@@ -706,6 +641,7 @@ mod tests {
             variant_id: "variant".to_string(),
             repetition: 1,
             passed: true,
+            outcome: None,
             exit_code: Some(0),
             wall_time_ms: 1,
             measurements: BTreeMap::new(),

@@ -1,14 +1,14 @@
 //! Plugin-owned eval picker, run viewer, campaign viewer and generation detail surfaces.
 
 use crate::eval_data::{
-    EvalCampaignData, EvalCampaignSummary, EvalRunData, EvalRunSummary, best_variant,
-    campaign_case_history, campaign_metric_names, case_avg_metric, diff_variant_count,
-    discover_campaigns, discover_runs, discover_suites, format_duration_ms, format_number,
-    load_repetition_artifact, run_avg_measurement, run_best_score, run_pass_rate,
-    sum_variant_metric,
+    EvalCampaignData, EvalCampaignSummary, EvalRunData, EvalRunSummary, avg_metric, best_variant,
+    campaign_case_history, campaign_metric_names, diff_variant_count, discover_campaigns,
+    discover_runs, discover_suites, format_duration_ms, format_number, load_repetition_artifact,
+    run_avg_measurement, run_best_score, run_pass_rate, sum_variant_metric,
 };
 use bcode_eval_models::{
-    EvalImprovementGeneration, EvalImprovementObjective, EvalRepetitionResult,
+    EvalImprovementGeneration, EvalImprovementObjective, EvalOutcome, EvalOutcomeCounts,
+    EvalRepetitionResult,
 };
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_plugin_sdk::tui::{PluginTuiAction, PluginTuiHost, PluginTuiSurface, PluginTuiTheme};
@@ -235,7 +235,12 @@ impl EvalRunPickerSurface {
             Ok(Ok(run)) => {
                 self.run_task = None;
                 self.refresh();
-                self.status = format!("completed run {}", run.manifest.run_id);
+                self.status = format!(
+                    "run {}: {} ({})",
+                    run.manifest.run_id,
+                    run.effective_outcome(),
+                    run.outcome_counts()
+                );
                 PluginTuiAction::Redraw
             }
             Ok(Err(error)) => {
@@ -3307,7 +3312,7 @@ impl EvalRunViewerSurface {
             best_variant(&data.result).map_or("none", |variant| variant.variant_id.as_str());
         let status = format!(
             "{}  winner={}  {}",
-            pass_label(data.result.passed),
+            outcome_label(data.result.effective_outcome()),
             winner,
             display_from_current_dir(&data.run_dir)
         );
@@ -3614,16 +3619,9 @@ impl EvalRunViewerSurface {
                 frame,
                 card,
                 "Pass rate",
-                &format!("{:.0}%", metrics.pass_rate * 100.0),
-                &format!(
-                    "{} / {} repetitions",
-                    metrics.passed_repetitions, metrics.total_repetitions
-                ),
-                if self.data.result.passed {
-                    success()
-                } else {
-                    danger()
-                },
+                &or_na(metrics.pass_rate, |rate| format!("{:.0}%", rate * 100.0)),
+                &metrics.outcomes.to_string(),
+                outcome_color(metrics.outcome),
             );
         }
         if let Some(card) = cards.get(1).copied() {
@@ -3641,8 +3639,11 @@ impl EvalRunViewerSurface {
                 frame,
                 card,
                 "Tokens",
-                &format_number(metrics.total_tokens),
-                &format!("avg {} / repetition", format_number(metrics.avg_tokens)),
+                &or_na(metrics.total_tokens, format_number),
+                &format!(
+                    "avg {} / repetition",
+                    or_na(metrics.avg_tokens, format_number)
+                ),
                 purple(),
             );
         }
@@ -3652,7 +3653,7 @@ impl EvalRunViewerSurface {
                 card,
                 "Risk",
                 &metrics.risk_label,
-                &format!("{} tool errors", format_number(metrics.tool_errors)),
+                &format!("{} tool errors", or_na(metrics.tool_errors, format_number)),
                 metrics.risk_color,
             );
         }
@@ -4317,52 +4318,38 @@ fn split_rows(area: Rect, rows: u16, gap: u16) -> Vec<Rect> {
 
 #[derive(Debug, Clone)]
 struct DashboardMetrics {
-    pass_rate: f64,
-    passed_repetitions: usize,
-    total_repetitions: usize,
+    outcome: EvalOutcome,
+    outcomes: EvalOutcomeCounts,
+    pass_rate: Option<f64>,
     winner: Option<String>,
-    total_tokens: f64,
-    avg_tokens: f64,
-    tool_errors: f64,
-    avg_wall_time_ms: f64,
+    total_tokens: Option<f64>,
+    avg_tokens: Option<f64>,
+    tool_errors: Option<f64>,
+    avg_wall_time_ms: Option<f64>,
     risk_label: String,
     risk_color: Color,
 }
 
 fn run_dashboard_metrics(data: &EvalRunData) -> DashboardMetrics {
-    let repetitions = data.repetitions();
-    let total_repetitions = repetitions.len();
-    let passed_repetitions = repetitions
-        .iter()
-        .filter(|repetition| repetition.passed)
-        .count();
-    let pass_rate = if total_repetitions == 0 {
-        0.0
-    } else {
-        usize_as_f64(passed_repetitions) / usize_as_f64(total_repetitions)
+    let outcome = data.result.effective_outcome();
+    let outcomes = data.result.outcome_counts();
+    let sum = |name: &str| {
+        data.repetitions()
+            .into_iter()
+            .filter_map(|repetition| metric(repetition, name))
+            .reduce(|sum, value| sum + value)
     };
-    let total_tokens = repetitions
-        .iter()
-        .map(|repetition| metric(repetition, "total_tokens"))
-        .sum::<f64>();
-    let tool_errors = repetitions
-        .iter()
-        .map(|repetition| metric(repetition, "tool_error_count"))
-        .sum::<f64>();
-    let wall_time = repetitions
-        .iter()
-        .map(|repetition| metric(repetition, "wall_time_ms"))
-        .sum::<f64>();
-    let avg_tokens = average(total_tokens, total_repetitions);
-    let avg_wall_time_ms = average(wall_time, total_repetitions);
-    let (risk_label, risk_color) = risk_badge(pass_rate, tool_errors, avg_wall_time_ms);
+    let tool_errors = sum("tool_error_count");
+    let avg_wall_time_ms = avg_metric(data.repetitions(), "wall_time_ms");
+    let (risk_label, risk_color) = risk_badge(outcome, tool_errors, avg_wall_time_ms);
     DashboardMetrics {
-        pass_rate,
-        passed_repetitions,
-        total_repetitions,
+        outcome,
+        outcomes,
+        pass_rate: (outcomes.verdicts() > 0)
+            .then(|| f64::from(outcomes.passed) / f64::from(outcomes.total())),
         winner: best_variant(&data.result).map(|variant| variant.variant_id.clone()),
-        total_tokens,
-        avg_tokens,
+        total_tokens: sum("total_tokens"),
+        avg_tokens: avg_metric(data.repetitions(), "total_tokens"),
         tool_errors,
         avg_wall_time_ms,
         risk_label,
@@ -4370,34 +4357,8 @@ fn run_dashboard_metrics(data: &EvalRunData) -> DashboardMetrics {
     }
 }
 
-fn metric(repetition: &EvalRepetitionResult, key: &str) -> f64 {
-    repetition
-        .measurements
-        .get(key)
-        .copied()
-        .unwrap_or_else(|| {
-            if key == "wall_time_ms" {
-                repetition
-                    .wall_time_ms
-                    .to_string()
-                    .parse::<f64>()
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            }
-        })
-}
-
-fn average(total: f64, count: usize) -> f64 {
-    if count == 0 {
-        0.0
-    } else {
-        total / usize_as_f64(count)
-    }
-}
-
-fn usize_as_f64(value: usize) -> f64 {
-    f64::from(u32::try_from(value).unwrap_or(u32::MAX))
+fn metric(repetition: &EvalRepetitionResult, key: &str) -> Option<f64> {
+    repetition.measurements.get(key).copied()
 }
 
 fn metric_to_u64(value: f64) -> u64 {
@@ -4408,15 +4369,26 @@ fn metric_to_u64(value: f64) -> u64 {
     }
 }
 
-fn risk_badge(pass_rate: f64, tool_errors: f64, avg_wall_time_ms: f64) -> (String, Color) {
-    if pass_rate < 1.0 {
-        ("FAILING".to_string(), danger())
-    } else if tool_errors > 0.0 {
-        ("TOOL-RISK".to_string(), warning())
-    } else if avg_wall_time_ms > 30_000.0 {
-        ("SLOW".to_string(), warning())
-    } else {
-        ("HEALTHY".to_string(), success())
+fn outcome_color(outcome: EvalOutcome) -> Color {
+    match outcome {
+        EvalOutcome::Passed => success(),
+        EvalOutcome::Failed | EvalOutcome::TimedOut => danger(),
+        EvalOutcome::GraderError | EvalOutcome::NotMeasured => warning(),
+    }
+}
+
+fn risk_badge(
+    outcome: EvalOutcome,
+    tool_errors: Option<f64>,
+    avg_wall_time_ms: Option<f64>,
+) -> (String, Color) {
+    let over = |value: Option<f64>, limit: f64| value.is_some_and(|value| value > limit);
+    match outcome {
+        EvalOutcome::Passed if over(tool_errors, 0.0) => ("TOOL-RISK".to_string(), warning()),
+        EvalOutcome::Passed if over(avg_wall_time_ms, 30_000.0) => ("SLOW".to_string(), warning()),
+        EvalOutcome::Passed => ("HEALTHY".to_string(), success()),
+        EvalOutcome::Failed => ("FAILING".to_string(), danger()),
+        other => (outcome_label(other).to_string(), outcome_color(other)),
     }
 }
 
@@ -4424,6 +4396,7 @@ fn variant_pass_items(data: &EvalRunData) -> Vec<BarChartItem<'_>> {
     data.result
         .variants
         .iter()
+        .filter(|variant| variant.outcome_counts().verdicts() > 0)
         .map(|variant| {
             BarChartItem::new(
                 variant.variant_id.as_str(),
@@ -4437,11 +4410,12 @@ fn variant_token_items(data: &EvalRunData) -> Vec<BarChartItem<'_>> {
     data.result
         .variants
         .iter()
-        .map(|variant| {
-            BarChartItem::new(
+        .filter_map(|variant| {
+            let value = sum_variant_metric(variant, "total_tokens")?;
+            Some(BarChartItem::new(
                 variant.variant_id.as_str(),
-                metric_to_u64(sum_variant_metric(variant, "total_tokens")),
-            )
+                metric_to_u64(value),
+            ))
         })
         .collect()
 }
@@ -4450,11 +4424,12 @@ fn variant_latency_items(data: &EvalRunData) -> Vec<BarChartItem<'_>> {
     data.result
         .variants
         .iter()
-        .map(|variant| {
-            BarChartItem::new(
+        .filter_map(|variant| {
+            let value = avg_variant_metric(variant, "wall_time_ms")?;
+            Some(BarChartItem::new(
                 variant.variant_id.as_str(),
-                metric_to_u64(avg_variant_metric(variant, "wall_time_ms")),
-            )
+                metric_to_u64(value),
+            ))
         })
         .collect()
 }
@@ -4480,7 +4455,8 @@ fn score_percent(score: f64) -> u64 {
 fn repetition_samples(data: &EvalRunData, metric_name: &str) -> Vec<u64> {
     data.repetitions()
         .iter()
-        .map(|repetition| metric_to_u64(metric(repetition, metric_name)))
+        .filter_map(|repetition| metric(repetition, metric_name))
+        .map(metric_to_u64)
         .collect()
 }
 
@@ -4529,39 +4505,44 @@ fn derivation_lines(metrics: &DashboardMetrics) -> Vec<Line> {
         derivation_heading("Run health"),
         derivation_line(
             "Pass rate",
-            "passed repetitions / total repetitions",
+            "passed repetitions / planned repetitions",
             &format!(
-                "{} / {} = {:.1}%",
-                metrics.passed_repetitions,
-                metrics.total_repetitions,
-                metrics.pass_rate * 100.0
+                "{} / {} = {}",
+                metrics.outcomes.passed,
+                metrics.outcomes.total(),
+                or_na(metrics.pass_rate, |rate| format!("{:.1}%", rate * 100.0))
             ),
         ),
         derivation_line(
+            "Result",
+            "failed, timed out, grader error, not measured, in this order",
+            &format!("{} ({})", metrics.outcome, metrics.outcomes),
+        ),
+        derivation_line(
             "Winner",
-            "best variant by aggregate score and pass quality",
+            "best score among variants with a passed repetition",
             metrics.winner.as_deref().unwrap_or("none"),
         ),
         derivation_line(
             "Risk",
-            "failing runs, tool errors, or slow latency raise risk",
+            "the result, tool errors, or slow latency raise risk",
             &metrics.risk_label,
         ),
         derivation_heading("Cost and latency"),
         derivation_line(
             "Total tokens",
             "sum(total_tokens) across all repetitions",
-            &format_number(metrics.total_tokens),
+            &or_na(metrics.total_tokens, format_number),
         ),
         derivation_line(
             "Average tokens",
-            "total_tokens / total repetitions",
-            &format_number(metrics.avg_tokens),
+            "mean over the repetitions that report tokens",
+            &or_na(metrics.avg_tokens, format_number),
         ),
         derivation_line(
             "Average wall time",
-            "sum(wall_time_ms) / total repetitions",
-            &format_duration_ms(metrics.avg_wall_time_ms),
+            "mean over the measured repetitions, without judging",
+            &or_na(metrics.avg_wall_time_ms, format_duration_ms),
         ),
         derivation_heading("Charts"),
         derivation_line(
@@ -4624,7 +4605,9 @@ fn recommendation_lines(data: &EvalRunData) -> Vec<Line> {
     let winner = metrics.winner.as_deref().unwrap_or("none");
     let cheapest = cheapest_variant(data).unwrap_or_else(|| "none".to_string());
     let fastest = fastest_variant(data).unwrap_or_else(|| "none".to_string());
-    let flaky = flakiness_records(data).into_iter().next();
+    let flaky = flakiness_records(data)
+        .into_iter()
+        .find_map(|record| Some((record.flakiness.filter(|share| *share > 0.0)?, record)));
     vec![
         Line::from_spans(vec![
             Span::styled(
@@ -4653,10 +4636,10 @@ fn recommendation_lines(data: &EvalRunData) -> Vec<Line> {
             Span::styled("  Why: ", Style::new().fg(muted()).bg(panel_alt())),
             Span::styled(
                 format!(
-                    "pass rate {:.1}%, avg {}, {} total tokens",
-                    metrics.pass_rate * 100.0,
-                    format_duration_ms(metrics.avg_wall_time_ms),
-                    format_number(metrics.total_tokens)
+                    "{}, avg {}, {} total tokens",
+                    metrics.outcomes,
+                    or_na(metrics.avg_wall_time_ms, format_duration_ms),
+                    or_na(metrics.total_tokens, format_number)
                 ),
                 Style::new().fg(text_color()).bg(panel_alt()),
             ),
@@ -4679,12 +4662,12 @@ fn recommendation_lines(data: &EvalRunData) -> Vec<Line> {
             Span::styled(
                 flaky.map_or_else(
                     || "no flaky case detected from repetitions".to_string(),
-                    |record| {
+                    |(flakiness, record)| {
                         format!(
                             "{} / {} has {:.0}% disagreement",
                             record.case_id,
                             record.variant_id,
-                            record.flakiness * 100.0
+                            flakiness * 100.0
                         )
                     },
                 ),
@@ -4695,39 +4678,35 @@ fn recommendation_lines(data: &EvalRunData) -> Vec<Line> {
 }
 
 fn cheapest_variant(data: &EvalRunData) -> Option<String> {
-    data.result
-        .variants
-        .iter()
-        .min_by(|left, right| {
-            sum_variant_metric(left, "total_tokens")
-                .total_cmp(&sum_variant_metric(right, "total_tokens"))
-        })
-        .map(|variant| variant.variant_id.clone())
+    lowest_variant(data, |variant| sum_variant_metric(variant, "total_tokens"))
 }
 
 fn fastest_variant(data: &EvalRunData) -> Option<String> {
+    lowest_variant(data, |variant| avg_variant_metric(variant, "wall_time_ms"))
+}
+
+/// The variant with the lowest value among those that passed at least once and report one.
+fn lowest_variant(
+    data: &EvalRunData,
+    value: impl Fn(&bcode_eval_models::EvalVariantRunResult) -> Option<f64>,
+) -> Option<String> {
     data.result
         .variants
         .iter()
-        .min_by(|left, right| {
-            avg_variant_metric(left, "wall_time_ms")
-                .total_cmp(&avg_variant_metric(right, "wall_time_ms"))
-        })
-        .map(|variant| variant.variant_id.clone())
+        .filter(|variant| variant.outcome_counts().passed > 0)
+        .filter_map(|variant| Some((value(variant)?, variant)))
+        .min_by(|(left, _), (right, _)| left.total_cmp(right))
+        .map(|(_, variant)| variant.variant_id.clone())
 }
 
-fn avg_variant_metric(variant: &bcode_eval_models::EvalVariantRunResult, metric_name: &str) -> f64 {
-    let mut total = 0.0;
-    let mut count = 0_usize;
-    for repetition in variant
-        .cases
-        .iter()
-        .flat_map(|case| case.repetitions.iter())
-    {
-        total += metric(repetition, metric_name);
-        count = count.saturating_add(1);
-    }
-    average(total, count)
+fn avg_variant_metric(
+    variant: &bcode_eval_models::EvalVariantRunResult,
+    metric_name: &str,
+) -> Option<f64> {
+    avg_metric(
+        variant.cases.iter().flat_map(|case| &case.repetitions),
+        metric_name,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -4735,7 +4714,8 @@ struct FlakinessRecord {
     case_id: String,
     variant_id: String,
     pass_pattern: String,
-    flakiness: f64,
+    /// Disagreement among the repetitions with a verdict; `None` without any.
+    flakiness: Option<f64>,
 }
 
 fn flakiness_records(data: &EvalRunData) -> Vec<FlakinessRecord> {
@@ -4745,17 +4725,20 @@ fn flakiness_records(data: &EvalRunData) -> Vec<FlakinessRecord> {
             if case.repetitions.is_empty() {
                 continue;
             }
-            let passed = case
-                .repetitions
-                .iter()
-                .filter(|repetition| repetition.passed)
-                .count();
-            let pass_rate = usize_as_f64(passed) / usize_as_f64(case.repetitions.len());
-            let flakiness = pass_rate.min(1.0 - pass_rate) * 2.0;
+            let flakiness = case
+                .outcome_counts()
+                .verdict_pass_rate()
+                .map(|rate| rate.min(1.0 - rate) * 2.0);
             let pass_pattern = case
                 .repetitions
                 .iter()
-                .map(|repetition| if repetition.passed { '✓' } else { '✗' })
+                .map(|repetition| match repetition.effective_outcome() {
+                    EvalOutcome::Passed => '✓',
+                    EvalOutcome::Failed => '✗',
+                    EvalOutcome::TimedOut => 'T',
+                    EvalOutcome::GraderError => 'E',
+                    EvalOutcome::NotMeasured => '?',
+                })
                 .collect();
             records.push(FlakinessRecord {
                 case_id: case.case_id.clone(),
@@ -4765,7 +4748,10 @@ fn flakiness_records(data: &EvalRunData) -> Vec<FlakinessRecord> {
             });
         }
     }
-    records.sort_by(|left, right| right.flakiness.total_cmp(&left.flakiness));
+    records.sort_by(|left, right| {
+        let share = |record: &FlakinessRecord| record.flakiness.unwrap_or(-1.0);
+        share(right).total_cmp(&share(left))
+    });
     records
 }
 
@@ -4784,7 +4770,7 @@ fn flakiness_table(data: &EvalRunData) -> (Vec<TableColumn<'static>>, Vec<TableR
                 record.case_id,
                 record.variant_id,
                 record.pass_pattern,
-                format!("{:.0}%", record.flakiness * 100.0),
+                or_na(record.flakiness, |share| format!("{:.0}%", share * 100.0)),
             ])
         })
         .collect();
@@ -4825,29 +4811,37 @@ fn outlier_table(data: &EvalRunData) -> (Vec<TableColumn<'static>>, Vec<TableRow
     (columns, rows)
 }
 
-fn median_metric(repetitions: &[&EvalRepetitionResult], metric_name: &str) -> f64 {
+fn median_metric(repetitions: &[&EvalRepetitionResult], metric_name: &str) -> Option<f64> {
     let mut values = repetitions
         .iter()
-        .map(|repetition| metric(repetition, metric_name))
+        .filter_map(|repetition| metric(repetition, metric_name))
         .filter(|value| value.is_finite())
         .collect::<Vec<_>>();
-    if values.is_empty() {
-        return 0.0;
-    }
     values.sort_by(f64::total_cmp);
-    values[values.len() / 2]
+    values.get(values.len() / 2).copied()
 }
 
-fn ratio(value: f64, baseline: f64) -> f64 {
-    if baseline <= 0.0 {
-        0.0
-    } else {
-        value / baseline
+/// `value` over `baseline`; zero, which is no outlier, when either is missing.
+fn ratio(value: Option<f64>, baseline: Option<f64>) -> f64 {
+    value
+        .zip(baseline)
+        .filter(|(_, baseline)| *baseline > 0.0)
+        .map_or(0.0, |(value, baseline)| value / baseline)
+}
+
+const fn outcome_label(outcome: EvalOutcome) -> &'static str {
+    match outcome {
+        EvalOutcome::Passed => "PASS",
+        EvalOutcome::Failed => "FAIL",
+        EvalOutcome::TimedOut => "TIMEOUT",
+        EvalOutcome::GraderError => "GRADER ERR",
+        EvalOutcome::NotMeasured => "NOT MEASURED",
     }
 }
 
-fn pass_label(passed: bool) -> String {
-    if passed { "PASS" } else { "FAIL" }.to_string()
+/// Format a value, or say that there is none.
+fn or_na(value: Option<f64>, format: impl FnOnce(f64) -> String) -> String {
+    value.map_or_else(|| "n/a".to_string(), format)
 }
 
 fn artifact_line(text: &str) -> Line {
@@ -4954,7 +4948,7 @@ fn overview_table_rows(
             "run".to_string(),
             run.run_id.clone(),
             run.suite_id.clone(),
-            pass_label(run.passed),
+            outcome_label(run.outcome).to_string(),
             run.winner.clone().unwrap_or_else(|| "n/a".to_string()),
         ])
     }));
@@ -4970,7 +4964,7 @@ fn case_history_table(data: &EvalCampaignData) -> (Vec<TableColumn<'_>>, Vec<Tab
     let mut columns = vec![TableColumn::new("Case").flex(2)];
     columns.extend(generations.iter().map(|generation| {
         TableColumn::new(generation)
-            .fixed(14)
+            .fixed(20)
             .align(TableAlign::Right)
     }));
     let rows = campaign_case_history(data)
@@ -4986,11 +4980,13 @@ fn case_history_table(data: &EvalCampaignData) -> (Vec<TableColumn<'_>>, Vec<Tab
                             let score = cell
                                 .score
                                 .map_or_else(|| "—".to_string(), |score| format!("{score:.2}"));
-                            format!(
-                                "{:.0}%/{score}/{}",
-                                cell.pass_rate * 100.0,
-                                cell.repetitions
-                            )
+                            let result = match cell.outcomes.outcome() {
+                                outcome @ (EvalOutcome::GraderError | EvalOutcome::NotMeasured) => {
+                                    outcome_label(outcome).to_string()
+                                }
+                                _ => format!("{:.0}%", cell.pass_rate * 100.0),
+                            };
+                            format!("{result}/{score}/{}", cell.outcomes.total())
                         },
                     )
             });
@@ -5121,11 +5117,11 @@ fn campaign_progression_row(
         generation.delta.summary.clone(),
         current.as_ref().map_or_else(
             || "—".to_string(),
-            |run| format_percent(run_pass_rate(&run.result)),
+            |run| or_na(run_pass_rate(&run.result), format_percent),
         ),
         current.as_ref().map_or_else(
             || "—".to_string(),
-            |run| format_score(run_best_score(&run.result)),
+            |run| or_na(run_best_score(&run.result), format_score),
         ),
         current
             .as_ref()
@@ -5185,11 +5181,11 @@ fn campaign_comparison_row(
         generation.delta.summary.clone(),
         parent.as_ref().map_or_else(
             || "—".to_string(),
-            |run| format_percent(run_pass_rate(&run.result)),
+            |run| or_na(run_pass_rate(&run.result), format_percent),
         ),
         current.as_ref().map_or_else(
             || "—".to_string(),
-            |run| format_percent(run_pass_rate(&run.result)),
+            |run| or_na(run_pass_rate(&run.result), format_percent),
         ),
         score_delta(parent.as_ref(), current.as_ref())
             .map_or_else(|| "—".to_string(), format_signed),
@@ -5249,7 +5245,7 @@ fn metric_comparison_rows(
     current: Option<&EvalRunData>,
 ) -> Vec<TableRow> {
     vec![
-        metric_comparison_required_row(
+        metric_comparison_row(
             "Pass rate",
             parent,
             current,
@@ -5257,7 +5253,7 @@ fn metric_comparison_rows(
             format_percent,
             format_signed_percent,
         ),
-        metric_comparison_required_row(
+        metric_comparison_row(
             "Score",
             parent,
             current,
@@ -5313,36 +5309,21 @@ fn metric_comparison_row(
     ])
 }
 
-fn metric_comparison_required_row(
-    label: &str,
-    parent: Option<&EvalRunData>,
-    current: Option<&EvalRunData>,
-    value: fn(&EvalRunData) -> f64,
-    format: fn(f64) -> String,
-    format_delta: fn(f64) -> String,
-) -> TableRow {
-    let parent_value = parent.map(value);
-    let current_value = current.map(value);
-    string_row(vec![
-        label.to_string(),
-        parent_value.map_or_else(|| "—".to_string(), format),
-        current_value.map_or_else(|| "—".to_string(), format),
-        parent_value.zip(current_value).map_or_else(
-            || "—".to_string(),
-            |(parent, current)| format_delta(current - parent),
-        ),
-    ])
-}
-
 fn metric_summary_lines(current: Option<&EvalRunData>) -> Vec<Line> {
     vec![
         Line::from(format!(
             "  Pass: {}",
-            current.map_or_else(|| "—".to_string(), |run| format_percent(pass_value(run)))
+            current.map_or_else(
+                || "—".to_string(),
+                |run| or_na(pass_value(run), format_percent)
+            )
         )),
         Line::from(format!(
             "  Score: {}",
-            current.map_or_else(|| "—".to_string(), |run| format_score(score_value(run)))
+            current.map_or_else(
+                || "—".to_string(),
+                |run| or_na(score_value(run), format_score)
+            )
         )),
         Line::from(format!(
             "  Cost: {}",
@@ -5365,11 +5346,11 @@ fn metric_summary_lines(current: Option<&EvalRunData>) -> Vec<Line> {
     ]
 }
 
-fn pass_value(run: &EvalRunData) -> f64 {
+fn pass_value(run: &EvalRunData) -> Option<f64> {
     run_pass_rate(&run.result)
 }
 
-fn score_value(run: &EvalRunData) -> f64 {
+fn score_value(run: &EvalRunData) -> Option<f64> {
     run_best_score(&run.result)
 }
 
@@ -5386,11 +5367,11 @@ fn latency_value(run: &EvalRunData) -> Option<f64> {
 }
 
 fn pass_delta(parent: Option<&EvalRunData>, current: Option<&EvalRunData>) -> Option<f64> {
-    Some(pass_value(current?) - pass_value(parent?))
+    Some(pass_value(current?)? - pass_value(parent?)?)
 }
 
 fn score_delta(parent: Option<&EvalRunData>, current: Option<&EvalRunData>) -> Option<f64> {
-    Some(score_value(current?) - score_value(parent?))
+    Some(score_value(current?)? - score_value(parent?)?)
 }
 
 fn pass_delta_label(parent: Option<&EvalRunData>, current: Option<&EvalRunData>) -> String {
@@ -5538,6 +5519,7 @@ fn case_table(data: &EvalRunData) -> (Vec<TableColumn<'static>>, Vec<TableRow>) 
     let columns = vec![
         TableColumn::new("Case").flex(2),
         TableColumn::new("Variant").flex(2),
+        TableColumn::new("Result").fixed(12),
         TableColumn::new("Pass").fixed(8).align(TableAlign::Right),
         TableColumn::new("Reps").fixed(6).align(TableAlign::Right),
         TableColumn::new("Avg Wall")
@@ -5554,10 +5536,14 @@ fn case_table(data: &EvalRunData) -> (Vec<TableColumn<'static>>, Vec<TableRow>) 
             rows.push(string_row(vec![
                 case.case_id.clone(),
                 variant.variant_id.clone(),
+                outcome_label(case.outcome_counts().outcome()).to_string(),
                 format!("{:.1}%", case.pass_rate * 100.0),
                 case.repetitions.len().to_string(),
-                format_duration_ms(case_avg_metric(&case.repetitions, "wall_time_ms")),
-                format_number(case_avg_metric(&case.repetitions, "total_tokens")),
+                or_na(
+                    avg_metric(&case.repetitions, "wall_time_ms"),
+                    format_duration_ms,
+                ),
+                or_na(avg_metric(&case.repetitions, "total_tokens"), format_number),
                 diff_variant_count(&data.run_dir, &case.repetitions).to_string(),
             ]));
         }
@@ -5590,11 +5576,17 @@ fn tool_table(data: &EvalRunData) -> (Vec<TableColumn<'static>>, Vec<TableRow>) 
         .map(|variant| {
             let mut cells = vec![
                 variant.variant_id.clone(),
-                format_number(sum_variant_metric(variant, "tool_call_count")),
-                format_number(sum_variant_metric(variant, "tool_error_count")),
+                or_na(
+                    sum_variant_metric(variant, "tool_call_count"),
+                    format_number,
+                ),
+                or_na(
+                    sum_variant_metric(variant, "tool_error_count"),
+                    format_number,
+                ),
             ];
             for tool in &tool_metrics {
-                cells.push(format_number(sum_variant_metric(variant, tool)));
+                cells.push(or_na(sum_variant_metric(variant, tool), format_number));
             }
             string_row(cells)
         })
@@ -5607,7 +5599,7 @@ fn repetition_table(data: &EvalRunData) -> (Vec<TableColumn<'static>>, Vec<Table
         TableColumn::new("Variant").flex(2),
         TableColumn::new("Case").flex(2),
         TableColumn::new("Rep").fixed(5).align(TableAlign::Right),
-        TableColumn::new("Passed").fixed(8).align(TableAlign::Right),
+        TableColumn::new("Result").fixed(12),
         TableColumn::new("Wall").fixed(10).align(TableAlign::Right),
         TableColumn::new("Tokens")
             .fixed(10)
@@ -5623,35 +5615,11 @@ fn repetition_table(data: &EvalRunData) -> (Vec<TableColumn<'static>>, Vec<Table
                 repetition.variant_id.clone(),
                 repetition.case_id.clone(),
                 repetition.repetition.to_string(),
-                pass_label(repetition.passed),
-                format_duration_ms(
-                    repetition
-                        .measurements
-                        .get("wall_time_ms")
-                        .copied()
-                        .unwrap_or_default(),
-                ),
-                format_number(
-                    repetition
-                        .measurements
-                        .get("total_tokens")
-                        .copied()
-                        .unwrap_or_default(),
-                ),
-                format_number(
-                    repetition
-                        .measurements
-                        .get("tool_call_count")
-                        .copied()
-                        .unwrap_or_default(),
-                ),
-                format_number(
-                    repetition
-                        .measurements
-                        .get("tool_error_count")
-                        .copied()
-                        .unwrap_or_default(),
-                ),
+                outcome_label(repetition.effective_outcome()).to_string(),
+                or_na(metric(repetition, "wall_time_ms"), format_duration_ms),
+                or_na(metric(repetition, "total_tokens"), format_number),
+                or_na(metric(repetition, "tool_call_count"), format_number),
+                or_na(metric(repetition, "tool_error_count"), format_number),
             ])
         })
         .collect();
@@ -6062,5 +6030,41 @@ mod interaction_tests {
             wizard.handle_event(area, &enter),
             super::EvalWizardOutcome::Complete(_)
         ));
+    }
+
+    #[test]
+    fn a_run_shows_what_each_repetition_came_to() {
+        use super::{EvalOutcome, EvalOutcomeCounts, outcome_label, risk_badge};
+        let (_root, runs) = project();
+        let mut data = super::EvalRunData::load(runs.join("first")).expect("run");
+        let repetitions = &mut data.result.variants[0].cases[0].repetitions;
+        for (repetition, outcome) in repetitions.iter_mut().zip([
+            EvalOutcome::Passed,
+            EvalOutcome::TimedOut,
+            EvalOutcome::GraderError,
+        ]) {
+            repetition.outcome = Some(outcome);
+            repetition.passed = outcome == EvalOutcome::Passed;
+        }
+        data.result.outcome = None;
+        let metrics = super::run_dashboard_metrics(&data);
+        assert_eq!(metrics.outcome, EvalOutcome::TimedOut);
+        assert_eq!(metrics.risk_label, "TIMEOUT");
+        assert_eq!(
+            metrics.outcomes,
+            EvalOutcomeCounts {
+                passed: 1,
+                timed_out: 1,
+                grader_error: 1,
+                ..EvalOutcomeCounts::default()
+            }
+        );
+        // A command reports no tokens, which is not the same as zero.
+        assert_eq!(metrics.total_tokens, None);
+        let flaky = super::flakiness_records(&data);
+        assert_eq!(flaky[0].pass_pattern, "✓TE");
+        assert_eq!(flaky[0].flakiness, Some(1.0));
+        assert_eq!(risk_badge(EvalOutcome::Passed, None, None).0, "HEALTHY");
+        assert_eq!(outcome_label(EvalOutcome::NotMeasured), "NOT MEASURED");
     }
 }

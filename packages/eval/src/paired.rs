@@ -1,15 +1,14 @@
 //! Pair-level reports retain failed and missing attempts; gains never cancel regressions.
-use super::{EvalRepetitionResult, EvalVariantRunResult};
+use super::{EvalOutcome, EvalRepetitionResult, EvalVariantRunResult};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn execution_failed(rep: &EvalRepetitionResult) -> bool {
-    rep.measurements
-        .get("eval.execution_failed")
-        .is_some_and(|value| *value > 0.0)
+/// Whether the attempt says something about the subject. A broken execution or grader does not.
+fn has_verdict(rep: &EvalRepetitionResult) -> bool {
+    rep.effective_outcome().is_verdict()
 }
 
 fn complete(rep: &EvalRepetitionResult) -> bool {
-    !execution_failed(rep)
+    has_verdict(rep)
         && rep
             .measurements
             .get("eval.capture_complete")
@@ -51,9 +50,13 @@ fn unique<'a>(
 
 fn outcome(rep: Option<&EvalRepetitionResult>, observed: bool) -> &'static str {
     match rep {
-        Some(value) if execution_failed(value) => "infrastructure_failure",
-        Some(value) if value.passed => "passed",
-        Some(_) => "failed",
+        Some(value) => match value.effective_outcome() {
+            EvalOutcome::Passed => "passed",
+            EvalOutcome::Failed => "failed",
+            EvalOutcome::TimedOut => "timed_out",
+            EvalOutcome::GraderError => "grader_error",
+            EvalOutcome::NotMeasured => "infrastructure_failure",
+        },
         None if observed => "ambiguous_duplicate",
         None => "missing",
     }
@@ -114,9 +117,8 @@ fn report_inner(
             let observed = unique(&observations, id).filter(|_| candidate_consistent);
             let expected = scheduled.is_none() || planned.contains(id);
             coverage_complete &= expected && reference.is_some() && observed.is_some();
-            let quality_evaluable = expected
-                && reference.is_some_and(|value| !execution_failed(value))
-                && observed.is_some_and(|value| !execution_failed(value));
+            let quality_evaluable =
+                expected && reference.is_some_and(has_verdict) && observed.is_some_and(has_verdict);
             let evidence_complete =
                 reference.is_some_and(complete) && observed.is_some_and(complete);
             let regression = quality_evaluable
@@ -155,7 +157,7 @@ fn report_inner(
     let unevaluable_pairs = pairs.len() - count("quality_evaluable");
     let incomplete_pairs = pairs.len() - count("evidence_complete");
     serde_json::json!({
-        "schema_version": 3, "uncertainty": super::statistics::describe(&pairs),
+        "schema_version": 4, "uncertainty": super::statistics::describe(&pairs),
         "schedule_known": scheduled.is_some(), "scheduled_pairs": scheduled.map(|_| planned.len() * variants.iter().filter(|value| value.variant_id != "single").count()),
         "observed_pairs": pairs.iter().filter(|pair| pair["baseline_observed"] == true && pair["candidate_observed"] == true).count(),
         "evaluable_pairs": count("quality_evaluable"), "baseline_present": baseline.is_some(),
@@ -171,7 +173,7 @@ fn report_inner(
 mod tests {
     use super::{report, report_with_schedule};
     use bcode_eval_models::{
-        EvalCaseRunResult, EvalRepetitionResult, EvalScore, EvalVariantRunResult,
+        EvalCaseRunResult, EvalOutcome, EvalRepetitionResult, EvalScore, EvalVariantRunResult,
     };
 
     fn variant(id: &str, outcomes: &[bool]) -> EvalVariantRunResult {
@@ -190,6 +192,7 @@ mod tests {
                         variant_id: id.into(),
                         repetition: u32::try_from(index + 1).unwrap(),
                         passed: *passed,
+                        outcome: None,
                         exit_code: Some(0),
                         wall_time_ms: 1,
                         measurements: std::collections::BTreeMap::new(),
@@ -199,6 +202,7 @@ mod tests {
                     })
                     .collect(),
             }],
+            not_run: vec![],
             pass_rate: 0.0,
             measurements: std::collections::BTreeMap::new(),
             score: EvalScore::default(),
@@ -240,6 +244,23 @@ mod tests {
         );
         assert_eq!(result["coverage_complete"], false);
         assert_eq!(result["pairs"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_time_limit_is_a_quality_trial_and_a_broken_grader_is_not() {
+        for (outcome, name, evaluable, regressions) in [
+            (EvalOutcome::TimedOut, "timed_out", 1, 1),
+            (EvalOutcome::GraderError, "grader_error", 0, 0),
+        ] {
+            let mut candidate = variant("swarm", &[false]);
+            candidate.cases[0].repetitions[0].outcome = Some(outcome);
+            let planned = vec![("case".into(), 1)];
+            let result = report_with_schedule(&[variant("single", &[true]), candidate], &planned);
+            assert_eq!(result["pairs"][0]["candidate_outcome"], name);
+            assert_eq!(result["evaluable_pairs"], evaluable);
+            assert_eq!(result["quality_regressions"], regressions);
+            assert_eq!(result["passed"], false);
+        }
     }
 
     #[test]

@@ -29,6 +29,7 @@ mod paired;
 mod process;
 /// Offline six-feature acceptance fixtures and measured comparative quality reports.
 pub mod quality;
+mod repetition;
 mod schedule;
 mod sdk;
 mod statistics;
@@ -87,11 +88,12 @@ use bcode_eval_models::{
     EvalImprovementMetricDelta, EvalImprovementMetricDeltaSet, EvalImprovementObjective,
     EvalImprovementRisk, EvalImprovementVerdict, EvalImprovementVerdictStatus, EvalIsolation,
     EvalJudgeConfig, EvalJudgeResult, EvalMeasurementSet, EvalMetricDirection, EvalObservation,
-    EvalRegexTarget, EvalRegressionReport, EvalRepetitionResult, EvalRunManifest, EvalRunResult,
-    EvalSuite, EvalVariant, EvalVariantRunResult,
+    EvalOutcome, EvalRegexTarget, EvalRegressionReport, EvalRepetitionResult, EvalRunManifest,
+    EvalRunResult, EvalSuite, EvalVariant, EvalVariantRunResult,
 };
 use bcode_plugin_sdk::path::display_from_current_dir;
 use regex::Regex;
+use repetition::{ExecutionOutput, RunContext};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -527,8 +529,8 @@ fn parent_dir(path: &Path) -> &Path {
 /// Relative resources resolve against the explicit suite locator; configured suite limits remain.
 ///
 /// # Errors
-/// Returns validation, workspace preparation, judging, or report-writing errors. A variant's
-/// execution failure is recorded as a failed repetition, not returned.
+/// Returns validation and report-writing errors. A repetition that cannot be prepared, executed or
+/// judged is recorded with that outcome, and the others still run.
 ///
 /// # Panics
 /// Panics when called from within a Tokio runtime for a suite with agent, direct-tool or workflow
@@ -579,18 +581,24 @@ pub fn run_loaded_suite(
         total_repetitions
     ));
 
+    let context = RunContext {
+        suite: &suite,
+        suite_dir: &suite_dir,
+        output_dir: &output_dir,
+        run_id: &manifest.run_id,
+    };
     let variants = if let Some(seed) = suite
         .metadata
         .get("paired_schedule_seed")
         .and_then(serde_json::Value::as_u64)
     {
-        schedule::run(&suite, &suite_dir, &output_dir, seed)?
+        schedule::run(context, seed)?
     } else {
         let mut variants = Vec::new();
         for variant in &suite.variants {
             let mut case_results = Vec::new();
             for case in &suite.cases {
-                let result = run_case_variant(&suite, &suite_dir, &output_dir, case, variant)?;
+                let result = run_case_variant(context, case, variant)?;
                 let failed = result.repetitions.iter().any(|rep| !rep.passed);
                 case_results.push(result);
                 if failed && suite.run.fail_fast {
@@ -601,22 +609,13 @@ pub fn run_loaded_suite(
         }
         variants
     };
-    let variants_passed = variants.len() == suite.variants.len()
-        && variants.iter().all(|variant| {
-            variant.cases.len() == suite.cases.len()
-                && variant.cases.iter().all(|case| {
-                    case.repetitions.len() == suite.run.repetitions as usize
-                        && case.repetitions.iter().all(|rep| rep.passed)
-                })
-        });
     let comparisons = evaluate_comparisons(&suite, &variants);
-    let comparisons_passed = comparisons
-        .iter()
-        .all(|comparison| comparison.passed || !comparison.required);
     for comparison in &comparisons {
         progress(format!(
-            "comparison {}: passed={} {}",
-            comparison.id, comparison.passed, comparison.detail
+            "comparison {}: {} — {}",
+            comparison.id,
+            comparison.effective_outcome(),
+            comparison.detail
         ));
     }
     let planned_blocks: Vec<_> = suite
@@ -633,12 +632,20 @@ pub fn run_loaded_suite(
         .get("require_paired_quality")
         .is_some_and(|value| value == true)
         || paired["passed"] == true;
-    let result = EvalRunResult {
+    let mut result = EvalRunResult {
         manifest,
         variants,
         comparisons,
-        passed: variants_passed && comparisons_passed && paired_passed,
+        passed: true,
+        outcome: None,
     };
+    let mut outcome = result.effective_outcome();
+    if outcome == EvalOutcome::Passed && !paired_passed {
+        // Every repetition passed, so no pair regressed: the gate missed pairs or evidence.
+        outcome = EvalOutcome::NotMeasured;
+    }
+    result.passed = outcome == EvalOutcome::Passed;
+    result.outcome = Some(outcome);
     write_json(output_dir.join("summary.json"), &result)?;
     fs::write(
         output_dir.join("summary.md"),
@@ -646,9 +653,8 @@ pub fn run_loaded_suite(
     )?;
     append_event(&output_dir, "run_finished", &result)?;
     progress(format!(
-        "eval run finished: {} — passed={} summary={}",
+        "eval run finished: {} — {outcome} summary={}",
         result.manifest.run_id,
-        result.passed,
         display_from_current_dir(output_dir.join("summary.md"))
     ));
     Ok(result)
@@ -676,12 +682,17 @@ pub fn evaluate_comparisons(
                 (Some(value), Some(baseline)) if baseline != 0.0 => Some(value / baseline),
                 _ => None,
             };
-            let (passed, detail) = ratio.map_or_else(
+            let (outcome, detail) = ratio.map_or_else(
                 || {
+                    let reason = match (variant_value, baseline_value) {
+                        (_, None) => format!("no baseline value from {}", criterion.baseline_variant),
+                        (_, Some(0.0)) => "the baseline value is zero".to_owned(),
+                        _ => format!("no value from {}", criterion.variant),
+                    };
                     (
-                        false,
+                        EvalOutcome::NotMeasured,
                         format!(
-                            "metric {} unavailable for comparison (variant={variant_value:?}, baseline={baseline_value:?})",
+                            "metric {} unavailable for comparison: {reason} (variant={variant_value:?}, baseline={baseline_value:?})",
                             criterion.metric
                         ),
                     )
@@ -694,7 +705,11 @@ pub fn evaluate_comparisons(
                         |max| format!("<= {max:.3}"),
                     );
                     (
-                        within_max && within_min,
+                        if within_max && within_min {
+                            EvalOutcome::Passed
+                        } else {
+                            EvalOutcome::Failed
+                        },
                         format!(
                             "{} / {} {} = {ratio:.3} (expected {bound})",
                             criterion.variant, criterion.baseline_variant, criterion.metric
@@ -710,7 +725,8 @@ pub fn evaluate_comparisons(
                 variant_value,
                 baseline_value,
                 ratio,
-                passed,
+                passed: outcome == EvalOutcome::Passed,
+                outcome: Some(outcome),
                 required: criterion.required,
                 detail,
             }
@@ -719,227 +735,42 @@ pub fn evaluate_comparisons(
 }
 
 fn run_case_variant(
-    suite: &EvalSuite,
-    suite_dir: &Path,
-    output_dir: &Path,
+    context: RunContext<'_>,
     case: &EvalCase,
     variant: &EvalVariant,
 ) -> Result<EvalCaseRunResult, EvalError> {
     let mut repetitions = Vec::new();
-    for repetition in 1..=suite.run.repetitions {
-        if remaining_execution_budget(false).is_some_and(|remaining| remaining.is_zero()) {
-            return Err(EvalError::Validation(
-                "execution budget exhausted; no further repetition admitted".into(),
-            ));
+    for repetition in 1..=context.suite.run.repetitions {
+        if !repetition::admits_repetition() {
+            break;
         }
-        let rep_dir = output_dir
-            .join("cases")
-            .join(&case.id)
-            .join("variants")
-            .join(&variant.id)
-            .join("repetitions")
-            .join(format!("{repetition:04}"));
-        fs::create_dir_all(&rep_dir)?;
-        progress(format!(
-            "starting repetition: variant={} case={} rep={}/{} artifact_dir={}",
-            variant.id,
-            case.id,
-            repetition,
-            suite.run.repetitions,
-            display_from_current_dir(&rep_dir)
-        ));
-        let result = run_repetition(
-            suite, suite_dir, output_dir, &rep_dir, case, variant, repetition,
-        )?;
-        write_json(rep_dir.join("result.json"), &result)?;
-        write_json(rep_dir.join("metrics.json"), &result.measurements)?;
-        append_observation(
-            &rep_dir,
-            &EvalObservation {
-                unix_ms: unix_ms(),
-                source: "repetition_finished".into(),
-                payload: serde_json::to_value(&result)?,
-            },
-        )?;
+        let result = repetition::run(context, case, variant, repetition)?;
         let failed = !result.passed;
-        progress(format!(
-            "finished repetition: variant={} case={} rep={} passed={} wall={}ms",
-            variant.id, case.id, repetition, result.passed, result.wall_time_ms
-        ));
         repetitions.push(result);
-        if failed && suite.run.fail_fast {
+        if failed && context.suite.run.fail_fast {
             break;
         }
     }
-    let pass_rate = pass_rate(repetitions.iter().map(|rep| rep.passed));
     Ok(EvalCaseRunResult {
         case_id: case.id.clone(),
         variant_id: variant.id.clone(),
+        pass_rate: pass_rate(repetitions.iter().map(|rep| rep.passed)),
         repetitions,
-        pass_rate,
     })
-}
-
-fn run_repetition(
-    suite: &EvalSuite,
-    suite_dir: &Path,
-    run_dir: &Path,
-    rep_dir: &Path,
-    case: &EvalCase,
-    variant: &EvalVariant,
-    repetition: u32,
-) -> Result<EvalRepetitionResult, EvalError> {
-    let workspace = prepare_workspace(suite, suite_dir, rep_dir, case)?;
-    let start = Instant::now();
-    let mut measurements = EvalMeasurementSet::new();
-    let mut diagnostics = Vec::new();
-    let mut artifacts = Vec::new();
-    progress(format!(
-        "executing: variant={} case={} rep={} executor={:?}",
-        variant.id, case.id, repetition, variant.executor
-    ));
-    let execution = match execute_variant(suite, case, variant, repetition, rep_dir, &workspace) {
-        Ok(output) => output,
-        Err(error) => {
-            write_json(
-                rep_dir.join("execution-failure.json"),
-                &serde_json::json!({"schema_version":1,"error":error.to_string(),"outcome":"execution_failed","capture_complete":false}),
-            )?;
-            ExecutionOutput {
-                measurements: [("eval.execution_failed".into(), 1.0)].into(),
-                exit_code: Some(1),
-                diagnostics: vec![EvalDiagnostic {
-                    severity: EvalDiagnosticSeverity::Error,
-                    message: error.to_string(),
-                }],
-                artifacts: vec![EvalArtifactRef {
-                    kind: "execution_failure".into(),
-                    path: "execution-failure.json".into(),
-                }],
-            }
-        }
-    };
-    measurements.extend(execution.measurements);
-    diagnostics.extend(execution.diagnostics);
-    artifacts.extend(execution.artifacts);
-    let diff = match git_diff(&workspace, rep_dir) {
-        Ok(diff) => Some(diff),
-        Err(error) => {
-            diagnostics.push(EvalDiagnostic {
-                severity: EvalDiagnosticSeverity::Warning,
-                message: format!("post-execution diff unavailable: {error}"),
-            });
-            measurements.insert("eval.diff_unavailable".into(), 1.0);
-            None
-        }
-    };
-    if let Some(diff) = &diff {
-        let diff_path = rep_dir.join("diff.patch");
-        fs::write(&diff_path, diff)?;
-        measurements.insert("diff_bytes".into(), diff.len() as f64);
-        let stats = diff_stats(diff);
-        measurements.insert("diff_files_changed".into(), stats.files_changed as f64);
-        measurements.insert("diff_additions".into(), stats.additions as f64);
-        measurements.insert("diff_deletions".into(), stats.deletions as f64);
-        artifacts.push(relative_artifact(run_dir, "diff", &diff_path));
-    }
-
-    let mut judges = Vec::new();
-    let mut judge_unavailable = false;
-    progress(format!(
-        "judging: variant={} case={} rep={} judges={}",
-        variant.id,
-        case.id,
-        repetition,
-        case.judges.len()
-    ));
-    for judge in &case.judges {
-        let Some(diff) = diff.as_deref() else {
-            diagnostics.push(EvalDiagnostic {
-                severity: EvalDiagnosticSeverity::Warning,
-                message: "judge unavailable: post-execution diff was not observed".into(),
-            });
-            continue;
-        };
-        let judge_result = match run_judge(
-            judge,
-            suite_dir,
-            rep_dir,
-            &workspace,
-            diff,
-            &measurements,
-            &variant.id,
-        ) {
-            Ok(result) => result,
-            Err(error) if remaining_execution_budget(true).is_some() => {
-                judge_unavailable = true;
-                diagnostics.push(EvalDiagnostic {
-                    severity: EvalDiagnosticSeverity::Warning,
-                    message: format!("post-execution judge unavailable: {error}"),
-                });
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        progress(format!(
-            "judge finished: variant={} case={} rep={} kind={} passed={} required={}",
-            variant.id,
-            case.id,
-            repetition,
-            judge_result.kind,
-            judge_result.passed,
-            judge_result.required
-        ));
-        judges.push(judge_result);
-    }
-    for judge in &judges {
-        for (key, value) in &judge.measurements {
-            measurements.insert(key.clone(), *value);
-        }
-    }
-    let required_judges_pass = diff.is_some()
-        && !judge_unavailable
-        && judges
-            .iter()
-            .filter(|judge| judge.required)
-            .all(|judge| judge.passed);
-    let execution_passed = execution.exit_code.is_none_or(|code| code == 0);
-    let wall_time_ms = start.elapsed().as_millis();
-    measurements.insert("wall_time_ms".into(), wall_time_ms as f64);
-    Ok(EvalRepetitionResult {
-        timeout: Some(suite.run.resolved_timeout(case)),
-        case_id: case.id.clone(),
-        variant_id: variant.id.clone(),
-        repetition,
-        passed: execution_passed && required_judges_pass,
-        exit_code: execution.exit_code,
-        wall_time_ms,
-        measurements,
-        judges,
-        diagnostics,
-        artifacts,
-    })
-}
-
-#[derive(Debug, Default)]
-struct ExecutionOutput {
-    exit_code: Option<i32>,
-    measurements: EvalMeasurementSet,
-    diagnostics: Vec<EvalDiagnostic>,
-    artifacts: Vec<EvalArtifactRef>,
 }
 
 fn execute_variant(
-    suite: &EvalSuite,
+    context: RunContext<'_>,
     case: &EvalCase,
     variant: &EvalVariant,
     repetition: u32,
     rep_dir: &Path,
     workspace: &Path,
 ) -> Result<ExecutionOutput, EvalError> {
+    let suite = context.suite;
     match variant.executor {
         EvalExecutorKind::Command => {
-            execute_command_variant(suite, case, variant, repetition, rep_dir, workspace)
+            execute_command_variant(context, case, variant, repetition, rep_dir, workspace)
         }
         EvalExecutorKind::Agent => {
             execute_agent_variant(suite, case, variant, repetition, rep_dir, workspace)
@@ -955,13 +786,14 @@ fn execute_variant(
 }
 
 fn execute_command_variant(
-    suite: &EvalSuite,
+    context: RunContext<'_>,
     case: &EvalCase,
     variant: &EvalVariant,
     repetition: u32,
     rep_dir: &Path,
     workspace: &Path,
 ) -> Result<ExecutionOutput, EvalError> {
+    let suite = context.suite;
     let template = case
         .command
         .as_ref()
@@ -992,7 +824,7 @@ fn execute_command_variant(
         .current_dir(workspace)
         .envs(&variant.env)
         .envs(&case.env)
-        .env("BCODE_EVAL_RUN_ID", &suite.id)
+        .env("BCODE_EVAL_RUN_ID", context.run_id)
         .env("BCODE_EVAL_SUITE_ID", &suite.id)
         .env("BCODE_EVAL_CASE_ID", &case.id)
         .env("BCODE_EVAL_VARIANT_ID", &variant.id)
@@ -1049,6 +881,11 @@ fn execute_command_variant(
         },
     )?;
     Ok(ExecutionOutput {
+        outcome: match exit_code {
+            _ if timed_out => EvalOutcome::TimedOut,
+            Some(0) => EvalOutcome::Passed,
+            _ => EvalOutcome::Failed,
+        },
         exit_code,
         measurements,
         diagnostics: if timed_out {
@@ -1057,7 +894,10 @@ fn execute_command_variant(
                 message: "command deadline exceeded".into(),
             }]
         } else {
-            Vec::new()
+            diagnostic_if_failed(
+                exit_code == Some(0),
+                &format!("command exited with status {}", exit_code.unwrap_or(-1)),
+            )
         },
         artifacts,
     })
@@ -1516,6 +1356,11 @@ fn execute_direct_tool_variant(
             Vec::new()
         };
         Ok(ExecutionOutput {
+            outcome: if is_error {
+                EvalOutcome::Failed
+            } else {
+                EvalOutcome::Passed
+            },
             exit_code: Some(i32::from(is_error)),
             measurements,
             diagnostics,
@@ -1609,9 +1454,20 @@ fn execute_replay_variant(
     }
     let copied = rep_dir.join("transcript.jsonl");
     fs::write(&copied, text)?;
-    let telemetry = session_telemetry(&events);
+    let mut telemetry = session_telemetry(&events);
+    let outcome = if telemetry.timed_out {
+        // Nothing runs into a limit here: the recording itself lacks the end of its turn.
+        telemetry.diagnostics.push(EvalDiagnostic {
+            severity: EvalDiagnosticSeverity::Error,
+            message: "the transcript has no finished model turn".into(),
+        });
+        EvalOutcome::Failed
+    } else {
+        telemetry.turn_outcome
+    };
     Ok(ExecutionOutput {
-        exit_code: Some(i32::from(telemetry.timed_out)),
+        outcome,
+        exit_code: Some(i32::from(outcome != EvalOutcome::Passed)),
         measurements: telemetry.measurements,
         diagnostics: telemetry.diagnostics,
         artifacts: vec![EvalArtifactRef {
@@ -1785,6 +1641,7 @@ async fn execute_agent_variant_async(
             },
         ];
         let mut follow_up_timed_out = false;
+        let mut follow_up_outcome = EvalOutcome::Passed;
         if let Some(follow_up) = &variant.follow_up
             && !telemetry.timed_out
         {
@@ -1807,6 +1664,7 @@ async fn execute_agent_variant_async(
             })
             .await?;
             follow_up_timed_out = outcome.timed_out;
+            follow_up_outcome = outcome.turn_outcome;
             measurements.extend(outcome.measurements);
             diagnostics.extend(outcome.diagnostics);
             artifacts.push(EvalArtifactRef {
@@ -1861,8 +1719,20 @@ async fn execute_agent_variant_async(
             }
         }
         let timed_out = telemetry.timed_out || follow_up_timed_out;
+        let outcome = if timed_out {
+            EvalOutcome::TimedOut
+        } else if telemetry.turn_outcome == EvalOutcome::Passed {
+            follow_up_outcome
+        } else {
+            telemetry.turn_outcome
+        };
         Ok(ExecutionOutput {
-            exit_code: Some(if timed_out { 124 } else { 0 }),
+            outcome,
+            exit_code: Some(match outcome {
+                EvalOutcome::Passed => 0,
+                EvalOutcome::TimedOut => 124,
+                _ => 1,
+            }),
             measurements,
             diagnostics,
             artifacts,
@@ -1912,6 +1782,7 @@ struct AgentFollowUpOutcome {
     measurements: EvalMeasurementSet,
     diagnostics: Vec<EvalDiagnostic>,
     timed_out: bool,
+    turn_outcome: EvalOutcome,
 }
 
 /// Send the variant's follow-up prompt on the same session, optionally restarting the isolated
@@ -2019,6 +1890,7 @@ async fn run_agent_follow_up(
         measurements,
         diagnostics,
         timed_out: telemetry.timed_out,
+        turn_outcome: telemetry.turn_outcome,
     })
 }
 
@@ -2244,67 +2116,65 @@ fn write_tool_calls_jsonl(
     Ok(())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SessionTelemetry {
     measurements: EvalMeasurementSet,
     diagnostics: Vec<EvalDiagnostic>,
+    /// No model turn finished while the events were collected.
     timed_out: bool,
+    /// What the last finished model turn came to; timed out without one.
+    turn_outcome: EvalOutcome,
 }
 
 fn add_cost_estimates(variant: &EvalVariant, measurements: &mut EvalMeasurementSet) {
-    let input = variant
-        .metadata
-        .get("input_cost_per_million_tokens")
-        .and_then(serde_json::Value::as_f64);
-    let output = variant
-        .metadata
-        .get("output_cost_per_million_tokens")
-        .and_then(serde_json::Value::as_f64);
-    let input_tokens = measurements
-        .get("input_tokens")
-        .copied()
-        .unwrap_or_default();
-    let output_tokens = measurements
-        .get("output_tokens")
-        .copied()
-        .unwrap_or_default();
-    if let Some(rate) = input {
-        measurements.insert(
-            "estimated_input_cost".into(),
-            (input_tokens / 1_000_000.0) * rate,
-        );
+    // Without reported tokens there is no estimate, rather than one of zero.
+    let mut total = Some(0.0);
+    for (rate, tokens, cost) in [
+        (
+            "input_cost_per_million_tokens",
+            "input_tokens",
+            "estimated_input_cost",
+        ),
+        (
+            "output_cost_per_million_tokens",
+            "output_tokens",
+            "estimated_output_cost",
+        ),
+    ] {
+        let Some(rate) = variant
+            .metadata
+            .get(rate)
+            .and_then(serde_json::Value::as_f64)
+        else {
+            continue;
+        };
+        let estimate = measurements
+            .get(tokens)
+            .map(|tokens| tokens / 1_000_000.0 * rate);
+        if let Some(estimate) = estimate {
+            measurements.insert(cost.into(), estimate);
+        }
+        total = total.zip(estimate).map(|(total, cost)| total + cost);
     }
-    if let Some(rate) = output {
-        measurements.insert(
-            "estimated_output_cost".into(),
-            (output_tokens / 1_000_000.0) * rate,
-        );
-    }
-    let total = measurements
-        .get("estimated_input_cost")
-        .copied()
-        .unwrap_or_default()
-        + measurements
-            .get("estimated_output_cost")
-            .copied()
-            .unwrap_or_default();
-    if total > 0.0 {
+    if let Some(total) = total.filter(|total| *total > 0.0) {
         measurements.insert("estimated_total_cost".into(), total);
     }
 }
 
+/// Reads one token figure of a usage observation, if the provider reported it.
+type TokenCount = fn(&bcode_session_models::SessionTokenUsage) -> Option<u32>;
+
 fn session_telemetry(events: &[bcode_session_models::SessionEvent]) -> SessionTelemetry {
-    let mut telemetry = SessionTelemetry::default();
+    let mut telemetry = SessionTelemetry {
+        measurements: EvalMeasurementSet::new(),
+        diagnostics: Vec::new(),
+        timed_out: false,
+        turn_outcome: EvalOutcome::TimedOut,
+    };
     let mut tool_counts: BTreeMap<String, u32> = BTreeMap::new();
     let mut tool_errors = 0_u32;
     let mut permissions = 0_u32;
     let mut compactions = 0_u32;
-    let mut input_tokens = 0_u32;
-    let mut output_tokens = 0_u32;
-    let mut total_tokens = 0_u32;
-    let mut cached_input_tokens = 0_u32;
-    let mut cache_write_input_tokens = 0_u32;
-    let mut reasoning_tokens = 0_u32;
     let mut turn_finished = false;
     let mut cache_rounds: Vec<(Option<String>, bcode_session_models::SessionTokenUsage)> =
         Vec::new();
@@ -2345,6 +2215,7 @@ fn session_telemetry(events: &[bcode_session_models::SessionEvent]) -> SessionTe
                 outcome, message, ..
             } => {
                 turn_finished = true;
+                telemetry.turn_outcome = turn_outcome(outcome);
                 if !matches!(outcome, bcode_session_models::ModelTurnOutcome::Completed) {
                     telemetry.diagnostics.push(EvalDiagnostic {
                         severity: EvalDiagnosticSeverity::Error,
@@ -2363,17 +2234,30 @@ fn session_telemetry(events: &[bcode_session_models::SessionEvent]) -> SessionTe
     }
     // Usage observations are cumulative per request, not incremental charges.
     // Use the same selected observations as cache ratios for headline totals.
-    for (_, usage) in &cache_rounds {
-        input_tokens = input_tokens.saturating_add(usage.input_tokens.unwrap_or_default());
-        output_tokens = output_tokens.saturating_add(usage.output_tokens.unwrap_or_default());
-        total_tokens =
-            total_tokens.saturating_add(usage.metered_total_tokens().unwrap_or_default());
-        cached_input_tokens =
-            cached_input_tokens.saturating_add(usage.cached_input_tokens.unwrap_or_default());
-        cache_write_input_tokens = cache_write_input_tokens
-            .saturating_add(usage.cache_write_input_tokens.unwrap_or_default());
-        reasoning_tokens =
-            reasoning_tokens.saturating_add(usage.reasoning_tokens.unwrap_or_default());
+    // A figure no observation reported stays absent: unreported usage is not zero.
+    let reported: [(&str, TokenCount); 6] = [
+        ("input_tokens", |usage| usage.input_tokens),
+        ("output_tokens", |usage| usage.output_tokens),
+        (
+            "total_tokens",
+            bcode_session_models::SessionTokenUsage::metered_total_tokens,
+        ),
+        ("cached_input_tokens", |usage| usage.cached_input_tokens),
+        ("cache_write_input_tokens", |usage| {
+            usage.cache_write_input_tokens
+        }),
+        ("reasoning_tokens", |usage| usage.reasoning_tokens),
+    ];
+    for (name, count) in reported {
+        if let Some(tokens) = cache_rounds
+            .iter()
+            .filter_map(|(_, usage)| count(usage))
+            .reduce(u32::saturating_add)
+        {
+            telemetry
+                .measurements
+                .insert(name.into(), f64::from(tokens));
+        }
     }
     telemetry.timed_out = !turn_finished;
     telemetry
@@ -2397,25 +2281,6 @@ fn session_telemetry(events: &[bcode_session_models::SessionEvent]) -> SessionTe
     telemetry
         .measurements
         .insert("permission_prompt_count".into(), f64::from(permissions));
-    telemetry
-        .measurements
-        .insert("input_tokens".into(), f64::from(input_tokens));
-    telemetry
-        .measurements
-        .insert("output_tokens".into(), f64::from(output_tokens));
-    telemetry
-        .measurements
-        .insert("total_tokens".into(), f64::from(total_tokens));
-    telemetry
-        .measurements
-        .insert("cached_input_tokens".into(), f64::from(cached_input_tokens));
-    telemetry.measurements.insert(
-        "cache_write_input_tokens".into(),
-        f64::from(cache_write_input_tokens),
-    );
-    telemetry
-        .measurements
-        .insert("reasoning_tokens".into(), f64::from(reasoning_tokens));
     // Per-round cache behavior is judged by the prompt-cache domain so evals, live verification,
     // and CI share one definition of every ratio.
     let observations = cache_rounds
@@ -2450,6 +2315,62 @@ fn record_cache_round(
     rounds.push((usage.request_id.clone(), usage.clone()));
 }
 
+/// What the end of a model turn says about the evaluated subject.
+const fn turn_outcome(outcome: &bcode_session_models::ModelTurnOutcome) -> EvalOutcome {
+    use bcode_session_models::ModelTurnOutcome;
+    match outcome {
+        ModelTurnOutcome::Completed => EvalOutcome::Passed,
+        ModelTurnOutcome::IdleTimeout => EvalOutcome::TimedOut,
+        ModelTurnOutcome::ProviderUnavailable => EvalOutcome::NotMeasured,
+        ModelTurnOutcome::Cancelled
+        | ModelTurnOutcome::Error
+        | ModelTurnOutcome::ToolRoundLimitReached => EvalOutcome::Failed,
+    }
+}
+
+const fn verdict(passed: bool) -> EvalOutcome {
+    if passed {
+        EvalOutcome::Passed
+    } else {
+        EvalOutcome::Failed
+    }
+}
+
+/// Read a file the suite provides, naming it when it cannot be read.
+fn read_suite_file(suite_dir: &Path, path: &Path) -> Result<Vec<u8>, EvalError> {
+    fs::read(suite_dir.join(path)).map_err(|error| {
+        EvalError::Validation(format!(
+            "suite file {} could not be read: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// Whether a delivered file equals the expected one, and what to say when it does not.
+///
+/// The subject has to deliver the file, so a missing one fails instead of breaking the judge.
+fn snapshot_matches(
+    file: &Path,
+    path: &Path,
+    expected: &[u8],
+) -> Result<(bool, String), EvalError> {
+    let shown = display_from_current_dir(path);
+    if !file.is_file() {
+        return Ok((false, format!("snapshot file {shown} is missing")));
+    }
+    let actual = fs::read(file)?;
+    let passed = match (std::str::from_utf8(&actual), std::str::from_utf8(expected)) {
+        (Ok(actual), Ok(expected)) => normalize_newlines(actual) == normalize_newlines(expected),
+        _ => actual == expected,
+    };
+    Ok((passed, format!("snapshot mismatch for {shown}")))
+}
+
+/// Judge one repetition.
+///
+/// # Errors
+///
+/// Returns an error when the judge itself breaks, which says nothing about the subject.
 fn run_judge(
     judge: &EvalJudgeConfig,
     suite_dir: &Path,
@@ -2466,12 +2387,13 @@ fn run_judge(
             expected_patch,
             required,
         } => {
-            let expected = fs::read_to_string(suite_dir.join(expected_patch))?;
-            let passed =
-                normalize_patch_for_compare(&expected) == normalize_patch_for_compare(diff);
+            let expected = read_suite_file(suite_dir, expected_patch)?;
+            let passed = normalize_patch_for_compare(&String::from_utf8_lossy(&expected))
+                == normalize_patch_for_compare(diff);
             EvalJudgeResult {
                 kind: "exact_diff".into(),
                 passed,
+                outcome: Some(verdict(passed)),
                 required: *required,
                 score: Some(if passed { 1.0 } else { 0.0 }),
                 measurements: EvalMeasurementSet::new(),
@@ -2499,6 +2421,11 @@ fn run_judge(
                 rep_dir,
                 &format!("judge-command-{}", start.elapsed().as_nanos()),
             )?;
+            if timed_out && start.elapsed() < Duration::from_millis(*timeout_ms) {
+                return Err(EvalError::Validation(
+                    "the run's execution budget ended before the judge command's own limit".into(),
+                ));
+            }
             let code = exit_code.unwrap_or(-1);
             let stdout_path = rep_dir.join(format!(
                 "judge-command-{}.stdout.log",
@@ -2515,12 +2442,21 @@ fn run_judge(
             EvalJudgeResult {
                 kind: "command".into(),
                 passed,
+                outcome: Some(if timed_out {
+                    EvalOutcome::TimedOut
+                } else {
+                    verdict(passed)
+                }),
                 required: *required,
                 score: Some(if passed { 1.0 } else { 0.0 }),
                 measurements: judge_measurements,
                 diagnostics: diagnostic_if_failed(
                     passed,
-                    &format!("command judge exited {code}, expected {expected_exit_code}"),
+                    &if timed_out {
+                        format!("command judge ran into its limit of {timeout_ms}ms")
+                    } else {
+                        format!("command judge exited {code}, expected {expected_exit_code}")
+                    },
                 ),
                 artifacts: vec![
                     EvalArtifactRef {
@@ -2539,19 +2475,16 @@ fn run_judge(
             expected,
             required,
         } => {
-            let actual = fs::read_to_string(workspace.join(path))?;
-            let expected = fs::read_to_string(suite_dir.join(expected))?;
-            let passed = normalize_newlines(&actual) == normalize_newlines(&expected);
+            let expected = read_suite_file(suite_dir, expected)?;
+            let (passed, mismatch) = snapshot_matches(&workspace.join(path), path, &expected)?;
             EvalJudgeResult {
                 kind: "file_snapshot".into(),
                 passed,
+                outcome: Some(verdict(passed)),
                 required: *required,
                 score: Some(if passed { 1.0 } else { 0.0 }),
                 measurements: EvalMeasurementSet::new(),
-                diagnostics: diagnostic_if_failed(
-                    passed,
-                    &format!("snapshot mismatch for {}", display_from_current_dir(path)),
-                ),
+                diagnostics: diagnostic_if_failed(passed, &mismatch),
                 artifacts: Vec::new(),
             }
         }
@@ -2567,6 +2500,7 @@ fn run_judge(
             EvalJudgeResult {
                 kind: "regex".into(),
                 passed,
+                outcome: Some(verdict(passed)),
                 required: *required,
                 score: Some(if passed { 1.0 } else { 0.0 }),
                 measurements: EvalMeasurementSet::new(),
@@ -2585,6 +2519,7 @@ fn run_judge(
                 EvalJudgeResult {
                     kind: "metric_threshold".into(),
                     passed: true,
+                    outcome: Some(EvalOutcome::NotMeasured),
                     required: false,
                     score: None,
                     measurements: EvalMeasurementSet::new(),
@@ -2604,14 +2539,23 @@ fn run_judge(
                 EvalJudgeResult {
                     kind: "metric_threshold".into(),
                     passed,
+                    outcome: Some(if value.is_some() {
+                        verdict(passed)
+                    } else {
+                        EvalOutcome::NotMeasured
+                    }),
                     required: *required,
-                    score: Some(if passed { 1.0 } else { 0.0 }),
+                    score: value.map(|_| if passed { 1.0 } else { 0.0 }),
                     measurements: EvalMeasurementSet::new(),
                     diagnostics: diagnostic_if_failed(
                         passed,
-                        &format!(
-                            "metric {metric} was outside threshold (value={value:?}, min={min:?}, max={max:?})"
-                        ),
+                        &if value.is_some() {
+                            format!(
+                                "metric {metric} was outside threshold (value={value:?}, min={min:?}, max={max:?})"
+                            )
+                        } else {
+                            format!("metric {metric} was not measured")
+                        },
                     ),
                     artifacts: Vec::new(),
                 }
@@ -2629,8 +2573,7 @@ fn run_judge(
 /// Options for starting an eval improvement campaign.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalImprovementStartOptions {
-    /// Output root for campaign directories. Use an absolute path: with a relative one, later
-    /// loads of the campaign look for its generations in the wrong directory.
+    /// Output root for campaign directories.
     pub output_root: PathBuf,
     /// Optional explicit campaign id.
     pub campaign_id: Option<String>,
@@ -2677,8 +2620,8 @@ pub struct EvalImprovementRecordOptions {
 ///
 /// # Errors
 ///
-/// Returns an error when the suite cannot be loaded, the campaign id is invalid, artifacts cannot
-/// be written, or the campaign already exists.
+/// Returns an error when the suite or the baseline run cannot be loaded, the campaign id is
+/// invalid, artifacts cannot be written, or the campaign already exists.
 pub fn start_improvement_campaign(
     suite_path: impl AsRef<Path>,
     options: EvalImprovementStartOptions,
@@ -2697,12 +2640,16 @@ pub fn start_improvement_campaign(
             display_from_current_dir(&output_dir)
         )));
     }
+    let baseline_run = options
+        .baseline_run
+        .map(|path| load_generation_run(&path))
+        .transpose()?
+        .map(|(run_dir, _)| run_dir);
     fs::create_dir_all(output_dir.join("generations/0000-baseline/delta"))?;
     fs::create_dir_all(output_dir.join("branches"))?;
     fs::create_dir_all(output_dir.join("reports"))?;
     fs::copy(suite_path, output_dir.join("suite.snapshot.toml"))?;
 
-    let baseline_run = options.baseline_run.map(normalize_run_dir).transpose()?;
     let campaign = EvalImprovementCampaign {
         schema_version: CURRENT_IMPROVEMENT_SCHEMA_VERSION,
         id: campaign_id,
@@ -2757,7 +2704,8 @@ pub fn start_improvement_campaign(
 ///
 /// # Errors
 ///
-/// Returns an error when the campaign cannot be loaded, the parent is missing, or artifacts cannot be written.
+/// Returns an error when the campaign or a run cannot be loaded, the parent is missing, or
+/// artifacts cannot be written.
 pub fn record_improvement_generation(
     options: EvalImprovementRecordOptions,
 ) -> Result<EvalImprovementGeneration, EvalError> {
@@ -2769,6 +2717,11 @@ pub fn record_improvement_generation(
         .or_else(|| campaign.latest_generation_id.clone())
         .unwrap_or_else(|| campaign.baseline_generation_id.clone());
     let parent = load_improvement_generation(&campaign_dir, &parent_id)?;
+    let baseline = load_improvement_generation(&campaign_dir, &campaign.baseline_generation_id)?;
+    let load = |path: &PathBuf| load_generation_run(path);
+    let run = options.run.as_ref().map(load).transpose()?;
+    let parent_run = parent.run_dir.as_ref().map(load).transpose()?;
+    let baseline_run = baseline.run_dir.as_ref().map(load).transpose()?;
     let next_id = next_generation_id(&campaign_dir)?;
     let generation_dir = campaign_dir.join("generations").join(&next_id);
     fs::create_dir_all(generation_dir.join("delta"))?;
@@ -2794,11 +2747,18 @@ pub fn record_improvement_generation(
         fs::copy(overlay, generation_dir.join(&relative))?;
         overlay_paths.push(relative);
     }
-    let run_dir = options.run.map(normalize_run_dir).transpose()?;
-    let vs_parent = metric_delta_for_runs(parent.run_dir.as_deref(), run_dir.as_deref())?;
-    let baseline = load_improvement_generation(&campaign_dir, &campaign.baseline_generation_id)?;
-    let vs_baseline = metric_delta_for_runs(baseline.run_dir.as_deref(), run_dir.as_deref())?;
-    let verdict = verdict_from_deltas(vs_parent.as_ref(), vs_baseline.as_ref());
+    let (run_dir, run) = run.unzip();
+    let delta_from = |before: Option<&(PathBuf, EvalRunResult)>| {
+        let (_, before) = before?;
+        Some(metric_delta_set(before, run.as_ref()?))
+    };
+    let vs_parent = delta_from(parent_run.as_ref());
+    let vs_baseline = delta_from(baseline_run.as_ref());
+    let verdict = generation_verdict(
+        &parent_id,
+        parent_run.as_ref().map(|(_, run)| run),
+        run.as_ref(),
+    );
     let generation = EvalImprovementGeneration {
         id: next_id.clone(),
         parent_id: Some(parent_id),
@@ -2856,6 +2816,8 @@ pub struct EvalImprovementDecisionOptions {
 /// * The requested status is not `Promoted` or `Rejected`.
 /// * The rationale is empty.
 /// * A baseline generation is selected.
+/// * A generation is to be promoted without a run, without a pass, or without a parent run that
+///   it was compared with.
 /// * The updated artifacts cannot be written.
 pub fn decide_improvement_generation(
     options: &EvalImprovementDecisionOptions,
@@ -2882,6 +2844,9 @@ pub fn decide_improvement_generation(
             "the baseline generation cannot be promoted or rejected".to_string(),
         ));
     }
+    if options.status == EvalImprovementVerdictStatus::Promoted {
+        check_promotion_evidence(&campaign_dir, &generation)?;
+    }
     generation.verdict.status = options.status;
     generation.verdict.rationale = Some(rationale.to_string());
     generation.verdict.promotable = false;
@@ -2899,6 +2864,38 @@ pub fn decide_improvement_generation(
     write_json_pretty(campaign_dir.join("campaign.json"), &campaign)?;
     write_campaign_report(&campaign)?;
     Ok(generation)
+}
+
+/// A reviewer may weigh the evidence for a promotion, but there has to be some.
+fn check_promotion_evidence(
+    campaign_dir: &Path,
+    generation: &EvalImprovementGeneration,
+) -> Result<(), EvalError> {
+    let refuse = |reason: String| {
+        Err(EvalError::Validation(format!(
+            "generation {} cannot be promoted: {reason}",
+            generation.id
+        )))
+    };
+    let Some(run_dir) = &generation.run_dir else {
+        return refuse("it has no run".to_owned());
+    };
+    let outcomes = load_run_result(run_dir)?.outcome_counts();
+    if outcomes.passed == 0 {
+        return refuse(format!("nothing in its run passed ({outcomes})"));
+    }
+    let Some(parent_id) = &generation.parent_id else {
+        return refuse("it has no parent to compare with".to_owned());
+    };
+    if load_improvement_generation(campaign_dir, parent_id)?
+        .run_dir
+        .is_none()
+    {
+        return refuse(format!(
+            "there is no baseline, because its parent {parent_id} has no run"
+        ));
+    }
+    Ok(())
 }
 
 /// Load an eval improvement campaign.
@@ -2970,18 +2967,22 @@ pub fn render_improvement_campaign_markdown(
     if let Some(best) = &campaign.best_generation_id {
         output.push_str(&format!("* Best generation: `{best}`\n"));
     }
-    output.push_str("\n| Generation | Parent | Branch | Delta | Pass rate | Score | Verdict |\n");
-    output.push_str("|---|---|---|---|---:|---:|---|\n");
+    output.push_str("\n| Generation | Parent | Branch | Delta | Results | Pass rate | Score | Verdict | Reason |\n");
+    output.push_str("|---|---|---|---|---|---:|---:|---|---|\n");
     for generation in generations {
-        let (pass_rate, score) = generation
+        let (outcomes, pass_rate, score) = generation
             .run_dir
             .as_deref()
             .and_then(|path| load_run_result(path).ok())
-            .map_or((None, None), |run| {
-                (Some(run_pass_rate(&run)), Some(best_overall_score(&run)))
+            .map_or((None, None, None), |run| {
+                (
+                    Some(run.outcome_counts()),
+                    Some(run_pass_rate(&run)),
+                    Some(best_overall_score(&run)),
+                )
             });
         output.push_str(&format!(
-            "| `{}` | {} | `{}` | {} | {} | {} | {:?} |\n",
+            "| `{}` | {} | `{}` | {} | {} | {} | {} | {:?} | {} |\n",
             generation.id,
             generation
                 .parent_id
@@ -2989,9 +2990,14 @@ pub fn render_improvement_campaign_markdown(
                 .map_or_else(|| "—".to_string(), |id| format!("`{id}`")),
             generation.branch,
             generation.delta.summary.replace('|', "\\|"),
+            outcomes.map_or_else(|| "—".to_string(), |outcomes| outcomes.to_string()),
             pass_rate.map_or_else(|| "—".to_string(), |value| format!("{:.1}%", value * 100.0)),
             score.map_or_else(|| "—".to_string(), |value| format!("{value:.3}")),
             generation.verdict.status,
+            generation.verdict.rationale.as_deref().map_or_else(
+                || "—".to_string(),
+                |text| one_line(text).replace('|', "\\|")
+            ),
         ));
     }
     output
@@ -3056,56 +3062,47 @@ fn next_generation_id(campaign_dir: &Path) -> Result<String, EvalError> {
     Ok(format!("{:04}", max_id + 1))
 }
 
-/// The absolute directory of a run given by its directory or summary path.
+/// Load the run at a run directory or summary path, with the absolute directory to keep for it.
 ///
 /// A campaign outlives the working directory it was recorded from, so it keeps no relative path.
-fn normalize_run_dir(path: PathBuf) -> Result<PathBuf, EvalError> {
+fn load_generation_run(path: &Path) -> Result<(PathBuf, EvalRunResult), EvalError> {
+    let run = load_run_result(path).map_err(|error| {
+        EvalError::Validation(format!(
+            "eval run {} could not be loaded: {error}",
+            path.display()
+        ))
+    })?;
     let directory = if path.is_dir() {
         path
     } else {
-        parent_dir(&path).to_path_buf()
+        parent_dir(path)
     };
-    Ok(directory.canonicalize()?)
+    Ok((directory.canonicalize()?, run))
 }
 
-fn metric_delta_for_runs(
-    before: Option<&Path>,
-    after: Option<&Path>,
-) -> Result<Option<EvalImprovementMetricDeltaSet>, EvalError> {
-    let Some(after) = after else {
-        return Ok(None);
-    };
-    let after = load_run_result(after)?;
-    let before = before.map(load_run_result).transpose()?;
-    Ok(Some(metric_delta_set(before.as_ref(), &after)))
-}
-
+/// The change of each metric either run has. A value a run lacks stays unknown, not zero.
 fn metric_delta_set(
-    before: Option<&EvalRunResult>,
+    before: &EvalRunResult,
     after: &EvalRunResult,
 ) -> EvalImprovementMetricDeltaSet {
-    let mut before_metrics = before.map_or_else(BTreeMap::new, run_summary_metrics);
-    let after_metrics = run_summary_metrics(after);
-    for key in after_metrics.keys() {
-        before_metrics.entry(key.clone()).or_insert(0.0);
-    }
-    before_metrics
-        .into_iter()
-        .map(|(key, before_value)| {
-            let after_value = after_metrics.get(&key).copied();
-            let absolute = after_value.map(|value| value - before_value);
-            let percent = after_value.and_then(|value| {
-                if before_value.abs() < f64::EPSILON {
-                    None
-                } else {
-                    Some((value - before_value) / before_value * 100.0)
-                }
-            });
+    let before = run_summary_metrics(before);
+    let after = run_summary_metrics(after);
+    before
+        .keys()
+        .chain(after.keys())
+        .map(|key| {
+            let before = before.get(key).copied();
+            let after = after.get(key).copied();
+            let absolute = before.zip(after).map(|(before, after)| after - before);
+            let percent = before
+                .zip(absolute)
+                .filter(|(before, _)| before.abs() >= f64::EPSILON)
+                .map(|(before, absolute)| absolute / before * 100.0);
             (
-                key,
+                key.clone(),
                 EvalImprovementMetricDelta {
-                    before: Some(before_value),
-                    after: after_value,
+                    before,
+                    after,
                     absolute,
                     percent,
                 },
@@ -3147,24 +3144,74 @@ fn best_overall_score(run: &EvalRunResult) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
-fn verdict_from_deltas(
-    vs_parent: Option<&EvalImprovementMetricDeltaSet>,
-    _vs_baseline: Option<&EvalImprovementMetricDeltaSet>,
+/// Whether the run missed something other than its repetitions: a required comparison, or a gate
+/// that only the run's own outcome tells.
+fn missed_beyond_repetitions(run: &EvalRunResult) -> bool {
+    missed_comparison(run).is_some()
+        || (run.outcome_counts().outcome() == EvalOutcome::Passed
+            && run.effective_outcome() != EvalOutcome::Passed)
+}
+
+fn missed_comparison(run: &EvalRunResult) -> Option<&bcode_eval_models::EvalComparisonResult> {
+    run.comparisons.iter().find(|comparison| {
+        comparison.required && comparison.effective_outcome() != EvalOutcome::Passed
+    })
+}
+
+fn missed_requirement(run: &EvalRunResult) -> String {
+    missed_comparison(run).map_or_else(
+        || format!("itself is {}", run.effective_outcome()),
+        |comparison| format!("missed a required comparison: {}", comparison.detail),
+    )
+}
+
+fn generation_verdict(
+    parent_id: &str,
+    parent: Option<&EvalRunResult>,
+    run: Option<&EvalRunResult>,
 ) -> EvalImprovementVerdict {
-    let status = vs_parent
-        .and_then(|metrics| metrics.get("pass_rate").and_then(|metric| metric.absolute))
-        .map_or(EvalImprovementVerdictStatus::NeedsReview, |delta| {
-            if delta > 0.0 {
-                EvalImprovementVerdictStatus::Improved
-            } else if delta < 0.0 {
-                EvalImprovementVerdictStatus::Regressed
+    let (status, rationale) = match (parent, run) {
+        (_, None) => (
+            EvalImprovementVerdictStatus::NeedsReview,
+            "This generation has no run".to_owned(),
+        ),
+        (None, Some(_)) => (
+            EvalImprovementVerdictStatus::NoBaseline,
+            format!("No baseline: parent {parent_id} has no run to compare with"),
+        ),
+        (Some(parent), Some(run)) => {
+            let before = parent.outcome_counts();
+            let after = run.outcome_counts();
+            if before.without_verdict() > 0 || after.without_verdict() > 0 {
+                (
+                    EvalImprovementVerdictStatus::NeedsReview,
+                    format!(
+                        "Repetitions without a verdict: parent {before}; this generation {after}"
+                    ),
+                )
             } else {
-                EvalImprovementVerdictStatus::Mixed
+                let (before, after) = (run_pass_rate(parent), run_pass_rate(run));
+                let rates = format!(
+                    "Pass rate {:.1}% against {:.1}% of parent {parent_id}",
+                    after * 100.0,
+                    before * 100.0
+                );
+                match after.total_cmp(&before) {
+                    std::cmp::Ordering::Less => (EvalImprovementVerdictStatus::Regressed, rates),
+                    // The repetitions are not all a run requires, such as a comparison.
+                    _ if missed_beyond_repetitions(run) => (
+                        EvalImprovementVerdictStatus::NeedsReview,
+                        format!("{rates}, but the run {}", missed_requirement(run)),
+                    ),
+                    std::cmp::Ordering::Greater => (EvalImprovementVerdictStatus::Improved, rates),
+                    std::cmp::Ordering::Equal => (EvalImprovementVerdictStatus::Mixed, rates),
+                }
             }
-        });
+        }
+    };
     EvalImprovementVerdict {
         status,
-        rationale: Some("Derived from pass-rate delta against parent".to_string()),
+        rationale: Some(rationale),
         promotable: status == EvalImprovementVerdictStatus::Improved,
         decided_by: None,
         decided_unix_ms: None,
@@ -3180,8 +3227,6 @@ fn write_json_pretty(path: impl AsRef<Path>, value: &impl Serialize) -> Result<(
 }
 
 /// Create a useful eval suite skeleton on disk.
-///
-/// `name` is inserted into the TOML unescaped, so quotes or backslashes can corrupt the suite.
 ///
 /// # Errors
 ///
@@ -3437,8 +3482,6 @@ fn collect_suites(path: &Path, suites: &mut Vec<PathBuf>) -> Result<(), EvalErro
 
 /// Add a case fixture skeleton to a suite directory.
 ///
-/// `case_name` is inserted into `suite.toml` unescaped, so quotes or backslashes can corrupt it.
-///
 /// # Errors
 ///
 /// Returns an error when the case id is invalid, the case already exists, `from_dir` or
@@ -3516,6 +3559,9 @@ pub fn artifact_path(repetition: &EvalRepetitionResult, artifact: &EvalArtifactR
 
 /// Load an eval run result from `summary.json` or a run directory.
 ///
+/// A result written before outcomes were recorded gets the outcomes its measurements imply. Those
+/// can take back a pass, such as that of a command that ran into its time limit.
+///
 /// # Errors
 ///
 /// Returns an error when the summary cannot be read or parsed.
@@ -3526,38 +3572,118 @@ pub fn load_run_result(path: impl AsRef<Path>) -> Result<EvalRunResult, EvalErro
     } else {
         path.to_path_buf()
     };
-    Ok(serde_json::from_str(&fs::read_to_string(summary)?)?)
+    parse_run_result(&fs::read_to_string(summary)?)
+}
+
+fn parse_run_result(text: &str) -> Result<EvalRunResult, EvalError> {
+    let mut run = serde_json::from_str(text)?;
+    fill_outcomes(&mut run);
+    Ok(run)
+}
+
+/// Where the latency of an older result is kept. It includes judging, unlike `wall_time_ms` since
+/// outcomes are recorded, so the two must not be compared under one name.
+const JUDGED_WALL_TIME: &str = "wall_time_with_judging_ms";
+
+fn set_judged_latency_apart(measurements: &mut EvalMeasurementSet) {
+    if let Some(value) = measurements.remove("wall_time_ms") {
+        measurements.insert(JUDGED_WALL_TIME.into(), value);
+    }
+}
+
+/// Record the outcomes an older result implies, and correct what followed from a false pass.
+fn fill_outcomes(run: &mut EvalRunResult) {
+    if run.outcome.is_some() {
+        return;
+    }
+    for variant in &mut run.variants {
+        set_judged_latency_apart(&mut variant.measurements);
+        for case in &mut variant.cases {
+            for repetition in &mut case.repetitions {
+                set_judged_latency_apart(&mut repetition.measurements);
+                let outcome = repetition.effective_outcome();
+                repetition.outcome = Some(outcome);
+                repetition.passed = outcome == EvalOutcome::Passed;
+            }
+            case.pass_rate = pass_rate(case.repetitions.iter().map(|rep| rep.passed));
+        }
+        if variant.cases.iter().all(|case| case.repetitions.is_empty()) {
+            continue;
+        }
+        let corrected = pass_rate(
+            variant
+                .cases
+                .iter()
+                .flat_map(|case| &case.repetitions)
+                .map(|rep| rep.passed),
+        );
+        if corrected < variant.pass_rate {
+            // The suite's weights may be gone, so the score loses the share of its false passes.
+            variant.score.overall *= corrected / variant.pass_rate;
+            variant.score.correctness = corrected;
+        }
+        variant.pass_rate = corrected;
+    }
+    let outcome = run.effective_outcome();
+    run.outcome = Some(outcome);
+    run.passed = outcome == EvalOutcome::Passed;
 }
 
 /// Compare one or more run results.
 ///
-/// A variant id found in several runs keeps only the figures of the last of those runs.
+/// A variant id found in several runs keeps only the figures of the last of those runs. The
+/// diagnostics say so, and name variants that cannot be judged and a missing counterpart.
 #[must_use]
 pub fn compare_runs(runs: &[EvalRunResult]) -> EvalComparisonReport {
     let mut by_variant: BTreeMap<String, EvalComparisonVariant> = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    let mut warn = |message| {
+        diagnostics.push(EvalDiagnostic {
+            severity: EvalDiagnosticSeverity::Warning,
+            message,
+        });
+    };
     for run in runs {
         for variant in &run.variants {
-            by_variant.insert(
+            let outcomes = variant.outcome_counts();
+            let replaced = by_variant.insert(
                 variant.variant_id.clone(),
                 EvalComparisonVariant {
                     variant_id: variant.variant_id.clone(),
                     pass_rate: variant.pass_rate,
+                    outcomes,
                     overall_score: variant.score.overall,
                     measurements: variant.measurements.clone(),
                 },
             );
+            if replaced.is_some() {
+                warn(format!(
+                    "variant {} is in several runs; its figures are those of run {}",
+                    variant.variant_id, run.manifest.run_id
+                ));
+            }
+            if outcomes.without_verdict() > 0 {
+                warn(format!(
+                    "variant {} in run {} has repetitions without a verdict: {outcomes}",
+                    variant.variant_id, run.manifest.run_id
+                ));
+            }
         }
     }
     let variants = by_variant.into_values().collect::<Vec<_>>();
+    if variants.len() < 2 {
+        warn("no baseline: there is no second variant to compare with".to_owned());
+    }
     let winner = variants
         .iter()
+        .filter(|variant| variant.outcomes.passed > 0)
         .max_by(|left, right| left.overall_score.total_cmp(&right.overall_score))
         .map(|variant| variant.variant_id.clone());
     EvalComparisonReport {
         run_ids: runs.iter().map(|run| run.manifest.run_id.clone()).collect(),
         winner,
         variants,
-        diagnostics: Vec::new(),
+        diagnostics,
     }
 }
 
@@ -3565,22 +3691,25 @@ pub fn compare_runs(runs: &[EvalRunResult]) -> EvalComparisonReport {
 #[must_use]
 pub fn render_comparison_markdown(report: &EvalComparisonReport) -> String {
     let mut out = String::from("# Eval Comparison\n\n");
-    if let Some(winner) = &report.winner {
-        out.push_str(&format!("Winner: `{winner}`\n\n"));
+    match &report.winner {
+        Some(winner) => out.push_str(&format!("Winner: `{winner}`\n\n")),
+        None => out.push_str("Winner: none, no variant has a passed repetition\n\n"),
     }
-    out.push_str("| Variant | Pass | Score | Avg Wall | Avg Tokens | Tool Calls/Rep | Tool Errors | Diff Bytes |\n");
-    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|\n");
+    out.push_str("| Variant | Results | Pass | Score | Avg Wall | Avg Tokens | Tool Calls/Rep | Tool Errors | Diff Bytes |\n");
+    out.push_str("|---|---|---:|---:|---:|---:|---:|---:|---:|\n");
     for variant in &report.variants {
+        let value = |name: &str| variant.measurements.get(name).copied();
         out.push_str(&format!(
-            "| {} | {:.2}% | {:.3} | {} | {} | {:.1} | {:.1} | {} |\n",
+            "| {} | {} | {:.2}% | {:.3} | {} | {} | {} | {} | {} |\n",
             variant.variant_id,
+            variant.outcomes,
             variant.pass_rate * 100.0,
             variant.overall_score,
-            format_duration_ms(metric(&variant.measurements, "wall_time_ms")),
-            format_number(metric(&variant.measurements, "total_tokens")),
-            metric(&variant.measurements, "tool_call_count"),
-            metric(&variant.measurements, "tool_error_count"),
-            format_number(metric(&variant.measurements, "diff_bytes")),
+            or_na(value("wall_time_ms"), format_duration_ms),
+            or_na(value("total_tokens"), format_number),
+            or_na(value("tool_call_count"), format_tenths),
+            or_na(value("tool_error_count"), format_tenths),
+            or_na(value("diff_bytes"), format_number),
         ));
     }
     if !report.diagnostics.is_empty() {
@@ -3601,7 +3730,7 @@ pub fn render_runs_comparison_markdown(runs: &[EvalRunResult]) -> String {
     let report = compare_runs(runs);
     let mut out = render_comparison_markdown(&report);
     out.push_str("\n## Case Matrix\n\n");
-    out.push_str("| Run | Variant | Case | Pass rate | Avg wall ms | Wall stddev | Avg tokens | Tool calls | Flaky | Diff variance |\n|---|---|---|---:|---:|---:|---:|---:|---|---|\n");
+    out.push_str("| Run | Variant | Case | Results | Pass rate | Avg wall ms | Wall stddev | Avg tokens | Tool calls | Flaky | Diff variance |\n|---|---|---|---|---:|---:|---:|---:|---:|---|---|\n");
     for run in runs {
         for variant in &run.variants {
             for case in &variant.cases {
@@ -3611,19 +3740,23 @@ pub fn render_runs_comparison_markdown(runs: &[EvalRunResult]) -> String {
                     .iter()
                     .filter_map(|rep| rep.measurements.get("wall_time_ms").copied())
                     .collect::<Vec<_>>();
-                let wall_stddev = stddev(&wall_values);
-                let flaky = case.pass_rate > 0.0 && case.pass_rate < 1.0;
+                let wall_stddev = (!wall_values.is_empty()).then(|| stddev(&wall_values));
+                let outcomes = case.outcome_counts();
+                let flaky = outcomes
+                    .verdict_pass_rate()
+                    .is_some_and(|rate| rate > 0.0 && rate < 1.0);
+                let value = |name: &str| or_na(metrics.get(name).copied(), format_hundredths);
                 let diff_variance = diff_hash_count(&run.manifest.output_dir, &reps);
                 out.push_str(&format!(
-                    "| {} | {} | {} | {:.2}% | {:.2} | {:.2} | {:.2} | {:.2} | {} | {} |\n",
+                    "| {} | {} | {} | {outcomes} | {:.2}% | {} | {} | {} | {} | {} | {} |\n",
                     run.manifest.run_id,
                     variant.variant_id,
                     case.case_id,
                     case.pass_rate * 100.0,
-                    metrics.get("wall_time_ms").copied().unwrap_or_default(),
-                    wall_stddev,
-                    metrics.get("total_tokens").copied().unwrap_or_default(),
-                    metrics.get("tool_call_count").copied().unwrap_or_default(),
+                    value("wall_time_ms"),
+                    or_na(wall_stddev, format_hundredths),
+                    value("total_tokens"),
+                    value("tool_call_count"),
                     if flaky { "yes" } else { "no" },
                     diff_variance,
                 ));
@@ -3755,8 +3888,10 @@ pub fn set_baseline(
 
 /// Report regressions for a candidate run against a baseline.
 ///
-/// `baseline_path` is a baseline sidecar or a run's `summary.json`, not a run directory. Variants
-/// that only one of the two runs has are not checked.
+/// `baseline_path` is a baseline sidecar or a run's `summary.json`, not a run directory. Pass rates
+/// are compared over the repetitions with a verdict. What could not be compared, such as a variant
+/// without a baseline or a limited metric that one side lacks, is named in the diagnostics and
+/// keeps the report from passing.
 ///
 /// # Errors
 ///
@@ -3768,81 +3903,147 @@ pub fn regression_report(
     let baseline_text = fs::read_to_string(&baseline_path)?;
     let baseline_run = match serde_json::from_str::<EvalBaseline>(&baseline_text) {
         Ok(baseline) => load_run_result(baseline.run_path)?,
-        Err(_) => serde_json::from_str::<EvalRunResult>(&baseline_text)?,
+        Err(_) => parse_run_result(&baseline_text)?,
     };
     let candidate = load_run_result(candidate_path)?;
-    let regression_config =
-        load_suite_snapshot_from_run(&candidate).map_or_default(|suite| suite.regression);
+    let config = load_suite_snapshot_from_run(&candidate).map_or_default(|suite| suite.regression);
+    Ok(regressions(&baseline_run, &candidate, &config))
+}
+
+fn regressions(
+    baseline_run: &EvalRunResult,
+    candidate: &EvalRunResult,
+    config: &bcode_eval_models::EvalRegressionConfig,
+) -> EvalRegressionReport {
     let mut diagnostics = Vec::new();
-    for candidate_variant in &candidate.variants {
-        if let Some(base_variant) = baseline_run
+    let mut unknown = false;
+    let mut compared = false;
+    let warning = |message| EvalDiagnostic {
+        severity: EvalDiagnosticSeverity::Warning,
+        message,
+    };
+    for base_variant in &baseline_run.variants {
+        if !candidate
             .variants
             .iter()
-            .find(|variant| variant.variant_id == candidate_variant.variant_id)
+            .any(|variant| variant.variant_id == base_variant.variant_id)
         {
-            if let Some(min_pass_rate) = regression_config.min_pass_rate
-                && candidate_variant.pass_rate < min_pass_rate
-            {
-                diagnostics.push(EvalDiagnostic {
-                    severity: EvalDiagnosticSeverity::Error,
-                    message: format!(
-                        "variant {} pass rate {:.2}% is below threshold {:.2}%",
-                        candidate_variant.variant_id,
-                        candidate_variant.pass_rate * 100.0,
-                        min_pass_rate * 100.0
-                    ),
-                });
-            }
-            if candidate_variant.pass_rate < base_variant.pass_rate
-                && regression_config.fail_on_new_failure
-            {
-                diagnostics.push(EvalDiagnostic {
-                    severity: EvalDiagnosticSeverity::Error,
-                    message: format!(
-                        "variant {} pass rate regressed from {:.2}% to {:.2}%",
-                        candidate_variant.variant_id,
-                        base_variant.pass_rate * 100.0,
-                        candidate_variant.pass_rate * 100.0
-                    ),
-                });
-            }
-            if candidate_variant.score.overall < base_variant.score.overall {
-                diagnostics.push(EvalDiagnostic {
-                    severity: EvalDiagnosticSeverity::Warning,
-                    message: format!(
-                        "variant {} score decreased from {:.3} to {:.3}",
-                        candidate_variant.variant_id,
-                        base_variant.score.overall,
-                        candidate_variant.score.overall
-                    ),
-                });
-            }
-            check_metric_percent_regression(
-                &mut diagnostics,
-                &candidate_variant.variant_id,
-                "total_tokens",
-                base_variant.measurements.get("total_tokens").copied(),
-                candidate_variant.measurements.get("total_tokens").copied(),
-                regression_config.max_token_increase_percent,
-            );
-            check_metric_percent_regression(
-                &mut diagnostics,
-                &candidate_variant.variant_id,
-                "wall_time_ms",
-                base_variant.measurements.get("wall_time_ms").copied(),
-                candidate_variant.measurements.get("wall_time_ms").copied(),
-                regression_config.max_latency_increase_percent,
-            );
+            unknown = true;
+            diagnostics.push(warning(format!(
+                "variant {} of the baseline is missing from the candidate",
+                base_variant.variant_id
+            )));
         }
     }
-    Ok(EvalRegressionReport {
-        baseline_run_id: baseline_run.manifest.run_id,
-        candidate_run_id: candidate.manifest.run_id,
-        regressed: diagnostics
+    for candidate_variant in &candidate.variants {
+        let id = &candidate_variant.variant_id;
+        let Some(base_variant) = baseline_run
+            .variants
             .iter()
-            .any(|diag| diag.severity == EvalDiagnosticSeverity::Error),
+            .find(|variant| variant.variant_id == *id)
+        else {
+            unknown = true;
+            diagnostics.push(warning(format!(
+                "variant {id} has no baseline and was not compared"
+            )));
+            continue;
+        };
+        for (run, variant) in [("baseline", base_variant), ("candidate", candidate_variant)] {
+            let outcomes = variant.outcome_counts();
+            if outcomes.without_verdict() > 0 {
+                unknown = true;
+                diagnostics.push(warning(format!(
+                    "variant {id} of the {run} has repetitions without a verdict: {outcomes}"
+                )));
+            }
+        }
+        // Repetitions without a verdict are neither a pass nor a regression.
+        let rates = base_variant
+            .outcome_counts()
+            .verdict_pass_rate()
+            .zip(candidate_variant.outcome_counts().verdict_pass_rate());
+        let Some((base_rate, rate)) = rates else {
+            unknown = true;
+            diagnostics.push(warning(format!(
+                "variant {id} was not compared: one side has no repetition with a verdict"
+            )));
+            continue;
+        };
+        compared = true;
+        if let Some(min_pass_rate) = config.min_pass_rate
+            && rate < min_pass_rate
+        {
+            diagnostics.push(EvalDiagnostic {
+                severity: EvalDiagnosticSeverity::Error,
+                message: format!(
+                    "variant {id} pass rate {:.2}% is below threshold {:.2}%",
+                    rate * 100.0,
+                    min_pass_rate * 100.0
+                ),
+            });
+        }
+        if rate < base_rate && config.fail_on_new_failure {
+            diagnostics.push(EvalDiagnostic {
+                severity: EvalDiagnosticSeverity::Error,
+                message: format!(
+                    "variant {id} pass rate regressed from {:.2}% to {:.2}%",
+                    base_rate * 100.0,
+                    rate * 100.0
+                ),
+            });
+        }
+        if candidate_variant.score.overall < base_variant.score.overall {
+            diagnostics.push(warning(format!(
+                "variant {id} score decreased from {:.3} to {:.3}",
+                base_variant.score.overall, candidate_variant.score.overall
+            )));
+        }
+        for (metric, limit) in [
+            ("total_tokens", config.max_token_increase_percent),
+            ("wall_time_ms", config.max_latency_increase_percent),
+        ] {
+            let Some(limit) = limit else { continue };
+            let baseline = &base_variant.measurements;
+            let candidate = &candidate_variant.measurements;
+            match metric_increase_percent(metric, baseline, candidate) {
+                Ok(Some(increase)) if increase > limit => diagnostics.push(EvalDiagnostic {
+                    severity: EvalDiagnosticSeverity::Error,
+                    message: format!(
+                        "variant {id} metric {metric} increased by {increase:.2}% from {:.2} to {:.2}; limit {limit:.2}%",
+                        baseline[metric], candidate[metric]
+                    ),
+                }),
+                Ok(_) => {}
+                Err(reason) => {
+                    unknown = true;
+                    diagnostics.push(warning(format!(
+                        "variant {id} metric {metric} was not compared: {reason}"
+                    )));
+                }
+            }
+        }
+    }
+    let regressed = diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == EvalDiagnosticSeverity::Error);
+    if !compared {
+        diagnostics.push(warning(
+            "no baseline: no variant of the candidate could be compared".to_owned(),
+        ));
+    }
+    EvalRegressionReport {
+        baseline_run_id: baseline_run.manifest.run_id.clone(),
+        candidate_run_id: candidate.manifest.run_id.clone(),
+        regressed,
+        outcome: Some(if regressed {
+            EvalOutcome::Failed
+        } else if unknown || !compared {
+            EvalOutcome::NotMeasured
+        } else {
+            EvalOutcome::Passed
+        }),
         diagnostics,
-    })
+    }
 }
 
 fn load_suite_snapshot_from_run(run: &EvalRunResult) -> Result<EvalSuite, EvalError> {
@@ -3851,31 +4052,45 @@ fn load_suite_snapshot_from_run(run: &EvalRunResult) -> Result<EvalSuite, EvalEr
     Ok(suite)
 }
 
-fn check_metric_percent_regression(
-    diagnostics: &mut Vec<EvalDiagnostic>,
-    variant_id: &str,
+/// The increase of a limited metric over the baseline, or `None` when there is nothing to limit.
+///
+/// # Errors
+///
+/// Returns the reason when the limit applies and cannot be checked.
+fn metric_increase_percent(
     metric: &str,
-    baseline: Option<f64>,
-    candidate: Option<f64>,
-    max_increase_percent: Option<f64>,
-) {
-    let Some(limit) = max_increase_percent else {
-        return;
+    baseline: &EvalMeasurementSet,
+    candidate: &EvalMeasurementSet,
+) -> Result<Option<f64>, String> {
+    let sides = [("baseline", baseline), ("candidate", candidate)];
+    let (Some(before), Some(after)) = (baseline.get(metric), candidate.get(metric)) else {
+        // Only a model session uses tokens. A command records none, and they are no gap.
+        let applies = metric != "total_tokens"
+            || sides.iter().any(|(_, values)| {
+                values.contains_key(metric) || values.contains_key("session_event_count")
+            });
+        if !applies {
+            return Ok(None);
+        }
+        let reasons = sides
+            .iter()
+            .filter(|(_, values)| !values.contains_key(metric))
+            .map(|(side, values)| {
+                if metric == "wall_time_ms" && values.contains_key(JUDGED_WALL_TIME) {
+                    format!("the value of the {side} is an older one that includes judging")
+                } else {
+                    format!("the {side} has no value")
+                }
+            })
+            .collect::<Vec<_>>();
+        return Err(reasons.join(" and "));
     };
-    let (Some(baseline), Some(candidate)) = (baseline, candidate) else {
-        return;
-    };
-    if baseline <= 0.0 {
-        return;
-    }
-    let increase = ((candidate - baseline) / baseline) * 100.0;
-    if increase > limit {
-        diagnostics.push(EvalDiagnostic {
-            severity: EvalDiagnosticSeverity::Error,
-            message: format!(
-                "variant {variant_id} metric {metric} increased by {increase:.2}% from {baseline:.2} to {candidate:.2}; limit {limit:.2}%"
-            ),
-        });
+    if *before > 0.0 {
+        Ok(Some((after - before) / before * 100.0))
+    } else if *after > 0.0 {
+        Err("the baseline value is zero".to_owned())
+    } else {
+        Ok(Some(0.0))
     }
 }
 
@@ -3890,21 +4105,31 @@ fn aggregate_variant(
         .collect::<Vec<_>>();
     let pass_rate = pass_rate(repetitions.iter().map(|rep| rep.passed));
     let measurements = average_measurements(&repetitions);
-    let correctness = pass_rate;
-    let speed = inverse_score(
-        measurements
-            .get("wall_time_ms")
-            .copied()
-            .unwrap_or_default(),
-        60_000.0,
+    let not_run = repetition::not_run(
+        suite,
+        &repetitions
+            .iter()
+            .map(|rep| (rep.case_id.as_str(), rep.repetition))
+            .collect(),
     );
-    let efficiency = metric_efficiency_score(suite, &measurements).unwrap_or_else(|| {
-        inverse_score(
-            measurements.get("diff_bytes").copied().unwrap_or_default(),
-            50_000.0,
-        )
-    });
-    let stability = 1.0 - pass_rate_variance(&cases);
+    let correctness = pass_rate;
+    // A value nobody measured earns no credit.
+    let inverse_metric = |name: &str, target| {
+        measurements
+            .get(name)
+            .map_or(0.0, |value| inverse_score(*value, target))
+    };
+    let speed = inverse_metric("wall_time_ms", 60_000.0);
+    let efficiency = metric_efficiency_score(suite, &measurements)
+        .unwrap_or_else(|| inverse_metric("diff_bytes", 50_000.0));
+    let stability = if repetitions
+        .iter()
+        .any(|rep| rep.effective_outcome().is_verdict())
+    {
+        1.0 - pass_rate_variance(&cases)
+    } else {
+        0.0
+    };
     // The legacy numeric score contract has no unknown variant. Cost-weighted
     // suites are rejected at validation; this placeholder earns no cost credit.
     let cost = 0.0;
@@ -3927,6 +4152,7 @@ fn aggregate_variant(
     EvalVariantRunResult {
         variant_id: variant.id.clone(),
         cases,
+        not_run,
         pass_rate,
         measurements,
         score: bcode_eval_models::EvalScore {
@@ -4126,15 +4352,18 @@ fn diff_stats(diff: &str) -> DiffStats {
 }
 
 fn regex_target(target: EvalRegexTarget, rep_dir: &Path, diff: &str) -> Result<String, EvalError> {
+    let read = |name: &str| {
+        fs::read(rep_dir.join(name))
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .map_err(|error| {
+                EvalError::Validation(format!("regex target {name} could not be read: {error}"))
+            })
+    };
     Ok(match target {
-        EvalRegexTarget::Stdout => fs::read_to_string(rep_dir.join("stdout.log"))?,
-        EvalRegexTarget::Stderr => fs::read_to_string(rep_dir.join("stderr.log"))?,
+        EvalRegexTarget::Stdout => read("stdout.log")?,
+        EvalRegexTarget::Stderr => read("stderr.log")?,
         EvalRegexTarget::Diff => diff.to_string(),
-        EvalRegexTarget::Output => {
-            let mut output = fs::read_to_string(rep_dir.join("stdout.log"))?;
-            output.push_str(&fs::read_to_string(rep_dir.join("stderr.log"))?);
-            output
-        }
+        EvalRegexTarget::Output => read("stdout.log")? + &read("stderr.log")?,
     })
 }
 
@@ -4245,32 +4474,38 @@ pub fn render_summary_markdown(result: &EvalRunResult) -> String {
     let baseline = best_variant(result).map(|variant| variant.variant_id.as_str());
     let mut out = format!("# Eval Run {}\n\n", result.manifest.run_id);
     out.push_str(&format!("Suite: `{}`\n\n", result.manifest.suite_id));
-    out.push_str(&format!("Passed: `{}`\n\n", result.passed));
+    out.push_str(&format!(
+        "Result: `{}` ({})\n\n",
+        result.effective_outcome(),
+        result.outcome_counts()
+    ));
+    push_problems(&mut out, result);
     out.push_str("## Variant Overview\n\n");
-    out.push_str("| Variant | Pass | Score | Reps | Avg Wall | Avg Agent | Avg Tokens | Total Tokens | Est Cost | Tool Calls/Rep | Tool Errors | Permission Prompts |\n");
-    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    out.push_str("| Variant | Results | Pass | Score | Reps | Avg Wall | Avg Agent | Avg Tokens | Total Tokens | Est Cost | Tool Calls/Rep | Tool Errors | Permission Prompts |\n");
+    out.push_str("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
     for variant in &result.variants {
         let metrics = VariantReportMetrics::from_variant(variant, &pricing, &variant_models);
         out.push_str(&format!(
-            "| {} | {:.2}% | {:.3} | {} | {} | {} | {} | {} | {} | {:.1} | {:.0} | {:.0} |\n",
+            "| {} | {} | {:.2}% | {:.3} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             variant.variant_id,
+            variant.outcome_counts(),
             variant.pass_rate * 100.0,
             variant.score.overall,
             metrics.repetitions,
-            format_duration_ms(metrics.avg_wall_ms),
-            format_duration_ms(metrics.avg_agent_ms),
-            format_number(metrics.avg_total_tokens),
-            format_number(metrics.total_tokens),
+            or_na(metrics.avg_wall_ms, format_duration_ms),
+            or_na(metrics.avg_agent_ms, format_duration_ms),
+            or_na(metrics.avg_total_tokens, format_number),
+            or_na(metrics.total_tokens, format_number),
             format_cost(metrics.estimated_cost),
-            metrics.avg_tool_calls,
-            metrics.tool_errors,
-            metrics.permission_prompts,
+            or_na(metrics.avg_tool_calls, format_tenths),
+            or_na(metrics.tool_errors, format_integer),
+            or_na(metrics.permission_prompts, format_integer),
         ));
     }
 
     if !result.comparisons.is_empty() {
         out.push_str("\n## Comparisons\n\n");
-        out.push_str("| Comparison | Metric | Variant | Baseline | Ratio | Required | Passed |\n");
+        out.push_str("| Comparison | Metric | Variant | Baseline | Ratio | Required | Result |\n");
         out.push_str("|---|---|---|---|---:|---|---|\n");
         for comparison in &result.comparisons {
             out.push_str(&format!(
@@ -4283,13 +4518,16 @@ pub fn render_summary_markdown(result: &EvalRunResult) -> String {
                     .ratio
                     .map_or_else(|| "n/a".to_string(), |ratio| format!("{ratio:.3}")),
                 if comparison.required { "yes" } else { "no" },
-                if comparison.passed { "yes" } else { "no" },
+                comparison.effective_outcome(),
             ));
         }
     }
 
+    out.push_str("\n## Efficiency Deltas\n\n");
+    if baseline.is_none() {
+        out.push_str("No baseline: no variant has a passed repetition.\n");
+    }
     if let Some(baseline) = baseline {
-        out.push_str("\n## Efficiency Deltas\n\n");
         out.push_str(&format!("Baseline: `{baseline}`\n\n"));
         out.push_str("| Variant | Score Δ | Token Δ | Cost Δ | Latency Δ | Tool Call Δ |\n");
         out.push_str("|---|---:|---:|---:|---:|---:|\n");
@@ -4306,10 +4544,16 @@ pub fn render_summary_markdown(result: &EvalRunResult) -> String {
                     "| {} | {} | {} | {} | {} | {} |\n",
                     variant.variant_id,
                     format_signed_delta(variant.score.overall - base_variant.score.overall, 3),
-                    format_percent_delta(metrics.avg_total_tokens, base.avg_total_tokens),
+                    format_optional_percent_delta(metrics.avg_total_tokens, base.avg_total_tokens),
                     format_optional_percent_delta(metrics.estimated_cost, base.estimated_cost),
-                    format_percent_delta(metrics.avg_wall_ms, base.avg_wall_ms),
-                    format_signed_delta(metrics.avg_tool_calls - base.avg_tool_calls, 1),
+                    format_optional_percent_delta(metrics.avg_wall_ms, base.avg_wall_ms),
+                    or_na(
+                        metrics
+                            .avg_tool_calls
+                            .zip(base.avg_tool_calls)
+                            .map(|(value, base)| value - base),
+                        |delta| format_signed_delta(delta, 1)
+                    ),
                 ));
             }
         }
@@ -4325,11 +4569,11 @@ pub fn render_summary_markdown(result: &EvalRunResult) -> String {
             "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             variant.variant_id,
             metrics.model.as_deref().unwrap_or("unknown"),
-            format_number(metrics.input_tokens),
-            format_number(metrics.cached_input_tokens),
-            format_number(metrics.output_tokens),
-            format_number(metrics.reasoning_tokens),
-            format_number(metrics.total_tokens),
+            or_na(metrics.input_tokens, format_number),
+            or_na(metrics.cached_input_tokens, format_number),
+            or_na(metrics.output_tokens, format_number),
+            or_na(metrics.reasoning_tokens, format_number),
+            or_na(metrics.total_tokens, format_number),
             format_cost(metrics.estimated_cost),
             if metrics.pricing_available {
                 "configured"
@@ -4343,22 +4587,23 @@ pub fn render_summary_markdown(result: &EvalRunResult) -> String {
     }
 
     out.push_str("\n## Case Breakdown\n\n");
-    out.push_str("| Case | Variant | Pass | Reps | Avg Wall | Avg Tokens | Tool Calls/Rep | Tool Errors | Diff Variants |\n");
-    out.push_str("|---|---|---:|---:|---:|---:|---:|---:|---:|\n");
+    out.push_str("| Case | Variant | Results | Pass | Reps | Avg Wall | Avg Tokens | Tool Calls/Rep | Tool Errors | Diff Variants |\n");
+    out.push_str("|---|---|---|---:|---:|---:|---:|---:|---:|---:|\n");
     for variant in &result.variants {
         for case in &variant.cases {
             let reps = case.repetitions.iter().collect::<Vec<_>>();
             let avg = average_measurements(&reps);
             out.push_str(&format!(
-                "| {} | {} | {:.2}% | {} | {} | {} | {:.1} | {:.0} | {} |\n",
+                "| {} | {} | {} | {:.2}% | {} | {} | {} | {} | {} | {} |\n",
                 case.case_id,
                 variant.variant_id,
+                case.outcome_counts(),
                 case.pass_rate * 100.0,
                 case.repetitions.len(),
-                format_duration_ms(metric(&avg, "wall_time_ms")),
-                format_number(metric(&avg, "total_tokens")),
-                metric(&avg, "tool_call_count"),
-                sum_repetition_metric(&case.repetitions, "tool_error_count"),
+                or_na(avg.get("wall_time_ms").copied(), format_duration_ms),
+                or_na(avg.get("total_tokens").copied(), format_number),
+                or_na(avg.get("tool_call_count").copied(), format_tenths),
+                or_na(sum_metric(&reps, "tool_error_count"), format_integer),
                 diff_hash_count(&result.manifest.output_dir, &reps),
             ));
         }
@@ -4382,16 +4627,17 @@ pub fn render_summary_markdown(result: &EvalRunResult) -> String {
         }
         out.push_str("|\n");
         for variant in &result.variants {
+            let reps = variant_repetitions(variant);
             out.push_str(&format!(
                 "| {} | {} | {} |",
                 variant.variant_id,
-                format_integer(sum_variant_metric(variant, "tool_call_count")),
-                format_integer(sum_variant_metric(variant, "tool_error_count")),
+                or_na(sum_metric(&reps, "tool_call_count"), format_integer),
+                or_na(sum_metric(&reps, "tool_error_count"), format_integer),
             ));
             for tool in &tool_metrics {
                 out.push_str(&format!(
                     " {} |",
-                    format_integer(sum_variant_metric(variant, tool))
+                    or_na(sum_metric(&reps, tool), format_integer)
                 ));
             }
             out.push('\n');
@@ -4420,17 +4666,63 @@ pub fn render_summary_markdown(result: &EvalRunResult) -> String {
         for case in &variant.cases {
             for repetition in &case.repetitions {
                 out.push_str(&format!(
-                    "* `{}` / `{}` / rep {} — passed={} — {}\n",
+                    "* `{}` / `{}` / rep {} — {} — {}\n",
                     variant.variant_id,
                     case.case_id,
                     repetition.repetition,
-                    repetition.passed,
+                    repetition.effective_outcome(),
                     artifact_links(repetition),
                 ));
             }
         }
     }
     out
+}
+
+/// Name every repetition that did not pass and why, so one bad case is not lost in the rates.
+fn push_problems(out: &mut String, result: &EvalRunResult) {
+    let mut lines = String::new();
+    for variant in &result.variants {
+        for repetition in variant.cases.iter().flat_map(|case| &case.repetitions) {
+            let outcome = repetition.effective_outcome();
+            if outcome == EvalOutcome::Passed {
+                continue;
+            }
+            lines.push_str(&format!(
+                "* `{}` / `{}` / rep {} — {outcome}",
+                repetition.case_id, variant.variant_id, repetition.repetition
+            ));
+            if let Some(reason) = repetition::explanation(repetition) {
+                lines.push_str(&format!(": {}", one_line(reason)));
+            }
+            lines.push('\n');
+        }
+        for planned in &variant.not_run {
+            lines.push_str(&format!(
+                "* `{}` / `{}` / rep {} — {}: it never ran because the run stopped early\n",
+                planned.case_id,
+                variant.variant_id,
+                planned.repetition,
+                EvalOutcome::NotMeasured
+            ));
+        }
+    }
+    if !lines.is_empty() {
+        out.push_str(&format!("## Problems\n\n{lines}\n"));
+    }
+}
+
+/// The first non-empty line, bounded so that a tool's whole output does not end up in a report.
+fn one_line(text: &str) -> String {
+    const LIMIT: usize = 240;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    line.char_indices()
+        .nth(LIMIT)
+        .map_or_else(|| line.to_owned(), |(end, _)| format!("{}…", &line[..end]))
 }
 
 /// Render a concise terminal summary for one completed eval run.
@@ -4444,36 +4736,45 @@ pub fn render_terminal_summary(result: &EvalRunResult) -> String {
         .as_ref()
         .map_or_else(BTreeMap::new, variant_model_table_from_suite);
     let winner = best_variant(result).map_or("none", |variant| variant.variant_id.as_str());
-    let mut out = format!("winner: {winner}\n");
+    let mut out = format!(
+        "result: {} ({})\nwinner: {winner}\n",
+        result.effective_outcome(),
+        result.outcome_counts()
+    );
     for variant in &result.variants {
         let metrics = VariantReportMetrics::from_variant(variant, &pricing, &variant_models);
         out.push_str(&format!(
-            "{}: pass={:.2}% score={:.3} tokens={} avg_tokens={} cost={} avg_wall={} tools/rep={:.1} errors={:.0}\n",
+            "{}: pass={:.2}% ({}) score={:.3} tokens={} avg_tokens={} cost={} avg_wall={} tools/rep={} errors={}\n",
             variant.variant_id,
             variant.pass_rate * 100.0,
+            variant.outcome_counts(),
             variant.score.overall,
-            format_number(metrics.total_tokens),
-            format_number(metrics.avg_total_tokens),
+            or_na(metrics.total_tokens, format_number),
+            or_na(metrics.avg_total_tokens, format_number),
             format_cost(metrics.estimated_cost),
-            format_duration_ms(metrics.avg_wall_ms),
-            metrics.avg_tool_calls,
-            metrics.tool_errors,
+            or_na(metrics.avg_wall_ms, format_duration_ms),
+            or_na(metrics.avg_tool_calls, format_tenths),
+            or_na(metrics.tool_errors, format_integer),
         ));
     }
     for comparison in &result.comparisons {
         out.push_str(&format!(
-            "comparison {}: {} {}\n",
+            "comparison {}: {}{} — {}\n",
             comparison.id,
-            if comparison.passed {
-                "pass"
-            } else if comparison.required {
-                "FAIL"
+            comparison.effective_outcome(),
+            if comparison.required || comparison.passed {
+                ""
             } else {
-                "fail (optional)"
+                " (optional)"
             },
             comparison.detail
         ));
     }
+    let mut problems = String::new();
+    push_problems(&mut problems, result);
+    out.push_str(&problems.replace("## Problems\n\n", "problems:\n"));
+    out.truncate(out.trim_end().len());
+    out.push('\n');
     out
 }
 
@@ -4489,18 +4790,18 @@ struct VariantReportMetrics {
     repetitions: usize,
     model: Option<String>,
     pricing_available: bool,
-    avg_wall_ms: f64,
-    avg_agent_ms: f64,
-    avg_total_tokens: f64,
-    total_tokens: f64,
-    input_tokens: f64,
-    cached_input_tokens: f64,
-    output_tokens: f64,
-    reasoning_tokens: f64,
+    avg_wall_ms: Option<f64>,
+    avg_agent_ms: Option<f64>,
+    avg_total_tokens: Option<f64>,
+    total_tokens: Option<f64>,
+    input_tokens: Option<f64>,
+    cached_input_tokens: Option<f64>,
+    output_tokens: Option<f64>,
+    reasoning_tokens: Option<f64>,
     estimated_cost: Option<f64>,
-    avg_tool_calls: f64,
-    tool_errors: f64,
-    permission_prompts: f64,
+    avg_tool_calls: Option<f64>,
+    tool_errors: Option<f64>,
+    permission_prompts: Option<f64>,
 }
 
 impl VariantReportMetrics {
@@ -4510,13 +4811,14 @@ impl VariantReportMetrics {
         variant_models: &BTreeMap<String, String>,
     ) -> Self {
         let repetitions = variant_repetitions(variant);
-        let count = repetitions.len().max(1) as f64;
+        let averages = average_measurements(&repetitions);
+        let average = |name: &str| averages.get(name).copied();
         let model = variant_models.get(&variant.variant_id).cloned();
-        let input_tokens = sum_refs_metric(&repetitions, "input_tokens");
-        let cached_input_tokens = sum_refs_metric(&repetitions, "cached_input_tokens");
-        let output_tokens = sum_refs_metric(&repetitions, "output_tokens");
-        let reasoning_tokens = sum_refs_metric(&repetitions, "reasoning_tokens");
-        let total_tokens = sum_refs_metric(&repetitions, "total_tokens");
+        let input_tokens = sum_metric(&repetitions, "input_tokens");
+        let cached_input_tokens = sum_metric(&repetitions, "cached_input_tokens");
+        let output_tokens = sum_metric(&repetitions, "output_tokens");
+        let reasoning_tokens = sum_metric(&repetitions, "reasoning_tokens");
+        let total_tokens = sum_metric(&repetitions, "total_tokens");
         let price = model.as_ref().and_then(|model| pricing.get(model));
         let estimated_cost = price.and_then(|price| {
             if repetitions.is_empty() {
@@ -4532,29 +4834,30 @@ impl VariantReportMetrics {
             repetitions: repetitions.len(),
             model,
             pricing_available: price.is_some(),
-            avg_wall_ms: sum_refs_metric(&repetitions, "wall_time_ms") / count,
-            avg_agent_ms: sum_refs_metric(&repetitions, "agent_wall_time_ms") / count,
-            avg_total_tokens: total_tokens / count,
+            avg_wall_ms: average("wall_time_ms"),
+            avg_agent_ms: average("agent_wall_time_ms"),
+            avg_total_tokens: average("total_tokens"),
             total_tokens,
             input_tokens,
             cached_input_tokens,
             output_tokens,
             reasoning_tokens,
             estimated_cost,
-            avg_tool_calls: sum_refs_metric(&repetitions, "tool_call_count") / count,
-            tool_errors: sum_refs_metric(&repetitions, "tool_error_count"),
-            permission_prompts: sum_refs_metric(&repetitions, "permission_prompt_count"),
+            avg_tool_calls: average("tool_call_count"),
+            tool_errors: sum_metric(&repetitions, "tool_error_count"),
+            permission_prompts: sum_metric(&repetitions, "permission_prompt_count"),
         }
     }
 }
 
-fn best_variant(result: &EvalRunResult) -> Option<&EvalVariantRunResult> {
-    result.variants.iter().max_by(|left, right| {
-        left.score
-            .overall
-            .partial_cmp(&right.score.overall)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    })
+/// The variant with the highest score among those that passed at least once.
+#[must_use]
+pub fn best_variant(result: &EvalRunResult) -> Option<&EvalVariantRunResult> {
+    result
+        .variants
+        .iter()
+        .filter(|variant| variant.outcome_counts().passed > 0)
+        .max_by(|left, right| left.score.overall.total_cmp(&right.score.overall))
 }
 
 fn variant_repetitions(variant: &EvalVariantRunResult) -> Vec<&EvalRepetitionResult> {
@@ -4565,31 +4868,17 @@ fn variant_repetitions(variant: &EvalVariantRunResult) -> Vec<&EvalRepetitionRes
         .collect()
 }
 
-fn sum_refs_metric(repetitions: &[&EvalRepetitionResult], metric_name: &str) -> f64 {
+/// Sum a metric over the repetitions that report it; `None` when none does.
+fn sum_metric(repetitions: &[&EvalRepetitionResult], metric_name: &str) -> Option<f64> {
     repetitions
         .iter()
         .filter_map(|repetition| repetition.measurements.get(metric_name).copied())
-        .sum()
+        .reduce(|sum, value| sum + value)
 }
 
-fn sum_repetition_metric(repetitions: &[EvalRepetitionResult], metric_name: &str) -> f64 {
-    repetitions
-        .iter()
-        .filter_map(|repetition| repetition.measurements.get(metric_name).copied())
-        .sum()
-}
-
-fn sum_variant_metric(variant: &EvalVariantRunResult, metric_name: &str) -> f64 {
-    variant
-        .cases
-        .iter()
-        .flat_map(|case| case.repetitions.iter())
-        .filter_map(|repetition| repetition.measurements.get(metric_name).copied())
-        .sum()
-}
-
-fn metric(measurements: &EvalMeasurementSet, metric_name: &str) -> f64 {
-    measurements.get(metric_name).copied().unwrap_or_default()
+/// Format a value, or say that there is none.
+fn or_na(value: Option<f64>, format: impl FnOnce(f64) -> String) -> String {
+    value.map_or_else(|| "n/a".to_owned(), format)
 }
 
 fn tool_metric_names(result: &EvalRunResult) -> Vec<String> {
@@ -4618,11 +4907,9 @@ fn max_repetition_metric<'a>(
     for variant in &result.variants {
         for case in &variant.cases {
             for repetition in &case.repetitions {
-                let value = repetition
-                    .measurements
-                    .get(metric_name)
-                    .copied()
-                    .unwrap_or_default();
+                let Some(value) = repetition.measurements.get(metric_name).copied() else {
+                    continue;
+                };
                 if best.is_none_or(|(_, _, _, best_value)| value > best_value) {
                     best = Some((
                         variant.variant_id.as_str(),
@@ -4780,6 +5067,14 @@ fn format_integer(value: f64) -> String {
     }
 }
 
+fn format_tenths(value: f64) -> String {
+    format!("{value:.1}")
+}
+
+fn format_hundredths(value: f64) -> String {
+    format!("{value:.2}")
+}
+
 fn format_metric_value(metric_name: &str, value: f64) -> String {
     if metric_name.ends_with("_ms") {
         format_duration_ms(value)
@@ -4819,10 +5114,18 @@ fn pass_rate(values: impl IntoIterator<Item = bool>) -> f64 {
     }
 }
 
+/// Average each metric over the repetitions that report it.
+///
+/// What a repetition recorded before it turned out not to be measured, such as zero tokens, says
+/// nothing about the subject, so only the runner's own `eval.` metrics count then.
 fn average_measurements(repetitions: &[&EvalRepetitionResult]) -> EvalMeasurementSet {
     let mut sums: BTreeMap<String, (f64, u32)> = BTreeMap::new();
     for repetition in repetitions {
+        let measured = repetition.effective_outcome() != EvalOutcome::NotMeasured;
         for (key, value) in &repetition.measurements {
+            if !measured && !key.starts_with("eval.") {
+                continue;
+            }
             let entry = sums.entry(key.clone()).or_default();
             entry.0 += value;
             entry.1 += 1;
@@ -4924,6 +5227,9 @@ fn relative_artifact(run_dir: &Path, kind: &str, path: &Path) -> EvalArtifactRef
 }
 
 #[cfg(test)]
+mod outcome_tests;
+
+#[cfg(test)]
 mod orchestration_tests;
 
 #[cfg(test)]
@@ -5011,7 +5317,12 @@ min = 1
             EvalExecutionBudget::new(Duration::from_secs(4)).unwrap(),
             || {
                 let output = execute_command_variant(
-                    &suite,
+                    RunContext {
+                        suite: &suite,
+                        suite_dir: root.path(),
+                        output_dir: root.path(),
+                        run_id: "run",
+                    },
                     &suite.cases[0],
                     &suite.variants[0],
                     1,
@@ -5358,6 +5669,7 @@ variants = ["nope"]
             variant_id: "priced".into(),
             repetition: 1,
             passed,
+            outcome: None,
             exit_code: Some(i32::from(!passed)),
             wall_time_ms: 1,
             timeout: None,
@@ -5414,6 +5726,7 @@ variants = ["nope"]
         EvalVariantRunResult {
             variant_id: id.to_string(),
             cases: Vec::new(),
+            not_run: vec![],
             pass_rate: 1.0,
             measurements: BTreeMap::from([(metric.to_string(), value)]),
             score: bcode_eval_models::EvalScore {
@@ -5756,6 +6069,49 @@ required = false
         assert!((measurements["total_tokens"] - 3_615.0).abs() < 1e-9);
         assert!((measurements["cache_write_input_tokens"] - 1_400.0).abs() < 1e-9);
         assert!((measurements["cached_input_tokens"] - 2_200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn token_usage_nobody_reported_is_not_zero() {
+        let tokens = [
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "cached_input_tokens",
+            "cache_write_input_tokens",
+            "reasoning_tokens",
+        ];
+        let variant: EvalVariant = serde_json::from_value(serde_json::json!({
+            "id": "v", "executor": "agent", "metadata": {
+                "input_cost_per_million_tokens": 2.0, "output_cost_per_million_tokens": 4.0
+            }
+        }))
+        .unwrap();
+        let mut silent = usage_event(1, "silent", 0, 0, 0, None);
+        if let bcode_session_models::SessionEventKind::ModelUsage { usage, .. } = &mut silent.kind {
+            *usage = bcode_session_models::SessionTokenUsage {
+                request_id: Some("silent".into()),
+                ..Default::default()
+            };
+        }
+        for events in [vec![], vec![silent.clone()]] {
+            let mut measurements = session_telemetry(&events).measurements;
+            add_cost_estimates(&variant, &mut measurements);
+            assert!(measurements.contains_key("tool_call_count"));
+            for name in tokens {
+                assert!(!measurements.contains_key(name), "{name}");
+            }
+            assert!(!measurements.keys().any(|key| key.contains("cost")));
+        }
+
+        let mut measurements =
+            session_telemetry(&[silent, usage_event(2, "r", 0, 0, 0, None)]).measurements;
+        assert!(measurements["input_tokens"].abs() < 1e-9);
+        assert!((measurements["total_tokens"] - 5.0).abs() < 1e-9);
+        assert!(!measurements.contains_key("cache_write_input_tokens"));
+        assert!(!measurements.contains_key("reasoning_tokens"));
+        add_cost_estimates(&variant, &mut measurements);
+        assert!((measurements["estimated_total_cost"] - 0.000_02).abs() < 1e-12);
     }
 
     #[test]

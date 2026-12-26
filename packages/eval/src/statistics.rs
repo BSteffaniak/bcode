@@ -23,6 +23,8 @@ fn outcome_rates(pairs: &[&Value], field: &str) -> Value {
     json!({
         "passed": rate(count("passed"), pairs.len()),
         "failed": rate(count("failed"), pairs.len()),
+        "timed_out": rate(count("timed_out"), pairs.len()),
+        "grader_error": rate(count("grader_error"), pairs.len()),
         "infrastructure_failure": rate(count("infrastructure_failure"), pairs.len()),
         "missing": rate(count("missing"), pairs.len()),
         "ambiguous_duplicate": rate(count("ambiguous_duplicate"), pairs.len()),
@@ -85,7 +87,7 @@ fn candidate_summary(id: &str, pairs: &[&Value]) -> Value {
             )
             .copied()
     };
-    json!({
+    let mut summary = json!({
         "candidate": id,
         "scheduled_trials": known_schedule.then_some(scheduled.len()),
         "retained_identity_trials": pairs.len(),
@@ -123,7 +125,13 @@ fn candidate_summary(id: &str, pairs: &[&Value]) -> Value {
         "successful_pair_latency_ratio_p50": quantile(50),
         "successful_pair_latency_ratio_p95": quantile(95), "speed_sample_count": ratios.len(),
         "noninferiority_established": false,
-    })
+    });
+    for side in ["candidate", "baseline"] {
+        let outcome = format!("{side}_outcome");
+        summary[format!("{side}_timed_out_trials")] = json!(count(&outcome, &json!("timed_out")));
+        summary[format!("{side}_grader_errors")] = json!(count(&outcome, &json!("grader_error")));
+    }
+    summary
 }
 
 pub fn describe(pairs: &[Value]) -> Value {
