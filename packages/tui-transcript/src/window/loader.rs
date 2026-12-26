@@ -24,11 +24,11 @@
 //!   sequence (the cursor).
 //! * `LiveState`: one forward read after the resident tail (W11).
 //!
-//! Window results always carry both session bounds (first and last available sequence) for the
-//! presentation-only position estimate (W12, X6). A bound the window read does not reach is
-//! read with one single-event probe at that end of the session (`limit = 1`, still an indexed
-//! bounded read), so a window in the middle of a long session places the scrollbar within the
-//! whole session instead of within the resident rows.
+//! `Head`, `Tail` and `Around` results carry both session bounds (first and last available
+//! sequence) for the presentation-only position estimate (W12, X6). A bound their read does not
+//! reach is read with one single-event probe at that end of the session (`limit = 1`, still an
+//! indexed bounded read), so a window in the middle of a long session places the scrollbar
+//! within the whole session instead of within the resident rows.
 
 use std::future::Future;
 
@@ -83,7 +83,7 @@ pub struct HistoryLoadRequest {
     /// The engine request, stamped with its window generation.
     pub request: HostRequest,
     /// Newest resident canonical sequence when the request was started; `LiveState` reads the
-    /// events after it (W11).
+    /// events after it (W11), and nothing when this is `None`.
     pub resident_last: Option<u64>,
 }
 

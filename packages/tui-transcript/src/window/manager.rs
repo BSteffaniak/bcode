@@ -75,7 +75,7 @@ pub enum LiveOutcome {
     Buffered,
     /// Not applied: the window is detached (W2); newer activity was recorded.
     Detached,
-    /// A durable event already resident; never re-applied (SD1).
+    /// A durable event at or before the last resident sequence; never applied (SD1).
     Duplicate,
 }
 

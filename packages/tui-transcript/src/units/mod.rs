@@ -43,7 +43,9 @@ pub enum BoundaryEdge {
 pub enum UnitKey {
     /// One transcript item (or a member of an expanded group).
     Item(TranscriptViewItemId),
-    /// Header of a group, keyed by its first member id.
+    /// Header of a group, keyed by the id of its first item
+    /// ([`DisclosureTarget::Group`](structure::DisclosureTarget::Group) uses the first member,
+    /// which may differ).
     GroupHeader(TranscriptViewItemId),
     /// "N hidden" marker, keyed by its first hidden item id.
     HiddenMarker(TranscriptViewItemId),
@@ -99,7 +101,8 @@ pub enum UnitKind {
     GroupHeader {
         /// Number of member items.
         members: u64,
-        /// Whether member units follow the header.
+        /// Whether the group is expanded; summarized and revealed members follow the header
+        /// even when it is not.
         expanded: bool,
     },
     /// Marker for `count` hidden items.
@@ -124,7 +127,8 @@ pub struct UnitEntry {
     /// `None` for live-only items, boundary rows, local rows and undelivered input shown at the
     /// tail.
     pub sequence: Option<u64>,
-    /// Whether the unit (or any member) is streaming.
+    /// Whether the unit (or, for a group header, any member) is streaming; always `false` for
+    /// hidden markers.
     pub streaming: bool,
     /// Role for automatic navigation (C10–C13).
     pub role: UnitRole,
@@ -287,7 +291,8 @@ impl Units {
     }
 
     /// The unit currently representing a transcript item: the item's own unit, or the group
-    /// header or hidden marker it is folded into (U2). `None` when the item is not resident.
+    /// header or hidden marker it is folded into (U2). `None` when the item is not resident or
+    /// renders nothing (withdrawn input, hidden reasoning).
     #[must_use]
     pub fn owner_unit(&self, id: &TranscriptViewItemId) -> Option<&UnitKey> {
         self.owners.get(id)

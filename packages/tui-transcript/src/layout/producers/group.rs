@@ -141,7 +141,7 @@ pub fn marker_header_line(
 pub struct ActivitySlots {
     /// Reserve a one-cell spinner slot.
     pub spinner: bool,
-    /// Reserve an elapsed-label slot counting from this wall-clock start.
+    /// Reserve an elapsed-label slot counting from this wall-clock start, in milliseconds.
     pub elapsed_from: Option<u64>,
 }
 

@@ -47,7 +47,8 @@ pub enum AutoAction {
     },
     /// A sticky hold becomes non-sticky because a non-assistant unit arrived (T6).
     Unstick,
-    /// A non-sticky hold overflowed the viewport: follow the latest bottom (T4).
+    /// Follow the latest bottom: a non-sticky hold overflowed the viewport (T4), or a
+    /// submission arrived under [`FollowPolicy::Latest`].
     Handoff,
     /// Grace defers admission of an arrived assistant segment so the newest one can be
     /// revealed once when grace ends (T24, N5).

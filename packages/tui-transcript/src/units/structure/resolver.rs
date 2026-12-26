@@ -915,6 +915,9 @@ impl StructureResolver {
     }
 
     /// The unit presenting a disclosure target: the item unit, or the group header.
+    ///
+    /// A resident item folded into another unit still yields its item key; see
+    /// [`Units::owner_unit`](crate::units::Units::owner_unit).
     #[must_use]
     pub fn target_unit(&self, target: &DisclosureTarget) -> Option<UnitKey> {
         match target {

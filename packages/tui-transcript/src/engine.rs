@@ -324,7 +324,8 @@ impl TranscriptEngine {
         self.focus.chat()
     }
 
-    /// Transcript viewport geometry.
+    /// Content viewport geometry: the transcript region less the latest-bar row and scrollbar
+    /// gutter. Not the value to pass back to [`Self::resize`].
     #[must_use]
     pub const fn geometry(&self) -> ViewportGeometry {
         self.geometry
@@ -504,10 +505,10 @@ impl TranscriptEngine {
     }
 
     /// The host's live input lost continuity (its feed skipped inputs) while the window is
-    /// detached: a `Newer` page or `LiveState` read in flight rehydrates live state instead
-    /// of going live with the inputs buffered since its request (W2, W11). A live window is
-    /// resynchronized by the host with [`Self::attach`] (W10). Returns whether an in-flight
-    /// request was affected.
+    /// detached: instead of going live with the inputs buffered since its request (W2, W11),
+    /// a `Newer` page in flight then ends by rehydrating live state, and a `LiveState` read in
+    /// flight leaves the window detached. A live window is resynchronized by the host with
+    /// [`Self::attach`] (W10). Returns whether an in-flight request was affected.
     pub fn interrupt_live_buffer(&mut self) -> bool {
         self.window.interrupt_live_buffer()
     }
@@ -588,8 +589,9 @@ impl TranscriptEngine {
         Ok(update)
     }
 
-    /// Resize the transcript viewport. A width change re-measures resident units (L9); keyed
-    /// anchors keep the reading position (P1).
+    /// Resize the transcript region; pass it whole, as the engine takes out the latest-bar row
+    /// and scrollbar gutter. A width change re-measures resident units (L9); keyed anchors
+    /// keep the reading position (P1).
     pub fn resize(&mut self, geometry: ViewportGeometry, at: Instant) -> EngineUpdate {
         self.observe_time(at);
         // `geometry` is the full transcript region; the effective viewport excludes the

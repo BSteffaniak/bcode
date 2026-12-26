@@ -199,6 +199,9 @@ pub enum NavIntent {
         pages: i32,
     },
     /// Automatic reveal (submission: not sticky; assistant segment: sticky).
+    ///
+    /// For a unit that is not visible yet, a sticky reveal is ignored and a non-sticky one is
+    /// queued.
     RevealItem {
         /// Unit to reveal.
         item: UnitKey,

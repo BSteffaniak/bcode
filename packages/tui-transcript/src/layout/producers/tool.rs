@@ -27,7 +27,8 @@
 //! region (X1). Output text is source-mapped by byte ([`SourcePosition::ShellByte`]), diff
 //! bodies by diff line ([`SourcePosition::DiffLine`]); argument, metadata and plugin rows are
 //! rendered selection fragments. Running and waiting units reserve paint slots on the header
-//! row for the spinner and elapsed time (L5); nothing reads a clock.
+//! row for the spinner and elapsed time (a template header, the spinner only) (L5); nothing
+//! reads a clock.
 //!
 //! Status selects the theme container (`tool.<status>`), reshaped by chrome
 //! `borders.tool` (`none` drops it, `left` draws a leading bar, framed styles draw a
@@ -301,7 +302,7 @@ pub struct ToolAnatomy {
     pub header: HeaderData,
     /// Producer-supplied one-line summary (`plugin` summary source).
     pub summary: Option<String>,
-    /// Ordered sections.
+    /// Ordered sections; those with a blank body are not shown.
     pub sections: Vec<Section>,
 }
 
@@ -991,7 +992,8 @@ pub fn tool_anatomy(item: &TranscriptViewItem, facts: Option<&UnitFacts>) -> Too
 /// * unset: the theme recipe unchanged;
 /// * `none`: no container;
 /// * `left`: a leading bar, keeping the recipe's padding;
-/// * framed styles: a full-width panel bordered on all sides with the chrome glyphs.
+/// * `rules`: a full-width panel with rules above and below;
+/// * other framed styles: a full-width panel bordered on all sides with the chrome glyphs.
 #[must_use]
 pub fn tool_container(
     theme: &ResolvedThemeDefinition,
@@ -1055,7 +1057,8 @@ fn first_line(anatomy: &ToolAnatomy, presentation: &ResolvedPresentation) -> Opt
 }
 
 /// One-line summary from the presentation's ordered sources (`plugin`, `first_line`,
-/// `template`); whitespace runs collapse to single spaces.
+/// `template`); whitespace runs collapse to single spaces, except in `first_line`, which is
+/// only trimmed.
 #[must_use]
 pub fn summary_text(anatomy: &ToolAnatomy, presentation: &ResolvedPresentation) -> Option<String> {
     let one_line = |text: String| {

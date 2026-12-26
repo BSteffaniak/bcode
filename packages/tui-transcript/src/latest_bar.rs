@@ -34,7 +34,8 @@ pub struct LatestBarState {
     pub rows_below_latest: u64,
     /// When hidden content last regenerated while the bar was shown (C20); drives the glow.
     pub activity_at: Option<Instant>,
-    /// Glow intensity, `1..=8` while activity is recent, `0` without activity (C21).
+    /// Glow intensity, `1..=8` once there is activity, else `0` (C21). It does not decay with
+    /// time.
     pub burst: u8,
 }
 

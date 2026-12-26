@@ -88,7 +88,7 @@ use crate::layout::geometry::{
     SelectableRun, SelectableRunKind, SelectableText, SourceRow, SourceRows,
 };
 
-/// Rows reserved for one inline image placeholder (L8).
+/// Rows reserved for one inline image placeholder while images are enabled, else one (L8).
 pub const IMAGE_RESERVED_ROWS: u16 = 4;
 
 /// Rows reserved for one Mermaid diagram placeholder (L8).

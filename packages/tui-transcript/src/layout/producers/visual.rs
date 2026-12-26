@@ -384,7 +384,8 @@ impl VisualRows {
     }
 
     /// Return plugin rows ([`Self::plugin`]) that also paint the visual's images and register
-    /// its action regions over the cells they show.
+    /// its action regions over the cells they show. Ignored unless [`Self::plugin`] was applied
+    /// first.
     #[must_use]
     pub fn placements(mut self, placements: Arc<VisualPlacements>) -> Self {
         if let Some(plugin) = self.plugin.as_mut() {
