@@ -22,21 +22,29 @@ pub enum SettingsInheritance {
     Native,
     ExplicitSources,
 }
-/// Complete child environment. No ambient variables are inherited by the process.
+/// Child environment, to which the driver adds only its own `CLAUDE_*` variables. No ambient
+/// variables are inherited by the process.
 /// Do not log this value: it can contain credentials.
 #[derive(Clone, Default)]
 pub struct NativeEnvironment(pub BTreeMap<String, String>);
 /// Memory and concurrency bounds, not completion timers.
 #[derive(Clone, Debug)]
 pub struct Limits {
-    /// Largest native frame read; a longer one is skipped with a notice.
+    /// Largest native frame read; a longer one is skipped with a notice. Also bounds outgoing
+    /// frames and the output of the `auth status` probe made at launch.
     pub frame_bytes: usize,
     /// Bytes of native frames held for a consumer that has fallen behind.
     pub queued_event_bytes: usize,
+    /// Outgoing frames that may wait to be written.
     pub queued_writes: usize,
+    /// Control requests that may await a response at once.
     pub pending_requests: usize,
+    /// Unanswered native callbacks; further ones are refused.
     pub active_callbacks: usize,
+    /// Native tasks tracked for settlement; beyond this, settlement is reported as unsupported.
     pub active_tasks: usize,
+    /// Deadline for each wait on the native process, such as a probe, write or response. It does
+    /// not limit how long a turn may run.
     pub request_timeout: Duration,
 }
 impl Default for Limits {
@@ -63,11 +71,14 @@ pub struct LaunchOptions {
     /// accepted at launch (version drift); the probed version is what sessions report.
     pub expected_version: String,
     pub cwd: PathBuf,
+    /// Claude Code's configuration directory, passed as `CLAUDE_CONFIG_DIR` unless it is the
+    /// default one (see [`is_default_config_directory`]).
     pub config_directory: PathBuf,
     pub environment: NativeEnvironment,
     pub billing_route: BillingRoute,
     pub settings: SettingsInheritance,
-    /// Used only with `ExplicitSources`; empty disables optional settings sources.
+    /// Used only with `ExplicitSources`; empty disables optional settings sources. Each entry is
+    /// `user`, `project` or `local`.
     pub setting_sources: Vec<String>,
     /// A specific native identity, never `--continue` or most-recent selection.
     pub resume_session_id: Option<String>,

@@ -6,9 +6,9 @@ use tokio::process::Command;
 /// Native `--version` outputs whose stream-json, settlement and model-selection contracts
 /// were behaviorally tested against this driver.
 ///
-/// Membership gates verified features (exact execution tracking, advertised alias
-/// resolution, setup attestations). Other parseable versions still launch, but only with
-/// the conservative unverified contracts.
+/// Membership gates verified features (exact execution tracking, setup attestations). Other
+/// parseable versions still launch without those. Advertised model alias resolution is not
+/// gated on membership: every parseable version gets it.
 pub const TESTED_VERSIONS: &[&str] = &["2.1.308 (Claude Code)"];
 
 /// Whether an exact native `--version` output is in [`TESTED_VERSIONS`].
@@ -20,7 +20,8 @@ pub fn is_tested_version(version: &str) -> bool {
 /// Inspect one explicitly resolved executable using only the caller's trusted environment.
 /// This observation is not an exact-version capability attestation.
 /// # Errors
-/// Process failure, timeout, invalid version shape or bounded output overflow.
+/// Relative executable or working directory, process failure, timeout, invalid version shape or
+/// bounded output overflow.
 pub async fn installed_version(
     executable: &Path,
     cwd: &Path,
@@ -72,7 +73,9 @@ pub fn parse_version(output: &[u8]) -> Result<String, Error> {
 /// Inspect local native-account readiness, without granting runtime/login capability support.
 /// Unknown protocol shapes are rejected rather than guessed.
 /// # Errors
-/// Exact version changed, native process failed, namespace mismatch or malformed status.
+/// Billing route other than `NativeAccount`, invalid configuration, failed version probe,
+/// native process failure, timeout, bounded output overflow, mismatched namespace or exit
+/// status, or malformed status.
 pub async fn inspect_installed_account(options: &LaunchOptions) -> Result<AuthStatus, Error> {
     if options.billing_route != crate::BillingRoute::NativeAccount {
         return Err(Error::InvalidConfiguration(

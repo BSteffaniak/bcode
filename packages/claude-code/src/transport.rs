@@ -219,7 +219,8 @@ pub enum IdentityState {
     Unselected,
     /// Launch selection only, not native acceptance or transcript existence.
     Prepared { requested_session_id: String },
-    /// A native system init frame (or explicit initialization identity) matched selection.
+    /// A native system init frame, explicit initialization identity or attributed frame
+    /// reported this identity, which matched any selection.
     Confirmed { native_session_id: String },
     /// Process/protocol loss or mismatch; prior observations do not establish live association.
     Uncertain,
@@ -228,7 +229,8 @@ pub enum IdentityState {
 /// proof of a durable transcript, assignment completion, or successful resumption of work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitializedSession {
-    /// Identity echoed by the native control response or top-level system init frame.
+    /// Identity reported by the native control response, a top-level system init frame or an
+    /// attributed frame.
     pub native_session_id: String,
 }
 /// Acknowledges only that a JSONL frame was written, never native acceptance or no effects.
@@ -352,9 +354,10 @@ impl Drop for ControlTicket {
     }
 }
 impl ClaudeSession {
-    /// Verify the explicit CLI version, then start continuously drained bounded IO.
+    /// Verify the CLI version and local sign-in, then start continuously drained bounded IO.
     /// # Errors
-    /// Invalid selection, version mismatch, process creation failure or invalid limits.
+    /// Invalid configuration or limits, unverified auth status support (native account), not
+    /// signed in, failed version or status probe, or process creation failure.
     pub async fn spawn(options: LaunchOptions) -> Result<Self, Error> {
         Self::spawn_selected(options, Vec::new(), None, false).await
     }
@@ -381,7 +384,7 @@ impl ClaudeSession {
     /// Launch with bounded in-process SDK MCP server names. `McpMessage` callbacks
     /// are routed to the caller; this library never executes tools itself.
     /// # Errors
-    /// Same as `spawn`, or invalid/duplicate server identities.
+    /// Same as `spawn`, or more than 32 or invalid/duplicate server identities.
     pub async fn spawn_with_sdk_servers(
         options: LaunchOptions,
         servers: Vec<String>,
@@ -404,7 +407,8 @@ impl ClaudeSession {
         }
         Self::spawn_selected(options, servers, Some(native_session_id.to_owned()), false).await
     }
-    /// Create a fresh session with native tools and MCP disabled at launch.
+    /// Create a fresh session with native tools, MCP, slash commands and session persistence
+    /// disabled at launch.
     /// This is not a general no-effects sandbox or a settlement capability claim:
     /// managed hooks/configuration still require independent trust and observation.
     /// # Errors
@@ -524,7 +528,8 @@ impl ClaudeSession {
     }
     /// Receive bounded observations. No callbacks block the native reader.
     /// # Errors
-    /// Capacity/protocol faults terminate transport, while preserving uncertainty.
+    /// Once the transport has ended and queued events are drained: `Closed`, or the `Protocol`,
+    /// `Capacity` or `SessionIdentity` fault that terminated it.
     pub async fn next_event(&mut self) -> Result<Event, Error> {
         match self.events.recv().await {
             Some(event) => Ok(event),
@@ -725,7 +730,8 @@ impl ClaudeClient {
     /// Wait for confirmed identity after custom control initialization (for example hooks).
     /// Does not consume the observation queue or send a native request.
     /// # Errors
-    /// Uninitialized transport, missing identity within the bound, or contradictory identity.
+    /// Uninitialized or faulted transport, missing identity within the bound, or contradictory
+    /// identity.
     pub async fn wait_session_identity(&self) -> Result<InitializedSession, Error> {
         if self.shared.initialized.load(Ordering::Acquire) != 2 {
             return Err(Error::InvalidConfiguration(
@@ -838,7 +844,9 @@ impl ClaudeClient {
     }
     /// Submit text on the initialized stream; no native acceptance is inferred from writing.
     /// # Errors
-    /// Closed/uninitialized transport, oversized frame, full queue, or uncertain delivery.
+    /// Closed/uninitialized transport, invalid or mismatched session ID, active foreground turn
+    /// or unanswered callback (catalog listing excepted), mixed attributed and legacy sends,
+    /// oversized frame, full queue, or uncertain delivery.
     pub async fn submit(
         &self,
         text: &str,
@@ -848,8 +856,9 @@ impl ClaudeClient {
     }
     /// Submit one exact client-selected attempt UUID, retained before enqueueing.
     /// The UUID is a correlation key, never a native turn ID. A failed/uncertain
-    /// write does not release it or authorize retry. At most 256 live/recent UUIDs
-    /// are retained; explicit acknowledged retirement permits longer sessions.
+    /// write does not release it or authorize retry. At most 256 live UUIDs, plus the
+    /// 256 most recently retired, are retained; explicit acknowledged retirement
+    /// permits longer sessions.
     /// Callers must not mix attributed and legacy sends.
     /// # Errors
     /// Same as `submit`, plus reused UUID or exhausted retained-attempt capacity.
@@ -861,7 +870,8 @@ impl ClaudeClient {
     ) -> Result<DeliveryReceipt, Error> {
         self.submit_inner(text, native_session_id, Some(uuid)).await
     }
-    /// Read native MCP status and return only the host-tools connection category.
+    /// Read native MCP status and return only the host-tools connection category: `connected`,
+    /// `failed`, `pending`, `disabled`, `needs_auth`, `missing` or `unknown`.
     /// Raw native errors, server URLs and account metadata are never returned.
     /// # Errors
     /// Uninitialized/closed transport, unsupported native operation or bounded timeout.
@@ -887,7 +897,8 @@ impl ClaudeClient {
     /// Deliver catalog-change notifications using retained, bounded control requests.
     /// Acknowledgement proves receipt only, not catalog discovery. Call outside service/queue locks.
     /// # Errors
-    /// Returns sanitized rejection, closed transport, capacity or uncertain timeout. Never retries.
+    /// Returns sanitized rejection, uninitialized or closed transport, capacity or uncertain
+    /// timeout. Never retries.
     pub async fn refresh_sdk_catalogs_acknowledged(&self) -> Result<(), Error> {
         if !self.is_control_ready() {
             return Err(Error::InvalidConfiguration("not initialized"));
@@ -909,7 +920,8 @@ impl ClaudeClient {
     /// Never waits for native discovery or callbacks; callers may hold a plugin service
     /// lock, but must release their queue mutex before calling. This grants no authority.
     /// # Errors
-    /// Closed transport or bounded write-queue capacity pressure.
+    /// Uninitialized or faulted transport (`InvalidConfiguration`), closed writer, or bounded
+    /// frame or write-queue capacity pressure.
     pub fn refresh_sdk_catalogs(&self) -> Result<(), Error> {
         if !self.is_control_ready() {
             return Err(Error::InvalidConfiguration("not initialized"));
@@ -984,7 +996,8 @@ impl ClaudeClient {
     }
     /// Respond once to a still-live callback. Cancellation and response admission are serialized.
     /// # Errors
-    /// Stale identity, mismatched response kind, bound exceeded or uncertain delivery.
+    /// Faulted transport, stale identity, mismatched response kind, bound exceeded or uncertain
+    /// delivery.
     pub async fn respond(
         &self,
         request_id: &str,
@@ -1129,8 +1142,9 @@ async fn read_stdout(
     });
 }
 
-/// Apply a routing failure; returns whether the transport faulted. Only a native identity
-/// mismatch or a consumer that stopped draining is a fault.
+/// Apply a routing failure; returns whether the transport faulted. Routing fails on a missing,
+/// invalid or mismatched native identity, a consumer that stopped draining, or an SDK startup
+/// reply that cannot be queued.
 fn fault_on(shared: &Shared, result: Result<(), Error>) -> bool {
     let Err(error) = result else {
         return false;
@@ -1386,9 +1400,8 @@ fn route(value: Value, shared: &Shared, events: &EventSender) -> Result<(), Erro
     route_frame(value, 512, shared, events)
 }
 
-/// Route one native frame of `bytes` bytes. Only a native session identity mismatch and a
-/// consumer that stopped draining are faults; a frame the adapter does not understand is
-/// relayed as a notice and the session continues.
+/// Route one native frame of `bytes` bytes. Errors are the faults listed on [`fault_on`]; a
+/// frame the adapter does not understand is relayed as a notice and the session continues.
 fn route_frame(
     value: Value,
     bytes: usize,

@@ -106,10 +106,13 @@ impl NativeLoginHandoff {
     }
 }
 /// Query native local status in the exact launch namespace, never scrape credential stores.
-/// Requires a tested version whose status returns `configDirectory` (v2.1.268+).
+/// Requires `auth_support` other than `Unknown`, attesting a version whose status returns
+/// `configDirectory` (v2.1.268+). With `BillingRoute::ApiKey` native status is not queried: once
+/// the configuration and version checks pass, an API key sign-in is reported.
 /// # Errors
-/// Unsupported auth mode, version mismatch, malformed/mismatched namespace or billing route,
-/// process failure, timeout or bounded output overflow. Native payloads are not included in errors.
+/// Unverified status support, invalid configuration, failed version probe, malformed status,
+/// mismatched namespace or exit status, process failure, timeout or bounded output overflow.
+/// Native payloads are not included in errors.
 pub async fn auth_status(options: &LaunchOptions) -> Result<AuthStatus, Error> {
     probed_auth_status(options).await.map(|(status, _)| status)
 }
@@ -179,7 +182,8 @@ pub fn validated_status(
 /// Explicitly begin native interactive login in the same credential namespace.
 /// This is a terminal handoff, not structured auth continuation. Caller must authorize it.
 /// # Errors
-/// Unverified handoff support, API-billing selection, invalid configuration or process failure.
+/// Unverified handoff support, API-billing selection, invalid configuration, failed version
+/// probe or process failure.
 pub async fn login_handoff(options: &LaunchOptions) -> Result<NativeLoginHandoff, Error> {
     if options.auth_support != NativeAuthSupport::VerifiedStatusAndLogin
         || options.billing_route != BillingRoute::NativeAccount

@@ -21,10 +21,16 @@ pub enum SessionState {
 /// Conservative current transport observation, not a durable assignment verdict.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Settlement {
+    /// Settlement cannot be determined: support was not attested, or native tasks are of an
+    /// unknown kind or too many to track.
     Unsupported,
+    /// Not shown to be settled; also reported before any work.
     Running,
+    /// The native session or an unanswered callback is waiting on the host.
     RequiresAction,
+    /// Idle after a result, with no tracked or background work and nothing queued.
     Settled,
+    /// The transport was lost or faulted.
     Uncertain,
 }
 /// Native permission modes supported without bypassing approval policy.
@@ -52,9 +58,11 @@ pub enum ControlRequest {
         model: String,
     },
 }
-/// Hook registrations are supplied before initialization; callbacks are delivered independently.
+/// Hook registrations are supplied with the initialize request; callbacks are delivered
+/// independently.
 #[derive(Clone, Debug, Serialize)]
 pub struct HookMatcher {
+    /// Native pattern selecting what the hooks apply to, such as tool names.
     pub matcher: Option<String>,
     #[serde(rename = "hookCallbackIds")]
     pub callback_ids: Vec<String>,
@@ -78,7 +86,8 @@ pub enum CallbackRequest {
         message: Value,
     },
 }
-/// Callback responses are matched against the original callback variant.
+/// Callback responses are matched against the original callback variant, except `Error`, which
+/// rejects the callback with an error and is accepted for every request kind.
 #[derive(Clone, Debug)]
 pub enum CallbackResponse {
     Allow { updated_input: Value },
@@ -114,7 +123,8 @@ pub enum NativeMessage {
     User(Value),
     Result(Value),
     Stream(Value),
-    /// Native lifecycle/rate-limit metadata; neither a turn nor settlement proof.
+    /// Native lifecycle/rate-limit metadata, other informational or unknown frames, and adapter
+    /// notices ([`crate::ADAPTER_NOTICE_TYPE`]); neither a turn nor settlement proof.
     Notice(Value),
 }
 /// A bounded stream item; callback IDs are valid only in this process generation.

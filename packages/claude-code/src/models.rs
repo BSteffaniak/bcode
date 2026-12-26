@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 /// Native-advertised metadata is not an account-access guarantee.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeModel {
+    /// The key that selects this model.
     pub value: String,
     pub display_name: String,
     pub description: Option<String>,
@@ -19,7 +20,7 @@ pub struct NativeModelSelection {
     pub effective: Option<String>,
 }
 
-/// Exact native protocol capability; unknown versions retain strict identity matching.
+/// Native protocol capability; unparseable version output retains strict identity matching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelSelectionContract {
     ExactIdentity,
@@ -151,7 +152,8 @@ impl ClaudeClient {
     /// advertised route aliases use only the verified native acknowledgment contract;
     /// no catalog alias resolution, unknown-key fallback, retry or inference is performed.
     /// # Errors
-    /// Missing discovery, unknown model, native rejection or uncertain transport outcome.
+    /// Not control-ready or a prompt already submitted, missing discovery, unknown model, native
+    /// rejection, mismatched effective model or uncertain transport outcome.
     /// A failure terminates this transport so it cannot later submit with a native default.
     pub async fn select_model_before_prompt(
         &self,
@@ -182,8 +184,9 @@ impl ClaudeClient {
     /// control response; it is not proof that a later turn used the model. A rejected or
     /// ambiguous switch is reported, never retried, and does not terminate the session.
     /// # Errors
-    /// `InvalidConfiguration` while a turn is active or for an unadvertised key; native
-    /// rejection or a mismatched effective model as `Protocol`; uncertain transport outcome.
+    /// `InvalidConfiguration` when not control-ready, while a turn is active or for an
+    /// unadvertised key; native rejection or a mismatched effective model as `Protocol`;
+    /// uncertain transport outcome.
     pub async fn select_model(
         &self,
         models: &[NativeModel],

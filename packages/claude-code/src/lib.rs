@@ -17,7 +17,8 @@ mod setup_token;
 pub use setup_token::parse_setup_token;
 mod transport;
 
-/// Notice type of a native frame the adapter skipped; see the notice's `code`.
+/// Notice type of a native frame the adapter skipped, refused or could not fully use; see the
+/// notice's `code`.
 pub const ADAPTER_NOTICE_TYPE: &str = "bcode_adapter_notice";
 
 pub use attribution::{AttributionStage, SubmissionAttribution, SubmissionUuid};
@@ -40,13 +41,15 @@ pub use transport::{
 /// Transport errors deliberately omit native output and credential-bearing payloads.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Configuration does not establish a safe supported launch.
+    /// The launch configuration is unsupported, or an operation is not allowed with it or in the
+    /// current state.
     #[error("invalid Claude Code launch: {0}")]
     InvalidConfiguration(&'static str),
     /// A native I/O operation failed. Delivery may already have happened.
     #[error("Claude Code I/O failed")]
     Io(#[from] std::io::Error),
-    /// Native protocol is malformed or outside negotiated support.
+    /// Native data or an identifier is malformed or unsupported, the native tool answered with
+    /// an error, or a submission UUID was reused.
     #[error("unsupported or malformed Claude Code protocol")]
     Protocol,
     /// A configured memory/concurrency bound was exceeded.
@@ -64,7 +67,8 @@ pub enum Error {
     /// No native-confirmed identity arrived, or it contradicted the requested association.
     #[error("Claude Code session identity is missing or mismatched")]
     SessionIdentity,
-    /// Native CLI version differs from the explicit compatibility declaration.
+    /// The `--version` probe failed, or its output is neither the expected version nor a
+    /// well-formed `X.Y.Z (Claude Code)`.
     #[error("Claude Code executable version mismatch")]
     VersionMismatch,
 }
