@@ -19,15 +19,15 @@ pub struct Config {
     pub scope: SearchPathsScope,
     /// Include dot entries only when the daemon policy also authorizes them.
     pub include_hidden: bool,
-    /// Maximum displayed candidates, additionally bounded by the composer request.
+    /// Maximum displayed candidates (1 to 64), additionally bounded by the composer request.
     pub max_results: u64,
-    /// Maximum examined entries.
+    /// Maximum examined entries (1 to 250,000).
     pub max_entries: u64,
-    /// Maximum subtree depth.
+    /// Maximum subtree depth (1 to 64).
     pub max_depth: u64,
-    /// Cooperative search deadline in milliseconds.
+    /// Cooperative search deadline in milliseconds (1 to 1000).
     pub timeout_ms: u64,
-    /// Maximum path-only discovery storage.
+    /// Maximum path-only discovery storage in bytes (1024 to 33,554,432).
     pub max_bytes: u64,
 }
 
@@ -49,8 +49,9 @@ impl Default for Config {
 ///
 /// # Errors
 /// Rejects invalid composer requests, local grammar mismatches, queries over
-/// 1024 bytes, unknown scopes or actions, and attempts to navigate outside the
-/// workspace. No workspace root is accepted.
+/// 1024 bytes, unknown scopes or actions, queries starting with a `.` component
+/// (such as `./src`) and attempts to navigate outside the workspace. No
+/// workspace root is accepted.
 pub fn prepare(
     request: &ComposerSearchRequest,
     config: &Config,

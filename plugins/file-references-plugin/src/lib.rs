@@ -88,7 +88,8 @@ impl PluginComposerContributor for FileReferenceContributor {
 ///
 /// # Errors
 /// Returns the registry's conflict or invalid-kind error. The keymap actions are
-/// added first and remain in the registry on error.
+/// added first and remain in the registry on error. A conflict also leaves
+/// [`ACTIVATION_KIND`] unavailable.
 #[cfg(feature = "tui")]
 pub fn register_tui(
     registry: &mut bcode_plugin_sdk::tui::PluginTuiRegistry,

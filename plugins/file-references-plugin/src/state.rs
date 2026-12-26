@@ -7,9 +7,13 @@ use bcode_plugin_sdk::composer::{
 
 /// Build a candidate from a service-provided path, without accessing that path.
 ///
+/// The `id`, and `path` as the label, are not checked against the limits of
+/// [`ComposerSnapshot::validate_for`](bcode_plugin_sdk::composer::ComposerSnapshot::validate_for).
+///
 /// # Errors
-/// Rejects invalid requests or paths, edits exceeding composer bounds, or a
-/// document revision that cannot be advanced.
+/// Rejects invalid requests, paths that
+/// [`encode_path`](crate::grammar::encode_path) rejects, edits exceeding
+/// composer bounds, or a document revision that cannot be advanced.
 pub fn path_candidate(
     request: &ComposerSearchRequest,
     id: String,
