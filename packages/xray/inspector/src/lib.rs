@@ -20,7 +20,8 @@ pub enum InspectorError {
     /// Public application boundary did not complete successfully.
     #[error("inspector application operation unavailable")]
     Application,
-    /// Local asset or host operation failed.
+    /// The host task did not complete or its outcome was already taken, or an I/O error was
+    /// converted. Asset and listener setup failures are reported as `InvalidArguments`.
     #[error("inspector local resource unavailable")]
     Local,
 }
@@ -35,10 +36,10 @@ impl From<std::io::Error> for InspectorError {
     }
 }
 
-/// Browser access policy for the loopback inspector.
+/// Browser access policy for the inspector.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PairingMode {
-    /// Any local visitor may open the selected observation.
+    /// Any visitor who can reach the listener may open the selected observation.
     #[default]
     Open,
     /// Require a short-lived single-use launch ticket or code.
@@ -52,11 +53,13 @@ pub struct LaunchOptions {
     pub asset_dir: Option<PathBuf>,
     /// Leave browser opening to the caller; pairing remains available.
     pub no_open: bool,
-    /// Explicit permission to request sensitive capture.
+    /// Explicit permission to request sensitive capture. Ignored by [`start_demo`], which
+    /// always enables deep capture of its synthetic data.
     pub deep: bool,
     /// Finite host lifetime; expiry only stops observation.
     pub lifetime_seconds: u64,
-    /// Explicitly open browser on serving host even over SSH.
+    /// Explicitly open browser on serving host even over SSH. No browser is opened for a
+    /// non-loopback listener or when `no_open` is set.
     pub local_browser: bool,
     /// Listener interface; defaults to IPv4 loopback.
     pub host: std::net::IpAddr,
@@ -92,20 +95,23 @@ pub struct InspectorHandle {
 impl InspectorHandle {
     /// Stop observation and await owned resource cleanup.
     /// # Errors
-    /// Returns failure when host settlement or endpoint revocation cannot be confirmed.
+    /// Returns failure when the host fails, when host settlement or endpoint revocation cannot
+    /// be confirmed, or when [`Self::settled`] already took the outcome.
     pub async fn stop(mut self) -> Result<(), InspectorError> {
         self.shutdown.send_replace(true);
         self.wait_task().await
     }
-    /// Wait until explicit stop, expiry, or host failure.
+    /// Wait until expiry or host failure. Dropping this future requests cleanup.
     /// # Errors
-    /// Returns secret-safe host or cleanup failure.
+    /// Returns secret-safe host or cleanup failure, or an error when [`Self::settled`] already
+    /// took the outcome.
     pub async fn wait(mut self) -> Result<(), InspectorError> {
         self.wait_task().await
     }
     /// Observe settlement without consuming the handle; cancellation retains cleanup ownership.
     /// # Errors
-    /// Reports host or join failure without exposing credentials.
+    /// Reports host or join failure without exposing credentials. Fails if an earlier call
+    /// already took the outcome.
     pub async fn settled(&mut self) -> Result<(), InspectorError> {
         let result = self.task.as_mut().ok_or(InspectorError::Local)?.await;
         let _settled = self.task.take();

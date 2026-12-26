@@ -1,4 +1,5 @@
-//! Isolated synthetic observation source. No session client, provider, or canonical storage.
+//! Observation sources: a live X-ray client, or an isolated synthetic demo that uses no session
+//! client, provider, or canonical storage.
 use bcode_client::xray::{XrayClient, XrayStream};
 use bcode_xray_models::{
     XrayEnvelope, XrayFinalization, XrayObserveRequest, XrayPayloadRange, XrayReadPayloadRequest,

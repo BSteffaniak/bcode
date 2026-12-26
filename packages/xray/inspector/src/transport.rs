@@ -1,4 +1,4 @@
-//! Bounded loopback transport admission; permits live exactly as long as accepted IO.
+//! Bounded inspector transport admission; permits live exactly as long as accepted IO.
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;

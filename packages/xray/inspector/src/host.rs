@@ -1,4 +1,5 @@
-//! Loopback-only static inspector launcher. This is an observation capability, not session control.
+//! Static inspector launcher, loopback by default. This is an observation capability, not session
+//! control.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -35,7 +36,7 @@ const MAX_ENTRIES: usize = 2048;
 const PAIRING_LIFETIME: Duration = Duration::from_secs(45);
 const PAIRING_ATTEMPTS: u8 = 8;
 
-/// Launch a local, one-way browser inspector for an explicitly selected session.
+/// Launch a one-way browser inspector for an explicitly selected session.
 #[derive(Debug)]
 pub struct XrayWebArgs {
     /// Session to observe; never submits or cancels a turn.
@@ -46,7 +47,7 @@ pub struct XrayWebArgs {
     pub no_open: bool,
     /// Explicitly authorize sensitive deep capture for this observation endpoint.
     pub deep: bool,
-    /// Endpoint Origin grant lifetime; expiry stops this launcher, not session execution.
+    /// Inspector host lifetime; expiry stops this launcher, not session execution.
     pub lifetime_seconds: u64,
     pub local_browser: bool,
     pub host: std::net::IpAddr,
@@ -200,7 +201,7 @@ pub async fn run(
 /// Deep capture is confined to the in-memory demo engine, never production authority.
 ///
 /// # Errors
-/// Returns unavailable asset, random capability, or loopback hosting errors.
+/// Returns unavailable asset, random capability, or hosting errors.
 pub async fn run_demo(
     args: &XrayWebArgs,
     shutdown: tokio::sync::watch::Receiver<bool>,
