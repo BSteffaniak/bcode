@@ -416,6 +416,7 @@ pub struct ExtractResponse {
     pub source: SourceResponse,
     /// Name of the OCR engine that ran.
     pub engine: String,
+    /// Tesseract language code the engine was told to use, not one detected in the image.
     pub language: String,
     /// Whether `full_text` exceeded the byte limit, so that `text` is only its beginning.
     pub truncated: bool,
