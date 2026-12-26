@@ -90,6 +90,9 @@ pub enum ProjectInstructionError {
 /// targets are emitted once. Each file's size is checked against `max_file_bytes` before it is
 /// read, but the read itself is not bounded, so a file that grows in between can exceed the limit.
 ///
+/// Do not start a relative target with a `.` component, as in `./src`: the root `AGENTS.md` is then
+/// returned twice, as can be other files that another target reaches without the `.`.
+///
 /// An `AGENTS.md` that is itself a symlink is rejected. Symlinked directories along a target path
 /// are followed, so a file read through one can lie outside the repository root.
 ///
