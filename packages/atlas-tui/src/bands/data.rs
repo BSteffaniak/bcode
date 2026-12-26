@@ -360,9 +360,7 @@ impl<'a> BandData<'a> {
     /// The revision of what `band` draws from this data: the plane records each band's picture
     /// once per revision and size, and replays it while panning.
     ///
-    /// It does not cover [`SessionData::issue`], a child's spinner frame, nor, below `Outline`,
-    /// the window (whose title a band may fall back to): a change to those alone keeps the
-    /// revision.
+    /// It covers the spinner frame shown, of the session and of the children drawn in it.
     #[must_use]
     pub fn revision(&self, band: DetailBand) -> ComponentRevision {
         let mut hasher = DefaultHasher::new();
@@ -371,11 +369,7 @@ impl<'a> BandData<'a> {
         self.framed.hash(&mut hasher);
         match &self.subject {
             BandSubject::Session(session) => {
-                hash_session(session, band, &mut hasher);
-                // Spinners advance with the clock: only the frame shown changes the picture.
-                crate::bands::status::Status::of(session)
-                    .spinner_frame(self.motion)
-                    .hash(&mut hasher);
+                hash_session(session, band, self.motion, &mut hasher);
             }
             BandSubject::Plugin(plugin) => {
                 plugin.key.hash(&mut hasher);
@@ -423,11 +417,22 @@ fn hash_states(states: &[SessionActivityState], hasher: &mut DefaultHasher) {
     }
 }
 
-fn hash_session(session: &SessionData<'_>, band: DetailBand, hasher: &mut DefaultHasher) {
+fn hash_session(
+    session: &SessionData<'_>,
+    band: DetailBand,
+    motion: Motion,
+    hasher: &mut DefaultHasher,
+) {
     session.id.hash(hasher);
+    // The catalog's title, else the window's (hashed below only from `Outline` up).
+    session.title().hash(hasher);
+    session.issue.hash(hasher);
+    // Spinners advance with the clock: only the frame shown changes the picture.
+    crate::bands::status::Status::of(session)
+        .spinner_frame(motion)
+        .hash(hasher);
     hash_cached(session.summary, hasher, |summary, hasher| {
         summary.updated_at_ms.hash(hasher);
-        summary.title().hash(hasher);
     });
     hash_cached(session.activity, hasher, |activity, hasher| {
         hash_states(&activity.states, hasher);
@@ -473,7 +478,7 @@ fn hash_session(session: &SessionData<'_>, band: DetailBand, hasher: &mut Defaul
     if band >= DetailBand::Condensed {
         for child in session.children {
             child.anchor.hash(hasher);
-            hash_session(&child.data, DetailBand::Card, hasher);
+            hash_session(&child.data, DetailBand::Card, motion, hasher);
         }
     }
 }

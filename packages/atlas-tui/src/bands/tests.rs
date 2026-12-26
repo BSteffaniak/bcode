@@ -703,6 +703,53 @@ fn a_running_spinner_advances_with_the_clock_and_its_revision_follows_the_frame(
 }
 
 #[test]
+fn an_issue_and_a_running_child_change_the_revision() {
+    let parent = summary(13, "Parent");
+    let child = summary(14, "Child");
+    let running = activity(14, vec![SessionActivityState::Running], None);
+    let start = at(0);
+    let later = Motion {
+        now: start.since + Duration::from_millis(600),
+        ..start
+    };
+    let mut data = SessionData::empty(sid(13), bcode_atlas_models::DataTier::Activity);
+    data.summary = Cached::Ready(&parent);
+    let mut child_data = SessionData::empty(sid(14), bcode_atlas_models::DataTier::Activity);
+    child_data.summary = Cached::Ready(&child);
+    child_data.activity = Cached::Ready(&running);
+    let children = [ChildRef {
+        data: child_data,
+        anchor: None,
+    }];
+    let damaged = [ChildRef {
+        data: child_data.with_issue(Some("event log damaged")),
+        anchor: None,
+    }];
+    for band in [DetailBand::Card, DetailBand::Condensed] {
+        let plain = BandData::session(data, theme(), start).revision(band);
+        let issue = data.with_issue(Some("event log damaged"));
+        assert_ne!(
+            plain,
+            BandData::session(issue, theme(), start).revision(band)
+        );
+        assert_eq!(
+            plain,
+            BandData::session(data, theme(), later).revision(band)
+        );
+    }
+    let condensed = |children, motion| {
+        BandData::session(data.with_children(children), theme(), motion)
+            .revision(DetailBand::Condensed)
+    };
+    assert_ne!(
+        condensed(&children, start),
+        condensed(&children, later),
+        "the child's spinner turns"
+    );
+    assert_ne!(condensed(&children, start), condensed(&damaged, start));
+}
+
+#[test]
 fn revisions_change_with_data_and_not_otherwise() {
     let summary = summary(11, "Rev");
     let glance_a = glance(11, vec![SessionActivityState::Idle]);
