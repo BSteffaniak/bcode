@@ -92,8 +92,8 @@ pub struct RoutingEvent {
     pub event_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Identifier shared by the events of one request. The server's events for
-    /// usage observed in a stream all use `stream-context-usage` instead.
+    /// Identifier shared by the events of one request, including the one for usage
+    /// observed in its stream.
     pub request_id: String,
     pub kind: RoutingEventKind,
     /// The `brouter_client` value from the request metadata.
@@ -122,6 +122,9 @@ pub enum RoutingEventKind {
     DynamicPolicyAdjustment,
     UserPreferenceApplied,
     IntrospectionRefresh,
+    /// A kind that this version does not know, as of an event that a newer one recorded.
+    #[serde(other)]
+    Unknown,
 }
 
 impl RoutingEventKind {
@@ -137,6 +140,23 @@ impl RoutingEventKind {
             Self::DynamicPolicyAdjustment => "dynamic_policy_adjustment",
             Self::UserPreferenceApplied => "user_preference_applied",
             Self::IntrospectionRefresh => "introspection_refresh",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Returns the event kind with a name from [`Self::as_str`], or [`Self::Unknown`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "route_decision" => Self::RouteDecision,
+            "judge_invocation" => Self::JudgeInvocation,
+            "controls_applied" => Self::ControlsApplied,
+            "provider_attempt" => Self::ProviderAttempt,
+            "fallback_attempt" => Self::FallbackAttempt,
+            "dynamic_policy_adjustment" => Self::DynamicPolicyAdjustment,
+            "user_preference_applied" => Self::UserPreferenceApplied,
+            "introspection_refresh" => Self::IntrospectionRefresh,
+            _ => Self::Unknown,
         }
     }
 }
@@ -149,7 +169,6 @@ pub struct SessionSummary {
     pub last_timestamp_ms: u64,
     /// Number of routing events; usage events are not counted.
     pub event_count: u64,
-    /// Number of distinct [`RoutingEvent::request_id`] values. The shared
-    /// `stream-context-usage` value counts as one of them.
+    /// Number of distinct [`RoutingEvent::request_id`] values.
     pub request_count: u64,
 }
