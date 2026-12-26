@@ -210,6 +210,9 @@ pub enum ManagedHarnessError {
     /// The current durable generation does not authorize this operation.
     #[error("managed harness ownership generation changed")]
     StaleOwner,
+    /// The caller may not do this in the session it addresses.
+    #[error("this client is not admitted to the managed session")]
+    Unauthorized,
     /// The operation conflicts with current state, such as a mutation ID reused with different
     /// content or a missing native target.
     #[error("conflicting managed harness mutation")]

@@ -208,6 +208,7 @@ async fn route_approval(
             let arguments_json = arguments.to_string();
             let pending = PendingPermission {
                 summary: PermissionSummary {
+                    native_request: None,
                     permission_id: permission_id.clone(),
                     interaction_route: None,
                     session_id,

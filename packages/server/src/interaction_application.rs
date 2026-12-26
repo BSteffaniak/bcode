@@ -120,7 +120,8 @@ impl<'a> InteractionApplicationHandle<'a> {
     /// Resolve a permission through its canonical owner. No plugin effect can grant a permission.
     ///
     /// # Errors
-    /// Rejects caller/session mismatch. Returns false when no longer pending, or when a
+    /// Rejects caller/session mismatch, `remember` for a native agent's request and an answer
+    /// that did not reach the native agent. Returns false when no longer pending, or when a
     /// permission recovered after a restart cannot be decided, such as with `remember`; that one
     /// stays pending.
     pub async fn resolve_permission(
@@ -147,15 +148,36 @@ impl<'a> InteractionApplicationHandle<'a> {
             &permission.tool_call_id,
             "permission_response",
         );
-        let resolved = interaction_operations::resolve_permission(
-            self.state,
-            permission_id,
-            approved,
-            remember,
-        )
-        .await;
-        observation.finish(if resolved { "resolved" } else { "not_pending" });
-        Ok(resolved)
+        let resolved = if permission.native_request.is_none() {
+            Ok(interaction_operations::resolve_permission(
+                self.state,
+                permission_id,
+                approved,
+                remember,
+            )
+            .await)
+        } else if remember {
+            Err(InteractionControllerError::Unsupported)
+        } else {
+            Box::pin(crate::native_requests::resolve_permission(
+                self.state,
+                self.client_id,
+                permission_id,
+                approved,
+            ))
+            .await
+            .map_or(Ok(false), |answered| {
+                answered
+                    .map(|()| true)
+                    .map_err(|_| InteractionControllerError::Unavailable)
+            })
+        };
+        observation.finish(match &resolved {
+            Ok(true) => "resolved",
+            Ok(false) => "not_pending",
+            Err(_) => "rejected",
+        });
+        resolved
     }
 
     /// Discover bounded committed public views for exactly one authorized session.
@@ -430,13 +452,10 @@ impl<'a> InteractionApplicationHandle<'a> {
         exchange_id: &str,
         resolution: ToolExchangeResolution,
     ) -> Result<bool, InteractionControllerError> {
-        let pending = self
-            .state
-            .pending_tool_exchanges
-            .lock()
+        let pending = interaction_operations::list_pending_tool_exchanges(self.state)
             .await
-            .get(exchange_id)
-            .map(|exchange| exchange.summary.clone())
+            .into_iter()
+            .find(|pending| pending.request.exchange_id == exchange_id)
             .ok_or(InteractionControllerError::NotPending)?;
         self.require_session(pending.session_id).await?;
         let mut observation = crate::xray_tools::InteractionObservation::start_tool(

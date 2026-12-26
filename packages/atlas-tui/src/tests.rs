@@ -1125,6 +1125,58 @@ fn a_question_is_answered_from_the_dock() {
 }
 
 #[test]
+fn a_native_agents_question_is_answered_with_its_choice_or_cancelled() {
+    let mut pending = conversation();
+    pending.interactions.push(InteractionViewSummary {
+        interaction_id: "native-1".to_owned(),
+        producer_id: Some("native agent".to_owned()),
+        exchange_schema: Some(crate::interaction::NATIVE_SCHEMA.to_owned()),
+        exchange_schema_version: Some(1),
+        kind: crate::interaction::NATIVE_SCHEMA.to_owned(),
+        tool_call_id: Some("request".to_owned()),
+        title: None,
+        required: true,
+        snapshot: Some(json!({
+            "question": "Deploy where?",
+            "choices": [
+                {"id": "a", "label": "Staging", "description": null},
+                {"id": "b", "label": "Production", "description": null}
+            ]
+        })),
+        state: InteractionViewState::Pending,
+        status_detail: None,
+        resolved: false,
+        resolution: None,
+    });
+    let answered = |keys: &[KeyCode]| {
+        let (mut atlas, _) = asked_with(pending.clone());
+        let text = paint(&mut atlas, 60, 20).rows.join("\n");
+        assert!(
+            text.contains("Deploy where?") && text.contains("2. Production"),
+            "{text}"
+        );
+        for code in keys {
+            let _ = atlas.handle_event(&key(*code), now());
+        }
+        let dispatched = atlas.host().dispatched.borrow();
+        let SessionViewAction::ResolveExchange { resolution, .. } = &dispatched[0].action else {
+            panic!("unexpected {:?}", dispatched[0].action);
+        };
+        resolution.clone()
+    };
+    assert_eq!(
+        answered(&[KeyCode::Char('2'), KeyCode::Enter]),
+        ToolExchangeResolution::Responded {
+            payload: json!({"choice": "b"})
+        }
+    );
+    assert_eq!(
+        answered(&[KeyCode::Char('d')]),
+        ToolExchangeResolution::Cancelled
+    );
+}
+
+#[test]
 fn nearing_the_top_of_loaded_history_asks_for_one_older_page() {
     let mut older = snapshot(vec![
         user("u1", 10, "first resident"),

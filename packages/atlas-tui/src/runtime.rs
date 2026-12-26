@@ -166,7 +166,7 @@ async fn follow_window(
             disconnected: None,
         },
     );
-    answer_window_commands(&mut commands, &sink, &closed, window).await;
+    answer_window_commands(&mut commands, &sink, &closed, Box::pin(window)).await;
 }
 
 /// Run `window` while answering its panel's `commands`; `closed` tells it that they ended.
@@ -220,6 +220,7 @@ async fn follow_latest_window(inner: Arc<HostInner>, session_id: SessionId, mut 
         };
         sink.disconnected = None;
         follow_session_view_subscribed(
+            &inner.client,
             &subscriptions,
             SessionSubscriptionTier::Window,
             request.clone(),
@@ -321,6 +322,7 @@ async fn preview_window(inner: Arc<HostInner>, session_id: SessionId, mut sink: 
         max_snapshot_bytes: CONDENSED_BYTES,
     };
     follow_session_view_subscribed(
+        &inner.client,
         &subscriptions,
         SessionSubscriptionTier::Window,
         request,

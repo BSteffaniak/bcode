@@ -193,7 +193,9 @@ impl ToolQueueHost {
                 format!("parent:{parent}"),
                 self.parent_turn_bypasses(state, *parent).await,
             ),
-            ManagedCaller::Invocation { .. } => return Ok(None),
+            ManagedCaller::Invocation { .. }
+            | ManagedCaller::Decision { .. }
+            | ManagedCaller::HostDecision { .. } => return Ok(None),
         };
         let ceiling = admitted_ceiling(state, caller, call, parent_bypasses).await?;
         Ok(Some((principal, ceiling)))
@@ -403,7 +405,9 @@ pub(super) fn grant_caller(
                 parent: *session_id,
             })
         }
-        ManagedCaller::ParentDelegation { .. } => None,
+        ManagedCaller::ParentDelegation { .. }
+        | ManagedCaller::Decision { .. }
+        | ManagedCaller::HostDecision { .. } => None,
     }
 }
 
@@ -454,7 +458,11 @@ async fn admitted_ceiling(
                 destination_session_id: *parent,
             });
         }
-        ManagedCaller::Invocation { .. } => return Err(ManagedHarnessError::Unsupported),
+        ManagedCaller::Invocation { .. }
+        | ManagedCaller::Decision { .. }
+        | ManagedCaller::HostDecision { .. } => {
+            return Err(ManagedHarnessError::Unsupported);
+        }
     }
     Ok(options)
 }

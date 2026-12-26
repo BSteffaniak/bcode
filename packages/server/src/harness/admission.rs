@@ -664,6 +664,22 @@ impl CanonicalManagedAdmission {
                         ManagedHarnessError::StaleOwner
                     })?
             }
+            ManagedCaller::Decision { client, session_id } => {
+                // The user may answer what waits in any session from anywhere, as for Bcode's
+                // own permissions, so the workspace is the session's. The caller is limited to
+                // that answer where calls are executed.
+                if creating || *session_id != target {
+                    return Err(ManagedHarnessError::Unauthorized);
+                }
+                Self::deciding_client(&state, *client, target).await?;
+                Self::session_directory(&state, target).await?
+            }
+            ManagedCaller::HostDecision { session_id } => {
+                if creating || *session_id != target {
+                    return Err(ManagedHarnessError::Unauthorized);
+                }
+                Self::session_directory(&state, target).await?
+            }
             ManagedCaller::Invocation {
                 session_id,
                 plugin_id,
@@ -715,6 +731,42 @@ impl CanonicalManagedAdmission {
             }
         };
         canonical_directory(&cwd).await
+    }
+
+    /// Require `client` to be connected in the namespace that runs `target`. It needs no runtime
+    /// context: that says how to work in a session, and the client only answers.
+    async fn deciding_client(
+        state: &crate::ServerState,
+        client: bcode_session_models::ClientId,
+        target: SessionId,
+    ) -> Result<(), ManagedHarnessError> {
+        let connected = state.client_configuration_context(client).await.is_some();
+        if !connected
+            || state
+                .active_session_namespace_mismatch(target, client)
+                .await
+                .is_some()
+        {
+            tracing::debug!(
+                stage = "deciding_client",
+                connected,
+                "managed harness admission rejected"
+            );
+            return Err(ManagedHarnessError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    async fn session_directory(
+        state: &crate::ServerState,
+        session_id: SessionId,
+    ) -> Result<PathBuf, ManagedHarnessError> {
+        Ok(state
+            .sessions
+            .session_summary(session_id)
+            .await
+            .map_err(|_| ManagedHarnessError::Storage)?
+            .working_directory)
     }
 
     /// Require `child` to be an existing managed session whose immutable canonical parent is
@@ -873,8 +925,13 @@ impl CanonicalManagedAdmission {
             return Err(ManagedHarnessError::StaleOwner);
         }
         match caller {
-            // Delegating authority covers an existing child's tool grant, never creation.
-            ManagedCaller::ParentDelegation { .. } => return Err(ManagedHarnessError::StaleOwner),
+            // Delegating authority covers an existing child's tool grant, never creation, and a
+            // decision covers one answer.
+            ManagedCaller::ParentDelegation { .. }
+            | ManagedCaller::Decision { .. }
+            | ManagedCaller::HostDecision { .. } => {
+                return Err(ManagedHarnessError::StaleOwner);
+            }
             ManagedCaller::Invocation {
                 session_id: source, ..
             } if request.parent_session_id != Some((*source).into()) => {
@@ -941,8 +998,13 @@ impl CanonicalManagedAdmission {
             return Err(ManagedHarnessError::Invalid);
         }
         match caller {
-            // Delegating authority covers an existing child's tool grant, never creation.
-            ManagedCaller::ParentDelegation { .. } => return Err(ManagedHarnessError::StaleOwner),
+            // Delegating authority covers an existing child's tool grant, never creation, and a
+            // decision covers one answer.
+            ManagedCaller::ParentDelegation { .. }
+            | ManagedCaller::Decision { .. }
+            | ManagedCaller::HostDecision { .. } => {
+                return Err(ManagedHarnessError::StaleOwner);
+            }
             ManagedCaller::Invocation {
                 session_id: source, ..
             } if parent_id != Some(*source) => {

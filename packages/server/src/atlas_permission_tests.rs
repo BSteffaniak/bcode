@@ -92,6 +92,7 @@ fn request(session_id: SessionId, round: usize) -> PendingPermission {
                 ),
             ],
             owner: None,
+            native_request: None,
         },
         decision: Arc::new(Mutex::new(None)),
         notify: Arc::new(Notify::new()),

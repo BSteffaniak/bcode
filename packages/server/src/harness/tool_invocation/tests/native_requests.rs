@@ -1,0 +1,737 @@
+//! What a native agent asks waits beside what Bcode's own tools ask, and is answered there.
+use super::*;
+use crate::interaction_application::InteractionApplicationHandle;
+use bcode_plugin_sdk::managed_session::ManagedSessionPollRequest;
+use bcode_session_models::{SessionActivityState, ToolExchangeResolution, TurnPermissionMode};
+use std::sync::{LazyLock, Mutex as StdMutex};
+
+/// What becomes of an answer that is sent to a native agent.
+#[derive(Clone, Copy, Default)]
+enum Reply {
+    #[default]
+    Taken,
+    /// The adapter says that it could not deliver it.
+    Refused,
+    /// The adapter's reply makes no sense, so nobody knows.
+    Garbled,
+}
+
+#[derive(Default)]
+struct Agent {
+    reply: Reply,
+    answers: Vec<HarnessResponse>,
+}
+
+/// Sessions whose native agent works on its first page and asks [`asked`] on its second.
+static AGENTS: LazyLock<StdMutex<BTreeMap<String, Agent>>> = LazyLock::new(StdMutex::default);
+
+/// Serve an observation or an answer for a session of these tests; `None` for any other.
+pub(super) fn serve(request: &HarnessRequest) -> Option<HarnessServiceResponseKind> {
+    match &request.kind {
+        HarnessRequestKind::Observe { request } => {
+            let session = request.target.session_id();
+            let generation = request.target.generation();
+            let known = AGENTS.lock().unwrap().contains_key(session);
+            known.then(|| {
+                let observations = match request.after.as_deref() {
+                    None => vec![works(session, generation)],
+                    Some("works") => asked(session, generation),
+                    Some(_) => Vec::new(),
+                };
+                let next = if request.after.is_none() {
+                    "works"
+                } else {
+                    "asked"
+                };
+                HarnessServiceResponseKind::Observations {
+                    response: HarnessObservationPage {
+                        // The adapter gives a long input whole beside its shortened preview.
+                        approval_inputs: observations
+                            .iter()
+                            .filter(|item| item.observation_id == "erase")
+                            .map(|_| HarnessApprovalInput {
+                                request_id: "erase".into(),
+                                input_json: r#"{"command": "rm -r out"}"#.into(),
+                            })
+                            .collect(),
+                        observations,
+                        next_after: Some(next.into()),
+                        ..native_observation::approval_page(session, generation)
+                    },
+                }
+            })
+        }
+        HarnessRequestKind::Respond { response, .. } => {
+            let reply = AGENTS
+                .lock()
+                .unwrap()
+                .get_mut(&response.session_id)
+                .map(|agent| {
+                    agent.answers.push(response.clone());
+                    agent.reply
+                })?;
+            match reply {
+                Reply::Taken => None,
+                Reply::Refused => Some(HarnessServiceResponseKind::Failure {
+                    response: HarnessFailure::Unavailable,
+                }),
+                Reply::Garbled => Some(HarnessServiceResponseKind::Acknowledged {
+                    mutation_id: "another".into(),
+                }),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn works(session: &str, generation: u64) -> HarnessObservation {
+    let page = native_observation::approval_page(session, generation);
+    HarnessObservation {
+        observation_id: "works".into(),
+        kind: HarnessObservationKind::Status {
+            status: page.status,
+        },
+        ..page.observations.into_iter().next().unwrap()
+    }
+}
+
+fn asked(session: &str, generation: u64) -> Vec<HarnessObservation> {
+    let ask = |request_id: &str, kind, prompt: &str, command: Option<&str>| {
+        let mut observation = native_observation::approval_page(session, generation)
+            .observations
+            .remove(0);
+        observation.observation_id = request_id.into();
+        observation.kind = HarnessObservationKind::Interaction {
+            interaction: HarnessInteraction {
+                request_id: request_id.into(),
+                session_id: session.into(),
+                generation,
+                kind,
+                prompt: prompt.into(),
+                scope: String::new(),
+                choices: if kind == HarnessInteractionKind::Question {
+                    vec![HarnessChoice {
+                        choice_id: "a".into(),
+                        label: "The first".into(),
+                        description: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                tool_name: command.map(|_| "Bash".into()),
+                input_preview: command.map(Into::into),
+            },
+        };
+        observation
+    };
+    vec![
+        ask(
+            "run",
+            HarnessInteractionKind::Approval,
+            "Run it?",
+            Some("{\n  \"command\": \"make deploy\"\n}"),
+        ),
+        ask(
+            "erase",
+            HarnessInteractionKind::Approval,
+            "Erase it?",
+            Some("{\n  \"command\": \"rm"),
+        ),
+        ask(
+            "which",
+            HarnessInteractionKind::Question,
+            "Which one?",
+            None,
+        ),
+    ]
+}
+
+/// A native session whose agent works, and a client that sits in another directory.
+struct Native {
+    root: tempfile::TempDir,
+    state: Arc<ServerState>,
+    session: SessionId,
+    client: ClientId,
+    owner: ManagedCaller,
+    query: ManagedSessionPollRequest,
+}
+
+impl Native {
+    async fn working(reply: Reply) -> Self {
+        let (root, state, owner, call) = configured_fixture(true).await;
+        let session = SessionId::from(call.session_id.unwrap());
+        let (durable, _target) = native_observation::open_native(&state, &call).await;
+        let agent = Agent {
+            reply,
+            ..Agent::default()
+        };
+        AGENTS.lock().unwrap().insert(session.to_string(), agent);
+        let client = ClientId::new();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        state
+            .set_client_runtime_context(
+                client,
+                Some(ClientRuntimeContext {
+                    working_directory: Some(elsewhere),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        let query = ManagedSessionPollRequest {
+            session_id: session.into(),
+            instance_id: call.harness.instance.instance_id.clone(),
+            generation: durable.generation,
+            limit: 16,
+        };
+        let native = Self {
+            root,
+            state,
+            session,
+            client,
+            owner,
+            query,
+        };
+        assert_eq!(native.observe().await, 1);
+        native
+    }
+
+    /// [`Self::working`], after the agent asked.
+    async fn asking(reply: Reply) -> Self {
+        let native = Self::working(reply).await;
+        assert_eq!(native.observe().await, 3);
+        native
+    }
+
+    fn backend(&self) -> Arc<dyn crate::harness_dispatch::ManagedSessionBackend> {
+        Arc::clone(self.state.managed_sessions.get().unwrap())
+    }
+
+    async fn observe(&self) -> usize {
+        self.backend()
+            .poll_observations(&self.owner, &self.query, 0)
+            .await
+            .unwrap()
+    }
+
+    fn application(&self) -> InteractionApplicationHandle<'_> {
+        InteractionApplicationHandle::new(&self.state, self.client)
+    }
+
+    /// The waiting approvals, as the harness's own ids with the ids to answer them by.
+    async fn waiting(&self) -> BTreeMap<String, String> {
+        crate::interaction_operations::list_permissions(&self.state)
+            .await
+            .into_iter()
+            .map(|permission| {
+                let native = permission.native_request.unwrap();
+                (native.request_id, permission.permission_id)
+            })
+            .collect()
+    }
+
+    /// Serve the daemon's socket until the test ends.
+    fn serve(&self) -> bcode_ipc::IpcEndpoint {
+        let path = self.root.path().join("socket");
+        std::fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let endpoint = bcode_ipc::IpcEndpoint::unix_socket(path.join("server.sock"));
+        let listener = crate::LocalIpcListener::bind(&endpoint).unwrap();
+        let state = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = crate::handle_client(stream, state).await;
+                });
+            }
+        });
+        endpoint
+    }
+
+    /// How many permissions and interactions the daemon lists to a client of this name.
+    async fn listed_to(&self, endpoint: &bcode_ipc::IpcEndpoint, client_name: &str) -> Vec<usize> {
+        use bcode_ipc::{Request, Response, ResponsePayload};
+        let mut stream = bcode_ipc::LocalIpcStream::connect(endpoint).await.unwrap();
+        let requests = [
+            Request::Hello {
+                client_name: client_name.into(),
+                runtime_context: None,
+                daemon_namespace: bcode_ipc::daemon_namespace(),
+                artifact_id: Some(bcode_ipc::ArtifactId::current()),
+                build_fingerprint: bcode_ipc::BUILD_FINGERPRINT.into(),
+                state_location_id: self.state.daemon_status.state_location_id.clone(),
+            },
+            Request::ListPermissions,
+            Request::ListPendingToolExchanges,
+        ];
+        let mut listed = Vec::new();
+        for (id, request) in (1..).zip(&requests) {
+            let envelope = bcode_ipc::request_envelope(id, request).unwrap();
+            bcode_ipc::send_envelope(&mut stream, &envelope)
+                .await
+                .unwrap();
+            let reply = bcode_ipc::recv_envelope(&mut stream).await.unwrap();
+            match bcode_ipc::decode_response(&reply.payload).unwrap() {
+                Response::Ok(ResponsePayload::Hello { .. }) => {}
+                Response::Ok(ResponsePayload::PermissionList { permissions }) => {
+                    listed.push(permissions.len());
+                }
+                Response::Ok(ResponsePayload::PendingToolExchangeList { exchanges }) => {
+                    listed.push(exchanges.len());
+                }
+                other => panic!("{client_name}: {other:?}"),
+            }
+        }
+        listed
+    }
+}
+
+/// [`Native::asking`] of an agent that takes its answers.
+async fn asking() -> (tempfile::TempDir, Arc<ServerState>, SessionId, ClientId) {
+    let native = Native::asking(Reply::Taken).await;
+    (native.root, native.state, native.session, native.client)
+}
+
+fn answers(session: SessionId) -> Vec<(String, HarnessResponseValue)> {
+    AGENTS.lock().unwrap()[&session.to_string()]
+        .answers
+        .iter()
+        .map(|response| (response.request_id.clone(), response.value.clone()))
+        .collect()
+}
+
+/// What the session's activity says about answers that went missing.
+async fn lost_answers(state: &ServerState, session: SessionId) -> Vec<String> {
+    let mut issues = Vec::new();
+    crate::session_operations::activities_by_id(state, &[(session, None)], false, &mut issues)
+        .await;
+    issues.retain(|issue| issue.contains("cannot be answered again"));
+    issues
+}
+
+async fn until(mut condition: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !condition().await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("condition within bound");
+}
+
+async fn activity(
+    state: &ServerState,
+    session: SessionId,
+) -> (Vec<SessionActivityState>, u32, u32) {
+    let activity = crate::session_operations::activities_by_id(
+        state,
+        &[(session, None)],
+        false,
+        &mut Vec::new(),
+    )
+    .await
+    .remove(0);
+    let evidence = activity.evidence.unwrap();
+    (
+        activity.states,
+        evidence.permission_waits,
+        evidence.input_waits,
+    )
+}
+
+#[tokio::test]
+async fn native_approvals_are_listed_and_decided_like_bcodes_own() {
+    let (_root, state, session, client) = asking().await;
+    let application = InteractionApplicationHandle::new(&state, client);
+    let mut listed = application.pending_permissions(session).await.unwrap();
+    listed.sort_by(|left, right| left.arguments_json.cmp(&right.arguments_json));
+    let shown: Vec<_> = listed
+        .iter()
+        .map(|permission| {
+            (
+                permission.tool_name.as_str(),
+                permission.arguments_json.as_str(),
+                permission.policy_reason.as_deref(),
+                permission.can_remember_policy,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "Bash",
+                r#"{"command":"make deploy"}"#,
+                Some("Run it?"),
+                false
+            ),
+            (
+                "Bash",
+                r#"{"command":"rm -r out"}"#,
+                Some("Erase it?"),
+                false
+            ),
+        ]
+    );
+    let (states, permissions, inputs) = activity(&state, session).await;
+    assert!(states.contains(&SessionActivityState::PermissionWait));
+    assert_eq!((permissions, inputs), (2, 1));
+
+    let [run, erase] = [0, 1].map(|index: usize| listed[index].permission_id.clone());
+    // A native agent has no Bcode rule to remember, so nothing is decided.
+    assert!(
+        application
+            .resolve_permission(session, &run, true, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(answers(session), Vec::new());
+    assert_eq!(
+        application
+            .resolve_permission(session, &run, true, false)
+            .await,
+        Ok(true)
+    );
+    assert_eq!(
+        application
+            .resolve_permission(session, &erase, false, false)
+            .await,
+        Ok(true)
+    );
+    let decision = |approved| HarnessResponseValue::Approval {
+        approved,
+        reason: None,
+    };
+    assert_eq!(
+        answers(session),
+        [
+            ("run".to_owned(), decision(true)),
+            ("erase".to_owned(), decision(false))
+        ]
+    );
+    assert_eq!(
+        application.pending_permissions(session).await,
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        application
+            .resolve_permission(session, &run, true, false)
+            .await,
+        Ok(false)
+    );
+    let (states, permissions, _) = activity(&state, session).await;
+    assert!(!states.contains(&SessionActivityState::PermissionWait));
+    assert_eq!(permissions, 0);
+}
+
+#[tokio::test]
+async fn native_questions_are_listed_and_answered_like_bcodes_own() {
+    let (_root, state, session, client) = asking().await;
+    let application = InteractionApplicationHandle::new(&state, client);
+    let mut listed = application.pending_exchanges(session).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    let question = listed.remove(0).request;
+    assert_eq!(question.payload["question"], "Which one?");
+    assert_eq!(question.payload["choices"][0]["id"], "a");
+
+    let respond = async |payload: serde_json::Value| {
+        application
+            .resolve_exchange(
+                &question.exchange_id,
+                ToolExchangeResolution::Responded { payload },
+            )
+            .await
+    };
+    assert!(respond(serde_json::json!({ "choice": "b" })).await.is_err());
+    assert!(respond(serde_json::json!({})).await.is_err());
+    assert_eq!(answers(session), Vec::new());
+    assert_eq!(
+        respond(serde_json::json!({ "choice": "a" })).await,
+        Ok(true)
+    );
+    assert_eq!(
+        answers(session),
+        [(
+            "which".to_owned(),
+            HarnessResponseValue::Answer {
+                choice_id: Some("a".into()),
+                text: "The first".into(),
+            }
+        )]
+    );
+    assert_eq!(application.pending_exchanges(session).await, Ok(Vec::new()));
+    let (states, _, inputs) = activity(&state, session).await;
+    assert!(!states.contains(&SessionActivityState::InputWait));
+    assert_eq!(inputs, 0);
+}
+
+/// Deciding from the inbox needs no session directory, but gives no other control of the session.
+#[tokio::test]
+async fn a_decision_admits_nothing_but_the_answer() {
+    let (_root, state, session, client) = asking().await;
+    let snapshot = state
+        .sessions
+        .session_external_harness_state(session)
+        .await
+        .unwrap()
+        .unwrap();
+    let backend = state.managed_sessions.get().unwrap().clone();
+    let close = |session_id| ManagedSessionCall {
+        session_id: Some(session.into()),
+        parent_session_id: None,
+        assistance_destination_session_id: None,
+        harness: HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: format!("close-{session_id}"),
+            instance: snapshot.instance.clone(),
+            kind: HarnessRequestKind::Close {
+                request: HarnessControlRequest {
+                    mutation_id: format!("close-{session_id}"),
+                    target: snapshot.target.clone().unwrap(),
+                    expected_submission_id: None,
+                },
+            },
+        },
+    };
+    for session_id in [session, SessionId::new()] {
+        assert!(matches!(
+            backend
+                .execute(
+                    &ManagedCaller::Decision { client, session_id },
+                    close(session_id)
+                )
+                .await,
+            Err(crate::harness::ManagedHarnessError::Unsupported)
+        ));
+    }
+}
+
+/// The last client leaves while the agent works, and then the agent asks for what the host
+/// decides itself. Nobody is shown the request, so the agent must get the answer.
+#[tokio::test]
+async fn what_the_host_decides_reaches_the_agent_when_no_client_is_left() {
+    let native = Native::working(Reply::Taken).await;
+    crate::permission_mode::set(&native.state, native.session, TurnPermissionMode::Bypass).await;
+    let watches = crate::harness::ObservationWatches::default();
+    let gone = ClientId::new();
+    watches.start(Arc::downgrade(&native.state), gone, native.query.clone());
+    until(async || answers(native.session).len() == 2).await;
+    let approved = HarnessResponseValue::Approval {
+        approved: true,
+        reason: None,
+    };
+    let mut given = answers(native.session);
+    given.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(
+        given,
+        [("erase".into(), approved.clone()), ("run".into(), approved)]
+    );
+    // What only the user can answer still waits.
+    watches.shutdown();
+    let (states, permissions, inputs) = activity(&native.state, native.session).await;
+    drop(native);
+    assert!(states.contains(&SessionActivityState::InputWait));
+    assert_eq!((permissions, inputs), (0, 1));
+}
+
+/// A decision of the host that was never sent is the user's to make.
+#[tokio::test]
+async fn the_user_answers_what_the_host_decided_but_never_sent() {
+    let native = Native::working(Reply::Taken).await;
+    crate::permission_mode::set(&native.state, native.session, TurnPermissionMode::Bypass).await;
+    assert_eq!(native.observe().await, 3);
+    assert_eq!(native.waiting().await, BTreeMap::new());
+    let stopping = &native.state.shutdown_requested;
+    stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        native.backend().apply_agent_policy(native.session).await,
+        Ok(false)
+    );
+    stopping.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(answers(native.session), Vec::new());
+    let waiting = native.waiting().await;
+    assert_eq!(waiting.len(), 2);
+    assert_eq!(
+        native
+            .application()
+            .resolve_permission(native.session, &waiting["run"], false, false)
+            .await,
+        Ok(true)
+    );
+    assert_eq!(answers(native.session).len(), 1);
+}
+
+/// A request takes one answer. When that is recorded but did not reach the agent for certain,
+/// the request is not offered again, and the session says what happened.
+#[tokio::test]
+async fn a_request_whose_answer_was_lost_is_reported_and_not_offered_again() {
+    for reply in [Reply::Refused, Reply::Garbled] {
+        let native = Native::asking(reply).await;
+        let session = native.session;
+        let run = native.waiting().await.remove("run").unwrap();
+        let answer = async || {
+            native
+                .application()
+                .resolve_permission(session, &run, true, false)
+                .await
+        };
+        assert!(answer().await.is_err());
+        let left: Vec<_> = native.waiting().await.into_keys().collect();
+        assert_eq!(left, ["erase"]);
+        assert_eq!(answer().await, Ok(false));
+        assert_eq!(answers(session).len(), 1);
+        let (_, permissions, _) = activity(&native.state, session).await;
+        assert_eq!(permissions, 1);
+        let lost = lost_answers(&native.state, session).await;
+        drop(native);
+        assert!(lost.len() == 1 && lost[0].contains("Bash"), "{lost:?}");
+    }
+}
+
+/// The same holds for an answer that the host gave.
+#[tokio::test]
+async fn a_lost_decision_of_the_host_is_reported_and_not_left_to_the_user() {
+    for reply in [Reply::Refused, Reply::Garbled] {
+        let native = Native::working(reply).await;
+        crate::permission_mode::set(&native.state, native.session, TurnPermissionMode::Bypass)
+            .await;
+        assert_eq!(native.observe().await, 3);
+        assert_eq!(
+            native.backend().apply_agent_policy(native.session).await,
+            Ok(false)
+        );
+        assert_eq!(answers(native.session).len(), 2);
+        assert_eq!(native.waiting().await, BTreeMap::new());
+        assert_eq!(lost_answers(&native.state, native.session).await.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn of_two_clients_that_answer_at_once_one_does() {
+    let native = Native::asking(Reply::Taken).await;
+    let run = native.waiting().await.remove("run").unwrap();
+    let answer = async |approved| {
+        native
+            .application()
+            .resolve_permission(native.session, &run, approved, false)
+            .await
+    };
+    let (first, second) = tokio::join!(answer(true), answer(false));
+    let mut resolved = [first.unwrap(), second.unwrap()];
+    resolved.sort_unstable();
+    assert_eq!(resolved, [false, true]);
+    assert_eq!(answers(native.session).len(), 1);
+    assert_eq!(
+        lost_answers(&native.state, native.session).await,
+        Vec::<String>::new()
+    );
+}
+
+/// A client that only answers has no runtime context to give.
+#[tokio::test]
+async fn a_connected_client_without_a_runtime_context_answers_and_a_stranger_does_not() {
+    let native = Native::asking(Reply::Taken).await;
+    let waiting = native.waiting().await;
+    let answer = async |client, id: &str| {
+        crate::native_requests::resolve_permission(&native.state, client, id, true).await
+    };
+    let client = ClientId::new();
+    assert_eq!(
+        answer(client, &waiting["run"]).await,
+        Some(Err(crate::harness::ManagedHarnessError::Unauthorized))
+    );
+    native.state.register_client(client).await;
+    assert_eq!(answer(client, &waiting["run"]).await, Some(Ok(())));
+    assert_eq!(answers(native.session).len(), 1);
+}
+
+/// An older client would show a native request twice, because its view of the session has it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_clients_that_know_native_requests_are_listed_them() {
+    let native = Native::asking(Reply::Taken).await;
+    let endpoint = native.serve();
+    let older = "older;cap=message_accepted;pid=1";
+    assert_eq!(native.listed_to(&endpoint, older).await, [0, 0]);
+    let newer = "newer;cap=message_accepted;cap=native_requests;pid=1";
+    assert_eq!(native.listed_to(&endpoint, newer).await, [2, 1]);
+}
+
+/// Views that have no controls of their own for native requests (Atlas, code review, the session
+/// bridge) get them as pending permissions and interactions, also when they come later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_session_offers_what_its_native_agent_asks_until_it_is_answered() {
+    use bcode_session_view::follow::{
+        SessionViewFollow, SessionViewFollowUpdate, follow_session_view,
+    };
+    let native = Native::working(Reply::Taken).await;
+    let client = bcode_client::BcodeClient::new(native.serve())
+        .with_runtime_context(Some(ClientRuntimeContext::default()));
+    let follow = SessionViewFollow {
+        session_id: native.session,
+        projection: bcode_session_models::ProjectionWindowRequest {
+            projection: bcode_session_models::SessionProjectionKind::Transcript,
+            anchor: bcode_session_models::ProjectionWindowAnchor::Latest,
+            direction: bcode_session_models::ProjectionWindowDirection::Backward,
+            target: bcode_session_models::ProjectionWindowTarget {
+                min_items: Some(16),
+                min_estimated_rows: None,
+                min_bytes: None,
+                width_columns: None,
+            },
+            limits: bcode_session_models::ProjectionWindowLimits {
+                max_items: 64,
+                max_events_scanned: 1_024,
+                max_bytes: 1024 * 1024,
+            },
+        },
+        reasoning_policy: bcode_session_view_models::ReasoningPresentationPolicy::All,
+        client_name: "follower".into(),
+        interaction_kind: None,
+    };
+    let (mut sender, mut updates) = tokio::sync::mpsc::channel(64);
+    let following = client.clone();
+    let task = tokio::spawn(async move {
+        follow_session_view(following, follow, &mut sender).await;
+    });
+    // Wait for a snapshot with so many pending permissions and interactions.
+    let mut offered = async |permissions: usize, interactions: usize| {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                match updates.recv().await.expect("following goes on") {
+                    SessionViewFollowUpdate::Snapshot(snapshot)
+                        if snapshot.permissions.len() == permissions
+                            && snapshot.interactions.len() == interactions =>
+                    {
+                        break snapshot;
+                    }
+                    SessionViewFollowUpdate::Snapshot(_) => {}
+                    SessionViewFollowUpdate::Disconnected { message, .. } => panic!("{message}"),
+                }
+            }
+        })
+        .await
+        .expect("the snapshot arrives")
+    };
+    offered(0, 0).await;
+    assert_eq!(native.observe().await, 3);
+    let asked = offered(2, 1).await;
+    let erase = asked
+        .permissions
+        .iter()
+        .find(|permission| permission.arguments_json == r#"{"command":"rm -r out"}"#)
+        .expect("the whole input is shown");
+    assert!(
+        client
+            .resolve_permission(erase.permission_id.clone(), false)
+            .await
+            .unwrap()
+    );
+    let left = offered(1, 1).await;
+    assert_ne!(left.permissions[0].permission_id, erase.permission_id);
+    task.abort();
+}

@@ -179,8 +179,12 @@ the daemon keeps observing on its own until the work ends:
   credential admission, the plugin's credential resolver refuses every request, so a plugin that
   did need one to observe would fail the page and leave the session busy (as before), never
   observe with someone's secret.
-* It only observes: it answers no native approvals and sends no queued input. Those still need
-  a client. A session waiting on an approval stays busy, which is right: it waits on a person.
+* It sends no queued input; that still needs a client.
+* It delivers what the host decided about a native approval (by the agent's policy or a permission
+  bypass). The decision is recorded with the request, and the user is not asked, so the agent
+  would wait forever without it. The delivery authorizes only that one answer. Every other
+  approval waits for a person, in the session and in [the inbox](inbox.md#native-agents), and the
+  session stays busy meanwhile.
 * A client attaching again takes the watch back. Once the work ends, the watch stops.
 
 ### Idle native processes are released

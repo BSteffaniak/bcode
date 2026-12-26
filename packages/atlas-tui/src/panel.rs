@@ -680,9 +680,12 @@ impl SessionPanel {
         interaction_id: String,
         resolution: bcode_session_models::ToolExchangeResolution,
     ) -> Handled {
-        let adapter = match self.pending() {
-            Some(Pending::Interaction(interaction)) => interaction::adapter_for(interaction),
-            _ => None,
+        let (adapter, resolution) = match self.pending() {
+            Some(Pending::Interaction(interaction)) => (
+                interaction::adapter_for(interaction),
+                interaction::resolution_for(interaction, resolution),
+            ),
+            _ => (None, resolution),
         };
         self.focus = Focus::Composer;
         self.notice = None;

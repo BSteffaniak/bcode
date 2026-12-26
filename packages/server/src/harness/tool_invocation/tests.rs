@@ -1,6 +1,7 @@
 //! Host boundary behavior; no providers, native programs or SQL fixtures.
 mod cross_harness;
 mod native_observation;
+mod native_requests;
 mod progress;
 use super::*;
 use crate::harness::test_tool_queue::tool_queue_provider;
@@ -45,17 +46,18 @@ impl NeverNative {
         request: HarnessRequest,
     ) -> impl Future<Output = author::Result<HarnessServiceResponse>> + Send + use<> {
         assert_eq!(request.kind.operation(), operation);
+        let served = native_requests::serve(&request);
         assert!(
-            matches!(request.kind, HarnessRequestKind::Respond { .. }),
+            served.is_some() || matches!(request.kind, HarnessRequestKind::Respond { .. }),
             "only explicit offline approval delivery may invoke this fixture"
         );
         std::future::ready(Ok(HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation,
-            kind: HarnessServiceResponseKind::Acknowledged {
+            kind: served.unwrap_or(HarnessServiceResponseKind::Acknowledged {
                 mutation_id: request.request_id,
-            },
+            }),
         }))
     }
 }
@@ -176,7 +178,7 @@ fn configured_fixture(with_open: bool) -> std::pin::Pin<Box<dyn Future<Output = 
             root.path(),
             bcode_metrics::MetricsRegistry::disabled(),
             bcode_session::lease::SessionLeaseOwnerContext {
-                build_fingerprint: Some("managed-fixture".into()),
+                build_fingerprint: Some(bcode_ipc::BUILD_FINGERPRINT.into()),
                 daemon_instance_id: Some("managed-daemon".into()),
                 ..Default::default()
             },
@@ -189,7 +191,7 @@ fn configured_fixture(with_open: bool) -> std::pin::Pin<Box<dyn Future<Output = 
         let durable = ExternalHarnessOwner {
             session_id: session.id,
             generation: 1,
-            artifact_id: "managed-fixture".into(),
+            artifact_id: bcode_ipc::BUILD_FINGERPRINT.into(),
             daemon_id: "managed-daemon".into(),
         };
         let instance = HarnessInstance {
@@ -1078,7 +1080,7 @@ async fn covered_fixture_with_agents() -> Fixture {
         root.path(),
         bcode_metrics::MetricsRegistry::disabled(),
         bcode_session::lease::SessionLeaseOwnerContext {
-            build_fingerprint: Some("managed-fixture".into()),
+            build_fingerprint: Some(bcode_ipc::BUILD_FINGERPRINT.into()),
             daemon_instance_id: Some("managed-daemon".into()),
             ..Default::default()
         },
@@ -1091,7 +1093,7 @@ async fn covered_fixture_with_agents() -> Fixture {
     let durable = ExternalHarnessOwner {
         session_id: session.id,
         generation: 1,
-        artifact_id: "managed-fixture".into(),
+        artifact_id: bcode_ipc::BUILD_FINGERPRINT.into(),
         daemon_id: "managed-daemon".into(),
     };
     let instance = HarnessInstance {

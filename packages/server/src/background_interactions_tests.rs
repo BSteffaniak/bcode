@@ -479,6 +479,7 @@ async fn open_interactions_are_listed_oldest_first_and_waits_last() {
             id.to_owned(),
             crate::PendingToolExchange {
                 summary: bcode_session_models::PendingToolExchangeSummary {
+                    native_request: None,
                     background: sequence.is_some(),
                     interaction_route: None,
                     session_id: session,

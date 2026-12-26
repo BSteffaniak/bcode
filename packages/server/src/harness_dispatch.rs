@@ -42,6 +42,19 @@ pub enum ManagedCaller {
     /// every call against the child's recorded parent and workspace, so the child keeps its
     /// tools after the parent's tool call returns. It never creates a session.
     ParentDelegation { parent: SessionId },
+    /// The user's decision on a request that `session_id`'s native agent waits for, made by an
+    /// authenticated client wherever it runs, as for Bcode's own pending permissions. The daemon
+    /// derives it only from a client's answer, by the listed id or by the harness's own ids. It
+    /// authorizes only that answer: every operation but `Respond` refuses it.
+    Decision {
+        client: ClientId,
+        session_id: SessionId,
+    },
+    /// The host's own decision on an approval that `session_id`'s native agent asked for, which
+    /// is recorded with the request. The daemon delivers it whether or not a client is attached,
+    /// without credentials. It authorizes only that: every operation but answering an approval
+    /// refuses it.
+    HostDecision { session_id: SessionId },
 }
 
 /// A current canonical lease retained through native auth dispatch and response handling.
@@ -184,18 +197,14 @@ pub trait ManagedSessionBackend: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
-    /// Answer native approvals the conversation's agent policy decides; others stay with the
-    /// user. Returns whether any was answered.
+    /// Deliver what the host decided about native approvals (by the conversation's agent policy
+    /// or a permission bypass); others stay with the user. Returns whether any was answered.
     ///
     /// # Errors
     /// The default never fails. Implementations fail when the session's state cannot be read; an
-    /// approval whose answer cannot be delivered stays with the user.
-    fn apply_agent_policy<'a>(
-        &'a self,
-        caller: &'a ManagedCaller,
-        session_id: SessionId,
-    ) -> Task<'a, bool> {
-        let _ = (caller, session_id);
+    /// approval whose answer was never sent stays with the user.
+    fn apply_agent_policy(&self, session_id: SessionId) -> Task<'_, bool> {
+        let _ = session_id;
         Box::pin(async { Ok(false) })
     }
 
@@ -333,6 +342,36 @@ pub trait ManagedSessionBackend: Send + Sync {
     ) -> Vec<bcode_session_models::SessionActivityState> {
         let _ = session_id;
         Vec::new()
+    }
+    /// Every native request that waits for the user's answer, by session.
+    fn native_requests(&self) -> Vec<(SessionId, Arc<bcode_harness_models::HarnessInteraction>)> {
+        Vec::new()
+    }
+    /// Requests of `session_id` whose recorded answer did not reach the native agent for certain,
+    /// so that nobody can answer them any more.
+    fn lost_answers(
+        &self,
+        session_id: SessionId,
+    ) -> Vec<Arc<bcode_harness_models::HarnessInteraction>> {
+        let _ = session_id;
+        Vec::new()
+    }
+    /// Answer `interaction`, which the native agent of `session_id` waits for. `false` when it
+    /// waits no longer, or somebody else is answering it.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// caller or owner is not admitted, the answer does not fit the interaction, or it was not
+    /// delivered for certain.
+    fn answer_native_request<'a>(
+        &'a self,
+        caller: &'a ManagedCaller,
+        session_id: SessionId,
+        interaction: &'a bcode_harness_models::HarnessInteraction,
+        value: bcode_harness_models::HarnessResponseValue,
+    ) -> Task<'a, bool> {
+        let _ = (caller, session_id, interaction, value);
+        Box::pin(async { Err(ManagedHarnessError::Unsupported) })
     }
     /// Admit an interactive attachment, drain once, then keep ingesting native observations in
     /// the daemon while any client stays attached or native work is live. Committed pages reach
@@ -632,12 +671,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
         Box::pin(self.release_queued(caller, session_id))
     }
 
-    fn apply_agent_policy<'a>(
-        &'a self,
-        caller: &'a ManagedCaller,
-        session_id: SessionId,
-    ) -> Task<'a, bool> {
-        Box::pin(self.answer_by_policy(caller, session_id))
+    fn apply_agent_policy(&self, session_id: SessionId) -> Task<'_, bool> {
+        Box::pin(self.answer_by_policy(session_id))
     }
 
     fn withdraw_queued_input<'a>(
@@ -1119,6 +1154,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             call.harness
                 .validate()
                 .map_err(|_| ManagedHarnessError::Invalid)?;
+            require_answer_of_decision(caller, &call)?;
             let supplied_target = call_target(&call);
             let state = self
                 .state
@@ -1169,44 +1205,31 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             )
             .map_err(|_| ManagedHarnessError::Invalid)?;
             let failed_submit_scope = self.admit_tool_queue(&state, caller, &owner, &call).await?;
-            // A parent's tool call submitting to its child: the child runs in the background,
-            // so the daemon watches it once the submission is accepted.
-            let delegated_watch = match (caller, &call.harness.kind) {
-                (
-                    ManagedCaller::Invocation {
-                        session_id: parent, ..
-                    },
-                    HarnessRequestKind::Submit { .. },
-                ) if *parent != owner.session_id => Some((
-                    *parent,
-                    bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
-                        session_id: owner.session_id.into(),
-                        instance_id: call.harness.instance.instance_id.clone(),
-                        generation: owner.generation,
-                        limit: DELEGATED_WATCH_PAGE_LIMIT,
-                    },
-                )),
-                _ => None,
-            };
+            let delegated_watch = delegated_watch(caller, &owner, &call);
             let operation = call.harness.kind.operation();
             let release_mutation = match &call.harness.kind {
                 HarnessRequestKind::Close { request: control } => Some(control.mutation_id.clone()),
                 _ => None,
             };
-            let result = crate::harness::with_credential_admission(
-                caller.clone(),
-                owner.clone(),
-                credential_call,
-                Box::pin(self.execute_admitted(&state, caller, &owner, call)),
-            )
-            .await;
+            let admitted = Box::pin(self.execute_admitted(&state, caller, &owner, call));
+            let result = if matches!(caller, ManagedCaller::HostDecision { .. }) {
+                // Nobody's credentials: the plugin's credential resolver refuses.
+                crate::harness::with_owner_configuration(owner.clone(), admitted).await
+            } else {
+                crate::harness::with_credential_admission(
+                    caller.clone(),
+                    owner.clone(),
+                    credential_call,
+                    admitted,
+                )
+                .await
+            };
             self.record_explicit_release(&state, &owner, release_mutation, &result)
                 .await;
             if result.is_ok()
-                && let Some((parent, query)) = delegated_watch
+                && let Some(query) = delegated_watch
             {
-                self.watches
-                    .start_delegated(Arc::downgrade(&state), parent, query);
+                self.watches.start_delegated(Arc::downgrade(&state), query);
             }
             if let Err(error) = &result {
                 log_admitted_failure(operation, *error, failed_submit_scope.is_some());
@@ -1229,6 +1252,44 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
         session_id: SessionId,
     ) -> Vec<bcode_session_models::SessionActivityState> {
         self.runtime.native_session_states(session_id)
+    }
+    fn native_requests(&self) -> Vec<(SessionId, Arc<bcode_harness_models::HarnessInteraction>)> {
+        self.runtime.native_requests()
+    }
+    fn lost_answers(
+        &self,
+        session_id: SessionId,
+    ) -> Vec<Arc<bcode_harness_models::HarnessInteraction>> {
+        self.runtime.lost_answers(session_id)
+    }
+    fn answer_native_request<'a>(
+        &'a self,
+        caller: &'a ManagedCaller,
+        session_id: SessionId,
+        interaction: &'a bcode_harness_models::HarnessInteraction,
+        value: bcode_harness_models::HarnessResponseValue,
+    ) -> Task<'a, bool> {
+        Box::pin(async move {
+            let Some(_reservation) = self
+                .runtime
+                .reserve_answer(session_id, &interaction.request_id)
+            else {
+                return Ok(false);
+            };
+            let response_id = format!("user-decision-{}", uuid::Uuid::new_v4());
+            let response = self
+                .respond_to_native(caller, session_id, interaction, response_id, value)
+                .await?;
+            match response.kind {
+                bcode_harness_models::HarnessServiceResponseKind::Failure {
+                    response: bcode_harness_models::HarnessFailure::Uncertain,
+                } => Err(ManagedHarnessError::Uncertain),
+                bcode_harness_models::HarnessServiceResponseKind::Failure { .. } => {
+                    Err(ManagedHarnessError::Conflict)
+                }
+                _ => Ok(true),
+            }
+        })
     }
     fn revoke_tool_queue_bypass(&self, session_id: SessionId) {
         self.tool_queues.revoke_bypass(session_id);
@@ -1317,6 +1378,7 @@ fn log_admitted_failure(
         ManagedHarnessError::Invalid => "invalid",
         ManagedHarnessError::Storage => "storage",
         ManagedHarnessError::StaleOwner => "stale_owner",
+        ManagedHarnessError::Unauthorized => "unauthorized",
         ManagedHarnessError::Conflict => "conflict",
         ManagedHarnessError::Uncertain => "uncertain",
         ManagedHarnessError::Unavailable => "unavailable",
@@ -1530,18 +1592,62 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         Ok(call)
     }
 
-    /// Put committed native approvals to the conversation's agent policy, answering those it
-    /// allows or denies through the ordinary respond admission. A failed answer leaves the
-    /// approval with the user, who can still answer it.
-    async fn answer_by_policy(
-        &self,
-        caller: &ManagedCaller,
-        session_id: SessionId,
-    ) -> Result<bool, ManagedHarnessError> {
+    /// Deliver what the host decided about committed native approvals through the ordinary respond
+    /// admission, whether or not a client is attached: the decision is recorded already. One that
+    /// was never sent is left to the user.
+    async fn answer_by_policy(&self, session_id: SessionId) -> Result<bool, ManagedHarnessError> {
         let approvals = self.runtime.take_native_approvals(session_id);
         if approvals.is_empty() {
             return Ok(false);
         }
+        let caller = ManagedCaller::HostDecision { session_id };
+        let mut answered = false;
+        // Each decision was made, and committed, with the page that raised the approval: deliver
+        // exactly that answer and its reason.
+        for (approval, decision) in approvals {
+            let response_id = format!(
+                "{}{}",
+                bcode_session_view::external_projection::HOST_DECISION_RESPONSE_PREFIX,
+                uuid::Uuid::new_v4()
+            );
+            let value = bcode_harness_models::HarnessResponseValue::Approval {
+                approved: decision.approved,
+                reason: decision.reason.clone(),
+            };
+            match self
+                .respond_to_native(&caller, session_id, &approval, response_id, value)
+                .await
+            {
+                Ok(response) => {
+                    answered |= !matches!(
+                        response.kind,
+                        bcode_harness_models::HarnessServiceResponseKind::Failure { .. }
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(target: "bcode_server::harness", category = %error, "the host's decision on a native approval was not delivered");
+                    // No effect on a decision that was sent: that one cannot be given again.
+                    self.runtime
+                        .native_decision_undelivered(session_id, &approval.request_id);
+                }
+            }
+            if let Some(state) = self.state.upgrade() {
+                state.activity_changes.for_session(session_id).notify();
+            }
+        }
+        Ok(answered)
+    }
+
+    /// Answer `interaction` of the session's current native conversation through the ordinary
+    /// respond admission.
+    async fn respond_to_native(
+        &self,
+        caller: &ManagedCaller,
+        session_id: SessionId,
+        interaction: &bcode_harness_models::HarnessInteraction,
+        response_id: String,
+        value: bcode_harness_models::HarnessResponseValue,
+    ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
         let state = self
             .state
             .upgrade()
@@ -1552,45 +1658,28 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             .await
             .map_err(|_| ManagedHarnessError::Storage)?
             .ok_or(ManagedHarnessError::StaleOwner)?;
-        let Some(target) = canonical.target else {
-            return Ok(false);
-        };
-        let mut answered = false;
-        // Each decision was made, and committed, with the page that raised the approval: deliver
-        // exactly that answer and its reason.
-        for (approval, decision) in approvals {
-            let response_id = format!(
-                "{}{}",
-                bcode_session_view::external_projection::HOST_DECISION_RESPONSE_PREFIX,
-                uuid::Uuid::new_v4()
-            );
-            let call = ManagedSessionCall {
-                session_id: Some(session_id.into()),
-                parent_session_id: None,
-                assistance_destination_session_id: None,
-                harness: bcode_harness_models::HarnessRequest {
-                    schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
-                    request_id: response_id.clone(),
-                    instance: canonical.instance.clone(),
-                    kind: HarnessRequestKind::Respond {
-                        target: target.clone(),
-                        response: bcode_harness_models::HarnessResponse {
-                            response_id,
-                            request_id: approval.request_id.clone(),
-                            session_id: session_id.to_string(),
-                            generation: approval.generation,
-                            value: bcode_harness_models::HarnessResponseValue::Approval {
-                                approved: decision.approved,
-                                reason: decision.reason.clone(),
-                            },
-                        },
+        drop(state);
+        let call = ManagedSessionCall {
+            session_id: Some(session_id.into()),
+            parent_session_id: None,
+            assistance_destination_session_id: None,
+            harness: bcode_harness_models::HarnessRequest {
+                schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+                request_id: response_id.clone(),
+                instance: canonical.instance,
+                kind: HarnessRequestKind::Respond {
+                    target: canonical.target.ok_or(ManagedHarnessError::StaleOwner)?,
+                    response: bcode_harness_models::HarnessResponse {
+                        response_id,
+                        request_id: interaction.request_id.clone(),
+                        session_id: session_id.to_string(),
+                        generation: interaction.generation,
+                        value,
                     },
                 },
-            };
-            answered |= self.execute(caller, call).await.is_ok();
-        }
-        drop(state);
-        Ok(answered)
+            },
+        };
+        self.execute(caller, call).await
     }
 
     /// Send the oldest queued input once the native agent is idle, through the same admission
@@ -1875,7 +1964,10 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 ManagedCaller::Client(client) => Some(
                     crate::harness::ManagedHarnessApplication::new(state, *client, &self.runtime),
                 ),
-                ManagedCaller::Invocation { .. } | ManagedCaller::ParentDelegation { .. } => None,
+                ManagedCaller::Invocation { .. }
+                | ManagedCaller::ParentDelegation { .. }
+                | ManagedCaller::Decision { .. }
+                | ManagedCaller::HostDecision { .. } => None,
             };
         let request_id = call.harness.request_id;
         let result = match call.harness.kind {
@@ -1997,11 +2089,13 @@ impl crate::ServerState {
     }
 }
 
-fn failure(error: ManagedHarnessError) -> ErrorResponse {
+#[must_use]
+pub fn failure(error: ManagedHarnessError) -> ErrorResponse {
     let code = match error {
         ManagedHarnessError::Invalid => "managed_session_invalid",
         ManagedHarnessError::Storage => "managed_session_storage_unavailable",
         ManagedHarnessError::StaleOwner => "managed_session_stale_owner",
+        ManagedHarnessError::Unauthorized => "managed_session_unauthorized",
         ManagedHarnessError::Conflict => "managed_session_conflict",
         ManagedHarnessError::Uncertain => "managed_session_uncertain",
         ManagedHarnessError::Unavailable => "managed_session_unavailable",
@@ -2027,7 +2121,7 @@ async fn after_observe(
     session_id: Option<SessionId>,
 ) {
     if let Some(session_id) = session_id {
-        let _ = backend.apply_agent_policy(caller, session_id).await;
+        let _ = backend.apply_agent_policy(session_id).await;
         let _ = backend.release_queued_input(caller, session_id).await;
     }
 }
@@ -2846,13 +2940,79 @@ async fn dispatch_history(
             session_id: invocation,
             ..
         } if *invocation == session_id => {}
-        ManagedCaller::Invocation { .. } | ManagedCaller::ParentDelegation { .. } => {
+        ManagedCaller::Invocation { .. }
+        | ManagedCaller::ParentDelegation { .. }
+        | ManagedCaller::Decision { .. }
+        | ManagedCaller::HostDecision { .. } => {
             return Err(failure(ManagedHarnessError::StaleOwner));
         }
     }
     crate::harness::canonical_history(state, session_id, query.after, query.limit)
         .await
         .map_err(failure)
+}
+
+/// The authority of a client that answers a native request itself, by the harness's own ids: the
+/// same as for an answer by the listed id, so it does not depend on the client's directory.
+fn decision_caller(caller: &ManagedCaller, call: &ManagedSessionCall) -> Option<ManagedCaller> {
+    match (caller, &call.harness.kind) {
+        (ManagedCaller::Client(client), HarnessRequestKind::Respond { response, .. }) => {
+            Some(ManagedCaller::Decision {
+                client: *client,
+                session_id: response.session_id.parse().ok()?,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// What to watch when a parent's tool call submits to its child: the child runs in the background,
+/// so the daemon observes it once the submission is accepted.
+fn delegated_watch(
+    caller: &ManagedCaller,
+    owner: &HarnessOwner,
+    call: &ManagedSessionCall,
+) -> Option<bcode_plugin_sdk::managed_session::ManagedSessionPollRequest> {
+    let ManagedCaller::Invocation {
+        session_id: parent, ..
+    } = caller
+    else {
+        return None;
+    };
+    (*parent != owner.session_id && matches!(call.harness.kind, HarnessRequestKind::Submit { .. }))
+        .then(
+            || bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
+                session_id: owner.session_id.into(),
+                instance_id: call.harness.instance.instance_id.clone(),
+                generation: owner.generation,
+                limit: DELEGATED_WATCH_PAGE_LIMIT,
+            },
+        )
+}
+
+/// Hold a decision to the one operation it authorizes.
+const fn require_answer_of_decision(
+    caller: &ManagedCaller,
+    call: &ManagedSessionCall,
+) -> Result<(), ManagedHarnessError> {
+    let admitted = match (caller, &call.harness.kind) {
+        (ManagedCaller::Decision { .. }, kind) => {
+            matches!(kind, HarnessRequestKind::Respond { .. })
+        }
+        (ManagedCaller::HostDecision { .. }, HarnessRequestKind::Respond { response, .. }) => {
+            matches!(
+                response.value,
+                bcode_harness_models::HarnessResponseValue::Approval { .. }
+            )
+        }
+        (ManagedCaller::HostDecision { .. }, _) => false,
+        _ => true,
+    };
+    if admitted {
+        Ok(())
+    } else {
+        Err(ManagedHarnessError::Unsupported)
+    }
 }
 
 async fn dispatch_call(
@@ -2875,7 +3035,11 @@ async fn dispatch_call(
         )
     })?;
     let observed_session = observed_session(&call);
-    let response = backend.execute(caller, call).await.map_err(failure)?;
+    let response = match decision_caller(caller, &call) {
+        Some(decision) => backend.execute(&decision, call).await,
+        None => backend.execute(caller, call).await,
+    }
+    .map_err(failure)?;
     after_observe(backend.as_ref(), caller, observed_session).await;
     respond::<client::StartEndpoint>(&response)
 }
@@ -2933,7 +3097,10 @@ pub(crate) async fn invocation(
             plugin_id,
             invocation_id,
         } => (session_id, plugin_id, invocation_id),
-        ManagedCaller::Client(_) | ManagedCaller::ParentDelegation { .. } => {
+        ManagedCaller::Client(_)
+        | ManagedCaller::ParentDelegation { .. }
+        | ManagedCaller::Decision { .. }
+        | ManagedCaller::HostDecision { .. } => {
             return R::Unsupported;
         }
     };

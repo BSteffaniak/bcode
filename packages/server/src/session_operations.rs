@@ -2565,14 +2565,16 @@ pub async fn activities_by_id(
     activities
 }
 
-/// Add what waits for the user's answer. The registries know it even where the observed stream
-/// has a gap.
+/// Add what waits for the user's answer, and name the answers that went missing. The registries
+/// know it even where the observed stream has a gap.
 async fn add_waiting(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
     states: &mut Vec<SessionActivityState>,
     evidence: &mut bcode_session_models::SessionActivityEvidence,
+    issues: &mut Vec<String>,
 ) {
+    issues.extend(super::native_requests::lost_answers(state, session_id));
     let (permissions, questions) =
         super::interaction_operations::waiting_counts(state, session_id).await;
     evidence.permission_waits = evidence.permission_waits.max(permissions);
@@ -2666,7 +2668,7 @@ async fn resolved_activity_by_id(
             states.push(status);
         }
     }
-    add_waiting(state, session_id, &mut states, &mut evidence).await;
+    add_waiting(state, session_id, &mut states, &mut evidence, issues).await;
     issues.extend(state.observation_failures.issue(session_id));
     if !evidence.counts_complete {
         // A released session can have a verified outcome but no local stream.

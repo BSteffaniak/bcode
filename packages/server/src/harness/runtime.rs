@@ -90,6 +90,40 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity.states(session)
     }
 
+    /// Every native request that waits for the user's answer, by session.
+    #[must_use]
+    pub fn native_requests(
+        &self,
+    ) -> Vec<(
+        SessionId,
+        std::sync::Arc<bcode_harness_models::HarnessInteraction>,
+    )> {
+        self.activity.requests()
+    }
+
+    /// Requests of `session` whose recorded answer did not reach the native agent for certain.
+    #[must_use]
+    pub fn lost_answers(
+        &self,
+        session: SessionId,
+    ) -> Vec<std::sync::Arc<bcode_harness_models::HarnessInteraction>> {
+        self.activity.lost_answers(session)
+    }
+
+    /// Reserve a waiting request for one answer; `None` when it does not wait for one.
+    pub fn reserve_answer(
+        &self,
+        session: SessionId,
+        request_id: &str,
+    ) -> Option<super::activity::Reservation<'_>> {
+        self.activity.reserve(session, request_id)
+    }
+
+    /// The host's decision for `request_id` was never sent, so the user answers.
+    pub fn native_decision_undelivered(&self, session: SessionId, request_id: &str) {
+        self.activity.undelivered(session, request_id);
+    }
+
     /// Native approvals the host decided for `session` whose decision is not yet delivered.
     pub fn take_native_approvals(
         &self,
@@ -458,25 +492,55 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                 // request before interpreting its absence as a conflicting new response.
                 // The actor checks existing claims BEFORE new-claim interaction validation.
                 // This branch never dispatches, even if a noncanonical store returns New.
-                return match self.store.claim(owner, &request).await? {
-                    DeliveryClaim::Recorded(recorded) => {
-                        recorded
-                            .validate_for(&request)
-                            .map_err(|_| ManagedHarnessError::Conflict)?;
-                        Ok(*recorded)
-                    }
-                    DeliveryClaim::Uncertain | DeliveryClaim::New => {
+                let retained = match self.store.claim(owner, &request).await {
+                    Ok(DeliveryClaim::Recorded(recorded)) => recorded
+                        .validate_for(&request)
+                        .map(|()| *recorded)
+                        .map_err(|_| ManagedHarnessError::Conflict),
+                    Ok(DeliveryClaim::Uncertain | DeliveryClaim::New) => {
                         Err(ManagedHarnessError::Uncertain)
                     }
+                    Err(error) => Err(error),
                 };
+                // Whatever this answer meets, the request is consumed and takes no other.
+                self.settle_request(
+                    owner.session_id,
+                    &response.request_id,
+                    retained.as_ref().ok(),
+                );
+                return retained;
             }
             Err(error) => return Err(error),
         };
         policy::response(&target, &interaction, response)?;
-        let answered = self.mutate(owner, &request).await?;
-        self.activity
-            .answered(owner.session_id, &interaction.request_id);
-        Ok(answered)
+        let answered = self.mutate(owner, &request).await;
+        // Any other error came before the claim, which leaves the request to be answered.
+        if matches!(answered, Ok(_) | Err(ManagedHarnessError::Uncertain)) {
+            self.settle_request(
+                owner.session_id,
+                &interaction.request_id,
+                answered.as_ref().ok(),
+            );
+        }
+        answered
+    }
+
+    /// Track what became of a request whose one answer is recorded: the native agent took it, or
+    /// it refused it or was not reached for certain.
+    fn settle_request(
+        &self,
+        session: SessionId,
+        request_id: &str,
+        response: Option<&HarnessServiceResponse>,
+    ) {
+        let taken = response.is_some_and(|response| {
+            !matches!(response.kind, HarnessServiceResponseKind::Failure { .. })
+        });
+        if taken {
+            self.activity.answered(session, request_id);
+        } else {
+            self.activity.lost(session, request_id);
+        }
     }
 
     /// Observe one bounded live page, persisting normalized observations before returning them.
@@ -541,6 +605,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         // the in-memory result, where daemon ingestion publishes it as session live events.
         let live = std::mem::take(&mut page.live);
         let mut host_decisions = Vec::new();
+        let mut approval_inputs = Vec::new();
         if self.unchanged_idle_page(
             owner.session_id,
             previous_after.as_deref(),
@@ -556,7 +621,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                 .observation_page(owner, previous_after.as_deref(), &page)
                 .await?;
             host_decisions = committed.host_decisions;
-            page.approval_inputs.clear();
+            approval_inputs = std::mem::take(&mut page.approval_inputs);
             if let Ok(mut replaced) = self.replaced_pages.lock() {
                 match (&committed.replaced, page.retention.take()) {
                     (Some(_), Some(offered)) => replaced.insert(owner.session_id, offered),
@@ -577,7 +642,11 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity.observed(
             owner.session_id,
             &session.capabilities,
-            &page.observations,
+            super::activity::NativePage {
+                observations: &page.observations,
+                approval_inputs: &approval_inputs,
+                decisions: &host_decisions,
+            },
             &page.status,
         );
         self.approvals

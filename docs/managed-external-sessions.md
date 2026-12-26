@@ -172,7 +172,8 @@ bcode tui ID                           # look at it, answer it, go on by hand
 * **Permissions are the usual ones.** Nothing is approved that would not be in a terminal. What the
   agent of the session (`build`, unless changed) may do without asking is set in
   [`[agent.ID.permission]`](permissions.md#config-shape), and applies to native agents as described
-  below. Everything else waits for an answer.
+  below. Everything else waits for an answer, and is in [the inbox](inbox.md#native-agents) with
+  what Bcode's own tools ask.
 * **`send` resumes.** A session whose native agent was let go, or whose daemon ended, is resumed
   first. `--steering`, `--wait`, `--background` and `--idempotency-key` are for Bcode's own agent
   and refused here.
@@ -506,12 +507,12 @@ cursor are unaffected; a watch is attachment-scoped, not an always-on ingester.
 
 A delegated child is the exception. When a parent session's tool call opens or continues a
 managed child (`harness.delegate`, `harness.continue`) and the submission is accepted, the
-daemon watches the child itself, under the parent's delegating authority, until its native work
-settles. Its native output, its approvals and its bridged Bcode tool calls are processed while
-the parent does other work. Approvals the agent's policy decides, including an inherited
-bypass, are answered under that authority; the rest wait for the user in the parent's view. The
-idle native process is kept so the parent can continue the child, and a client attaching to the
-child takes over the watch.
+daemon watches the child itself until its native work settles. Its native output, its approvals
+and its bridged Bcode tool calls are processed while the parent does other work. What the host
+decides about an approval, by the agent's policy or an inherited bypass, is delivered by the
+daemon, as for every session without a client; the rest waits for the user. The idle native
+process is kept so the parent can continue the child, and a client attaching to the child takes
+over the watch.
 
 ## Presentation
 

@@ -6,15 +6,16 @@
 //! reports `Reconnecting`, reattaches with backoff, and continues from the fresh attachment. It
 //! returns when the sink closes or the first attachment fails.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bcode_client::{BcodeClient, ClientConnection, ClientError, SessionSubscriptions};
 use bcode_ipc::{Event as BcodeEvent, PermissionSummary};
 use bcode_session_models::{
-    ProjectionWindowRequest, SessionId, SessionObservationEvent, SessionObservationRequest,
-    SessionSubscriptionEnd, SessionSubscriptionPayload, SessionSubscriptionTarget,
-    SessionSubscriptionTier, ToolExchangeResponsePolicy,
+    PendingToolExchangeSummary, ProjectionWindowRequest, SessionId, SessionObservationEvent,
+    SessionObservationRequest, SessionSubscriptionEnd, SessionSubscriptionPayload,
+    SessionSubscriptionTarget, SessionSubscriptionTier, ToolExchangeResponsePolicy,
 };
 use bcode_session_view_models::{
     InteractionViewState, InteractionViewSummary, PermissionBatchView, PermissionView,
@@ -29,6 +30,13 @@ const EVENT_POLL: Duration = Duration::from_millis(250);
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(100);
 /// Longest delay between reattachment attempts.
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
+
+/// How often [`NativeRequests`] asks for a request that the session shows and the daemon does not
+/// list. The daemon lists a request a moment after it records it; one that is still missing then
+/// is left over from a daemon that ended, and nobody can answer it.
+const MAX_LISTINGS: u32 = 6;
+/// Delay before the second of them; it doubles with each.
+const LISTING_DELAY: Duration = Duration::from_millis(100);
 
 /// Names the interaction kind of a pending tool exchange from its producer id, schema, and
 /// schema version. `None` keeps the schema as the kind.
@@ -130,13 +138,15 @@ pub async fn follow_session_view(
 
 /// Follow a session through one subscription on a multiplexed connection until `sink` closes.
 ///
-/// Each window snapshot is delivered as [`SessionViewFollowUpdate::Snapshot`]. When the window
+/// Each window snapshot is delivered as [`SessionViewFollowUpdate::Snapshot`], with what the
+/// session's native agent asks as `client` can answer it (see [`NativeRequests`]). When the window
 /// observation ends for any reason but a lost connection, this resubscribes with backoff for a
 /// fresh bounded snapshot, retrying rejections. When the first subscription is rejected, or the
 /// connection is lost,
 /// `sink` receives [`SessionViewFollowUpdate::Disconnected`] and following stops; the caller
 /// opens a new [`SessionSubscriptions`] connection to continue.
 pub async fn follow_session_view_subscribed(
+    client: &BcodeClient,
     subscriptions: &SessionSubscriptions,
     tier: SessionSubscriptionTier,
     request: SessionObservationRequest,
@@ -174,7 +184,18 @@ pub async fn follow_session_view_subscribed(
             }
         };
         first = false;
+        let mut native = NativeRequests::default();
+        let mut latest: Option<SessionViewSnapshot> = None;
         loop {
+            if let Some(snapshot) = &latest
+                && native.refresh(client, request.session_id, snapshot).await
+                && !sink
+                    .deliver(SessionViewFollowUpdate::Snapshot(native.present(snapshot)))
+                    .await
+            {
+                let _ = subscription.unsubscribe().await;
+                return;
+            }
             let delivery = match tokio::time::timeout(EVENT_POLL, subscription.recv()).await {
                 Ok(Some(delivery)) => delivery,
                 Ok(None) => break,
@@ -189,12 +210,13 @@ pub async fn follow_session_view_subscribed(
                     if let SessionObservationEvent::Snapshot { snapshot, .. } = envelope.event {
                         delay = INITIAL_RECONNECT_DELAY;
                         if !sink
-                            .deliver(SessionViewFollowUpdate::Snapshot(Box::new(snapshot)))
+                            .deliver(SessionViewFollowUpdate::Snapshot(native.present(&snapshot)))
                             .await
                         {
                             let _ = subscription.unsubscribe().await;
                             return;
                         }
+                        latest = Some(snapshot);
                     }
                 }
                 SessionSubscriptionPayload::Ended {
@@ -221,11 +243,117 @@ pub async fn follow_session_view_subscribed(
     }
 }
 
-async fn deliver_snapshot(sink: &mut impl SessionViewSink, view: &SessionView) -> bool {
-    sink.deliver(SessionViewFollowUpdate::Snapshot(Box::new(
-        view.snapshot().clone(),
-    )))
+async fn deliver_snapshot(
+    sink: &mut impl SessionViewSink,
+    view: &SessionView,
+    native: &NativeRequests,
+) -> bool {
+    sink.deliver(SessionViewFollowUpdate::Snapshot(
+        native.present(view.snapshot()),
+    ))
     .await
+}
+
+/// A native request within its session: the generation that asked, and the harness's id.
+type NativeKey = (u64, String);
+
+/// What a followed session's native agent asks, as pending permissions and interactions that are
+/// answered by their id like those of Bcode's own tools.
+///
+/// The session view carries native requests as external interactions, which only a client with
+/// controls for them can answer (the terminal chat and the web page). For every other client this
+/// adds them to the ordinary pending ones. The view says at any moment which requests are
+/// unanswered, and the daemon's lists say which of them can be answered; an older daemon lists
+/// none.
+#[derive(Debug, Default)]
+pub struct NativeRequests {
+    /// The requests the view had when the daemon was last asked.
+    pending: BTreeSet<NativeKey>,
+    permissions: BTreeMap<NativeKey, PermissionView>,
+    interactions: BTreeMap<NativeKey, InteractionViewSummary>,
+    listings: u32,
+    next_listing: Option<Instant>,
+}
+
+impl NativeRequests {
+    fn pending(snapshot: &SessionViewSnapshot) -> BTreeSet<NativeKey> {
+        snapshot
+            .pending_external_interactions
+            .iter()
+            .map(|view| (view.provenance.generation, view.request_id.clone()))
+            .collect()
+    }
+
+    /// Ask the daemon for requests that `snapshot` of `session_id` has and that are not known yet.
+    /// Returns whether there is more to present. Call it after every change and now and then:
+    /// it asks only when something is missing, and gives up on what the daemon does not list.
+    pub async fn refresh(
+        &mut self,
+        client: &BcodeClient,
+        session_id: SessionId,
+        snapshot: &SessionViewSnapshot,
+    ) -> bool {
+        let pending = Self::pending(snapshot);
+        if pending != self.pending {
+            self.pending = pending;
+            self.listings = 0;
+            self.next_listing = None;
+        }
+        let known = |key| self.permissions.contains_key(key) || self.interactions.contains_key(key);
+        if self.pending.iter().all(known)
+            || self.listings >= MAX_LISTINGS
+            || self.next_listing.is_some_and(|next| Instant::now() < next)
+        {
+            return false;
+        }
+        self.next_listing = Some(Instant::now() + LISTING_DELAY * 2_u32.pow(self.listings));
+        self.listings += 1;
+        let (Ok(permissions), Ok(exchanges)) = (
+            client.list_permissions().await,
+            client.list_pending_tool_exchanges().await,
+        ) else {
+            return false;
+        };
+        let mut listed = Self::default();
+        for permission in permissions {
+            if permission.session_id == session_id
+                && let Some(native) = permission.native_request.clone()
+            {
+                let key = (native.generation, native.request_id);
+                listed.permissions.insert(key, permission_view(permission));
+            }
+        }
+        for exchange in exchanges {
+            if exchange.session_id == session_id
+                && let Some(native) = exchange.native_request.clone()
+            {
+                let key = (native.generation, native.request_id);
+                listed
+                    .interactions
+                    .insert(key, interaction_view(exchange, None));
+            }
+        }
+        let changed =
+            listed.permissions != self.permissions || listed.interactions != self.interactions;
+        self.permissions = listed.permissions;
+        self.interactions = listed.interactions;
+        changed
+    }
+
+    /// `snapshot` with its native requests among the pending permissions and interactions.
+    #[must_use]
+    pub fn present(&self, snapshot: &SessionViewSnapshot) -> Box<SessionViewSnapshot> {
+        let mut presented = Box::new(snapshot.clone());
+        for key in Self::pending(snapshot) {
+            presented
+                .permissions
+                .extend(self.permissions.get(&key).cloned());
+            presented
+                .interactions
+                .extend(self.interactions.get(&key).cloned());
+        }
+        presented
+    }
 }
 
 async fn follow_attached(
@@ -236,10 +364,17 @@ async fn follow_attached(
     let session_id = follow.session_id;
     let mut connection = client.connect(&follow.client_name).await?;
     let mut view = attach(client, &mut connection, follow).await?;
-    if !deliver_snapshot(sink, &view).await {
+    let mut native = NativeRequests::default();
+    native.refresh(client, session_id, view.snapshot()).await;
+    if !deliver_snapshot(sink, &view, &native).await {
         return Ok(());
     }
     loop {
+        if native.refresh(client, session_id, view.snapshot()).await
+            && !deliver_snapshot(sink, &view, &native).await
+        {
+            return Ok(());
+        }
         let event = match tokio::time::timeout(EVENT_POLL, connection.recv_event()).await {
             Ok(event) => event,
             Err(_) if sink.is_closed() => return Ok(()),
@@ -272,7 +407,7 @@ async fn follow_attached(
                     | BcodeEvent::SessionSubscription(_)
                     | BcodeEvent::DaemonShutdown { .. } => false,
                 };
-                if changed && !deliver_snapshot(sink, &view).await {
+                if changed && !deliver_snapshot(sink, &view, &native).await {
                     return Ok(());
                 }
                 false
@@ -284,7 +419,7 @@ async fn follow_attached(
         }
 
         view.set_connection_status(SessionConnectionViewStatus::Reconnecting);
-        if !deliver_snapshot(sink, &view).await {
+        if !deliver_snapshot(sink, &view, &native).await {
             return Ok(());
         }
         drop(connection);
@@ -297,7 +432,9 @@ async fn follow_attached(
                 && let Ok(next_view) = attach(client, &mut next_connection, follow).await
             {
                 view = next_view;
-                if !deliver_snapshot(sink, &view).await {
+                native = NativeRequests::default();
+                native.refresh(client, session_id, view.snapshot()).await;
+                if !deliver_snapshot(sink, &view, &native).await {
                     return Ok(());
                 }
                 connection = next_connection;
@@ -410,6 +547,9 @@ async fn attach_once(
 }
 
 /// Pending permission requests addressed to `session_id`, as view state.
+///
+/// What the session's native agent asks is left out: the view has it among its external
+/// interactions, and [`NativeRequests`] presents it from there.
 #[must_use]
 pub fn permission_views(
     permissions: Vec<PermissionSummary>,
@@ -417,35 +557,73 @@ pub fn permission_views(
 ) -> Vec<PermissionView> {
     permissions
         .into_iter()
-        .filter(|permission| permission.is_addressed_to(session_id))
-        .map(|permission| PermissionView {
-            permission_id: permission.permission_id,
-            session_id: Some(permission.session_id),
-            tool_call_id: permission.tool_call_id,
-            tool_name: permission.tool_name,
-            producer_plugin_id: None,
-            arguments_json: permission.arguments_json,
-            batch: permission.batch.map(|batch| PermissionBatchView {
-                batch_id: batch.batch_id,
-                call_index: batch.call_index,
-                call_count: batch.call_count,
-            }),
-            agent_id: permission.agent_id,
-            title: Some("Permission requested".to_string()),
-            policy_source: permission.policy_source,
-            detail: permission.policy_reason,
-            resolved: false,
-            approved: None,
-            can_remember: permission.can_remember_policy,
-            resources: permission.resources,
-            remember_options: permission.remember_options,
-            owner: permission.owner,
-            settlement: None,
+        .filter(|permission| {
+            permission.native_request.is_none() && permission.is_addressed_to(session_id)
         })
+        .map(permission_view)
         .collect()
 }
 
-/// Pending tool exchanges addressed to `session_id`, as interaction view state.
+fn permission_view(permission: PermissionSummary) -> PermissionView {
+    PermissionView {
+        permission_id: permission.permission_id,
+        session_id: Some(permission.session_id),
+        tool_call_id: permission.tool_call_id,
+        tool_name: permission.tool_name,
+        producer_plugin_id: None,
+        arguments_json: permission.arguments_json,
+        batch: permission.batch.map(|batch| PermissionBatchView {
+            batch_id: batch.batch_id,
+            call_index: batch.call_index,
+            call_count: batch.call_count,
+        }),
+        agent_id: permission.agent_id,
+        title: Some("Permission requested".to_string()),
+        policy_source: permission.policy_source,
+        detail: permission.policy_reason,
+        resolved: false,
+        approved: None,
+        can_remember: permission.can_remember_policy,
+        resources: permission.resources,
+        remember_options: permission.remember_options,
+        owner: permission.owner,
+        settlement: None,
+    }
+}
+
+fn interaction_view(
+    request: PendingToolExchangeSummary,
+    interaction_kind: Option<&InteractionKind>,
+) -> InteractionViewSummary {
+    let exchange = request.request;
+    let kind = interaction_kind
+        .and_then(|resolve| {
+            resolve(
+                &exchange.producer_id,
+                &exchange.schema,
+                exchange.schema_version,
+            )
+        })
+        .unwrap_or_else(|| exchange.schema.clone());
+    InteractionViewSummary {
+        title: Some(exchange.display_title().to_owned()),
+        interaction_id: exchange.exchange_id,
+        producer_id: Some(exchange.producer_id),
+        exchange_schema: Some(exchange.schema),
+        exchange_schema_version: Some(exchange.schema_version),
+        kind,
+        tool_call_id: Some(exchange.invocation_id),
+        required: exchange.response_policy == ToolExchangeResponsePolicy::Required,
+        snapshot: Some(exchange.payload),
+        state: InteractionViewState::Pending,
+        status_detail: None,
+        resolved: false,
+        resolution: None,
+    }
+}
+
+/// Pending tool exchanges addressed to `session_id`, as interaction view state. What the session's
+/// native agent asks is left out, as in [`permission_views`].
 ///
 /// `interaction_kind` names each exchange's interaction kind; without it, or when it returns
 /// `None`, the exchange's schema is the kind.
@@ -458,38 +636,11 @@ pub async fn load_pending_interactions(
     session_id: SessionId,
     interaction_kind: Option<&InteractionKind>,
 ) -> Result<Vec<InteractionViewSummary>, ClientError> {
-    let mut interactions = Vec::new();
-    for request in client
+    Ok(client
         .list_pending_tool_exchanges()
         .await?
         .into_iter()
-        .filter(|request| request.is_addressed_to(session_id))
-    {
-        let exchange = request.request;
-        let kind = interaction_kind
-            .and_then(|resolve| {
-                resolve(
-                    &exchange.producer_id,
-                    &exchange.schema,
-                    exchange.schema_version,
-                )
-            })
-            .unwrap_or_else(|| exchange.schema.clone());
-        interactions.push(InteractionViewSummary {
-            title: Some(exchange.display_title().to_owned()),
-            interaction_id: exchange.exchange_id,
-            producer_id: Some(exchange.producer_id),
-            exchange_schema: Some(exchange.schema),
-            exchange_schema_version: Some(exchange.schema_version),
-            kind,
-            tool_call_id: Some(exchange.invocation_id),
-            required: exchange.response_policy == ToolExchangeResponsePolicy::Required,
-            snapshot: Some(exchange.payload),
-            state: InteractionViewState::Pending,
-            status_detail: None,
-            resolved: false,
-            resolution: None,
-        });
-    }
-    Ok(interactions)
+        .filter(|request| request.native_request.is_none() && request.is_addressed_to(session_id))
+        .map(|request| interaction_view(request, interaction_kind))
+        .collect())
 }

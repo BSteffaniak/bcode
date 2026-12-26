@@ -86,7 +86,11 @@ impl GrantWatch {
             ManagedCaller::ParentDelegation { parent } => {
                 Some(SessionEvents::subscribe(state, *parent).await)
             }
-            ManagedCaller::Client(_) | ManagedCaller::Invocation { .. } => None,
+            // Decisions never hold a grant.
+            ManagedCaller::Client(_)
+            | ManagedCaller::Invocation { .. }
+            | ManagedCaller::Decision { .. }
+            | ManagedCaller::HostDecision { .. } => None,
         };
         Self {
             state: std::sync::Arc::downgrade(state),

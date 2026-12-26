@@ -22,7 +22,7 @@ use bcode_session_models::{
     SessionProjectionKind,
 };
 use bcode_session_view::SessionView;
-use bcode_session_view::follow::{load_pending_interactions, permission_views};
+use bcode_session_view::follow::{NativeRequests, load_pending_interactions, permission_views};
 use bcode_session_view::window_ops::WindowOpError;
 use bcode_session_view_models::{
     ReasoningPresentationPolicy, SessionConnectionViewStatus, SessionViewSnapshot,
@@ -206,10 +206,17 @@ pub async fn run_feed(
     else {
         return;
     };
-    if !emit(&sink, &view) {
+    let mut native = NativeRequests::default();
+    native.refresh(&client, session_id, view.snapshot()).await;
+    if !emit(&sink, &view, &native) {
         return;
     }
     loop {
+        if native.refresh(&client, session_id, view.snapshot()).await
+            && !emit(&sink, &view, &native)
+        {
+            return;
+        }
         tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else { return };
@@ -221,7 +228,7 @@ pub async fn run_feed(
                                 .await
                                 .err();
                         if !report_children(&sink, found)
-                            || !emit(&sink, &view)
+                            || !emit(&sink, &view, &native)
                             || !sink(FeedUpdate::PageSettled { error })
                         {
                             return;
@@ -230,7 +237,7 @@ pub async fn run_feed(
                     FeedCommand::Trim { keep } => {
                         if trim(&mut view, keep) {
                             window_items = INITIAL_ITEMS;
-                            if !emit(&sink, &view) {
+                            if !emit(&sink, &view, &native) {
                                 return;
                             }
                         }
@@ -266,7 +273,7 @@ pub async fn run_feed(
                         {
                             return;
                         }
-                        if apply(&mut view, session_id, event) && !emit(&sink, &view) {
+                        if apply(&mut view, session_id, event) && !emit(&sink, &view, &native) {
                             return;
                         }
                         false
@@ -280,7 +287,8 @@ pub async fn run_feed(
                     };
                     connection = next_connection;
                     view = next_view;
-                    if !emit(&sink, &view) || !sink(FeedUpdate::Dormant(false)) {
+                    native = NativeRequests::default();
+                    if !emit(&sink, &view, &native) || !sink(FeedUpdate::Dormant(false)) {
                         return;
                     }
                 }
@@ -289,8 +297,8 @@ pub async fn run_feed(
     }
 }
 
-fn emit(sink: &FeedSink, view: &SessionView) -> bool {
-    sink(FeedUpdate::Snapshot(Box::new(view.snapshot().clone())))
+fn emit(sink: &FeedSink, view: &SessionView, native: &NativeRequests) -> bool {
+    sink(FeedUpdate::Snapshot(native.present(view.snapshot())))
 }
 
 /// Apply one daemon event; returns whether the view changed.
