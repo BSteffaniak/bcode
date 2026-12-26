@@ -161,6 +161,7 @@ const fn read_only_metadata() -> ToolPolicyAuthorizationMetadata {
         capabilities: Vec::new(),
         permission_category: None,
         operation: bcode_agent_profile::ToolPolicyOperation::ReadOnly,
+        summary: None,
     }
 }
 
@@ -554,10 +555,9 @@ async fn a_plugin_that_cannot_list_its_tools_asks_and_is_named() {
     drop(state);
 }
 
-/// Whether the permission prompt for a call of `tool` offers to remember the answer. The call is
-/// then declined.
-async fn prompt_offers_to_remember(state: &ServerState, session: SessionId, tool: &str) -> bool {
-    let request = ToolAuthorizationRequest {
+/// A call of `tool` that its owner says needs no permission.
+fn read_only_call(session: SessionId, tool: &str) -> ToolAuthorizationRequest {
+    ToolAuthorizationRequest {
         index: 0,
         call: bcode_model::ToolCall {
             id: format!("{tool}-call"),
@@ -581,17 +581,31 @@ async fn prompt_offers_to_remember(state: &ServerState, session: SessionId, tool
             session_id: session,
             agent_id: "build".to_owned(),
         },
-    };
-    let cancel = TurnCancelState::default();
-    let coordinator = ServerAuthorizationCoordinator::new(
+    }
+}
+
+const fn build_coordinator<'a>(
+    state: &'a ServerState,
+    session: SessionId,
+    cancel: &'a TurnCancelState,
+) -> ServerAuthorizationCoordinator<'a> {
+    ServerAuthorizationCoordinator::new(
         state,
         session,
-        &cancel,
+        cancel,
         1,
         bcode_session_models::TurnToolPolicy::Enabled,
         bcode_session_models::TurnPermissionMode::Enforce,
         "build",
-    );
+    )
+}
+
+/// Whether the permission prompt for a call of `tool` offers to remember the answer. The call is
+/// then declined.
+async fn prompt_offers_to_remember(state: &ServerState, session: SessionId, tool: &str) -> bool {
+    let request = read_only_call(session, tool);
+    let cancel = TurnCancelState::default();
+    let coordinator = build_coordinator(state, session, &cancel);
     let answer = async {
         loop {
             let pending = state
@@ -640,6 +654,75 @@ async fn an_answer_is_remembered_only_when_every_plugin_identified_its_tools() {
         .await
         .unwrap();
     assert!(prompt_offers_to_remember(&state, session, "fixture.first").await);
+    drop(state);
+}
+
+/// Why a call of `tool` is refused, without a question to anyone.
+async fn unattended_refusal(state: &ServerState, session: SessionId, tool: &str) -> String {
+    let request = read_only_call(session, tool);
+    let cancel = TurnCancelState::default();
+    let decision = Box::pin(tokio::time::timeout(
+        Duration::from_secs(20),
+        build_coordinator(state, session, &cancel).authorize_one(&request, None),
+    ))
+    .await
+    .expect("nobody is asked");
+    assert!(state.pending_permissions.lock().await.is_empty());
+    match decision {
+        ToolAuthorizationDecision::Deny(reason) => reason,
+        other => panic!("a call that would ask is refused: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_agent_that_nobody_attends_is_refused_with_the_reason_of_the_skill() {
+    const UNANSWERED: &str = "nobody is there to answer";
+    let root = tempfile::tempdir().unwrap();
+    let mut state = fixture_state!(
+        UnlistedTools,
+        UNLISTED_MANIFEST,
+        "test.unlisted-tools",
+        root.path()
+    );
+    write_skills(
+        &root.path().join("skills"),
+        &[("asking", "permissions:\n  mode: ask\n")],
+    );
+    let session = session_with_rules(&mut state, root.path(), "ask").await;
+    let mut config = state.session_config(session).await;
+    config
+        .agent
+        .entry("build".to_owned())
+        .or_default()
+        .permission
+        .refuse_instead_of_asking = Some(true);
+    state.session_configs.lock().await.insert(session, config);
+
+    let unidentified = unattended_refusal(&state, session, "fixture.first").await;
+    assert!(
+        unidentified.contains(UNANSWERED) && unidentified.contains("test.unlisted-tools"),
+        "{unidentified}"
+    );
+
+    session_operations::deactivate_skill(&state, session, SkillId::new("rules"))
+        .await
+        .unwrap();
+    session_operations::activate_skill(&state, session, SkillId::new("asking"))
+        .await
+        .unwrap();
+    let asked = unattended_refusal(&state, session, "fixture.first").await;
+    assert!(
+        asked.contains(UNANSWERED) && !asked.contains("test.unlisted-tools"),
+        "{asked}"
+    );
+
+    std::fs::remove_dir_all(root.path().join("skills")).unwrap();
+    state.session_skills.lock().await.clear();
+    let missing = unattended_refusal(&state, session, "fixture.first").await;
+    assert!(
+        missing.contains("could not be loaded") && missing.contains("asking"),
+        "{missing}"
+    );
     drop(state);
 }
 
