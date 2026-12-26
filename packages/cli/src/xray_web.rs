@@ -69,6 +69,9 @@ fn options(args: &XrayWebArgs) -> bcode_xray_inspector::LaunchOptions {
     }
 }
 async fn wait(handle: bcode_xray_inspector::InspectorHandle) -> Result<(), CliError> {
+    for line in notice_lines(&handle) {
+        eprintln!("{line}");
+    }
     // Dropping wait's owned handle on Ctrl-C requests shared host cleanup; wait explicitly
     // through stop instead so ordinary exit confirms revocation.
     let mut handle = handle;
@@ -77,6 +80,17 @@ async fn wait(handle: bcode_xray_inspector::InspectorHandle) -> Result<(), CliEr
         result = handle.settled() => return result.map_err(|error| failure(&error)),
     }
     handle.stop().await.map_err(|error| failure(&error))
+}
+/// What `bcode xray` says on standard error once the inspector serves.
+fn notice_lines(handle: &bcode_xray_inspector::InspectorHandle) -> Vec<String> {
+    handle
+        .notices()
+        .iter()
+        .map(ToString::to_string)
+        .chain(std::iter::once(
+            "Observation only. Ctrl-C closes this endpoint, not the session.".to_owned(),
+        ))
+        .collect()
 }
 fn failure(error: &bcode_xray_inspector::InspectorError) -> CliError {
     CliError::InvalidArguments(error.to_string())

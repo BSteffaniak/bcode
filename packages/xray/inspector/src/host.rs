@@ -18,7 +18,7 @@ use bcode_session_models::SessionId;
 use rand::TryRngCore as _;
 use serde::Serialize;
 
-use crate::InspectorError as CliError;
+use crate::{InspectorError as CliError, InspectorNotice};
 
 #[path = "backend.rs"]
 mod backend;
@@ -35,6 +35,9 @@ const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2048;
 const PAIRING_LIFETIME: Duration = Duration::from_secs(45);
 const PAIRING_ATTEMPTS: u8 = 8;
+
+/// Tells the launcher that the inspector serves, with what to show the person.
+type Ready = tokio::sync::oneshot::Sender<Vec<InspectorNotice>>;
 
 /// Launch a one-way browser inspector for an explicitly selected session.
 #[derive(Debug)]
@@ -134,7 +137,7 @@ pub async fn run(
     owner: bcode_client::BcodeClient,
     args: &XrayWebArgs,
     shutdown: tokio::sync::watch::Receiver<bool>,
-    ready: tokio::sync::oneshot::Sender<()>,
+    ready: Ready,
 ) -> Result<(), CliError> {
     browser_address(args, args.port)?;
     let assets = launch_assets(args.asset_dir.as_deref())?;
@@ -205,7 +208,7 @@ pub async fn run(
 pub async fn run_demo(
     args: &XrayWebArgs,
     shutdown: tokio::sync::watch::Receiver<bool>,
-    ready: tokio::sync::oneshot::Sender<()>,
+    ready: Ready,
 ) -> Result<(), CliError> {
     browser_address(args, args.port)?;
     let assets = launch_assets(args.asset_dir.as_deref())?;
@@ -225,7 +228,6 @@ pub async fn run_demo(
         advertise_host: args.advertise_host,
         pairing: args.pairing,
     };
-    eprintln!("SYNTHETIC X-ray demo. No session is opened and no model/provider request is made.");
     host(
         &synthetic,
         assets,
@@ -245,7 +247,7 @@ async fn host(
     backend: backend::Backend,
     csp: String,
     mut shutdown_request: tokio::sync::watch::Receiver<bool>,
-    ready: tokio::sync::oneshot::Sender<()>,
+    ready: Ready,
 ) -> Result<(), CliError> {
     let address = listener
         .local_addr()
@@ -256,12 +258,21 @@ async fn host(
     let capability = pairing_code()?;
     let is_demo = matches!(&backend, backend::Backend::Demo(_));
     let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut notices = Vec::new();
+    if is_demo {
+        notices.push(InspectorNotice::Demo);
+    }
     let result = async {
         let state = Arc::new(HostState {
             authority,
             origin: origin.clone(),
             csp,
-            gateway: Some(gateway::Gateway::new(backend, capability.clone(), args.session_id.to_string(), args.deep)),
+            gateway: Some(gateway::Gateway::new(
+                backend,
+                capability.clone(),
+                args.session_id.to_string(),
+                args.deep,
+            )),
             stopped,
             assets,
             pairing: Mutex::new(Pairing {
@@ -279,31 +290,35 @@ async fn host(
                 }),
             }),
         });
-        eprintln!("X-ray inspector: {origin}/");
+        notices.push(InspectorNotice::Address {
+            url: format!("{origin}/"),
+        });
         if !args.host.is_loopback() {
-            eprintln!("WARNING: network-accessible inspector over unencrypted HTTP. Without --require-pairing, anyone who can reach this port can observe this session.");
+            notices.push(InspectorNotice::NetworkAccessible);
         }
         let browser_url = if args.pairing == crate::PairingMode::Required {
-            eprintln!("Enter this one-time pairing code in the inspector (expires in 45 seconds): {code}");
-            format!("{origin}/#xray-ticket={code}")
+            let url = format!("{origin}/#xray-ticket={code}");
+            notices.push(InspectorNotice::PairingCode { code });
+            url
         } else {
             format!("{origin}/")
         };
-        eprintln!("Observation only. Ctrl-C closes this endpoint, not the session.");
-        let remote = !args.host.is_loopback() || (!args.local_browser && (std::env::var_os("SSH_CONNECTION").is_some()
-            || std::env::var_os("SSH_CLIENT").is_some()
-            || std::env::var_os("SSH_TTY").is_some()));
+        let remote = !args.host.is_loopback()
+            || (!args.local_browser
+                && (std::env::var_os("SSH_CONNECTION").is_some()
+                    || std::env::var_os("SSH_CLIENT").is_some()
+                    || std::env::var_os("SSH_TTY").is_some()));
         if remote && args.host.is_loopback() {
-            let port = listener.local_addr().map_err(|_| invalid("inspector address unavailable"))?.port();
-            eprintln!("SSH: forward this single port, preserving the local port: ssh -L {port}:127.0.0.1:{port} <your-ssh-destination>");
-            eprintln!("Then open {origin}/ locally. If pairing is enabled, enter the printed code. The SSH destination is not inferred.");
+            notices.push(InspectorNotice::ForwardPort {
+                port: address.port(),
+            });
         }
         if !remote && !args.no_open && open::that_detached(browser_url).is_err() {
-            eprintln!("Browser could not be opened; open the local URL above manually.");
+            notices.push(InspectorNotice::BrowserNotOpened);
         }
         let app = Router::new().fallback(serve).with_state(state.clone());
         drop(state);
-        let _ = ready.send(());
+        let _ = ready.send(notices);
         let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = axum::serve(transport::Listener::new(listener), app)
             .with_graceful_shutdown(async {
@@ -326,7 +341,8 @@ async fn host(
             Ok(Err(_)) => Err(invalid("local inspector server stopped unexpectedly")),
             Ok(Ok(())) | Err(_) => Ok(()),
         }
-    }.await;
+    }
+    .await;
     stop.send_replace(true);
     result
 }
