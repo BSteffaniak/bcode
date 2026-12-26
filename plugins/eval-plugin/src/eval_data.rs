@@ -324,7 +324,7 @@ pub struct EvalCampaignSummary {
     pub suite_id: String,
     /// Count of generations that could be loaded.
     pub generations: usize,
-    /// Best generation id.
+    /// Generation last promoted or recorded as improved on its parent; initially the baseline.
     pub best_generation_id: Option<String>,
     /// Latest generation id.
     pub latest_generation_id: Option<String>,
