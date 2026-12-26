@@ -192,7 +192,7 @@ pub struct AccountSnapshot {
 pub enum AccountStatus {
     Available,
     Exhausted,
-    /// Does not by itself exclude the provider from routing.
+    /// The provider refuses the account, so its models are excluded from routing.
     Disabled,
     #[default]
     Unknown,
@@ -218,14 +218,21 @@ pub struct ResourcePool {
     pub refill_at_ms: Option<u64>,
     /// Reset time as Unix time in milliseconds.
     pub reset_at_ms: Option<u64>,
-    /// Expiry time as Unix time in milliseconds. An expired pool still affects
-    /// routing.
+    /// Expiry time as Unix time in milliseconds. An expired pool no longer
+    /// affects routing.
     pub expires_at_ms: Option<u64>,
     pub applies_to: ResourceSelector,
     pub provenance: MetadataProvenance,
 }
 
 impl ResourcePool {
+    /// Returns whether the pool has expired at a Unix time in milliseconds.
+    #[must_use]
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms
+            .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
+    }
+
     /// Returns remaining / total, clamped to the range 0 to 1, when both values
     /// are known and total is positive.
     #[must_use]

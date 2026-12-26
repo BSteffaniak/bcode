@@ -129,34 +129,45 @@ impl Default for DynamicPolicyConfig {
 /// Builds generic dynamic policy effects from account snapshots.
 ///
 /// Snapshots without account state produce no effects, and neither do resource
-/// pools whose remaining ratio is unknown. A critical pool produces only an
+/// pools that have expired at `now_ms`, in Unix milliseconds, or whose remaining
+/// ratio is unknown. A disabled account produces only an exclusion of its
+/// provider, whatever the configuration, as it cannot serve requests. A critical pool produces only an
 /// exclusion. A low pool produces a penalty, plus one effect disabling each
 /// attribute key and value in `disable_attributes_when_low`.
 ///
 /// A pool's effects use its `applies_to` selector unchanged, so they are not
 /// limited to the snapshot's provider unless the selector says so.
 #[must_use]
-pub fn dynamic_policy_effects(
-    snapshots: impl IntoIterator<Item = IntrospectionSnapshot>,
+pub fn dynamic_policy_effects<'a>(
+    snapshots: impl IntoIterator<Item = &'a IntrospectionSnapshot>,
     config: DynamicPolicyConfig,
     disable_attributes_when_low: &BTreeMap<String, String>,
+    now_ms: u64,
 ) -> Vec<DynamicPolicyEffect> {
     let mut effects = Vec::new();
     for snapshot in snapshots {
-        let Some(account) = snapshot.account else {
+        let Some(account) = &snapshot.account else {
             continue;
         };
-        if config.exclude_when_exhausted && account.status == AccountStatus::Exhausted {
+        let unusable = match account.status {
+            AccountStatus::Disabled => Some("disabled"),
+            AccountStatus::Exhausted if config.exclude_when_exhausted => Some("exhausted"),
+            _ => None,
+        };
+        if let Some(state) = unusable {
             effects.push(DynamicPolicyEffect::Exclude {
                 selector: ResourceSelector {
                     providers: vec![snapshot.provider.clone()],
                     ..ResourceSelector::default()
                 },
-                reason: format!("provider {} account is exhausted", snapshot.provider),
+                reason: format!("provider {} account is {state}", snapshot.provider),
             });
         }
-        for pool in account.pools {
-            append_pool_effects(&mut effects, &pool, config, disable_attributes_when_low);
+        if account.status == AccountStatus::Disabled {
+            continue;
+        }
+        for pool in account.pools.iter().filter(|pool| !pool.is_expired(now_ms)) {
+            append_pool_effects(&mut effects, pool, config, disable_attributes_when_low);
         }
     }
     effects
@@ -224,10 +235,10 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn low_resource_pool_penalizes_and_disables_attributes() {
+    /// Snapshot of an account with a single pool that has a fifth remaining.
+    fn snapshot(status: AccountStatus, expires_at_ms: Option<u64>) -> IntrospectionSnapshot {
         let provider = ProviderId::new("openrouter");
-        let snapshot = IntrospectionSnapshot {
+        IntrospectionSnapshot {
             provider: provider.clone(),
             fetched_at_ms: now_millis(),
             source: SnapshotSource {
@@ -238,7 +249,7 @@ mod tests {
             catalog: None,
             account: Some(AccountSnapshot {
                 account_id: None,
-                status: AccountStatus::Available,
+                status,
                 pools: vec![ResourcePool {
                     id: "credits".to_string(),
                     scope: ResourceScope::Provider,
@@ -249,7 +260,7 @@ mod tests {
                     used: Some(8.0),
                     refill_at_ms: None,
                     reset_at_ms: None,
-                    expires_at_ms: None,
+                    expires_at_ms,
                     applies_to: ResourceSelector {
                         providers: vec![provider],
                         ..ResourceSelector::default()
@@ -258,13 +269,67 @@ mod tests {
                 }],
             }),
             warnings: Vec::new(),
-        };
+        }
+    }
 
-        let effects = dynamic_policy_effects(
-            vec![snapshot],
-            DynamicPolicyConfig::default(),
+    fn effects(
+        snapshot: &IntrospectionSnapshot,
+        exclude_when_exhausted: bool,
+    ) -> Vec<DynamicPolicyEffect> {
+        dynamic_policy_effects(
+            [snapshot],
+            DynamicPolicyConfig {
+                exclude_when_exhausted,
+                ..DynamicPolicyConfig::default()
+            },
             &BTreeMap::from([("latency_class".to_string(), "priority".to_string())]),
-        );
+            NOW_MS,
+        )
+    }
+
+    const NOW_MS: u64 = 1_000;
+
+    #[test]
+    fn unusable_accounts_exclude_their_provider() {
+        for (status, exclude_when_exhausted, excluded) in [
+            (AccountStatus::Disabled, true, true),
+            (AccountStatus::Disabled, false, true),
+            (AccountStatus::Exhausted, true, true),
+            (AccountStatus::Exhausted, false, false),
+            (AccountStatus::Available, true, false),
+            (AccountStatus::Unknown, true, false),
+        ] {
+            let effects = effects(&snapshot(status, None), exclude_when_exhausted);
+            let excludes_provider = effects.iter().any(|effect| {
+                matches!(effect, DynamicPolicyEffect::Exclude { selector, .. }
+                    if selector.providers == [ProviderId::new("openrouter")])
+            });
+            assert_eq!(excludes_provider, excluded, "{status:?}");
+            // The pools of a disabled account say nothing any more.
+            assert_eq!(
+                effects.len() == 1,
+                status == AccountStatus::Disabled,
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expired_pools_have_no_effect() {
+        for (expires_at_ms, counts) in [
+            (None, true),
+            (Some(NOW_MS + 1), true),
+            (Some(NOW_MS), false),
+            (Some(NOW_MS - 1), false),
+        ] {
+            let effects = effects(&snapshot(AccountStatus::Available, expires_at_ms), true);
+            assert_eq!(!effects.is_empty(), counts, "{expires_at_ms:?}");
+        }
+    }
+
+    #[test]
+    fn low_resource_pool_penalizes_and_disables_attributes() {
+        let effects = effects(&snapshot(AccountStatus::Available, None), true);
 
         assert!(
             effects

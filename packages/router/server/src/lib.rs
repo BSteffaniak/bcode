@@ -293,7 +293,7 @@ fn build_runtime_routing_state(
 ) -> RuntimeRoutingState {
     let objective = RoutingObjective::from_name(&config.router.default_objective);
     let dynamic_policy_effects = dynamic_policy_effects(
-        introspection_snapshots.clone(),
+        &introspection_snapshots,
         DynamicPolicyConfig {
             low_remaining_ratio: config.router.dynamic_policy.low_remaining_ratio,
             critical_remaining_ratio: config.router.dynamic_policy.critical_remaining_ratio,
@@ -301,6 +301,7 @@ fn build_runtime_routing_state(
             exclude_when_exhausted: config.router.dynamic_policy.exclude_when_exhausted,
         },
         &config.router.dynamic_policy.disable_attributes_when_low,
+        now_millis(),
     );
     let routeable_models = routeable_models_with_introspection(config, &introspection_snapshots);
     let llm_judge = llm_judge_config_or_default(config, &routeable_models);
