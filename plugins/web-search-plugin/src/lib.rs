@@ -629,25 +629,27 @@ impl ProviderCredentials {
         self.keys.get(provider_id).map(String::as_str)
     }
 
-    fn exa(&self, config: &ProviderConfig) -> Option<(&str, CredentialSource)> {
+    /// The Exa key and where it comes from: the configured reference, then the stored key, then
+    /// the conventional environment variable.
+    fn exa(&self, config: &ProviderConfig) -> Option<(String, CredentialSource)> {
+        if let Some(value) = config.api_key.as_ref().and_then(SecretRef::resolve_legacy) {
+            return Some((value, CredentialSource::ExplicitReference));
+        }
         if let Some(value) = self.key(EXA_PROVIDER_ID) {
-            let source = match config.api_key.as_ref() {
-                Some(SecretRef::Env { name }) if env_value(&[name.as_str()]).is_some() => {
-                    CredentialSource::ExplicitReference
-                }
+            // The host resolves an `sshenv` reference into the stored keys.
+            let source = match config.api_key {
                 Some(SecretRef::Sshenv) => CredentialSource::ExplicitReference,
                 _ => CredentialSource::IntegratedAuth,
             };
-            return Some((value, source));
+            return Some((value.to_owned(), source));
         }
-        env_value(&[EXA_STORAGE_KEY]).map(|_| ("", CredentialSource::EnvironmentFallback))
+        env_value(&[EXA_STORAGE_KEY]).map(|value| (value, CredentialSource::EnvironmentFallback))
     }
 
-    fn exa_key(&self, _config: &ProviderConfig) -> Result<String, WebError> {
-        if let Some(value) = self.key(EXA_PROVIDER_ID) {
-            return Ok(value.to_owned());
-        }
-        env_value(&[EXA_STORAGE_KEY]).ok_or(WebError::MissingProvider)
+    fn exa_key(&self, config: &ProviderConfig) -> Result<String, WebError> {
+        self.exa(config)
+            .map(|(value, _)| value)
+            .ok_or(WebError::MissingProvider)
     }
 }
 
@@ -2025,7 +2027,7 @@ fn search_tool_definition() -> ToolDefinition {
             "required": ["query"],
             "properties": {
                 "query": { "type": "string" },
-                "provider": { "type": "string", "description": "Optional provider override. auto is a selection mode that chooses the first available configured provider: brave, tavily, exa, perplexity, gemini, serper, serpapi, model_native, then duckduckgo_html" },
+                "provider": { "type": "string", "description": "Optional provider override. auto is a selection mode that chooses the first available configured provider: exa when its key was stored with `bcode auth login exa` or is referenced in the settings, then brave, tavily, exa, perplexity, gemini, serper, serpapi, model_native, then duckduckgo_html" },
                 "max_results": { "type": "integer", "minimum": 1, "maximum": 20 },
                 "site": { "type": "string", "description": "Optional domain restriction; provider adapters translate this to native filtering when supported" },
                 "freshness": { "type": "string", "description": "Provider freshness filter; Exa accepts day, week, month, or year" },
@@ -2034,8 +2036,7 @@ fn search_tool_definition() -> ToolDefinition {
                 "timeout_ms": { "type": "integer", "minimum": 1 },
                 "provider_options": {
                     "type": "object",
-                    "description": "Exa-only options. Ignored when auto selects another provider; rejected with an explicit non-Exa provider",
-                    "description": "Exa-only options: search_type, category, include_domains, exclude_domains, publication/crawl date ranges, include_text, exclude_text, content, max_characters, and max_age_hours. Unknown fields are rejected by the Exa adapter.",
+                    "description": "Exa-only options, ignored when auto selects another provider and rejected with an explicit non-Exa provider: search_type, category, include_domains, exclude_domains, publication/crawl date ranges, include_text, exclude_text, content, max_characters, and max_age_hours. Unknown fields are rejected by the Exa adapter.",
                     "properties": {
                         "search_type": { "type": "string", "enum": ["auto", "fast", "instant", "deep-lite", "deep", "deep-reasoning"] },
                         "category": { "type": "string", "enum": ["company", "people", "publication", "news", "personal_site", "financial_report"] },
@@ -2344,93 +2345,39 @@ fn provider_quality(provider: &str) -> &'static str {
     }
 }
 
+/// The usable providers in the order in which `auto` prefers them.
 fn configured_search_providers(
     config: &WebSearchConfig,
     credentials: &ProviderCredentials,
 ) -> Vec<String> {
-    let mut providers = Vec::new();
-    if config
-        .providers
-        .brave
-        .api_key
-        .as_ref()
-        .and_then(SecretRef::resolve_legacy)
-        .is_some()
-        || credentials.key("brave").is_some()
-        || env_value(&["BCODE_WEB_SEARCH_API_KEY", "BRAVE_SEARCH_API_KEY"]).is_some()
-    {
-        providers.push("brave".to_string());
-    }
-    if config
-        .providers
-        .tavily
-        .api_key
-        .as_ref()
-        .and_then(SecretRef::resolve_legacy)
-        .is_some()
-        || credentials.key("tavily").is_some()
-        || env_value(&["TAVILY_API_KEY"]).is_some()
-    {
-        providers.push("tavily".to_string());
-    }
-    if credentials.exa(&config.providers.exa).is_some() {
-        providers.push("exa".to_string());
-    }
-    if config
-        .providers
-        .perplexity
-        .api_key
-        .as_ref()
-        .and_then(SecretRef::resolve_legacy)
-        .is_some()
-        || credentials.key("perplexity").is_some()
-        || env_value(&["PERPLEXITY_API_KEY", "PPLX_API_KEY"]).is_some()
-    {
-        providers.push("perplexity".to_string());
-    }
-    if config
-        .providers
-        .gemini
-        .api_key
-        .as_ref()
-        .and_then(SecretRef::resolve_legacy)
-        .is_some()
-        || credentials.key("gemini").is_some()
-        || env_value(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]).is_some()
-    {
-        providers.push("gemini".to_string());
-    }
-    if config
-        .providers
-        .serper
-        .api_key
-        .as_ref()
-        .and_then(SecretRef::resolve_legacy)
-        .is_some()
-        || credentials.key("serper").is_some()
-        || env_value(&["SERPER_API_KEY"]).is_some()
-    {
-        providers.push("serper".to_string());
-    }
-    if config
-        .providers
-        .serpapi
-        .api_key
-        .as_ref()
-        .and_then(SecretRef::resolve_legacy)
-        .is_some()
-        || credentials.key("serpapi").is_some()
-        || env_value(&["SERPAPI_API_KEY"]).is_some()
-    {
-        providers.push("serpapi".to_string());
-    }
-    if config.model_native_available {
-        providers.push("model_native".to_string());
-    }
-    if config.allow_best_effort_no_key {
-        providers.push("duckduckgo_html".to_string());
-    }
-    providers
+    const ORDER: &[&str] = &[
+        "brave",
+        "tavily",
+        "exa",
+        "perplexity",
+        "gemini",
+        "serper",
+        "serpapi",
+        "model_native",
+        "duckduckgo_html",
+    ];
+    // Someone who logged in to Exa or configured its key chose it. A key that merely is in the
+    // environment did not.
+    let exa_first = credentials
+        .exa(&config.providers.exa)
+        .is_some_and(|(_, source)| source != CredentialSource::EnvironmentFallback);
+    let first = exa_first.then_some(EXA_PROVIDER_ID);
+    first
+        .into_iter()
+        .chain(
+            ORDER
+                .iter()
+                .copied()
+                .filter(|provider| Some(*provider) != first),
+        )
+        .filter(|provider| search_provider_available(provider, config, credentials))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn rendered_fetch_available(config: &WebSearchConfig) -> bool {
@@ -2513,88 +2460,10 @@ fn search_provider(
     if provider != "auto" {
         return explicit_search_provider(&provider);
     }
-    if config
-        .providers
-        .brave
-        .api_key
-        .as_ref()
-        .and_then(SecretRef::resolve_legacy)
-        .is_some()
-        || credentials.key("brave").is_some()
-        || env_value(&["BCODE_WEB_SEARCH_API_KEY", "BRAVE_SEARCH_API_KEY"]).is_some()
-    {
-        return Ok("brave".to_string());
-    }
-    if config
-        .providers
-        .tavily
-        .api_key
-        .as_ref()
-        .and_then(SecretRef::resolve_legacy)
-        .is_some()
-        || credentials.key("tavily").is_some()
-        || env_value(&["TAVILY_API_KEY"]).is_some()
-    {
-        return Ok("tavily".to_string());
-    }
-    if credentials.exa(&config.providers.exa).is_some() {
-        return Ok("exa".to_string());
-    }
-    if config
-        .providers
-        .perplexity
-        .api_key
-        .as_ref()
-        .and_then(SecretRef::resolve_legacy)
-        .is_some()
-        || credentials.key("perplexity").is_some()
-        || env_value(&["PERPLEXITY_API_KEY", "PPLX_API_KEY"]).is_some()
-    {
-        return Ok("perplexity".to_string());
-    }
-    if config
-        .providers
-        .gemini
-        .api_key
-        .as_ref()
-        .and_then(SecretRef::resolve_legacy)
-        .is_some()
-        || credentials.key("gemini").is_some()
-        || env_value(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]).is_some()
-    {
-        return Ok("gemini".to_string());
-    }
-    if config
-        .providers
-        .serper
-        .api_key
-        .as_ref()
-        .and_then(SecretRef::resolve_legacy)
-        .is_some()
-        || credentials.key("serper").is_some()
-        || env_value(&["SERPER_API_KEY"]).is_some()
-    {
-        return Ok("serper".to_string());
-    }
-    if config
-        .providers
-        .serpapi
-        .api_key
-        .as_ref()
-        .and_then(SecretRef::resolve_legacy)
-        .is_some()
-        || credentials.key("serpapi").is_some()
-        || env_value(&["SERPAPI_API_KEY"]).is_some()
-    {
-        return Ok("serpapi".to_string());
-    }
-    if config.model_native_available {
-        return Ok("model_native".to_string());
-    }
-    if config.allow_best_effort_no_key {
-        return Ok("duckduckgo_html".to_string());
-    }
-    Err(WebError::MissingProvider)
+    configured_search_providers(config, credentials)
+        .into_iter()
+        .next()
+        .ok_or(WebError::MissingProvider)
 }
 
 fn gemini_text(response: &GeminiGenerateResponse) -> String {
@@ -3462,6 +3331,50 @@ mod tests {
             !serde_json::to_string(&status)
                 .expect("status encodes")
                 .contains("explicit-reference-secret")
+        );
+    }
+
+    #[test]
+    fn exa_uses_the_configured_reference_then_the_stored_key_then_the_environment() {
+        const REFERENCE: &str = "BCODE_TEST_EXA_PRECEDENCE_REFERENCE";
+        let _env = ExaEnvGuard::set(Some("environment-key"));
+        let config = ProviderConfig {
+            api_key: Some(SecretRef::Env {
+                name: REFERENCE.to_owned(),
+            }),
+        };
+        let stored = provider_credentials(&configured_exa(Some("stored-key")));
+        let none = provider_credentials(&configured_exa(None));
+
+        unsafe { std::env::set_var(REFERENCE, "referenced-key") };
+        let referenced = stored.exa_key(&config);
+        unsafe { std::env::remove_var(REFERENCE) };
+
+        assert_eq!(referenced.expect("reference"), "referenced-key");
+        assert_eq!(stored.exa_key(&config).expect("stored"), "stored-key");
+        assert_eq!(none.exa_key(&config).expect("fallback"), "environment-key");
+    }
+
+    #[test]
+    fn auto_prefers_a_chosen_exa_key_but_not_one_from_the_environment() {
+        let config = WebSearchConfig::default();
+        let mut keys = ConfiguredKeys::default();
+        keys.0.insert("brave".to_owned(), "brave-key".to_owned());
+        {
+            let _env = ExaEnvGuard::set(Some("environment-key"));
+            let credentials = provider_credentials(&keys);
+            let configured = configured_search_providers(&config, &credentials);
+            assert_eq!(configured[..2], ["brave", "exa"]);
+            assert_eq!(
+                search_provider(None, &config, &credentials).expect("provider"),
+                "brave"
+            );
+        }
+        keys.0.insert("exa".to_owned(), "exa-key".to_owned());
+        let credentials = provider_credentials(&keys);
+        assert_eq!(
+            search_provider(None, &config, &credentials).expect("provider"),
+            "exa"
         );
     }
 

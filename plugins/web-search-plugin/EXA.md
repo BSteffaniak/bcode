@@ -14,8 +14,8 @@ bcode auth login exa        # securely prompts for and stores the key
 bcode auth status exa
 ```
 
-After login, automatic provider selection prefers Exa because its integrated credential is
-available. This requires neither an exported key, an `sshenv run` wrapper, a daemon restart, nor a
+After login, automatic provider selection prefers Exa to every other provider because its integrated
+credential is available. The same holds for a key referenced in the configuration. This requires neither an exported key, an `sshenv run` wrapper, a daemon restart, nor a
 manual profile declaration. The web-search plugin registers Exa dynamically, while Bcode owns
 enrollment, secure storage, ownership checks, and invocation-scoped secret delivery.
 
@@ -26,7 +26,9 @@ To force Exa instead of automatic provider selection, configure:
 provider = "exa"
 ```
 
-Environment-based compatibility remains available. Keep the key outside the repository:
+Environment-based compatibility remains available. A key that is only in the environment does not
+put Exa first: automatic selection then tries Brave and Tavily before it. Keep the key outside the
+repository:
 
 ```sh
 export EXA_API_KEY="..."
@@ -81,11 +83,11 @@ Generic domain and freshness fields are translated to Exa's native filters:
 
 For Exa, `freshness` accepts `day`, `week`, `month`, or `year`. `region` accepts a
 two-letter country code. Exa does not support the generic `safe_search` input, so the
-plugin rejects it rather than ignoring it.
+plugin leaves it out.
 
 ## Provider options
 
-`provider_options` is accepted only when Exa is selected. Unknown fields are rejected.
+`provider_options` applies only when Exa is selected. Unknown fields are rejected.
 Supported options are:
 
 - `search_type`: `auto`, `fast`, `instant`, `deep-lite`, `deep`, or `deep-reasoning`
