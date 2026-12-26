@@ -107,6 +107,8 @@ impl SessionViewSink for tokio::sync::mpsc::Sender<SessionViewFollowUpdate> {
 ///
 /// When the first attachment fails, `sink` receives [`SessionViewFollowUpdate::Disconnected`]
 /// and following stops. Later failures reattach with backoff instead.
+///
+/// Attaching to a session stored by an older Bcode first migrates it forward.
 pub async fn follow_session_view(
     client: BcodeClient,
     follow: SessionViewFollow,
@@ -129,8 +131,9 @@ pub async fn follow_session_view(
 /// Follow a session through one subscription on a multiplexed connection until `sink` closes.
 ///
 /// Each window snapshot is delivered as [`SessionViewFollowUpdate::Snapshot`]. When the window
-/// observation ends with a gap or a reached limit, this resubscribes with backoff for a fresh
-/// bounded snapshot. When the first subscription is rejected, or the connection is lost,
+/// observation ends for any reason but a lost connection, this resubscribes with backoff for a
+/// fresh bounded snapshot, retrying rejections. When the first subscription is rejected, or the
+/// connection is lost,
 /// `sink` receives [`SessionViewFollowUpdate::Disconnected`] and following stops; the caller
 /// opens a new [`SessionSubscriptions`] connection to continue.
 pub async fn follow_session_view_subscribed(

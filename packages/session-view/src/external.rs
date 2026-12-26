@@ -535,6 +535,8 @@ fn external_history_view(
 ///
 /// No plugin inspection, native resume, or full-log discovery is performed.
 /// Interactions from history are always read-only until separately hydrated by the application.
+/// An `ExternalHarnessOperation` event is rejected unless it confirms a native binding, and then
+/// only the binding is added to the transcript.
 /// # Errors
 /// Rejects malformed, out-of-order, mixed-session, unbound, or over-budget history.
 pub fn external_history_page(

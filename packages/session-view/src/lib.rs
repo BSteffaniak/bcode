@@ -5640,6 +5640,9 @@ impl SessionView {
     }
 
     /// Update display metadata from the authoritative session summary.
+    ///
+    /// If the view had no session ID or a different one, this also clears the submission queue
+    /// state.
     pub fn set_session_summary(&mut self, summary: bcode_session_models::SessionSummary) {
         if self.snapshot.session_id != Some(summary.id) {
             self.snapshot.runtime.submission_queue = None;
@@ -5881,6 +5884,8 @@ impl SessionView {
     }
 
     /// Replace attached runtime selections supplied by the daemon.
+    ///
+    /// `context_occupancy` is applied by [`Self::set_context_occupancy`], so `None` clears it.
     pub fn set_runtime_selection(
         &mut self,
         provider_plugin_id: Option<String>,
@@ -5945,6 +5950,8 @@ impl SessionView {
     }
 
     /// Replace authoritative pending interactions supplied by daemon hydration.
+    ///
+    /// Exchanges whose resolution the view has already applied are skipped.
     pub fn set_pending_interactions(&mut self, interactions: Vec<InteractionViewSummary>) {
         let pending_ids = interactions
             .iter()
@@ -5991,6 +5998,9 @@ impl SessionView {
     }
 
     /// Insert or replace renderer-neutral interaction state hydrated from the daemon.
+    ///
+    /// An unresolved update for an exchange whose resolution the view has already applied is
+    /// ignored.
     pub fn upsert_interaction(&mut self, interaction: InteractionViewSummary) {
         if self
             .terminal_interactions
@@ -11056,6 +11066,8 @@ impl SessionView {
     }
 
     /// Apply one durable session event.
+    ///
+    /// An event with a nonzero sequence at or below the latest applied one is ignored.
     pub fn apply_event(&mut self, event: &SessionEvent) {
         self.apply_event_unrestricted(event);
         for resolution in self.exchanges_ended_by(event) {
@@ -17173,6 +17185,7 @@ impl SessionView {
     /// Merge one bounded authoritative lookup into the resident transcript.
     ///
     /// Callers resolve missing acceptance payloads through the application client, never replay.
+    /// A record older than the state the view already shows is ignored.
     pub fn apply_submission_record(&mut self, record: &bcode_session_models::SubmissionRecord) {
         if !matches!(
             record.status,
@@ -18960,7 +18973,8 @@ fn model_to_display_selection(model: &str) -> Option<String> {
     }
 }
 
-/// The display title a first prompt gives an untitled session.
+/// The display title a first prompt gives an untitled session: its first eight words, or
+/// `Untitled session` when it is blank.
 #[must_use]
 pub fn derive_session_title_from_prompt(prompt: &str) -> String {
     let title = prompt
@@ -18984,6 +18998,8 @@ pub fn build_session_view_snapshot(events: &[SessionEvent]) -> SessionViewSnapsh
 }
 
 /// Build a session view snapshot from chronological durable events for a specific session id.
+///
+/// The events' own session IDs replace `session_id`, so it remains only when `events` is empty.
 #[must_use]
 pub fn build_session_view_snapshot_for(
     session_id: SessionId,
