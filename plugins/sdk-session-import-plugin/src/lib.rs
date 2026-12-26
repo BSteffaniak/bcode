@@ -165,6 +165,9 @@ const fn default_schema_version() -> u32 {
 /// The message of each entry in `memories` is imported again after the transcript, so it appears
 /// twice if `messages` already holds it, as in files that `LocalSessionStore` saves.
 ///
+/// Only the `output` of a tool result is imported. Its `content`, which can hold images, is
+/// dropped without a warning.
+///
 /// # Errors
 ///
 /// * `invalid_locator` when the path is not absolute.
