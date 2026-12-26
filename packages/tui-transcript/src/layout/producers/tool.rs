@@ -122,6 +122,8 @@ pub struct HeaderData {
     pub started_at_ms: Option<u64>,
     /// Duration of a finished call (`elapsed` field).
     pub duration_ms: Option<u64>,
+    /// Source lines of the call's result (`count` and `plural` fields), when it has one.
+    pub count: Option<usize>,
     /// Producer title replacing the `label`, `tool`, `status` and `title` fields (plugin
     /// transcript-block visuals).
     pub title_override: Option<String>,
@@ -464,6 +466,21 @@ fn finished_duration(timing: &ToolTimingView) -> Option<u64> {
         .or_else(|| Some(timing.finished_at_ms?.saturating_sub(timing.started_at_ms?)))
 }
 
+/// Source lines of a call's result text; `None` while it has none.
+fn result_line_count(tool: &ToolInvocationView) -> Option<usize> {
+    let text = match &tool.result {
+        Some(ToolResultView::Text { text }) => Some(text.as_str()),
+        Some(ToolResultView::Json { value }) => Some(value.as_str()),
+        Some(ToolResultView::Artifact { .. }) | None => tool.result_text.as_deref(),
+    };
+    text.map(|text| source_lines(text).len())
+}
+
+/// Text of the `count` field of a tool header: `14 lines`.
+fn count_text(count: usize) -> String {
+    format!("{count} line{}", common::plural_suffix(count))
+}
+
 /// Static timing phrase: `timed out`, `timeout 10s` while active (or never finished), and
 /// `duration 42ms` once finished. Elapsed time is a paint slot, never laid out (L5).
 pub(super) fn timing_text(timing: &ToolTimingView, active: bool) -> Option<String> {
@@ -628,6 +645,7 @@ fn invocation_anatomy(
             timing: timing_text(&tool.timing, active),
             started_at_ms: tool.timing.started_at_ms.filter(|_| active),
             duration_ms: finished_duration(&tool.timing).filter(|_| !active),
+            count: result_line_count(tool),
             ..HeaderData::default()
         },
         summary: None,
@@ -1080,6 +1098,11 @@ pub fn summary_text(anatomy: &ToolAnatomy, presentation: &ResolvedPresentation) 
                         "target" => header.target.clone(),
                         "status" => header.status_text.clone(),
                         "timing" => header.timing.clone(),
+                        "elapsed" => header.duration_ms.map(common::elapsed_label),
+                        "count" => header.count.map(|count| count.to_string()),
+                        "plural" => header
+                            .count
+                            .map(|count| common::plural_suffix(count).to_owned()),
                         "title" => header.title.clone(),
                         "first_line" => first_line(anatomy, presentation),
                         _ => None,
@@ -1145,6 +1168,17 @@ pub const DEFAULT_CONNECTOR: &str = "└";
 
 /// Header bullet glyph when the theme sets none.
 pub const DEFAULT_BULLET: &str = "●";
+
+/// The theme's header bullet glyph.
+#[must_use]
+pub fn bullet_glyph(theme: &ResolvedThemeDefinition) -> &str {
+    theme
+        .chrome
+        .markers
+        .bullet
+        .as_ref()
+        .map_or(DEFAULT_BULLET, |glyph| glyph.as_str())
+}
 
 impl Composer<'_> {
     fn style(&self, role: &str) -> Style {
@@ -1259,7 +1293,9 @@ impl Composer<'_> {
         let mut marker = None;
         let mut segments = Vec::new();
         let mut elapsed = false;
+        let mut noun = false;
         for field in fields {
+            let drawn = segments.len();
             match field {
                 "marker" if marker.is_none() && segments.is_empty() => {
                     marker = Some((common::disclosure_marker(disclosure, icons), meta));
@@ -1322,8 +1358,20 @@ impl Composer<'_> {
                         segments.push(HeaderSegment::optional(text.clone(), meta, 1));
                     }
                 }
+                "count" => {
+                    if let Some(count) = header.count {
+                        segments.push(HeaderSegment::optional(count_text(count), meta, 2));
+                    }
+                }
+                "plural" => {
+                    if let Some(count) = header.count {
+                        common::push_plural(&mut segments, noun, count);
+                    }
+                }
                 _ => {}
             }
+            // A title in place of the label is a phrase, not a noun.
+            noun = common::is_noun_field(field) && !overridden && segments.len() > drawn;
         }
         (marker, segments, elapsed)
     }
@@ -1339,14 +1387,7 @@ impl Composer<'_> {
                 .display_name
                 .clone()
                 .or_else(|| header.tool.clone()),
-            bullet: self
-                .theme
-                .chrome
-                .markers
-                .bullet
-                .as_ref()
-                .map_or(DEFAULT_BULLET, |glyph| glyph.as_str())
-                .to_owned(),
+            bullet: bullet_glyph(self.theme).to_owned(),
             elapsed_text: header.duration_ms.map(common::elapsed_label),
         }
     }
@@ -1393,6 +1434,13 @@ impl Composer<'_> {
                 "status" => header.status_text.clone().map(|text| (text, meta)),
                 "timing" if timing_visible => header.timing.clone().map(|text| (text, meta)),
                 "elapsed" if timing_visible => elapsed_text.clone().map(|text| (text, meta)),
+                "count" => header.count.map(|count| {
+                    let style = self.theme.style("tool.count").unwrap_or(meta);
+                    (count.to_string(), style)
+                }),
+                "plural" => header
+                    .count
+                    .map(|count| (common::plural_suffix(count).to_owned(), meta)),
                 _ => None,
             }
         };

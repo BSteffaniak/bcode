@@ -1391,6 +1391,11 @@ pub enum TuiEffect {
     LoadCommandPalette,
     /// Query the selected child's bounded transcript without attaching.
     PeekWorkspace(super::app::workspace_preview::PeekRequest),
+    /// Count the ancestors of a child session.
+    LoadSessionDepth {
+        session_id: SessionId,
+        parent_id: SessionId,
+    },
     /// Load one bounded direct-child page; no recursive daemon traversal.
     LoadSessionChildren {
         parent_id: SessionId,
@@ -1754,6 +1759,10 @@ pub enum TuiEffectResult {
     WorkspacePeeked {
         request: super::app::workspace_preview::PeekRequest,
         result: Result<super::app::workspace_preview::Preview, ClientError>,
+    },
+    SessionDepthLoaded {
+        session_id: SessionId,
+        result: Result<u16, ClientError>,
     },
     SessionChildrenLoaded {
         parent_id: SessionId,
@@ -2172,6 +2181,9 @@ impl TuiEffectResult {
             }
             Self::QueueRecovery { result, .. } => DaemonObservation::from_client_result(result),
             Self::WorkspacePeeked { result, .. } => DaemonObservation::from_client_result(result),
+            Self::SessionDepthLoaded { result, .. } => {
+                DaemonObservation::from_client_result(result)
+            }
             Self::SessionChildrenLoaded { result, .. } => {
                 DaemonObservation::from_client_result(result)
             }
@@ -2383,6 +2395,7 @@ enum EffectKey {
     SlashPalette,
     CommandPalette,
     WorkspacePeek,
+    SessionDepth,
     SessionChildren(SessionId),
     ChildActivity(SessionId),
     SessionPicker,
@@ -2436,6 +2449,64 @@ enum EffectDaemonIntent {
     Foreground,
 }
 
+/// Most ancestors counted for a child session's depth; deeper sessions report this depth.
+const MAX_SESSION_DEPTH: u16 = 64;
+
+/// Depth of a child session below its root: one for `parent` and one for each further ancestor
+/// `parent_of` names.
+async fn child_session_depth<E, F>(
+    parent: SessionId,
+    parent_of: impl Fn(SessionId) -> F,
+) -> Result<u16, E>
+where
+    F: Future<Output = Result<Option<SessionId>, E>>,
+{
+    let mut depth = 1;
+    let mut ancestor = parent;
+    while depth < MAX_SESSION_DEPTH
+        && let Some(next) = parent_of(ancestor).await?
+    {
+        depth += 1;
+        ancestor = next;
+    }
+    Ok(depth)
+}
+
+#[cfg(test)]
+mod session_depth_tests {
+    use bcode_session_models::SessionId;
+
+    use super::{MAX_SESSION_DEPTH, child_session_depth};
+
+    #[tokio::test]
+    async fn depth_counts_ancestors_up_to_the_bound() {
+        let [root, child, grandchild] = [SessionId::new(), SessionId::new(), SessionId::new()];
+        let parent_of = |id| {
+            std::future::ready(if id == grandchild {
+                Ok(Some(child))
+            } else if id == child {
+                Ok(Some(root))
+            } else if id == root {
+                Ok(None)
+            } else {
+                Err("missing")
+            })
+        };
+        assert_eq!(child_session_depth(root, parent_of).await, Ok(1));
+        assert_eq!(child_session_depth(child, parent_of).await, Ok(2));
+        assert_eq!(child_session_depth(grandchild, parent_of).await, Ok(3));
+        assert_eq!(
+            child_session_depth(SessionId::new(), parent_of).await,
+            Err("missing")
+        );
+        let endless = |id| std::future::ready(Ok::<_, ()>(Some(id)));
+        assert_eq!(
+            child_session_depth(root, endless).await,
+            Ok(MAX_SESSION_DEPTH)
+        );
+    }
+}
+
 impl TuiEffect {
     /// Complete any rejected effect without assuming that only foreground work can fail.
     /// Managed callers have no model/client fallback; preserve correlation for stale-result fences.
@@ -2461,6 +2532,10 @@ impl TuiEffect {
             },
             Self::PeekWorkspace(request) => TuiEffectResult::WorkspacePeeked {
                 request,
+                result: Err(client_error),
+            },
+            Self::LoadSessionDepth { session_id, .. } => TuiEffectResult::SessionDepthLoaded {
+                session_id,
                 result: Err(client_error),
             },
             Self::LoadSessionChildren {
@@ -2809,6 +2884,7 @@ impl TuiEffect {
                 ..
             }
             | Self::PeekWorkspace(_)
+            | Self::LoadSessionDepth { .. }
             | Self::LoadSessionChildren { .. }
             | Self::LoadChildActivity { .. }
             | Self::LoadConfig
@@ -3201,6 +3277,7 @@ impl TuiEffect {
             Self::LoadSlashPalette { .. } => EffectKey::SlashPalette,
             Self::LoadCommandPalette => EffectKey::CommandPalette,
             Self::PeekWorkspace(_) => EffectKey::WorkspacePeek,
+            Self::LoadSessionDepth { .. } => EffectKey::SessionDepth,
             Self::LoadSessionChildren { parent_id, .. } => EffectKey::SessionChildren(*parent_id),
             Self::LoadChildActivity { session_id, .. } => EffectKey::ChildActivity(*session_id),
             Self::LoadSessionPicker { .. } => EffectKey::SessionPicker,
@@ -3277,6 +3354,7 @@ impl TuiEffect {
         matches!(
             self,
             Self::PeekWorkspace(_)
+                | Self::LoadSessionDepth { .. }
                 | Self::LoadSessionChildren { .. }
                 | Self::LoadChildActivity { .. }
                 | Self::LoadPluginStatus { .. }
@@ -3608,6 +3686,22 @@ impl TuiEffect {
             Self::PeekWorkspace(request) => TuiEffectResult::WorkspacePeeked {
                 result: request.load(&client).await,
                 request,
+            },
+            Self::LoadSessionDepth {
+                session_id,
+                parent_id,
+            } => TuiEffectResult::SessionDepthLoaded {
+                session_id,
+                result: child_session_depth(parent_id, |id| {
+                    let client = client.clone();
+                    async move {
+                        client
+                            .session_summary(id)
+                            .await
+                            .map(|summary| summary.parent_id)
+                    }
+                })
+                .await,
             },
             Self::LoadSessionChildren {
                 parent_id,
