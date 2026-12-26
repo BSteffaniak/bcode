@@ -2,7 +2,7 @@
 //! of their reports.
 //!
 //! The intake agent receives a batch of reports in one turn, each with its shortlisted items
-//! (their summaries, notes, history and occurrences), and settles each with
+//! (their summaries, notes and occurrences), and settles each with
 //! `feedback.adjudicate`. The turn's idempotency key derives from the batch key and generation,
 //! so redelivery after a lost acknowledgement finds the turn already admitted.
 
@@ -49,7 +49,7 @@ Reply with one line per report saying what you decided.";
 
 /// Settle reports left received by an interruption, and held reports a cap may now allow.
 ///
-/// One call takes at most 16 of them, oldest first.
+/// One call takes at most 16 of each. Successive calls go around all of them, oldest first.
 ///
 /// # Errors
 /// [`call`]'s errors.
