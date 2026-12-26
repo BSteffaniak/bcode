@@ -165,14 +165,14 @@ pub struct XrayFinalization {
     pub final_sequence: u64,
     /// Total queue-overflow omissions, already represented by gap ranges in delivery.
     pub dropped_events: u64,
-    /// Hub-wide contention uncertainty during the observation.
+    /// Conservative uncertainty about work lost before sequence allocation.
     ///
-    /// Includes activity hints that returned false before a producer could build or emit an event.
-    /// This counts failed operations, not an exact number of missing envelopes;
-    /// no sequence can be allocated without the lock. A nonzero value prohibits a
-    /// completeness claim. Scope is conservative: contention from another session
-    /// may mark this observation incomplete because affected sessions cannot be
-    /// determined without blocking the producer.
+    /// Covers lock contention, exhausted ingress or pending-payload limits, and
+    /// externally reported losses. Includes activity hints that returned false before
+    /// a producer could build or emit an event. This counts failed operations and
+    /// reported losses, not an exact number of missing envelopes. A nonzero value
+    /// prohibits a completeness claim. Scope is conservative: a loss from another
+    /// session may mark this observation incomplete.
     pub hub_contention_drops: u64,
     /// Number of payloads evicted from this observation's bounded transient retention.
     pub evicted_payloads: u64,
