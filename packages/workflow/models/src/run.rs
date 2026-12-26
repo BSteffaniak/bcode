@@ -142,7 +142,8 @@ pub struct AdmissionPolicy {
     /// Higher runs are scheduled first.
     #[serde(default)]
     pub priority: i32,
-    /// The permission profile pinned for the run and its children.
+    /// The permission profile pinned for the run and its children. It is only recorded and does
+    /// not restrict their steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<String>,
     /// Retry policy for steps that set none. A called run uses its own definition's default.

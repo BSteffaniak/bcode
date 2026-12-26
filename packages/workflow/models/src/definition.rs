@@ -2,7 +2,7 @@
 //!
 //! TOML, YAML, TS and Lua are representations of this data. Field names are stable
 //! `snake_case`, enums are tagged, and optional fields are omitted when empty, so a definition
-//! round-trips through any serde format unchanged.
+//! round-trips through TOML, YAML and JSON unchanged, except that TOML cannot hold a `null`.
 //!
 //! Expressions are CEL source text. They are bounded and deterministic over `input`, `params`,
 //! `steps.<key>.output`, `item`, `index`, `iteration` and `previous`. A loop's `until` also sees
@@ -129,7 +129,7 @@ pub struct WorkflowPolicy {
     /// Scheduling priority; higher first.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub priority: i32,
-    /// The permission profile.
+    /// The permission profile. It is only recorded and does not restrict the run's steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<String>,
     /// Default retry policy for steps.
@@ -511,7 +511,9 @@ pub struct MapStep {
     pub over: Expr,
     /// What runs per element. It sees `item` and `index`.
     pub body: Body,
-    /// When the fan-out settles.
+    /// When the fan-out settles and what it outputs: `all_settled` completes with every element's
+    /// outcome even when elements fail, `fail_fast` with every output, and `any` with the first
+    /// completed output.
     #[serde(default)]
     pub join: JoinPolicy,
     /// Maximum elements running at once.
@@ -562,7 +564,7 @@ pub enum TimeoutBehavior {
 pub struct WaitStep {
     /// The signal's name.
     pub signal: String,
-    /// Evaluates to the wait's key; the step key when absent.
+    /// Evaluates to the wait's key; the step's path, such as `review/gate`, when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_key: Option<Expr>,
     /// Schema of the signal value. Validation requires it.
