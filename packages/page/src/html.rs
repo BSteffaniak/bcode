@@ -76,7 +76,7 @@ impl SanitizeReport {
 
 /// A URL attribute's classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UrlKind<'a> {
+pub enum UrlKind {
     /// A fragment (`#id`).
     Fragment,
     /// A page-relative path (normalized: no leading `./` or `/`), with its query/fragment.
@@ -84,7 +84,7 @@ pub enum UrlKind<'a> {
         /// Normalized path.
         path: String,
         /// `?query#fragment` suffix, if any.
-        suffix: &'a str,
+        suffix: String,
     },
     /// An absolute URL with a scheme (lowercase).
     Absolute {
@@ -95,51 +95,36 @@ pub enum UrlKind<'a> {
     NetworkPath,
 }
 
-/// Classify a URL attribute value.
+/// Classify a URL attribute value as a browser reads it: without leading whitespace and control
+/// characters, and without tabs and line breaks anywhere.
 #[must_use]
-pub fn classify_url(value: &str) -> UrlKind<'_> {
-    let trimmed = value.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+pub fn classify_url(value: &str) -> UrlKind {
+    let cleaned: String = value
+        .trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let trimmed = cleaned.as_str();
     if trimmed.starts_with('#') {
         return UrlKind::Fragment;
     }
     if trimmed.starts_with("//") || trimmed.starts_with("\\\\") {
         return UrlKind::NetworkPath;
     }
-    // Browsers strip ASCII tab and newline anywhere in a URL before parsing the scheme.
-    let compact: String = trimmed
-        .chars()
-        .take(64)
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    if let Some(colon) = compact.find(':') {
-        let scheme = &compact[..colon];
-        let before_path = !compact[..colon].contains(['/', '?', '#']);
-        if before_path
-            && scheme
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-        {
-            return UrlKind::Absolute {
-                scheme: scheme.to_ascii_lowercase(),
-            };
-        }
-        if before_path {
-            // A colon before any path character that is not a valid scheme is still
-            // interpreted as one by some parsers; treat it as an unknown scheme.
-            return UrlKind::Absolute {
-                scheme: scheme.to_ascii_lowercase(),
-            };
-        }
+    // A colon before any path character ends a scheme. One that is not a valid scheme is still
+    // interpreted as one by some parsers, so it counts as an unknown scheme.
+    if let Some((scheme, _)) = trimmed.split_once(':')
+        && !scheme.contains(['/', '?', '#'])
+    {
+        return UrlKind::Absolute {
+            scheme: scheme.to_ascii_lowercase(),
+        };
     }
     let split = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
     let (path, suffix) = trimmed.split_at(split);
     UrlKind::Relative {
         path: normalize_relative(path),
-        suffix,
+        suffix: suffix.to_owned(),
     }
 }
 
@@ -226,7 +211,24 @@ pub(crate) fn srcset_value<U: AsRef<str>>(candidates: &[(U, &str)]) -> String {
         .join(", ")
 }
 
-fn allowed(element: &str, attribute: &str, kind: &UrlKind<'_>) -> bool {
+/// The attribute value of a page-relative URL ([`UrlKind::Relative`]) with a path.
+///
+/// It starts with `./` where a browser could read the path alone as a scheme or a host: with a
+/// `:` or `\` in its first segment, or whitespace or a control character, which browsers skip, in
+/// front.
+fn relative_value(path: &str, suffix: &str) -> String {
+    let first = path.split('/').next().unwrap_or_default();
+    let prefix = if first.contains([':', '\\'])
+        || first.starts_with(|c: char| c.is_whitespace() || c.is_control())
+    {
+        "./"
+    } else {
+        ""
+    };
+    format!("{prefix}{path}{suffix}")
+}
+
+fn allowed(element: &str, attribute: &str, kind: &UrlKind) -> bool {
     match kind {
         UrlKind::Fragment | UrlKind::Relative { .. } | UrlKind::NetworkPath => true,
         UrlKind::Absolute { scheme } => {
@@ -533,7 +535,7 @@ impl Visitor for Sanitizer {
                         allowed(&element, "src", &kind).then(|| {
                             let url = match kind {
                                 UrlKind::Relative { path, suffix } if !path.is_empty() => {
-                                    format!("{path}{suffix}")
+                                    relative_value(&path, &suffix)
                                 }
                                 _ => url.to_owned(),
                             };
@@ -560,7 +562,7 @@ impl Visitor for Sanitizer {
             if let UrlKind::Relative { path, suffix } = kind
                 && !path.is_empty()
             {
-                attr.value = StrTendril::from_slice(&format!("{path}{suffix}"));
+                attr.value = StrTendril::from_slice(&relative_value(&path, &suffix));
             }
             true
         });
@@ -1288,6 +1290,112 @@ mod tests {
         assert!(out.contains("href=\"https://ok.example/\""));
         assert!(out.contains("src=\"data:image/png;base64,AA\""));
         assert!(out.contains("href=\"bcode://open?file=a.rs\""));
+    }
+
+    /// Forbidden schemes in the padded and mixed forms a browser still reads as the scheme.
+    #[test]
+    fn sanitize_finds_padded_and_mixed_forms_of_forbidden_schemes() {
+        for (element, attribute, schemes) in [
+            (
+                "a",
+                "href",
+                &["javascript", "vbscript", "file", "data", "blob", "about"][..],
+            ),
+            (
+                "img",
+                "src",
+                &["javascript", "vbscript", "file", "mailto", "about"][..],
+            ),
+        ] {
+            for scheme in schemes {
+                let (first, rest) = scheme.split_at(1);
+                let mixed: String = scheme
+                    .chars()
+                    .enumerate()
+                    .map(|(at, c)| {
+                        if at % 2 == 0 {
+                            c.to_ascii_uppercase()
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                for padding in ["\t", "\n", "\r\n"] {
+                    for count in [1, 63, 64, 65, 5_000] {
+                        let padding = padding.repeat(count);
+                        for value in [
+                            format!("{padding}{scheme}:x"),
+                            format!("{first}{padding}{rest}:x"),
+                            format!("{scheme}{padding}:x"),
+                            format!("\u{1}  {padding}{mixed}{padding}:{padding}x"),
+                        ] {
+                            assert_eq!(
+                                classify_url(&value),
+                                UrlKind::Absolute {
+                                    scheme: (*scheme).to_owned()
+                                },
+                                "{value:?}"
+                            );
+                            let (out, report) =
+                                sanitize(&format!("<{element} {attribute}=\"{value}\">x"));
+                            assert_eq!(
+                                report.removed_urls,
+                                [format!("{element}.{attribute}")],
+                                "{value:?}"
+                            );
+                            assert!(!out.contains(attribute), "{out}");
+                        }
+                    }
+                }
+                // Relative addresses stay relative when their path is normalized.
+                for value in [
+                    format!("./{scheme}:x"),
+                    format!("/{scheme}:x"),
+                    format!("a/../{mixed}:x"),
+                    format!("/\t./{first}\n{rest}:x"),
+                ] {
+                    let (out, _) = sanitize(&format!("<{element} {attribute}=\"{value}\">"));
+                    let kept = out.split('"').nth(1).expect("attribute");
+                    assert!(
+                        matches!(classify_url(kept), UrlKind::Relative { .. }),
+                        "{value:?} became {kept:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(classify_url("/\t/host/a"), UrlKind::NetworkPath);
+        let long = format!("{}:x", "a".repeat(100));
+        assert!(matches!(classify_url(&long), UrlKind::Absolute { .. }));
+    }
+
+    #[test]
+    fn relative_urls_stay_relative_where_their_path_alone_would_not() {
+        for (value, kept) in [
+            ("/javascript:x", "./javascript:x"),
+            ("./https://evil.test/x", "./https:/evil.test/x"),
+            ("/\\evil.test/x", "./\\evil.test/x"),
+            ("a/../\\\\evil.test/x", "./\\\\evil.test/x"),
+            ("/\u{1}/\\evil.test/x", "./\u{1}/\\evil.test/x"),
+            ("img/a:b.png", "img/a:b.png"),
+            ("/img/a.png?x=a:b", "img/a.png?x=a:b"),
+        ] {
+            let (out, report) = sanitize(&format!(
+                "<img src=\"{value}\"><img srcset=\"{value} 2x, {value}\">"
+            ));
+            assert!(report.is_clean(), "{value:?}");
+            assert!(
+                out.contains(&format!("src=\"{kept}\"")),
+                "{value:?}: {out:?}"
+            );
+            assert!(
+                out.contains(&format!("srcset=\"{kept} 2x, {kept}\"")),
+                "{value:?}: {out:?}"
+            );
+        }
+        for blank in [" ", "\u{a0}", "\u{1}"] {
+            let (out, _) = sanitize(&format!("<a href=\"/{blank}/\\evil.test/x\">x</a>"));
+            assert!(out.contains("href=\"./"), "{out:?}");
+        }
     }
 
     #[test]
