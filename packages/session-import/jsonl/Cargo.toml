@@ -1,0 +1,25 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Bounded, read-only import of JSONL session logs written by other agents"
+edition     = { workspace = true }
+keywords    = ["bcode", "session", "import", "jsonl"]
+license     = { workspace = true }
+name        = "bcode_session_import_jsonl"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_config         = { workspace = true }
+bcode_session_import = { workspace = true }
+chrono               = { workspace = true }
+serde_json           = { workspace = true }
+zstd                 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = []

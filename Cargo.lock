@@ -4132,6 +4132,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_session_import_jsonl"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_config",
+ "bcode_session_import",
+ "chrono",
+ "serde_json",
+ "tempfile",
+ "zstd 0.13.5",
+]
+
+[[package]]
 name = "bcode_session_migration"
 version = "0.0.1-alpha.1"
 dependencies = [

@@ -152,6 +152,7 @@ members = [
     "packages/session-view",
     "packages/session-view/models",
     "packages/session-import",
+    "packages/session-import/jsonl",
     "packages/session-bridge",
     "packages/session-bridge/assistant",
     "packages/session-bridge/assistant/models",
@@ -368,6 +369,7 @@ bcode_page_engine                       = { version = "0.0.1-alpha.1", default-f
 bcode_page_models                       = { version = "0.0.1-alpha.1", default-features = false, path = "packages/page/models" }
 bcode_page_plugin                       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/page-plugin" }
 bcode_path_display                      = { version = "0.0.1-alpha.1", default-features = false, path = "packages/path-display" }
+bcode_session_import_jsonl              = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-import/jsonl" }
 bcode_pi_session_import_plugin          = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/pi-session-import-plugin" }
 bcode_plugin                            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/plugin" }
 bcode_plugin_config                     = { version = "0.0.1-alpha.1", default-features = false, path = "packages/plugin-config" }
