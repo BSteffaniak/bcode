@@ -132,6 +132,9 @@ impl Default for DynamicPolicyConfig {
 /// pools whose remaining ratio is unknown. A critical pool produces only an
 /// exclusion. A low pool produces a penalty, plus one effect disabling each
 /// attribute key and value in `disable_attributes_when_low`.
+///
+/// A pool's effects use its `applies_to` selector unchanged, so they are not
+/// limited to the snapshot's provider unless the selector says so.
 #[must_use]
 pub fn dynamic_policy_effects(
     snapshots: impl IntoIterator<Item = IntrospectionSnapshot>,
