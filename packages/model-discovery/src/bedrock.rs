@@ -24,6 +24,10 @@ pub struct DiscoveryOptions {
 /// # Errors
 ///
 /// Returns an error when an AWS API call fails.
+///
+/// # Panics
+///
+/// Panics if polled outside a Tokio runtime with at least one region.
 pub async fn discover(regions: &[String]) -> Result<LiveCatalogSnapshot> {
     discover_with_options(regions, DiscoveryOptions::default()).await
 }
@@ -34,6 +38,10 @@ pub async fn discover(regions: &[String]) -> Result<LiveCatalogSnapshot> {
 ///
 /// Returns an error when an AWS API call fails, or when required pricing cannot be fetched or
 /// matched to a discovered model.
+///
+/// # Panics
+///
+/// Panics if polled outside a Tokio runtime with at least one region.
 pub async fn discover_with_options(
     regions: &[String],
     options: DiscoveryOptions,

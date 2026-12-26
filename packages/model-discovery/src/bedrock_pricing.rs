@@ -137,7 +137,7 @@ fn parse(document: PriceListDocument) -> BTreeMap<String, CatalogPricing> {
 }
 
 /// Mirror in-region rules into the `geo` billing scope when the price list has no explicit
-/// cross-region rows.
+/// geographic cross-region rows.
 ///
 /// Geographic inference profiles (`us.`/`eu.`/`apac.` IDs) bill at the signing region's standard
 /// rate, so the in-region price is the correct value; without these rows the runtime pricing

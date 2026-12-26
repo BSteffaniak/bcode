@@ -16,7 +16,12 @@ const XAI_API_KEY_ENV: &str = "XAI_API_KEY";
 ///
 /// # Errors
 ///
-/// Returns an error when the API request fails or the response cannot be parsed.
+/// Returns an error when no API key is provided or set in `XAI_API_KEY`, the HTTP client cannot be
+/// built, the API request fails, or the response cannot be parsed.
+///
+/// # Panics
+///
+/// Panics if the request is sent outside a Tokio runtime.
 pub async fn discover(api_key: Option<String>) -> Result<LiveCatalogSnapshot> {
     let key = api_key
         .or_else(|| std::env::var(XAI_API_KEY_ENV).ok())

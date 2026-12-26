@@ -51,9 +51,11 @@ impl From<serde_json::Error> for Error {
 
 /// Write a live snapshot JSON file.
 ///
+/// Missing parent directories are created, and an existing file at `path` is overwritten.
+///
 /// # Errors
 ///
-/// Returns an error if serialization or file writes fail.
+/// Returns an error if parent directory creation, serialization, or file writes fail.
 pub fn write_snapshot(path: &Path, snapshot: &LiveCatalogSnapshot) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -63,6 +65,9 @@ pub fn write_snapshot(path: &Path, snapshot: &LiveCatalogSnapshot) -> Result<()>
 }
 
 /// Timestamp used for generated snapshots.
+///
+/// This is not the current time. It is the value of `BCODE_MODEL_DISCOVERY_GENERATED_AT`, or else
+/// of `BCODE_MODEL_CATALOG_GENERATED_AT`, or else `1970-01-01T00:00:00Z`.
 #[must_use]
 pub fn generated_at() -> String {
     std::env::var("BCODE_MODEL_DISCOVERY_GENERATED_AT")
