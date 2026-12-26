@@ -4,6 +4,7 @@ use bcode_machine_models::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    fs::File,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, PoisonError},
@@ -14,10 +15,11 @@ const NOT_FOUND: &str = "machine_not_found";
 const ID_PREFIX: &str = "ssh-";
 
 /// Runs as `sh -c REACH ssh -t|-T ADDRESS [COMMAND]`. The command arrives as Base64 text
-/// inside quotes that every login shell reads alike, and a POSIX shell runs it.
+/// inside quotes that every login shell reads alike, and a POSIX shell runs it. Where it cannot be
+/// written or read as such, nothing runs and that is a failure.
 const REACH: &str = r#"if [ $# -lt 3 ]; then exec "$0" "$1" -- "$2"; fi
-command=$(printf %s "$3" | base64 | tr -d '\n')
-exec "$0" "$1" -- "$2" "exec sh -c 'eval \"\$(echo $command | base64 -d)\"'""#;
+command=$(printf %s "$3" | base64) && command=$(printf %s "$command" | tr -d '\n') || exit
+exec "$0" "$1" -- "$2" "exec sh -c 'bcode_command=\$(echo $command | base64 -d) && eval \"\$bcode_command\"'""#;
 
 /// Why an operation failed.
 #[derive(Debug)]
@@ -127,7 +129,7 @@ impl Ssh {
             if computers.iter().any(|old| old.name == computer.name) {
                 return Err(Failure::new("machine_exists", "that name is taken"));
             }
-            computers.push(computer);
+            computers.push(computer.clone());
             Ok(())
         })?;
         Ok(machine)
@@ -186,17 +188,30 @@ impl Ssh {
     fn change(
         &self,
         saved: &Path,
-        change: impl FnOnce(&mut Vec<Computer>) -> Result<(), Failure>,
+        change: impl Fn(&mut Vec<Computer>) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut computers = load(saved)?;
-        change(&mut computers)?;
-        store(saved, &computers).map_err(|error| {
+        let failed = |error: std::io::Error| {
             Failure::new(
                 "ssh_failed",
                 format!("could not save {}: {error}", saved.display()),
             )
-        })
+        };
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        // Other processes save it too. The lock is a file of its own, because the list is replaced.
+        if let Some(directory) = saved.parent() {
+            std::fs::create_dir_all(directory).map_err(failed)?;
+        }
+        let lock = File::create(saved.with_extension("lock")).map_err(failed)?;
+        lock.lock().map_err(failed)?;
+        loop {
+            let before = std::fs::read(saved).ok();
+            let mut computers = load(saved)?;
+            change(&mut computers)?;
+            // A `bmux machine` that does not know the lock may have saved it meanwhile.
+            if store(saved, &computers, before.as_deref()).map_err(failed)? {
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -265,13 +280,17 @@ fn load(saved: &Path) -> Result<Vec<Computer>, Failure> {
     }
 }
 
-fn store(saved: &Path, computers: &[Computer]) -> std::io::Result<()> {
-    if let Some(directory) = saved.parent() {
-        std::fs::create_dir_all(directory)?;
-    }
-    let new = saved.with_extension("new");
+/// Replace the list, unless it is no longer as it was `before`. Returns whether it was replaced.
+fn store(saved: &Path, computers: &[Computer], before: Option<&[u8]>) -> std::io::Result<bool> {
+    // `bmux machine` writes to `.new`.
+    let new = saved.with_extension(format!("new-{}", std::process::id()));
     std::fs::write(&new, serde_json::to_vec_pretty(computers)?)?;
-    std::fs::rename(new, saved)
+    if std::fs::read(saved).ok().as_deref() != before {
+        std::fs::remove_file(new)?;
+        return Ok(false);
+    }
+    std::fs::rename(new, saved)?;
+    Ok(true)
 }
 
 #[cfg(all(test, unix))]
@@ -418,6 +437,83 @@ esac
         assert!(status.expect("shell").success());
         let log = std::fs::read_to_string(directory.path().join("ssh.log")).expect("log");
         assert_eq!(log.lines().last(), Some("-t -- me@box"));
+    }
+
+    #[test]
+    fn a_command_that_did_not_run_does_not_succeed() {
+        let (ssh, directory, saved) = fake();
+        ssh.add(&saved, &request("big", Some("me@box")))
+            .expect("added");
+        let reached = ssh.reach(&saved, "ssh-big", false).expect("command");
+        let ran = directory.path().join("ran");
+        // Programs found first on one side only.
+        let without = |name: &str, script: &str| {
+            let programs = directory.path().join(name);
+            std::fs::create_dir(&programs).expect("programs");
+            std::os::unix::fs::symlink("/bin/sh", programs.join("sh")).expect("shell");
+            for program in ["base64", "tr"] {
+                let made = Command::new("sh")
+                    .args([
+                        "-c",
+                        r#"printf '#!/bin/sh\n%s\n' "$1" >"$0" && chmod 755 "$0""#,
+                    ])
+                    .arg(programs.join(program))
+                    .arg(if program == "base64" {
+                        script
+                    } else {
+                        "exec /usr/bin/tr \"$@\""
+                    })
+                    .status();
+                assert!(made.expect("shell").success());
+            }
+            Command::new(&reached.program)
+                .args(&reached.args)
+                .arg(format!("echo ran >'{}'", ran.display()))
+                .env("PATH", format!("{}:/usr/bin:/bin", programs.display()))
+                .status()
+                .expect("run")
+                .success()
+        };
+        let real = "/usr/bin/base64";
+        assert!(!without("here", "exit 127"));
+        assert!(!without(
+            "there",
+            &format!("[ $# = 0 ] || exit 127; exec {real}")
+        ));
+        assert!(!ran.exists());
+        assert!(without("neither", &format!("exec {real} \"$@\"")));
+        assert!(ran.exists());
+    }
+
+    #[test]
+    fn computers_that_several_processes_save_are_all_kept() {
+        let (_ssh, directory, saved) = fake();
+        let ssh = || Ssh {
+            program: directory.path().join("ssh"),
+            saving: Mutex::default(),
+        };
+        // Each has its own lock within the process, as another process would.
+        let add = |name: &str| ssh().add(&saved, &request(name, Some("me@box")));
+        std::thread::scope(|scope| {
+            for number in 0..8 {
+                scope.spawn(move || add(&format!("box{number}")).expect("added"));
+            }
+        });
+        assert_eq!(load(&saved).expect("saved").len(), 8);
+
+        // One that does not know the lock saves in between.
+        let once = std::cell::Cell::new(true);
+        ssh()
+            .change(&saved, |computers| {
+                if once.take() {
+                    std::fs::write(&saved, r#"[{"name":"other","address":"x"}]"#).expect("saved");
+                }
+                computers.retain(|computer| computer.name != "box0");
+                Ok(())
+            })
+            .expect("saved");
+        let names: Vec<_> = load(&saved).expect("saved");
+        assert_eq!(names[0].name, "other");
     }
 
     #[test]
