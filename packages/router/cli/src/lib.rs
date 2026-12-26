@@ -13,7 +13,7 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use brouter_api_models::{ChatCompletionRequest, ChatMessage, MessageContent};
@@ -949,9 +949,12 @@ fn login_openaicom(
 
 fn resolve_api_key(provided: Option<String>, env_var: &str, name: &str) -> Result<String> {
     if let Some(key) = provided {
-        return Ok(key);
+        return non_empty_key(&key);
     }
-    if let Ok(key) = std::env::var(env_var) {
+    if let Some(key) = std::env::var(env_var)
+        .ok()
+        .and_then(|key| non_empty_key(&key).ok())
+    {
         println!("Read {name} API key from {env_var} environment variable.");
         return Ok(key);
     }
@@ -965,11 +968,15 @@ fn resolve_api_key(provided: Option<String>, env_var: &str, name: &str) -> Resul
         std::io::stdin().read_line(&mut input)?;
         input
     };
-    let key = input.trim().to_string();
+    non_empty_key(&input)
+}
+
+fn non_empty_key(key: &str) -> Result<String> {
+    let key = key.trim();
     if key.is_empty() {
         bail!("No API key provided");
     }
-    Ok(key)
+    Ok(key.to_string())
 }
 
 fn open_auth_store(
@@ -1442,16 +1449,29 @@ fn resolve_recipient_key(recipient_key: Option<String>) -> Result<String> {
 }
 
 fn public_key_line_from_path_or_literal(value: &str) -> Result<String> {
-    if value.starts_with("ssh-") {
+    if is_public_key_line(value) {
         return Ok(value.to_string());
     }
-    let contents = std::fs::read_to_string(value)?;
+    let contents = std::fs::read_to_string(value)
+        .with_context(|| format!("{value:?} is no public key and cannot be read as a file"))?;
     contents
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with('#'))
         .map(ToString::to_string)
         .ok_or_else(|| anyhow::anyhow!("no public key line found in {value}"))
+}
+
+/// Tells an OpenSSH public key, such as `ecdsa-sha2-nistp256 AAAA...`, from a path.
+fn is_public_key_line(value: &str) -> bool {
+    let mut fields = value.split_whitespace();
+    let has_key_type = fields.next().is_some_and(|key_type| {
+        ["ssh-", "ecdsa-", "sk-ssh-", "sk-ecdsa-"]
+            .iter()
+            .any(|prefix| key_type.starts_with(prefix))
+    });
+    // The encoded key starts with the length of its type, which is a small number.
+    has_key_type && fields.next().is_some_and(|key| key.starts_with("AAAA"))
 }
 
 fn chatgpt_account_id_from_access_token(token: &str) -> Option<String> {
@@ -1829,6 +1849,32 @@ const OBJECTIVES: [&str; 7] = [
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_public_key_of_any_type_is_no_path() {
+        for key in [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 me",
+            "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTI= me@host",
+            "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5",
+            "sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNh",
+        ] {
+            let line = super::public_key_line_from_path_or_literal(key);
+            assert_eq!(line.expect("the key should be taken as it is"), key);
+        }
+        let error = super::public_key_line_from_path_or_literal("ssh-keys/none.pub")
+            .expect_err("there is no such file");
+        assert!(error.to_string().contains("ssh-keys/none.pub"));
+    }
+
+    #[test]
+    fn an_empty_key_is_refused() {
+        for key in ["", " \n"] {
+            super::resolve_api_key(Some(key.to_string()), "BROUTER_TEST_UNSET", "Test")
+                .expect_err("an empty key should be refused");
+        }
+        let key = super::resolve_api_key(Some(" key\n".to_string()), "BROUTER_TEST_UNSET", "Test");
+        assert_eq!(key.expect("a key is given"), "key");
+    }
+
     #[test]
     fn an_unknown_price_is_not_shown_as_free() {
         let cost = |known: Option<bool>| {
