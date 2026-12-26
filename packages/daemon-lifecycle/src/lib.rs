@@ -3393,6 +3393,22 @@ fn configure_daemon_config(command: &mut tokio::process::Command, path: Option<&
     }
 }
 
+/// The configuration that a daemon launched by this process now would load.
+///
+/// It reads the same files and environment as this process, but of the options this process was
+/// started with only the exclusive configuration file reaches it.
+///
+/// # Errors
+///
+/// Returns an error if an existing configuration layer cannot be read, parsed, or composed.
+pub fn launched_daemon_config() -> Result<bcode_config::BcodeConfig, bcode_config::ConfigError> {
+    let overrides = bcode_config::ConfigLoadOverrides {
+        exclusive_config_path: bcode_config::process_exclusive_config_path(),
+        ..bcode_config::ConfigLoadOverrides::from_environment()
+    };
+    bcode_config::load_config_with_overrides(&overrides)
+}
+
 fn diagnostic_startup_id() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

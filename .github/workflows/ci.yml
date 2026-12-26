@@ -127,6 +127,7 @@ jobs:
           --test application_complete_path
           --test application_interface
           --test application_interface_parity
+          --test changed_settings
           --test eval_cli
           --test harness_cli_acceptance
           --test harness_codex_acceptance

@@ -1416,9 +1416,10 @@ fn a_daemon_stops_for_a_caller_whose_configuration_changed() {
     ] {
         let started = cli.run(&cli.config, &["server", "start"]);
         assert!(started.ok, "{}", started.output);
-        // The changed configuration selects other plugins than the daemon runs.
-        let refused = cli.run(&cli.offline, &["server", "status"]);
-        assert!(refused.output.contains("incompatible_config"));
+        // The changed configuration selects other plugins than the daemon runs. Its status is
+        // still told, and nothing replaces the daemon before it is stopped.
+        let told = cli.run(&cli.offline, &["server", "status"]);
+        assert!(told.ok, "{}", told.output);
         let stopped = cli.run(&cli.offline, stop);
         assert!(stopped.ok, "{stop:?}: {}", stopped.output);
         cli.await_daemon_exit();

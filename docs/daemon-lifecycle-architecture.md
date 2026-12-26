@@ -195,7 +195,7 @@ Executable SHA-256 is additionally verified by the client against its retained p
 The canonical auto-start path is:
 
 1. Attempt one local transport connection and verified `Hello` using the connection deadline.
-2. Return immediately on success or on an incompatibility/application error.
+2. Return immediately on success or on an incompatibility/application error, except the refusal of [changed plugin settings](#changed-plugin-settings).
 3. If transport is unavailable and auto-start is enabled, invoke one lifecycle ensure operation using the startup deadline.
 4. After lifecycle reports readiness, attempt one final verified connection.
 
@@ -206,6 +206,24 @@ A daemon that stops on its own announces it first (`Event::DaemonShutdown`, with
 After a verified connection has been established, ordinary (unannounced) daemon loss is recoverable rather than a terminal frontend outcome. An auto-start client keeps its frontend state, coordinates a matching replacement for the same exact artifact and runtime scope, reconnects with bounded backoff, restores its runtime context, session attachment, and subscriptions, then refreshes from bounded authoritative snapshots. Replacement is bounded: a daemon that cannot be reached or started after a few attempts is reported, not retried forever. Recovery retries reads and mutations with defined duplicate-delivery semantics; it never blindly replays an operation whose side effects may already have occurred. `RequireRunning` clients report loss without starting a replacement, while explicit callers may reconnect to their configured endpoint without changing its authority.
 
 Daemon replacement does not itself terminalize authoritative nonterminal work. The matching replacement daemon uses bounded current-format projections to classify unfinished work, resumes safe work, and converts unverifiable side-effecting operations into explicit interrupted results before continuing. Recovery remains ownership-fenced, preserves stable terminal outcomes, and never substitutes another artifact or state location.
+
+### Changed plugin settings
+
+A daemon loads its plugins once and refuses (`incompatible_config`) a client whose settings select
+others. An auto-start client then replaces it the way any daemon goes that nobody needs: it requests
+the idle-only stop, waits for the release of that instance's execution authority, and starts a daemon
+as usual. The daemon decides whether it is idle, so work is never cut off. If it has work, the client
+returns the refusal with the sessions that have it (`ServerStatus::idle_shutdown_blocking_sessions`)
+and what to do; the first connection after the work is done replaces the daemon.
+
+* The client first offers its settings again on the connection that would stop the daemon, so a daemon
+  that another client already replaced is kept.
+* It stops nothing when a new daemon would refuse it as well: its settings come from options of its
+  process alone, or the files changed after it read them. A program that was open during the change
+  therefore cannot bring the old plugins back; it is told to start again.
+* `RequireRunning` clients, explicit targets, and in-process hosts replace nothing.
+* Clients without a runtime context, such as `bcode server status`, `bcode server stop` and `bcode
+  session list`, are never refused for their settings.
 
 ## Image materialization
 

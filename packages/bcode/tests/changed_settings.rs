@@ -1,0 +1,246 @@
+//! Settings that select other plugins, while a daemon runs that loaded the earlier ones.
+//!
+//! The daemon is a real one that the commands start by themselves, with the offline fake model
+//! provider. No real model provider, account or network is used.
+#![cfg(all(
+    unix,
+    feature = "app",
+    feature = "static-bundled-shell-plugin",
+    feature = "static-bundled-fake-provider-plugin",
+    feature = "static-bundled-default-agents-plugin"
+))]
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+#![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
+#![allow(clippy::multiple_crate_versions)]
+
+#[path = "support/stop_daemon.rs"]
+mod stop_daemon;
+
+use serde_json::Value;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+struct Reply {
+    ok: bool,
+    stdout: String,
+    /// Everything it printed.
+    output: String,
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    config: PathBuf,
+    turn_delay_ms: u32,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        stop_daemon::stop_daemon(&mut self.command(), &self.root.path().join("state"));
+    }
+}
+
+impl Fixture {
+    /// Settings without the shell plugin, and a model whose turns take `turn_delay_ms`.
+    fn new(turn_delay_ms: u32) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Self {
+            config: root.path().join("bcode.toml"),
+            root,
+            turn_delay_ms,
+        };
+        fixture.write_settings("");
+        fixture
+    }
+
+    fn write_settings(&self, more_plugins: &str) {
+        std::fs::write(
+            &self.config,
+            format!(
+                r#"[plugins]
+default = "none"
+enabled = ["bcode.fake-provider", "bcode.default-agents"{more_plugins}]
+
+[model]
+provider_plugin_id = "bcode.fake-provider"
+model_id = "fake-echo"
+
+[model.prompt_cache]
+mode = "off"
+
+[model.settings]
+fake_turn_delay_ms = "{}"
+
+[contexts.entries.other.model]
+provider_plugin_id = "other.provider"
+model_id = "other-model"
+"#,
+                self.turn_delay_ms
+            ),
+        )
+        .unwrap();
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bcode"));
+        command
+            .env_clear()
+            .env("HOME", self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
+            .env("XDG_DATA_HOME", self.root.path().join("data"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("BCODE_CONFIG", &self.config)
+            .env("BCODE_DISABLE_REMOTE_MODEL_CATALOG", "1")
+            .arg("--state-root")
+            .arg(self.root.path().join("state"))
+            .current_dir(self.root.path())
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Reply {
+        let output = self.command().args(args).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        Reply {
+            ok: output.status.success(),
+            output: format!("{stdout}{}", String::from_utf8_lossy(&output.stderr)),
+            stdout,
+        }
+    }
+
+    /// Start a session as `bcode machine task` does.
+    fn start_session(&self, message: &str) -> String {
+        let reply = self.run(&["session", "start", message, "--json"]);
+        assert!(reply.ok, "{}", reply.output);
+        let started: Value = serde_json::from_str(&reply.stdout).unwrap();
+        started["session_id"].as_str().unwrap().to_owned()
+    }
+
+    /// The instance of the only daemon there is.
+    fn daemon(&self) -> String {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let live = bcode_daemon_lifecycle::read_records(&self.root.path().join("state"))
+            .into_iter()
+            .map(|(_, record)| record)
+            .filter(|record| {
+                runtime.block_on(bcode_daemon_lifecycle::classify_daemon_record(record))
+                    != bcode_daemon_lifecycle::DaemonRecordClassification::UnreachableStale
+            })
+            .map(|record| record.instance_id)
+            .collect::<Vec<_>>();
+        assert_eq!(live.len(), 1, "one daemon runs: {live:?}");
+        live.into_iter().next().unwrap()
+    }
+
+    fn history(&self, session: &str) -> String {
+        let reply = self.run(&["session", "history", session, "--limit", "200", "--json"]);
+        assert!(reply.ok, "{}", reply.output);
+        reply.stdout
+    }
+
+    /// Wait until the first turn of the session ended, and require that it completed.
+    fn await_answer(&self, session: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let history: Value = serde_json::from_str(&self.history(session)).unwrap();
+            if let Some(outcome) = first_outcome(&history) {
+                assert_eq!(outcome, "completed", "{history:#}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "no answer: {history:#}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // The daemon still tidies up after the turn that it just recorded.
+        loop {
+            let status = self.run(&["session", "activity", session, "--json"]);
+            assert!(status.ok, "{}", status.output);
+            if !status.stdout.contains("\"running\"") {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never idle: {}", status.output);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// How the first finished turn in `value` ended.
+fn first_outcome(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(object) => object
+            .get("model_turn_finished")
+            .and_then(|finished| finished["outcome"].as_str())
+            .map(ToOwned::to_owned)
+            .or_else(|| object.values().find_map(first_outcome)),
+        Value::Array(items) => items.iter().find_map(first_outcome),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_session_starts_after_the_settings_changed_under_an_idle_daemon() {
+    let fixture = Fixture::new(0);
+    let before = fixture.start_session("first");
+    fixture.await_answer(&before);
+    let outdated = fixture.daemon();
+
+    fixture.write_settings(r#", "bcode.shell""#);
+    let after = fixture.start_session("second");
+    fixture.await_answer(&after);
+    let current = fixture.daemon();
+    assert_ne!(outdated, current, "a daemon with the new plugins runs");
+
+    // Settings of one command alone, which no new daemon would have, do not cost a running one.
+    let refused = fixture.run(&["--context", "other", "session", "start", "third", "--json"]);
+    assert!(!refused.ok, "{}", refused.output);
+    assert!(
+        refused.output.contains("incompatible_config"),
+        "{}",
+        refused.output
+    );
+    assert_eq!(fixture.daemon(), current);
+    // The session of the earlier daemon is still there.
+    assert!(fixture.history(&before).contains("first"));
+}
+
+#[test]
+fn a_working_session_is_not_cut_off_by_changed_settings_and_is_named() {
+    let fixture = Fixture::new(8000);
+    let working = fixture.start_session("first");
+    let daemon = fixture.daemon();
+
+    fixture.write_settings(r#", "bcode.shell""#);
+    let refused = fixture.run(&["session", "start", "second", "--json"]);
+    assert!(!refused.ok, "{}", refused.output);
+    let answer: Value = serde_json::from_str(refused.stdout.trim()).unwrap();
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains(&working), "it names the session: {error}");
+    assert!(
+        error.contains("`bcode server stop`"),
+        "it says what to do: {error}"
+    );
+    assert_eq!(answer["message_may_have_arrived"], false);
+    // The same session is named to somebody who asks the daemon to stop, and can be found.
+    let busy = fixture.run(&["server", "stop-if-idle"]);
+    assert!(
+        !busy.ok && busy.output.contains(&working),
+        "{}",
+        busy.output
+    );
+    let listed = fixture.run(&["session", "list", "--json"]);
+    assert!(
+        listed.ok && listed.output.contains(&working),
+        "{}",
+        listed.output
+    );
+    assert_eq!(fixture.daemon(), daemon, "the working daemon stays");
+
+    // It works to its end, and then the next session starts without help.
+    fixture.await_answer(&working);
+    fixture.start_session("third");
+    assert_ne!(fixture.daemon(), daemon);
+}

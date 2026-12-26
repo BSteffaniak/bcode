@@ -2568,6 +2568,7 @@ pub use session_subscriptions::{
 pub mod client_tools;
 pub mod lifecycle;
 mod presence;
+mod replacement;
 mod request_lanes;
 pub mod session_feed;
 
@@ -7301,6 +7302,9 @@ impl BcodeClient {
 
     /// Open a long-lived connection to the daemon.
     ///
+    /// A client that starts daemons also replaces an idle one that loaded other plugins than the
+    /// settings select now. One that has work stays, and the error names the sessions that have it.
+    ///
     /// # Errors
     ///
     /// Returns an error when the daemon cannot be reached or started, does not answer in time,
@@ -7327,6 +7331,17 @@ impl BcodeClient {
                             && error.is_daemon_unavailable() =>
                     {
                         acquisition_required = true;
+                        self.ensure_daemon_available().await?;
+                        self.connect_with_deadline(client_name).await
+                    }
+                    Err(error)
+                        if self.daemon_availability == DaemonAvailability::AutoStart
+                            && self.explicit_daemon_target.is_none()
+                            && self.expected_state_location.is_none()
+                            && replacement::is_refusal(&error) =>
+                    {
+                        acquisition_required = true;
+                        self.replace_outdated_daemon().await?;
                         self.ensure_daemon_available().await?;
                         self.connect_with_deadline(client_name).await
                     }
