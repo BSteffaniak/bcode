@@ -179,6 +179,8 @@ impl std::error::Error for SchemaPortabilityError {}
 /// `additionalProperties`) in objects that must be closed.
 /// Source dialects supported: draft-07, 2019-09 and 2020-12 (default when `$schema` is absent).
 /// Unknown extension keywords are preserved as opaque data; this is not a metaschema validator.
+/// Under 2020-12 they include `definitions`, whose schemas are returned unnormalized even where a
+/// `$ref` uses them.
 pub fn normalize(schema: &Value, dialect: &SchemaDialect) -> Result<Value, SchemaPortabilityError> {
     let mut normalized = schema.clone();
     let draft = traversal::Draft::from_schema(schema)?;

@@ -16,6 +16,10 @@ pub struct ObjectMapEncoding {
 impl ObjectMapEncoding {
     /// Compile dynamic maps to key/value arrays without changing the canonical schema.
     ///
+    /// Only an object with an object-valued `additionalProperties` is a dynamic map. One with
+    /// `additionalProperties: true` is not encoded, and
+    /// [`RequireAllAndClose`](crate::ObjectPropertyPolicy::RequireAllAndClose) then closes it.
+    ///
     /// # Errors
     /// Rejects unsupported source dialects and map shapes whose semantics cannot be represented
     /// losslessly, including mixed fixed/dynamic properties and maps without an explicit object
