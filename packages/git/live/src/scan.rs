@@ -1,7 +1,9 @@
 //! How full status scans run.
 //!
 //! Most work is narrowed to changed paths and never needs a full scan; scans happen at
-//! startup, on an explicit refresh, and when a change source reports it lost events.
+//! startup and for newly kept worktrees, on an explicit refresh, when a change source
+//! reports it lost events, when how a worktree is counted changes, and when a change cannot
+//! be narrowed (such as too many scattered paths).
 
 use bcode_git::models::StatusSnapshot;
 use bcode_git::{GitError, Repository, StatusScope};
@@ -52,7 +54,7 @@ impl StatusScanner for PlainScanner {
 }
 
 /// `git status` through git's filesystem monitor, falling back to plain scans for good once
-/// git refuses it.
+/// a monitored scan fails, for whatever reason.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FsmonitorScanner {
     unavailable: bool,

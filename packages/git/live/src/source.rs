@@ -4,7 +4,8 @@
 //! so the engine never depends on how an operating system watches files:
 //!
 //! * [`RecursiveSource`]: one native recursive watch per tree (`FSEvents` on macOS,
-//!   `ReadDirectoryChangesW` on Windows), filtering ignored paths as events arrive.
+//!   `ReadDirectoryChangesW` on Windows); the engine filters out ignored paths as events
+//!   arrive.
 //! * [`PrunedSource`]: one watch per directory that git does not ignore (inotify on Linux,
 //!   where recursive watching would watch ignored trees such as `target/` and exhaust the
 //!   per-user watch limit), following directories as they appear. [`PrunedSource::polling`]
@@ -176,7 +177,9 @@ pub enum SourceKind {
 /// A change source of `kind`, reporting to `sink`.
 ///
 /// # Errors
-/// * [`SourceError`] when the operating system's watcher cannot start.
+/// * [`SourceError`] when a pruned source cannot start its watcher or thread, or a guarded
+///   one (recursive watching on macOS) cannot start (see [`GuardedSource::new`]). Other
+///   recursive sources start their watchers only in [`ChangeSource::watch`].
 pub fn open(kind: SourceKind, sink: EventSink) -> Result<Box<dyn ChangeSource>, SourceError> {
     let recursive = match kind {
         SourceKind::Auto => cfg!(any(target_os = "macos", target_os = "windows")),
@@ -220,15 +223,16 @@ fn forward(result: notify::Result<notify::Event>, sink: &EventSink, counters: &C
     }
 }
 
-/// One native recursive watch per tree. Trees inside another watched tree share its watch.
+/// One native recursive watch per tree. A tree asked for while a tree containing it is
+/// watched shares that watch.
 ///
 /// Each tree's watch is a watcher of its own: a single watcher of several trees restarts its
 /// stream whenever a tree is added or removed (notify's `FSEvents` backend stops the stream and
 /// starts a new one from "now"), losing every event in the other trees meanwhile.
 pub struct RecursiveSource {
     sink: EventSink,
-    /// Locations asked for, each with its own native watcher unless another location's covers
-    /// it.
+    /// Locations asked for, each with its own native watcher unless another location's
+    /// covered it when it was asked for.
     targets: BTreeMap<PathBuf, Option<notify::RecommendedWatcher>>,
     counters: Arc<Counters>,
 }
@@ -237,7 +241,7 @@ impl RecursiveSource {
     /// A source reporting to `sink`.
     ///
     /// # Errors
-    /// * [`SourceError`] when the operating system's watcher cannot start.
+    /// * None at present: native watchers start in [`ChangeSource::watch`].
     pub fn new(sink: EventSink) -> Result<Self, SourceError> {
         Ok(Self {
             sink,
@@ -332,7 +336,8 @@ impl PrunedSource {
     /// A source reporting to `sink`, using the operating system's native events.
     ///
     /// # Errors
-    /// * [`SourceError`] when the operating system's watcher cannot start.
+    /// * [`SourceError`] when the operating system's watcher or the source's thread cannot
+    ///   start.
     pub fn new(sink: EventSink) -> Result<Self, SourceError> {
         Self::start(sink, |handler| {
             Ok(Box::new(notify::recommended_watcher(handler)?) as AnyWatcher)

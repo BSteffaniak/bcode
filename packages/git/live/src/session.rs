@@ -58,6 +58,10 @@ impl Hub {
     /// Start live state for the repository `repo` belongs to, watching with `source` (no
     /// watching when `None` or when the watcher cannot start; see [`Self::watching`]).
     /// Failures to watch reach subscribers as [`LiveUpdate::errors`].
+    ///
+    /// Once there are subscribers, their configurations replace `scanner`: git's filesystem
+    /// monitor is used while any of them (departed ones still retained included) asks for
+    /// it, plain scans otherwise.
     #[must_use]
     pub fn start(repo: &Repository, scanner: ScannerKind, source: Option<SourceKind>) -> Self {
         Self::start_retaining(repo, scanner, source, Duration::ZERO)

@@ -546,9 +546,10 @@ impl Engine {
         );
     }
 
-    /// Carry out `pending` for the worktrees clients show. Full scans of the others are
-    /// owed instead (see [`Self::scan_owed`]), so a client's own worktree never waits for
-    /// them.
+    /// Carry out `pending` for every kept worktree. Where a worktree no client shows is
+    /// known beforehand to need a full scan, it is owed instead (see [`Self::scan_owed`]),
+    /// so a client's own worktree does not wait for it; a full scan found necessary only
+    /// while narrowing runs at once.
     pub fn apply(&mut self, mut pending: Pending) -> Applied {
         self.prepare(&mut pending);
         let mut applied = std::mem::take(&mut self.carried);
