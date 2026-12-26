@@ -2015,10 +2015,10 @@ enum BlimsEventPayload {
 /// Errors returned by Blims state initialization, reads and commands.
 #[derive(Debug, Error)]
 pub enum BlimsStateError {
-    /// State directory creation failed.
+    /// Creating the state directory, or writing `daemon.json` in it, failed.
     #[error("failed to create Blims state directory {path}: {source}")]
     CreateStateDirectory {
-        /// Directory that could not be created.
+        /// The state directory, in both cases.
         path: PathBuf,
         /// Underlying I/O error.
         source: std::io::Error,
@@ -7809,7 +7809,8 @@ fn event_summary(row: &Row) -> Result<BlimsEventSummary, BlimsStateError> {
     })
 }
 
-/// A projected record with the times of the events that created and last changed it.
+/// A projected record with the time of the event that last recorded it as a whole. `updated_at`
+/// follows later changes only where the record's table has that column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Recorded<T> {
     record: T,

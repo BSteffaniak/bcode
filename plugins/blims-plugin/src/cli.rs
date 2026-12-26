@@ -6,7 +6,8 @@ pub use portable::{descriptor, invoke_portable};
 /// Open the office only after a local frontend accepts `blims.office`.
 ///
 /// # Errors
-/// Returns a secret-safe failure when local terminal presentation cannot continue.
+/// Returns a secret-safe failure when there is no interactive terminal, no running daemon or no
+/// company for the current directory, or when local terminal presentation cannot continue.
 pub async fn open_office() -> Result<(), String> {
     enter_blims_office()
         .await
