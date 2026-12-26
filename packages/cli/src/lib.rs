@@ -1860,6 +1860,12 @@ async fn handle_web_command(
     let origin_state = state.clone();
     let embed_origins = allowed_browser_origins.to_vec();
     let builder = bcode_hyperchad::init(&state).await?;
+    if let Some(session) = session {
+        // A browser that shows another session, or none, would not say why.
+        state.check_session_opens(session).await.map_err(|reason| {
+            CliError::HyperChadRender(format!("cannot open session {session}: {reason}"))
+        })?;
+    }
     let builder = if let Some(assets) = tui_assets {
         assets.with_routes(builder)
     } else {
@@ -1890,7 +1896,11 @@ async fn handle_web_command(
                     "Restart `bcode web` after checking that a graphical browser is available. The private launch capability was not printed."
                 );
             } else {
-                let route = if launch_tui { "tui/index.html" } else { "" };
+                let route = if launch_tui {
+                    "tui/index.html".to_owned()
+                } else {
+                    session.map_or_else(String::new, |session| format!("session/{session}"))
+                };
                 println!("Bcode HyperChad application opened at http://{address}/{route}");
             }
         });

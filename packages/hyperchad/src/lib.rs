@@ -1998,6 +1998,19 @@ pub fn router_from_state(state: HyperChadAppState) -> Router {
 }
 
 impl HyperChadAppState {
+    /// Check that a page can open `session_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the user-facing reason when the daemon cannot be reached or does not open the
+    /// session.
+    pub async fn check_session_opens(&self, session_id: SessionId) -> Result<(), String> {
+        self.session_snapshot(session_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| client_error_message(&error))
+    }
+
     async fn render_initial(&self) -> hyperchad::template::Containers {
         match self.initial_state().await {
             Ok((mut snapshot, sessions)) => {
@@ -5328,7 +5341,7 @@ mod tests {
 
     #[cfg(feature = "renderer-html-actix")]
     #[test]
-    fn html_actix_launch_url_preserves_guard_and_exact_session_scope() {
+    fn html_actix_launch_url_opens_the_exact_guarded_session() {
         let address = "127.0.0.1:4321".parse().expect("socket address");
         let session_id = SessionId::new();
 
@@ -5339,7 +5352,7 @@ mod tests {
         assert_eq!(
             build_launch_url(address, "secret-token", Some(session_id)),
             format!(
-                "http://127.0.0.1:4321/?token=secret-token&hyperchad-event-scope=secret-token:{session_id}"
+                "http://127.0.0.1:4321/session/{session_id}?token=secret-token&hyperchad-event-scope=secret-token:{session_id}"
             )
         );
     }
