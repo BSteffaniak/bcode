@@ -2620,6 +2620,22 @@ pub enum DaemonAvailability {
     AutoStart,
 }
 
+/// Encode a request argument as JSON of at most `limit` bytes.
+fn encode_bounded_argument<T: serde::Serialize>(
+    argument: &T,
+    limit: usize,
+) -> Result<String, ClientError> {
+    let json = serde_json::to_string(argument)
+        .map_err(|error| ClientError::Protocol(format!("invalid request argument: {error}")))?;
+    if json.len() > limit {
+        return Err(ClientError::Protocol(format!(
+            "request argument is {} bytes; at most {limit} are allowed",
+            json.len()
+        )));
+    }
+    Ok(json)
+}
+
 /// Event-driven session catalog watcher.
 ///
 /// Discard the watcher after cancelling one of its waits, which can leave an event partly read.
@@ -5966,17 +5982,29 @@ impl BcodeClient {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         {
-            return Err(ClientError::UnexpectedResponse);
+            return Err(ClientError::Protocol(
+                "model check ID must be 1 to 128 ASCII letters, digits, '-', '_' or '.'".into(),
+            ));
         }
-        if !allow_provider_requests
-            || model_ids.is_empty()
+        if !allow_provider_requests {
+            return Err(ClientError::Protocol(
+                "a model check sends provider requests, which were not allowed".into(),
+            ));
+        }
+        if model_ids.is_empty()
             || model_ids.len() > 16
-            || !(1..=60).contains(&timeout_seconds)
             || model_ids
                 .iter()
                 .any(|id| id.trim().is_empty() || id.len() > 256)
         {
-            return Err(ClientError::UnexpectedResponse);
+            return Err(ClientError::Protocol(
+                "a model check takes 1 to 16 model IDs of 1 to 256 bytes".into(),
+            ));
+        }
+        if !(1..=60).contains(&timeout_seconds) {
+            return Err(ClientError::Protocol(
+                "a model check timeout must be between 1 and 60 seconds".into(),
+            ));
         }
         match self
             .send_request(Request::CheckModels {
@@ -6044,7 +6072,9 @@ impl BcodeClient {
         turn_id: &str,
     ) -> Result<Option<bcode_model::judgement::TurnJudgementObservation>, ClientError> {
         if turn_id.is_empty() || turn_id.len() > 128 {
-            return Err(ClientError::UnexpectedResponse);
+            return Err(ClientError::Protocol(
+                "turn ID must be 1 to 128 bytes".into(),
+            ));
         }
         match self
             .send_request(Request::TurnJudgementObservation {
@@ -6107,7 +6137,10 @@ impl BcodeClient {
                 request: request.clone(),
             })
             .await
-            .map_err(|_| ClientError::UnexpectedResponse)?;
+            .map_err(|error| ClientError::Server {
+                code: error.code,
+                message: error.message,
+            })?;
         categorization::validate_ranking(&ranking, request)
             .map_err(|_| ClientError::UnexpectedResponse)?;
         Ok(ranking)
@@ -6122,10 +6155,7 @@ impl BcodeClient {
         request: &bcode_model::judgement::OptionalRequest,
     ) -> Result<bcode_model::judgement::OptionalResponse, ClientError> {
         let request_json =
-            serde_json::to_string(request).map_err(|_| ClientError::UnexpectedResponse)?;
-        if request_json.len() > bcode_model::judgement::MAX_REQUEST_BYTES {
-            return Err(ClientError::UnexpectedResponse);
-        }
+            encode_bounded_argument(request, bcode_model::judgement::MAX_REQUEST_BYTES)?;
         match self
             .send_request(Request::OptionalJudge { request_json })
             .await?
@@ -6151,10 +6181,7 @@ impl BcodeClient {
         request: &bcode_session_models::ContextSelectionRequest,
     ) -> Result<bcode_session_models::ContextSelectionResponse, ClientError> {
         let request_json =
-            serde_json::to_string(request).map_err(|_| ClientError::UnexpectedResponse)?;
-        if request_json.len() > bcode_model::judgement::MAX_REQUEST_BYTES {
-            return Err(ClientError::UnexpectedResponse);
-        }
+            encode_bounded_argument(request, bcode_model::judgement::MAX_REQUEST_BYTES)?;
         match self
             .send_request(Request::SelectOptionalContext { request_json })
             .await?
@@ -6227,11 +6254,7 @@ impl BcodeClient {
         &self,
         selection: &bcode_model::judgement::SetupSelection,
     ) -> Result<bcode_model::judgement::VerificationResult, ClientError> {
-        let selection_json =
-            serde_json::to_string(selection).map_err(|_| ClientError::UnexpectedResponse)?;
-        if selection_json.len() > 1024 {
-            return Err(ClientError::UnexpectedResponse);
-        }
+        let selection_json = encode_bounded_argument(selection, 1024)?;
         match self
             .send_request(Request::JudgementVerify { selection_json })
             .await?
@@ -6268,11 +6291,7 @@ impl BcodeClient {
         &self,
         selection: &bcode_model::judgement::SetupSelection,
     ) -> Result<bool, ClientError> {
-        let selection_json =
-            serde_json::to_string(selection).map_err(|_| ClientError::UnexpectedResponse)?;
-        if selection_json.len() > 1024 {
-            return Err(ClientError::UnexpectedResponse);
-        }
+        let selection_json = encode_bounded_argument(selection, 1024)?;
         match self
             .send_request(Request::JudgementSetupValidate { selection_json })
             .await?
@@ -6297,12 +6316,9 @@ impl BcodeClient {
         request: bcode_model::judgement::Request,
     ) -> Result<bcode_model::judgement::Response, ClientError> {
         bcode_model::judgement::validate_request(&request)
-            .map_err(|_| ClientError::UnexpectedResponse)?;
+            .map_err(|error| ClientError::Protocol(format!("invalid judgement: {error}")))?;
         let request_json =
-            serde_json::to_string(&request).map_err(|_| ClientError::UnexpectedResponse)?;
-        if request_json.len() > bcode_model::judgement::MAX_REQUEST_BYTES {
-            return Err(ClientError::UnexpectedResponse);
-        }
+            encode_bounded_argument(&request, bcode_model::judgement::MAX_REQUEST_BYTES)?;
         match self
             .send_request(Request::Judge {
                 provider_plugin_id,
@@ -12527,6 +12543,35 @@ mod command_control {
         id: String,
     }
 
+    impl Controls {
+        /// Keep `sender` as the way to cancel invocation `id` until the registration drops.
+        fn register(
+            &self,
+            id: &str,
+            sender: mpsc::Sender<CancelReply>,
+        ) -> Result<Registration, ClientError> {
+            let mut entries = self.0.lock().map_err(|_| ClientError::UnexpectedResponse)?;
+            if entries.contains_key(id) {
+                return Err(ClientError::Protocol(
+                    "command invocation ID is already in use".into(),
+                ));
+            }
+            if entries.len() >= 4096
+                || entries.values().filter(|entry| entry.is_some()).count() >= 64
+            {
+                return Err(ClientError::Protocol(
+                    "too many command invocations are running".into(),
+                ));
+            }
+            entries.insert(id.to_owned(), Some(sender));
+            drop(entries);
+            Ok(Registration {
+                controls: self.clone(),
+                id: id.to_owned(),
+            })
+        }
+    }
+
     impl Drop for Registration {
         fn drop(&mut self) {
             if let Ok(mut entries) = self.controls.0.lock() {
@@ -12570,24 +12615,9 @@ mod command_control {
         request: bcode_command::application::CommandInvocationRequest,
     ) -> Result<bcode_command::application::CommandInvocationResult, ClientError> {
         let (sender, mut controls) = mpsc::channel(1);
-        {
-            let mut entries = client
-                .command_invocations
-                .0
-                .lock()
-                .map_err(|_| ClientError::UnexpectedResponse)?;
-            if entries.len() >= 4096
-                || entries.values().filter(|entry| entry.is_some()).count() >= 64
-                || entries.contains_key(&request.invocation_id)
-            {
-                return Err(ClientError::UnexpectedResponse);
-            }
-            entries.insert(request.invocation_id.clone(), Some(sender));
-        }
-        let registration = Registration {
-            controls: client.command_invocations.clone(),
-            id: request.invocation_id.clone(),
-        };
+        let registration = client
+            .command_invocations
+            .register(&request.invocation_id, sender)?;
         let timeout = Duration::from_millis(request.deadline_ms.min(900_000))
             .saturating_add(Duration::from_secs(2));
         let work = async {
