@@ -1,4 +1,5 @@
-//! `bcode github-agents`: the stages of a run, as the workflow calls them.
+//! `bcode github-agents`: getting a repository ready, and the stages of a run, as the workflow calls
+//! them.
 use crate::{
     agent::Agents,
     finish,
@@ -56,7 +57,8 @@ enum Operation {
         /// Runners to use at most.
         #[arg(long, default_value_t = 10)]
         runners: usize,
-        /// Packages for one runner. There are more when the runners do not suffice.
+        /// Packages for one runner on average. One may get more, as they are spread by size, and
+        /// all may when the runners do not suffice.
         #[arg(long, default_value_t = 8)]
         per_runner: usize,
     },

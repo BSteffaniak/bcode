@@ -73,8 +73,9 @@ pub struct Changes {
     pub sign_out: Vec<SignIn>,
 }
 
-/// Adds the workflows that the repository lacks and changes its sign-ins. What is right already
-/// stays as it is, so this can run again at any time.
+/// Adds the workflows that the repository lacks, changes its sign-ins and, if the user agrees, lets
+/// workflows open pull requests. What is right already stays as it is, so this can run again at any
+/// time.
 pub fn init(
     root: &Path,
     repository: Option<&str>,

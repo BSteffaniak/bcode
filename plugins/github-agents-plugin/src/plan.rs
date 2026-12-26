@@ -10,7 +10,7 @@ use std::{collections::BTreeSet, path::Path};
 pub const JOB: &str = "Agent-Job:";
 /// The commit whose content the agents of a run looked at.
 pub const BASE: &str = "Agent-Base:";
-/// A part that a run did not get to.
+/// A part that the next run has to take again: left, failed or not finished in time.
 pub const LEFT: &str = "Agent-Left:";
 
 /// Which parts to work on.
@@ -19,7 +19,8 @@ pub enum Selection {
     Named(Vec<String>),
     /// Every one.
     All,
-    /// Those that changed since the job's last commits, and those left then.
+    /// Those that changed since the job's last commits, and those not done then. All, if there are
+    /// no such commits. The repository as a whole never counts as changed.
     Changed,
 }
 

@@ -2,7 +2,7 @@ use super::*;
 use crate::finish;
 use std::{os::unix::fs::PermissionsExt as _, time::Duration};
 
-/// A repository with four packages, and an agent that does something else in each.
+/// A repository with five packages, and an agent that does something else in each.
 struct Fake {
     root: tempfile::TempDir,
     agents: Agents,

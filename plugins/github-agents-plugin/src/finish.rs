@@ -183,7 +183,8 @@ fn plain(note: &str) -> String {
     text.replace('@', "@\u{200b}").replace("<!--", "&lt;!--")
 }
 
-/// Pushes the commits to a new branch and opens the pull request. Returns where to find it.
+/// Pushes the commits to a new branch and opens the pull request. Returns where to find it, or,
+/// when it could not be opened, where to open it.
 pub fn publish(
     root: &Path,
     repository: &str,

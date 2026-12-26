@@ -45,7 +45,7 @@ pub enum State {
     Unchanged,
     /// The agent failed, or its changes are not acceptable.
     Failed,
-    /// Nobody looked at it.
+    /// It was not done: no agent could work any more, or its runner ended early.
     Left,
 }
 

@@ -3,9 +3,10 @@
 #![allow(clippy::multiple_crate_versions)]
 //! Agents in GitHub workflows: one for each part of a repository, many at once, one pull request.
 //!
-//! A run has three stages, each a job of the workflow. `plan` selects the parts and spreads them over
+//! A run has four stages, each a job of the workflow. `plan` selects the parts and spreads them over
 //! runners. `work` runs the agents, which hold no right to change anything on GitHub, and keeps their
-//! changes as patches. `finish` commits the patches and opens the pull request.
+//! changes as patches. `verify`, for a job that has such a check, checks the whole repository with
+//! those changes. `finish` commits the patches and opens the pull request.
 
 mod agent;
 mod cli;
