@@ -26,8 +26,8 @@ pub const LIBRARY_READ_CHUNK: u32 = 1024 * 1024;
 
 /// Reads the bytes of a session artifact reference, one bounded range at a time.
 pub trait LibraryReader: Send + Sync {
-    /// `length` bytes at `offset` of reference `reference_key` of artifact `artifact_id` in
-    /// `session`, and the reference's total length.
+    /// Up to `length` bytes at `offset` of reference `reference_key` of artifact `artifact_id`
+    /// in `session`, and the reference's total length.
     ///
     /// # Errors
     ///
@@ -273,7 +273,7 @@ impl PageLibraries {
         Ok(bytes)
     }
 
-    /// Make `libraries` the assets of the document loaded at `base`.
+    /// Make `libraries` the assets of the document loaded at `base`, which must end with `/`.
     pub fn register(&self, base: &str, libraries: &BTreeMap<String, LoadedLibrary>) {
         let mut registered = lock(&self.registered);
         if libraries.is_empty() {

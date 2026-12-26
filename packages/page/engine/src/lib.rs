@@ -252,7 +252,7 @@ impl PageLayoutWorker {
     }
 
     /// The session whose page store keeps persisted page storage and whose artifacts serve
-    /// page libraries.
+    /// page libraries. Documents already loaded keep the storage they were loaded with.
     pub fn set_session(&self, session: Option<bcode_session_models::SessionId>) {
         *self
             .inner

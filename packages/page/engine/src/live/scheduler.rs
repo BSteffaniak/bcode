@@ -142,7 +142,8 @@ impl<K: Clone + Ord + Send + 'static> LiveScheduler<K> {
     }
 
     /// Start a job for queued input, or else for due ticks of the visible pages, when none
-    /// runs. `lookup` says where each page shows now.
+    /// runs. `lookup` says where each page shows now. Without a `worker`, queued input is
+    /// dropped.
     pub fn start(
         &mut self,
         worker: Option<&PageLayoutWorker>,
