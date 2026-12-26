@@ -108,7 +108,7 @@ unsafe extern "C" {
 
     /// Sets the page segmentation mode.
     ///
-    /// Call it after initializing `handle`, which discards an earlier mode.
+    /// Call it after initializing `handle`, which can discard an earlier mode.
     ///
     /// # Safety
     ///
@@ -116,11 +116,11 @@ unsafe extern "C" {
     /// Tesseract page segmentation mode.
     pub fn TessBaseAPISetPageSegMode(handle: *mut c_void, mode: c_int);
 
-    /// Sets a Tesseract configuration variable. Returns 0 if it was not set, for
-    /// example because the name is unknown.
+    /// Sets a Tesseract configuration variable. Returns 0 if the name is unknown.
     ///
-    /// Call it after initializing `handle`, which can discard earlier values even
-    /// though this reported success.
+    /// Other results do not mean that the value took effect: variables that only
+    /// initialization can set are ignored, and malformed values are not reported.
+    /// Call it after initializing `handle`, which can discard earlier values.
     ///
     /// # Safety
     ///
@@ -181,7 +181,9 @@ unsafe extern "C" {
     /// Restricts recognition to a rectangle of the current image.
     ///
     /// Does nothing before an image is set, and setting another image removes
-    /// the restriction.
+    /// the restriction. With the LSTM engine, Tesseract 5.5.x returns garbage text
+    /// for the rectangle; pass only that part of the image buffer to
+    /// [`TessBaseAPISetImage`] instead.
     ///
     /// # Safety
     ///
