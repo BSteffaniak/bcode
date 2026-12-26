@@ -15,7 +15,7 @@
 //! change things are registered as confirmed by the application where the bridge knows that
 //! policy, so the application must ask the user about every one.
 //!
-//! Everything runs on Tokio (the multi-threaded runtime for the embedded Bcode).
+//! Everything runs on Tokio, with I/O and time enabled (the embedded Bcode starts its own runtime).
 //!
 //! [`Transcript`]: models::Transcript
 
