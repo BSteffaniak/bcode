@@ -76,6 +76,7 @@ rejected before network work rather than silently degrading it to Converse.
 - Bedrock Runtime (via AWS SDK): Appends `/model/{model-id}/converse-stream`
 - Unified gateway OpenAI adapter: Appends `/v1/responses`; the gateway forwards it to AWS
   `/openai/v1/responses`
+- OpenAI base URL that already ends in `/openai/v1`: Appends `/responses`
 - Unified gateway Anthropic adapter: Appends `/v1/messages`
 - Direct AWS Mantle OpenAI: Uses `/openai/v1/responses`
 - Direct AWS Mantle Anthropic: Uses `/anthropic/v1/messages`

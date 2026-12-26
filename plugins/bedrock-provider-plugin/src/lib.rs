@@ -1646,6 +1646,9 @@ fn mantle_openai_failed_error(event: &serde_json::Value) -> ProviderError {
     error
 }
 
+/// Path of the AWS-native Mantle `OpenAI` base URL.
+const MANTLE_OPENAI_BASE_PATH: &str = "/openai/v1";
+
 /// One Bedrock Mantle API flavor.
 ///
 /// Mantle exposes provider-native surfaces under distinct path prefixes on the same regional
@@ -1725,12 +1728,16 @@ fn mantle_endpoint(settings: &Settings, flavor: MantleFlavor) -> Result<String, 
     }
     // AWS-native bases already contain `/openai/v1` or `/anthropic`; unified custom gateways
     // expose the client-facing `/v1/*` adapter paths and translate them to the AWS upstream path.
-    let request_path = if settings.mantle_base_url.is_some() {
+    // A configured base may also be the AWS-native OpenAI one, which already names the version.
+    let base_path = url.path().trim_end_matches('/');
+    let native_openai_base =
+        flavor == MantleFlavor::OpenAi && base_path.ends_with(MANTLE_OPENAI_BASE_PATH);
+    let request_path = if settings.mantle_base_url.is_some() && !native_openai_base {
         flavor.gateway_request_path()
     } else {
         flavor.request_path()
     };
-    let path = format!("{}{request_path}", url.path().trim_end_matches('/'));
+    let path = format!("{base_path}{request_path}");
     url.set_path(&path);
     Ok(url.to_string())
 }
@@ -9149,6 +9156,36 @@ mod tests {
         .expect("the output limit must not fail the turn");
         assert_eq!(outcome, Some(StreamOutcome::MaxTokens));
         assert!(!has_finished_tool_call(&turn));
+    }
+
+    #[test]
+    fn mantle_openai_endpoint_accepts_the_native_base_url() {
+        for (base, expected) in [
+            (
+                "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+                "https://bedrock-mantle.us-east-1.api.aws/openai/v1/responses",
+            ),
+            (
+                "https://gateway.example.com/gw/openai/v1/",
+                "https://gateway.example.com/gw/openai/v1/responses",
+            ),
+            (
+                "https://gateway.example.com/gw",
+                "https://gateway.example.com/gw/v1/responses",
+            ),
+            // Only whole path segments name the native base.
+            (
+                "https://gateway.example.com/not-openai/v1",
+                "https://gateway.example.com/not-openai/v1/v1/responses",
+            ),
+        ] {
+            let mut settings = test_settings();
+            settings.mantle_base_url = Some(base.to_string());
+            assert_eq!(
+                mantle_endpoint(&settings, MantleFlavor::OpenAi).expect("endpoint"),
+                expected
+            );
+        }
     }
 
     #[test]
