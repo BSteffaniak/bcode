@@ -117,8 +117,9 @@ impl KeymapRegistry {
     }
 
     /// Replace configured scope/key-to-action overrides atomically. Empty action IDs unbind keys.
-    /// Overrides targeting an action replace all its defaults. Unregistered action IDs are retained
-    /// for later plugin registration, but never dispatched or advertised.
+    /// Overrides targeting an action replace all its defaults. A configured key also displaces any
+    /// default in its scope that equals, prefixes or extends it. Unregistered action IDs are
+    /// retained for later plugin registration, but never dispatched or advertised.
     ///
     /// # Errors
     /// Rejects empty scopes, empty or malformed bindings, repeated spellings of one sequence
@@ -206,7 +207,8 @@ impl KeymapRegistry {
         self.actions.values()
     }
 
-    /// Action IDs awaiting a contributor, useful for configuration diagnostics.
+    /// `(scope, action ID)` pairs awaiting a contributor, one per configured key, useful for
+    /// configuration diagnostics.
     #[must_use]
     pub fn unresolved_actions(&self) -> Vec<(&str, &str)> {
         self.overrides

@@ -12,6 +12,8 @@ pub enum SequenceStep {
     /// More strokes are required. Callers should present continuations and may time out.
     Pending,
     /// No binding matched this stroke. Callers may treat it as unbound input.
+    ///
+    /// An uppercase ASCII letter is returned as its lowercase form with Shift.
     Unmatched(KeyStroke),
 }
 
