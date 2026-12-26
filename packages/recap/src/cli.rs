@@ -21,7 +21,7 @@ use std::{io::Write, path::PathBuf, process::ExitCode};
     about = "Turn a video into a grounded, offline visual recap"
 )]
 #[command(
-    after_help = "Examples:\n  recap create --source lesson.mp4 --model-config provider.toml\n  recap create --source https://youtu.be/VIDEO_ID_11 --focus 'Explain the technique' --model-config provider.toml\n  recap refine my-recap --focus 'Expand the comparison' --model-config provider.toml\n  recap export my-recap --output recap.html\n  recap doctor\n\nNo conversation is needed. Create performs real visual model inference and exports one self-contained HTML file. Model configuration is explicit; no Bcode daemon or global state is changed. Headless creation defaults to Standard. Interactive Detailed mode analyzes source coverage, writes chapters, then audits and repairs omissions within explicit resource allowances. It is not merely a longer summary and never silently falls back to Standard; failure preserves existing revisions."
+    after_help = "Examples:\n  recap create --source lesson.mp4 --model-config provider.toml\n  recap create --source https://youtu.be/VIDEO_ID_11 --focus 'Explain the technique' --model-config provider.toml\n  recap refine my-recap --focus 'Expand the comparison' --model-config provider.toml\n  recap export my-recap --output recap.html\n  recap doctor\n\nNo conversation is needed. Create performs real visual model inference and exports one self-contained HTML file. Without --model-config, the existing Bcode model setup is used. No Bcode daemon is needed, and no global state is changed. Headless creation defaults to Standard. Interactive Detailed mode analyzes source coverage, writes chapters, then audits and repairs omissions within explicit resource allowances. It is not merely a longer summary and never silently falls back to Standard; failure preserves existing revisions."
 )]
 struct Cli {
     /// Private recap document/media directory (independent of Bcode state).
@@ -616,12 +616,19 @@ fn finish_generation(
 
 async fn doctor(options: &Doctor, cancel: &Cancellation) -> Result<(), CliError> {
     let mut failures = 0;
+    // Local videos need no downloader, unless the caller asks for a download or names one.
+    let downloader_required =
+        options.source.is_some() || options.tools.yt_dlp != std::path::Path::new("yt-dlp");
     for (program, name) in [
         (&options.tools.yt_dlp, "yt-dlp"),
         (&options.tools.ffmpeg, "ffmpeg"),
         (&options.tools.ffprobe, "ffprobe"),
     ] {
         if let Err(error) = check_tool(program, name, cancel).await {
+            if name == "yt-dlp" && !downloader_required && !cancel.is_cancelled() {
+                eprintln!("note: {error}; only YouTube sources need it");
+                continue;
+            }
             eprintln!("error: {error}");
             failures += 1;
         } else {
@@ -665,7 +672,7 @@ async fn doctor(options: &Doctor, cancel: &Cancellation) -> Result<(), CliError>
     }
     if failures == 0 {
         eprintln!(
-            "Tools available. Source availability/download was NOT checked by these version checks; use doctor --source URL. yt-dlp is needed only for YouTube; ffmpeg and ffprobe are required for visual extraction."
+            "Required tools available. Source availability/download was NOT checked by these version checks; use doctor --source URL. yt-dlp is needed only for YouTube; ffmpeg and ffprobe are required for visual extraction."
         );
         Ok(())
     } else {
@@ -687,7 +694,7 @@ fn progress(stage: Stage) {
         "{}",
         match stage {
             Stage::AnalysisProgress { .. } => return,
-            Stage::ModelReadiness => "Resolving explicit embedded model configuration (no daemon)…",
+            Stage::ModelReadiness => "Resolving model configuration (no daemon)…",
             Stage::Acquisition => "Acquiring source and available captions…",
             Stage::Media => "Probing source and extracting real visual evidence…",
             Stage::Composition => "Composing grounded visual recap with configured model…",
@@ -755,6 +762,44 @@ impl Refine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn doctor_requires_the_downloader_only_for_downloads() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let tool = directory.path().join("tool");
+        std::fs::write(&tool, "#!/bin/sh\necho 1.0\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let missing = directory.path().join("missing");
+        let check = |ffmpeg: PathBuf, downloader: Option<PathBuf>, source: Option<&str>| {
+            let mut arguments = vec![
+                "recap".into(),
+                "doctor".into(),
+                "--ffmpeg".into(),
+                ffmpeg.into_os_string(),
+                "--ffprobe".into(),
+                tool.clone().into_os_string(),
+            ];
+            if let Some(path) = downloader {
+                arguments.extend(["--yt-dlp".into(), path.into_os_string()]);
+            }
+            if let Some(source) = source {
+                arguments.extend(["--source".into(), source.into()]);
+            }
+            let Some(Command::Doctor(options)) = Cli::try_parse_from(arguments).unwrap().command
+            else {
+                panic!("expected doctor")
+            };
+            async move { doctor(&options, &Cancellation::default()).await.is_ok() }
+        };
+        // Passes whether or not this machine has yt-dlp.
+        assert!(check(tool.clone(), None, None).await);
+        assert!(!check(missing.clone(), None, None).await);
+        let url = Some("https://youtu.be/lXUZvyajciY");
+        assert!(check(tool.clone(), Some(tool.clone()), url).await);
+        assert!(!check(tool.clone(), Some(missing), url).await);
+    }
 
     #[cfg(feature = "tui")]
     #[test]
