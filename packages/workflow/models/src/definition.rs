@@ -123,7 +123,7 @@ pub struct WorkflowPolicy {
     /// Admission limits.
     #[serde(default, skip_serializing_if = "is_default_limits")]
     pub limits: AdmissionLimits,
-    /// The named concurrency pool.
+    /// The named concurrency pool. It is unlimited unless the engine sets its limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
     /// Scheduling priority; higher first.
@@ -252,7 +252,7 @@ pub struct Step {
     /// Skip the step unless this holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<Expr>,
-    /// The step's input; `null` when absent.
+    /// The step's input; `null` when absent. A `map` or `loop` body sees a set one as `input`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Expr>,
     /// Schema of the step's output.
@@ -396,6 +396,9 @@ impl StepKind {
 }
 
 /// How an agent step's session relates to its caller's context.
+///
+/// `fork` and `shared` fail in a run without a session, such as one that a `call` step or a
+/// trigger started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentContext {
@@ -443,6 +446,8 @@ pub struct ToolPolicy {
 }
 
 /// An agent step.
+///
+/// It fails in a run without a working directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStep {
     /// The prompt.

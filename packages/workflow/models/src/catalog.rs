@@ -145,10 +145,11 @@ pub struct PackageManifest {
     /// Export name to member file.
     #[serde(default)]
     pub exports: BTreeMap<String, String>,
-    /// Member files, relative to the package directory.
+    /// Member files: plain file names in the package directory.
     #[serde(default)]
     pub members: Vec<String>,
-    /// Expected member hashes. Discovery reports members whose content differs.
+    /// Expected member hashes. Discovery reports listed members whose content differs; members
+    /// the lock omits are not checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<PackageLock>,
 }

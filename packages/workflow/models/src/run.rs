@@ -135,7 +135,8 @@ pub struct AdmissionPolicy {
     /// Configurable limits.
     #[serde(default)]
     pub limits: AdmissionLimits,
-    /// The named pool whose concurrency the run's tasks count against.
+    /// The named pool whose concurrency the run's tasks count against. It is unlimited unless
+    /// the engine sets its limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
     /// Higher runs are scheduled first.
