@@ -172,7 +172,8 @@ impl Bridge {
     /// # Errors
     ///
     /// * [`AttachError::Unavailable`] when the selected Bcode does not exist
-    /// * [`AttachError::VersionMismatch`] when it shares no protocol version with this one
+    /// * [`AttachError::VersionMismatch`] when it shares no protocol version with this one, or
+    ///   is too old to have a session bridge
     /// * [`AttachError::Failed`] when the bridge cannot start or answer
     pub async fn attach(
         app: Application,
@@ -263,7 +264,8 @@ impl Bridge {
     }
 
     /// Create a conversation in `directory` (absolute) about `context`,
-    /// claimed for the application's tools.
+    /// claimed for the application's tools (which [`Self::register`] must have
+    /// registered first).
     ///
     /// # Errors
     ///
@@ -291,15 +293,16 @@ impl Bridge {
     ///
     /// # Errors
     ///
-    /// * [`AssistantError::Bcode`] when the session or the bridge is gone
+    /// * [`AssistantError::Bcode`] when Bcode refuses (the tools are not registered), or the
+    ///   session or the bridge is gone
     pub async fn claim(&self, session_id: &str) -> Result<(), AssistantError> {
         self.client.claim_session(session_id).await?;
         lock(&self.claimed).insert(session_id.to_owned());
         Ok(())
     }
 
-    /// The application's conversations, newest activity first; only those about `context` when
-    /// it is given.
+    /// The application's conversations, newest activity first and at most 100; only those
+    /// about `context` when it is given.
     ///
     /// # Errors
     ///
@@ -324,7 +327,7 @@ impl Bridge {
     ///
     /// # Errors
     ///
-    /// * [`AssistantError::Bcode`] when the session or the bridge is gone
+    /// * [`AssistantError::Bcode`] when Bcode rejects the session id or the bridge is gone
     pub async fn observe(&self, session_id: &str) -> Result<String, AssistantError> {
         Ok(self.client.observe(session_id, OBSERVED_ITEMS).await?)
     }
@@ -409,7 +412,7 @@ impl Bridge {
     ///
     /// # Errors
     ///
-    /// * [`AssistantError::Bcode`] when the bridge is gone
+    /// * [`AssistantError::Bcode`] when Bcode cannot list them or the bridge is gone
     pub async fn models(&self) -> Result<Vec<ModelChoice>, AssistantError> {
         Ok(self
             .client
@@ -442,7 +445,7 @@ impl Bridge {
     ///
     /// # Errors
     ///
-    /// * [`AssistantError::Bcode`] when the bridge is gone
+    /// * [`AssistantError::Bcode`] when Bcode rejects the session id or the bridge is gone
     pub async fn open_command(&self, session_id: &str) -> Result<Vec<String>, AssistantError> {
         Ok(self.client.open_command(session_id).await?)
     }
@@ -456,7 +459,8 @@ impl Bridge {
     /// Handle the bridge's events until it closes: snapshots go to `sink`,
     /// tool calls run concurrently against `tools` (each until it answers,
     /// its deadline passes, or Bcode cancels it), and after `tools_lost` the
-    /// tools are registered again and the conversations claimed again.
+    /// tools are registered again and the conversations claimed again. It also
+    /// stops when it finds `sink` closed; calls still running then are aborted.
     pub async fn serve<T: Tools>(
         &self,
         mut events: BridgeEvents,

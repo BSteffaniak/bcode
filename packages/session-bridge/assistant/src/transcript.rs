@@ -190,8 +190,8 @@ fn call_summary(name: &str, arguments: &Value, summarize: Summarize<'_>) -> Stri
     first_line(&text, SUMMARY_CHARS)
 }
 
-/// A one-line description of a tool's output: a count for JSON lists (or objects holding
-/// one), the first line of anything else.
+/// A one-line description of a tool's output: the exit code of an object with `exit_code`, a
+/// count for JSON lists (or objects holding one), else a telling field or the first line.
 fn result_summary(output: &str) -> String {
     let Ok(value) = serde_json::from_str::<Value>(output) else {
         return first_line(output, SUMMARY_CHARS);

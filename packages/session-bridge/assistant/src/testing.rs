@@ -38,7 +38,7 @@ pub fn tool_call(id: &str, tool: &str, arguments: &serde_json::Value) -> serde_j
 ///
 /// # Panics
 ///
-/// * When the application sends something that is not a request
+/// * In the script's task, not the caller's, when a line it receives is not JSON
 pub async fn scripted(
     app: Application,
     before: impl Fn(&str, usize) -> Vec<serde_json::Value> + Send + 'static,

@@ -12,8 +12,8 @@
 //! confirms a write.
 //!
 //! Bcode's permission policy decides each call before the application sees it. Tools that
-//! change things are registered as confirmed by the application, so the application must ask
-//! the user about every one.
+//! change things are registered as confirmed by the application where the bridge knows that
+//! policy, so the application must ask the user about every one.
 //!
 //! Everything runs on Tokio (the multi-threaded runtime for the embedded Bcode).
 //!
@@ -65,7 +65,9 @@ pub enum AssistantError {
     /// Bcode refused or the bridge is gone.
     #[error("{message}")]
     Bcode {
-        /// Bcode's stable code, or `bridge` for transport failures.
+        /// Bcode's stable code; `bridge` when the bridge client failed without one (such as a
+        /// transport failure), or `unexpected_response` when [`Bridge::submit`] got another
+        /// kind of answer.
         code: String,
         /// What went wrong.
         message: String,
@@ -147,7 +149,7 @@ impl Application {
     }
 }
 
-/// The variables among the process's whose names mark them as credentials (`*_TOKEN`,
+/// The variables among the process's whose names mark them as credentials (`*TOKEN*`,
 /// `*SECRET*`, `*PASSWORD*`, cloud keys), to withhold from Bcode and what it runs with
 /// [`AttachOptions::remove_env`].
 #[must_use]
@@ -239,7 +241,8 @@ impl<T: Tools> Assistant<T> {
     ///
     /// # Errors
     ///
-    /// * Why Bcode refused the tools
+    /// * Why the tools could not be registered (Bcode refused them or the bridge is gone), as
+    ///   a message for the user
     pub async fn start(
         bridge: Bridge,
         bridge_events: BridgeEvents,
@@ -278,7 +281,7 @@ impl<T: Tools> Assistant<T> {
         &self.inner.tools
     }
 
-    /// Which Bcode serves (`embedded · bcode 1.2.3`).
+    /// Which Bcode serves (`installed (/usr/bin/bcode) · bcode 1.2.3`).
     #[must_use]
     pub fn runtime(&self) -> &str {
         &self.inner.runtime
@@ -318,7 +321,7 @@ impl<T: Tools> Assistant<T> {
     ///
     /// # Errors
     ///
-    /// * Bcode's message when the session or the bridge is gone
+    /// * Bcode's message when it refuses, or the session or the bridge is gone
     pub async fn open_conversation(&self, session_id: &str) -> Result<(), String> {
         self.inner
             .bridge
@@ -352,7 +355,7 @@ impl<T: Tools> Assistant<T> {
         Ok(())
     }
 
-    /// The application's saved conversations, newest first; also sent as
+    /// The application's saved conversations, newest first and at most 100; also sent as
     /// [`AssistantEvent::Conversations`].
     ///
     /// # Errors
@@ -383,7 +386,8 @@ impl<T: Tools> Assistant<T> {
     ///
     /// # Errors
     ///
-    /// * Bcode's message when it refuses the turn or the bridge is gone
+    /// * Bcode's message when it refuses the turn (or the conversation that has to be started
+    ///   or claimed for it) or the bridge is gone
     pub async fn submit(
         &self,
         text: &str,
@@ -407,7 +411,9 @@ impl<T: Tools> Assistant<T> {
     ///
     /// # Errors
     ///
-    /// * Bcode's message when it refuses or the bridge is gone
+    /// * Bcode's message when it refuses or the bridge is gone; an open conversation is closed
+    ///   even then
+    /// * Bcode's message when listing the remaining ones fails, after the deletion
     pub async fn delete_conversation(&self, session_id: &str) -> Result<(), String> {
         let observation = {
             let mut state = lock(&self.inner.state);
@@ -480,7 +486,7 @@ impl<T: Tools> Assistant<T> {
     ///
     /// # Errors
     ///
-    /// * When the bridge is gone
+    /// * When Bcode cannot list them or the bridge is gone
     pub async fn models(&self) -> Result<Vec<ModelChoice>, String> {
         self.inner.bridge.models().await.map_err(|e| e.to_string())
     }

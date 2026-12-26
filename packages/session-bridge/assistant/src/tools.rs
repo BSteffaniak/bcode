@@ -52,7 +52,8 @@ pub struct ToolSpec {
     /// What it does, for the model.
     pub description: &'static str,
     /// Whether it only reads. The application must confirm every call of any other tool with
-    /// the user itself, because Bcode then does not ask.
+    /// the user itself, because Bcode does not ask where the bridge knows host-confirmed tools
+    /// (see [`descriptors`]).
     pub read_only: bool,
     /// Its input schema (see [`schema`]).
     pub schema: fn() -> Value,
