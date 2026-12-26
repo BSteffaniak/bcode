@@ -1,4 +1,4 @@
-//! Permission and interactive-tool presentation.
+//! Interactive-tool presentation.
 
 use super::theme::{accent, color, radius, space, surface, typeface};
 use crate::context::{PresentationAction, PresentationContext};
