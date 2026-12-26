@@ -627,14 +627,11 @@ fn print_candidate_summary(payload: &serde_json::Value, selected: &str) {
         let reasons = candidate
             .get("reasons")
             .and_then(serde_json::Value::as_array)
-            .map(|reasons| {
-                reasons
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            })
-            .unwrap_or_default();
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
         println!(
             "          {marker} {model}: score={score:.2} Δ={delta:.2} cost=${cost:.6} {reasons}"
         );
