@@ -255,7 +255,7 @@ impl Op {
             Self::CreateBranch { name, .. } => format!("Created {name}"),
             Self::RenameBranch { new, .. } => format!("Renamed to {new}"),
             Self::DeleteBranch { name, .. } => format!("Deleted {name}"),
-            Self::DeleteRemoteBranch { remote, name } => format!("Deleted {remote}/{name}"),
+            Self::DeleteRemoteBranch { remote, name } => format!("Deleted {name} on {remote}"),
             Self::Merge { target, .. } => format!("Merged {target}"),
             Self::Rebase { target, .. } => format!("Rebased onto {target}"),
             Self::SetUpstream {

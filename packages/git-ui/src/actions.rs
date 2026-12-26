@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use bcode_git::models::{
     Commit, CommitMessageSource, DiffLineKind, HeadState, RebaseAction, RebaseTodoItem,
-    RepoOperation, ResetMode,
+    RepoOperation, ResetMode, UpstreamBranch,
 };
 use bcode_git::{ApplyTarget, CommitOptions, ConflictSide, DiffTarget, PushOptions, StashOptions};
 use bmux_keyboard::KeyStroke;
@@ -682,10 +682,23 @@ impl App {
             Action::RemoteBranchDelete => match self.selected(View::RemoteBranches) {
                 Some(Row::RemoteBranch(index)) => {
                     let branch = self.snapshot.remote_branches[index].clone();
+                    let reference = branch.full_name();
+                    let remotes = self.snapshot.remotes.iter();
+                    let readings = bcode_git::parse::remote_branch_readings(
+                        &reference,
+                        remotes.map(|remote| remote.name.as_str()),
+                    );
+                    if readings.count() > 1 {
+                        self.toast(
+                            format!("Not deleted: {reference} fits the names of several remotes"),
+                            true,
+                        );
+                        return Update::redraw();
+                    }
                     self.confirm_if(
                         true,
                         "Delete remote branch",
-                        format!("Delete {} on the remote?", branch.full_name()),
+                        format!("Delete branch {} on remote {}?", branch.name, branch.remote),
                         Then::op(Op::DeleteRemoteBranch {
                             remote: branch.remote,
                             name: branch.name,
@@ -1802,21 +1815,14 @@ impl App {
                 },
             ),
         ];
-        if let Some((remote, name)) = branch
-            .upstream
-            .as_deref()
-            .and_then(|upstream| upstream.split_once('/'))
-        {
+        if let Some(UpstreamBranch { remote, name }) = branch.upstream_branch {
             items.push(MenuItem::new(
                 'r',
-                format!("Delete remote branch {remote}/{name}"),
+                format!("Delete branch {name} on remote {remote}"),
                 Then::Confirm {
                     title: "Delete remote branch".into(),
-                    message: format!("Delete {remote}/{name} on the remote?"),
-                    then: Box::new(Then::op(Op::DeleteRemoteBranch {
-                        remote: remote.to_owned(),
-                        name: name.to_owned(),
-                    })),
+                    message: format!("Delete branch {name} on remote {remote}?"),
+                    then: Box::new(Then::op(Op::DeleteRemoteBranch { remote, name })),
                 },
             ));
         }

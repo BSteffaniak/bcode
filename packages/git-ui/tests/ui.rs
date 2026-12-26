@@ -3953,3 +3953,65 @@ fn hunks_are_staged_without_context() {
     let index = git(harness.path(), &["show", ":a"]);
     assert_eq!(index, "x\ny\nx\nnew\ny\nx\ny\n", "{screen}");
 }
+
+#[test]
+fn a_remote_with_a_slash_in_its_name_lists_its_branches() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "a", "a", "init");
+        let remote = path.join(".git").join("my remote.git");
+        let remote = remote.to_str().unwrap();
+        git(path, &["init", "--quiet", "--bare", remote]);
+        git(path, &["remote", "add", "team/fork", remote]);
+        git(path, &["push", "--quiet", "-u", "team/fork", "main:topic"]);
+        git(path, &["checkout", "--quiet", "-b", "current"]);
+    });
+    harness.keys(&["3", "]"]);
+    let screen = harness.screen(160, 40);
+    let row = line_with(&screen, "☁ team/fork");
+    assert!(row.contains("1 branches"), "{screen}");
+    // The remote branch to delete is named by its remote and its name there.
+    harness.keys(&["["]);
+    if !harness.screen(160, 40).contains("Log · main") {
+        harness.keys(&["j"]);
+    }
+    harness.keys(&["d", "r"]);
+    let screen = harness.screen(160, 40);
+    assert!(
+        screen.contains("Delete branch topic on remote team/fork?"),
+        "{screen}"
+    );
+    harness.keys(&["enter"]);
+    let screen = harness.screen(160, 40);
+    let left = git(harness.path(), &["ls-remote", "--heads", "team/fork"]);
+    assert_eq!(left, "", "{screen}");
+}
+
+#[test]
+fn a_remote_branch_that_fits_two_remotes_is_not_deleted_from_the_list() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "a", "a", "init");
+        for name in ["team", "team/fork"] {
+            let url = path.join(".git").join(name.replace('/', "-"));
+            let url = url.to_str().unwrap();
+            git(path, &["init", "--quiet", "--bare", url]);
+            // Newer versions of git refuse to add a remote with such a name.
+            let fetch = format!("+refs/heads/*:refs/remotes/{name}/*");
+            git(path, &["config", &format!("remote.{name}.url"), url]);
+            git(path, &["config", &format!("remote.{name}.fetch"), &fetch]);
+        }
+        git(path, &["push", "--quiet", "team/fork", "main:x"]);
+        git(path, &["push", "--quiet", "team", "main:fork/x"]);
+    });
+    harness.keys(&["3", "]"]);
+    let screen = harness.screen(160, 40);
+    if !line_with(&screen, "☁ team/fork").contains('▌') {
+        harness.keys(&["j"]);
+    }
+    harness.keys(&["enter", "d", "enter"]);
+    let screen = harness.screen(160, 40);
+    assert!(screen.contains("fits the names of several"), "{screen}");
+    for remote in ["team", "team/fork"] {
+        let left = git(harness.path(), &["ls-remote", "--heads", remote]);
+        assert_ne!(left, "", "{remote}: {screen}");
+    }
+}

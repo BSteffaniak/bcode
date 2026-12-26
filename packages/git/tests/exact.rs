@@ -10,7 +10,9 @@ use bcode_git::models::{
     DiffFile, DiffLineId, DiffLineKind, HeadState, RebaseAction, RebaseTodoItem, RepoOperation,
 };
 use bcode_git::patch::hunk_selection;
-use bcode_git::{CommandLog, CommitOptions, DiffTarget, GitError, LogQuery, Repository};
+use bcode_git::{
+    CommandLog, CommitOptions, DiffTarget, GitError, LogQuery, PushOptions, Repository,
+};
 use tempfile::TempDir;
 
 struct TempRepo {
@@ -476,4 +478,120 @@ fn a_hunk_without_context_is_refused_once_the_file_changed() {
     }
     assert_eq!(repo.read("f"), moved);
     assert_eq!(repo.git(&["show", ":f"]), "a\nb\na\nb\n");
+}
+
+/// Add a remote whose name starts with that of another. Newer versions of git refuse to, but
+/// older ones and edited configurations have them.
+fn nested_remote(repo: &TempRepo, name: &str, url: &str) {
+    let fetch = format!("+refs/heads/*:refs/remotes/{name}/*");
+    repo.git(&["config", &format!("remote.{name}.url"), url]);
+    repo.git(&["config", &format!("remote.{name}.fetch"), &fetch]);
+}
+
+#[test]
+fn an_upstream_is_read_from_the_configuration_when_two_remotes_fit() {
+    let parent = tempfile::tempdir().unwrap();
+    let repo = TempRepo::init();
+    repo.commit("f", "1\n", "one");
+    for name in ["team", "team/fork"] {
+        let url = parent
+            .path()
+            .join(format!("{}.git", name.replace('/', "-")));
+        let url = url.to_str().unwrap();
+        git(parent.path(), &["init", "--quiet", "--bare", url]);
+        nested_remote(&repo, name, url);
+    }
+    // `team/fork/x` can be `fork/x` of `team` or `x` of `team/fork`.
+    repo.git(&["push", "--quiet", "team/fork", "main:x"]);
+    repo.git(&["update-ref", "-d", "refs/remotes/team/fork/x"]);
+    repo.git(&["push", "--quiet", "team", "main:fork/x"]);
+    repo.git(&["config", "branch.main.remote", "team"]);
+    repo.git(&["config", "branch.main.merge", "refs/heads/fork/x"]);
+    // A tag of the same name is neither fetched nor deleted instead.
+    repo.git(&["push", "--quiet", "team", "HEAD:refs/tags/fork/x"]);
+    let old = repo.repo.rev_parse("HEAD").unwrap();
+    let tip = repo.commit("f", "2\n", "two");
+    repo.git(&["push", "--quiet", "team", "main:refs/heads/fork/x"]);
+    repo.git(&["reset", "--quiet", "--hard", &old]);
+
+    let branch = repo.repo.branches().unwrap().remove(0);
+    let Some(upstream) = &branch.upstream_branch else {
+        panic!("no upstream: {branch:?}");
+    };
+    assert_eq!(
+        (upstream.remote.as_str(), upstream.name.as_str()),
+        ("team", "fork/x")
+    );
+    repo.repo.fast_forward(&branch).unwrap();
+    assert_eq!(repo.repo.rev_parse("HEAD").unwrap(), tip);
+    repo.repo
+        .delete_remote_branch(&upstream.remote, &upstream.name)
+        .unwrap();
+    let left = |remote: &str| repo.git(&["ls-remote", remote]);
+    assert_eq!(left("team"), format!("{old}\trefs/tags/fork/x\n"));
+    assert!(left("team/fork").contains("refs/heads/x"));
+
+    // Only a branch of a remote can be deleted there.
+    repo.git(&["branch", "base"]);
+    repo.git(&["branch", "--quiet", "--set-upstream-to=base", "main"]);
+    let branches = repo.repo.branches().unwrap();
+    let main = branches.iter().find(|branch| branch.is_head).unwrap();
+    assert_eq!(main.upstream.as_deref(), Some("base"));
+    assert_eq!(main.upstream_branch, None);
+}
+
+#[test]
+fn remotes_may_have_spaces_in_addresses_and_slashes_in_names() {
+    let parent = tempfile::tempdir().unwrap();
+    let repo = TempRepo::init();
+    repo.commit("f", "1\n", "one");
+    // One name starts with the other.
+    for name in ["team", "team/fork"] {
+        let url = parent.path().join(format!("my {name}  (copy).git"));
+        let url = url.to_str().unwrap();
+        git(parent.path(), &["init", "--quiet", "--bare", url]);
+        if name == "team" {
+            repo.repo.add_remote(name, url).unwrap();
+        } else {
+            nested_remote(&repo, name, url);
+        }
+        repo.repo
+            .push(&PushOptions {
+                remote: Some(name.into()),
+                refspec: Some("main:feature/x".into()),
+                ..PushOptions::default()
+            })
+            .unwrap();
+        let remotes = repo.repo.remotes().unwrap();
+        let remote = remotes.iter().find(|remote| remote.name == name).unwrap();
+        assert_eq!(remote.fetch_url.as_deref(), Some(url));
+        assert_eq!(remote.push_url.as_deref(), Some(url));
+        repo.git(&["remote", "set-head", name, "feature/x"]);
+    }
+    assert_eq!(repo.repo.remotes().unwrap().len(), 2);
+    let branches = repo.repo.remote_branches().unwrap();
+    let names: Vec<_> = branches
+        .iter()
+        .map(|branch| (branch.remote.as_str(), branch.name.as_str()))
+        .collect();
+    assert_eq!(names, [("team", "feature/x"), ("team/fork", "feature/x")]);
+
+    // Check out, fast-forward and delete a branch of the remote with a slash. Git itself refuses
+    // to track one while another remote's branches could have the same name.
+    repo.repo.remove_remote("team").unwrap();
+    repo.repo.fetch(Some("team/fork")).unwrap();
+    repo.repo.checkout_remote_branch(&branches[1]).unwrap();
+    repo.commit("f", "2\n", "two");
+    repo.git(&["push", "--quiet", "team/fork", "HEAD:feature/x"]);
+    let tip = repo.repo.rev_parse("HEAD").unwrap();
+    repo.git(&["reset", "--quiet", "--hard", "HEAD~1"]);
+    let branch = repo.repo.branches().unwrap();
+    let branch = branch.iter().find(|branch| branch.is_head).unwrap();
+    assert_eq!(branch.upstream.as_deref(), Some("team/fork/feature/x"));
+    repo.repo.fast_forward(branch).unwrap();
+    assert_eq!(repo.repo.rev_parse("HEAD").unwrap(), tip);
+    repo.repo
+        .delete_remote_branch(&branches[1].remote, &branches[1].name)
+        .unwrap();
+    assert!(repo.repo.remote_branches().unwrap().is_empty());
 }

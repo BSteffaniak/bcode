@@ -324,6 +324,7 @@ impl crate::app::App {
     pub(crate) fn refresh_branch_colors(&mut self) {
         self.cx.branches = self.cx.branches.with_branches(
             &self.snapshot.branches,
+            &self.snapshot.remotes,
             &self.snapshot.merged,
             &self.pulls.matched,
         );
@@ -493,15 +494,12 @@ fn write_cache(file: &Path, pull_requests: &[PullRequest]) {
     }
 }
 
-/// The head branch name a local branch's pull request would have: its upstream branch, else
-/// its own name.
+/// The head branch name a local branch's pull request would have: its upstream branch on a
+/// remote, else its own name.
 #[must_use]
 pub fn head_name(branch: &Branch) -> &str {
-    branch
-        .upstream
-        .as_deref()
-        .and_then(|upstream| upstream.split_once('/').map(|(_, name)| name))
-        .unwrap_or(&branch.name)
+    let upstream = branch.upstream_branch.as_ref();
+    upstream.map_or(&branch.name, |upstream| &upstream.name)
 }
 
 /// The pull request for head branch `head` in `repository`: an open one, else the most
@@ -557,6 +555,7 @@ pub fn match_branches(
 #[cfg(test)]
 mod tests {
     use bcode_forge_models::PullRequestState;
+    use bcode_git::models::UpstreamBranch;
 
     use super::*;
 
@@ -622,6 +621,10 @@ mod tests {
             oid: String::new(),
             is_head: false,
             upstream: Some("origin/feature/x".into()),
+            upstream_branch: Some(UpstreamBranch {
+                remote: "origin".into(),
+                name: "feature/x".into(),
+            }),
             ahead: 0,
             behind: 0,
             upstream_gone: false,
@@ -630,7 +633,7 @@ mod tests {
             worktree: None,
         };
         assert_eq!(head_name(&branch), "feature/x");
-        branch.upstream = None;
+        branch.upstream_branch = None;
         assert_eq!(head_name(&branch), "local-name");
     }
 

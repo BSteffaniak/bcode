@@ -1024,7 +1024,12 @@ impl Repository {
             parse::REMOTE_BRANCH_FORMAT,
             "refs/remotes",
         ])?;
-        parse::parse_remote_branches(&output)
+        parse::parse_remote_branches(&output, &self.remote_names()?)
+    }
+
+    fn remote_names(&self) -> Result<Vec<String>, GitError> {
+        let output = self.runner.read(["remote"])?;
+        Ok(output.lines().map(str::to_owned).collect())
     }
 
     /// Configured remotes.
@@ -1942,13 +1947,14 @@ impl Repository {
         self.runner.write(["branch", flag, name]).map(drop)
     }
 
-    /// Delete a branch on a remote.
+    /// Delete a branch on a remote. A tag of the same name there stays.
     ///
     /// # Errors
     /// * [`GitError`] when the push fails.
     pub fn delete_remote_branch(&self, remote: &str, name: &str) -> Result<(), GitError> {
+        let reference = format!("refs/heads/{}", not_option(name)?);
         self.runner
-            .write(["push", remote, "--delete", not_option(name)?])
+            .write(["push", remote, "--delete", &reference])
             .map(drop)
     }
 
@@ -1993,18 +1999,19 @@ impl Repository {
     /// # Errors
     /// * [`GitError`] when the fetch fails, the branch has diverged from its upstream or its
     ///   worktree's changes are in the way.
-    /// * [`GitError::Unsupported`] when the branch has no upstream or the upstream name has no
-    ///   `/` separating a remote.
+    /// * [`GitError::Unsupported`] when the branch has no upstream or it is no branch of a remote.
     pub fn fast_forward(&self, branch: &Branch) -> Result<(), GitError> {
         let upstream = branch
             .upstream
             .as_deref()
             .ok_or_else(|| GitError::Unsupported(format!("{} has no upstream", branch.name)))?;
-        let (remote, remote_branch) = upstream
-            .split_once('/')
-            .ok_or_else(|| GitError::Unsupported(format!("unexpected upstream {upstream}")))?;
+        let followed = branch.upstream_branch.as_ref().ok_or_else(|| {
+            GitError::Unsupported(format!("the upstream {upstream} is no branch of a remote"))
+        })?;
+        // The full name, as the remote may have a tag of the same name.
+        let remote_ref = format!("refs/heads/{}", not_option(&followed.name)?);
         self.runner
-            .write(["fetch", remote, not_option(remote_branch)?])?;
+            .write(["fetch", not_option(&followed.remote)?, &remote_ref])?;
         if branch.is_head {
             return self
                 .runner

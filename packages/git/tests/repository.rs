@@ -505,6 +505,10 @@ fn ref_names_are_never_read_as_options() {
     };
     let mut branch = repo.repo.branches().unwrap().remove(0);
     branch.upstream = Some(format!("origin/{name}"));
+    branch.upstream_branch = Some(bcode_git::models::UpstreamBranch {
+        remote: "origin".into(),
+        name: name.clone(),
+    });
     let results = [
         log.map(drop),
         repo.repo.diff(&range, &[], 3).map(drop),

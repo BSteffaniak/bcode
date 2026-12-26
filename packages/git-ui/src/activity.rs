@@ -481,21 +481,11 @@ fn pushed_branch(refspec: &str) -> &str {
 }
 
 fn upstream_remote<'a>(snapshot: &'a Snapshot, branch: &str) -> Option<&'a str> {
-    let upstream = snapshot
+    let branch = snapshot
         .branches
         .iter()
-        .find(|candidate| candidate.name == branch)?
-        .upstream
-        .as_deref()?;
-    snapshot
-        .remotes
-        .iter()
-        .map(|remote| remote.name.as_str())
-        .find(|remote| {
-            upstream
-                .strip_prefix(remote)
-                .is_some_and(|rest| rest.starts_with('/'))
-        })
+        .find(|candidate| candidate.name == branch)?;
+    Some(&branch.upstream_branch.as_ref()?.remote)
 }
 
 /// Branches tracking a branch of `remote` (any remote when `None`).
@@ -591,7 +581,7 @@ pub fn describe(op: &Op, snapshot: &Snapshot) -> Description {
         }
         Op::DeleteRemoteBranch { remote, name } => (
             "deleting",
-            format!("Deleting {remote}/{name}"),
+            format!("Deleting {name} on {remote}"),
             vec![Subject::RemoteBranch {
                 remote: remote.clone(),
                 name: name.clone(),
@@ -658,14 +648,18 @@ pub fn describe(op: &Op, snapshot: &Snapshot) -> Description {
 mod tests {
     use super::*;
     use bcode_git::PushOptions;
-    use bcode_git::models::{Branch, Remote};
+    use bcode_git::models::{Branch, Remote, UpstreamBranch};
 
     fn snapshot() -> Snapshot {
-        let branch = |name: &str, upstream: Option<&str>| Branch {
+        let branch = |name: &str, upstream: Option<(&str, &str)>| Branch {
             name: name.into(),
             oid: String::new(),
             is_head: name == "main",
-            upstream: upstream.map(str::to_owned),
+            upstream: upstream.map(|(remote, name)| format!("{remote}/{name}")),
+            upstream_branch: upstream.map(|(remote, name)| UpstreamBranch {
+                remote: remote.into(),
+                name: name.into(),
+            }),
             ahead: 0,
             behind: 0,
             upstream_gone: false,
@@ -683,8 +677,8 @@ mod tests {
                 name: "main".into(),
             }),
             branches: vec![
-                branch("main", Some("origin/main")),
-                branch("fork-work", Some("fork/work")),
+                branch("main", Some(("origin", "main"))),
+                branch("fork-work", Some(("fork", "work"))),
                 branch("local", None),
             ],
             remotes: vec![remote("origin"), remote("fork")],

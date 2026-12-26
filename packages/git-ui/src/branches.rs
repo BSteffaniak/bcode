@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bcode_forge_models::{ChecksState, PullRequest, PullRequestState, ReviewDecision};
-use bcode_git::models::Branch;
+use bcode_git::models::{Branch, Remote};
+use bcode_git::parse::split_remote_branch;
 use bmux_tui::style::{Color, Modifier, Style};
 use bmux_tui::text::{Line, Span};
 use regex::Regex;
@@ -277,6 +278,8 @@ pub struct BranchColors {
     remote: Style,
     dim_merged: bool,
     known: Arc<BTreeMap<String, Facts>>,
+    /// Names of the configured remotes, to tell a remote from the branch after it.
+    remotes: Arc<[String]>,
 }
 
 impl BranchColors {
@@ -352,17 +355,20 @@ impl BranchColors {
                 remote: theme.branch_remote,
                 dim_merged: config.dim_merged,
                 known: Arc::default(),
+                remotes: Arc::default(),
             },
             diagnostics,
         )
     }
 
-    /// The same rules with the current local branches: which are merged into the base
-    /// branch, and their pull requests (a merged pull request also counts as merged).
+    /// The same rules with the current local branches and remotes: which branches are merged
+    /// into the base branch, and their pull requests (a merged pull request also counts as
+    /// merged).
     #[must_use]
     pub fn with_branches(
         &self,
         branches: &[Branch],
+        remotes: &[Remote],
         merged: &BTreeSet<String>,
         pulls: &BTreeMap<String, Matched>,
     ) -> Self {
@@ -384,6 +390,7 @@ impl BranchColors {
                     })
                     .collect(),
             ),
+            remotes: remotes.iter().map(|remote| remote.name.clone()).collect(),
             ..self.clone()
         }
     }
@@ -442,7 +449,7 @@ impl BranchColors {
         if self.known.contains_key(reference) {
             return vec![(reference.to_owned(), self.local(reference))];
         }
-        match reference.split_once('/') {
+        match split_remote_branch(reference, self.remotes.iter().map(String::as_str)) {
             Some((remote, name)) => {
                 let (prefix, branch) = self.remote(name);
                 vec![(format!("{remote}/"), prefix), (name.to_owned(), branch)]
@@ -537,6 +544,7 @@ mod tests {
             oid: String::new(),
             is_head: head,
             upstream: upstream.then(|| format!("origin/{name}")),
+            upstream_branch: None,
             ahead,
             behind,
             upstream_gone: gone,
@@ -634,6 +642,11 @@ mod tests {
                 branch("feature/x", false, true, 0, 0, false),
                 branch("old", false, true, 0, 0, false),
             ],
+            &[Remote {
+                name: "team/fork".into(),
+                fetch_url: None,
+                push_url: None,
+            }],
             &BTreeSet::from(["old".to_owned()]),
             &BTreeMap::new(),
         );
@@ -652,6 +665,9 @@ mod tests {
         );
         let remote = colors.reference("origin/feature/x");
         assert_eq!(remote[0], ("origin/".to_owned(), theme.branch_remote));
+        assert_eq!(remote[1].1.fg, Some(Color::Magenta));
+        let remote = colors.reference("team/fork/feature/x");
+        assert_eq!(remote[0], ("team/fork/".to_owned(), theme.branch_remote));
         assert_eq!(remote[1].1.fg, Some(Color::Magenta));
     }
 

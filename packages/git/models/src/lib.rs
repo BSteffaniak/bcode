@@ -543,8 +543,11 @@ pub struct Branch {
     pub oid: String,
     /// Whether this branch is checked out in the current worktree.
     pub is_head: bool,
-    /// Upstream short name.
+    /// Upstream short name. It does not tell where the remote's name ends; see
+    /// [`Self::upstream_branch`].
     pub upstream: Option<String>,
+    /// The upstream as configured. `None` without one, and when it is a local branch.
+    pub upstream_branch: Option<UpstreamBranch>,
     /// Commits ahead of upstream.
     pub ahead: u32,
     /// Commits behind upstream.
@@ -557,6 +560,15 @@ pub struct Branch {
     pub summary: String,
     /// Worktree where the branch is checked out, if any other than the current one.
     pub worktree: Option<PathBuf>,
+}
+
+/// The branch of a remote that a local branch follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamBranch {
+    /// Remote name.
+    pub remote: String,
+    /// Branch name on the remote.
+    pub name: String,
 }
 
 /// A remote-tracking branch.

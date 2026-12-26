@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use bcode_git_models::{
     Branch, BranchStatus, ChangeKind, ChangedFile, Commit, ConflictKind, DiffFileStatus, LineStats,
     Progress, ReflogEntry, Remote, RemoteBranch, StashEntry, StatusEntry, StatusEntryKind,
-    StatusSnapshot, Submodule, SubmoduleChanges, SubmoduleState, Tag, Worktree,
+    StatusSnapshot, Submodule, SubmoduleChanges, SubmoduleState, Tag, UpstreamBranch, Worktree,
 };
 
 use crate::GitError;
@@ -166,7 +166,7 @@ pub fn parse_log(output: &str) -> Result<Vec<Commit>, GitError> {
 }
 
 /// `for-each-ref` format matching [`parse_branches`].
-pub const BRANCH_FORMAT: &str = "--format=%(HEAD)%1f%(refname:short)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:track,nobracket)%1f%(committerdate:unix)%1f%(worktreepath)%1f%(contents:subject)%00";
+pub const BRANCH_FORMAT: &str = "--format=%(HEAD)%1f%(refname:short)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:remotename)%1f%(upstream:remoteref)%1f%(upstream:track,nobracket)%1f%(committerdate:unix)%1f%(worktreepath)%1f%(contents:subject)%00";
 
 /// Parse branches produced with [`BRANCH_FORMAT`].
 ///
@@ -178,8 +178,20 @@ pub fn parse_branches(
 ) -> Result<Vec<Branch>, GitError> {
     records(output)
         .map(|record| {
-            let fields: Vec<&str> = record.splitn(8, FIELD).collect();
-            let [head, name, oid, upstream, track, time, worktree, summary] = fields[..] else {
+            let fields: Vec<&str> = record.splitn(10, FIELD).collect();
+            let [
+                head,
+                name,
+                oid,
+                upstream,
+                remote,
+                remote_ref,
+                track,
+                time,
+                worktree,
+                summary,
+            ] = fields[..]
+            else {
                 return Err(GitError::Parse(format!("invalid branch record: {record}")));
             };
             let (ahead, behind, gone) = parse_track(track);
@@ -191,6 +203,14 @@ pub fn parse_branches(
                 oid: oid.to_owned(),
                 is_head: head == "*",
                 upstream: (!upstream.is_empty()).then(|| upstream.to_owned()),
+                // The remote `.` is this repository.
+                upstream_branch: remote_ref
+                    .strip_prefix("refs/heads/")
+                    .filter(|_| !matches!(remote, "" | "."))
+                    .map(|name| UpstreamBranch {
+                        remote: remote.to_owned(),
+                        name: name.to_owned(),
+                    }),
                 ahead,
                 behind,
                 upstream_gone: gone,
@@ -228,12 +248,43 @@ fn parse_track(track: &str) -> (u32, u32, bool) {
 pub const REMOTE_BRANCH_FORMAT: &str =
     "--format=%(refname)%1f%(objectname)%1f%(committerdate:unix)%1f%(contents:subject)%00";
 
-/// Parse remote-tracking branches produced with [`REMOTE_BRANCH_FORMAT`]. Symbolic `HEAD`
-/// entries are skipped.
+/// The ways to read the short name of a remote-tracking branch as one of `remotes` and a branch
+/// name there. Both may contain `/`, so there can be more than one.
+pub fn remote_branch_readings<'a, 'r>(
+    reference: &'a str,
+    remotes: impl IntoIterator<Item = &'r str>,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    remotes.into_iter().filter_map(move |remote| {
+        let name = reference.strip_prefix(remote)?.strip_prefix('/')?;
+        Some((&reference[..remote.len()], name))
+    })
+}
+
+/// Split the short name of a remote-tracking branch into its remote and its name there.
+///
+/// The longest of `remotes` that fits decides, which is a guess when several do (see
+/// [`remote_branch_readings`]). Do not change a remote on its word; for the upstream of a local
+/// branch, git knows the answer ([`Branch::upstream_branch`]). When none fits, as for a remote
+/// that was removed, the first `/` separates them.
+#[must_use]
+pub fn split_remote_branch<'a, 'r>(
+    reference: &'a str,
+    remotes: impl IntoIterator<Item = &'r str>,
+) -> Option<(&'a str, &'a str)> {
+    remote_branch_readings(reference, remotes)
+        .max_by_key(|(remote, _)| remote.len())
+        .or_else(|| reference.split_once('/'))
+}
+
+/// Parse remote-tracking branches produced with [`REMOTE_BRANCH_FORMAT`], given the names of the
+/// configured remotes (see [`split_remote_branch`]). Symbolic `HEAD` entries are skipped.
 ///
 /// # Errors
 /// * [`GitError::Parse`] for records with missing fields.
-pub fn parse_remote_branches(output: &str) -> Result<Vec<RemoteBranch>, GitError> {
+pub fn parse_remote_branches(
+    output: &str,
+    remotes: &[String],
+) -> Result<Vec<RemoteBranch>, GitError> {
     let mut branches = Vec::new();
     for record in records(output) {
         let fields: Vec<&str> = record.splitn(4, FIELD).collect();
@@ -243,7 +294,8 @@ pub fn parse_remote_branches(output: &str) -> Result<Vec<RemoteBranch>, GitError
         let Some(rest) = refname.strip_prefix("refs/remotes/") else {
             continue;
         };
-        let Some((remote, name)) = rest.split_once('/') else {
+        let Some((remote, name)) = split_remote_branch(rest, remotes.iter().map(String::as_str))
+        else {
             continue;
         };
         if name == "HEAD" {
@@ -340,13 +392,22 @@ pub fn parse_reflog(output: &str) -> Result<Vec<ReflogEntry>, GitError> {
         .collect()
 }
 
-/// Parse `git remote -v` output.
+/// Parse `git remote -v` output: `<name>\t<url> (fetch)` and `<name>\t<url> (push)` lines. The URL
+/// may contain spaces. For a partial clone, git adds the filter: `(fetch) [blob:none]`.
 #[must_use]
 pub fn parse_remotes(output: &str) -> Vec<Remote> {
     let mut remotes: Vec<Remote> = Vec::new();
     for line in output.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(name), Some(url), Some(kind)) = (parts.next(), parts.next(), parts.next()) else {
+        let Some((name, rest)) = line.split_once('\t') else {
+            continue;
+        };
+        let (url, push) = if let Some(url) = rest.strip_suffix(" (push)") {
+            (url, true)
+        } else if let Some((url, filter)) = rest.rsplit_once(" (fetch)")
+            && (filter.is_empty() || filter.starts_with(" ["))
+        {
+            (url, false)
+        } else {
             continue;
         };
         let existing = remotes.iter().position(|remote| remote.name == name);
@@ -358,10 +419,11 @@ pub fn parse_remotes(output: &str) -> Vec<Remote> {
             });
             remotes.len() - 1
         });
-        match kind {
-            "(fetch)" => remotes[index].fetch_url = Some(url.to_owned()),
-            "(push)" => remotes[index].push_url = Some(url.to_owned()),
-            _ => {}
+        let remote = &mut remotes[index];
+        if push {
+            remote.push_url = Some(url.to_owned());
+        } else {
+            remote.fetch_url = Some(url.to_owned());
         }
     }
     remotes
@@ -631,6 +693,13 @@ u UU N... 100644 100644 100644 100644 a b c conflict.rs\0\
         let remotes = parse_remotes("origin\tgit@x:a.git (fetch)\norigin\tgit@x:a.git (push)\n");
         assert_eq!(remotes.len(), 1);
         assert!(remotes[0].push_url.is_some());
+        let remotes = parse_remotes(
+            "a\t/x (fetch) y (fetch) [blob:none]\na\t/p  (push) (push)\nb\t/z (fetch)\n",
+        );
+        assert_eq!(remotes.len(), 2);
+        assert_eq!(remotes[0].fetch_url.as_deref(), Some("/x (fetch) y"));
+        assert_eq!(remotes[0].push_url.as_deref(), Some("/p  (push)"));
+        assert_eq!(remotes[1].push_url, None);
         let worktrees = parse_worktrees(
             "worktree /a\0HEAD abc\0branch refs/heads/main\0\0worktree /b\0HEAD def\0detached\0locked\0\0",
         );
