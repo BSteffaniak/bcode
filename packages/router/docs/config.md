@@ -2,6 +2,8 @@
 
 `brouter` uses one TOML file. Nix modules generate this same TOML; non-Nix deployments can write it directly.
 
+An unknown key is an error. So are unknown names of objectives, intents, presets, and of capabilities in rules and selectors, and numbers that make no sense, such as a negative budget. Settings without effect and references to unknown models or providers are warnings. `brouter validate` and `brouter serve` report the same.
+
 ## `[server]`
 
 - `host` string, default `"127.0.0.1"`
@@ -14,11 +16,11 @@
 
 - `default_objective`: `balanced`, `cheapest`, `fastest`, `strongest`, `local_only`
 - `default_profile` optional profile name used by `brouter/auto`
-- `debug_headers` boolean
 - `provider_failure_threshold` integer
-- `provider_cooldown_ms` integer
-- `max_estimated_cost` optional float; global per-request budget
-- `max_session_estimated_cost` optional float; per-session budget using `x-brouter-session` or `metadata.session_id`
+- `provider_cooldown_ms` integer, default `30000`; how long a failing provider is skipped, and how long no judge is asked at a provider whose judge failed
+- `max_estimated_cost` optional float; global per-request budget. The lowest of the global, provider and model budgets applies. A request that no model can serve within its budget gets status 429.
+- `default_judge` boolean, default `false`; without `[router.llm_judge]`, let the cheapest chat model with known prices judge close cases. It gets the prompt.
+- `max_session_estimated_cost` optional float; per-session budget using `x-brouter-session` or `metadata.session_id`. The attempts of the judge count.
 - `metadata` live metadata/cache policy
 - `dynamic_policy` generic account/quota policy thresholds
 - `aliases` map of alias model IDs to configured model IDs
@@ -28,14 +30,14 @@ Profiles can be selected with `model = "profile:<name>"`, `x-brouter-profile`, o
 
 ## `[router.metadata]`
 
-- `strict` boolean, default `false`; when enabled, models with missing required metadata can be excluded by future strict checks
+- `strict` boolean, default `false`; has no effect yet
 - `max_age_ms` integer, default `86400000`
 - `refresh_on_startup` boolean, default `true`; fetch enabled provider introspection before building routeable models
 - `refresh_interval_ms` integer, default `300000`; periodically refresh live/cache introspection while the server is running. Set `0` to disable background refresh.
 - `refresh_before_expensive_route` boolean, default `true`; refresh stale runtime metadata before routing when data is older than `max_age_ms`.
 - `allow_stale_on_provider_error` boolean, default `true`; reuse cached snapshots when a live refresh fails
 - `allow_fallback_catalog` boolean, default `true`
-- `cache_path` optional path; defaults to `~/.local/state/brouter/introspection.json` when introspection is enabled
+- `cache_path` optional path; defaults to `~/.local/state/bcode/router/introspection.json` when introspection is enabled
 
 ## `[router.dynamic_policy]`
 
@@ -46,6 +48,26 @@ Generic account/resource policy applied to introspected resource pools:
 - `low_remaining_penalty` float, default `30.0`
 - `exclude_when_exhausted` boolean, default `true`
 - `disable_attributes_when_low` map, for example `{ latency_class = "priority" }`
+
+A provider whose account is disabled is always excluded. Pools count until they expire.
+
+## `[router.llm_judge]`
+
+An LLM that decides between the best candidates; see the [README](../README.md#llm-judge).
+
+- `model` string; model ID of the judge. It need not be in the model group of a request. If it fails or may not get the prompt, other chat models with known prices judge that may also answer the request.
+- `provider` optional string; provider whose models are tried next, by default that of `model`
+- `system_prompt` optional string
+- `timeout_ms` integer, default `120000`; longest time that `model` may take. The default leaves a local model time to load. A shorter `timeout_ms` of its provider ends the attempt before. Judges that brouter picks, which are the default judge and those asked after `model` failed, have 10 seconds, or `timeout_ms` if that is shorter. Give a slow local judge more time if no other model shall judge instead.
+- `trigger.score_gap_threshold` float, default `5.0`; ask when the best two scores on the shortlist are closer than this
+- `trigger.rule_triggered` boolean, default `true`; also ask when a matched rule has `llm_judge = true`
+- `shortlist.size` integer, default `5`; most candidates the judge is shown
+- `shortlist.min_score` optional float; lowest score of a candidate on the shortlist
+- `shortlist.deny` array of candidate selectors to keep off the shortlist. The judge is not asked if that hits the best scored candidate.
+- `output.structured` boolean, default `true`; ask for JSON
+- `output.max_tokens` integer, default `4096`
+- `output.temperature` float, default `0.3`; not sent if it is `0`
+- `budget.max_estimated_cost` optional float; limit for one judgement, including answers that could not be used or came too late
 
 ## `[router.context]`
 
@@ -63,9 +85,12 @@ Generic account/resource policy applied to introspected resource pools:
 Candidate selectors support:
 
 - `models` array of model IDs
+- `upstream_models` array of model names as the provider knows them
 - `providers` array of provider IDs
 - `capabilities` array
 - `attributes` map of required model attributes
+
+At least one condition is needed.
 
 Deny rules use the same selector fields plus:
 
@@ -101,6 +126,7 @@ penalty = 25.0
 - `require_capabilities` array
 - `prefer_attributes` map of attribute names to preferred values
 - `require_attributes` map of attribute names to required values
+- `llm_judge` boolean, default `false`; ask the judge when the rule matches
 
 ## `[router.scoring]`
 
@@ -119,7 +145,7 @@ All fields are optional floats:
 ## `[telemetry]`
 
 - `disabled` boolean, default `false`
-- `database_path` optional path; defaults to `~/.local/state/brouter/brouter.db` unless telemetry is disabled
+- `database_path` optional path; a leading `~/` is expanded; defaults to `~/.local/state/bcode/router/brouter.db` unless telemetry is disabled
 
 ## `[telemetry.events]`
 
@@ -128,11 +154,11 @@ They power `brouter sessions timeline`, `/v1/brouter/sessions/*`, and client
 integrations.
 
 - `disabled` boolean, default `false`
-- `include_prompt` boolean, default `false`; full prompt text is omitted by default
-- `prompt_preview_chars` integer, default `0`; optional prompt preview length when prompt logging is enabled
+- `include_prompt` boolean, default `false`; allows a preview of the prompt. The rationale of the judge is recorded in any case and may reflect the prompt.
+- `prompt_preview_chars` integer, default `0`; length of the recorded prompt preview, which also needs `include_prompt`
 - `candidate_limit` integer, default `8`; number of scored candidates stored per route decision
 - `include_excluded_candidates` boolean, default `true`
-- `include_judge_prompt` boolean, default `false`; reserved for future judge prompt capture
+- `include_judge_prompt` boolean, default `false`; has no effect yet
 
 Clients can apply relative routing corrections without selecting a concrete
 model by sending request metadata:
@@ -171,12 +197,12 @@ Built-in profiles available without config: `balanced`, `cheap`, `fast`, `strong
 ## `[providers.<id>]`
 
 - `kind`: `open-ai-compatible`, `anthropic`, or `openai-codex`; defaults to `open-ai-compatible`
-- `preset`: optional provider preset: `openrouter`, `openai`, `anthropic`, or `ollama`
+- `preset`: optional provider preset: `openrouter`, `openai`, `anthropic`, `ollama`, or `deepseek`. Without it, a provider with one of these IDs gets that preset, unless `kind` says otherwise.
 - `base_url` optional string; required for OpenAI-compatible providers
 - `api_key_env` optional string
 - `timeout_ms` optional integer; for streamed chat responses it limits only the wait for the response to start
 - `max_estimated_cost` optional float; provider-level per-request budget
-- `auth_backend` optional string; `openai-codex` currently supports `sshenv`
+- `auth_backend` optional string; only `sshenv` is supported
 - `auth_profile` optional string; sshenv profile containing ChatGPT/Codex tokens
 - `auth_vault_path` optional string; sshenv vault path. If omitted, brouter uses `$BROUTER_AUTH_VAULT` or `~/.local/state/brouter/auth/vault`.
 - `introspection` optional live introspection settings
@@ -245,9 +271,9 @@ brouter auth openai-codex login --profile openai-max --headless
 
 - `provider` provider ID
 - `model` upstream model name
-- `context_window` optional integer; user-provided context metadata. If omitted, brouter tries user metadata overrides and then the built-in fallback catalog.
-- `input_cost_per_million` float
-- `output_cost_per_million` float
+- `context_window` optional integer, at least `1`; user-provided context metadata. If omitted, brouter tries user metadata overrides and then the built-in fallback catalog.
+- `input_cost_per_million` optional float; `0` means free. Each price is taken from the first source that has it: the live provider data, this setting, the fallback catalog.
+- `output_cost_per_million` optional float
 - `quality` optional integer 0-255
 - `capabilities` array: `chat`, `code`, `json`, `tools`, `vision`, `local`, `reasoning`, `embeddings`
 - `attributes` optional map of arbitrary routing dimensions, for example `latency_class = "priority"`

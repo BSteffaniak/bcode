@@ -20,5 +20,8 @@ When `server.api_key_env` is set, that environment variable must be set at
 startup. Every endpoint except `GET /health` then requires its value as
 `Authorization: Bearer <key>` or `x-api-key: <key>`.
 
+`serve` logs the configuration warnings. `brouter_server::explain` decides the route
+of a request with the same code, without sending the request.
+
 See the [endpoint list](../README.md#current-endpoints) and the
 [configuration schema](../docs/config.md).

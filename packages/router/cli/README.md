@@ -10,9 +10,10 @@ The binary is named `brouter`. Run it from the workspace with
 ## Commands
 
 - `serve [--config <path>] [-p|--port <port>]`: start the HTTP router.
-- `check-config [--config <path>] [--strict] [--json]`: validate the config.
-  `--strict` fails on warnings. An `api_key_env` that is not set in the
-  environment causes a warning even when the key is in the auth vault.
+- `check-config [--config <path>] [--strict] [--json]`, also `validate`: report the
+  errors and warnings that `serve` reports at the start. `--strict` fails on
+  warnings too. An `api_key_env` that is not set in the environment causes a
+  warning even when the key is in the auth vault.
 - `doctor [--config <path>] [--json]`: validate the config and check that each
   provider's `/models` endpoint is reachable. `--json` skips the reachability
   checks. The checks read API keys from environment variables only, not from the
@@ -20,11 +21,11 @@ The binary is named `brouter`. Run it from the workspace with
   `open-ai-compatible` provider is reported as `failed (missing base_url)`, even
   when `base_url` is set, so `doctor` without `--json` fails for such configs.
 - `print-example-config`: print an example config.
-- `route <prompt> [--config <path>] [--objective <name>] [--judge]`: print the
-  routing decision for a prompt as JSON. This can send the prompt to a judge
-  model when scores are close; `--judge` asks the judge regardless of its
-  trigger. It does not apply routing profiles (including `default_profile`) or
-  live provider metadata, so the server can decide differently.
+- `route <prompt> [--config <path>] [--objective <name>] [--profile <name>]
+  [--first-message=false] [--judge]`: print as JSON how a server just started with
+  this config would route the prompt. Like the server, this fetches live provider
+  data if the config says so, and can send the prompt to a configured judge when scores
+  are close; `--judge` asks the judge regardless of its trigger.
 - `sessions [--config <path>] list|show <session-id>|timeline <session-id> [--last <n>]|event <event-id>`:
   inspect recorded routing events. Each subcommand accepts `--json`.
 - `auth <provider> login`: store credentials (see below).
@@ -58,16 +59,14 @@ creating a vault and defaults to a discovered SSH public key.
 
 `openai-codex` uses browser login, or device-code login with `--headless`. The
 others accept `--api-key`, otherwise read the stored key's environment variable,
-otherwise prompt for it.
+otherwise prompt for it. A key typed at the prompt is not shown.
 
 For a provider to use a stored API key, set its `auth_profile`, set
 `api_key_env` to the stored key name, and set `auth_vault_path` if you used
 `--vault`. The environment variable takes precedence over the vault.
 
 To use an `openai-codex` login, set the provider's `kind` to `openai-codex` and
-its `auth_profile` (and `auth_vault_path` if you used `--vault`). Do not name the
-provider `openai`: currently, that ID changes its `kind` to `open-ai-compatible`,
-and the login is not used.
+its `auth_profile` (and `auth_vault_path` if you used `--vault`).
 
 ## Logs and state
 
@@ -79,3 +78,5 @@ introspection cache (`introspection.json`) are in the same `router` directory.
 - `BROUTER_LOG_FILE`: another log path, or `off` to log to the terminal.
 - `BROUTER_LOG_FORMAT=json`: JSON logs.
 - `RUST_LOG`: log filter, default `info`.
+
+`serve` stops on SIGINT and SIGTERM and writes its last log lines first.

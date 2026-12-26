@@ -156,13 +156,15 @@ cargo run -p brouter_cli -- check-config --strict --json --config brouter.toml
 cargo run -p brouter_cli -- doctor --config brouter.toml
 ```
 
-`check-config` reports non-fatal warnings for suspicious settings, including
-unknown capabilities, missing provider environment variables, unknown rule
-intents/objectives, OpenAI-compatible providers without a `base_url`, and
-`local_only` rules without a local model. `--strict` turns those warnings into a
-non-zero exit. `doctor` also checks provider `/models` reachability, but currently
-reports every `open-ai-compatible` provider as `failed (missing base_url)`, even
-when `base_url` is set. Most of the
+`check-config` (or `validate`) reports what `serve` reports at the start. These
+are errors: unknown settings, unknown objectives, intents, presets and
+capabilities in rules and selectors, selectors without a condition, and numbers
+that make no sense. All of them are listed at once. These are warnings: settings
+without effect, references to unknown models and providers, missing environment
+variables, models without a context window or with only one known price, and
+similar. `--strict` turns warnings into a non-zero exit. `doctor` also checks
+provider `/models` reachability, but currently reports every `open-ai-compatible`
+provider as `failed (missing base_url)`, even when `base_url` is set. Most of the
 configuration schema is documented in `docs/config.md`;
 `config/models/src/lib.rs` defines all of it.
 
@@ -188,9 +190,8 @@ The environment variable takes precedence when it is set.
 | `opencode-zen` | `opencode-zen` | `OPENCODE_API_KEY` |
 | `openaicom` | `openai` | `OPENAI_API_KEY` |
 
-`check-config` and `doctor` look for these keys only in the environment. With a
-stored key alone, `check-config` warns (and fails with `--strict`), and `doctor`
-reports the provider as failed. An `openai-codex` provider needs
+`doctor` looks for these keys only in the environment, so it reports a provider
+with a stored key alone as failed. An `openai-codex` provider needs
 `kind = "openai-codex"` and `auth_profile = "openai-max"` (the login's default),
 but no `api_key_env`.
 
@@ -200,22 +201,49 @@ To see how a prompt would be routed:
 brouter route --config brouter.toml "debug this Rust compile error"
 ```
 
+This decides as a server just started with this config does, with profiles, live
+provider data and the judge. `--profile <name>` and `--objective <name>` change
+the defaults, and `--first-message=false` treats the prompt as a later one of its
+session. `POST /v1/brouter/route/explain` explains a full request on a running
+server. Explaining records nothing and does not count as a message of a session,
+but a judge that it asks is charged to the session budget until the server stops.
+
 ## LLM judge
 
-The judge that brouter picks by default does not fire on its own. To have close
-decisions re-evaluated, configure one, naming one of your models:
+An LLM can decide between the best candidates when the best two scores are less
+than 5 points apart, or when a matched rule has `llm_judge = true`. This is off by
+default, as it sends prompts to the judge. To choose the judge and its limits:
 
 ```toml
 [router.llm_judge]
 model = "cheap_cloud"
+timeout_ms = 120000
 trigger = { score_gap_threshold = 5.0 }
-output = { max_tokens = 4096 }
+shortlist = { size = 5 }
+budget = { max_estimated_cost = 0.01 }
 ```
 
-Include both `trigger` and `output`: without them the threshold and the response
-token limit are zero. `brouter route` also calls the judge when it fires, or
-always with `--judge`, and sends it the prompt text. The server sends the judge
-the detected intent and reasoning level instead of the prompt.
+What is left out keeps its default; see the [config schema](docs/config.md). Set
+`default_judge = true` in `[router]` instead to let the cheapest chat model with
+known prices judge.
+
+The judge reads the latest user message, of which the middle is left out if it is
+long, and chooses only from the candidates it is shown. The configured judge need
+not be in the model group that a request asks for, or have the attributes that a
+rule requires. It is passed over if the profile does not allow it, if the route is
+local-only and the judge is not, or if its account cannot be used.
+
+The configured judge has `timeout_ms` to answer, by default 2 minutes, as a local
+model may have to load first. If it fails or gives no usable answer, up to two
+others are asked: models with known prices that may also answer the request. They
+and the default judge have at most 10 seconds each. A provider whose judge hangs or
+has trouble is not asked to judge for `provider_cooldown_ms`; it still answers
+requests. Without a usable answer the best scored candidate stays, and the error is
+recorded.
+
+Each attempt is recorded with its estimated cost, which counts towards
+`max_session_estimated_cost`. If the session could not pay the judge and then the
+best scored candidate, the judge is skipped.
 
 ## Session routing timeline
 
