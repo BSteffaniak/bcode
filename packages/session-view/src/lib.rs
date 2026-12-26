@@ -2010,7 +2010,7 @@ pub struct SessionView {
     usage_cost_revision: u64,
     usage_checkpoint: Option<u64>,
     external: external_reducer::ExternalSessionState,
-    /// Resident-window bookkeeping for [`window_ops`]; untouched by the other reducers.
+    /// Resident-window bookkeeping for [`window_ops`]; [`Self::clear_history_window`] resets it.
     window: window_ops::WindowTracking,
 }
 

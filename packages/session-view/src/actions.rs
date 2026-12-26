@@ -28,6 +28,9 @@ pub async fn hydrate_submission_queue(
 /// data that was not supplied by the renderer. Also returns an error for session switching and
 /// history loading actions, which are not daemon effects, and for message submission to a session
 /// managed by an external harness.
+///
+/// A message submission without a session creates one first. When it then fails, that session
+/// remains, and a retry creates another one and can submit the prompt twice.
 #[allow(clippy::too_many_lines)]
 pub async fn execute_session_view_action(
     client: &BcodeClient,
