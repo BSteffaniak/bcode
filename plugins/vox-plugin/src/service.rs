@@ -63,10 +63,15 @@ const fn runtime_failure(error: &Error) -> Failure {
     match error {
         Error::Busy => ("busy", "Vox is busy"),
         Error::Cancelled => ("cancelled", "Vox operation cancelled"),
-        Error::Invalid(_) => (
+        Error::Configuration(_) => (
             "invalid_configuration",
             "Vox local configuration is invalid",
         ),
+        Error::Connection(_) => (
+            "service_connection_failed",
+            "The local Vox service or its runtime directory is unsafe, or it answered wrongly",
+        ),
+        Error::Invalid(_) => ("invalid_input", "Vox refused invalid input"),
         Error::Unsupported(_) => ("unsupported", "Vox local capability is unavailable"),
         Error::Io(_) | Error::Backend(_) => (
             "local_runtime_failed",

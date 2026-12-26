@@ -148,3 +148,36 @@ fn of_two_services_started_at_once_one_stays() {
     assert!(bench.answers());
     assert!(end_with(winner, Signal::TERM).success());
 }
+
+#[test]
+fn doctor_names_unknown_values_and_the_allowed_ones() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    std::fs::write(&path, "compute = 'gpu'\ndelivery_backend = 'mir'\n").unwrap();
+    let doctor = |path: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_vox"))
+            .arg("--config")
+            .arg(path)
+            .arg("doctor")
+            .output()
+            .unwrap()
+    };
+    let output = doctor(&path);
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("compute must be one of: cpu, cpu-accel, auto, vulkan, metal"));
+    assert!(error.contains("delivery_backend must be one of: auto, wayland, x11"));
+
+    std::fs::write(&path, "compute = 'gpu'\nbackend = 'cloud'\n").unwrap();
+    let output = doctor(&path);
+    assert!(output.status.success(), "{output:?}");
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains("Warning: compute must be one of: cpu, "),
+        "{report}"
+    );
+
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/config.toml");
+    let output = doctor(example.as_ref());
+    assert!(output.status.success(), "{output:?}");
+}

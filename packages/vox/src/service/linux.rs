@@ -24,7 +24,7 @@ const SOCKET_NAME: &str = "control-v1.sock";
 static CLIENT: Mutex<Option<(u32, String, u64)>> = Mutex::new(None);
 
 fn invalid(message: &str) -> Error {
-    Error::Invalid(message.into())
+    Error::Connection(message.into())
 }
 
 fn uid() -> u32 {
@@ -367,7 +367,7 @@ impl Drop for Endpoint {
 /// that start together cannot remove each other's.
 ///
 /// # Errors
-/// Returns `Busy` if another service holds the claim or answers on the socket, `Invalid` if
+/// Returns `Busy` if another service holds the claim or answers on the socket, `Connection` if
 /// something other than a socket is in its place, or an IO error.
 fn bind(directory: Directory) -> Result<(UnixListener, Endpoint)> {
     match rustix::fs::flock(

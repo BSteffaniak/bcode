@@ -9,9 +9,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Explicit errors; messages must not contain audio, transcripts, or credentials.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Invalid user configuration or input.
+    /// Invalid input.
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// Invalid user configuration. Names settings and allowed values, not configured values,
+    /// so frontends may show it.
+    #[error("invalid configuration: {0}")]
+    Configuration(String),
+    /// The local Vox service or its runtime directory is unsafe, or the service answers wrongly.
+    #[error("Vox service: {0}")]
+    Connection(String),
     /// Required capability not available.
     #[error("unsupported: {0}")]
     Unsupported(String),

@@ -42,6 +42,8 @@ If `serve` cannot initialize the model, audio or delivery, it keeps running and 
 
 While the model is loading, `vox status` reports `idle` but `vox start` and `vox toggle` fail with `another Vox operation is active`; try again once it has loaded. `vox cancel` during loading leaves the service unable to record until you restart it.
 
+`vox doctor` rejects unknown settings and values and names the allowed values; `serve` and `transcribe` refuse them as well. An unknown value of a setting without use, such as `compute` with the cloud backend, is only a warning of `vox doctor`.
+
 Recording stops and is transcribed automatically after `max_recording_seconds` (default 120, at most 600). `vox transcribe` rejects longer files.
 
 A Vulkan build still uses the CPU unless the config sets `compute = "vulkan"` (or `"auto"`). Cloud recognition requires `backend = "cloud"`, `cloud_url` (the API base, such as `https://host/v1`), `cloud_model`, and an API key in the environment variable named by `cloud_key_env` (default `VOX_API_KEY`).

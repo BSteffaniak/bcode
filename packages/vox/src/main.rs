@@ -22,7 +22,9 @@ fn main() -> ExitCode {
             }
             match error {
                 bcode_vox::Error::Cancelled => ExitCode::from(130),
-                bcode_vox::Error::Invalid(_) => ExitCode::from(2),
+                bcode_vox::Error::Invalid(_) | bcode_vox::Error::Configuration(_) => {
+                    ExitCode::from(2)
+                }
                 _ => ExitCode::FAILURE,
             }
         }

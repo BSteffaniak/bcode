@@ -1,7 +1,8 @@
 # Vox CLI handoff
 
 The executable calls `bcode_vox::cli::run() -> bcode_vox::Result<()>`.
-`cli::diagnostic(&Error) -> &'static str` supplies secret-safe public messages.
+`cli::diagnostic(&Error) -> Cow<'static, str>` supplies secret-safe public messages.
+Only configuration errors tell their details: settings and allowed values.
 The CLI uses public library APIs only and never launches another process.
 
 ## Commands
@@ -60,7 +61,10 @@ An embedding host must account for that process-level behavior when calling run(
 JSON line per changed state, polling every 250 ms; service failures terminate the
 watch, with no reconnect or action retry. Errors go to stderr and are redacted.
 Exit codes: 0 success, 2 invalid input/config, 130 cancellation, 1 other failure.
-Doctor reports build flags, configured policy and model metadata only. It does not
+Doctor fails for unknown settings and values and names the allowed values. Unknown
+values of settings that the backend or delivery does not use are warnings
+(`warnings` with `--json`); the other commands ignore them. Doctor
+reports build flags, configured policy and model metadata only. It does not
 open a microphone, connect to a desktop, type, read/write the clipboard, run
 inference, verify a model hash, contact cloud endpoints, or test the service.
 

@@ -1,4 +1,5 @@
 //! Standalone Vox command-line frontend. Domain behavior stays behind library APIs.
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -163,12 +164,17 @@ pub fn run() -> Result<()> {
     dispatch(cli)
 }
 
-/// Secret-safe public error message. Never renders untrusted backend/IO context.
+/// Secret-safe public error message. Never renders untrusted backend/IO context; only
+/// configuration errors tell their details.
 #[must_use]
-pub const fn diagnostic(error: &Error) -> &'static str {
-    match error {
+pub fn diagnostic(error: &Error) -> Cow<'static, str> {
+    let message = match error {
+        Error::Configuration(_) => return error.to_string().into(),
         Error::Invalid(_) => {
             "invalid input or configuration; consult vox --help and your config file"
+        }
+        Error::Connection(_) => {
+            "the local Vox service or its runtime directory is unsafe, or it answered wrongly; restart the service"
         }
         Error::Unsupported(_) => {
             "required capability is not supported by this build or platform; run vox doctor"
@@ -179,7 +185,8 @@ pub const fn diagnostic(error: &Error) -> &'static str {
         Error::Backend(_) => {
             "operation failed; check configured capabilities and model installation (no automatic retry)"
         }
-    }
+    };
+    message.into()
 }
 
 fn dispatch(cli: Cli) -> Result<()> {
@@ -191,7 +198,8 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Cancel => control(Action::Cancel, cli.json),
         Command::Status { watch } => status(watch, cli.json),
         Command::Transcribe(args) => {
-            let mut config = load_config(cli.config.as_deref())?;
+            // Options replace settings, so only the result is validated.
+            let mut config = read_config(cli.config.as_deref())?;
             apply_transcribe_options(&mut config, &args)?;
             let interrupt = Interrupt::new()?;
             let cancel = interrupt.cancellation();
@@ -268,23 +276,28 @@ fn default_config_path_from(
 }
 
 fn load_config(explicit: Option<&Path>) -> Result<Config> {
-    load_config_at(explicit, default_config_path().as_deref())
+    let config = read_config(explicit)?;
+    config.validate()?;
+    Ok(config)
 }
 
-fn load_config_at(explicit: Option<&Path>, default: Option<&Path>) -> Result<Config> {
+/// Read the configuration without validation.
+fn read_config(explicit: Option<&Path>) -> Result<Config> {
+    read_config_at(explicit, default_config_path().as_deref())
+}
+
+fn read_config_at(explicit: Option<&Path>, default: Option<&Path>) -> Result<Config> {
     if let Some(path) = explicit {
-        return Config::load(path);
+        return Config::read(path);
     }
     if let Some(path) = default {
         match std::fs::metadata(path) {
-            Ok(_) => return Config::load(path),
+            Ok(_) => return Config::read(path),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
-    let config = Config::default();
-    config.validate()?;
-    Ok(config)
+    Ok(Config::default())
 }
 
 fn apply_transcribe_options(config: &mut Config, args: &TranscribeArgs) -> Result<()> {
@@ -502,6 +515,7 @@ struct DesktopBuildCapabilities {
 #[derive(Serialize)]
 struct DoctorReport {
     configuration: &'static str,
+    warnings: Vec<String>,
     recognition_backend: String,
     delivery_mode: crate::contracts::DeliveryMode,
     #[serde(flatten)]
@@ -528,6 +542,7 @@ fn doctor_report(config: &Config) -> DoctorReport {
             });
     DoctorReport {
         configuration: "valid",
+        warnings: config.warnings(),
         recognition_backend: config.backend.clone(),
         delivery_mode: config.delivery,
         audio: AudioBuildCapabilities {
@@ -551,6 +566,9 @@ fn doctor(config: &Config, json: bool) -> Result<()> {
         return write_json(&mut output, &report);
     }
     writeln!(output, "Vox configuration: {}", report.configuration)?;
+    for warning in &report.warnings {
+        writeln!(output, "Warning: {warning}")?;
+    }
     writeln!(
         output,
         "Recognition backend: {} (explicit; no fallback)",

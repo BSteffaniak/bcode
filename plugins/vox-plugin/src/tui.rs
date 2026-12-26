@@ -60,9 +60,11 @@ struct FrontendCommand {
 
 fn safe_error(error: &Error) -> String {
     match error {
+        Error::Configuration(_) => return format!("Vox: {error}"),
         Error::Busy => "Vox is busy",
         Error::Cancelled => "Vox operation cancelled",
-        Error::Invalid(_) => "Vox configuration is invalid",
+        Error::Invalid(_) => "Vox refused invalid input",
+        Error::Connection(_) => "Vox service or runtime directory is unsafe",
         Error::Unsupported(_) => "Vox local capability is unavailable",
         Error::Io(_) | Error::Backend(_) => {
             "Vox local operation failed; do not retry automatically"
@@ -86,8 +88,8 @@ const fn host_config(mut config: Config) -> Config {
 
 fn create_runtime() -> Result<Box<dyn RuntimeControl>, String> {
     let path = config_path(std::env::var_os("VOX_CONFIG"))?;
-    let config =
-        Config::load(&path).map_err(|_| "Cannot load the explicit VOX_CONFIG file".to_owned())?;
+    // Validated by the runtime, once delivery is the host's: that ignores `delivery_backend`.
+    let config = Config::read(&path).map_err(|error| safe_error(&error))?;
     bcode_vox::runtime::spawn(host_config(config))
         .map(|handle| Box::new(handle) as Box<dyn RuntimeControl>)
         .map_err(|error| safe_error(&error))

@@ -93,12 +93,12 @@ fn cloud_does_not_accept_a_local_model_path_or_silently_select_local() {
 fn default_config_absence_is_allowed_but_explicit_absence_and_corruption_are_not() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("config.toml");
-    assert!(load_config_at(None, Some(&path)).is_ok());
-    assert!(load_config_at(Some(&path), None).is_err());
+    assert!(read_config_at(None, Some(&path)).is_ok());
+    assert!(read_config_at(Some(&path), None).is_err());
     std::fs::write(&path, "not TOML = [").unwrap();
-    assert!(load_config_at(None, Some(&path)).is_err());
+    assert!(read_config_at(None, Some(&path)).is_err());
     std::fs::write(&path, "backend = 'cloud'\n").unwrap();
-    assert_eq!(load_config_at(None, Some(&path)).unwrap().backend, "cloud");
+    assert_eq!(read_config_at(None, Some(&path)).unwrap().backend, "cloud");
 }
 
 #[test]
@@ -270,6 +270,7 @@ fn public_diagnostics_do_not_echo_untrusted_error_context() {
         Error::Invalid("private transcript or key".into()),
         Error::Backend("private transcript or key".into()),
         Error::Unsupported("private transcript or key".into()),
+        Error::Connection("private transcript or key".into()),
         Error::Io(io::Error::other("private transcript or key")),
     ] {
         assert!(!diagnostic(&error).contains("private transcript or key"));
@@ -323,6 +324,37 @@ fn doctor_json_preserves_flat_compiled_capability_fields() {
     );
     assert!(value.get("audio").is_none());
     assert!(value.get("desktop").is_none());
+}
+
+#[test]
+fn transcription_ignores_settings_its_options_make_useless() {
+    let cli =
+        Cli::try_parse_from(["vox", "transcribe", "voice.wav", "--backend", "cloud"]).unwrap();
+    let Command::Transcribe(args) = cli.command else {
+        panic!("transcribe command")
+    };
+    let mut config = Config {
+        compute: "gpu".into(),
+        delivery_backend: "mir".into(),
+        ..Config::default()
+    };
+    assert!(config.validate().is_err());
+    apply_transcribe_options(&mut config, &args).unwrap();
+    assert_eq!(doctor_report(&config).warnings.len(), 2);
+}
+
+#[test]
+fn configuration_errors_tell_what_to_change() {
+    let error = Config {
+        compute: "gpu".into(),
+        ..Config::default()
+    }
+    .validate()
+    .unwrap_err();
+    assert_eq!(
+        diagnostic(&error),
+        "invalid configuration: compute must be one of: cpu, cpu-accel, auto, vulkan, metal"
+    );
 }
 
 #[test]

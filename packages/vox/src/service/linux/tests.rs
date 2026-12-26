@@ -97,7 +97,10 @@ fn an_abandoned_socket_is_replaced_but_no_other_file() {
     drop((listener, endpoint));
 
     std::fs::write(&path, b"mine").unwrap();
-    assert!(matches!(bind(vox_directory(&root)), Err(Error::Invalid(_))));
+    assert!(matches!(
+        bind(vox_directory(&root)),
+        Err(Error::Connection(_))
+    ));
     assert_eq!(std::fs::read(&path).unwrap(), b"mine");
     std::fs::remove_file(&path).unwrap();
     symlink(root.path().join("elsewhere"), &path).unwrap();

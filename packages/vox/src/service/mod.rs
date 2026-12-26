@@ -79,7 +79,7 @@ impl Failure {
             Self::Cancelled => Error::Cancelled,
             Self::Version => Error::Unsupported("Vox IPC version mismatch".into()),
             Self::Identity => {
-                Error::Invalid("mutation identity does not match this service".into())
+                Error::Connection("mutation identity does not match this service".into())
             }
             Self::Conflict => Error::Invalid("mutation ID was reused with another command".into()),
             Self::Expired => {

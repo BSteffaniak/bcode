@@ -123,6 +123,33 @@ fn unsafe_diagnostics_are_normalized_and_failures_not_retried() {
 }
 
 #[test]
+fn only_configuration_errors_are_called_invalid_configuration() {
+    struct Failing(fn(String) -> Error);
+    impl LocalControl for Failing {
+        fn action(&mut self, _: Action) -> bcode_vox::Result<()> {
+            Err((self.0)("private detail".into()))
+        }
+        fn status(&self) -> bcode_vox::Result<Status> {
+            Err((self.0)("private detail".into()))
+        }
+    }
+    for (error, code) in [
+        (
+            Error::Configuration as fn(String) -> Error,
+            "invalid_configuration",
+        ),
+        (Error::Connection, "service_connection_failed"),
+        (Error::Invalid, "invalid_input"),
+    ] {
+        let mut failing = Failing(error);
+        let action = service::action(service::Action::Start, Some(&mut failing)).unwrap_err();
+        let status = service::status(Some(&failing)).unwrap_err();
+        assert_eq!((action.0, status.0), (code, code));
+        assert!(!action.1.contains("private"));
+    }
+}
+
+#[test]
 fn invalid_payloads_cannot_select_or_spoof_locality() {
     let fake = Fake::default();
     let observed = fake.actions.clone();
