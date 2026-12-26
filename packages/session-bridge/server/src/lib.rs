@@ -1177,6 +1177,7 @@ mod tests {
             resources: Vec::new(),
             remember_options: Vec::new(),
             owner: None,
+            native_request: None,
         };
         let pending = vec![
             permission("own", parent, None),

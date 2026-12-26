@@ -130,6 +130,7 @@ pub fn permission(
     arguments: &Value,
 ) -> PermissionSummary {
     PermissionSummary {
+        native_request: None,
         permission_id: id.to_owned(),
         interaction_route: None,
         session_id: session,
@@ -157,6 +158,7 @@ pub fn routed(mut permission: PermissionSummary, destination: SessionId) -> Perm
 
 pub fn question(id: &str, session: SessionId, payload: Value) -> PendingToolExchangeSummary {
     PendingToolExchangeSummary {
+        native_request: None,
         interaction_route: None,
         session_id: session,
         request: ToolExchangeRequest {

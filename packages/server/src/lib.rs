@@ -34,6 +34,7 @@ mod delegation_queue_tests;
 mod disk_space;
 mod external_auth;
 mod native_delegation;
+mod native_requests;
 mod open_work;
 mod outcome_ledger;
 #[cfg(test)]
@@ -605,6 +606,9 @@ pub struct ServerState {
     /// client's authority over its sessions rests.
     tool_authority_changes: ActivityChanges,
     message_accepted_clients: Mutex<BTreeSet<ClientId>>,
+    /// Clients that know what a native agent asks from what a Bcode tool asks. Only they are
+    /// listed the former: another would present it a second time, beside its session view.
+    native_request_clients: Mutex<BTreeSet<ClientId>>,
     attached_client_sessions: Mutex<BTreeMap<ClientId, SessionId>>,
     client_forwarders: Mutex<BTreeMap<ClientId, Vec<JoinHandle<()>>>>,
     event_clients: Mutex<BTreeMap<ClientId, CatalogEventSubscription>>,
@@ -2129,6 +2133,7 @@ impl ServerState {
             ),
             tool_authority_changes,
             message_accepted_clients: Mutex::default(),
+            native_request_clients: Mutex::default(),
             attached_client_sessions: Mutex::default(),
             client_forwarders: Mutex::default(),
             event_clients: Mutex::default(),
@@ -2249,6 +2254,7 @@ impl ServerState {
             .lock()
             .await
             .remove(&client_id);
+        self.native_request_clients.lock().await.remove(&client_id);
         self.unregister_catalog_event_client(client_id).await;
         self.client_tools.disconnect(client_id);
     }
@@ -2758,6 +2764,13 @@ impl ServerState {
 
     async fn client_supports_message_accepted(&self, client_id: ClientId) -> bool {
         self.message_accepted_clients
+            .lock()
+            .await
+            .contains(&client_id)
+    }
+
+    async fn client_knows_native_requests(&self, client_id: ClientId) -> bool {
+        self.native_request_clients
             .lock()
             .await
             .contains(&client_id)
@@ -9779,7 +9792,10 @@ async fn handle_permission_interaction_request(
             .await
         }
         PermissionInteractionRequest::ListPermissions => {
-            let permissions = interaction_operations::list_permissions(state).await;
+            let mut permissions = interaction_operations::list_permissions(state).await;
+            if !state.client_knows_native_requests(client_id).await {
+                permissions.retain(|permission| permission.native_request.is_none());
+            }
             let payload = ResponsePayload::PermissionList { permissions };
             send_response(writer, request_id, Response::Ok(payload)).await
         }
@@ -9789,20 +9805,16 @@ async fn handle_permission_interaction_request(
             remember,
             remember_scope,
         } => {
-            let resolved = interaction_operations::resolve_permission_remembering(
+            let response = Box::pin(resolve_permission_response(
                 state,
+                client_id,
                 &permission_id,
                 approved,
                 remember,
                 remember_scope,
-            )
+            ))
             .await;
-            send_response(
-                writer,
-                request_id,
-                Response::Ok(ResponsePayload::PermissionResolved { resolved }),
-            )
-            .await
+            send_response(writer, request_id, response).await
         }
         PermissionInteractionRequest::ResolvePermissionBatch { batch_id, approved } => {
             let resolved =
@@ -9815,7 +9827,10 @@ async fn handle_permission_interaction_request(
             .await
         }
         PermissionInteractionRequest::ListPendingToolExchanges => {
-            let exchanges = interaction_operations::list_pending_tool_exchanges(state).await;
+            let mut exchanges = interaction_operations::list_pending_tool_exchanges(state).await;
+            if !state.client_knows_native_requests(client_id).await {
+                exchanges.retain(|exchange| exchange.native_request.is_none());
+            }
             send_response(
                 writer,
                 request_id,
@@ -9851,6 +9866,39 @@ async fn handle_permission_interaction_request(
             send_response(writer, request_id, tool_exchange_response(result)).await
         }
     }
+}
+
+/// Decide a pending permission, whether a Bcode tool or a native agent asks.
+async fn resolve_permission_response(
+    state: &Arc<ServerState>,
+    client_id: ClientId,
+    permission_id: &str,
+    approved: bool,
+    remember: bool,
+    remember_scope: Option<bcode_session_models::PermissionRememberScope>,
+) -> Response {
+    let resolved = if !native_requests::is_permission(state, permission_id) {
+        interaction_operations::resolve_permission_remembering(
+            state,
+            permission_id,
+            approved,
+            remember,
+            remember_scope,
+        )
+        .await
+    } else if remember || remember_scope.is_some() {
+        return Response::Err(ErrorResponse::new(
+            "permission_not_rememberable",
+            "a native agent's request offers nothing to remember; decide it once",
+        ));
+    } else {
+        match native_requests::resolve_permission(state, client_id, permission_id, approved).await {
+            Some(Ok(())) => true,
+            Some(Err(error)) => return Response::Err(harness_dispatch::failure(error)),
+            None => false,
+        }
+    };
+    Response::Ok(ResponsePayload::PermissionResolved { resolved })
 }
 
 fn decode_exchange_resolution(
@@ -9923,10 +9971,11 @@ async fn handle_ingest_client_metrics(
     .await
 }
 
-fn client_name_supports_message_accepted(client_name: &str) -> bool {
+/// Whether the client names `capability` in the `cap=` attributes of its `Hello`.
+fn client_name_has_capability(client_name: &str, capability: &str) -> bool {
     client_name
         .split(';')
-        .any(|part| part.trim() == "cap=message_accepted")
+        .any(|part| part.trim().strip_prefix("cap=") == Some(capability))
 }
 
 struct ClientHello {
@@ -10055,8 +10104,11 @@ async fn handle_hello(
         );
     }
     state.introduce_client(client_id, &hello.client_name);
-    if client_name_supports_message_accepted(&hello.client_name) {
+    if client_name_has_capability(&hello.client_name, "message_accepted") {
         state.register_message_accepted_client(client_id).await;
+    }
+    if client_name_has_capability(&hello.client_name, "native_requests") {
+        state.native_request_clients.lock().await.insert(client_id);
     }
     let context_phase = state.metrics.span("server.hello.runtime_context");
     state
@@ -34949,6 +35001,7 @@ async fn request_tool_permission_from(
         .unwrap_or(session_agent_selection(state, session_id).await);
     let pending = PendingPermission {
         summary: PermissionSummary {
+            native_request: None,
             interaction_route: fallback_route.cloned(),
             permission_id: permission_id.clone(),
             session_id,
@@ -44377,6 +44430,7 @@ library = "test"
 
         let pending = PendingToolExchange {
             summary: bcode_ipc::PendingToolExchangeSummary {
+                native_request: None,
                 background: false,
                 interaction_route: None,
                 session_id: SessionId::new(),
@@ -54049,6 +54103,7 @@ library = "test"
     ) -> PendingToolExchange {
         PendingToolExchange {
             summary: bcode_ipc::PendingToolExchangeSummary {
+                native_request: None,
                 background: false,
                 interaction_route: None,
                 session_id: SessionId::new(),
@@ -55087,6 +55142,7 @@ library = "test"
         assert_eq!(
             observed,
             vec![bcode_session_models::PendingToolExchangeSummary {
+                native_request: None,
                 background: false,
                 interaction_route: None,
                 session_id,
@@ -59652,6 +59708,7 @@ library = "libbcode_shell_plugin.dylib"
     ) -> PendingPermission {
         PendingPermission {
             summary: PermissionSummary {
+                native_request: None,
                 interaction_route: None,
                 permission_id: permission_id.to_string(),
                 session_id,
@@ -63726,6 +63783,7 @@ library = "libbcode_shell_plugin.dylib"
             "web-route-permission".to_owned(),
             PendingPermission {
                 summary: PermissionSummary {
+                    native_request: None,
                     interaction_route: None,
                     permission_id: "web-route-permission".to_owned(),
                     session_id: session.id,
@@ -63997,6 +64055,7 @@ library = "libbcode_shell_plugin.dylib"
                 interaction_id.clone(),
                 PendingToolExchange {
                     summary: bcode_ipc::PendingToolExchangeSummary {
+                        native_request: None,
                         background: false,
                         interaction_route: None,
                         session_id: session.id,
@@ -65118,6 +65177,7 @@ library = "libbcode_shell_plugin.dylib"
             .expect("queued command ownership guard");
         let pending = PendingPermission {
             summary: PermissionSummary {
+                native_request: None,
                 interaction_route: None,
                 permission_id: "permission-ipc".to_owned(),
                 session_id,

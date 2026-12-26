@@ -2,7 +2,8 @@
 //!
 //! The question plugin owns its exchange schema; Atlas adapts its request payload into a
 //! terminal prompt and builds the plugin's documented response payload, as a renderer may for a
-//! plugin-owned schema. Exchanges of any other schema keep a generic fallback: the typed answer
+//! plugin-owned schema. What a native agent asks through its harness is one such question, answered
+//! with that schema's own payload. Exchanges of any other schema keep a generic fallback: the typed answer
 //! is sent as the response (JSON when it parses, else a string), or the exchange is cancelled.
 
 use std::collections::BTreeSet;
@@ -14,6 +15,9 @@ use serde_json::{Value, json};
 
 /// Exchange schema of the question plugin's requests.
 pub const QUESTION_SCHEMA: &str = "bcode.question.request";
+
+/// Exchange schema of what a native agent asks through its harness.
+pub const NATIVE_SCHEMA: &str = "bcode.harness.request";
 
 /// One choice of a question.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +70,11 @@ impl Prompt {
             && !questions.is_empty()
         {
             return Self::Questions(questions);
+        }
+        if interaction.exchange_schema.as_deref() == Some(NATIVE_SCHEMA)
+            && let Some(question) = interaction.snapshot.as_ref().and_then(parse_native)
+        {
+            return Self::Questions(vec![question]);
         }
         Self::Generic {
             title: interaction
@@ -133,6 +142,31 @@ fn parse_questions(payload: &Value) -> Option<Vec<Question>> {
             })
             .collect(),
     )
+}
+
+fn parse_native(payload: &Value) -> Option<Question> {
+    let choices = payload.get("choices").and_then(Value::as_array);
+    Some(Question {
+        header: None,
+        text: payload.get("question")?.as_str()?.to_owned(),
+        choices: choices
+            .into_iter()
+            .flatten()
+            .filter_map(|choice| {
+                Some(Choice {
+                    label: choice.get("label")?.as_str()?.to_owned(),
+                    value: choice.get("id")?.as_str()?.to_owned(),
+                    description: choice
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                })
+            })
+            .collect(),
+        multiple: false,
+        custom: true,
+        required: true,
+    })
 }
 
 /// The user's answer in progress for one question prompt.
@@ -283,6 +317,37 @@ impl Answer {
     }
 }
 
+/// `resolution` of a question prompt as `interaction` takes it: a native agent's request takes the
+/// id of a choice, a text, or both, and is cancelled rather than dismissed.
+#[must_use]
+pub fn resolution_for(
+    interaction: &InteractionViewSummary,
+    resolution: ToolExchangeResolution,
+) -> ToolExchangeResolution {
+    if interaction.exchange_schema.as_deref() != Some(NATIVE_SCHEMA) {
+        return resolution;
+    }
+    let ToolExchangeResolution::Responded { payload } = &resolution else {
+        return resolution;
+    };
+    let answer = &payload["questions"][0];
+    let mut native = serde_json::Map::new();
+    for (field, value) in [
+        ("choice", &answer["selected"][0]),
+        ("text", &answer["custom"]),
+    ] {
+        if value.is_string() {
+            native.insert(field.to_owned(), value.clone());
+        }
+    }
+    if native.is_empty() {
+        return ToolExchangeResolution::Cancelled;
+    }
+    ToolExchangeResolution::Responded {
+        payload: Value::Object(native),
+    }
+}
+
 /// The resolution sending a question prompt's answer.
 ///
 /// # Panics
@@ -313,12 +378,16 @@ pub fn generic_response(text: &str) -> ToolExchangeResolution {
 /// The interaction adapter capability Atlas declares while resolving `interaction`.
 ///
 /// The daemon refuses a resolution from a client that declares no adapter for the exchange's
-/// producer, schema and version. `None` when `interaction` lacks one of these.
+/// producer, schema and version. `None` when `interaction` lacks one of these, and for a native
+/// agent's request, which no plugin consumes.
 #[must_use]
 pub fn adapter_for(
     interaction: &InteractionViewSummary,
 ) -> Option<PluginInteractionAdapterCapability> {
     let schema = interaction.exchange_schema.clone()?;
+    if schema == NATIVE_SCHEMA {
+        return None;
+    }
     let version = interaction.exchange_schema_version?;
     Some(PluginInteractionAdapterCapability {
         producer_id: interaction.producer_id.clone()?,

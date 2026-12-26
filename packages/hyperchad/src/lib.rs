@@ -849,7 +849,10 @@ async fn hydrate_pending_permissions(
         .list_permissions()
         .await?
         .into_iter()
-        .filter(|permission| permission.is_addressed_to(session_id))
+        // The view has the native agent's own requests among its external interactions.
+        .filter(|permission| {
+            permission.native_request.is_none() && permission.is_addressed_to(session_id)
+        })
     {
         let title = Some(format!("Permission requested: {}", permission.tool_name));
         let detail = permission.policy_reason.clone();
@@ -1635,7 +1638,7 @@ async fn hydrate_pending_interactions(
     retire_stale_interaction_controllers(interaction_controllers, &pending_ids)?;
     for request in exchanges
         .into_iter()
-        .filter(|request| request.is_addressed_to(session_id))
+        .filter(|request| request.native_request.is_none() && request.is_addressed_to(session_id))
     {
         let exchange = request.request;
         let interaction_id = exchange.exchange_id.clone();

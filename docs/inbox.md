@@ -27,6 +27,29 @@ wait began when the source records one, and the actions that apply.
 Permissions and questions do not record when they were made; workflow gates report the start of
 their run.
 
+### Native agents
+
+What a native agent (Claude Code, Codex, Antigravity) asks through its own harness is listed
+beside what Bcode's tools ask, as soon as the daemon has recorded it. What the agent's rules or a
+permission bypass answer is not listed: the daemon delivers that answer, with or without a client.
+Only when it could not send it at all does the request appear here.
+
+* An approval is a `permission` with the native tool and its input. Approve or deny it like any
+  other; there is no rule to remember.
+* A question or a request for assistance is a `question`. Answer it in its session, or with
+  `bcode interaction respond <id> --payload <file>`. The payload names a `choice` by its id, gives
+  a free `text`, or both.
+
+Their ids start with `native-` and stay the same while the request waits. The answer goes to the
+native agent through the same admission as an answer in the session, from any directory.
+
+A native request takes one answer. When the answer was recorded but did not reach the native agent
+for certain, the request is no longer listed, and `bcode session activity` names it as an issue. If
+the agent still waits, interrupt its turn.
+
+Requests of native agents are listed only to clients that name `cap=native_requests` in their
+handshake, as every client of this version does. An older one shows them in its session view only.
+
 ### Workflow agent steps
 
 A workflow agent step whose session waits on a person appears here as that session's permission

@@ -80,6 +80,7 @@ fn owner_lookup_rejected(error: super::ManagedHarnessError) {
         super::ManagedHarnessError::Invalid => "invalid",
         super::ManagedHarnessError::Storage => "storage",
         super::ManagedHarnessError::StaleOwner => "stale_owner",
+        super::ManagedHarnessError::Unauthorized => "unauthorized",
         super::ManagedHarnessError::Conflict => "conflict",
         super::ManagedHarnessError::Uncertain => "uncertain",
         super::ManagedHarnessError::Unavailable => "unavailable",
@@ -102,7 +103,9 @@ impl Grant {
             ManagedCaller::Client(client) => self.check_bootstrap(state, *client).await?,
             // Re-admitted below against the child's recorded parent and workspace.
             ManagedCaller::ParentDelegation { .. } => {}
-            ManagedCaller::Invocation { .. } => return Err(()),
+            ManagedCaller::Invocation { .. }
+            | ManagedCaller::Decision { .. }
+            | ManagedCaller::HostDecision { .. } => return Err(()),
         }
         let hold = self.check_owner(state).await?;
         bridge_stage("grant_workspace_start");

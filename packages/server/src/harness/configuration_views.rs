@@ -578,7 +578,9 @@ pub(super) async fn for_caller(
 ) -> Result<PluginServiceConfigView, ManagedHarnessError> {
     match caller {
         ManagedCaller::Client(client) => for_client(state, *client).await,
-        ManagedCaller::Invocation { session_id, .. } => for_session(state, *session_id).await,
+        ManagedCaller::Invocation { session_id, .. }
+        | ManagedCaller::Decision { session_id, .. }
+        | ManagedCaller::HostDecision { session_id } => for_session(state, *session_id).await,
         ManagedCaller::ParentDelegation { parent } => for_session(state, *parent).await,
     }
 }

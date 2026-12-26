@@ -14,14 +14,16 @@
 //! client and no live native work, the daemon releases the session's native transport, so an
 //! idle native process never outlives its last client; reopening the session resumes it.
 //!
+//! What the host decided about a native approval, by the agent's policy or a permission bypass, is
+//! recorded with the page that raised it. The watch delivers it after that page whether or not a
+//! client is attached, or the agent would wait for an answer that nobody is asked for.
+//!
 //! A managed child that a parent session's tool call opened or continued (`harness.delegate`,
 //! `harness.continue`) usually has no attached client, yet it must keep running in the
 //! background: its native output, its approvals and its bridged Bcode tool calls are processed
-//! only while it is observed. The daemon therefore watches such a child itself under the
-//! parent's delegating authority until its native work settles. Approvals the agent's policy
-//! decides (including an inherited bypass) are answered under that authority. The idle
-//! transport is kept, so the parent can continue the child; a client attaching to the child
-//! replaces the delegated watch with its own.
+//! only while it is observed. The daemon therefore watches such a child itself until its native
+//! work settles. The idle transport is kept, so the parent can continue the child; a client
+//! attaching to the child replaces the delegated watch with its own.
 #[cfg(test)]
 #[path = "observation_watch_tests.rs"]
 mod tests;
@@ -187,15 +189,10 @@ impl ObservationWatches {
         });
     }
 
-    /// Watch `query`'s session, a managed child that `parent`'s tool call just opened or
+    /// Watch `query`'s session, a managed child that its parent's tool call just opened or
     /// continued, until its native work settles. Any live watch of the session (an attached
     /// client's, or an earlier delegated one) is kept.
-    pub fn start_delegated(
-        &self,
-        state: Weak<ServerState>,
-        parent: SessionId,
-        query: ManagedSessionPollRequest,
-    ) {
+    pub fn start_delegated(&self, state: Weak<ServerState>, query: ManagedSessionPollRequest) {
         let key = SessionId::from(query.session_id);
         let watch = {
             let Ok(mut live) = self.live.lock() else {
@@ -224,7 +221,7 @@ impl ObservationWatches {
         let live = Arc::clone(&self.live);
         let long_waits = Arc::clone(&self.long_waits);
         tokio::spawn(async move {
-            let stopped = drive_delegated(&state, parent, &query, &watch, &long_waits).await;
+            let stopped = drive_delegated(&state, &query, &watch, &long_waits).await;
             tracing::debug!(target: "bcode_server::harness", category = stopped, "delegated observation watch stopped");
             if let Ok(mut live) = live.lock()
                 && live
@@ -269,21 +266,24 @@ pub(super) fn next_delay(progress: usize, waited: bool, previous: Duration) -> D
     }
 }
 
-/// After a page for an admitted client: let the agent's policy answer the native approvals it
-/// decides, and send input queued while the native agent was busy. Whether either happened.
-async fn act_for_client(
+/// After a page: deliver what the host decided about the approvals in it, and for an admitted
+/// client send input queued while the native agent was busy. Whether either happened.
+async fn act_after_page(
     backend: &dyn crate::harness_dispatch::ManagedSessionBackend,
-    caller: &crate::harness_dispatch::ManagedCaller,
+    caller: Option<&crate::harness_dispatch::ManagedCaller>,
     session_id: SessionId,
 ) -> bool {
     let policy = backend
-        .apply_agent_policy(caller, session_id)
+        .apply_agent_policy(session_id)
         .await
         .unwrap_or(false);
-    let input = backend
-        .release_queued_input(caller, session_id)
-        .await
-        .unwrap_or(false);
+    let input = match caller {
+        Some(caller) => backend
+            .release_queued_input(caller, session_id)
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
     policy || input
 }
 
@@ -312,6 +312,7 @@ async fn drive(
     watch: &Watch,
     long_waits: &Arc<tokio::sync::Semaphore>,
 ) -> &'static str {
+    let session_id = SessionId::from(query.session_id);
     let mut delay = Duration::ZERO;
     let mut consecutive_failures: u32 = 0;
     loop {
@@ -337,16 +338,14 @@ async fn drive(
         let Some(backend) = live.managed_sessions.get().cloned() else {
             return "backend_unavailable";
         };
-        let admitted = live
-            .managed_ingestion_caller(SessionId::from(query.session_id), client)
-            .await;
+        let admitted = live.managed_ingestion_caller(session_id, client).await;
         drop(live);
-        if admitted.is_none() && !backend.native_session_busy(SessionId::from(query.session_id)) {
+        if admitted.is_none() && !backend.native_session_busy(session_id) {
             report(state, query, None);
             // Nothing needs the native process any more: release it so it does not hold this
             // daemon (or the conversation) until the daemon stops. Reopening resumes it.
             return match backend
-                .release_idle_transport(SessionId::from(query.session_id), query.generation)
+                .release_idle_transport(session_id, query.generation)
                 .await
             {
                 Ok(true) => "released_idle",
@@ -370,7 +369,7 @@ async fn drive(
         // canonical commit must complete before the next page acknowledges it.
         let result = match &caller {
             Some(caller) => backend.poll_observations(caller, query, wait).await,
-            // No client: the daemon observes its own session, and only observes.
+            // No client: the daemon observes its own session.
             None => backend.poll_owned_observations(query, wait).await,
         };
         drop(permit);
@@ -381,24 +380,14 @@ async fn drive(
                 let waited =
                     wait > 0 && started.elapsed() >= Duration::from_millis(u64::from(wait / 2));
                 delay = next_delay(progress, waited, delay);
-                // Effects run only for an admitted client; the daemon's own observation has
-                // none to run them for.
-                if let Some(caller) = &caller
-                    && act_for_client(backend.as_ref(), caller, SessionId::from(query.session_id))
-                        .await
-                {
+                if act_after_page(backend.as_ref(), caller.as_ref(), session_id).await {
                     delay = Duration::ZERO;
                 }
             }
             // The admitting client may have disconnected during the page; pick another
             // attached client (or observe as the daemon) before concluding the owner changed.
             Err(ManagedHarnessError::StaleOwner)
-                if state_changed_caller_or_left(
-                    state,
-                    SessionId::from(query.session_id),
-                    admitted,
-                )
-                .await =>
+                if state_changed_caller_or_left(state, session_id, admitted).await =>
             {
                 delay = MIN_IDLE_BACKOFF;
             }
@@ -421,17 +410,14 @@ async fn drive(
     }
 }
 
-/// Observe a delegated child as the daemon, answering policy-decided approvals under the
-/// parent's delegating authority, until its native work settles. The first page always runs, so
-/// a submission whose busy evidence is not committed yet is still observed.
+/// Observe a delegated child as the daemon until its native work settles. The first page always
+/// runs, so a submission whose busy evidence is not committed yet is still observed.
 async fn drive_delegated(
     state: &Weak<ServerState>,
-    parent: SessionId,
     query: &ManagedSessionPollRequest,
     watch: &Watch,
     long_waits: &Arc<tokio::sync::Semaphore>,
 ) -> &'static str {
-    let caller = crate::harness_dispatch::ManagedCaller::ParentDelegation { parent };
     let mut delay = Duration::ZERO;
     let mut consecutive_failures: u32 = 0;
     let mut first = true;
@@ -480,11 +466,7 @@ async fn drive_delegated(
                 let waited =
                     wait > 0 && started.elapsed() >= Duration::from_millis(u64::from(wait / 2));
                 delay = next_delay(progress, waited, delay);
-                if backend
-                    .apply_agent_policy(&caller, SessionId::from(query.session_id))
-                    .await
-                    .unwrap_or(false)
-                {
+                if act_after_page(backend.as_ref(), None, SessionId::from(query.session_id)).await {
                     delay = Duration::ZERO;
                 }
             }

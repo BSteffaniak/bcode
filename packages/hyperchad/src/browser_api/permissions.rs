@@ -216,6 +216,7 @@ mod tests {
                 checkpoint_digest: "a".repeat(64),
             },
             permission: PermissionSummary {
+                native_request: None,
                 permission_id: id.into(),
                 interaction_route: None,
                 session_id: session,

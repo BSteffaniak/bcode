@@ -681,6 +681,20 @@ pub struct PermissionSummary {
     /// What asks, when it is not a tool call ([`Self::tool_call_id`] is then empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<PermissionOwner>,
+    /// The native agent's own request this stands for, when a harness asks rather than a Bcode
+    /// tool ([`Self::tool_call_id`] is then empty). Views of the session that already present its
+    /// native requests leave this one out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_request: Option<NativeRequestIdentity>,
+}
+
+/// Identity of a native agent's request within its session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeRequestIdentity {
+    /// Ownership generation of the native conversation that asked.
+    pub generation: u64,
+    /// Id the harness gave the request.
+    pub request_id: String,
 }
 
 /// What a permission request belongs to when it is not a tool call.
@@ -851,6 +865,10 @@ pub struct PendingToolExchangeSummary {
     /// answer, so nothing waits for one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
+    /// The native agent's own request this stands for, when a harness asks rather than a Bcode
+    /// tool. Views of the session that already present its native requests leave this one out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_request: Option<NativeRequestIdentity>,
 }
 
 impl PendingToolExchangeSummary {
