@@ -230,7 +230,7 @@ fn preparation_asks_before_opening_outside_the_transcript() {
     assert!(!inline.requires_permission);
     assert_eq!(
         inline.descriptor,
-        json!({"artifact_root": "/tmp/artifacts"})
+        json!({"artifact_root": "/tmp/artifacts", "open": "inline"})
     );
 }
 
@@ -297,6 +297,89 @@ fn pages_the_tool_serves_have_their_components_and_belong_to_the_session() {
     assert!(plugin.server.take_messages("s1").serving);
     assert!(!plugin.server.take_messages("s2").serving);
     plugin.server.shutdown();
+}
+
+#[test]
+fn a_stored_place_outside_the_transcript_is_asked_about_and_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = PagePlugin::default();
+    let config = PluginPageConfig::default();
+    let open = json!({"page_id": "report"});
+    // Not written yet, and no target: nothing outside may open.
+    let unknown = prepare(PAGE_OPEN, open.clone(), &config, dir.path());
+    assert!(!unknown.requires_permission);
+    for (id, place) in [("report", "browser"), ("inside", "panel")] {
+        artifact_page(&plugin.invoke_tool(
+            &invocation(
+                PAGE_CREATE,
+                json!({"page_id": id, "html": "<p>x</p>", "policy": {"open": place}}),
+                dir.path(),
+            ),
+            &config,
+        ));
+    }
+    let refused = plugin.invoke_tool(
+        &prepared_invocation(PAGE_OPEN, open.clone(), &unknown),
+        &config,
+    );
+    assert!(
+        refused.is_error && refused.output.contains("call page_open again"),
+        "{}",
+        refused.output
+    );
+    assert!(!plugin.server.take_messages("s").serving, "nothing opened");
+
+    let descriptor = |preparation: &bcode_plugin_sdk::ToolPolicyPreparation| {
+        serde_json::from_value::<PageDescriptor>(preparation.descriptor.clone()).unwrap()
+    };
+    let browser = prepare(PAGE_OPEN, open.clone(), &config, dir.path());
+    assert!(browser.requires_permission);
+    assert_eq!(
+        browser.operation,
+        bcode_plugin_sdk::ToolPolicyOperation::Mutating
+    );
+    assert_eq!(
+        browser.summary.as_deref(),
+        Some("Opens page `report` in your browser")
+    );
+    assert_eq!(descriptor(&browser).open, Some(PageOpen::Browser));
+
+    let as_file = PluginPageConfig {
+        browser: Some("file".to_owned()),
+        ..PluginPageConfig::default()
+    };
+    let file = prepare(PAGE_OPEN, open, &as_file, dir.path());
+    assert!(file.requires_permission);
+    assert_eq!(descriptor(&file).open, Some(PageOpen::File));
+    assert!(file.summary.unwrap().starts_with("Exports page `report`"));
+
+    let panel = prepare(PAGE_OPEN, json!({"page_id": "inside"}), &config, dir.path());
+    assert!(!panel.requires_permission && panel.summary.is_none());
+}
+
+#[test]
+fn a_page_opens_where_the_preparation_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = PagePlugin::default();
+    let config = PluginPageConfig::default();
+    let create = |open: &str| json!({"page_id": "a", "html": "<p>x</p>", "policy": {"open": open}});
+    artifact_page(&plugin.invoke_tool(
+        &invocation(PAGE_CREATE, create("inline"), dir.path()),
+        &config,
+    ));
+    let preparation = prepare(PAGE_OPEN, json!({"page_id": "a"}), &config, dir.path());
+    assert!(!preparation.requires_permission);
+    // The stored place changes before the call runs.
+    std::fs::remove_dir_all(dir.path().join("pages")).unwrap();
+    artifact_page(&plugin.invoke_tool(
+        &invocation(PAGE_CREATE, create("browser"), dir.path()),
+        &config,
+    ));
+    let opened = plugin.invoke_tool(
+        &prepared_invocation(PAGE_OPEN, json!({"page_id": "a"}), &preparation),
+        &config,
+    );
+    assert!(opened.output.contains("Shown inline."), "{}", opened.output);
 }
 
 /// Answers from a fixed table and counts requests; never reaches the network.

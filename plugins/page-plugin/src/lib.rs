@@ -390,14 +390,18 @@ struct OpenArguments {
     target: Option<PageOpen>,
 }
 
-/// Preparation descriptor: the session's artifact root, when the session has one, and the
-/// external resources the invocation may fetch.
+/// Preparation descriptor: the session's artifact root, when the session has one, the
+/// external resources the invocation may fetch, and where a page opens.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct PageDescriptor {
     artifact_root: Option<PathBuf>,
     /// The session that owns the pages; it gets the messages a served page sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
+    /// Where `page_open` opens the page, as the approval names it. `None` when the call names
+    /// no target and the page did not exist yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open: Option<PageOpen>,
     /// URLs the invocation may fetch: allowed by `[page] sources`, or asked about (they are
     /// the preparation's web operations, which the approval covers).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -527,6 +531,60 @@ fn artifact_root(request: &bcode_tool::ToolPreparationRequest) -> Result<Option<
     Ok(Some(root))
 }
 
+/// Whether a page opened at `target` leaves the transcript, which needs the user's approval.
+const fn opens_outside(target: PageOpen) -> bool {
+    matches!(target, PageOpen::Browser | PageOpen::File)
+}
+
+/// The page a `page_open` call names: the version it asks for, else the latest.
+fn page_to_open(
+    store: &PageStore,
+    arguments: &OpenArguments,
+) -> Result<Option<PageVersionRecord>, String> {
+    let page_id = PageId::new(arguments.page_id.clone()).map_err(|error| error.to_string())?;
+    arguments
+        .version
+        .map_or_else(
+            || store.latest(&page_id),
+            |version| store.get(&page_id, bcode_page_models::PageVersion(version)),
+        )
+        .map_err(|error| error.to_string())
+}
+
+/// Where a `page_open` call opens its page: the target it names, else the one stored with the
+/// page. `None` when neither is known.
+fn open_target(
+    arguments: &OpenArguments,
+    store: Option<&PageStore>,
+    config: &PluginPageConfig,
+) -> Option<PageOpen> {
+    let target = arguments.target.or_else(|| {
+        store
+            .and_then(|store| page_to_open(store, arguments).ok().flatten())
+            .map(|record| record.policy.open)
+    })?;
+    Some(if target == PageOpen::Browser && config.browser_file() {
+        PageOpen::File
+    } else {
+        target
+    })
+}
+
+/// What the approval of opening `page_id` at `target` says.
+fn open_summary(page_id: &str, target: PageOpen) -> Option<String> {
+    let page = PageId::new(page_id).map_or_else(
+        |_| "a page".to_owned(),
+        |page_id| format!("page `{page_id}`"),
+    );
+    match target {
+        PageOpen::Browser => Some(format!("Opens {page} in your browser")),
+        PageOpen::File => Some(format!(
+            "Exports {page} to an .html file and opens it in your browser"
+        )),
+        PageOpen::Inline | PageOpen::Panel => None,
+    }
+}
+
 fn page_policy_operation(
     request: &bcode_tool::ToolPreparationRequest,
     definition: &ToolDefinition,
@@ -543,27 +601,34 @@ fn page_policy_operation(
                 store.as_ref(),
             )
         });
+    let opened = (definition.name == PAGE_OPEN)
+        .then(|| serde_json::from_value::<OpenArguments>(request.invocation.arguments.clone()))
+        .transpose()
+        .map_err(|error| format!("invalid {PAGE_OPEN} arguments: {error}"))?;
+    let open = opened
+        .as_ref()
+        .and_then(|arguments| open_target(arguments, store.as_ref(), config));
+    let summary = opened
+        .as_ref()
+        .zip(open)
+        .and_then(|(arguments, target)| open_summary(&arguments.page_id, target));
     let descriptor = PageDescriptor {
         artifact_root,
         session_id: bcode_tool::ToolSessionRuntimeContext::from_host_context(&request.host_context)
             .map(|context| context.session_id),
+        open,
         fetch: plan.allowed.iter().chain(&plan.asked).cloned().collect(),
         skipped: plan.skipped,
     };
     // Creating and updating pages writes only the session's own page store; fetching the
     // resources a page references reads the network (web operations the approval lists), and
     // opening a page in a browser or as a file is a user-visible side effect: both ask first.
-    let opens_outside = definition.name == PAGE_OPEN
-        && serde_json::from_value::<OpenArguments>(request.invocation.arguments.clone())
-            .map_err(|error| format!("invalid {PAGE_OPEN} arguments: {error}"))?
-            .target
-            .is_some_and(|target| matches!(target, PageOpen::Browser | PageOpen::File));
     let mut web = plan
         .asked
         .into_iter()
         .map(|url| bcode_plugin_sdk::ToolPolicyOperation::Web { url: Some(url) })
         .collect::<Vec<_>>();
-    let (requires_permission, operation) = if opens_outside {
+    let (requires_permission, operation) = if open.is_some_and(opens_outside) {
         (true, bcode_plugin_sdk::ToolPolicyOperation::Mutating)
     } else if web.len() > 1 {
         (
@@ -575,14 +640,16 @@ fn page_policy_operation(
     } else {
         (false, bcode_plugin_sdk::ToolPolicyOperation::ReadOnly)
     };
-    Ok(
-        bcode_plugin_sdk::ToolPolicyPreparation::new(requires_permission, operation)
-            .with_identity(bcode_plugin_sdk::ToolPolicyIdentity {
-                permission_category: Some("page".to_owned()),
-                ..bcode_plugin_sdk::ToolPolicyIdentity::default()
-            })
-            .with_descriptor(serde_json::to_value(descriptor).map_err(|error| error.to_string())?),
-    )
+    let preparation = bcode_plugin_sdk::ToolPolicyPreparation::new(requires_permission, operation)
+        .with_identity(bcode_plugin_sdk::ToolPolicyIdentity {
+            permission_category: Some("page".to_owned()),
+            ..bcode_plugin_sdk::ToolPolicyIdentity::default()
+        })
+        .with_descriptor(serde_json::to_value(descriptor).map_err(|error| error.to_string())?);
+    Ok(match summary {
+        Some(summary) => preparation.with_summary(summary),
+        None => preparation,
+    })
 }
 
 fn now_ms() -> u64 {
@@ -727,7 +794,13 @@ impl PagePlugin {
         let result = match invocation.name.as_str() {
             PAGE_CREATE => create(&store, invocation, config, &resources),
             PAGE_UPDATE => update(&store, invocation, &resources),
-            PAGE_OPEN => self.open(&store, &root, invocation, config, descriptor.session_id),
+            PAGE_OPEN => {
+                let place = OpenPlace {
+                    session_id: descriptor.session_id,
+                    prepared: descriptor.open,
+                };
+                self.open(&store, &root, invocation, config, place)
+            }
             name => Err(format!("unsupported page tool: {name}")),
         };
         result.unwrap_or_else(tool_error)
@@ -739,31 +812,30 @@ impl PagePlugin {
         root: &Path,
         invocation: &ToolInvocationRequest,
         config: &PluginPageConfig,
-        session: Option<String>,
+        place: OpenPlace,
     ) -> Result<ToolInvocationResponse, String> {
         let arguments: OpenArguments = serde_json::from_value(invocation.arguments.clone())
             .map_err(|error| format!("invalid {PAGE_OPEN} arguments: {error}"))?;
-        let page_id = PageId::new(arguments.page_id).map_err(|error| error.to_string())?;
-        let record = arguments
-            .version
-            .map_or_else(
-                || store.latest(&page_id),
-                |version| store.get(&page_id, bcode_page_models::PageVersion(version)),
-            )
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| not_in_session(&page_id))?;
-        let target = arguments.target.unwrap_or(record.policy.open);
-        let target = if target == PageOpen::Browser && config.browser_file() {
-            PageOpen::File
-        } else {
-            target
+        let page_id = PageId::new(arguments.page_id.clone()).map_err(|error| error.to_string())?;
+        let record = page_to_open(store, &arguments)?.ok_or_else(|| not_in_session(&page_id))?;
+        let target = match place.prepared {
+            Some(target) => target,
+            // The page did not exist when the user could have been asked.
+            None if opens_outside(record.policy.open) => {
+                return Err(format!(
+                    "page `{page_id}` opens outside the transcript, which the user was not asked \
+                     about because the page did not exist when this call was prepared; call \
+                     {PAGE_OPEN} again"
+                ));
+            }
+            None => record.policy.open,
         };
         let page = store.page_ref(&record).map_err(|error| error.to_string())?;
         let note = match target {
             PageOpen::Inline => "Shown inline.".to_owned(),
             PageOpen::Panel => "The reader can open it in a panel with `p`.".to_owned(),
             PageOpen::Browser => {
-                let url = self.serve_record(store, root, &record, config, session)?;
+                let url = self.serve_record(store, root, &record, config, place.session_id)?;
                 open::that_detached(&url)
                     .map_err(|error| format!("cannot open a browser: {error}"))?;
                 format!("Opened in the browser at {url}.")
@@ -838,6 +910,14 @@ impl PagePlugin {
             .map_err(|error| author::Error::service("serve_failed", error.to_string()))?;
         Ok(ServePageResponse { url })
     }
+}
+
+/// Where `page_open` opens a page, decided at preparation.
+struct OpenPlace {
+    /// The session that owns the page.
+    session_id: Option<String>,
+    /// The target the approval covers, when it was known.
+    prepared: Option<PageOpen>,
 }
 
 /// What an invocation may fetch, decided at preparation.
