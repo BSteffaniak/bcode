@@ -154,6 +154,11 @@ async fn attachment_race(projection: bool, refresh: bool, change: BindingChange)
         assert_eq!(result.is_ok(), matches!(change, BindingChange::None));
         if let Err(error) = result {
             assert!(matches!(error, ClientError::Protocol(_)));
+            assert_eq!(
+                super::super::super::ManagedSessionClient::binding_changed_while_attaching(&error),
+                !matches!(change, BindingChange::Owner),
+                "another session is no new binding of this one"
+            );
         }
         server.await.unwrap();
     };

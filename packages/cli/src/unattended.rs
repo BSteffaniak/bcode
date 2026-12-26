@@ -809,7 +809,8 @@ pub async fn attend(session_id: SessionId) -> Result<(), CliError> {
 type Attached = (ManagedSessionConnection, ManagedSessionCommandHandle);
 
 /// Do something with a session that the daemon may be letting go of. It does that when the last
-/// client leaves, and attaching fails until it is done, so that is tried again.
+/// client leaves, and attaching fails until it is done, so that is tried again. So is an attach
+/// during which the agent confirmed its conversation, as it does at the start of its first turn.
 async fn once_let_go<T, F>(mut attempt: impl FnMut() -> F) -> Result<T, bcode_client::ClientError>
 where
     F: Future<Output = Result<T, bcode_client::ClientError>> + Send,
@@ -817,8 +818,11 @@ where
     let mut tries = 1;
     loop {
         match attempt().await {
-            Err(bcode_client::ClientError::Server { code, .. })
-                if code == "managed_session_storage_unavailable" && tries < TRIES =>
+            Err(error)
+                if tries < TRIES
+                    && (ManagedSessionClient::binding_changed_while_attaching(&error)
+                        || matches!(&error, bcode_client::ClientError::Server { code, .. }
+                            if code == "managed_session_storage_unavailable")) =>
             {
                 tries += 1;
                 tokio::time::sleep(Duration::from_secs(1)).await;

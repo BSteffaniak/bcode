@@ -71,6 +71,10 @@ fn invalid() -> ClientError {
     ClientError::Protocol("managed attachment requires the exact canonical managed session".into())
 }
 
+/// Said when the owner or native target is another one after attaching than before.
+const BINDING_CHANGED: &str =
+    "the managed session changed its owner or native target while attaching";
+
 fn select_terminal_auth_interface(
     plugin_id: &str,
     services: &[bcode_plugin_sdk::application::PluginServiceSummary],
@@ -105,7 +109,7 @@ fn verify_attachment_binding(
 ) -> Result<(), ClientError> {
     verify_binding(expected.session_id.into(), actual)?;
     if actual.instance != expected.instance || actual.target != expected.target {
-        return Err(invalid());
+        return Err(ClientError::Protocol(BINDING_CHANGED.into()));
     }
     Ok(())
 }
@@ -125,6 +129,14 @@ fn event_matches(session_id: SessionId, event: &Event) -> bool {
 }
 
 impl ManagedSessionClient {
+    /// Whether attaching failed only because the binding changed meanwhile, as it does when the
+    /// native agent confirms a conversation that was only prepared. Another attach reads the new
+    /// binding.
+    #[must_use]
+    pub fn binding_changed_while_attaching(error: &ClientError) -> bool {
+        matches!(error, ClientError::Protocol(message) if message == BINDING_CHANGED)
+    }
+
     /// Attach one bounded canonical projection with input history using the ordinary attach path.
     /// # Errors
     /// Rejects absent, foreign or changed managed bindings, attach admission and transport errors.
