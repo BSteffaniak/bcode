@@ -1557,7 +1557,8 @@ pub enum Request {
         provider_id: String,
         tools: Vec<bcode_tool::client_tool::ClientToolDescriptor>,
     },
-    /// Offer this connection's registered tools in a session; the most recent claim routes.
+    /// Offer this connection's registered tools in a session; the most recent claim of each
+    /// provider routes.
     ClaimClientToolSession {
         session_id: SessionId,
     },
@@ -1845,8 +1846,8 @@ pub struct ServerStatus {
     /// Why the daemon currently refuses idle-only shutdown, if anything blocks it.
     #[serde(default)]
     pub idle_shutdown_blocker: Option<String>,
-    /// The sessions whose work blocks idle-only shutdown. Empty while something blocks it that
-    /// belongs to no session.
+    /// The sessions whose work blocks idle-only shutdown. Something that belongs to no session
+    /// can block it too, whether or not this is empty.
     #[serde(default)]
     pub idle_shutdown_blocking_sessions: Vec<SessionId>,
     /// Each connected client; being connected does not block idle shutdown.
