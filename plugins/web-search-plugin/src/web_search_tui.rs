@@ -1,4 +1,4 @@
-//! Native TUI rendering for web search and fetch visuals.
+//! Native TUI rendering for web search, fetch, status and URL inspection visuals.
 
 use bcode_tui_components::compact::truncate_width;
 use bcode_tui_components::tool_card::{
@@ -7,7 +7,7 @@ use bcode_tui_components::tool_card::{
 use bmux_tui::prelude::{Line, Span};
 use serde_json::Value;
 
-/// Web search/fetch TUI visual adapter.
+/// TUI visual adapter for web search, fetch, status and URL inspection cards.
 pub struct WebSearchTuiVisualAdapter;
 
 impl bcode_plugin_sdk::tui::PluginTuiVisualAdapter for WebSearchTuiVisualAdapter {

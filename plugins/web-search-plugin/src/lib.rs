@@ -1,3 +1,6 @@
+//! Bundled Bcode plugin that provides the `web.search`, `web.fetch`, `web.status` and
+//! `web.inspect` tools.
+
 #![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
@@ -91,7 +94,8 @@ fn progress_lifecycle_event(
     }
 }
 
-/// web search plugin.
+/// Plugin that serves the web tools and contributes authentication for the API-key search
+/// providers. `web.search` is listed only when a search provider can be selected.
 #[derive(Default)]
 pub struct WebSearchPlugin {
     runtime: RetainedRuntime,
@@ -3002,6 +3006,8 @@ const fn tool_error(output: String) -> ToolInvocationResponse {
     }
 }
 
+/// Builds the TUI registry that renders the web tools' request and result cards, under the
+/// visual adapter IDs declared in the plugin manifest.
 #[cfg(feature = "frontend")]
 #[must_use]
 pub fn web_search_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
