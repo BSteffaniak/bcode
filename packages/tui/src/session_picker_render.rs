@@ -54,24 +54,6 @@ pub fn render_picker_with_keymap(
         render_scope_controls(app.all_directories(), inner, frame, theme, keymap);
     }
     let bottom_y = render_picker_status(inner, app.status(), theme.muted, frame, theme);
-    if let Some((session, warnings)) = app.last_import()
-        && !warnings.is_empty()
-    {
-        let warning_text = format_import_warnings(session, warnings);
-        let warning_y = bottom_y.saturating_sub(1);
-        if warning_y > list_y {
-            frame.write_line_with_fallback_style(
-                LocalRect::terminal(bmux_tui::geometry::Rect::new(
-                    inner.x.saturating_add(1),
-                    warning_y,
-                    inner.width.saturating_sub(2),
-                    1,
-                )),
-                &Line::from_spans(vec![Span::styled(warning_text, theme.muted)]),
-                Style::new(),
-            );
-        }
-    }
     let preview_reserved = if mode == SessionPickerMode::TranscriptSearch {
         let preview_y = bottom_y.saturating_sub(1);
         if preview_y > list_y {
@@ -217,36 +199,6 @@ fn header_line_with_keymap(mode: SessionPickerMode, keymap: &super::keymap::Bmux
         Span::styled("SESSIONS", Style::new().add_modifier(Modifier::BOLD)),
         Span::raw(help),
     ])
-}
-
-fn format_import_warnings(
-    session: &bcode_session_models::SessionSummary,
-    warnings: &[bcode_ipc::SessionImportWarning],
-) -> String {
-    let source = session
-        .import
-        .as_ref()
-        .map_or("external", |import| import.source_id.as_str());
-    let details = warnings
-        .iter()
-        .take(3)
-        .map(|warning| {
-            warning.count.map_or_else(
-                || warning.message.clone(),
-                |count| format!("{} ({count})", warning.message),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    let suffix = if warnings.len() > 3 {
-        format!("; +{} more", warnings.len() - 3)
-    } else {
-        String::new()
-    };
-    format!(
-        "Imported [{source}] with {} warnings: {details}{suffix}; cancel dismisses.",
-        warnings.len()
-    )
 }
 
 #[cfg(test)]
