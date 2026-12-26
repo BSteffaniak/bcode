@@ -135,8 +135,9 @@ impl ObservedDatabase {
     /// Wrap a database with centralized observability.
     ///
     /// Measurements go to `metrics`; nothing is recorded while it is disabled. `role` and `backend`
-    /// label the operation metrics, but not the `database.physical.*` duration histograms. Use
-    /// fixed, low-cardinality names for both, never user data.
+    /// label only the `database.operation.timeline` events, emitted for failed operations and those
+    /// taking at least 100 ms, not the counters or histograms. Those events also carry table names
+    /// as given. Use fixed, low-cardinality names for all three, never user data.
     #[must_use]
     pub fn new(
         inner: Box<dyn Database>,
