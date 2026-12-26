@@ -8,6 +8,11 @@ routing policy.
 The initial implementation is Rust-first and follows the workspace/package
 patterns used by the sibling projects in this checkout.
 
+The crate in this directory, `brouter_router`, is only the routing engine and
+makes no provider calls. Build one with `Router::new(models, objective)` and call
+`route_chat(&request, is_first_message)` to get a `RoutingDecision`. The service
+described below is run through `brouter_cli`.
+
 ## Goals
 
 - Provide a local OpenAI-compatible API surface.
@@ -37,7 +42,7 @@ patterns used by the sibling projects in this checkout.
 `/v1/chat/completions` supports non-streaming and streaming OpenAI-compatible
 upstreams, provider timeouts, fallback attempts for retryable failures,
 provider cooldowns after repeated failures, Anthropic non-streaming and streaming
-conversion, OpenAI-compatible embeddings forwarding, configurable scoring/routing rules, named routing profiles with allow/deny policy, context-window safety for session-aware model switching, cached live provider/account introspection with periodic and manual refresh, quota-aware dynamic policy, virtual service-tier/reasoning route variants for supported providers, a default opt-out LLM judge for close routing decisions, generic model/provider route attributes, and SQLite telemetry via
+conversion, OpenAI-compatible embeddings forwarding, configurable scoring/routing rules, named routing profiles with allow/deny policy, context-window safety for session-aware model switching, cached live provider/account introspection with periodic and manual refresh, quota-aware dynamic policy, virtual service-tier/reasoning route variants for supported providers, a configurable [LLM judge](#llm-judge) for close routing decisions, generic model/provider route attributes, and SQLite telemetry via
 `switchy_database`. Successful chat responses include brouter headers such as
 `x-brouter-request-id`, `x-brouter-event-id`, `x-brouter-selected-model`,
 `x-brouter-provider`, `x-brouter-service-tier`, `x-brouter-reasoning-effort`,
@@ -102,7 +107,8 @@ Unless configured otherwise, the telemetry database (`brouter.db`), log file
 (`brouter.log`), and introspection cache (`introspection.json`) are stored in
 `router/` under the Bcode state directory: `$BCODE_STATE_DIR`, else
 `$XDG_STATE_HOME/bcode`, else `~/.local/state/bcode`. Set `BROUTER_LOG_FILE` to
-another path, or to `off` to log to standard output.
+another path, or to `off` to log to standard output. The example config sets
+`database_path = "brouter.db"`, which puts the database in the working directory.
 
 Then point an OpenAI-compatible client at:
 
@@ -123,8 +129,9 @@ cargo run -p brouter_cli -- doctor --config brouter.toml
 unknown capabilities, missing provider environment variables, unknown rule
 intents/objectives, OpenAI-compatible providers without a `base_url`, and
 `local_only` rules without a local model. `--strict` turns those warnings into a
-non-zero exit. `doctor` also checks provider `/models` reachability. The full
-configuration schema is documented in `docs/config.md`.
+non-zero exit. `doctor` also checks provider `/models` reachability. Most of the
+configuration schema is documented in `docs/config.md`;
+`config/models/src/lib.rs` defines all of it.
 
 ## Credentials and route explanation
 
@@ -140,12 +147,42 @@ brouter auth openaicom login
 
 To use a stored API key, set `api_key_env` and `auth_profile` on the provider.
 The environment variable takes precedence when it is set.
+`api_key_env` must match the name the login stored:
+
+| Login | Default `auth_profile` | `api_key_env` |
+| --- | --- | --- |
+| `openrouter` | `openrouter` | `OPENROUTER_API_KEY` |
+| `opencode-zen` | `opencode-zen` | `OPENCODE_API_KEY` |
+| `openaicom` | `openai` | `OPENAI_API_KEY` |
+
+`check-config` and `doctor` look for these keys only in the environment. With a
+stored key alone, `check-config` warns (and fails with `--strict`), and `doctor`
+reports the provider as failed. An `openai-codex` provider needs
+`kind = "openai-codex"` and `auth_profile = "openai-max"` (the login's default),
+but no `api_key_env`.
 
 To see how a prompt would be routed:
 
 ```sh
 brouter route --config brouter.toml "debug this Rust compile error"
 ```
+
+## LLM judge
+
+The judge that brouter picks by default does not fire on its own. To have close
+decisions re-evaluated, configure one, naming one of your models:
+
+```toml
+[router.llm_judge]
+model = "cheap_cloud"
+trigger = { score_gap_threshold = 5.0 }
+output = { max_tokens = 4096 }
+```
+
+Include both `trigger` and `output`: without them the threshold and the response
+token limit are zero. `brouter route` also calls the judge when it fires, or
+always with `--judge`, and sends it the prompt text. The server sends the judge
+the detected intent and reasoning level instead of the prompt.
 
 ## Session routing timeline
 
@@ -273,7 +310,8 @@ WantedBy=multi-user.target
 ## Nix usage
 
 Nix is not required for building or running brouter. The repository's flake
-provides only a development shell.
+provides only a development shell. The shell does not include Clippier, so install
+it separately.
 
 For development with Nix, prefix the development commands with `nix develop -c`:
 
