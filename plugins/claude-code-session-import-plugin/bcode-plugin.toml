@@ -1,0 +1,18 @@
+id      = "bcode.claude-code-session-import"
+name    = "Bcode Claude Code Session Import Plugin"
+version = "0.0.1"
+
+[[services]]
+class        = "query"
+description  = "Discover and load Claude Code sessions for one-time import into Bcode"
+interface_id = "session-import/v1"
+name         = "Claude Code Session Import"
+
+[concurrency]
+max  = 2
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_claude_code_session_import_plugin.dylib"
+type        = "native"

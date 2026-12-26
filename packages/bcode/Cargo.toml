@@ -333,6 +333,14 @@ static-bundled-openai-compatible-provider-plugin = [
     "openai-compatible-provider",
     "bcode_bundled_plugins/static-bundled-openai-compatible-provider-plugin",
 ]
+static-bundled-claude-code-session-import-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-claude-code-session-import-plugin",
+]
+static-bundled-codex-session-import-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-codex-session-import-plugin",
+]
 static-bundled-opencode-session-import-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-opencode-session-import-plugin",
