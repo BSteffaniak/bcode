@@ -420,6 +420,13 @@ Antigravity's ACP request ids restart with every `agy` process, so its frames ar
 If the daemon cannot record a managed conversation's native output, its observation watch logs
 `managed observation watch page failed` (`bcode_server::harness`, on by default at warn) and
 an attaching client shows the daemon's error code and pauses instead of reattaching repeatedly.
+The watch keeps trying, with a growing delay, and carries on where it stopped as soon as a page
+is recorded. This includes a page that conflicts with what the adapter or the store holds, since
+the native agent runs on and waits for answers. Only a changed owner, or a request that the
+adapter does not support or refuses as invalid, ends the watch. After three failed pages in a row,
+or when a failure other than a changed owner ended the watch, the session's activity
+(`bcode session activity`) reports the issue `the native agent's output is not being recorded`
+until a page is recorded again.
 
 ## Authentication and billing
 

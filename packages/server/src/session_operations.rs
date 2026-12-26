@@ -2660,6 +2660,7 @@ async fn resolved_activity_by_id(
         }
     }
     add_waiting(state, session_id, &mut states, &mut evidence).await;
+    issues.extend(state.observation_failures.issue(session_id));
     if !evidence.counts_complete {
         // A released session can have a verified outcome but no local stream.
         // Do not excuse gaps in a stream we actually observed or work overflows.

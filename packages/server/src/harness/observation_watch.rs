@@ -49,8 +49,70 @@ const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 /// While a page keeps failing, warn on the first failure and then once per this many, so a
 /// session whose native output cannot be recorded is visible without flooding the log.
 const FAILURE_WARN_INTERVAL: u32 = 20;
+/// Pages that fail in a row before the session reports that it is not being recorded. A
+/// single failure is usually mended by the next page.
+const REPORTED_FAILURES: u32 = 3;
 
 type WatchKey = SessionId;
+
+/// Sessions whose native output this daemon tries to record and cannot, with the reason.
+///
+/// While a session is in here its recorded history and activity are out of date, and a request
+/// its native agent waits on may be missing, so its activity reports the failure.
+#[derive(Debug, Default)]
+pub struct ObservationFailures(Mutex<BTreeMap<SessionId, ManagedHarnessError>>);
+
+impl ObservationFailures {
+    /// What to tell the user about `session_id`, when its native output is not being recorded.
+    pub(crate) fn issue(&self, session_id: SessionId) -> Option<String> {
+        let error = *self.0.lock().ok()?.get(&session_id)?;
+        Some(format!(
+            "{session_id}: the native agent's output is not being recorded ({error}); what it \
+             does and asks for may be missing here"
+        ))
+    }
+
+    /// Replace the session's failure; whether that changed anything.
+    fn set(&self, session_id: SessionId, failure: Option<ManagedHarnessError>) -> bool {
+        let Ok(mut failures) = self.0.lock() else {
+            return false;
+        };
+        let previous = match failure {
+            Some(error) => failures.insert(session_id, error),
+            None => failures.remove(&session_id),
+        };
+        drop(failures);
+        previous != failure
+    }
+}
+
+/// Record whether the session's native output is being recorded, and refresh its activity.
+fn report(
+    state: &Weak<ServerState>,
+    query: &ManagedSessionPollRequest,
+    failure: Option<ManagedHarnessError>,
+) {
+    let session_id = SessionId::from(query.session_id);
+    if let Some(live) = state.upgrade()
+        && live.observation_failures.set(session_id, failure)
+    {
+        live.activity_changes.for_session(session_id).notify();
+    }
+}
+
+/// Report the failure that ended a watch. A changed owner is not one: whoever owns the session
+/// now records it.
+fn report_stopped(
+    state: &Weak<ServerState>,
+    query: &ManagedSessionPollRequest,
+    error: ManagedHarnessError,
+) {
+    report(
+        state,
+        query,
+        (error != ManagedHarnessError::StaleOwner).then_some(error),
+    );
+}
 
 struct Watch {
     generation: u64,
@@ -185,13 +247,15 @@ impl ObservationWatches {
 }
 
 /// Whether a failed page ends the watch rather than being retried.
+///
+/// A conflict is retried: it says that this page did not fit what the adapter or the store
+/// holds, which the next page can mend, while the native agent runs on and waits for answers.
 const fn terminal(error: ManagedHarnessError) -> bool {
     matches!(
         error,
         ManagedHarnessError::StaleOwner
             | ManagedHarnessError::Invalid
             | ManagedHarnessError::Unsupported
-            | ManagedHarnessError::Conflict
     )
 }
 
@@ -278,6 +342,7 @@ async fn drive(
             .await;
         drop(live);
         if admitted.is_none() && !backend.native_session_busy(SessionId::from(query.session_id)) {
+            report(state, query, None);
             // Nothing needs the native process any more: release it so it does not hold this
             // daemon (or the conversation) until the daemon stops. Reopening resumes it.
             return match backend
@@ -312,6 +377,7 @@ async fn drive(
         match result {
             Ok(progress) => {
                 consecutive_failures = 0;
+                report(state, query, None);
                 let waited =
                     wait > 0 && started.elapsed() >= Duration::from_millis(u64::from(wait / 2));
                 delay = next_delay(progress, waited, delay);
@@ -338,6 +404,7 @@ async fn drive(
             }
             Err(error) if terminal(error) => {
                 tracing::warn!(target: "bcode_server::harness", category = %error, "managed observation watch stopped by a failed page");
+                report_stopped(state, query, error);
                 return "owner_or_caller_changed";
             }
             Err(error) => {
@@ -345,6 +412,9 @@ async fn drive(
                     tracing::warn!(target: "bcode_server::harness", category = %error, consecutive_failures = consecutive_failures + 1, "managed observation watch page failed; native output is not being recorded");
                 }
                 consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= REPORTED_FAILURES {
+                    report(state, query, Some(error));
+                }
                 delay = (delay * 2).clamp(MIN_FAILURE_BACKOFF, MAX_FAILURE_BACKOFF);
             }
         }
@@ -406,6 +476,7 @@ async fn drive_delegated(
         match result {
             Ok(progress) => {
                 consecutive_failures = 0;
+                report(state, query, None);
                 let waited =
                     wait > 0 && started.elapsed() >= Duration::from_millis(u64::from(wait / 2));
                 delay = next_delay(progress, waited, delay);
@@ -419,6 +490,7 @@ async fn drive_delegated(
             }
             Err(error) if terminal(error) => {
                 tracing::debug!(target: "bcode_server::harness", category = %error, "delegated observation watch stopped by a failed page");
+                report_stopped(state, query, error);
                 return "owner_changed";
             }
             Err(error) => {
@@ -426,6 +498,9 @@ async fn drive_delegated(
                     tracing::warn!(target: "bcode_server::harness", category = %error, consecutive_failures = consecutive_failures + 1, "delegated observation watch page failed; the child's native output is not being recorded");
                 }
                 consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= REPORTED_FAILURES {
+                    report(state, query, Some(error));
+                }
                 delay = (delay * 2).clamp(MIN_FAILURE_BACKOFF, MAX_FAILURE_BACKOFF);
             }
         }

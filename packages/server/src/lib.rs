@@ -508,6 +508,8 @@ pub struct ServerState {
     progress_observations: StdMutex<session_progress::SessionProgressRegistry>,
     activity_observations: Mutex<session_activity::ActivityObservations>,
     activity_changes: ActivityChanges,
+    /// Managed sessions whose native output cannot be recorded at present.
+    observation_failures: harness::ObservationFailures,
     /// Bumped when a client connects or disconnects. Only runtime quiescence (which counts
     /// clients) depends on it; session activity never does, so connection churn cannot
     /// recompute activity watches.
@@ -1926,6 +1928,7 @@ impl ServerState {
             session_subscriptions: session_subscriptions::SessionSubscriptionHub::default(),
             plugin_notifications: Arc::default(),
             activity_changes: activity_changes.clone(),
+            observation_failures: harness::ObservationFailures::default(),
             client_presence: tokio::sync::watch::channel(0).0,
             model_selection_gates: Mutex::default(),
             turn_admission_locks: Mutex::default(),

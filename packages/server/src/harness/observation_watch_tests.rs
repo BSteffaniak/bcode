@@ -29,7 +29,6 @@ fn ownership_and_shape_failures_end_the_watch_but_transient_failures_retry() {
         ManagedHarnessError::StaleOwner,
         ManagedHarnessError::Invalid,
         ManagedHarnessError::Unsupported,
-        ManagedHarnessError::Conflict,
     ] {
         assert!(terminal(error));
     }
@@ -38,6 +37,7 @@ fn ownership_and_shape_failures_end_the_watch_but_transient_failures_retry() {
         ManagedHarnessError::Deadline,
         ManagedHarnessError::Unavailable,
         ManagedHarnessError::Uncertain,
+        ManagedHarnessError::Conflict,
     ] {
         assert!(!terminal(error));
     }
@@ -232,6 +232,58 @@ mod drive {
                 .iter()
                 .all(|wait| *wait == WATCH_WAIT_MILLIS)
         );
+    }
+
+    /// What the session's activity reports as wrong.
+    async fn issues(state: &crate::ServerState, session: SessionId) -> Vec<String> {
+        let mut issues = Vec::new();
+        crate::session_operations::activities_by_id(state, &[(session, None)], false, &mut issues)
+            .await;
+        issues.retain(|issue| issue.contains("is not being recorded"));
+        issues
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_page_does_not_end_the_observation() {
+        let (state, backend, query) =
+            fixture(vec![Ok(1), Err(ManagedHarnessError::Conflict), Ok(1)]);
+        let session = SessionId::from(query.session_id);
+        let watches = ObservationWatches::default();
+        let client = ClientId::new();
+        connect(&state, client, None).await;
+        watches.start(Arc::downgrade(&state), client, query);
+        until(|| backend.waits.lock().unwrap().len() == 4).await;
+        assert_eq!(live(&watches), 1);
+        assert_eq!(issues(&state, session).await, Vec::<String>::new());
+        watches.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_be_observed_says_so_until_it_can() {
+        let mut script = vec![Err(ManagedHarnessError::Conflict); 4];
+        script.push(Ok(1));
+        let (state, backend, query) = fixture(script);
+        let session = SessionId::from(query.session_id);
+        let watches = ObservationWatches::default();
+        let client = ClientId::new();
+        connect(&state, client, None).await;
+        watches.start(Arc::downgrade(&state), client, query.clone());
+        until(|| backend.waits.lock().unwrap().len() == 4).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(issues(&state, session).await.len(), 1);
+        until(|| backend.waits.lock().unwrap().len() == 6).await;
+        assert_eq!(issues(&state, session).await, Vec::<String>::new());
+        watches.shutdown();
+
+        // A failure that no retry can mend ends the watch, and the session goes on saying so.
+        backend
+            .script
+            .lock()
+            .unwrap()
+            .push_back(Err(ManagedHarnessError::Invalid));
+        watches.start(Arc::downgrade(&state), client, query);
+        until(|| live(&watches) == 0).await;
+        assert_eq!(issues(&state, session).await.len(), 1);
     }
 
     #[tokio::test]
