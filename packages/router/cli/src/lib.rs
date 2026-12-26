@@ -24,7 +24,7 @@ use brouter_config::{
 };
 use brouter_config_models::BrouterConfig;
 use brouter_introspection_models::IntrospectionRequest;
-use brouter_provider::{ProviderCheck, ProviderClient, ProviderRegistry};
+use brouter_provider::{ProviderCheck, ProviderClient, ProviderRegistry, default_auth_vault_path};
 use brouter_provider_models::ProviderId;
 use brouter_server::ExplainOptions;
 use brouter_telemetry::TelemetryStore;
@@ -1487,21 +1487,6 @@ fn chatgpt_account_id_from_access_token(token: &str) -> Option<String> {
         })
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned)
-}
-
-fn default_auth_vault_path() -> PathBuf {
-    if let Ok(path) = std::env::var("BROUTER_AUTH_VAULT") {
-        return PathBuf::from(path);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("brouter")
-            .join("auth")
-            .join("vault");
-    }
-    PathBuf::from("brouter-auth-vault")
 }
 
 fn unix_timestamp() -> u64 {

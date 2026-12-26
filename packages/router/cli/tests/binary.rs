@@ -293,6 +293,46 @@ fn doctor_passes_for_working_providers_of_each_kind() {
     );
 }
 
+#[test]
+fn the_vault_variable_can_start_with_a_tilde() {
+    let url = provider_with_key("right-key");
+    let home = Home::new(&format!(
+        r#"
+        [providers.key]
+        base_url = "{url}/v1"
+        api_key_env = "OPENROUTER_API_KEY"
+        auth_profile = "openrouter"
+        [providers.codex]
+        kind = "openai-codex"
+        auth_profile = "codex"
+        introspection = {{ usage_endpoints = ["{url}/usage"] }}
+        "#
+    ));
+    store_credentials(
+        &home,
+        "codex",
+        "BROUTER_OPENAI_CODEX_ACCESS_TOKEN",
+        "right-key",
+    );
+    std::fs::rename(home.path(".local/state/brouter/auth/vault"), home.path("v"))
+        .expect("the vault should be moved");
+    let run = |arguments: &[&str]| {
+        let output = home
+            .command(arguments)
+            .env("BROUTER_AUTH_VAULT", "~/v")
+            .output()
+            .expect("brouter should run");
+        let shown = text(&output.stdout) + &text(&output.stderr);
+        assert!(output.status.success(), "{shown}");
+        shown
+    };
+
+    run(&["auth", "openrouter", "login", "--api-key", "right-key"]);
+    let shown = run(&["doctor"]);
+    assert_eq!(shown.matches(": ok (reachable").count(), 2, "{shown}");
+    assert!(!home.path("~").exists());
+}
+
 /// Runs `doctor --json` with a right and a wrong key and returns its success and report.
 fn doctor_report(home: &Home, proxy: &str) -> (bool, Value) {
     let output = home

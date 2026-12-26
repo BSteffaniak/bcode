@@ -13,6 +13,7 @@ mod openai_codex;
 mod sse;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use brouter_api_models::{ChatCompletionRequest, EmbeddingsRequest, ReasoningEffort};
@@ -1380,9 +1381,7 @@ fn resolve_api_key_from_provider(
         let vault = provider
             .auth_vault_path
             .as_ref()
-            .map_or_else(default_provider_auth_vault_path, |path| {
-                expand_tilde_path(path)
-            });
+            .map_or_else(default_auth_vault_path, |path| expand_home(path));
         let vault_display = vault.display().to_string();
         let store = sshenv_vault::SshenvStore::new(sshenv_vault::SshenvStoreConfig::new(&vault));
         let values = store
@@ -1411,23 +1410,28 @@ fn resolve_api_key_from_provider(
     ))
 }
 
-#[allow(clippy::or_fun_call, clippy::unnecessary_fallible_conversions)]
-fn default_provider_auth_vault_path() -> std::path::PathBuf {
-    let default = {
-        let home = std::env::var("HOME").unwrap_or_default();
-        std::path::PathBuf::from(home).join(".local/state/brouter/auth/vault")
-    };
-    std::env::var("BROUTER_AUTH_VAULT").map_or(default, std::path::PathBuf::from)
+/// Returns the sshenv vault of a provider without `auth_vault_path`.
+///
+/// This is `$BROUTER_AUTH_VAULT`, in which a leading `~/` is expanded, or
+/// `~/.local/state/brouter/auth/vault` if that is unset or empty.
+#[must_use]
+pub fn default_auth_vault_path() -> PathBuf {
+    if let Some(path) = non_empty_env("BROUTER_AUTH_VAULT") {
+        return expand_home(&path);
+    }
+    std::env::var("HOME").map_or_else(
+        |_| PathBuf::from("brouter-auth-vault"),
+        |home| PathBuf::from(home).join(".local/state/brouter/auth/vault"),
+    )
 }
 
-#[allow(clippy::option_if_let_else)]
-fn expand_tilde_path(path: &str) -> std::path::PathBuf {
-    if let Some(stripped) = path.strip_prefix("~/") {
-        let home = std::env::var("HOME").unwrap_or_default();
-        std::path::PathBuf::from(home).join(stripped)
-    } else {
-        std::path::PathBuf::from(path)
+fn expand_home(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
     }
+    PathBuf::from(path)
 }
 
 #[cfg(test)]
