@@ -305,7 +305,7 @@ pub struct NodeScope {
 }
 
 impl NodeScope {
-    /// Drop entries past [`MAX_SCOPE_ENTRIES`], sort and de-duplicate.
+    /// Sort, de-duplicate and then drop entries past [`MAX_SCOPE_ENTRIES`].
     pub fn normalize(&mut self) {
         self.working_directories.sort();
         self.working_directories.dedup();
@@ -438,7 +438,8 @@ pub enum NodeParent {
 /// A short labelled marker with a semantic role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtlasBadge {
-    /// Short label, at most [`MAX_BADGE_LABEL_BYTES`].
+    /// Short label, at most [`MAX_BADGE_LABEL_BYTES`]. Normalization drops a badge whose label
+    /// is blank.
     pub label: String,
     /// Semantic role resolved by the renderer's theme; `None` is plain text.
     pub role: Option<SerializedTuiStyleRole>,

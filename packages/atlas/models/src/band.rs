@@ -88,6 +88,7 @@ pub struct BandThresholds {
     /// also requires the [`Self::condensed`] size.
     pub live_min_scale: f64,
     /// Fractional hysteresis applied around every threshold, for example `0.1`.
+    /// [`Self::select`] clamps it to `0.0..=0.9`.
     pub hysteresis: f64,
 }
 

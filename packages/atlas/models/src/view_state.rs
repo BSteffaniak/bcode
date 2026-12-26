@@ -56,7 +56,8 @@ pub struct PinnedPlacement {
     pub node: NodeId,
     /// Placement policy the pin applies to.
     pub policy: ChildPlacementPolicy,
-    /// Frame the position is expressed in.
+    /// Frame the position is expressed in. Layout ignores the pin unless this is the frame that
+    /// contains the node.
     pub frame: FrameId,
     /// Top-left corner in `frame` units.
     pub position: Point,
@@ -65,7 +66,8 @@ pub struct PinnedPlacement {
 /// A panel the user resized.
 ///
 /// For a top-level or externally placed panel the size is its natural size in its own cells.
-/// For a child nested inline or in a gallery it is the size of its slot in the parent's cells.
+/// For a child nested inline or in a gallery it is the size of its slot in the parent's cells;
+/// without a pin, layout uses only the height, and only for an inline child session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeSizeOverride {
     /// Resized node.
