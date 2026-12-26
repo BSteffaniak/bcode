@@ -343,6 +343,7 @@ fn bundle(threads: Vec<ReviewBundleThread>) -> ReviewBundle {
         surfaces: Vec::new(),
         threads,
         generated_at_ms: 0,
+        head_oid: Some("abc".to_owned()),
         pull_request: None,
     }
 }
@@ -447,6 +448,7 @@ fn submit_request(bundle: Option<ReviewBundle>, into_body: bool) -> ReviewSubmit
             body: "Agreed".into(),
         }],
         unplaced_into_body: into_body,
+        moved_head_accepted: false,
     }
 }
 
@@ -482,7 +484,10 @@ fn the_preview_is_local_and_says_what_would_be_sent() {
 fn comments_that_cannot_be_placed_fail_a_submission_that_keeps_them_out_of_the_body() {
     let request = submit_request(Some(bundle(vec![thread("b", Vec::new(), "Lost")])), false);
     let error = checked_draft(&request).expect_err("unplaced");
-    assert_eq!(error.code(), "invalid_request");
+    assert_eq!(
+        error.code(),
+        bcode_code_review_models::REVIEW_SOURCE_ERROR_UNPLACED
+    );
     assert!(error.to_string().contains("Lost"));
     assert!(checked_draft(&submit_request(None, false)).is_ok());
 }
@@ -858,4 +863,77 @@ fn comments_too_long_for_github_are_refused_before_anything_is_sent() {
         matches!(&refused, ReviewSourceError::InvalidRequest(reason) if reason.contains("65536")),
         "{refused:?}"
     );
+}
+
+#[test]
+fn a_review_of_a_moved_pull_request_needs_consent_and_stays_on_its_commit() {
+    if !with_stand_in_gh("a_review_of_a_moved_pull_request_needs_consent_and_stays_on_its_commit") {
+        return;
+    }
+    // The review is of `abc`; somebody pushed `def` since.
+    let answers = [
+        Ok(json!({ "data": { "repository": { "pullRequest":
+            { "id": "PR7", "headRefOid": "def" } } } })),
+        Ok(
+            json!({ "data": { "addPullRequestReview": { "pullRequestReview":
+            { "id": "R1", "url": "u" } } } }),
+        ),
+    ];
+    let commented = |moved_head_accepted: bool, head_oid: Option<&str>| {
+        let lines = vec![diff_line(ReviewLineKind::Added, None, Some(2))];
+        let mut request = ReviewSubmitRequest {
+            head_oid: head_oid.map(str::to_owned),
+            moved_head_accepted,
+            replies: Vec::new(),
+            ..submit_request(Some(bundle(vec![thread("a", lines, "Inline")])), true)
+        };
+        let mut sent = Value::Null;
+        let (outcome, calls) = with_answers(&answers, |pull| {
+            let input = std::path::Path::new(&pull.repo_path).join("calls/2/input");
+            request.pull = pull;
+            let outcome = super::submit_review(&request);
+            if let Ok(input) = std::fs::read(input) {
+                sent = serde_json::from_slice(&input).unwrap();
+            }
+            outcome
+        });
+        (outcome, calls, sent)
+    };
+    // The request's own commit, or the one of its bundle.
+    for head in [Some("abc"), None] {
+        let (outcome, calls, _) = commented(false, head);
+        let Err(ReviewSourceError::Stale(message)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(
+            message.contains("abc") && message.contains("def"),
+            "{message}"
+        );
+        assert_eq!(calls, 1, "only the pull request was read");
+
+        let (outcome, calls, sent) = commented(true, head);
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(calls, 2);
+        let input = &sent["variables"]["input"];
+        assert_eq!(input["commitOID"], "abc", "{sent}");
+        assert_eq!(input["threads"][0]["line"], 2, "{sent}");
+    }
+}
+
+#[test]
+fn comments_on_an_unknown_commit_never_go_on_lines() {
+    let request = |into_body| {
+        let lines = vec![diff_line(ReviewLineKind::Added, None, Some(2))];
+        let mut bundle = bundle(vec![thread("a", lines, "Inline")]);
+        bundle.head_oid = None;
+        ReviewSubmitRequest {
+            head_oid: None,
+            ..submit_request(Some(bundle), into_body)
+        }
+    };
+    let error = checked_draft(&request(false)).expect_err("no commit");
+    assert!(error.to_string().contains("not known"), "{error}");
+    let draft = checked_draft(&request(true)).expect("into the body");
+    assert_eq!(draft.inline, []);
+    assert_eq!(draft.unplaced.len(), 1);
 }

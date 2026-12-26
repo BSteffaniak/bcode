@@ -2,7 +2,8 @@
 //! `menu`, `form`/`form_field`, and `text_view`.
 //!
 //! 1. **Checklist**: readiness (viewed files, unviewed and open threads with the first three
-//!    of each, resolved threads, drafts) and every thread with an include toggle (`space`).
+//!    of each, resolved threads, drafts) and every thread with an include toggle (`space`),
+//!    off for those sent before.
 //! 2. **Publisher**: review-source providers that take reviews of their own pull requests,
 //!    built-in publishers (`publishers-list`), and external `review-publisher/v1` publishers,
 //!    except those for the pull requests of such a provider, with capability labels. A publisher
@@ -12,8 +13,10 @@
 //! 4. **Preview**: the publisher's preview of every bundle (one per pull request when the
 //!    review spans several), scrollable.
 //! 5. **Confirm**, then **submit**: bundles are submitted one at a time; each success saves a
-//!    publish record (durable reviews). A failure returns to the preview, and retrying skips
-//!    the bundles already published.
+//!    publish record. A failure returns to the preview, and retrying skips the bundles already
+//!    published. Every pull request's head is checked before the first review is sent. When one
+//!    moved past the commit that was reviewed, nothing is sent and the flow asks: publish for the
+//!    reviewed commit, or go back.
 //!
 //! Bundles are planned by [`bcode_code_review::publish_plan`] and built from the target diffs'
 //! hunks; the data layer never materializes the whole review for publishing.
@@ -22,7 +25,7 @@ use super::modal::{self, MenuPanel};
 use super::options_form::{FormKey, OptionsForm};
 use super::theme::ReviewTheme;
 use crate::services::{PreviewBundle, ReviewServices, SubmitBundle};
-use bcode_code_review::publish_plan::{PlanSource, PlannedBundle, PublishThread};
+use bcode_code_review::publish_plan::{PlanSource, PlannedBundle, PlannedThread, PublishThread};
 use bcode_code_review_models::review_publisher_contract as publisher;
 use bcode_code_review_models::{
     DraftAnchor, ExternalPublishReviewRequest, PublishBundleRequest, PublishReviewPreviewResponse,
@@ -43,6 +46,7 @@ use bmux_tui_components::picker_frame::PickerFrameComponent;
 use bmux_tui_components::scroll_view::{ScrollExtent, ScrollViewState};
 use bmux_tui_components::text_view::{TextViewComponent, TextViewPolicy};
 use std::cell::Cell;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -183,6 +187,8 @@ pub struct ChecklistThread {
     pub label: String,
     /// Whether it is published.
     pub included: bool,
+    /// Whether it was sent before, so that including it posts it twice.
+    pub sent: bool,
 }
 
 /// A bundle ready to submit.
@@ -192,14 +198,34 @@ pub struct PreparedBundle {
     pub label: String,
     /// The bundle.
     pub bundle: ReviewBundle,
-    /// Persisted anchors of its threads (recorded as published).
-    pub anchors: Vec<DraftAnchor>,
+    /// Ids and persisted anchors of its threads (recorded as published).
+    pub anchors: Vec<(String, DraftAnchor)>,
     /// The publisher's preview.
     pub preview: String,
     /// For a provider's own review: the request to submit.
     pub request: Option<bcode_code_review_models::ReviewSubmitRequest>,
     /// Draft ids of the replies held for this review (deleted once it is submitted).
     pub held: Vec<String>,
+    /// The reviewer knows that the pull request moved past the reviewed commit, and publishes for
+    /// that commit all the same.
+    pub moved_accepted: bool,
+}
+
+impl PreparedBundle {
+    /// The threads that submitting publishes: all when it writes a file (`exports`), else those
+    /// not resolved, since reviews leave resolved threads out.
+    fn went_out(&self, exports: bool) -> impl Iterator<Item = &(String, DraftAnchor)> {
+        let resolved: BTreeSet<&str> = self
+            .bundle
+            .threads
+            .iter()
+            .filter(|thread| !exports && thread.resolved_at_ms.is_some())
+            .map(|thread| thread.thread_id.as_str())
+            .collect();
+        self.anchors
+            .iter()
+            .filter(move |(thread_id, _)| !resolved.contains(thread_id.as_str()))
+    }
 }
 
 /// What submitting did.
@@ -207,14 +233,28 @@ pub struct PreparedBundle {
 pub struct SubmitReport {
     /// Bundles published now: index and response.
     pub done: Vec<(usize, PublishReviewResponse)>,
-    /// The bundle that failed and why (later bundles were not tried).
-    pub failed: Option<(usize, String)>,
+    /// The bundle that failed (later bundles were not tried).
+    pub failed: Option<SubmitFailure>,
     /// Publish records that could not be saved.
     pub record_errors: Vec<String>,
     /// Draft ids of held replies sent with the published reviews.
     pub sent_replies: Vec<String>,
     /// Pull requests reviews went to.
     pub reviewed: Vec<ReviewPullRequestTarget>,
+    /// Ids of the threads sent now to where others read them (not written to a file).
+    pub sent_threads: Vec<String>,
+}
+
+/// A bundle that was not published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitFailure {
+    /// The bundle.
+    pub index: usize,
+    /// Why.
+    pub error: String,
+    /// The pull request moved past the reviewed commit: nothing was sent to it, and the reviewer
+    /// decides whether to publish for that commit all the same.
+    pub moved: bool,
 }
 
 /// Work the surface runs for the flow.
@@ -283,6 +323,8 @@ pub enum Step {
     Preview,
     /// Submit confirmation.
     Confirm,
+    /// The pull request of this bundle moved past the reviewed commit: publish for that commit?
+    Moved(usize),
 }
 
 /// The publish flow.
@@ -641,13 +683,17 @@ impl PublishFlow {
             FlowResult::Submitted(report) => {
                 self.submitted
                     .extend(report.done.iter().map(|(index, _)| *index));
-                if let Some((index, error)) = &report.failed {
+                if let Some(failure) = &report.failed {
                     let label = self
                         .prepared
-                        .get(*index)
+                        .get(failure.index)
                         .map_or_else(String::new, |bundle| format!("{}: ", bundle.label));
-                    self.error = Some(format!("{label}{error}"));
-                    self.step = Step::Preview;
+                    self.error = Some(format!("{label}{}", failure.error));
+                    self.step = if failure.moved {
+                        Step::Moved(failure.index)
+                    } else {
+                        Step::Preview
+                    };
                 }
                 return Some(report);
             }
@@ -747,8 +793,13 @@ impl PublishFlow {
                     FlowOutcome::Redraw
                 }
             },
-            Step::Confirm => match stroke.key {
-                KeyCode::Enter if plain => self.submit(),
+            step @ (Step::Confirm | Step::Moved(_)) => match stroke.key {
+                KeyCode::Enter if plain => {
+                    if let Step::Moved(index) = step {
+                        self.accept_moved(index);
+                    }
+                    self.submit()
+                }
                 KeyCode::Char('p') | KeyCode::Escape if plain => {
                     self.step = Step::Preview;
                     FlowOutcome::Redraw
@@ -756,6 +807,34 @@ impl PublishFlow {
                 _ => FlowOutcome::Ignored,
             },
         }
+    }
+
+    /// Publish bundle `index` for the reviewed commit, though its pull request moved.
+    fn accept_moved(&mut self, index: usize) {
+        if let Some(bundle) = self.prepared.get_mut(index) {
+            bundle.moved_accepted = true;
+            if let Some(request) = bundle.request.as_mut() {
+                request.moved_head_accepted = true;
+            }
+        }
+    }
+
+    /// The bundles published already, when some are.
+    fn published_note(&self) -> Option<String> {
+        let labels: Vec<&str> = self
+            .submitted
+            .iter()
+            .filter_map(|index| Some(self.prepared.get(*index)?.label.as_str()))
+            .collect();
+        (!labels.is_empty()).then(|| format!("Published already: {}.", labels.join(", ")))
+    }
+
+    /// How many threads are left out because they were sent before.
+    fn left_out(&self) -> usize {
+        self.threads
+            .iter()
+            .filter(|thread| thread.sent && !thread.included)
+            .count()
     }
 
     fn activate_publisher(&mut self) -> FlowOutcome {
@@ -830,6 +909,7 @@ impl PublishFlow {
             Step::Options => " Publish · options ",
             Step::Preview => " Publish · preview ",
             Step::Confirm => " Publish · confirm ",
+            Step::Moved(_) => " Publish · the pull request moved ",
         }
     }
 
@@ -841,6 +921,7 @@ impl PublishFlow {
             Step::Options => "tab next field · ←/→ change · enter preview · esc back",
             Step::Preview => "j/k scroll · enter submit… · esc back",
             Step::Confirm => "enter submit · p preview · esc back",
+            Step::Moved(_) => "enter publish for the reviewed commit · esc back",
         }
     }
 
@@ -882,6 +963,23 @@ impl PublishFlow {
                         ),
                     ]));
                 }
+                let left_out = self.left_out();
+                if left_out > 0 {
+                    lines.push(Line::from_spans(vec![Span::styled(
+                        format!(
+                            "{left_out} thread{} published before {} left out (choose in the \
+                             checklist)",
+                            if left_out == 1 { "" } else { "s" },
+                            if left_out == 1 { "is" } else { "are" },
+                        ),
+                        theme.muted,
+                    )]));
+                }
+            }
+            Step::Preview => {
+                if let Some(published) = self.published_note() {
+                    lines.push(Line::from_spans(vec![Span::styled(published, theme.muted)]));
+                }
             }
             Step::Confirm => {
                 let left: Vec<&str> = self
@@ -896,6 +994,17 @@ impl PublishFlow {
                     .map_or("the publisher", |entry| entry.manifest.label.as_str());
                 lines.push(Line::from_spans(vec![Span::styled(
                     format!("Submit to {name}: {}?", left.join(", ")),
+                    theme.title,
+                )]));
+            }
+            Step::Moved(_) => {
+                let published = self
+                    .published_note()
+                    .unwrap_or_else(|| "Nothing was published yet.".to_owned());
+                lines.push(Line::from_spans(vec![Span::styled(published, theme.text)]));
+                lines.push(Line::from_spans(vec![Span::styled(
+                    "Publish for the commit you reviewed? Its comments stay on that commit's \
+                     lines. Or go back, refresh the review, and look at what changed first.",
                     theme.title,
                 )]));
             }
@@ -916,7 +1025,7 @@ impl PublishFlow {
                 Some(form) => body.flex(Flex::new(1, form.component(FORM_ID, theme))),
                 None => body,
             },
-            Step::Preview | Step::Confirm => body.flex(Flex::new(
+            Step::Preview | Step::Confirm | Step::Moved(_) => body.flex(Flex::new(
                 1,
                 TextViewComponent::new(PREVIEW_ID, &self.preview, &self.scroll)
                     .policy(TextViewPolicy::scrollable())
@@ -1162,12 +1271,16 @@ pub async fn prepare(
             anchors: bundle
                 .threads
                 .iter()
-                .filter_map(|thread| thread.thread.anchor().cloned())
+                .filter_map(|thread| {
+                    let anchor = thread.thread.anchor()?.clone();
+                    Some((thread.thread.thread_id.clone(), anchor))
+                })
                 .collect(),
             bundle: built,
             preview,
             request,
             held,
+            moved_accepted: false,
         });
     }
     Ok(prepared)
@@ -1230,6 +1343,7 @@ fn provider_request(
             })
             .collect(),
         unplaced_into_body: true,
+        moved_head_accepted: false,
     };
     (
         request,
@@ -1306,8 +1420,10 @@ async fn build_bundle(
     planned: &PlannedBundle,
     cache: &mut HunkCache,
 ) -> ReviewBundle {
+    let head_oid = bundle_head(context, planned);
     let mut threads = Vec::new();
     for thread in &planned.threads {
+        let thread = &on_commit(thread, head_oid.as_deref());
         let hunks = match &thread.diff {
             Some(diff) if !thread.summary_only => {
                 let key = (
@@ -1399,7 +1515,40 @@ async fn build_bundle(
         threads,
         generated_at_ms: now_ms(),
         pull_request: planned.target.clone(),
+        head_oid,
     }
+}
+
+/// `thread` for a bundle of commit `head`: a line of another commit is not a line of the
+/// bundle's, so it goes into the summary.
+fn on_commit(thread: &PlannedThread, head: Option<&str>) -> PlannedThread {
+    let elsewhere = head.is_some()
+        && thread
+            .diff
+            .as_ref()
+            .is_some_and(|diff| diff.head.commit_oid() != head);
+    PlannedThread {
+        summary_only: thread.summary_only || elsewhere,
+        ..thread.clone()
+    }
+}
+
+/// The commit `planned`'s lines are on: the head the review shows of its pull request, else the
+/// one its threads' diffs share. `None` when they are of several commits or not committed.
+fn bundle_head(context: &PrepareContext, planned: &PlannedBundle) -> Option<String> {
+    if let Some(target) = &planned.target {
+        return context.heads.get(target).cloned();
+    }
+    let mut heads = planned
+        .threads
+        .iter()
+        .filter(|thread| !thread.summary_only)
+        .filter_map(|thread| thread.diff.as_ref())
+        .map(|diff| diff.head.commit_oid());
+    let first = heads.next()??;
+    heads
+        .all(|head| head == Some(first))
+        .then(|| first.to_owned())
 }
 
 fn now_ms() -> u64 {
@@ -1433,6 +1582,7 @@ async fn preview(
                         request: ExternalPublishReviewRequest {
                             bundle: bundle.clone(),
                             options: options.clone(),
+                            moved_head_accepted: false,
                         },
                     },
                 )
@@ -1442,11 +1592,128 @@ async fn preview(
     Ok(response.preview)
 }
 
-/// Submit the bundles not in `skip`, one at a time, saving a publish record for each success
-/// when `workspace` is durable. Stops at the first failure.
+/// The first of `left` that cannot be published as it is: its pull request moved past the reviewed
+/// commit and the reviewer did not accept that, or nobody can say where the pull request is.
+///
+/// A review cannot be taken back, so all are checked before the first one is sent.
+async fn first_moved(
+    services: &ReviewServices,
+    left: &[(usize, &PreparedBundle)],
+) -> Option<SubmitFailure> {
+    let checked: Vec<(usize, &ReviewPullRequestTarget, &str, &str)> = left
+        .iter()
+        .filter(|(_, prepared)| !prepared.moved_accepted)
+        .filter_map(|(index, prepared)| {
+            let bundle = &prepared.bundle;
+            let (target, head) = (bundle.pull_request.as_ref()?, bundle.head_oid.as_deref()?);
+            Some((*index, target, head, bundle.repo_root.as_str()))
+        })
+        .collect();
+    let mut heads: BTreeMap<(&str, &str), BTreeMap<u64, String>> = BTreeMap::new();
+    for (index, target, reviewed, repo) in &checked {
+        let repository = (target.provider.as_str(), target.repository.as_str());
+        if let Entry::Vacant(unknown) = heads.entry(repository) {
+            let numbers = checked
+                .iter()
+                .filter(|(_, other, ..)| {
+                    (other.provider.as_str(), other.repository.as_str()) == repository
+                })
+                .map(|(_, other, ..)| other.number)
+                .collect();
+            let asked = crate::conversation::heads(
+                services,
+                repository.0,
+                PathBuf::from(repo),
+                repository.1.to_owned(),
+                numbers,
+            );
+            match asked.await {
+                Ok(found) => unknown.insert(found.unwrap_or_default()),
+                Err(error) => {
+                    return Some(SubmitFailure {
+                        index: *index,
+                        error: format!(
+                            "could not check whether the pull request moved, so nothing was \
+                             sent: {error}"
+                        ),
+                        moved: false,
+                    });
+                }
+            };
+        }
+        // One that is not open any more is left to its provider.
+        if let Some(head) = heads[&repository].get(&target.number)
+            && head != reviewed
+        {
+            return Some(SubmitFailure {
+                index: *index,
+                error: format!(
+                    "the review is of {reviewed}, but the pull request is at {head} now"
+                ),
+                moved: true,
+            });
+        }
+    }
+    None
+}
+
+/// Send one bundle to `publisher`. An error says whether the pull request moved past the reviewed
+/// commit.
+async fn send(
+    services: &ReviewServices,
+    publisher: &PublisherEntry,
+    options: &serde_json::Value,
+    prepared: &PreparedBundle,
+) -> Result<PublishReviewResponse, (String, bool)> {
+    match (&publisher.provider, &prepared.request, &publisher.plugin_id) {
+        (Some(provider), Some(request), _) => {
+            crate::conversation::submit_review(services.clone(), provider.clone(), request.clone())
+                .await
+                .map(|response| PublishReviewResponse {
+                    publisher_id: publisher.manifest.id.clone(),
+                    submitted: true,
+                    output: response.url,
+                    message: response.message,
+                })
+                .map_err(|(code, message)| {
+                    (
+                        message,
+                        code == bcode_code_review_models::REVIEW_SOURCE_ERROR_STALE,
+                    )
+                })
+        }
+        (_, _, None) => services
+            .call(SubmitBundle(PublishBundleRequest {
+                publisher_id: publisher.manifest.id.clone(),
+                bundle: prepared.bundle.clone(),
+                options: options.clone(),
+            }))
+            .await
+            .map_err(|error| (error.message, false)),
+        (_, _, Some(plugin)) => services
+            .call_plugin::<publisher::client::SubmitEndpoint>(
+                plugin,
+                &publisher::client::SubmitRequest {
+                    request: ExternalPublishReviewRequest {
+                        bundle: prepared.bundle.clone(),
+                        options: options.clone(),
+                        moved_head_accepted: prepared.moved_accepted,
+                    },
+                },
+            )
+            .await
+            .map_err(|error| (error, false)),
+    }
+}
+
+/// Submit the bundles not in `skip`, one at a time, saving a publish record in `workspace` for each
+/// success.
+///
+/// Nothing is sent while a pull request of theirs moved and the reviewer did not accept
+/// that. Stops at the first failure.
 pub async fn submit(
     services: ReviewServices,
-    workspace: Option<ReviewWorkspace>,
+    workspace: ReviewWorkspace,
     publisher: PublisherEntry,
     options: serde_json::Value,
     bundles: Vec<PreparedBundle>,
@@ -1458,84 +1725,143 @@ pub async fn submit(
         record_errors: Vec::new(),
         sent_replies: Vec::new(),
         reviewed: Vec::new(),
+        sent_threads: Vec::new(),
     };
-    for (index, prepared) in bundles.iter().enumerate() {
-        if skip.contains(&index) {
-            continue;
+    let left: Vec<(usize, &PreparedBundle)> = bundles
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !skip.contains(index))
+        .collect();
+    // A provider checks the one pull request it is sent a review of by itself.
+    if left.len() > 1 || publisher.provider.is_none() {
+        report.failed = first_moved(&services, &left).await;
+        if report.failed.is_some() {
+            return report;
         }
-        let result: Result<PublishReviewResponse, String> =
-            match (&publisher.provider, &prepared.request, &publisher.plugin_id) {
-                (Some(provider), Some(request), _) => crate::conversation::submit_review(
-                    services.clone(),
-                    provider.clone(),
-                    request.clone(),
-                )
-                .await
-                .map(|response| {
+    }
+    let exports = bcode_code_review::store::publishers()
+        .iter()
+        .any(|manifest| manifest.id == publisher.manifest.id);
+    for (index, prepared) in left {
+        let result = send(&services, &publisher, &options, prepared).await;
+        match result {
+            Ok(response) => {
+                if let (Some(provider), Some(request)) = (&publisher.provider, &prepared.request) {
                     report.sent_replies.extend(prepared.held.iter().cloned());
-                    if let Some(target) = &prepared.bundle.pull_request {
-                        report.reviewed.push(target.clone());
-                    } else {
-                        report.reviewed.push(ReviewPullRequestTarget {
+                    let target = prepared.bundle.pull_request.clone();
+                    report
+                        .reviewed
+                        .push(target.unwrap_or_else(|| ReviewPullRequestTarget {
                             provider: provider.clone(),
                             repository: request.pull.repository.clone().unwrap_or_default(),
                             number: request.pull.number,
-                        });
-                    }
-                    PublishReviewResponse {
-                        publisher_id: publisher.manifest.id.clone(),
-                        submitted: true,
-                        output: response.url,
-                        message: response.message,
-                    }
-                }),
-                (_, _, None) => services
-                    .call(SubmitBundle(PublishBundleRequest {
-                        publisher_id: publisher.manifest.id.clone(),
-                        bundle: prepared.bundle.clone(),
-                        options: options.clone(),
-                    }))
-                    .await
-                    .map_err(|error| error.message),
-                (_, _, Some(plugin)) => {
-                    services
-                        .call_plugin::<publisher::client::SubmitEndpoint>(
-                            plugin,
-                            &publisher::client::SubmitRequest {
-                                request: ExternalPublishReviewRequest {
-                                    bundle: prepared.bundle.clone(),
-                                    options: options.clone(),
-                                },
-                            },
-                        )
-                        .await
+                        }));
                 }
-            };
-        match result {
-            Ok(response) => {
-                if let Some(workspace) = &workspace {
-                    let saved = services
-                        .call(SavePublishRecordRequest {
-                            workspace: workspace.clone(),
-                            review_id: prepared.bundle.review_id.clone(),
-                            publisher_id: response.publisher_id.clone(),
-                            submitted: response.submitted,
-                            published_thread_anchors: prepared.anchors.clone(),
-                            output: response.output.clone(),
-                            message: response.message.clone(),
-                        })
-                        .await;
-                    if let Err(error) = saved {
-                        report.record_errors.push(error.message);
-                    }
+                let (published_thread_ids, published_thread_anchors): (Vec<_>, Vec<_>) =
+                    prepared.went_out(exports).cloned().unzip();
+                if response.submitted && !exports {
+                    report
+                        .sent_threads
+                        .extend(published_thread_ids.iter().cloned());
+                }
+                let saved = services
+                    .call(SavePublishRecordRequest {
+                        workspace: workspace.clone(),
+                        review_id: prepared.bundle.review_id.clone(),
+                        publisher_id: response.publisher_id.clone(),
+                        submitted: response.submitted,
+                        published_thread_anchors,
+                        published_thread_ids,
+                        output: response.output.clone(),
+                        message: response.message.clone(),
+                    })
+                    .await;
+                if let Err(error) = saved {
+                    report.record_errors.push(error.message);
                 }
                 report.done.push((index, response));
             }
-            Err(error) => {
-                report.failed = Some((index, error));
+            Err((error, moved)) => {
+                report.failed = Some(SubmitFailure {
+                    index,
+                    error,
+                    // Accepted already, the reviewed commit is gone: asking again leads nowhere.
+                    moved: moved && !prepared.moved_accepted,
+                });
                 break;
             }
         }
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcode_code_review_models::{DraftComment, ReviewAnchorKind, ReviewLineKind, RevisionRef};
+
+    /// A comment on a line of commit `head`.
+    fn planned(head: &str) -> PlannedThread {
+        let anchor = DraftAnchor {
+            kind: ReviewAnchorKind::Range,
+            file_path: "a.rs".to_owned(),
+            diff_row: 0,
+            start_diff_row: None,
+            end_diff_row: None,
+            old_start: None,
+            old_end: None,
+            new_start: Some(2),
+            new_end: Some(2),
+            old_line: None,
+            new_line: Some(2),
+            line_kind: ReviewLineKind::Added,
+            is_file_anchor: false,
+            surface_id: None,
+            source_id: None,
+            group: None,
+            head_oid: None,
+            blob_oid: None,
+            other_blob_oid: None,
+            reply_to: None,
+        };
+        let commit = |oid: &str| RevisionRef::Commit {
+            oid: oid.to_owned(),
+        };
+        PlannedThread {
+            thread: PublishThread {
+                thread_id: head.to_owned(),
+                comments: Vec::<DraftComment>::new(),
+                place: None,
+            },
+            anchor,
+            summary_only: false,
+            diff: Some(ResolvedSource {
+                source_id: "source".to_owned(),
+                base: commit("base"),
+                head: commit(head),
+                mode: bcode_code_review_models::ResolvedSourceMode::Diff,
+                paths: Vec::new(),
+                line_range: None,
+                part: None,
+                selection: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_comment_of_another_commit_goes_into_the_summary() {
+        let summary_only = |thread: &PlannedThread, head: Option<&str>| {
+            let on = on_commit(thread, head);
+            assert_eq!(on.anchor, thread.anchor);
+            on.summary_only
+        };
+        assert!(!summary_only(&planned("reviewed"), Some("reviewed")));
+        assert!(summary_only(&planned("another"), Some("reviewed")));
+        // One that goes there anyway stays there.
+        let file_comment = PlannedThread {
+            summary_only: true,
+            ..planned("reviewed")
+        };
+        assert!(summary_only(&file_comment, Some("reviewed")));
+    }
 }

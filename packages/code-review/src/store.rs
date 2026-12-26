@@ -735,8 +735,18 @@ fn review_bundle_for_request(
     config: &CodeReviewConfig,
 ) -> Result<ReviewBundle, StoreError> {
     let (repo_path, workspace) = (request.repo_path.clone(), request.workspace.clone());
+    let target = workspace.is_none().then(|| request.target.clone());
+    let head = || {
+        target.as_ref().map_or(Ok(None), |target| {
+            target_head(&resolve_repo_root(Path::new(&repo_path))?, target)
+        })
+    };
+    let before = head()?;
     let mut bundle = unplaced_review_bundle_for_request(request, config)?;
     place_threads(&repo_path, workspace, &mut bundle)?;
+    // When the branch moved meanwhile, nobody knows which commit the lines were read from.
+    let after = head()?;
+    bundle.head_oid = before.filter(|before| after.as_ref() == Some(before));
     Ok(bundle)
 }
 
@@ -822,6 +832,7 @@ fn unplaced_review_bundle_for_request(
             .collect(),
         threads,
         generated_at_ms: now_ms(),
+        head_oid: None,
     })
 }
 
@@ -895,6 +906,30 @@ fn place_threads(
     Ok(crate::places::place_bundle(
         &data, repo_path, &resolved, groups_of, bundle,
     )?)
+}
+
+/// The commit whose lines a diff of `target` shows on its new side; `None` when it shows
+/// uncommitted content.
+fn target_head(repo_root: &Path, target: &ReviewTarget) -> Result<Option<String>, StoreError> {
+    let head = match target {
+        ReviewTarget::LastCommit => "HEAD",
+        ReviewTarget::CommitRange { head, .. } => head,
+        ReviewTarget::BranchCompare { head_branch, .. } => head_branch,
+        ReviewTarget::WorkingTreeUnstaged
+        | ReviewTarget::IndexStaged
+        | ReviewTarget::WorkingTreeAndIndex
+        | ReviewTarget::Repository => return Ok(None),
+    };
+    git_output(
+        repo_root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{head}^{{commit}}"),
+        ],
+    )
+    .map(|oid| Some(oid.trim().to_owned()))
 }
 
 fn review_summary_from_materialization(
@@ -1253,18 +1288,15 @@ fn publish_submit_for_request(
         publisher.submit(&bundle, &options)
     })?;
     if let Some(workspace) = request.workspace {
+        let (published_thread_ids, published_thread_anchors) = published_threads(&bundle);
         let record = ReviewPublishRecord {
             id: publish_record_id(&workspace.id, &publisher_id, response.submitted),
             workspace_id: Some(workspace.id.clone()),
             review_id: bundle.review_id,
             publisher_id: response.publisher_id.clone(),
             submitted: response.submitted,
-            published_thread_anchors: bundle
-                .threads
-                .iter()
-                .filter_map(|thread| thread.comments.first())
-                .map(|comment| comment.anchor.clone())
-                .collect(),
+            published_thread_anchors,
+            published_thread_ids,
             output: response.output.clone(),
             message: response.message.clone(),
             created_at_ms: now_ms(),
@@ -1284,6 +1316,18 @@ fn publish_submit_for_request(
     Ok(response)
 }
 
+/// The ids and stored anchors of `bundle`'s threads, as a publish record of an export keeps them.
+pub(crate) fn published_threads(bundle: &ReviewBundle) -> (Vec<String>, Vec<DraftAnchor>) {
+    bundle
+        .threads
+        .iter()
+        .filter_map(|thread| {
+            let first = thread.comments.first()?;
+            Some((thread.thread_id.clone(), first.anchor.clone()))
+        })
+        .unzip()
+}
+
 fn save_publish_record_for_request(
     request: SavePublishRecordRequest,
     config: &CodeReviewConfig,
@@ -1299,6 +1343,7 @@ fn save_publish_record_for_request(
         publisher_id: request.publisher_id,
         submitted: request.submitted,
         published_thread_anchors: request.published_thread_anchors,
+        published_thread_ids: request.published_thread_ids,
         output: request.output,
         message: request.message,
         created_at_ms: now_ms(),

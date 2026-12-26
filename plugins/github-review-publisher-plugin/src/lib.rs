@@ -335,7 +335,8 @@ fn github_manifest() -> ReviewPublisherManifest {
                 "submit_event": { "type": "string", "description": "GitHub review event", "default": "COMMENT", "enum": ["COMMENT", "REQUEST_CHANGES", "APPROVE"] },
                 "summary": { "type": "string", "description": "Optional review summary body" },
                 "fallback_file_comments_to_summary": { "type": "boolean", "description": "Summarize file/context comments instead of failing inline submit", "default": true },
-                "fallback_unmapped_to_summary": { "type": "boolean", "description": "Include unmappable inline comments in the review summary instead of failing submit", "default": false }
+                "fallback_unmapped_to_summary": { "type": "boolean", "description": "Include unmappable inline comments in the review summary instead of failing submit", "default": false },
+                "publish_when_moved": { "type": "boolean", "description": "Publish for the reviewed commit even when the pull request has moved past it, instead of failing submit", "default": false }
             }
         }),
         route: None,
@@ -366,7 +367,8 @@ fn submit_request(
         },
         verdict,
         body,
-        head_oid: None,
+        head_oid: bundle.head_oid.clone(),
+        moved_head_accepted: options.publish_when_moved,
         bundle: Some(bundle.clone()),
         replies: Vec::new(),
         unplaced_into_body: options.fallback_unmapped_to_summary,
@@ -376,7 +378,7 @@ fn submit_request(
 fn preview_for_request(
     request: &ExternalPublishReviewRequest,
 ) -> Result<PublishReviewPreviewResponse, GitHubPublisherError> {
-    let options = GitHubPublishOptions::from_json(&request.options, &request.bundle)?;
+    let options = GitHubPublishOptions::for_publish(request)?;
     let repository = options.resolve_repository()?;
     let pull_request = options.resolve_pull_request(&repository)?;
     let draft = review_draft(&request.bundle);
@@ -431,7 +433,7 @@ fn preview_for_request(
 fn submit_for_request(
     request: &ExternalPublishReviewRequest,
 ) -> Result<PublishReviewResponse, GitHubPublisherError> {
-    let options = GitHubPublishOptions::from_json(&request.options, &request.bundle)?;
+    let options = GitHubPublishOptions::for_publish(request)?;
     let repository = options.resolve_repository()?;
     let pull_request = options.resolve_pull_request(&repository)?;
     let draft = review_draft(&request.bundle);
@@ -444,12 +446,23 @@ fn submit_for_request(
                 .collect(),
         ));
     }
-    let response = GitHubReviewSource.submit_review(&submit_request(
-        &options,
-        &request.bundle,
-        &repository.value,
-        pull_request.value,
-    ))?;
+    let response = GitHubReviewSource
+        .submit_review(&submit_request(
+            &options,
+            &request.bundle,
+            &repository.value,
+            pull_request.value,
+        ))
+        .map_err(|mut error| {
+            if error.code == bcode_code_review_models::REVIEW_SOURCE_ERROR_STALE
+                && !options.publish_when_moved
+            {
+                error
+                    .message
+                    .push_str(" (publish_when_moved publishes for the reviewed commit)");
+            }
+            error
+        })?;
     Ok(PublishReviewResponse {
         publisher_id: PUBLISHER_ID.to_string(),
         submitted: true,
@@ -510,9 +523,17 @@ struct GitHubPublishOptions {
     summary: Option<String>,
     fallback_file_comments_to_summary: bool,
     fallback_unmapped_to_summary: bool,
+    publish_when_moved: bool,
 }
 
 impl GitHubPublishOptions {
+    /// The options of `request`, with what the reviewer accepted when asked.
+    fn for_publish(request: &ExternalPublishReviewRequest) -> Result<Self, GitHubPublisherError> {
+        let mut options = Self::from_json(&request.options, &request.bundle)?;
+        options.publish_when_moved |= request.moved_head_accepted;
+        Ok(options)
+    }
+
     fn from_json(
         value: &serde_json::Value,
         bundle: &ReviewBundle,
@@ -539,6 +560,7 @@ impl GitHubPublishOptions {
             bool_option(value, "fallback_file_comments_to_summary")?.unwrap_or(true);
         options.fallback_unmapped_to_summary =
             bool_option(value, "fallback_unmapped_to_summary")?.unwrap_or(false);
+        options.publish_when_moved = bool_option(value, "publish_when_moved")?.unwrap_or(false);
         Ok(options)
     }
 
@@ -557,6 +579,7 @@ impl GitHubPublishOptions {
             summary: None,
             fallback_file_comments_to_summary: true,
             fallback_unmapped_to_summary: false,
+            publish_when_moved: false,
         })
     }
 
@@ -1037,6 +1060,18 @@ mod tests {
         Result<PublishReviewResponse, GitHubPublisherError>,
         Vec<serde_json::Value>,
     ) {
+        submit_accepting(false, options, answers)
+    }
+
+    /// [`submit`], where the reviewer accepted (`moved`) that the pull request moved.
+    fn submit_accepting(
+        moved: bool,
+        options: serde_json::Value,
+        answers: &[serde_json::Value],
+    ) -> (
+        Result<PublishReviewResponse, GitHubPublisherError>,
+        Vec<serde_json::Value>,
+    ) {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join("answers")).expect("answers");
         for (index, answer) in answers.iter().enumerate() {
@@ -1052,6 +1087,7 @@ mod tests {
                 ..targeted_bundle()
             },
             options,
+            moved_head_accepted: moved,
         };
         let outcome = submit_for_request(&request);
         let sent = (1..)
@@ -1083,6 +1119,42 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_that_moved_is_published_to_only_when_asked_for() {
+        if !with_stand_in_gh("a_pull_request_that_moved_is_published_to_only_when_asked_for") {
+            return;
+        }
+        let answers = [
+            serde_json::json!({ "data": { "repository": { "pullRequest":
+                { "id": "PR42", "headRefOid": "def" } } } }),
+            serde_json::json!({ "data": { "addPullRequestReview": { "pullRequestReview":
+                { "id": "R1", "url": "https://github.test/r1" } } } }),
+        ];
+        let (outcome, sent) = submit(serde_json::json!({}), &answers);
+        let error = outcome.expect_err("moved").to_string();
+        for named in ["abc", "def", "publish_when_moved"] {
+            assert!(error.contains(named), "{error}");
+        }
+        assert_eq!(sent.len(), 1, "only the pull request was read");
+
+        let asked_for = serde_json::json!({ "publish_when_moved": true });
+        let (outcome, sent) = submit(asked_for.clone(), &answers);
+        outcome.expect("published");
+        assert_eq!(sent[1]["variables"]["input"]["commitOID"], "abc");
+        // Said in the app when it asked, and not as an option.
+        let (outcome, sent) = submit_accepting(true, serde_json::json!({}), &answers);
+        outcome.expect("published");
+        assert_eq!(sent[1]["variables"]["input"]["commitOID"], "abc");
+
+        // GitHub may not take a review of the old commit any more; the option is on already.
+        let refused = serde_json::json!({ "data": { "addPullRequestReview": null },
+            "errors": [{ "message": "commitOID is not part of the pull request" }] });
+        let (outcome, _) = submit(asked_for, &[answers[0].clone(), refused]);
+        let error = outcome.expect_err("refused").to_string();
+        assert!(error.contains("not part of the pull request"), "{error}");
+        assert!(!error.contains("publish_when_moved"), "{error}");
+    }
+
+    #[test]
     fn options_of_another_type_are_refused_before_anything_is_sent() {
         if !with_stand_in_gh("options_of_another_type_are_refused_before_anything_is_sent") {
             return;
@@ -1106,6 +1178,7 @@ mod tests {
             "summary",
             "fallback_file_comments_to_summary",
             "fallback_unmapped_to_summary",
+            "publish_when_moved",
         ] {
             refused.push(serde_json::json!({ key: 7 }));
             refused.push(serde_json::json!({ key: ["owner/repo"] }));
@@ -1331,6 +1404,7 @@ mod tests {
                 "repository": "owner/repo",
                 "pull_request": "123",
             }),
+            moved_head_accepted: false,
         };
 
         let response = preview_for_request(&request).expect("offline preview");
@@ -1359,6 +1433,7 @@ mod tests {
         let request = ExternalPublishReviewRequest {
             bundle: bundle.clone(),
             options: serde_json::json!({}),
+            moved_head_accepted: false,
         };
         let response = preview_for_request(&request).expect("offline preview");
         assert!(
@@ -1378,6 +1453,7 @@ mod tests {
         let request = ExternalPublishReviewRequest {
             bundle: bundle.clone(),
             options: serde_json::json!({ "repository": "owner/other", "pull_request": "7" }),
+            moved_head_accepted: false,
         };
         let response = preview_for_request(&request).expect("preview");
         assert!(response.preview.contains("`owner/other`") && response.preview.contains("`#7`"));
@@ -1402,6 +1478,7 @@ mod tests {
                 "repository": "owner/repo",
                 "pull_request": "123"
             }),
+            moved_head_accepted: false,
         };
 
         let response = preview_for_request(&request).expect("preview");
@@ -1464,6 +1541,7 @@ mod tests {
             files: Vec::new(),
             threads: Vec::new(),
             generated_at_ms: 1,
+            head_oid: Some("abc".to_string()),
         }
     }
 

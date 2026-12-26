@@ -523,6 +523,7 @@ mod tests {
             publisher_id: "forge".into(),
             submitted: true,
             published_thread_anchors: Vec::new(),
+            published_thread_ids: Vec::new(),
             output: None,
             message: "ok".into(),
             created_at_ms: at,

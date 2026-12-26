@@ -1083,15 +1083,59 @@ pub async fn preview_review(
         .map_err(|error| error.message)
 }
 
-/// Submit a review of `provider`'s pull request.
+/// The commits open pull requests `numbers` of `repository` are at now, as `provider` says; those it
+/// does not name are left out. `None` when it cannot be asked for pull requests by number.
 ///
 /// # Errors
 /// The provider's failure.
+pub async fn heads(
+    services: &ReviewServices,
+    provider: &str,
+    repo: PathBuf,
+    repository: String,
+    numbers: Vec<u64>,
+) -> Result<Option<BTreeMap<u64, String>>, String> {
+    let registry = services.providers();
+    let Some(route) = registry
+        .source(provider)
+        .filter(|route| route.manifest.capabilities.batched.pulls_get)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    services
+        .blocking(move || {
+            route
+                .provider
+                .get_pulls(&bcode_code_review_models::ReviewSourcePullsGetRequest {
+                    repo_path: repo.display().to_string(),
+                    repository: Some(repository),
+                    numbers,
+                    children_of: Vec::new(),
+                })
+        })
+        .await
+        .map(|response| {
+            let pulls = response.pulls.into_iter();
+            Some(
+                pulls
+                    .filter(|pull| !pull.head_oid.is_empty())
+                    .map(|pull| (pull.number, pull.head_oid))
+                    .collect(),
+            )
+        })
+        .map_err(|error| error_text(&error.code, &error.message))
+}
+
+/// Submit a review of `provider`'s pull request.
+///
+/// # Errors
+/// The provider's failure: its code and message.
 pub async fn submit_review(
     services: ReviewServices,
     provider: String,
     request: ReviewSubmitRequest,
-) -> Result<ReviewSubmitResponse, String> {
+) -> Result<ReviewSubmitResponse, (String, String)> {
     let registry = services.providers();
     services
         .blocking(move || {
@@ -1104,7 +1148,7 @@ pub async fn submit_review(
             route.provider.submit_review(&request)
         })
         .await
-        .map_err(|error| error.message)
+        .map_err(|error| (error.code, error.message))
 }
 
 /// What an error code means for the viewer.

@@ -57,6 +57,7 @@ fn on_line(git: &GitFixture, path: &str, commit: &str, line: u32) -> DraftAnchor
 
 fn bundle(git: &GitFixture, anchors: Vec<DraftAnchor>) -> ReviewBundle {
     ReviewBundle {
+        head_oid: None,
         review_id: "r".into(),
         title: "t".into(),
         repo_root: git.root().display().to_string(),

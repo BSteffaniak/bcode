@@ -773,7 +773,9 @@ unchanged line counts on the side the range ends on. GitHub takes at most 65,536
 review's body: old lines of outdated comments are left out first, the last ones first, and the body
 and the preview say so. Comment text is never cut: when it alone is too long, the preview says that
 submitting will fail and nothing is sent.
-Publish records keep the stored anchors. A bundle built without the review app (`bcode review
+Publish records keep the stored anchors and the ids of their threads, by which the app knows what
+was published; records without ids (before `041_publish_record_thread_ids_column`) match by place.
+Threads that a review leaves out because they are resolved are not recorded. A bundle built without the review app (`bcode review
 publish`, the store) is placed the same way for the sources Git alone can resolve; comments of a
 pull request source are left as they were made there.
 
@@ -1539,7 +1541,7 @@ runs the standalone app in process through the plugin's static CLI registration,
   4. *Preview*: a scrollable BMUX `text_view` with every bundle's preview (a heading per pull
      request when there are several). `enter` asks for confirmation; `enter` again submits.
   5. *Submit*: bundles are submitted one at a time; each success saves a publish record
-     (`publish-record-save`, durable reviews) with the bundle's persisted thread anchors.
+     (`publish-record-save`) with the ids and persisted anchors of the threads that went out.
      A failure returns to the preview with the error; retrying skips the bundles already
      published. Success records the pass (7.4), reloads the records (threads show `published`),
      and toasts each provider message.
@@ -1562,8 +1564,10 @@ runs the standalone app in process through the plugin's static CLI registration,
   called with `review.publish.bundle.preview/submit`; external ones with
   `ExternalPublishReviewRequest`. Additive, provider-neutral contract fields: publisher manifest
   `pull_request_provider`, `ReviewBundle::pull_request` (`ReviewPullRequestTarget { provider,
-  repository, number }`), `ReviewBundleThread::summary_only`, and
-  `ExternalReviewImportRequest::pull_request`. The GitHub plugin declares `github`, uses the
+  repository, number }`), `ReviewBundleThread::summary_only`,
+  `ExternalReviewImportRequest::pull_request`, and
+  `ExternalPublishReviewRequest::moved_head_accepted` (the reviewer publishes for the reviewed
+  commit although the pull request moved). The GitHub plugin declares `github`, uses the
   target when its options name no repository or pull request (options always win, and a target
   of another provider is ignored), and summarizes `summary_only` threads.
 * **Import** (`shift+i`, `import`, or the publish menu; V1's `X` reveals a whole file in V2).
@@ -3186,7 +3190,7 @@ after 254 by +32 and its lines after 1,830 by +20.
 * **INV-PUB-08** A successful submit marks included threads as published (thread token
   `published`), resets the readiness acknowledgement, and shows the provider message.
   `tui.rs:11612`, `tui.rs:11446`
-* **INV-PUB-09** Publish records (publisher, submitted, published thread anchors, output, message,
+* **INV-PUB-09** Publish records (publisher, submitted, published thread anchors and ids, output, message,
   time) are saved for built-in and external publishes, reloaded on open into published markers,
   and surfaced on home as last publish. `lib.rs:1338`, `lib.rs:1375`, `tui.rs:1493`,
   `tui.rs:12583`, `models:462`

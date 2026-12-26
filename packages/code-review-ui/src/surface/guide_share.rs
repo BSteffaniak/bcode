@@ -131,6 +131,7 @@ impl ReviewSurface {
             surfaces: Vec::new(),
             threads: Vec::new(),
             generated_at_ms: 0,
+            head_oid: None,
             pull_request: None,
         };
         let services = self.services.clone();

@@ -1066,7 +1066,10 @@ impl ReviewSurface {
                 let targets: Vec<ReviewPullRequestTarget> =
                     self.viewed_layers().iter().map(target).collect();
                 if targets.is_empty() {
-                    self.set_status("no layer is fully viewed yet", StatusSeverity::Info);
+                    self.set_status(
+                        "no fully viewed layer is left to approve",
+                        StatusSeverity::Info,
+                    );
                 } else {
                     self.open_review(ReviewVerdict::Approve, targets, host);
                 }
@@ -1158,7 +1161,8 @@ impl ReviewSurface {
         self.talk.data.opened.insert(key.clone(), true);
     }
 
-    /// Layers whose files are all viewed and whose provider lets the viewer approve them.
+    /// Layers whose files are all viewed and whose provider lets the viewer approve them, but for
+    /// those approved as they are now.
     pub(super) fn viewed_layers(&self) -> Vec<PullKey> {
         let Some(review) = self.review.as_ref() else {
             return Vec::new();
@@ -1168,9 +1172,36 @@ impl ReviewSurface {
             .groups()
             .filter(|group| group.file_count > 0 && group.viewed == group.file_count)
             .filter_map(|group| self.talk.data.link_of(&group.source.source_id))
-            .filter(|link| self.may_judge(&link.pull))
+            .filter(|link| self.may_judge(&link.pull) && !self.is_approved_by_viewer(link))
             .map(|link| link.pull.clone())
             .collect()
+    }
+
+    /// Whether the viewer's last verdict on `link`'s pull request approves the commit shown.
+    fn is_approved_by_viewer(&self, link: &crate::conversation::LayerLink) -> bool {
+        use bcode_code_review_models::ReviewState;
+        self.talk
+            .data
+            .activity(&link.pull)
+            .and_then(|activity| {
+                activity
+                    .reviews
+                    .iter()
+                    .filter(|review| review.author.is_viewer)
+                    .filter(|review| {
+                        matches!(
+                            review.state,
+                            ReviewState::Approved
+                                | ReviewState::ChangesRequested
+                                | ReviewState::Dismissed
+                        )
+                    })
+                    .max_by_key(|review| review.at_ms)
+            })
+            .is_some_and(|review| {
+                review.state == ReviewState::Approved
+                    && review.commit_oid.as_ref() == Some(&link.head_oid)
+            })
     }
 
     /// Whether the viewer may approve or request changes on `key`.

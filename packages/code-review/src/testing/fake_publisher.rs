@@ -7,9 +7,9 @@
 use super::fake_provider::FAKE_PROVIDER;
 use crate::provider::ProviderCallError;
 use bcode_code_review_models::{
-    ExternalReviewImportRequest, ExternalReviewImportResponse, ExternalReviewThread,
-    PublishReviewPreviewResponse, PublishReviewResponse, ReviewBundle, ReviewImporterManifest,
-    ReviewPublisherCapabilities, ReviewPublisherManifest,
+    ExternalPublishReviewRequest, ExternalReviewImportRequest, ExternalReviewImportResponse,
+    ExternalReviewThread, PublishReviewPreviewResponse, PublishReviewResponse, ReviewBundle,
+    ReviewImporterManifest, ReviewPublisherCapabilities, ReviewPublisherManifest,
 };
 use std::fmt::Write as _;
 use std::sync::Mutex;
@@ -24,7 +24,7 @@ pub const FAKE_IMPORTER: &str = "fake_pr_import";
 /// The fake publisher and importer.
 #[derive(Debug, Default)]
 pub struct FakePublisher {
-    submitted: Mutex<Vec<ReviewBundle>>,
+    submitted: Mutex<Vec<ExternalPublishReviewRequest>>,
     imports: Mutex<Vec<ExternalReviewImportRequest>>,
     threads: Vec<ExternalReviewThread>,
     fail_submit_of: Option<u64>,
@@ -52,6 +52,19 @@ impl FakePublisher {
     /// Panics when the lock is poisoned.
     #[must_use]
     pub fn submitted(&self) -> Vec<ReviewBundle> {
+        self.requests()
+            .into_iter()
+            .map(|request| request.bundle)
+            .collect()
+    }
+
+    /// The requests of these bundles.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the lock is poisoned.
+    #[must_use]
+    pub fn requests(&self) -> Vec<ExternalPublishReviewRequest> {
         self.submitted.lock().expect("submitted lock").clone()
     }
 
@@ -193,7 +206,7 @@ impl FakePublisher {
                 self.submitted
                     .lock()
                     .expect("submitted lock")
-                    .push(request.bundle.clone());
+                    .push(request.clone());
                 Ok(PublishReviewResponse {
                     publisher_id: FAKE_PUBLISHER.to_owned(),
                     submitted: true,

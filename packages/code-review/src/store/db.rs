@@ -349,6 +349,10 @@ impl<'a> CodeReviewDb<'a> {
                 "published_thread_anchors_json",
                 serde_json::to_string(&record.published_thread_anchors)?,
             )
+            .value(
+                "published_thread_ids_json",
+                serde_json::to_string(&record.published_thread_ids)?,
+            )
             .value("output", record.output.clone())
             .value("message", record.message.clone())
             .value("created_at_ms", u64_to_i64(record.created_at_ms))
@@ -371,6 +375,7 @@ impl<'a> CodeReviewDb<'a> {
                 "publisher_id",
                 "submitted",
                 "published_thread_anchors_json",
+                "published_thread_ids_json",
                 "output",
                 "message",
                 "created_at_ms",
@@ -403,6 +408,7 @@ impl<'a> CodeReviewDb<'a> {
                 "publisher_id",
                 "submitted",
                 "published_thread_anchors_json",
+                "published_thread_ids_json",
                 "output",
                 "message",
                 "created_at_ms",
@@ -1799,6 +1805,22 @@ fn add_later_migrations(source: &mut CodeMigrationSource<'static>) {
     ));
     source.add_migration(super::guides::review_guide_pages_table_migration());
     source.add_migration(thread_other_blob_oid_column_migration());
+    source.add_migration(publish_record_thread_ids_column_migration());
+}
+
+/// Publish records name their threads (`ReviewPublishRecord::published_thread_ids`); older rows
+/// read as none.
+fn publish_record_thread_ids_column_migration() -> CodeMigration<'static> {
+    CodeMigration::new(
+        "041_publish_record_thread_ids_column".to_string(),
+        Box::new(alter_table("review_publish_records").add_column(
+            "published_thread_ids_json".to_string(),
+            DataType::Text,
+            true,
+            None,
+        )),
+        None,
+    )
 }
 
 /// Anchors with lines on both file sides record the other side's blob too
@@ -2122,6 +2144,8 @@ pub fn publish_record_from_row(row: &Row) -> Result<ReviewPublishRecord, StoreEr
         publisher_id: required_text(row, "publisher_id")?,
         submitted: required_i64(row, "submitted")? != 0,
         published_thread_anchors: optional_text(row, "published_thread_anchors_json")
+            .map_or_else(|| Ok(Vec::new()), |json| serde_json::from_str(&json))?,
+        published_thread_ids: optional_text(row, "published_thread_ids_json")
             .map_or_else(|| Ok(Vec::new()), |json| serde_json::from_str(&json))?,
         output: optional_text(row, "output"),
         message: required_text(row, "message")?,

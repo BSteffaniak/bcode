@@ -38,10 +38,10 @@ Without a subcommand the app opens the review home.
 | `branch [BASE]` | The current branch against its base (the upstream, else the default branch). |
 | `compare BASE HEAD [--two-dot]` | Two branches or revisions. |
 | `commit REV...` | One or more commits. Consecutive ones start combined, others start separately (see [Selected commits](#selected-commits)). |
-| `pr NUMBER\|URL` | A pull request. The GitHub provider is built in; plugins of a running Bcode can add others. |
+| `pr NUMBER\|URL` | A pull request. A number is one of this repository; a URL names its repository too, and opens that one or fails naming both. The GitHub provider is built in; plugins of a running Bcode can add others. |
 | `stack [NUMBER\|URL]` | A whole stack of pull requests; without a reference, the stack of the current branch's pull request. |
 | `resume [ID]` | A saved review; without an id, the most recently updated one. |
-| `publish` | Does not open the app: previews (or with `--submit` submits) the drafts of `--target` (default `unstaged`) as a review of pull request `--pull` (default: the current branch's) on `--provider` (default: the one built-in provider that submits reviews), in `--repository` (default: detected), with `--verdict comment\|request-changes\|approve`, `--summary` and `--unplaced-into-summary`. Runs the provider in-process; no daemon. `publish-github` is an alias that still reads its old flags (`--pr`, `--github-repo`, `--submit-event`, `--fallback-unmapped-to-summary`; `--token-env` is ignored, since providers find their own credentials). |
+| `publish` | Does not open the app: previews (or with `--submit` submits) the drafts of `--target` (default `unstaged`) as a review of pull request `--pull` (default: the current branch's) on `--provider` (default: the one built-in provider that submits reviews), in `--repository` (default: detected), with `--verdict comment\|request-changes\|approve`, `--summary`, `--unplaced-into-summary` and `--when-moved`. The review is for the commit its comments were made on: uncommitted changes have none, so their comments are not placed on lines, and a pull request at another commit (it moved, or yours was never pushed) is refused unless `--when-moved`. The error names the options that help. Runs the provider in-process; no daemon. `publish-github` is an alias that still reads its old flags (`--pr`, `--github-repo`, `--submit-event`, `--fallback-unmapped-to-summary`; `--token-env` is ignored, since providers find their own credentials). |
 
 Transient reviews (every subcommand but `resume`) keep their drafts per target; `ctrl+s` saves one
 to the review home.
@@ -831,7 +831,16 @@ without importing anything. See [`review-forge-conversation.md`](review-forge-co
   with `z` or the chevron).
 * **Publishing** offers **Review on {provider}** first: its options are the verdict (only those
   the provider accepts) and a summary, and held replies go with it. Approve and Request changes
-  in the bar open it directly at that verdict for that pull request.
+  in the bar open it directly at that verdict for that pull request. A review is for the commit
+  you read. Before the first review is sent, every pull request's head is checked. If somebody
+  pushed since, nothing is sent and the dialog names both commits: `enter` publishes for the commit
+  you reviewed, where its comments keep their lines, and `esc` goes back. Should one move while the
+  others are being published, the dialog names those that went out. Comments whose lines are no
+  longer in the diff go into the summary. Threads published before are not ticked in the checklist,
+  also in a review that is not saved, so publishing again does not post them twice; threads only
+  written to a file say *(exported)* and stay ticked. Resolved threads are left out of a review, so
+  they do not count as published. **Approve reviewed layers** leaves out those
+  you approved as they are now.
 * **The history matrix** (`shift+b`) names each layer's reviews and whether they still apply.
 * Conversations stay current without polling: they are read when the review opens, when it is
   focused again, after your own changes, when the review's heads change, from **↻**, and when

@@ -307,6 +307,7 @@ fn publish_record_thread_membership_round_trips() {
         publisher_id: "github".to_string(),
         submitted: true,
         published_thread_anchors: vec![anchor.clone()],
+        published_thread_ids: vec!["thread-1".to_string()],
         output: None,
         message: "submitted".to_string(),
     };
@@ -323,6 +324,62 @@ fn publish_record_thread_membership_round_trips() {
 
     assert_eq!(records.records.len(), 1);
     assert_eq!(records.records[0].published_thread_anchors, vec![anchor]);
+    assert_eq!(records.records[0].published_thread_ids, ["thread-1"]);
+}
+
+#[test]
+fn a_publish_record_made_before_thread_ids_were_kept_reads_without_them() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = initialized_test_repository(temp.path());
+    let config = CodeReviewConfig {
+        state_location: CodeReviewStateLocation::User,
+        state_dir: Some(temp.path().join("state")),
+    };
+    let record = ReviewPublishRecord {
+        id: "record-1".to_string(),
+        workspace_id: Some("workspace-1".to_string()),
+        review_id: "review-1".to_string(),
+        publisher_id: "github".to_string(),
+        submitted: true,
+        published_thread_anchors: vec![anchor_on(None, None)],
+        published_thread_ids: vec!["thread-1".to_string()],
+        output: None,
+        message: "submitted".to_string(),
+        created_at_ms: 1,
+    };
+    let saved = record.clone();
+    let records = with_database(&repo, &config, move |database| {
+        Box::pin(async move {
+            CodeReviewDb::new(database)
+                .save_publish_record(&saved)
+                .await?;
+            // Back to the schema of the version before.
+            alter_table("review_publish_records")
+                .drop_column("published_thread_ids_json".to_string())
+                .execute(database)
+                .await?;
+            database
+                .delete(MIGRATIONS_TABLE)
+                .filter(Box::new(where_eq(
+                    "id",
+                    "041_publish_record_thread_ids_column",
+                )))
+                .execute(database)
+                .await?;
+            run_migrations(database).await?;
+            CodeReviewDb::new(database)
+                .list_publish_records("workspace-1")
+                .await
+        })
+    })
+    .expect("records");
+    assert_eq!(
+        records,
+        [ReviewPublishRecord {
+            published_thread_ids: Vec::new(),
+            ..record
+        }]
+    );
 }
 
 #[test]
@@ -1080,6 +1137,7 @@ fn publisher_registry_lists_builtin_publishers() {
 #[test]
 fn local_markdown_publisher_preview_is_local_review_report() {
     let bundle = ReviewBundle {
+        head_oid: None,
         pull_request: None,
         review_id: "review-1".to_string(),
         title: "Review".to_string(),
@@ -1178,6 +1236,7 @@ fn local_markdown_publisher_preview_is_local_review_report() {
 #[test]
 fn local_markdown_groups_review_level_threads() {
     let bundle = ReviewBundle {
+        head_oid: None,
         pull_request: None,
         review_id: "review-1".to_string(),
         title: "Review".to_string(),
@@ -1267,6 +1326,7 @@ fn local_markdown_groups_review_level_threads() {
 #[test]
 fn json_publisher_preview_is_review_bundle_json() {
     let bundle = ReviewBundle {
+        head_oid: None,
         pull_request: None,
         review_id: "review-1".to_string(),
         title: "Review".to_string(),
@@ -1292,6 +1352,7 @@ fn unsupported_publisher_returns_error() {
     let error = with_publisher("missing", |publisher| {
         publisher.preview(
             &ReviewBundle {
+                head_oid: None,
                 pull_request: None,
                 review_id: "review-1".to_string(),
                 title: "Review".to_string(),
@@ -1315,6 +1376,7 @@ fn markdown_export_writes_selected_publish_bundle_to_requested_file() {
     let temp = tempfile::tempdir().expect("tempdir");
     let output = temp.path().join("selected-review.md");
     let bundle = ReviewBundle {
+        head_oid: None,
         pull_request: None,
         review_id: "review-selection".to_string(),
         title: "Selected review".to_string(),
@@ -1406,6 +1468,7 @@ fn markdown_export_writes_selected_publish_bundle_to_requested_file() {
 #[test]
 fn output_path_override_is_used() {
     let bundle = ReviewBundle {
+        head_oid: None,
         pull_request: None,
         review_id: "review-1".to_string(),
         title: "Review".to_string(),
@@ -2521,6 +2584,7 @@ fn a_markdown_document_is_written_only_inside_the_repository() {
     let root = tempfile::tempdir().expect("repository");
     let outside = tempfile::tempdir().expect("outside");
     let bundle = ReviewBundle {
+        head_oid: None,
         review_id: "review/1".to_owned(),
         title: "Guide".to_owned(),
         repo_root: root.path().to_path_buf().display().to_string(),
@@ -3117,4 +3181,83 @@ fn threads_saved_before_the_other_content_column_still_load() {
     .drafts;
     assert_eq!(drafts.len(), 1);
     assert_eq!(drafts[0].anchor, anchor_on(Some(&blob), None));
+}
+
+#[test]
+fn a_bundle_names_the_commit_its_lines_are_on() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    git_test(&repo, &["init", "--quiet"]);
+    git_test(&repo, &["config", "user.email", "test@example.com"]);
+    git_test(&repo, &["config", "user.name", "Test"]);
+    let commit = |text: &str| {
+        std::fs::write(repo.join("a.txt"), text).expect("write");
+        git_test(&repo, &["add", "a.txt"]);
+        git_test(&repo, &["commit", "--quiet", "-m", "change"]);
+    };
+    let read = |spec: &str| git_test_output(&repo, &["rev-parse", spec]);
+    commit("zero\n");
+    commit("zero\nfirst\n");
+    let config = CodeReviewConfig {
+        state_location: CodeReviewStateLocation::User,
+        state_dir: Some(temp.path().join("state")),
+    };
+    let anchor = DraftAnchor {
+        group: None,
+        kind: ReviewAnchorKind::Range,
+        file_path: "a.txt".to_string(),
+        diff_row: 0,
+        start_diff_row: None,
+        end_diff_row: None,
+        old_start: None,
+        old_end: None,
+        new_start: Some(2),
+        new_end: Some(2),
+        old_line: None,
+        new_line: Some(2),
+        line_kind: ReviewLineKind::Added,
+        is_file_anchor: false,
+        surface_id: None,
+        source_id: None,
+        head_oid: Some(read("HEAD")),
+        blob_oid: Some(read("HEAD:a.txt")),
+        ..crate::document::DocAnchor::review().to_draft_anchor()
+    };
+    save_draft_for_request(
+        SaveDraftRequest {
+            repo_path: repo.display().to_string(),
+            target: ReviewTarget::LastCommit,
+            scope: None,
+            anchor,
+            thread_id: None,
+            body: "About first".to_string(),
+        },
+        &config,
+    )
+    .expect("save draft");
+    let bundle = || {
+        review_bundle_for_request(
+            PublishReviewRequest {
+                repo_path: repo.display().to_string(),
+                target: ReviewTarget::LastCommit,
+                workspace: None,
+                excluded_thread_anchors: Vec::new(),
+                publisher_id: "local_markdown".to_string(),
+                options: serde_json::Value::Null,
+            },
+            &config,
+        )
+        .expect("bundle")
+    };
+    let current = bundle();
+    assert_eq!(current.head_oid, Some(read("HEAD")));
+    assert!(!current.threads[0].summary_only);
+    assert_eq!(current.threads[0].selected_lines.len(), 1);
+
+    // The same line number holds something else now.
+    commit("zero\nsecond\n");
+    let moved = bundle();
+    assert_eq!(moved.head_oid, Some(read("HEAD")));
+    assert!(moved.threads[0].outdated && moved.threads[0].summary_only);
 }

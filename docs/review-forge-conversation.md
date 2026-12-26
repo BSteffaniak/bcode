@@ -93,7 +93,9 @@ advertised by a capability:
   GitHub-only `submit_event` option becomes the neutral verdict.
 * **Errors are typed:**
   * not permitted;
-  * stale (the pull request moved since the read);
+  * stale (the pull request moved since the read). A review names the commit it is of and is
+    refused when that is not the head any more; `moved_head_accepted` publishes it for that
+    commit all the same, once the reviewer said so;
   * unavailable;
   * outcome unknown (a change was sent, but its answer was lost). It is never sent again by
     itself, since it may have been made;

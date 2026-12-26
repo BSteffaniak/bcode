@@ -13,6 +13,9 @@ use crate::{
 pub const REVIEW_SOURCE_ERROR_NOT_PERMITTED: &str = "not_permitted";
 /// Error code: the pull request moved since it was read (for example a new head).
 pub const REVIEW_SOURCE_ERROR_STALE: &str = "stale";
+/// Error code: comments cannot be placed on lines of the pull request, and the request does not
+/// allow them in the review's body.
+pub const REVIEW_SOURCE_ERROR_UNPLACED: &str = "unplaced";
 /// Error code: the forge could not be reached or is rate limiting.
 pub const REVIEW_SOURCE_ERROR_UNAVAILABLE: &str = "unavailable";
 /// Error code: a change was sent to the forge, but whether it was made is not known (for example

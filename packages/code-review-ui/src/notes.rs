@@ -21,7 +21,7 @@ use bcode_code_review_models::{
     ReviewAiExchange, ReviewAiExchangeStatus, ReviewContentPinRequest, ReviewContentPinResponse,
     ReviewPublishRecord, ReviewScope, ReviewSuggestion, ReviewTarget, ReviewThreadKind,
     ReviewThreadSeverity, ReviewWorkspace, SaveDraftRequest, SaveDraftResponse,
-    SaveReviewSuggestionRequest, UpdateDraftRequest,
+    SavePublishRecordRequest, SaveReviewSuggestionRequest, UpdateDraftRequest,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -82,7 +82,7 @@ pub struct LoadedNotes {
     pub suggestions: Vec<ReviewSuggestion>,
     /// External review snapshots (durable reviews).
     pub external: Vec<ExternalReviewImportRecord>,
-    /// Publish records (durable reviews).
+    /// Publish records.
     pub published: Vec<ReviewPublishRecord>,
 }
 
@@ -279,6 +279,34 @@ pub enum MutationResult {
     Failed(String),
 }
 
+/// The threads of one publish record.
+#[derive(Debug)]
+struct Published {
+    /// Their ids; empty in a record made before ids were kept.
+    thread_ids: std::collections::BTreeSet<String>,
+    /// Their anchors, as the comments were made.
+    anchors: Vec<DraftAnchor>,
+    /// When.
+    at_ms: u64,
+    /// Whether they were sent to where others read them, and not written to a file.
+    sent: bool,
+}
+
+impl Published {
+    /// Whether the thread with the first comment `first` is one of them. One started later is
+    /// not, even at the same place.
+    fn contains(&self, first: &DraftComment) -> bool {
+        first.created_at_ms <= self.at_ms
+            && if self.thread_ids.is_empty() {
+                self.anchors
+                    .iter()
+                    .any(|anchor| anchor.same_place(&first.anchor))
+            } else {
+                self.thread_ids.contains(&first.thread_id)
+            }
+    }
+}
+
 /// The annotations of the open review and the mutations not yet persisted.
 #[derive(Debug, Default)]
 pub struct ReviewNotes {
@@ -290,8 +318,10 @@ pub struct ReviewNotes {
     /// Pull request threads read from their providers (never persisted).
     remote_drafts: Vec<DraftComment>,
     remote: std::collections::BTreeMap<String, RemoteThreadInfo>,
-    /// Anchors recorded as published, as the comments were made.
-    published: Vec<DraftAnchor>,
+    /// What was published, by the records of it.
+    published: Vec<Published>,
+    /// Threads sent while the review is open, whether or not a record of it was saved, and when.
+    sent_threads: std::collections::BTreeMap<String, u64>,
     exchanges: Vec<ReviewAiExchange>,
     suggestions: Vec<ReviewSuggestion>,
     queue: VecDeque<Mutation>,
@@ -530,29 +560,65 @@ impl ReviewNotes {
         self.external.len()
     }
 
-    /// Replace the published anchors with those of `records` (submitted ones).
+    /// Replace what is known to be published with `records` (submitted ones).
     pub fn set_published(&mut self, records: &[ReviewPublishRecord]) {
+        let exporters: Vec<String> = bcode_code_review::store::publishers()
+            .into_iter()
+            .map(|manifest| manifest.id)
+            .collect();
         self.published = records
             .iter()
             .filter(|record| record.submitted)
-            .flat_map(|record| record.published_thread_anchors.iter().cloned())
+            .map(|record| Published {
+                thread_ids: record.published_thread_ids.iter().cloned().collect(),
+                anchors: record.published_thread_anchors.clone(),
+                at_ms: record.created_at_ms,
+                sent: !exporters.contains(&record.publisher_id),
+            })
             .collect();
         self.touch();
     }
 
-    /// Whether the thread `thread_id` was published.
+    /// Remember that `threads` were sent at `at_ms`.
+    pub fn note_sent(&mut self, threads: impl IntoIterator<Item = String>, at_ms: u64) {
+        self.sent_threads
+            .extend(threads.into_iter().map(|thread| (thread, at_ms)));
+        self.touch();
+    }
+
+    /// The oldest comment of the local thread `thread_id`.
+    fn first_comment(&self, thread_id: &str) -> Option<&DraftComment> {
+        self.drafts
+            .iter()
+            .filter(|draft| draft.thread_id == thread_id)
+            .min_by_key(|draft| draft.created_at_ms)
+    }
+
+    /// Whether the thread `thread_id` was sent to where others read it, so that publishing it
+    /// again would post it twice. A thread written to a file was not, and neither was one started
+    /// where another one had been sent before.
+    #[must_use]
+    pub fn is_sent(&self, thread_id: &str) -> bool {
+        self.first_comment(thread_id).is_some_and(|first| {
+            self.sent_threads
+                .get(thread_id)
+                .is_some_and(|at_ms| first.created_at_ms <= *at_ms)
+                || self
+                    .published
+                    .iter()
+                    .any(|published| published.sent && published.contains(first))
+        })
+    }
+
+    /// Whether the thread `thread_id` was published, to a file or to where others read it.
     #[must_use]
     pub fn is_published(&self, thread_id: &str) -> bool {
         !self.published.is_empty()
-            && self
-                .drafts
-                .iter()
-                .find(|draft| draft.thread_id == thread_id)
-                .is_some_and(|draft| {
-                    self.published
-                        .iter()
-                        .any(|published| published.same_place(&draft.anchor))
-                })
+            && self.first_comment(thread_id).is_some_and(|first| {
+                self.published
+                    .iter()
+                    .any(|published| published.contains(first))
+            })
     }
 
     /// The annotations as the document shows them (imported threads included).
@@ -1274,9 +1340,8 @@ pub async fn load(services: ReviewServices, scope: NoteScope) -> Result<LoadedNo
         })
         .await
         .map_err(|error| error.message)?;
-    // External imports and publish records belong to durable workspaces.
-    let (mut external, mut published) = (Vec::new(), Vec::new());
-    if let Some(ReviewScope::Workspace { workspace_id, .. }) = &scope.scope
+    // External imports belong to durable workspaces.
+    let external = if let Some(ReviewScope::Workspace { workspace_id, .. }) = &scope.scope
         && !bcode_code_review::scope::is_transient_scope_id(workspace_id)
     {
         let imports: Result<ListExternalReviewImportsResponse, _> = services
@@ -1285,15 +1350,11 @@ pub async fn load(services: ReviewServices, scope: NoteScope) -> Result<LoadedNo
                 workspace_id: workspace_id.clone(),
             })
             .await;
-        external = imports.map_err(|error| error.message)?.records;
-        let records: Result<ListPublishRecordsResponse, _> = services
-            .call(ListPublishRecordsRequest {
-                repo_path: scope.repo_path.display().to_string(),
-                workspace_id: workspace_id.clone(),
-            })
-            .await;
-        published = records.map_err(|error| error.message)?.records;
-    }
+        imports.map_err(|error| error.message)?.records
+    } else {
+        Vec::new()
+    };
+    let published = publish_records(&services, &scope).await?;
     Ok(LoadedNotes {
         drafts: drafts.drafts,
         exchanges: exchanges.exchanges,
@@ -1301,6 +1362,76 @@ pub async fn load(services: ReviewServices, scope: NoteScope) -> Result<LoadedNo
         external,
         published,
     })
+}
+
+/// The publish records of the review with `scope`. One that is not saved has them under the id its
+/// comments are kept under.
+async fn publish_records(
+    services: &ReviewServices,
+    scope: &NoteScope,
+) -> Result<Vec<ReviewPublishRecord>, String> {
+    let Some(ReviewScope::Workspace { workspace_id, .. }) = &scope.scope else {
+        return Ok(Vec::new());
+    };
+    let listed: ListPublishRecordsResponse = services
+        .call(ListPublishRecordsRequest {
+            repo_path: scope.repo_path.display().to_string(),
+            workspace_id: workspace_id.clone(),
+        })
+        .await
+        .map_err(|error| error.message)?;
+    Ok(listed.records)
+}
+
+/// Record in `workspace` what the review with scope `from` published (saving a transient review,
+/// after its drafts moved: a record counts for the threads that were there when it was made).
+///
+/// `drafts` are the review's drafts before they moved, and `moved` says which id each thread has
+/// in `workspace`.
+///
+/// # Errors
+///
+/// Returns the first failing call's message.
+pub async fn copy_publish_records(
+    services: &ReviewServices,
+    from: &NoteScope,
+    workspace: &ReviewWorkspace,
+    drafts: &[DraftComment],
+    moved: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    for mut record in publish_records(services, from).await? {
+        if !record.published_thread_ids.is_empty() {
+            // The copy is made now, so a thread that was started after the record is left out here.
+            let started = |thread_id: &str| {
+                drafts
+                    .iter()
+                    .filter(|draft| draft.thread_id == thread_id)
+                    .map(|draft| draft.created_at_ms)
+                    .min()
+            };
+            (record.published_thread_ids, record.published_thread_anchors) = record
+                .published_thread_ids
+                .into_iter()
+                .zip(record.published_thread_anchors)
+                .filter(|(id, _)| started(id).is_some_and(|at_ms| at_ms <= record.created_at_ms))
+                .filter_map(|(id, anchor)| Some((moved.get(&id)?.clone(), anchor)))
+                .unzip();
+        }
+        services
+            .call(SavePublishRecordRequest {
+                workspace: workspace.clone(),
+                review_id: record.review_id,
+                publisher_id: record.publisher_id,
+                submitted: record.submitted,
+                published_thread_anchors: record.published_thread_anchors,
+                published_thread_ids: record.published_thread_ids,
+                output: record.output,
+                message: record.message,
+            })
+            .await
+            .map_err(|error| error.message)?;
+    }
+    Ok(())
 }
 
 /// Run one mutation.

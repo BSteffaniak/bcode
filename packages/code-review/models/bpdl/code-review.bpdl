@@ -120,6 +120,10 @@ interface review-model {
         /// (or one layer of a stack) from a review-source provider. Publishers for that provider
         /// use it instead of detecting the pull request from the repository.
         pull_request: review-pull-request-target?,
+        /// Commit whose lines the threads are on: the head the reviewer saw. Absent when they are not
+        /// on one commit's lines (uncommitted changes, several sources), so that no line of theirs
+        /// can be placed on a pull request.
+        head_oid: string?,
     }
 
     /// Provider-neutral review thread bundle.
@@ -1674,6 +1678,9 @@ interface review-model {
         submitted: bool,
         /// Provider-neutral review thread anchors included in this publish.
         @default published_thread_anchors: list<draft-anchor>,
+        /// Ids of these threads, in the same order. Empty in records made before ids were kept:
+        /// their threads are known by place only.
+        @default published_thread_ids: list<string>,
         /// Output location, when available.
         output: string?,
         /// Human-readable result message.
@@ -1694,6 +1701,9 @@ interface review-model {
         submitted: bool,
         /// Provider-neutral review thread anchors included in this publish.
         @default published_thread_anchors: list<draft-anchor>,
+        /// Ids of these threads, in the same order. Empty in records made before ids were kept:
+        /// their threads are known by place only.
+        @default published_thread_ids: list<string>,
         /// Output location, when available.
         output: string?,
         /// Human-readable result message.
@@ -3322,9 +3332,14 @@ interface review-model {
         verdict: review-verdict,
         /// Summary body (markdown), possibly empty.
         @default body: string,
-        /// The head the review was made against; providers reject a stale head with
-        /// [`crate::REVIEW_SOURCE_ERROR_STALE`] when they can tell.
+        /// The head the review was made against, which its lines belong to. When the pull request
+        /// has another head now, providers send nothing and answer
+        /// [`crate::REVIEW_SOURCE_ERROR_STALE`], unless `moved_head_accepted`. Without it the lines of
+        /// new comments are not known to be the pull request's: they cannot be placed inline.
         head_oid: string?,
+        /// The reviewer knows that the pull request moved past `head_oid` and publishes for `head_oid`
+        /// all the same.
+        @default moved_head_accepted: bool,
         /// New inline comments, with their diff lines (the bundle's threads; summary-only threads
         /// go into the body).
         bundle: review-bundle?,
@@ -3756,7 +3771,10 @@ interface review-model {
         repository: string?,
         /// Look up the open pull requests this names instead of listing recent ones: a pull request
         /// number (`123`, `#123`) or URL, or an exact head branch name. A repository's recent list
-        /// is bounded, so this finds pull requests that are not in it.
+        /// is bounded, so this finds pull requests that are not in it. A URL names its repository
+        /// too: without `repository` the answer is about the URL's, and with another `repository`
+        /// than the URL's the lookup fails with
+        /// [`crate::REVIEW_SOURCE_ERROR_UNSUPPORTED_REPOSITORY`].
         query: string?,
     }
 
@@ -3839,6 +3857,9 @@ interface review-model {
         bundle: review-bundle,
         /// Publisher options.
         @default options: json,
+        /// The reviewer knows that the pull request moved past the bundle's `head_oid` and publishes
+        /// for `head_oid` all the same.
+        @default moved_head_accepted: bool,
     }
 
     /// Read-only external review import request.

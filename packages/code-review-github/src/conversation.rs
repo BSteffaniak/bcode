@@ -680,15 +680,41 @@ pub struct ReviewDraft {
     /// Comments that belong in the body by nature (on a file, on the whole stack, on context
     /// outside the diff, on lines that changed).
     pub summarized: Vec<SummarizedComment>,
-    /// Comments whose lines are not on the diff, one line each.
+    /// Comments whose lines are not on the diff, or not on a known commit, one line each.
     pub unplaced: Vec<String>,
     /// Resolved threads, which are not published.
     pub skipped_resolved: usize,
 }
 
-/// Sort `bundle`'s threads into inline comments and body lines.
+/// Sort `bundle`'s threads into inline comments and body lines. Without the commit its lines are
+/// on (`head_oid`), no comment goes inline: its line could be another one on the pull request.
 #[must_use]
 pub fn review_draft(bundle: &ReviewBundle) -> ReviewDraft {
+    draft_on(bundle, bundle.head_oid.is_some())
+}
+
+/// The commit `request`'s lines are on: the one it names, else its bundle's.
+fn reviewed_head(request: &ReviewSubmitRequest) -> Option<&str> {
+    request.head_oid.as_deref().or_else(|| {
+        request
+            .bundle
+            .as_ref()
+            .and_then(|bundle| bundle.head_oid.as_deref())
+    })
+}
+
+/// [`review_draft`] of `request`'s bundle, at the commit the request is for.
+fn request_draft(request: &ReviewSubmitRequest) -> ReviewDraft {
+    let on_commit = reviewed_head(request).is_some();
+    request
+        .bundle
+        .as_ref()
+        .map_or_default(|bundle| draft_on(bundle, on_commit))
+}
+
+/// [`review_draft`], with comments inline only when their lines are on a known commit
+/// (`on_commit`).
+fn draft_on(bundle: &ReviewBundle, on_commit: bool) -> ReviewDraft {
     let mut draft = ReviewDraft::default();
     for thread in &bundle.threads {
         if thread.resolved_at_ms.is_some() {
@@ -698,7 +724,7 @@ pub fn review_draft(bundle: &ReviewBundle) -> ReviewDraft {
                 text: summary_line(thread),
                 old_lines: old_lines(thread),
             });
-        } else if let Some(comment) = inline_comment(thread) {
+        } else if let Some(comment) = inline_comment(thread).filter(|_| on_commit) {
             draft.inline.push(comment);
         } else {
             draft.unplaced.push(summary_line(thread));
@@ -911,12 +937,17 @@ const fn verdict_label(verdict: ReviewVerdict) -> &'static str {
 
 /// The draft of `request`, failing when comments cannot be placed and may not go into the body.
 fn checked_draft(request: &ReviewSubmitRequest) -> Result<ReviewDraft, ReviewSourceError> {
-    let draft = request.bundle.as_ref().map_or_default(review_draft);
+    let draft = request_draft(request);
     if !request.unplaced_into_body && !draft.unplaced.is_empty() {
-        return Err(ReviewSourceError::InvalidRequest(format!(
-            "{} comment{} cannot be placed on the diff: {}",
+        return Err(ReviewSourceError::Unplaced(format!(
+            "{} comment{} cannot be placed on the diff{}: {}",
             draft.unplaced.len(),
             if draft.unplaced.len() == 1 { "" } else { "s" },
+            if reviewed_head(request).is_some() {
+                ""
+            } else {
+                " (the commit they were made on is not known)"
+            },
             draft.unplaced.join("; ")
         )));
     }
@@ -931,7 +962,7 @@ pub fn preview_review(
         std::path::Path::new(&request.pull.repo_path),
         request.pull.repository.as_deref(),
     )?;
-    let draft = request.bundle.as_ref().map_or_default(review_draft);
+    let draft = request_draft(request);
     let body = review_body(&request.body, &draft, request.unplaced_into_body);
     let mut out = String::new();
     let _ = writeln!(
@@ -941,7 +972,7 @@ pub fn preview_review(
         repository.display(),
         request.pull.number
     );
-    if let Some(head) = &request.head_oid {
+    if let Some(head) = reviewed_head(request) {
         let _ = writeln!(out, "* Reviewed at `{head}`");
     }
     let _ = writeln!(out, "* Inline comments: {}", draft.inline.len());
@@ -1032,6 +1063,8 @@ fn draft_threads(draft: &ReviewDraft) -> Value {
     )
 }
 
+/// Submit `request` as a review of the commit it was made on. When the pull request has another
+/// head by now, nothing is sent unless the request accepts that.
 pub fn submit_review(
     request: &ReviewSubmitRequest,
 ) -> Result<ReviewSubmitResponse, ReviewSourceError> {
@@ -1045,14 +1078,19 @@ pub fn submit_review(
         return Err(ReviewSourceError::InvalidRequest(reason));
     }
     let (pull_id, head) = pull_node(&repository, &request.pull)?;
-    let moved = request
-        .head_oid
-        .as_deref()
-        .is_some_and(|reviewed| reviewed != head);
+    let reviewed = reviewed_head(request);
+    let moved = reviewed.is_some_and(|reviewed| reviewed != head);
+    if let Some(reviewed) = reviewed.filter(|_| moved && !request.moved_head_accepted) {
+        return Err(ReviewSourceError::Stale(format!(
+            "the review is of {reviewed}, but #{} is at {head} now; this review was not published",
+            request.pull.number
+        )));
+    }
     let stale = |error: ReviewSourceError| match error {
         // The reviewed commit is no longer part of the pull request: its lines mean nothing now.
         ReviewSourceError::Failed(message) if moved => ReviewSourceError::Stale(format!(
-            "#{} moved since it was reviewed (now at {head}): {message}",
+            "GitHub took no review of {} for #{}, which is at {head} now: {message}",
+            reviewed.unwrap_or_default(),
             request.pull.number
         )),
         other => other,
@@ -1061,7 +1099,7 @@ pub fn submit_review(
         "pullRequestId": pull_id,
         "threads": draft_threads(&draft),
     });
-    if let Some(reviewed) = &request.head_oid {
+    if let Some(reviewed) = reviewed {
         input["commitOID"] = json!(reviewed);
     }
     let review = if request.replies.is_empty() {

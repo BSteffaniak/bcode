@@ -39,6 +39,9 @@ pub struct FakeProvider {
     closed: Mutex<Vec<u64>>,
     calls: Mutex<Vec<String>>,
     loses_answers: std::sync::atomic::AtomicBool,
+    ignores_addresses: bool,
+    moved_heads: Mutex<std::collections::BTreeMap<u64, String>>,
+    moves_after_review: Mutex<Option<(u64, String)>>,
     conversation: Option<Mutex<FakeConversation>>,
 }
 
@@ -348,10 +351,21 @@ impl FakeProvider {
             .into_iter()
             .map(|pull| (pull.number, pull.head_oid))
             .collect();
+        if operation == contract::OP_REVIEW_SUBMIT.as_str()
+            && let Some(refused) = self.refuses(payload, &heads)
+        {
+            return Some(Err(refused));
+        }
         let answer = conversation
             .lock()
             .expect("conversation lock")
             .answer(operation, payload, &heads);
+        if operation == contract::OP_REVIEW_SUBMIT.as_str() {
+            let moves = self.moves_after_review.lock().expect("heads lock").take();
+            if let Some((number, head)) = moves {
+                self.move_head(number, &head);
+            }
+        }
         let changes = operation != contract::OP_PULLS_ACTIVITY.as_str()
             && operation != contract::OP_REVIEW_PREVIEW.as_str();
         if changes
@@ -368,7 +382,6 @@ impl FakeProvider {
     }
 
     /// A provider for the fixture at `repo`.
-    /// A provider for the fixture at `repo`.
     #[must_use]
     pub fn new(repo: &Path) -> Self {
         Self {
@@ -378,8 +391,71 @@ impl FakeProvider {
             closed: Mutex::default(),
             calls: Mutex::default(),
             loses_answers: false.into(),
+            ignores_addresses: false,
+            moved_heads: Mutex::default(),
+            moves_after_review: Mutex::default(),
             conversation: None,
         }
+    }
+
+    /// Read only the number of a pull request's address, as a provider that knows a single
+    /// repository may.
+    #[must_use]
+    pub const fn ignoring_addresses(mut self) -> Self {
+        self.ignores_addresses = true;
+        self
+    }
+
+    /// Somebody pushed: from now on pull request `number`'s head is `head` where it is asked for by
+    /// number and where reviews are submitted, whatever the branch is.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the lock is poisoned.
+    pub fn move_head(&self, number: u64, head: &str) {
+        self.moved_heads
+            .lock()
+            .expect("heads lock")
+            .insert(number, head.to_owned());
+    }
+
+    /// Somebody pushes meanwhile: [`Self::move_head`] once the next review is submitted.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the lock is poisoned.
+    pub fn move_head_after_a_review(&self, number: u64, head: &str) {
+        *self.moves_after_review.lock().expect("heads lock") = Some((number, head.to_owned()));
+    }
+
+    /// Why a review is refused: its pull request moved and it does not accept that, or its lines are
+    /// on no known commit and may not go into the body.
+    fn refuses(
+        &self,
+        payload: &[u8],
+        heads: &std::collections::BTreeMap<u64, String>,
+    ) -> Option<ProviderCallError> {
+        let request: bcode_code_review_models::ReviewSubmitRequest =
+            serde_json::from_slice(payload).expect("review request");
+        let lines = request.bundle.iter().flat_map(|bundle| &bundle.threads);
+        if request.head_oid.is_none() && !request.unplaced_into_body && lines.count() > 0 {
+            return Some(ProviderCallError {
+                code: bcode_code_review_models::REVIEW_SOURCE_ERROR_UNPLACED.to_owned(),
+                message: "1 comment cannot be placed on the diff".to_owned(),
+            });
+        }
+        let reviewed = request.head_oid.as_ref()?;
+        let moved = self
+            .moved_heads
+            .lock()
+            .expect("heads lock")
+            .get(&request.pull.number)
+            .cloned();
+        let head = moved.as_ref().or_else(|| heads.get(&request.pull.number))?;
+        (reviewed != head && !request.moved_head_accepted).then(|| ProviderCallError {
+            code: bcode_code_review_models::REVIEW_SOURCE_ERROR_STALE.to_owned(),
+            message: format!("the review is of {reviewed}, the pull request is at {head}"),
+        })
     }
 
     /// Fail every pull request listing with `code` (for example `unauthenticated`).
@@ -429,7 +505,13 @@ impl FakeProvider {
             .push(operation.to_owned());
         let request: ReviewSourcePullsGetRequest =
             serde_json::from_slice(payload).expect("get request");
-        let open = self.summaries();
+        let mut open = self.summaries();
+        let moved = self.moved_heads.lock().expect("heads lock").clone();
+        for pull in &mut open {
+            if let Some(head) = moved.get(&pull.number) {
+                pull.head_oid.clone_from(head);
+            }
+        }
         let (pulls, not_open): (Vec<_>, Vec<_>) = request
             .numbers
             .iter()

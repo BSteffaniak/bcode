@@ -202,15 +202,19 @@ impl ReviewSurface {
                 if first.resolved_at_ms.is_some() {
                     label.push_str(" (resolved)");
                 }
-                if self.notes.is_published(&thread.thread_id) {
+                let sent = self.notes.is_sent(&thread.thread_id);
+                if sent {
                     label.push_str(" (published)");
+                } else if self.notes.is_published(&thread.thread_id) {
+                    label.push_str(" (exported)");
                 }
                 label.push_str(" — ");
                 label.push_str(first.body.lines().next().unwrap_or_default());
                 Some(ChecklistThread {
                     thread_id: thread.thread_id,
                     label,
-                    included: true,
+                    included: !sent,
+                    sent,
                 })
             })
             .collect()
@@ -334,13 +338,21 @@ impl ReviewSurface {
                 })
             })
             .collect();
-        let heads = self
-            .talk
-            .data
-            .links
-            .iter()
-            .map(|link| (target_of(&link.pull), link.head_oid.clone()))
-            .collect();
+        // A whole stack's group ends at the top layer's head; each layer has its own.
+        let mut heads: BTreeMap<ReviewPullRequestTarget, String> = BTreeMap::new();
+        for link in crate::conversation::links(&review.doc, &self.sources) {
+            let layer = resolved.get(&link.source_id).and_then(|(_, stack)| {
+                stack
+                    .as_ref()?
+                    .layers
+                    .iter()
+                    .find(|layer| layer.number == link.pull.number)
+            });
+            let shown = layer.map_or(&link.head_oid, |layer| &layer.head_oid);
+            heads
+                .entry(target_of(&link.pull))
+                .or_insert_with(|| shown.clone());
+        }
         let preset_targets = match &self.modal {
             Some(Modal::Publish(flow)) => flow
                 .preset()
@@ -389,7 +401,9 @@ impl ReviewSurface {
                 bundles,
                 skip,
             } => {
-                let workspace = (!self.is_transient()).then(|| self.workspace_mut().clone());
+                // Publish records of a review that is not saved go with its comments.
+                let mut workspace = self.workspace_mut().clone();
+                workspace.id = bcode_code_review::scope::annotation_workspace_id(&workspace);
                 host.spawn(Box::pin(async move {
                     let report =
                         publish::submit(services, workspace, publisher, options, bundles, skip)
@@ -418,6 +432,8 @@ impl ReviewSurface {
         for comment_id in &report.sent_replies {
             let _ = self.notes.delete_draft(comment_id);
         }
+        self.notes
+            .note_sent(report.sent_threads, super::annotate::now_ms());
         if !report.reviewed.is_empty() {
             let keys = report
                 .reviewed
@@ -445,11 +461,13 @@ impl ReviewSurface {
             self.record_pass();
             self.notes_requested = false;
         }
-        if let Some((_, error)) = &report.failed {
+        // The flow asks what to do about a pull request that moved.
+        let asking = matches!(&self.modal, Some(Modal::Publish(flow)) if matches!(flow.step(), publish::Step::Moved(_)));
+        if let Some(failure) = report.failed.as_ref().filter(|_| !asking) {
             self.toasts.push(
                 ToastSeverity::Error,
                 "Publishing failed",
-                Some(error.clone()),
+                Some(failure.error.clone()),
             );
         }
         for error in report.record_errors {

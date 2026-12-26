@@ -1161,8 +1161,10 @@ pub async fn save_as(
         super::notes::NoteScope::for_workspace(&transient),
         super::notes::NoteScope::for_workspace(&workspace),
     );
+    let drafts = notes.drafts.clone();
     let moved =
         super::notes::move_drafts(services.clone(), from.clone(), to.clone(), notes.drafts).await?;
+    super::notes::copy_publish_records(&services, &from, &workspace, &drafts, &moved).await?;
     // Questions asked from a moved thread name it by its id in the saved review.
     let mut exchanges = notes.exchanges;
     for exchange in &mut exchanges {

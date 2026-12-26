@@ -13,7 +13,7 @@ use crate::testing::backend::TestBackend;
 use crate::testing::fake_provider::{FAKE_PROVIDER, FAKE_REPOSITORY, FakeProvider};
 use crate::testing::fake_publisher::{FAKE_IMPORTER, FakePublisher};
 use crate::testing::fixture::{FixtureSpec, GitFixture, HEAD_BRANCH, STACK_BRANCHES};
-use crate::testing::harness::Scenario;
+use crate::testing::harness::{Scenario, Screen};
 use bcode_code_review::document::{ItemKey, ReviewItem};
 use bcode_code_review_models::{
     DraftAnchor, ExternalAnchorMappingStatus, ExternalReviewAnchorMapping, ExternalReviewComment,
@@ -625,6 +625,11 @@ fn whole_stack_publishes_one_review_per_layer_with_summary_fallback() {
         (layer_2.as_str(), Some(3))
     );
     assert!(!two.summary_only);
+    // Each review is of its own layer's commit, not of the stack's top.
+    for (bundle, branch) in submitted.iter().zip(&STACK_BRANCHES[1..]) {
+        let head = fixture.git(&["rev-parse", branch]);
+        assert_eq!(bundle.head_oid.as_deref(), Some(head.trim()), "{branch}");
+    }
     assert_eq!(two.selected_lines.len(), 1);
     assert_eq!(two.selected_lines[0].kind, ReviewLineKind::Added);
     let summaries: Vec<(&str, bool)> = submitted[1]
@@ -723,6 +728,14 @@ fn local_reviews_publish_one_bundle_with_built_in_publishers() {
         ),
         "looks good",
     );
+    // A file has the resolved threads too.
+    let done = scoped_anchor(
+        ReviewAnchorKind::File,
+        &GitFixture::modified_path(0),
+        Some("source-1"),
+    );
+    save_draft(&backend, &workspace, done.clone(), "done");
+    resolve(&backend, &workspace, done);
     let mut scenario = resume(&fixture, &backend, &workspace.id);
     scenario.key("shift+p");
     scenario.key("enter");
@@ -751,6 +764,370 @@ fn local_reviews_publish_one_bundle_with_built_in_publishers() {
     let written = std::fs::read_to_string(&output).expect("export written");
     assert!(written.contains("looks good"));
     assert!(scenario.surface().review().unwrap().modal().is_none());
+    // A file nobody else reads yet: the thread is still to be published.
+    let threads = checklist(&mut scenario);
+    assert_eq!(threads.len(), 2, "{threads:?}");
+    for thread in &threads {
+        assert!(
+            thread.starts_with("[x]") && thread.contains("(exported)"),
+            "{threads:?}"
+        );
+    }
+}
+
+/// The threads of the publish flow's checklist, opened now.
+fn checklist(scenario: &mut Scenario<ReviewApp>) -> Vec<String> {
+    settled(scenario);
+    scenario.key("shift+p");
+    settled(scenario);
+    let Some(Modal::Publish(flow)) = scenario.surface().review().unwrap().modal() else {
+        panic!("publish flow");
+    };
+    flow.menu_labels()
+        .into_iter()
+        .filter(|label| label.starts_with('['))
+        .collect()
+}
+
+/// From the checklist, publish with the defaults of the provider's own reviews.
+fn publish_from_checklist(scenario: &mut Scenario<ReviewApp>) -> Screen {
+    for step in ["enter", "enter", "enter", "enter", "enter"] {
+        scenario.key(step);
+        settled(scenario);
+    }
+    settled(scenario)
+}
+
+/// A provider that takes reviews of its pull requests.
+fn reviewing_provider(fixture: &GitFixture) -> FakeProvider {
+    use bcode_code_review_models::{ConversationCapabilities, VerdictSupport};
+    FakeProvider::new(fixture.root()).with_conversation(ConversationCapabilities {
+        activity: true,
+        review_preview: true,
+        verdicts: VerdictSupport {
+            comment: true,
+            approve: true,
+            request_changes: true,
+        },
+        ..ConversationCapabilities::default()
+    })
+}
+
+/// A comment on a line of layer #101 and one on a line of #102.
+fn comment_on_two_layers(backend: &TestBackend, workspace: &ReviewWorkspace) {
+    for (number, index, body) in [(101, 1, "one"), (102, 2, "two")] {
+        let source = workspace
+            .sources
+            .iter()
+            .find(|source| source.kind == layer(number))
+            .expect("the layer's source");
+        let path = GitFixture::stack_layer_path(index);
+        let anchor = line_anchor(&source.id, &path, 2, ReviewLineKind::Added);
+        save_draft(backend, workspace, anchor, body);
+    }
+}
+
+/// A review of layers #101 and #102 that is not saved, as the app opens it.
+fn unsaved_review(fixture: &GitFixture, backend: &Arc<TestBackend>) -> ReviewWorkspace {
+    let entry = Entry::Sources {
+        title: None,
+        sources: vec![layer(101), layer(102)],
+    };
+    let (scenario, _) = open(fixture, backend, entry, 160, 48);
+    let review = scenario.surface().review().expect("review");
+    review.workspace().cloned().expect("workspace")
+}
+
+fn reviewed_pulls(backend: &TestBackend) -> Vec<u64> {
+    let submitted = backend.provider().expect("provider").submitted();
+    submitted.iter().map(|review| review.pull.number).collect()
+}
+
+#[test]
+fn nothing_is_sent_while_any_of_the_pull_requests_moved() {
+    let fixture = fixture();
+    let backend = Arc::new(TestBackend::default().with_provider(reviewing_provider(&fixture)));
+    let workspace = create(&backend, &fixture, "Layers", vec![layer(101), layer(102)]);
+    comment_on_two_layers(&backend, &workspace);
+    let mut scenario = resume(&fixture, &backend, &workspace.id);
+    let pushed = "f".repeat(40);
+    backend.provider().unwrap().move_head(102, &pushed);
+    checklist(&mut scenario);
+    let screen = publish_from_checklist(&mut scenario);
+    // The second one moved, and the first was not sent either.
+    assert_eq!(publish_step(&scenario), Some(Step::Moved(1)));
+    assert_eq!(reviewed_pulls(&backend), [0; 0]);
+    let text = screen.text();
+    assert!(
+        text.contains("Nothing was published yet") && text.contains(&pushed[..12]),
+        "{text}"
+    );
+    scenario.key("enter");
+    settled(&mut scenario);
+    let submitted = backend.provider().unwrap().submitted();
+    assert_eq!(reviewed_pulls(&backend), [101, 102]);
+    // The consent is for the one that moved.
+    assert!(!submitted[0].moved_head_accepted && submitted[1].moved_head_accepted);
+}
+
+/// #102 moves while #101 is published. What went out is named, and is not published again: not in
+/// the flow, not after going back, and not once the review is opened again.
+fn a_review_stopped_halfway(saved: bool) {
+    let fixture = fixture();
+    let backend = Arc::new(TestBackend::default().with_provider(reviewing_provider(&fixture)));
+    let workspace = if saved {
+        create(&backend, &fixture, "Layers", vec![layer(101), layer(102)])
+    } else {
+        unsaved_review(&fixture, &backend)
+    };
+    comment_on_two_layers(&backend, &workspace);
+    let entry = || Entry::Workspace {
+        workspace: Box::new(workspace.clone()),
+    };
+    let (mut scenario, _) = open(&fixture, &backend, entry(), 160, 48);
+    let provider = backend.provider().unwrap();
+    provider.move_head_after_a_review(102, &"f".repeat(40));
+    let threads = checklist(&mut scenario);
+    assert_eq!(threads.len(), 2, "{threads:?}");
+    assert!(
+        threads.iter().all(|label| label.starts_with("[x]")),
+        "{threads:?}"
+    );
+    let screen = publish_from_checklist(&mut scenario);
+    assert_eq!(publish_step(&scenario), Some(Step::Moved(1)));
+    assert_eq!(reviewed_pulls(&backend), [101]);
+    assert!(
+        screen.contains("Published already: #101 Layer 101"),
+        "{}",
+        screen.text()
+    );
+    // Back to the preview, and out: some are published.
+    scenario.keys(&["esc", "esc"]);
+    settled(&mut scenario);
+    assert_eq!(publish_step(&scenario), None);
+
+    let left = |threads: &[String]| {
+        assert_eq!(threads.len(), 2, "{threads:?}");
+        for label in threads {
+            let sent = label.contains("one");
+            assert_eq!(label.starts_with("[ ]"), sent, "{threads:?}");
+            assert_eq!(label.contains("(published)"), sent, "{threads:?}");
+        }
+    };
+    left(&checklist(&mut scenario));
+    // The records outlive the app, also those of a review that is not saved.
+    let (mut scenario, _) = open(&fixture, &backend, entry(), 160, 48);
+    left(&checklist(&mut scenario));
+    scenario.keys(&["enter"]);
+    settled(&mut scenario);
+    scenario.keys(&["enter"]);
+    let screen = settled(&mut scenario);
+    assert!(
+        screen.contains("1 thread published before is left out"),
+        "{}",
+        screen.text()
+    );
+    for step in ["enter", "enter", "enter", "enter"] {
+        scenario.key(step);
+        settled(&mut scenario);
+    }
+    assert_eq!(reviewed_pulls(&backend), [101, 102]);
+}
+
+#[test]
+fn what_was_published_before_a_pull_request_moved_is_not_published_twice() {
+    a_review_stopped_halfway(true);
+}
+
+#[test]
+fn a_review_that_is_not_saved_remembers_what_it_published() {
+    a_review_stopped_halfway(false);
+}
+
+#[test]
+fn another_thread_where_one_was_published_is_still_to_publish() {
+    use crate::notes::{LoadedNotes, ReviewNotes};
+    use bcode_code_review_models::{DraftComment, ReviewPublishRecord};
+    let anchor = line_anchor("source-1", "a.rs", 2, ReviewLineKind::Added);
+    let draft = |id: &str, at: u64| DraftComment {
+        comment_id: id.to_owned(),
+        thread_id: format!("thread-{id}"),
+        anchor: anchor.clone(),
+        body: id.to_owned(),
+        created_at_ms: at,
+        updated_at_ms: at,
+        session_id: None,
+        resolved_at_ms: None,
+        thread_kind: bcode_code_review_models::ReviewThreadKind::default(),
+        severity: bcode_code_review_models::ReviewThreadSeverity::default(),
+    };
+    let record = ReviewPublishRecord {
+        id: "r".to_owned(),
+        workspace_id: None,
+        review_id: "review".to_owned(),
+        publisher_id: "review_source:fake".to_owned(),
+        submitted: true,
+        published_thread_anchors: vec![anchor.clone()],
+        published_thread_ids: Vec::new(),
+        output: None,
+        message: String::new(),
+        created_at_ms: 20,
+    };
+    let load = |record: ReviewPublishRecord| {
+        let mut notes = ReviewNotes::default();
+        notes.load(LoadedNotes {
+            drafts: vec![
+                draft("before", 10),
+                draft("left-out", 15),
+                draft("after", 30),
+            ],
+            published: vec![record],
+            ..LoadedNotes::default()
+        });
+        notes
+    };
+    // A record without ids knows its threads by place only.
+    let notes = load(record.clone());
+    assert!(notes.is_sent("thread-before") && notes.is_sent("thread-left-out"));
+    assert!(!notes.is_sent("thread-after") && !notes.is_published("thread-after"));
+    // One with ids tells the threads on a line apart.
+    let mut notes = load(ReviewPublishRecord {
+        published_thread_ids: vec!["thread-before".to_owned()],
+        ..record
+    });
+    assert!(notes.is_sent("thread-before") && notes.is_published("thread-before"));
+    for other in ["thread-left-out", "thread-after"] {
+        assert!(
+            !notes.is_sent(other) && !notes.is_published(other),
+            "{other}"
+        );
+    }
+    // Sent just now, before a record is read; a thread started later can have the same id.
+    notes.note_sent(["thread-left-out", "thread-after"].map(str::to_owned), 20);
+    assert!(notes.is_sent("thread-left-out") && !notes.is_sent("thread-after"));
+}
+
+/// Resolve the thread at `anchor`.
+fn resolve(backend: &TestBackend, workspace: &ReviewWorkspace, anchor: DraftAnchor) {
+    let scope = NoteScope::for_workspace(workspace);
+    let _: bcode_code_review_models::ResolveThreadResponse =
+        backend.call_now(bcode_code_review_models::ResolveThreadRequest {
+            repo_path: scope.repo_path.display().to_string(),
+            target: scope.target,
+            scope: scope.scope,
+            anchor,
+            thread_id: None,
+            resolved: true,
+        });
+}
+
+#[test]
+fn a_resolved_thread_that_the_review_leaves_out_is_not_recorded_as_published() {
+    let fixture = fixture();
+    let backend = Arc::new(TestBackend::default().with_provider(reviewing_provider(&fixture)));
+    let workspace = create(&backend, &fixture, "Layers", vec![layer(101), layer(102)]);
+    comment_on_two_layers(&backend, &workspace);
+    let source = workspace
+        .sources
+        .iter()
+        .find(|source| source.kind == layer(101))
+        .expect("the layer's source");
+    let settled_line = line_anchor(
+        &source.id,
+        &GitFixture::stack_layer_path(1),
+        1,
+        ReviewLineKind::Added,
+    );
+    save_draft(&backend, &workspace, settled_line.clone(), "settled");
+    resolve(&backend, &workspace, settled_line);
+    let marks = |threads: &[String]| {
+        assert_eq!(threads.len(), 3, "{threads:?}");
+        for label in threads {
+            let resolved = label.contains("settled");
+            assert_eq!(label.contains("(resolved)"), resolved, "{threads:?}");
+            assert_eq!(label.starts_with("[x]"), resolved, "{threads:?}");
+            assert_eq!(label.contains("(published)"), !resolved, "{threads:?}");
+            assert!(!label.contains("(exported)"), "{threads:?}");
+        }
+    };
+    let mut scenario = resume(&fixture, &backend, &workspace.id);
+    checklist(&mut scenario);
+    publish_from_checklist(&mut scenario);
+    assert_eq!(reviewed_pulls(&backend), [101, 102]);
+    marks(&checklist(&mut scenario));
+    // Nor by the records, which name the threads that went out.
+    let mut scenario = resume(&fixture, &backend, &workspace.id);
+    marks(&checklist(&mut scenario));
+    let records: ListPublishRecordsResponse = backend.call_now(ListPublishRecordsRequest {
+        repo_path: fixture.root().display().to_string(),
+        workspace_id: workspace.id,
+    });
+    for record in &records.records {
+        assert_eq!(record.published_thread_ids.len(), 1, "{record:?}");
+        assert_eq!(record.published_thread_anchors.len(), 1, "{record:?}");
+    }
+}
+
+#[test]
+fn a_plugin_publisher_is_told_that_the_reviewer_accepted_a_moved_pull_request() {
+    let fixture = fixture();
+    let backend = Arc::new(
+        TestBackend::default()
+            .with_provider(FakeProvider::new(fixture.root()))
+            .with_publisher(FakePublisher::default()),
+    );
+    let workspace = create(&backend, &fixture, "Layers", vec![layer(101), layer(102)]);
+    comment_on_two_layers(&backend, &workspace);
+    let mut scenario = resume(&fixture, &backend, &workspace.id);
+    backend.provider().unwrap().move_head(102, &"f".repeat(40));
+    checklist(&mut scenario);
+    publish_from_checklist(&mut scenario);
+    assert_eq!(publish_step(&scenario), Some(Step::Moved(1)));
+    assert_eq!(backend.publisher().unwrap().requests(), []);
+    scenario.key("enter");
+    settled(&mut scenario);
+    let accepted: Vec<(u64, bool)> = backend
+        .publisher()
+        .unwrap()
+        .requests()
+        .iter()
+        .map(|request| {
+            let target = request.bundle.pull_request.as_ref().expect("target");
+            (target.number, request.moved_head_accepted)
+        })
+        .collect();
+    assert_eq!(accepted, [(101, false), (102, true)]);
+}
+
+#[test]
+fn a_review_saved_after_publishing_remembers_what_it_published() {
+    let fixture = fixture();
+    let backend = Arc::new(TestBackend::default().with_provider(reviewing_provider(&fixture)));
+    let workspace = unsaved_review(&fixture, &backend);
+    comment_on_two_layers(&backend, &workspace);
+    let entry = Entry::Workspace {
+        workspace: Box::new(workspace),
+    };
+    let (mut scenario, _) = open(&fixture, &backend, entry, 160, 48);
+    checklist(&mut scenario);
+    publish_from_checklist(&mut scenario);
+    assert_eq!(reviewed_pulls(&backend), [101, 102]);
+    scenario.key("ctrl+s");
+    settled(&mut scenario);
+    let saved = scenario
+        .surface()
+        .review()
+        .and_then(|review| review.workspace())
+        .expect("workspace")
+        .id
+        .clone();
+    let mut scenario = resume(&fixture, &backend, &saved);
+    let threads = checklist(&mut scenario);
+    assert_eq!(threads.len(), 2, "{threads:?}");
+    assert!(
+        threads.iter().all(|label| label.starts_with("[ ]")),
+        "{threads:?}"
+    );
 }
 
 /// Two imported threads: one mapped exactly onto line 2 of `added`, one not mappable.

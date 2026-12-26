@@ -14,7 +14,7 @@ use crate::config::conversation::{ConversationConfig, SignalsConfig};
 use crate::entry::Entry;
 use crate::testing::backend::TestBackend;
 use crate::testing::fake_provider::{FAKE_REPOSITORY, FakeProvider};
-use crate::testing::fixture::GitFixture;
+use crate::testing::fixture::{GitFixture, STACK_BRANCHES};
 use crate::testing::harness::{Scenario, Screen};
 use bcode_code_review_models::{
     Check, CheckState, Checks, ConversationCapabilities, DiffSide, Participant, PullActivity,
@@ -897,4 +897,86 @@ fn a_description_written_from_a_template_renders_its_html() {
     ] {
         assert!(!screen.contains(hidden), "{hidden:?}:\n{}", screen.text());
     }
+}
+
+#[test]
+fn a_review_of_a_pull_request_that_moved_is_sent_only_when_the_reviewer_says_so() {
+    let fixture = fixture();
+    let backend = backend(&fixture, everything());
+    let (mut scenario, _) = open_pull(&backend, &fixture);
+    let provider = backend.provider().expect("provider");
+    let pushed = "f".repeat(40);
+    provider.move_head(PULL, &pushed);
+    click(&mut scenario, " Approve ");
+    scenario.key("enter");
+    settled(&mut scenario);
+    scenario.keys(&["enter", "enter"]);
+    let screen = settled(&mut scenario);
+    // Nothing was sent; the flow names both commits and asks.
+    assert_eq!(provider.submitted(), []);
+    assert!(
+        screen.contains("the pull request moved") && screen.contains(&pushed[..12]),
+        "{}",
+        screen.text()
+    );
+    // Going back sends nothing either.
+    scenario.key("esc");
+    let screen = settled(&mut scenario);
+    assert!(screen.contains("Publish · preview"), "{}", screen.text());
+    assert_eq!(provider.submitted(), []);
+
+    scenario.keys(&["enter", "enter"]);
+    settled(&mut scenario);
+    scenario.key("enter");
+    settled(&mut scenario);
+    let submitted = provider.submitted();
+    assert_eq!(submitted.len(), 1, "{submitted:?}");
+    assert!(submitted[0].moved_head_accepted);
+    // It is still the review of the commit that was read.
+    let read = submitted[0].head_oid.as_deref().expect("a commit");
+    let shown = fixture.git(&["rev-parse", STACK_BRANCHES[1]]);
+    assert_eq!(read, shown.trim());
+}
+
+#[test]
+fn a_layer_approved_as_it_is_now_is_not_approved_again_with_the_viewed_ones() {
+    let fixture = fixture();
+    let backend = backend(&fixture, everything());
+    let (mut scenario, _) = open_pull(&backend, &fixture);
+    // Every file of the pull request is viewed.
+    for _ in 0..30 {
+        let progress = scenario
+            .surface()
+            .review()
+            .and_then(|review| review.document())
+            .expect("document")
+            .viewed_progress();
+        if progress.viewed == progress.total {
+            break;
+        }
+        scenario.key("v");
+        settled(&mut scenario);
+    }
+    let approve_viewed = |scenario: &mut Scenario<crate::app::ReviewApp>| {
+        scenario.key(":");
+        scenario.paste("approve every fully viewed layer");
+        scenario.key("enter");
+        settled(scenario)
+    };
+    let screen = approve_viewed(&mut scenario);
+    assert!(screen.contains("Publish · options"), "{}", screen.text());
+    scenario.keys(&["enter"]);
+    settled(&mut scenario);
+    scenario.keys(&["enter", "enter"]);
+    settled(&mut scenario);
+    let provider = backend.provider().expect("provider");
+    assert_eq!(provider.submitted().len(), 1);
+
+    let screen = approve_viewed(&mut scenario);
+    assert!(
+        screen.contains("no fully viewed layer is left"),
+        "{}",
+        screen.text()
+    );
+    assert_eq!(provider.submitted().len(), 1);
 }

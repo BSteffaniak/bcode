@@ -391,6 +391,10 @@ pub enum ReviewCommand {
         /// Put comments that cannot be placed inline into the summary instead of failing.
         #[arg(long, alias = "fallback-unmapped-to-summary")]
         unplaced_into_summary: bool,
+        /// Publish for the reviewed commit even when the pull request has moved past it, instead
+        /// of failing.
+        #[arg(long)]
+        when_moved: bool,
         /// Submit the review. Defaults to preview-only.
         #[arg(long)]
         submit: bool,
@@ -532,6 +536,7 @@ fn entry_of(command: ReviewCommand) -> Result<(PathBuf, Opened), Box<PublishCliR
             verdict,
             summary,
             unplaced_into_summary,
+            when_moved,
             submit,
             target,
             token_env: _,
@@ -544,6 +549,7 @@ fn entry_of(command: ReviewCommand) -> Result<(PathBuf, Opened), Box<PublishCliR
                 verdict: verdict.into(),
                 summary,
                 unplaced_into_summary,
+                when_moved,
                 submit,
                 target: target.into(),
             }));
@@ -587,6 +593,7 @@ pub struct PublishCliRequest {
     verdict: ReviewVerdict,
     summary: Option<String>,
     unplaced_into_summary: bool,
+    when_moved: bool,
     submit: bool,
     target: ReviewTarget,
 }
@@ -604,42 +611,86 @@ async fn publish_review(request: PublishCliRequest) -> Result<(), CliError> {
         route.manifest.id
     );
     let bundle = review_bundle(&repo, request.target.clone(), publisher_id).await?;
-    let submit = request.submit;
-    let output = tokio::task::spawn_blocking(move || -> Result<String, CliError> {
-        let failed = |error: bcode_code_review::provider::ProviderCallError| {
-            CliError::Review(crate::conversation::error_text(&error.code, &error.message))
-        };
-        let number = match request.pull {
-            Some(number) => number,
-            None => current_pull(&*provider, &repo, request.repository.as_deref())?,
-        };
-        let review = ReviewSubmitRequest {
-            pull: PullLocator {
-                repo_path: repo.display().to_string(),
-                repository: request.repository,
-                number,
-            },
-            verdict: request.verdict,
-            body: request.summary.unwrap_or_default(),
-            head_oid: None,
-            bundle: Some(bundle),
-            replies: Vec::new(),
-            unplaced_into_body: request.unplaced_into_summary,
-        };
-        if submit {
-            let response = provider.submit_review(&review).map_err(failed)?;
-            Ok(response.url.map_or_else(
-                || response.message.clone(),
-                |url| format!("{}\n{url}", response.message),
-            ))
-        } else {
-            Ok(provider.preview_review(&review).map_err(failed)?.preview)
-        }
-    })
-    .await
-    .map_err(|error| CliError::Review(format!("publishing did not finish: {error}")))??;
+    let output =
+        tokio::task::spawn_blocking(move || publish_bundle(&*provider, &repo, request, bundle))
+            .await
+            .map_err(|error| CliError::Review(format!("publishing did not finish: {error}")))??;
     println!("{output}");
     Ok(())
+}
+
+/// Preview or submit `bundle` as `request` says; what to print.
+fn publish_bundle(
+    provider: &dyn bcode_code_review::provider::ReviewSourceProvider,
+    repo: &Path,
+    request: PublishCliRequest,
+    bundle: ReviewBundle,
+) -> Result<String, CliError> {
+    let when_moved = request.when_moved;
+    let committed = matches!(request.target, ReviewTarget::LastCommit);
+    let failed = |error: bcode_code_review::provider::ProviderCallError| {
+        CliError::Review(publish_error_text(&error, when_moved, committed))
+    };
+    let number = match request.pull {
+        Some(number) => number,
+        None => current_pull(provider, repo, request.repository.as_deref())?,
+    };
+    let review = ReviewSubmitRequest {
+        pull: PullLocator {
+            repo_path: repo.display().to_string(),
+            repository: request.repository,
+            number,
+        },
+        verdict: request.verdict,
+        body: request.summary.unwrap_or_default(),
+        head_oid: bundle.head_oid.clone(),
+        moved_head_accepted: when_moved,
+        bundle: Some(bundle),
+        replies: Vec::new(),
+        unplaced_into_body: request.unplaced_into_summary,
+    };
+    if request.submit {
+        let response = provider.submit_review(&review).map_err(failed)?;
+        Ok(response.url.map_or_else(
+            || response.message.clone(),
+            |url| format!("{}\n{url}", response.message),
+        ))
+    } else {
+        Ok(provider.preview_review(&review).map_err(failed)?.preview)
+    }
+}
+
+/// Why publishing failed and, when the pull request is not at the reviewed commit or comments
+/// cannot be placed, what to do: the command line has nothing to refresh. `committed` says whether
+/// the target's comments are on a commit.
+fn publish_error_text(
+    error: &bcode_code_review::provider::ProviderCallError,
+    when_moved: bool,
+    committed: bool,
+) -> String {
+    if error.code == bcode_code_review_models::REVIEW_SOURCE_ERROR_UNPLACED {
+        let target = if committed {
+            ""
+        } else {
+            ", or publish comments made on a commit with --target last-commit"
+        };
+        return format!(
+            "{} (pass --unplaced-into-summary to put them into the summary{target})",
+            error.message
+        );
+    }
+    if error.code != bcode_code_review_models::REVIEW_SOURCE_ERROR_STALE {
+        return crate::conversation::error_text(&error.code, &error.message);
+    }
+    let accept = if when_moved {
+        ""
+    } else {
+        "pass --when-moved to publish for the reviewed commit, or "
+    };
+    format!(
+        "{} ({accept}push the reviewed commit or check out the pull request's head)",
+        error.message
+    )
 }
 
 /// The provider `id` names, else the one provider that submits reviews.
@@ -771,6 +822,129 @@ mod tests {
             let command = parse(&args).unwrap();
             assert!(!requires_daemon(command.as_ref()), "{args:?}");
         }
+    }
+
+    /// A provider that takes reviews with comments.
+    fn commenting_provider(
+        repo: &Path,
+    ) -> std::sync::Arc<crate::testing::fake_provider::FakeProvider> {
+        use bcode_code_review_models::{ConversationCapabilities, VerdictSupport};
+        std::sync::Arc::new(
+            crate::testing::fake_provider::FakeProvider::new(repo).with_conversation(
+                ConversationCapabilities {
+                    verdicts: VerdictSupport {
+                        comment: true,
+                        ..VerdictSupport::default()
+                    },
+                    ..ConversationCapabilities::default()
+                },
+            ),
+        )
+    }
+
+    /// `review publish --submit` of a review of commit `reviewed` with `flags`, sent to `provider`.
+    fn submit_reviewed(
+        provider: &dyn bcode_code_review::provider::ReviewSourceProvider,
+        repo: &Path,
+        flags: &[&str],
+        reviewed: &str,
+    ) -> Result<String, String> {
+        let args = ["review", "publish", "--pull", "102", "--submit"];
+        let command = parse(&[&args, flags].concat())
+            .expect("parses")
+            .expect("a subcommand");
+        let Err(request) = entry_of(command) else {
+            panic!("publish does not open the app");
+        };
+        let bundle = ReviewBundle {
+            review_id: "review".to_owned(),
+            title: "Review".to_owned(),
+            repo_root: repo.display().to_string(),
+            target: ReviewTarget::LastCommit,
+            files: Vec::new(),
+            surfaces: Vec::new(),
+            threads: Vec::new(),
+            generated_at_ms: 0,
+            pull_request: None,
+            head_oid: Some(reviewed.to_owned()),
+        };
+        publish_bundle(provider, repo, *request, bundle).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_pull_request_at_another_commit_is_published_to_with_when_moved() {
+        let fixture = bcode_code_review::testing::fixture::GitFixture::empty();
+        let repo = fixture.root();
+        let fake = commenting_provider(repo);
+        let (reviewed, head) = ("a".repeat(40), "f".repeat(40));
+        fake.move_head(102, &head);
+        let provider = fake.remote();
+        let error = submit_reviewed(&provider, repo, &[], &reviewed).expect_err("moved");
+        for named in [&reviewed, &head, "--when-moved", "check out", "push"] {
+            assert!(error.contains(named), "{named}: {error}");
+        }
+        assert!(!error.contains("refresh"), "{error}");
+        assert_eq!(fake.submitted(), []);
+
+        submit_reviewed(&provider, repo, &["--when-moved"], &reviewed).expect("published");
+        let submitted = fake.submitted();
+        assert_eq!(submitted.len(), 1);
+        assert!(submitted[0].moved_head_accepted);
+        assert_eq!(submitted[0].head_oid, Some(reviewed));
+        // With the flag given, it is not what helps.
+        let stale = bcode_code_review::provider::ProviderCallError::new(
+            bcode_code_review_models::REVIEW_SOURCE_ERROR_STALE,
+            "refused",
+        );
+        assert!(!publish_error_text(&stale, true, true).contains("--when-moved"));
+    }
+
+    #[test]
+    fn comments_that_cannot_be_placed_name_the_options_that_help() {
+        let fixture = bcode_code_review::testing::fixture::GitFixture::empty();
+        let provider = commenting_provider(fixture.root()).remote();
+        let submit = |flags: &[&str]| {
+            let args = ["review", "publish", "--pull", "102", "--submit"];
+            let command = parse(&[&args, flags].concat())
+                .expect("parses")
+                .expect("a subcommand");
+            let Err(request) = entry_of(command) else {
+                panic!("publish does not open the app");
+            };
+            let thread = serde_json::json!({
+                "thread_id": "thread", "comments": [], "selected_diff_lines": [],
+                "hunk_context": [], "anchor": {
+                    "file_path": "a.rs", "diff_row": 0, "new_line": 2, "line_kind": "added",
+                },
+            });
+            let bundle = ReviewBundle {
+                review_id: "review".to_owned(),
+                title: "Review".to_owned(),
+                repo_root: fixture.root().display().to_string(),
+                target: request.target.clone(),
+                files: Vec::new(),
+                surfaces: Vec::new(),
+                threads: vec![serde_json::from_value(thread).expect("thread")],
+                generated_at_ms: 0,
+                pull_request: None,
+                head_oid: None,
+            };
+            publish_bundle(&provider, fixture.root(), *request, bundle)
+                .map_err(|error| error.to_string())
+        };
+        let error = submit(&[]).expect_err("on no commit");
+        for named in [
+            "cannot be placed",
+            "--unplaced-into-summary",
+            "--target last-commit",
+        ] {
+            assert!(error.contains(named), "{named}: {error}");
+        }
+        // Another target is no help when the comments are on a commit already.
+        let error = submit(&["--target", "last-commit"]).expect_err("not on the diff");
+        assert!(error.contains("--unplaced-into-summary"), "{error}");
+        assert!(!error.contains("--target"), "{error}");
+        submit(&["--unplaced-into-summary"]).expect("published");
     }
 
     #[test]

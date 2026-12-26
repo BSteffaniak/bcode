@@ -2477,18 +2477,15 @@ impl<'a> ReviewTools<'a> {
         if submit {
             let response = crate::store::submit_bundle(&request)?;
             if let Some(workspace) = workspace {
+                let (published_thread_ids, published_thread_anchors) =
+                    crate::store::published_threads(&request.bundle);
                 self.store.save_publish_record(SavePublishRecordRequest {
                     workspace,
                     review_id: request.bundle.review_id,
                     publisher_id: response.publisher_id.clone(),
                     submitted: response.submitted,
-                    published_thread_anchors: request
-                        .bundle
-                        .threads
-                        .iter()
-                        .filter_map(|thread| thread.comments.first())
-                        .map(|comment| comment.anchor.clone())
-                        .collect(),
+                    published_thread_anchors,
+                    published_thread_ids,
                     output: response.output.clone(),
                     message: response.message.clone(),
                 })?;

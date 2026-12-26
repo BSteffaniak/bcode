@@ -55,10 +55,12 @@ pub const FETCH_REF_NAMESPACE: &str = "refs/bcode-review/pull";
 /// Errors of the review-source operations; each maps to a stable service error code.
 #[derive(Debug, Error)]
 pub enum ReviewSourceError {
-    /// The request was malformed, or cannot be carried out as given (for example review comments
-    /// that cannot be placed on the diff).
+    /// The request was malformed, or cannot be carried out as given.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// Review comments cannot be placed on the diff and may not go into the body.
+    #[error("{0}")]
+    Unplaced(String),
     /// No repository was given and no git remote names one, or its host is not served.
     #[error("{0}")]
     UnsupportedRepository(String),
@@ -101,6 +103,7 @@ impl ReviewSourceError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::InvalidRequest(_) => "invalid_request",
+            Self::Unplaced(_) => bcode_code_review_models::REVIEW_SOURCE_ERROR_UNPLACED,
             Self::UnsupportedRepository(_) => REVIEW_SOURCE_ERROR_UNSUPPORTED_REPOSITORY,
             Self::Unauthenticated(_) => REVIEW_SOURCE_ERROR_UNAUTHENTICATED,
             Self::PullNotFound(..) => REVIEW_SOURCE_ERROR_PULL_NOT_FOUND,
