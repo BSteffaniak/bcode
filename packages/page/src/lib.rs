@@ -35,8 +35,8 @@ pub const MAX_FALLBACK_BYTES: usize = 4096;
 /// Applies to tool artifacts and message segments, and to the page's own HTML with its
 /// non-library assets inlined: library assets ([`is_library_asset`]) are referenced by
 /// digest instead and bounded by [`DEFAULT_MAX_LIBRARY_BYTES`]. Larger pages carry only
-/// their fallback text and open in the browser view. A resource bound for session content,
-/// not a content cap: the stored page keeps all of it.
+/// their fallback text, so a browser view needs the stored page. A resource bound for session
+/// content, not a content cap: the stored page keeps all of it.
 pub const MAX_INLINE_RENDER_BYTES: usize = 1024 * 1024;
 pub use bcode_page_models::DEFAULT_MAX_LIBRARY_BYTES;
 
