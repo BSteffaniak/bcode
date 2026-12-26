@@ -171,8 +171,9 @@ impl WorkflowService for DaemonService {
     }
 }
 
-/// Typed access to every workflow service operation. Besides the failures of
-/// [`WorkflowService::call`], an operation fails with
+/// Typed access to every workflow service operation.
+///
+/// Besides the failures of [`WorkflowService::call`], an operation fails with
 /// [`bcode_workflow_ui::HOST_ERROR_FAILED`] when its request cannot be encoded or its
 /// response cannot be read.
 #[derive(Clone)]

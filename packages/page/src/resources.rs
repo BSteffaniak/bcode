@@ -524,10 +524,11 @@ impl SourceRules {
     }
 }
 
-/// Which schemes resources may be fetched over: `https`, plus plain HTTP for one admitted
-/// origin (the page a user opened directly) and, when `loopback_http` is set, loopback hosts
-/// (tests; [`Transport::from_environment`] sets it only in debug builds with
-/// [`LOOPBACK_HTTP_ENV`] set to `1`).
+/// Which schemes resources may be fetched over.
+///
+/// `https`, plus plain HTTP for one admitted origin (the page a user opened directly) and, when
+/// `loopback_http` is set, loopback hosts (tests; [`Transport::from_environment`] sets it only in
+/// debug builds with [`LOOPBACK_HTTP_ENV`] set to `1`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Transport {
     /// A plain-HTTP origin resources may come from.

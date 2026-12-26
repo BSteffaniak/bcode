@@ -113,9 +113,11 @@ pub fn resolve_plugin_configs_for_manifests<'a>(
 }
 
 /// The state directory for `plugin_id` under `base`, with the id
-/// percent-encoded so it cannot contain a path separator. The ids `.` and `..`
-/// are left as they are and an empty id stays empty, so the caller must rule
-/// those out to get a directory of the plugin's own under `base`.
+/// percent-encoded so it cannot contain a path separator.
+///
+/// The ids `.` and `..` are left as they are and an empty id stays empty, so
+/// the caller must rule those out to get a directory of the plugin's own under
+/// `base`.
 #[must_use]
 pub fn plugin_state_root(base: &Path, plugin_id: &str) -> PathBuf {
     let encoded_id = plugin_id

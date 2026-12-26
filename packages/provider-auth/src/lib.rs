@@ -1092,6 +1092,7 @@ pub fn discover_provider_profiles(
 }
 
 /// Discover at most `limit` account candidates using the canonical scoped resolver.
+///
 /// No credentials are read and invalid candidates remain isolated in the result.
 /// Candidates are preselected by matching provider and plugin ownership. Only the first
 /// `limit` entries of each source are examined, so later matches can be omitted.

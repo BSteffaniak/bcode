@@ -104,12 +104,12 @@ impl ProviderClient {
     ///
     /// Returns an error when the provider is missing, required configuration is
     /// missing, authentication is unavailable, or a catalog, account, or token
-    /// refresh HTTP request fails. Failed OpenAI Codex usage requests are not
+    /// refresh HTTP request fails. Failed `OpenAI` Codex usage requests are not
     /// errors; if no usage data is obtained, the snapshot carries a warning.
     ///
     /// # Panics
     ///
-    /// Panics when an OpenAI Codex usage payload contains a timestamp too large
+    /// Panics when an `OpenAI` Codex usage payload contains a timestamp too large
     /// to be represented as a [`Duration`].
     pub async fn introspect(
         &self,
@@ -181,7 +181,7 @@ impl ProviderClient {
     ///
     /// This is used for streaming responses where the server must proxy the
     /// upstream byte stream without buffering it first. OpenAI-compatible bytes
-    /// are passed through unchanged. Successful Anthropic and OpenAI Codex
+    /// are passed through unchanged. Successful Anthropic and `OpenAI` Codex
     /// streams are converted to OpenAI-style server-sent events. Each Anthropic
     /// chunk is converted on its own, so an event split across chunks is lost.
     ///
@@ -935,8 +935,8 @@ pub(crate) async fn send_provider_request(
 pub struct ProviderResponse {
     pub status: u16,
     /// Response body, or a JSON string holding the raw text if it is not JSON.
-    /// Successful Anthropic and OpenAI Codex responses are converted to the
-    /// OpenAI chat completion shape.
+    /// Successful Anthropic and `OpenAI` Codex responses are converted to the
+    /// `OpenAI` chat completion shape.
     pub body: Value,
 }
 

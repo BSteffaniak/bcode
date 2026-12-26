@@ -1221,9 +1221,10 @@ fn linked_version() -> String {
     String::new()
 }
 
-/// Resolves the fallback tessdata directory for linked backends:
-/// `TESSDATA_PREFIX` if set, otherwise a per-user bcode data directory, or
-/// `tessdata` relative to the current directory if none can be determined.
+/// Resolves the fallback tessdata directory for linked backends.
+///
+/// `TESSDATA_PREFIX` if set, otherwise a per-user bcode data directory, or `tessdata` relative to
+/// the current directory if none can be determined.
 #[must_use]
 pub fn resolve_tessdata_dir() -> PathBuf {
     if let Ok(prefix) = env::var("TESSDATA_PREFIX") {

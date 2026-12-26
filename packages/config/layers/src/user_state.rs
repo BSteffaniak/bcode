@@ -314,8 +314,9 @@ pub fn load_saved_theme_overrides<T: serde::de::DeserializeOwned>(
 }
 
 /// Replace the values saved for `theme_id` (`[theme.overrides.<theme-id>]`) in the state file at
-/// `path`; `None` or an empty table removes them. Every other section and key stays as it is,
-/// and the file is replaced atomically.
+/// `path`; `None` or an empty table removes them.
+///
+/// Every other section and key stays as it is, and the file is replaced atomically.
 ///
 /// # Errors
 ///

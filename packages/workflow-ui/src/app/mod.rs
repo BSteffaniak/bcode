@@ -166,9 +166,13 @@ struct Retained {
     rows: Option<Rect>,
 }
 
-/// The workflow UI. It never owns the terminal: a host loop drives it with [`Self::poll`]
-/// (feeds and finished actions), [`Self::handle_event`] (terminal input), [`Self::paint`] and
-/// [`Self::advance`] (animation and when the next frame is due). [`crate::run`] is such a loop.
+/// The workflow UI.
+///
+/// It never owns the terminal: a host loop drives it with [`Self::poll`] (feeds and finished
+/// actions), [`Self::handle_event`] (terminal input), [`Self::paint`] and [`Self::advance`]
+/// (animation and when the next frame is due).
+///
+/// [`crate::run`] is such a loop.
 pub struct WorkflowUi {
     pub(crate) host: Arc<dyn WorkflowUiHost>,
     pub(crate) keymap: Keymap,

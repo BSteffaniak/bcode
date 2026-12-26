@@ -137,10 +137,11 @@ pub fn prepare(
     })
 }
 
-/// Search via the invocation's nested service bridge. The filesystem plugin
-/// authorizes and discovers paths in the daemon workspace; there is no local
-/// fallback. A tracked search that reports a non-repository is retried once with
-/// workspace scope.
+/// Search via the invocation's nested service bridge.
+///
+/// The filesystem plugin authorizes and discovers paths in the daemon workspace;
+/// there is no local fallback. A tracked search that reports a non-repository is
+/// retried once with workspace scope.
 ///
 /// # Errors
 /// Returns stable path-free diagnostics for invalid configuration and for
@@ -218,6 +219,7 @@ const fn validate_search_outcome(state: SearchPathsState) -> Result<(), &'static
 }
 
 /// Convert bounded daemon results into validated text-only edits.
+///
 /// Candidates are ordered by ascending score, then path. An entry that cannot be
 /// encoded or presented is omitted and the snapshot is marked truncated.
 ///

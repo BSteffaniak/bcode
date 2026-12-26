@@ -294,6 +294,7 @@ bounded_setting! {
 
 /// An optional floor on the WCAG contrast ratio of the text, syntax and ANSI colors that
 /// contrast adjusts, each against its background; fills and ANSI black and white are exempt.
+///
 /// Written as a number from 1 to 21, or `"off"`.
 ///
 /// When set, a color still below the floor after the [`ContrastFactor`] changes lightness by

@@ -52,9 +52,11 @@ pub fn tool_error(message: &str) -> Value {
     tool_result(message, false)
 }
 
-/// Build the Codex `thread/start` `dynamicTools` array combining optional parent assistance
-/// with the valid non-reserved bridged tool advertisements that `name_map` covers, under the
-/// wire names it assigns. At most [`MAX_BRIDGED_TOOL_ADVERTISEMENTS`] are considered.
+/// Build the Codex `thread/start` `dynamicTools` array.
+///
+/// It combines optional parent assistance with the valid non-reserved bridged tool advertisements
+/// that `name_map` covers, under the wire names it assigns. At most
+/// [`MAX_BRIDGED_TOOL_ADVERTISEMENTS`] are considered.
 #[must_use]
 pub fn dynamic_tool_declarations(
     assistance_enabled: bool,

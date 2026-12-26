@@ -298,8 +298,9 @@ fn command_preview(command: &str) -> String {
 }
 
 /// Model-readable text of raw log bytes: CSI and OSC escape sequences and control characters
-/// other than tabs and newlines removed, carriage returns read as line breaks. Of any other
-/// escape sequence only the escape and the character after it are removed.
+/// other than tabs and newlines removed, carriage returns read as line breaks.
+///
+/// Of any other escape sequence only the escape and the character after it are removed.
 #[must_use]
 pub fn readable(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);

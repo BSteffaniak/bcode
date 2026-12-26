@@ -61,9 +61,10 @@ enum MaintenanceCursor {
 }
 
 /// Run bounded maintenance until daemon shutdown.
+///
 /// Returns at once when tracking is not ready, sessions have no persistent store, or the
-/// configured interval or timeout is zero.
-/// Requires healthy current-version registration under the coordinated clean-break rollout.
+/// configured interval or timeout is zero. Requires healthy current-version registration
+/// under the coordinated clean-break rollout.
 pub async fn run(state: Arc<ServerState>) {
     run_with_clock(state, super::current_time_ms).await;
 }

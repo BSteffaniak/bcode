@@ -219,9 +219,10 @@ impl Component for Toggle<'_> {
     }
 }
 
-/// Children laid out left to right on one row, separated by `gap` columns. Each is offered the
-/// columns that remain; once none remain (or a child exceeds them), the rest are left out (not
-/// painted, not routed).
+/// Children laid out left to right on one row, separated by `gap` columns.
+///
+/// Each is offered the columns that remain; once none remain (or a child exceeds them), the
+/// rest are left out (not painted, not routed).
 pub struct Flow<'a> {
     id: LayoutId,
     gap: u64,

@@ -104,10 +104,12 @@ pub struct PermissionConfig {
     pub external_directory: Action,
 }
 
-/// Ordered command policy. Version 1 evaluates the implicit legacy base followed
-/// by these layers; the last matching layer wins independently for each command.
-/// However, an `ask` or `deny` rule that only might match, because words depend on
-/// runtime values, is not relaxed by a later layer.
+/// Ordered command policy.
+///
+/// Version 1 evaluates the implicit legacy base followed by these layers; the last
+/// matching layer wins independently for each command. However, an `ask` or `deny`
+/// rule that only might match, because words depend on runtime values, is not
+/// relaxed by a later layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[serde(deny_unknown_fields)]
 pub struct CommandPolicy {

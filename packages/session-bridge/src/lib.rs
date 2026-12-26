@@ -12,8 +12,9 @@
 //! continues them.
 //!
 //! This crate does not depend on the Bcode runtime: it builds on the bridge's wire
-//! [`models`], serde_json, thiserror and tokio. Requests are correlated by id, so one client can be shared by many tasks; unsolicited events (observation
-//! snapshots, tool invocations) arrive on [`BridgeEvents`].
+//! [`models`], `serde_json`, thiserror and tokio. Requests are correlated by id, so one client can
+//! be shared by many tasks; unsolicited events (observation snapshots, tool invocations) arrive on
+//! [`BridgeEvents`].
 //!
 //! The bridge lives as long as its stdin: [`BridgeClient::close`] (or dropping every clone)
 //! ends it, which drops the application's tool registrations. Turns already running keep

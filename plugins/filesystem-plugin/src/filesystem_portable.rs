@@ -366,8 +366,9 @@ fn project(
 }
 
 /// Static producer registrations for the filesystem request, draft, result and change visuals.
-/// The adapters are statically linked. The host still applies enabled-plugin
-/// and selected-adapter policy; linking does not grant filesystem capabilities.
+///
+/// The adapters are statically linked. The host still applies enabled-plugin and
+/// selected-adapter policy; linking does not grant filesystem capabilities.
 #[must_use]
 pub fn portable_visual_registrations() -> Vec<PortableVisualRegistration> {
     [

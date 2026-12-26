@@ -372,8 +372,9 @@ fn preview_ranges(total: usize, preview: Preview) -> (Vec<Range<usize>>, usize) 
 }
 
 /// Readable argument fields: at most [`MAX_ARGUMENT_FIELDS`], values bounded to
-/// [`MAX_ARGUMENT_VALUE_CHARS`]; nested values are summarized by size. There are none when
-/// `arguments` is not a JSON object or is larger than 256 KiB.
+/// [`MAX_ARGUMENT_VALUE_CHARS`]; nested values are summarized by size.
+///
+/// There are none when `arguments` is not a JSON object or is larger than 256 KiB.
 #[must_use]
 pub fn argument_fields(arguments: &str) -> Vec<(String, String)> {
     if arguments.len() > MAX_ARGUMENT_BYTES {

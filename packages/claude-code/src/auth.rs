@@ -106,10 +106,13 @@ impl NativeLoginHandoff {
     }
 }
 /// Query native local status in the exact launch namespace, never scrape credential stores.
+///
 /// Requires `auth_support` other than `Unknown`, attesting a version whose status returns
 /// `configDirectory` (v2.1.268+). With `BillingRoute::ApiKey` native status is not queried: once
 /// the configuration and version checks pass, an API key sign-in is reported.
+///
 /// # Errors
+///
 /// Unverified status support, invalid configuration, failed version probe, malformed status,
 /// mismatched namespace or exit status, process failure, timeout or bounded output overflow.
 /// Native payloads are not included in errors.

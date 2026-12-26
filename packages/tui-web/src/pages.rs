@@ -372,6 +372,7 @@ impl PageFrames {
 
 /// The document a frame loads for `page`: its HTML with a Content Security Policy matching its
 /// policy, the height reporter and, for pages that may run scripts, the `bcode` bridge.
+///
 /// `None` when the page has no HTML or its libraries are not all loaded.
 #[must_use]
 pub fn frame_document(page: &PageRef, libraries: &PageLibraries) -> Option<String> {

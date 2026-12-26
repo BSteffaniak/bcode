@@ -1099,9 +1099,10 @@ impl TriageDispatch {
     }
 }
 
-/// Queue an item for triage, or for triage again if it was triaged. A blocked or skipped item is
-/// queued again. A request that was blocked, completed or had a turn admitted gets a new
-/// generation, so a new turn.
+/// Queue an item for triage, or for triage again if it was triaged.
+///
+/// A blocked or skipped item is queued again. A request that was blocked, completed or had a
+/// turn admitted gets a new generation, so a new turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestTriageRequest {
     /// The item.

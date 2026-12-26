@@ -937,7 +937,7 @@ pub struct ProviderIntrospectionConfig {
     /// Requests the provider's model list.
     #[serde(default = "default_introspection_catalog")]
     pub catalog: bool,
-    /// Requests account usage; supported for OpenRouter and `openai-codex`.
+    /// Requests account usage; supported for `OpenRouter` and `openai-codex`.
     #[serde(default)]
     pub account: bool,
     /// Requests usage limits; only `openai-codex` acts on it.

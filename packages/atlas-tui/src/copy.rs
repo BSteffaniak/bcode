@@ -118,8 +118,10 @@ pub fn save(text: &str, dir: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// The whole text of a transcript item, as "copy item" copies it: a message's text, a tool's
-/// output (its arguments while it has none). `None` for other kinds of item (compaction and
-/// skill notes included) and when that text is empty.
+/// output (its arguments while it has none).
+///
+/// `None` for other kinds of item (compaction and skill notes included) and when that text
+/// is empty.
 #[must_use]
 pub fn item_text(item: &TranscriptViewItem) -> Option<String> {
     let text = match &item.kind {

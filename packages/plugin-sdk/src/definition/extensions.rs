@@ -423,8 +423,10 @@ impl ProductExtensions {
 }
 
 /// B3's native adapter around embedded surface resource/ack/input/replay/local-hit
-/// operations. Each constructed surface/controller must retain `owner`; this
-/// trait transports no `PaintCx`, frame or native registry layout across the ABI.
+/// operations.
+///
+/// Each constructed surface/controller must retain `owner`; this trait transports
+/// no `PaintCx`, frame or native registry layout across the ABI.
 #[cfg(feature = "tui")]
 pub trait PortableFrontendAdapter: Send + Sync {
     /// Negotiate required embedded surface/product contracts and build fresh local proxies.

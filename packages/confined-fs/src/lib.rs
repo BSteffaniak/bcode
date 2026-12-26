@@ -575,8 +575,10 @@ pub fn available_bytes(file: &File) -> io::Result<u64> {
 }
 
 /// Returns whether only the current user (and the platform's administrators) can
-/// access an open file or directory. On Unix, this requires ownership by the effective
-/// user and no group or other permission bits; access control lists are not read.
+/// access an open file or directory.
+///
+/// On Unix, this requires ownership by the effective user and no group or other
+/// permission bits; access control lists are not read.
 ///
 /// # Errors
 ///

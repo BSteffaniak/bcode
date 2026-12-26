@@ -80,8 +80,9 @@ pub fn decode_start_turn(payload: serde_json::Value) -> Result<StartRequest, &'s
 }
 
 /// Read a `start-structured-turn` call's payload (its generated request frame), admitting only
-/// text and image blocks without provider extensions or image paths. Roles, image types and
-/// bounds are left to [`StructuredStartRequest::validate_public`].
+/// text and image blocks without provider extensions or image paths.
+///
+/// Roles, image types and bounds are left to [`StructuredStartRequest::validate_public`].
 ///
 /// # Errors
 ///

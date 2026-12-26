@@ -190,9 +190,10 @@ pub fn export_html(
     html::inline_assets(html, &data_urls(assets), Some(&head))
 }
 
-/// A page's sanitized HTML with its assets inlined as `data:` URLs, without a policy
-/// `<meta>`: the renderable form carried by a [`PageRef`] (renderers apply the policy), which
-/// also passes it through [`html::link_bridge`].
+/// A page's sanitized HTML with its assets inlined as `data:` URLs, without a policy `<meta>`.
+///
+/// It is the renderable form carried by a [`PageRef`] (renderers apply the policy), which also
+/// passes it through [`html::link_bridge`].
 #[must_use]
 pub fn self_contained_html(html: &str, assets: &BTreeMap<String, (String, Vec<u8>)>) -> String {
     if assets.is_empty() {
