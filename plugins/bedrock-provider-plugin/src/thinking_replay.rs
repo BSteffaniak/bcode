@@ -8,8 +8,8 @@
 //! * [`ThinkingRecorder`] collects the block layout of one response while it streams.
 //! * [`prepare`] puts the recorded rounds back into the next request.
 //!
-//! When the service refuses a request that carried thinking back, the turn is sent once more without
-//! it and the stored state is discarded; see [`refusal`].
+//! When the service refuses a request that carried thinking back, the stored state is discarded and,
+//! unless the stream was already open, the turn is sent once more without it; see [`refusal`].
 //!
 //! A round goes back completely unchanged or not at all. When it no longer matches the transcript
 //! (compaction, a cut turn, another model or wire surface) it is left out, and the request stays

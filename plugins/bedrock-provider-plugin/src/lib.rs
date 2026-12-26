@@ -6245,7 +6245,7 @@ async fn discover_foundation_models(
 
 /// Classify one `ListFoundationModels` summary as a picker candidate.
 ///
-/// Membership is intentionally broad: anything that produces text and is not retired is listed.
+/// Membership is intentionally broad: anything that produces text and is not `LEGACY` is listed.
 /// Streaming support is only used to exclude models AWS explicitly reports as non-streaming; an
 /// unreported value stays listed and the runtime compatibility probe prunes real failures.
 ///
