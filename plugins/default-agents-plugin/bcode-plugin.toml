@@ -190,11 +190,11 @@ plan_preauthorizations = ["feedback.report"]
 "harness.followup" = "Raw request_json form for palette commands; models use harness.continue."
 "harness.inspect"  = "Raw request_json form for palette commands; models use harness.result and harness.context."
 "harness.start"    = "Raw request_json form for palette commands; models use harness.delegate."
-"recap.create"     = "Opt-in: downloads video, runs media subprocesses and model inference; users run /recap-create or enable it."
+"recap.create"     = "Opt-in: downloads video, runs media subprocesses and model inference; users run it with `bcode plugin command` or enable it."
 "recap.export"     = "Opt-in with the other recap tools; users run /recap-export or enable it."
 "recap.inspect"    = "Opt-in with the other recap tools; users run /recap-inspect or enable it."
-"recap.refine"     = "Opt-in: runs model inference over a recap; users run /recap-refine or enable it."
-"recap.resume"     = "Opt-in: may repeat media and inference work; users run /recap-resume or enable it."
+"recap.refine"     = "Opt-in: runs model inference over a recap; users run it with `bcode plugin command` or enable it."
+"recap.resume"     = "Opt-in: may repeat media and inference work; users run it with `bcode plugin command` or enable it."
 
 # Contributed agent profiles (`<provider_id>.<name>`) that run these tools without asking. The
 # allowance is this policy's, never the contributing application's: a profile still only narrows

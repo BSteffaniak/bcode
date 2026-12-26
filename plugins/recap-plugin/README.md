@@ -2,7 +2,14 @@
 
 `bcode.recap` contributes `recap.create`, `recap.refine`, `recap.export`, `recap.inspect`, and `recap.resume` tools and corresponding `recap-*` slash commands. All operations call `bcode_recap` directly; no standalone recap executable is launched.
 
-The TUI cannot currently pass arguments to these commands: text typed after `/recap-*` is not split into `id`, `source`, and so on, so the command fails with `id is required`. Run commands with [`bcode plugin command`](#headless-commands) or use the tools.
+In the TUI, type arguments after the command, by name or in the order `id`, `source`, `focus`, `transcript`, and put quotes around text with spaces:
+
+```text
+/recap-export lesson
+/recap-create lesson lesson.mp4 focus="Explain the technique"
+```
+
+The TUI stops every command after 30 seconds, which is too short for most creations, refinements and resumptions. Run those with [`bcode plugin command`](#headless-commands) and a longer deadline, or use the tools.
 
 ## Model admission
 
