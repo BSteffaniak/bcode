@@ -96,6 +96,10 @@ fn progress_lifecycle_event(
 
 /// Plugin that serves the web tools and contributes authentication for the API-key search
 /// providers. `web.search` is listed only when a search provider can be selected.
+///
+/// Unless `web_search.fetch.fallbacks` is non-empty and omits `jina_reader`, a non-rendered
+/// `web.fetch` also sends the URL to the third-party Jina reader (`r.jina.ai`) when the direct
+/// request fails, returns status 401, 403 or 429, or yields under 200 bytes of text.
 #[derive(Default)]
 pub struct WebSearchPlugin {
     runtime: RetainedRuntime,
@@ -129,8 +133,8 @@ impl activation::point::Behavior for WebSearchPlugin {
 }
 
 /// The web tools. Each operation reads its settings and credentials from the call's product
-/// context; searches and fetches run on the plugin's own provider runtime and are awaited,
-/// never blocked on, from the host's executor.
+/// context, with fallbacks to the process environment; searches and fetches run on the plugin's
+/// own provider runtime and are awaited, never blocked on, from the host's executor.
 impl bcode_tool::contract::v2::Tool for WebSearchPlugin {
     fn list_tools(&self, cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
         std::future::ready(
