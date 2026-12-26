@@ -57,7 +57,8 @@ For native children:
 * Pending entries carry bounded previews of what is asked (tool, argument preview with
   secret-named fields withheld, policy reason, resources, question text). The user can always
   answer; the parent can too with `harness.respond`, but may approve only what it could run
-  without asking the user, and nothing for an `always_ask` child.
+  without asking the user, and can neither approve nor decline an `always_ask` child's permission
+  requests.
 * Refusals carry the host code as `reason` and, from the native delegation interface only, the
   host-authored one-line `detail`.
 * `failed_transient` marks a turn that failed because its provider, account or credentials were
