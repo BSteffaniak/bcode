@@ -150,7 +150,7 @@ limited metric that one side lacks, is not measured, so it does not exit with 0.
 
 Judges are composable and structured. Implemented judges:
 
-* `exact_diff`: compares the post-run git diff against an expected patch file.
+* `exact_diff`: compares the post-run diff against an expected patch file.
 * `command`: runs validation commands in the isolated workspace.
 * `file_snapshot`: compares a workspace file to an expected file. A missing workspace file fails.
 * `regex`: asserts a regex appears or does not appear in a target file, stdout, stderr, or diff.
@@ -199,7 +199,8 @@ This makes iterative prompt/tool/policy experiments replayable and auditable. Th
 
 ## Artifact Layout
 
-Runs are stored under an output root, defaulting to `target/bcode-evals/runs`.
+Runs are stored under an output root, defaulting to `target/bcode-evals/runs`. A run ID whose
+directory already holds files is refused: remove the directory or choose another ID.
 
 ```text
 <run-id>/
@@ -217,6 +218,12 @@ Runs are stored under an output root, defaulting to `target/bcode-evals/runs`.
     stderr.log
     workspace/
 ```
+
+`diff.patch` holds only changes inside the workspace. For a workspace that is a git repository, such
+as one copied from a fixture, it is the output of `git diff`, which does not list untracked files. For
+any other workspace below the run's directory it lists every file with its contents, even when the
+output root lies inside a repository. A fixture used in place is compared with the repository that
+holds it, limited to the fixture's directory.
 
 The layout is intentionally database-free so failures are inspectable with ordinary tools.
 

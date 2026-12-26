@@ -65,6 +65,9 @@ cargo run -p bcode -- eval compare \
   --markdown target/bcode-evals/runs/edit-tools-local/comparison.md
 ```
 
+A run ID can be used once: remove `target/bcode-evals/runs/edit-tools-local` before running the second
+command again, or choose another ID.
+
 ## Agent executor
 
 `executor = "agent"` creates a real Bcode session, sends the case prompt, waits

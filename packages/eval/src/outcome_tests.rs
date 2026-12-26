@@ -633,3 +633,86 @@ fn only_a_completed_model_turn_passes() {
         assert_eq!(turn_outcome(&outcome), expected);
     }
 }
+
+/// Turn the fixture's root into a repository with an uncommitted change.
+fn make_dirty_repository(fixture: &Fixture) {
+    fixture.write("foreign.txt", "before\n");
+    for args in [&["init", "--quiet"][..], &["add", "foreign.txt"][..]] {
+        let status = workspace_git(fixture.root.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    fixture.write("foreign.txt", "after\n");
+    let diff = workspace_git(fixture.root.path())
+        .arg("diff")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&diff.stdout).contains("+after"));
+}
+
+fn stored_diff(fixture: &Fixture, id: &str) -> String {
+    let repetition = "cases/c/variants/v/repetitions/0001/diff.patch";
+    fs::read_to_string(fixture.run_dir(id).join(repetition)).unwrap()
+}
+
+#[test]
+fn a_run_stores_only_changes_inside_its_workspace() {
+    let fixture = Fixture::new();
+    make_dirty_repository(&fixture);
+    let run = |id: &str, isolation: &str, suite: &str| {
+        let manifest = format!("{HEADER}{suite}").replace("temp_copy", isolation);
+        fixture.run_manifest(id, &manifest);
+        stored_diff(&fixture, id)
+    };
+    let create = command_suite("echo mine > own.txt", "");
+    for isolation in ["empty_temp", "temp_copy", "in_place"] {
+        assert_eq!(
+            run(&format!("bare-{isolation}"), isolation, &create),
+            "--- own.txt\nmine\n",
+            "{isolation}"
+        );
+    }
+    let idle = command_suite("true", "");
+    assert_eq!(run("idle", "empty_temp", &idle), "");
+    // Git skips a damaged repository and would go on to the one around it.
+    let damaged = command_suite("mkdir .git && echo mine > own.txt", "");
+    assert_eq!(
+        run("damaged", "empty_temp", &damaged),
+        "--- own.txt\nmine\n"
+    );
+
+    fixture.write("case/file.txt", "old\n");
+    let status = workspace_git(fixture.root.path())
+        .args(["add", "case"])
+        .status();
+    assert!(status.unwrap().success());
+    let change = command_suite("echo new > file.txt", "")
+        .replace("id = \"c\"\n", "id = \"c\"\nfixture = \"case\"\n");
+    for isolation in ["temp_copy", "in_place"] {
+        let diff = run(&format!("fixture-{isolation}"), isolation, &change);
+        assert!(diff.contains("-old\n+new\n"), "{isolation}: {diff}");
+        assert!(!diff.contains("foreign"), "{isolation}: {diff}");
+    }
+}
+
+#[test]
+fn a_run_id_is_refused_while_its_results_exist() {
+    let fixture = Fixture::new();
+    let directory = fixture.simple_run("again", "test ! -e left.txt && touch left.txt");
+    let summary = fs::read(directory.join("summary.json")).unwrap();
+    let options = EvalRunOptions {
+        suite_path: fixture.root.path().join("suite.toml"),
+        output_root: fixture.root.path().join("runs"),
+        run_id: Some("again".into()),
+    };
+    let error = run_suite(&options).unwrap_err().to_string();
+    assert!(error.contains("run already exists"), "{error}");
+    assert_eq!(fs::read(directory.join("summary.json")).unwrap(), summary);
+
+    // A directory that somebody prepared but no run has used is fine.
+    fs::remove_dir_all(&directory).unwrap();
+    fs::create_dir(&directory).unwrap();
+    assert!(run_suite(&options).unwrap().passed);
+}

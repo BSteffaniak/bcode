@@ -155,8 +155,8 @@ pub struct EvalRunOptions {
     pub suite_path: PathBuf,
     /// Output root. Defaults to `target/bcode-evals/runs`.
     pub output_root: PathBuf,
-    /// Optional explicit run id. Reusing one writes into the earlier run's directory, including
-    /// its workspaces.
+    /// Optional explicit run id. One whose directory already holds files is refused, so a run never
+    /// starts from the leftovers of an earlier one.
     pub run_id: Option<String>,
 }
 
@@ -552,7 +552,7 @@ pub fn run_loaded_suite(
         .clone()
         .unwrap_or_else(|| default_run_id(&suite.id));
     let output_dir = options.output_root.join(&run_id);
-    fs::create_dir_all(&output_dir)?;
+    create_run_dir(&output_dir)?;
     // Subprocesses execute in workspaces, not the CLI's cwd. Absolute artifact
     // locators must survive that boundary (including prepared admission output).
     let output_dir = output_dir.canonicalize()?;
@@ -4241,6 +4241,18 @@ fn aggregate_variant(
     }
 }
 
+/// Create the directory of a run, refusing one that an earlier run already filled.
+fn create_run_dir(output_dir: &Path) -> Result<(), EvalError> {
+    fs::create_dir_all(output_dir)?;
+    if fs::read_dir(output_dir)?.next().is_some() {
+        return Err(EvalError::Validation(format!(
+            "run already exists: {}; remove it or choose another run id",
+            display_from_current_dir(output_dir)
+        )));
+    }
+    Ok(())
+}
+
 fn prepare_workspace(
     suite: &EvalSuite,
     suite_dir: &Path,
@@ -4281,6 +4293,24 @@ fn copy_dir_all(source: &Path, destination: &Path) -> Result<(), EvalError> {
     Ok(())
 }
 
+/// A git command that acts on `workspace` whatever repository the environment names, as it does
+/// below a git hook.
+fn workspace_git(workspace: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(workspace);
+    for variable in [
+        "GIT_COMMON_DIR",
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_WORK_TREE",
+    ] {
+        command.env_remove(variable);
+    }
+    command
+}
+
 fn initialize_workspace_git(workspace: &Path, rep_dir: &Path) {
     if workspace.join(".git").exists() {
         return;
@@ -4303,8 +4333,8 @@ fn initialize_workspace_git(workspace: &Path, rep_dir: &Path) {
                 ],
             ),
         ] {
-            let mut command = Command::new("git");
-            command.args(args).current_dir(workspace);
+            let mut command = workspace_git(workspace);
+            command.args(args);
             if !matches!(
                 process::bounded_command(
                     command,
@@ -4322,23 +4352,16 @@ fn initialize_workspace_git(workspace: &Path, rep_dir: &Path) {
     if workspace.join(".git").exists() {
         return;
     }
-    let init = Command::new("git")
-        .args(["init", "--quiet"])
-        .current_dir(workspace)
-        .status();
+    let init = workspace_git(workspace).args(["init", "--quiet"]).status();
     let Ok(status) = init else {
         return;
     };
     if !status.success() {
         return;
     }
-    let _ = Command::new("git")
-        .args(["add", "."])
-        .current_dir(workspace)
-        .status();
-    let _ = Command::new("git")
+    let _ = workspace_git(workspace).args(["add", "."]).status();
+    let _ = workspace_git(workspace)
         .args(["commit", "--quiet", "--message", "eval fixture baseline"])
-        .current_dir(workspace)
         .env("GIT_AUTHOR_NAME", "Bcode Eval")
         .env("GIT_AUTHOR_EMAIL", "eval@example.invalid")
         .env("GIT_COMMITTER_NAME", "Bcode Eval")
@@ -4346,12 +4369,24 @@ fn initialize_workspace_git(workspace: &Path, rep_dir: &Path) {
         .status();
 }
 
+/// The changes inside `workspace`.
+///
+/// A workspace below `rep_dir` belongs to the run alone. Unless it is a repository itself, its whole
+/// contents are the change: a repository around the output directory has nothing to do with it. A
+/// fixture that is used in place is compared with the repository that holds it.
 fn git_diff(workspace: &Path, rep_dir: &Path) -> Result<String, EvalError> {
-    if remaining_execution_budget(true).is_some() {
-        let mut command = Command::new("git");
-        command
-            .args(["diff", "--no-ext-diff", "--"])
-            .current_dir(workspace);
+    let isolated = workspace.starts_with(rep_dir);
+    let budget = remaining_execution_budget(true);
+    if isolated && !workspace.join(".git").exists() && budget.is_none_or(|left| !left.is_zero()) {
+        return directory_diff_snapshot(workspace);
+    }
+    let mut command = workspace_git(workspace);
+    command.args(["diff", "--no-ext-diff", "--", "."]);
+    if isolated {
+        // A damaged repository in the workspace must not lead git to one around it.
+        command.env("GIT_CEILING_DIRECTORIES", rep_dir);
+    }
+    if budget.is_some() {
         let (code, expired, stdout, _) =
             process::bounded_command(command, Duration::from_secs(15), rep_dir, "git-diff")?;
         if code == Some(0) && !expired {
@@ -4361,13 +4396,7 @@ fn git_diff(workspace: &Path, rep_dir: &Path) -> Result<String, EvalError> {
             "budgeted diff unavailable; artifacts retained".into(),
         ));
     }
-    let output = Command::new("git")
-        .arg("diff")
-        .arg("--no-ext-diff")
-        .arg("--")
-        .current_dir(workspace)
-        .output();
-    match output {
+    match command.output() {
         Ok(output) if output.status.success() => {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         }

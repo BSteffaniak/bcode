@@ -152,7 +152,7 @@ enum EvalCommand {
         output_root: PathBuf,
         /// Optional explicit run id.
         ///
-        /// Reusing one overwrites the earlier run's results and starts from its leftover workspaces.
+        /// The id of an earlier run is refused while its directory below the output root exists.
         #[arg(long)]
         run_id: Option<String>,
         /// Record live diagnostics using exact-daemon bootstrap before submission.
