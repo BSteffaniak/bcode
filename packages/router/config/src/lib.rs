@@ -1749,6 +1749,19 @@ mod tests {
     }
 
     #[test]
+    fn the_catalog_serves_every_kind_of_prompt_without_configured_models() {
+        for provider in ["openai", "anthropic"] {
+            let models = routeable_models(&parsed(&format!("[providers.{provider}]")));
+            let can_reason = |model: &RouteableModel| {
+                model.has_capability(ModelCapability::Chat)
+                    && model.has_capability(ModelCapability::Code)
+                    && model.has_capability(ModelCapability::Reasoning)
+            };
+            assert!(models.iter().any(can_reason), "{provider}");
+        }
+    }
+
+    #[test]
     fn forced_metadata_override_wins_over_fallback_catalog() {
         let mut config = BrouterConfig::default();
         config.providers.insert(

@@ -9,7 +9,20 @@ provider_kind           = "open-ai-compatible"
 source_label            = "OpenAI model documentation"
 source_url              = "https://platform.openai.com/docs/models"
 upstream_model          = "gpt-4.1"
-verified_at_ms          = 1762560000000
+verified_at_ms          = 1798243200000
+
+[[models]]
+capabilities            = ["chat", "code", "json", "tools", "reasoning"]
+context_window          = 400000
+input_cost_per_million  = 1.75
+max_output_tokens       = 128000
+output_cost_per_million = 14.00
+provider_family         = "openai"
+provider_kind           = "open-ai-compatible"
+source_label            = "OpenAI model documentation"
+source_url              = "https://platform.openai.com/docs/models"
+upstream_model          = "gpt-5.2"
+verified_at_ms          = 1798243200000
 
 [[models]]
 capabilities            = ["chat", "json", "tools"]

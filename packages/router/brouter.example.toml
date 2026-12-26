@@ -213,12 +213,12 @@ display_badges = ["standard"]
 
 [models.strong_cloud]
 provider = "openai"
-model = "gpt-4.1"
-context_window = 128000
-input_cost_per_million = 2.00
-output_cost_per_million = 8.00
+model = "gpt-5.2"
+context_window = 400000
+input_cost_per_million = 1.75
+output_cost_per_million = 14.00
 quality = 90
-capabilities = ["chat", "code", "json", "tools"]
+capabilities = ["chat", "code", "json", "tools", "reasoning"]
 attributes = { latency_class = "priority", billing_class = "api" }
 display_badges = ["priority"]
 # Optional model-level per-request estimated cost budget.
@@ -230,8 +230,8 @@ display_badges = ["priority"]
 # reason = "Provider API has not reflected latest docs yet"
 # source_url = "https://platform.openai.com/docs/models"
 # verified_at_ms = 1762560000000
-# context_window = 1047576
-# max_output_tokens = 32768
+# context_window = 400000
+# max_output_tokens = 128000
 
 # OpenRouter — aggregates many model providers. Create credentials with:
 #   brouter auth openrouter login --profile openrouter [--api-key sk-orv-...]
