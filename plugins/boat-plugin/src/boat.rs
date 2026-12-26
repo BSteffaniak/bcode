@@ -1,6 +1,7 @@
 //! The `boat` command's operations.
 use bcode_machine_models::{
-    Machine, MachineCommand, MachineCreateRequest, MachineProviderInfo, MachineState,
+    Machine, MachineAllowance, MachineCommand, MachineCreateRequest, MachineProviderInfo,
+    MachineState,
 };
 use serde::Deserialize;
 use std::{
@@ -117,8 +118,63 @@ impl Boat {
             existing: false,
             no_copies: false,
             disposable: false,
-            tells_allowance: false,
+            tells_allowance: true,
         }
+    }
+
+    /// The hours that the plan still pays for, in hours of the usual size.
+    pub fn allowance(&self) -> Result<MachineAllowance, Failure> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Limits {
+            #[serde(default)]
+            plan_included: Option<Included>,
+            #[serde(default)]
+            period_end: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Included {
+            #[serde(default)]
+            vm_hours_remaining: Option<f64>,
+            #[serde(default)]
+            period_end: Option<String>,
+        }
+        let output = self.run(&["limits"])?;
+        let limits: Limits = serde_json::from_str(&output).map_err(|_| Failure::unexpected())?;
+        let included = limits.plan_included;
+        let period_end = included
+            .as_ref()
+            .and_then(|included| included.period_end.clone())
+            .or(limits.period_end);
+        let left = included
+            .and_then(|included| included.vm_hours_remaining)
+            .ok_or_else(|| Failure::new("machine_unsupported", "boat did not say what is left"))?;
+        Ok(MachineAllowance {
+            left,
+            unit: "hours".to_owned(),
+            used_per_hour: self.used_per_hour(),
+            renews_at: period_end.as_deref().and_then(unix_seconds),
+        })
+    }
+
+    /// What all running sandboxes use up in an hour, unless one is of a size without a known rate.
+    fn used_per_hour(&self) -> Option<f64> {
+        #[derive(Deserialize)]
+        struct Listing {
+            sandboxes: Vec<Sandbox>,
+        }
+        let listing: Listing = serde_json::from_str(&self.run(&["list"]).ok()?).ok()?;
+        (listing.sandboxes.iter())
+            .filter(|sandbox| !matches!(&*sandbox.state, "stopped" | "error" | "failed"))
+            .map(|sandbox| match sandbox.size.as_deref() {
+                Some("small") => Some(0.5),
+                None | Some("default") => Some(1.0),
+                Some("large") => Some(2.0),
+                Some("xlarge") => Some(5.56),
+                Some(_) => None,
+            })
+            .sum()
     }
 
     pub fn list(&self) -> Result<Vec<Machine>, Failure> {
@@ -393,6 +449,28 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    #[test]
+    fn the_hours_that_are_left_are_told_with_what_is_used_of_them() {
+        let listed = r#"list) echo '{"sandboxes":[{"id":"bx_a","state":"running","type":"small"},
+            {"id":"bx_b","state":"ready","type":"large"},{"id":"bx_c","state":"stopped"}]}'"#;
+        let limits = |included: &str| {
+            fake(&format!(
+                "case \"$1\" in\nlimits) echo '{{\"planIncluded\":{included}}}' ;;\n{listed} ;;\nesac"
+            ))
+        };
+        let (boat, _directory) = limits(
+            r#"{"vmHours":555.6,"vmHoursRemaining":31.5,"periodEnd":"2026-12-24T00:00:00.000Z"}"#,
+        );
+        let allowance = boat.allowance().expect("allowance");
+        assert_eq!(allowance.left.to_bits(), 31.5_f64.to_bits());
+        assert_eq!(allowance.unit, "hours");
+        assert_eq!(allowance.used_per_hour, Some(2.5));
+        assert_eq!(allowance.renews_at, unix_seconds("2026-12-24T00:00:00Z"));
+        let (boat, _directory) = limits("null");
+        let failure = boat.allowance().expect_err("nothing told");
+        assert_eq!(failure.code, "machine_unsupported");
     }
 
     const INFO: &str = r#"

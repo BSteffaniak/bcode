@@ -112,10 +112,7 @@ impl contract::v1::MachineProvider for BoatPlugin {
         &self,
         _cx: &Call,
     ) -> impl Future<Output = author::Result<MachineAllowance>> + Send {
-        ready(Err(author::Error::service(
-            "machine_unsupported",
-            "Bcode does not know what is left there",
-        )))
+        ready(answer(self.boat.allowance()))
     }
 }
 
