@@ -23,7 +23,8 @@ impl ConfigEdit {
 
     /// Apply only if the source is unchanged since it was read. The replacement is atomic, follows
     /// a symbolic link to the file it names, and keeps the mode of an existing file. An edit that
-    /// changes nothing writes nothing.
+    /// changes nothing writes nothing. Missing directories are private in the user's own
+    /// configuration and state directories; elsewhere, as in a project, the umask decides.
     ///
     /// # Errors
     /// * [`ConfigError::ReadOnly`] when the file or its directory cannot be written.
@@ -38,11 +39,12 @@ impl ConfigEdit {
         }
         let target = link_target(&path)?;
         let existing = writable_metadata(&target)?;
+        let own = [crate::default_config_dir(), crate::default_state_dir()];
         for file in [&path, &target] {
             let parent = file
                 .parent()
                 .ok_or_else(|| invalid("Configuration parent is unavailable"))?;
-            std::fs::create_dir_all(parent).map_err(|source| write_error(&path, source))?;
+            create_parent(parent, &own).map_err(|source| write_error(&path, source))?;
         }
         let lock_path = path.with_extension("toml.lock");
         let lock = std::fs::OpenOptions::new()
@@ -69,6 +71,15 @@ impl ConfigEdit {
                 "Configuration changed in the meantime and was not written; review it and try again",
             ))
         }
+    }
+}
+
+/// Create the missing directories of `parent`, for the user only inside one of their `own`.
+fn create_parent(parent: &Path, own: &[PathBuf]) -> std::io::Result<()> {
+    if own.iter().any(|own| parent.starts_with(own)) {
+        bcode_confined_fs::create_private_dir_all(parent)
+    } else {
+        std::fs::create_dir_all(parent)
     }
 }
 
@@ -1048,6 +1059,24 @@ mod tests {
         let mut document = ConfigDocument::read(path).unwrap();
         change(&mut document);
         document.render()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_users_own_directories_become_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let temp = tempfile::tempdir().unwrap();
+        let own = [temp.path().join("config/bcode")];
+        std::fs::create_dir(temp.path().join("ordinary")).unwrap();
+
+        create_parent(&own[0].join("profiles"), &own).unwrap();
+        assert_eq!(mode(&own[0]), 0o700);
+        assert_eq!(mode(&own[0].join("profiles")), 0o700);
+
+        let project = temp.path().join("repo/.bcode");
+        model_edit(&project.join("bcode.toml")).apply().unwrap();
+        assert_eq!(mode(&project), mode(&temp.path().join("ordinary")));
     }
 
     #[test]

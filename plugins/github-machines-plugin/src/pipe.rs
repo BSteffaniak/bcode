@@ -72,7 +72,7 @@ fn install(home: &Path, program: &Path, address: &str, sum: &str) -> Result<(), 
     };
     // Its own directory, because another process may do the same.
     let new = home.join(format!("dumbpipe-new-{}", std::process::id()));
-    std::fs::create_dir_all(&new).map_err(|error| error.to_string())?;
+    bcode_confined_fs::create_private_dir_all(&new).map_err(|error| error.to_string())?;
     let archive = new.join("archive");
     let result = run(Command::new("curl")
         .args(["-fsSL", "--retry", "2", "-o"])

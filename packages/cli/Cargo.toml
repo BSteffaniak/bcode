@@ -18,7 +18,7 @@ bcode_build_info = { workspace = true }
 bcode_client = { workspace = true }
 bcode_command = { workspace = true }
 bcode_config = { workspace = true }
-bcode_confined_fs = { workspace = true, optional = true }
+bcode_confined_fs = { workspace = true }
 bcode_daemon_lifecycle = { workspace = true }
 bcode_eval = { workspace = true }
 bcode_harness_models = { workspace = true }
@@ -185,7 +185,6 @@ static-bundled-tantivy-session-search-plugin = ["_static-bundled"]
 static-bundled-web-search-plugin = ["_static-bundled"]
 static-bundled-worktree-plugin = ["_static-bundled"]
 web-renderer = [
-    "dep:bcode_confined_fs",
     "dep:bcode_hyperchad",
     "bcode_hyperchad/renderer-html-actix",
 ]

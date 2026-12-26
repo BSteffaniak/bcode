@@ -83,7 +83,7 @@ pub fn update_at(
     let mut choices = load_from(path)?;
     change(&mut choices);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;

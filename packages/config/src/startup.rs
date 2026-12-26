@@ -253,7 +253,7 @@ fn write(path: &Path, selection: Option<StartupSelection>) -> Result<PathBuf, St
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or(StartupStateError::InvalidState)?;
-    std::fs::create_dir_all(parent).map_err(|source| io(parent, source))?;
+    bcode_confined_fs::create_private_dir_all(parent).map_err(|source| io(parent, source))?;
     let lock_path = path.with_extension("toml.lock");
     let lock = std::fs::OpenOptions::new()
         .read(true)

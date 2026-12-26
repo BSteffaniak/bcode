@@ -1828,7 +1828,7 @@ impl SynchronousMetricsEventLog {
         if events.is_empty() {
             return Ok(());
         }
-        fs::create_dir_all(&self.root_dir)?;
+        bcode_confined_fs::create_private_dir_all(&self.root_dir)?;
         // Several daemons (one per artifact identity) share one metrics root. Without a lock each
         // writer loads, mutates, and rewrites the manifest independently, which clobbers segment
         // accounting, forces spurious rotations, and orphans segments that pruning never sees.

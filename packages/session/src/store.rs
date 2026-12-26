@@ -366,7 +366,7 @@ impl SessionStore {
     ) -> Result<(), SessionStoreError> {
         let path = self.session_manifest_path(summary.id);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            bcode_confined_fs::create_private_dir_all(parent)?;
         }
         let mut summary = summary.clone();
         summary.client_count = 0;

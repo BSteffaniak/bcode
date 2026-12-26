@@ -105,7 +105,7 @@ fn publish_cli_directory(
         ));
     }
     let directory = cli_directory_path(state_root, digest);
-    std::fs::create_dir_all(&directory)?;
+    bcode_confined_fs::create_private_dir_all(&directory)?;
     let entry = directory.join(CLI_ENTRY_NAME);
     if std::fs::read_link(&entry).is_ok_and(|target| target == executable) {
         return Ok(directory);

@@ -22,7 +22,6 @@ use external_backend::{project_external_backend, validate_external_backend_appen
 
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -606,7 +605,7 @@ impl GlobalSessionDb {
         metrics: MetricsRegistry,
     ) -> SessionDbResult<Self> {
         let path = global_catalog_db_path(root);
-        fs::create_dir_all(root)?;
+        bcode_confined_fs::create_private_dir_all(root)?;
         let catalog_lock = crate::lease::acquire_catalog_lock(root)?;
         let catalog = Self::open_observed_connection(&path, metrics, Some(catalog_lock)).await?;
         run_global_migrations(&**catalog.db).await?;
@@ -715,7 +714,7 @@ impl GlobalSessionDb {
         metrics: MetricsRegistry,
     ) -> SessionDbResult<Self> {
         let root = path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(root)?;
+        bcode_confined_fs::create_private_dir_all(root)?;
         let catalog_lock = crate::lease::acquire_catalog_lock(root)?;
         let catalog = Self::open_observed_connection(path, metrics, Some(catalog_lock)).await?;
         run_global_migrations(&**catalog.db).await?;
@@ -1359,7 +1358,7 @@ impl SessionDb {
             )));
         }
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            bcode_confined_fs::create_private_dir_all(parent)?;
         }
         Self::initialize_turso_observed(session_id, &path, MetricsRegistry::disabled()).await
     }
@@ -1389,7 +1388,7 @@ impl SessionDb {
             )));
         }
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            bcode_confined_fs::create_private_dir_all(parent)?;
         }
         Self::initialize_turso_observed(session_id, &path, metrics).await
     }
@@ -1609,7 +1608,7 @@ impl SessionDb {
             Self::open_existing_turso_observed(session_id, &path, metrics).await
         } else {
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                bcode_confined_fs::create_private_dir_all(parent)?;
             }
             Self::initialize_turso_observed(session_id, &path, metrics).await
         }

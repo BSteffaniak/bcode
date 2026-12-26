@@ -2577,9 +2577,13 @@ fn init_tracing() {
         let _ = subscriber.try_init();
     } else {
         let log_path = bcode_daemon_lifecycle::default_daemon_log_path();
-        let log_parent_ready = log_path
-            .parent()
-            .is_none_or(|parent| fs::create_dir_all(parent).is_ok());
+        let state_directory = bcode_config::default_state_dir();
+        let log_parent_ready = log_path.parent().is_none_or(|parent| {
+            // The log is often the first thing in the state root, whose parents may be shared.
+            (!parent.starts_with(&state_directory)
+                || bcode_config::create_state_directory(&state_directory).is_ok())
+                && bcode_confined_fs::create_private_dir_all(parent).is_ok()
+        });
         let writer_path = log_path;
         let subscriber = tracing_subscriber::fmt()
             .with_env_filter(env_filter)

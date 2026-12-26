@@ -199,7 +199,8 @@ impl Ssh {
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         // Other processes save it too. The lock is a file of its own, because the list is replaced.
         if let Some(directory) = saved.parent() {
-            std::fs::create_dir_all(directory).map_err(failed)?;
+            // Whoever can write there can redirect the connections.
+            bcode_confined_fs::create_private_dir_all(directory).map_err(failed)?;
         }
         let lock = File::create(saved.with_extension("lock")).map_err(failed)?;
         lock.lock().map_err(failed)?;

@@ -209,7 +209,7 @@ impl Settings {
 
     fn write(&self, contents: &str) -> Result<(), Failure> {
         let parent = self.file.parent().ok_or(WRITE_FAILED)?;
-        std::fs::create_dir_all(parent).map_err(|_| WRITE_FAILED)?;
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|_| WRITE_FAILED)?;
         let staged = self.file.with_extension("bcode-new");
         let options = bcode_confined_fs::OpenOptions::new()
             .write(true)

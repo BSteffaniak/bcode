@@ -60,7 +60,7 @@ pub fn record_at(
     };
     state.announced.extend(bindings);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;

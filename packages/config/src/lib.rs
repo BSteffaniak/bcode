@@ -6085,7 +6085,7 @@ fn lock_auth_subscriptions_with_wait(path: &Path, wait: bool) -> Result<fs::File
     let parent = path.parent().ok_or_else(|| ConfigError::Composition {
         message: "auth registry requires a parent directory".to_owned(),
     })?;
-    fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+    bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
         path: parent.to_path_buf(),
         source,
     })?;
@@ -6727,7 +6727,7 @@ fn write_runtime_auth_subscriptions(
 ) -> Result<(), ConfigError> {
     use std::io::Write as _;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
@@ -6883,6 +6883,29 @@ pub fn default_state_dir_with_environment(environment: &impl ConfigEnvironment) 
 #[cfg(test)]
 mod explicit_state_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn parents_of_a_state_root_are_private_only_in_the_users_own_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("ordinary")).unwrap();
+        let own = [temp.path().join("home")];
+
+        let shared = temp.path().join("team/new/alice");
+        create_state_directory_with(&shared, &own).unwrap();
+        assert_eq!(mode(&shared), 0o700);
+        assert_eq!(
+            mode(&temp.path().join("team/new")),
+            mode(&temp.path().join("ordinary"))
+        );
+
+        let personal = own[0].join(".local/state/bcode");
+        create_state_directory_with(&personal, &own).unwrap();
+        assert_eq!(mode(&personal), 0o700);
+        assert_eq!(mode(&own[0].join(".local")), 0o700);
+    }
 
     #[test]
     fn explicit_state_lookup_does_not_enable_default_persistence() {
@@ -7429,6 +7452,34 @@ fn build_state_location(
     })
 }
 
+/// Create a state or sessions root for its owner only, whatever the umask.
+///
+/// Missing parents are private too inside the user's home directory and `$XDG_STATE_HOME`.
+/// Elsewhere the umask decides, because a chosen root may be below a directory that others share.
+/// Directories that exist keep their mode.
+///
+/// # Errors
+///
+/// * A directory cannot be created.
+/// * `path` or a parent exists and is not a directory.
+pub fn create_state_directory(path: &Path) -> std::io::Result<()> {
+    let own = ["HOME", "XDG_STATE_HOME"]
+        .into_iter()
+        .filter_map(|name| ProcessConfigEnvironment.non_empty_var_os(name))
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    create_state_directory_with(path, &own)
+}
+
+fn create_state_directory_with(path: &Path, own: &[PathBuf]) -> std::io::Result<()> {
+    if !own.iter().any(|own| path.starts_with(own))
+        && let Some(parent) = path.parent()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    bcode_confined_fs::create_private_dir_all(path)
+}
+
 fn prepare_state_directory(path: &Path, source_label: &str) -> Result<PathBuf, StateLocationError> {
     if !path.is_absolute() {
         return Err(StateLocationError::NotAbsolute {
@@ -7436,7 +7487,7 @@ fn prepare_state_directory(path: &Path, source_label: &str) -> Result<PathBuf, S
             path: path.to_path_buf(),
         });
     }
-    if let Err(source) = fs::create_dir_all(path) {
+    if let Err(source) = create_state_directory(path) {
         return Err(StateLocationError::Unavailable {
             source_label: source_label.to_owned(),
             path: path.to_path_buf(),
@@ -8221,7 +8272,7 @@ fn update_saved_tui_appearance(
 
 fn write_tui_state(path: &Path, state: &TuiState) -> Result<PathBuf, ConfigError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
@@ -8358,7 +8409,7 @@ fn update_model_ignores_state(
     let mut providers = load_model_ignores_state_from(&path)?;
     update(&mut providers)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;

@@ -132,7 +132,7 @@ fn write_marker(path: &std::path::Path, session: SessionId) -> std::io::Result<(
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::other("no marker directory"))?;
-    std::fs::create_dir_all(dir)?;
+    bcode_confined_fs::create_private_dir_all(dir)?;
     let bytes = serde_json::to_vec(&Marker {
         version: MARKER_VERSION,
         session_id: session,
