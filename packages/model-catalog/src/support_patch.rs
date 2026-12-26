@@ -72,8 +72,10 @@ pub fn prepare_support_patch(
 /// capability/context/pricing metadata. Does not infer tool/image/cache support.
 ///
 /// # Errors
-/// Rejects stale revisions, empty new revisions, untrusted/expired facts, unknown
-/// providers, conflicting deployment evidence, or invalid resulting catalogs.
+/// Rejects unknown patch or evidence versions, stale revisions, empty or unchanged new
+/// revisions, invalid evidence or policy, untrusted or future-dated facts, unknown
+/// providers, conflicting deployment evidence, or invalid resulting catalogs. Expired
+/// facts are not rejected, but cannot by themselves add or remove support.
 pub fn apply_support_patch(
     catalog: &mut CatalogDocument,
     patch: &SharedSupportPatch,

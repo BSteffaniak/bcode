@@ -55,7 +55,7 @@ impl std::fmt::Display for VerificationAuthMode {
 /// Options for a model verification run.
 #[derive(Debug, Clone)]
 pub struct VerificationOptions {
-    /// Provider id to verify.
+    /// Provider id to verify: `openai` or `bedrock`.
     pub provider: String,
     /// Prompt sent to each model.
     pub prompt: String,
@@ -67,17 +67,18 @@ pub struct VerificationOptions {
     pub catalog_only: bool,
     /// Only verify provider-discovered models.
     pub discovered_only: bool,
-    /// Print candidates without sending requests.
+    /// Print candidates without sending verification requests. Provider model discovery and
+    /// remote catalog loading can still use the network.
     pub dry_run: bool,
     /// JSON report output path.
     pub output: Option<PathBuf>,
-    /// OpenAI-compatible API base URL.
+    /// OpenAI-compatible API base URL. Not used with subscription auth.
     pub base_url: Option<String>,
     /// Request timeout in seconds.
     pub timeout_seconds: u64,
     /// Requested concurrency. Currently reserved for future parallel execution.
     pub concurrency: usize,
-    /// Auth/transport mode.
+    /// Auth/transport mode. Ignored for the `bedrock` provider.
     pub auth_mode: VerificationAuthMode,
 }
 
@@ -174,8 +175,8 @@ pub enum VerificationStatus {
 ///
 /// # Errors
 ///
-/// Returns an error when options are invalid, catalog loading fails, or report
-/// writing fails.
+/// Returns an error when options are invalid, the verifier cannot be set up (for example,
+/// credentials are missing), catalog loading fails, or report writing fails.
 pub async fn run_verification(
     options: VerificationOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {

@@ -33,7 +33,7 @@ pub struct RemoteCatalogOptions {
     pub timeout: Duration,
     /// Cache age considered fresh.
     pub fresh_for: Duration,
-    /// Maximum stale cache age used when refresh fails.
+    /// Maximum age at which cached data is still used, including offline reads.
     pub max_stale: Duration,
     /// Whether remote overlays are disabled.
     pub disabled: bool,
@@ -82,20 +82,30 @@ impl Default for RemoteCatalogOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogCacheState {
+    /// Remote overlays are disabled, so the cache was not inspected.
     Disabled,
+    /// No cache file age could be read.
     Missing,
+    /// Usable, and within both `fresh_for` and `max_stale`.
     Fresh,
+    /// Usable, older than `fresh_for` but within `max_stale`.
     Stale,
+    /// Older than `max_stale`; the content is not read.
     Expired,
+    /// Within `max_stale`, but unreadable, invalid or fetched from another endpoint.
     Corrupt,
 }
 
 /// Inspected cached value and its state.
 #[derive(Debug)]
 pub struct CachedValue<T> {
+    /// Cached data, present only in the `Fresh` and `Stale` states.
     pub value: Option<T>,
+    /// Usability of the cache entry.
     pub state: CatalogCacheState,
+    /// Time since the cache file was modified; absent when `Disabled` or `Missing`.
     pub age: Option<Duration>,
+    /// Location of the cache file, whether or not it exists.
     pub path: PathBuf,
 }
 
@@ -192,7 +202,8 @@ impl RemoteCatalogClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if no usable cache exists or cached JSON is invalid.
+    /// Returns an error if the provider ID is invalid, no usable cache exists or cached JSON is
+    /// invalid.
     pub fn cached_live_snapshot(&self, provider_id: &str) -> Result<LiveCatalogSnapshot> {
         check_provider(provider_id)?;
         let path = self
@@ -253,7 +264,8 @@ impl RemoteCatalogClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if neither the endpoint nor the cache supplies usable metadata.
+    /// Returns an error if remote overlays are disabled, or if neither the endpoint nor the
+    /// cache supplies usable metadata.
     pub async fn fetch_catalog(&self) -> Result<CatalogDocument> {
         if self.options.disabled {
             return Err(unavailable("remote model catalog is disabled"));
@@ -333,7 +345,8 @@ impl RemoteCatalogClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if no usable remote response or cache entry is available.
+    /// Returns an error if remote overlays are disabled, the provider ID is invalid, or no
+    /// usable remote response or cache entry is available.
     pub async fn fetch_live_snapshot(&self, provider_id: &str) -> Result<LiveCatalogSnapshot> {
         if self.options.disabled {
             return Err(unavailable("remote model catalog is disabled"));

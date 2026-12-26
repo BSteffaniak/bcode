@@ -61,36 +61,52 @@ pub trait ModelApplication: Sync {
         >,
     > + Send;
     /// Resolve user-visible models for the selected provider, applying existing ignore rules.
+    /// # Errors
+    /// Fails if the application is unavailable or cannot list the models.
     fn list_models(
         &self,
         provider_plugin_id: Option<String>,
     ) -> impl Future<Output = Result<ApplicationModelList, ModelApplicationFailure>> + Send;
     /// Resolve models using the canonical session selection and caller provider context.
+    /// # Errors
+    /// Fails if the application is unavailable, the session cannot be selected, or its models
+    /// cannot be listed.
     fn session_model_list(
         &self,
         session_id: bcode_session_models::SessionId,
         provider_plugin_id: Option<String>,
     ) -> impl Future<Output = Result<ApplicationModelList, ModelApplicationFailure>> + Send;
     /// Run bounded provider checks only with explicit consent.
+    /// # Errors
+    /// Fails if the application is unavailable or rejects the check, including when consent is
+    /// missing.
     fn check_models(
         &self,
         request: ApplicationModelCheck,
     ) -> impl Future<Output = Result<bcode_model::ModelCheckReport, ModelApplicationFailure>> + Send;
     /// Request cancellation of this caller's check; acceptance is not terminal proof.
+    /// # Errors
+    /// Fails if the application is unavailable.
     fn cancel_model_check(
         &self,
         check_id: String,
     ) -> impl Future<Output = Result<bool, ModelApplicationFailure>> + Send;
     /// Inspect a canonical session's model under this caller's runtime context.
+    /// # Errors
+    /// Fails if the application is unavailable or the session cannot be selected.
     fn session_model_status(
         &self,
         session_id: bcode_session_models::SessionId,
     ) -> impl Future<Output = Result<bcode_model::SessionModelStatus, ModelApplicationFailure>> + Send;
     /// Inspect the caller's configured default resolution, not an ad hoc alias lookup.
+    /// # Errors
+    /// Fails if the application is unavailable.
     fn default_model_status(
         &self,
     ) -> impl Future<Output = Result<bcode_model::SessionModelStatus, ModelApplicationFailure>> + Send;
     /// Return normalized catalog diagnostics without provider-private representations.
+    /// # Errors
+    /// Fails if the application is unavailable.
     fn model_catalog_diagnostics(
         &self,
     ) -> impl Future<

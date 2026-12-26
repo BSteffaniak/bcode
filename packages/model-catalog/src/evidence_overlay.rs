@@ -94,7 +94,8 @@ impl ModelCatalog {
     /// local ignore policy must be applied afterwards. No new capability is inferred.
     ///
     /// # Errors
-    /// Rejects invalid/version-incompatible evidence snapshots.
+    /// Rejects invalid, oversized or version-incompatible evidence snapshots, and a
+    /// `provider_id` that differs from the scope's provider.
     pub fn merge_provider_models_with_evidence(
         &self,
         provider_id: &str,

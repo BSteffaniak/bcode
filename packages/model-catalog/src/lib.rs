@@ -82,7 +82,7 @@ pub enum Error {
     Io(std::io::Error),
     /// TOML parse error.
     Toml(toml::de::Error),
-    /// JSON serialization error.
+    /// JSON serialization or deserialization error.
     Json(serde_json::Error),
     /// Remote catalog overlay error.
     RemoteCatalog(String),
@@ -135,6 +135,7 @@ impl From<serde_json::Error> for Error {
     }
 }
 
+/// Runtime catalog and remote refresh state reported by [`ModelCatalogResolver::diagnostics`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelCatalogDiagnostics {
     /// Embedded catalog revision.
@@ -143,9 +144,9 @@ pub struct ModelCatalogDiagnostics {
     pub remote_revision: Option<String>,
     /// Whether remote catalog use is enabled.
     pub remote_enabled: bool,
-    /// State of the remote catalog cache at startup.
+    /// State of the remote catalog cache at startup, or `Fresh` after a successful refresh.
     pub cache_state: remote::CatalogCacheState,
-    /// Age of the remote catalog cache at startup.
+    /// Age of the remote catalog cache at startup, reset to zero by a successful refresh.
     pub cache_age: Option<std::time::Duration>,
     /// Last refresh attempt time.
     pub last_refresh_attempt: Option<std::time::SystemTime>,
@@ -209,6 +210,9 @@ pub struct ModelCatalogIdentity {
     pub api_surface: Option<bcode_model::ModelApiSurface>,
 }
 
+/// Shared handle to the active catalog snapshot and its remote refresh state.
+///
+/// Clones share the same snapshot, diagnostics and refresh reservation.
 #[derive(Debug, Clone)]
 pub struct ModelCatalogResolver {
     catalog: std::sync::Arc<tokio::sync::RwLock<std::sync::Arc<ModelCatalog>>>,
@@ -273,11 +277,21 @@ impl ModelCatalogResolver {
     }
 
     /// Spawn a coalesced background refresh without delaying the caller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a refresh is admitted and there is no current Tokio runtime.
     pub fn spawn_refresh(&self) {
         self.refresh_if_stale();
     }
 
-    /// Spawn a background refresh when cached data is stale or the retry interval elapsed.
+    /// Spawn a background refresh if [`Self::prepare_refresh_if_stale`] admits one.
+    ///
+    /// Admission does not check the age of cached data, only the conditions listed there.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a refresh is admitted and there is no current Tokio runtime.
     pub fn refresh_if_stale(&self) {
         if let Some(refresh) = self.prepare_refresh_if_stale() {
             tokio::spawn(refresh);
@@ -345,6 +359,8 @@ impl ModelCatalogResolver {
     /// Refresh remote data and atomically replace the active snapshot on success.
     ///
     /// Does nothing when remote overlays are disabled, including explicit refresh requests.
+    /// Also returns without waiting while another refresh holds the reservation. The retry
+    /// interval does not apply.
     pub async fn refresh_now(&self) {
         if self.options.disabled {
             return;
@@ -451,8 +467,9 @@ impl ModelCatalogResolver {
     /// invent a supported operation. Never fall back to a different model implicitly.
     ///
     /// # Errors
-    /// Returns an error if the provider did not advertise the selected model or if either
-    /// provider or model lacks a requested question kind.
+    /// Returns an error if the request is invalid, the listing belongs to another provider, the
+    /// provider did not advertise the selected model, or either provider or model lacks a
+    /// requested question kind.
     pub async fn resolve_judgement_model(
         &self,
         provider_id: &str,
@@ -483,10 +500,12 @@ impl ModelCatalogResolver {
         Ok(model.clone())
     }
 
-    /// Model supported for normalized judgement after central alias resolution.
+    /// Copy of the judgement request with its model ID replaced by the one
+    /// [`Self::resolve_judgement_model`] selects.
     ///
     /// # Errors
-    /// Fails closed on a missing model, mismatched provider identity or unsupported primitive.
+    /// Fails closed on an invalid request, a missing model, mismatched provider identity or
+    /// unsupported primitive.
     pub async fn resolve_judgement_request(
         &self,
         provider_id: &str,
@@ -531,6 +550,10 @@ impl ModelCatalogResolver {
             .and_then(reasoning_from_catalog)
     }
 
+    /// Resolve like [`Self::resolve_selection`], then apply the requested view.
+    ///
+    /// [`ModelListView::UserVisible`] drops every model that is not visible, which can include
+    /// the selected, configured or default model.
     pub async fn resolve_view(
         &self,
         list: bcode_model::ModelList,
@@ -554,7 +577,11 @@ impl ModelCatalogResolver {
         self.resolve_selection(list, None, None).await
     }
 
-    /// Resolve models, preserve selected/configured membership, and choose exactly one default.
+    /// Resolve models, keep the preferred model listed, and choose one default.
+    ///
+    /// The preferred model is the configured one, or the selected one when no configured ID is
+    /// given; blank IDs are ignored. An empty result has no default. A list with the `Unmapped`
+    /// catalog policy is returned unchanged.
     pub async fn resolve_selection(
         &self,
         list: bcode_model::ModelList,
@@ -829,6 +856,9 @@ impl ModelCatalog {
     }
 
     /// Convert catalog entries for a provider matching a support target into `ModelInfo` values.
+    ///
+    /// `include_unknown` also admits entries that declare neither deployments nor supported
+    /// targets. Entries that declare the target unsupported are always excluded.
     #[must_use]
     pub fn provider_models_for_support_target(
         &self,
@@ -873,6 +903,9 @@ impl ModelCatalog {
     }
 
     /// Merge discovered models with catalog models resolved for an active serving target.
+    ///
+    /// `include_catalog_only` appends catalog models that were not discovered. With a target,
+    /// these include entries that declare no support either way.
     #[must_use]
     pub fn merge_provider_models_for_target(
         &self,
@@ -1732,6 +1765,7 @@ fn reasoning_from_catalog_parts(
     })
 }
 
+/// JSON layout of generated catalog artifacts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     /// Compact JSON.
@@ -1869,7 +1903,8 @@ fn insert_provider_catalog(
 ///
 /// # Errors
 ///
-/// Returns an error when provider/model ids are inconsistent or required generated keys are duplicated.
+/// Returns an error when provider/model ids are inconsistent, a model repeats a deployment
+/// target, or its reasoning or prompt-cache declarations are inconsistent.
 pub fn validate_catalog(catalog: &CatalogDocument) -> Result<()> {
     for (provider_id, provider) in &catalog.providers {
         if provider_id != &provider.provider_id {

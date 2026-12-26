@@ -100,10 +100,12 @@ impl EvidenceStore {
         Ok(document)
     }
     /// Publish an observation atomically under an exclusive create-new writer lock.
-    /// Equal timestamps with conflicting facts are rejected; delayed older facts cannot replace newer ones.
+    /// Conflicting facts with the same attempt start time and ordinal are rejected; facts from
+    /// earlier attempts cannot replace those from later ones.
     ///
     /// # Errors
-    /// Returns busy, invalid/future/expired input, bounded capacity, or storage failures.
+    /// Returns busy, invalid/future/expired input, unsupported version, bounded capacity, or
+    /// storage failures.
     pub fn record(
         &self,
         evidence: &ModelSupportEvidence,
