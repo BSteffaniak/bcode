@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Version of shell matching semantics included in pinned policy identities.
-pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 5;
+pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 6;
 
 /// Built-in build agent ID.
 pub const BUILD_AGENT: &str = "build";
@@ -1407,36 +1407,36 @@ pub fn matching_rule(command: &str, rules: &[Rule]) -> Option<Rule> {
         .cloned()
 }
 
-/// Match a Pi/OpenCode-style glob. Only `*` is special.
+/// Match a Pi/OpenCode-style glob against a whole value.
 ///
-/// Matching does not backtrack: each literal part after a `*` is taken at its first
-/// occurrence. A pattern that does not end in `*` therefore fails to match when its last
-/// part first occurs before the end of the value; `a*b` does not match `abxb`.
+/// Only `*` is special: it stands for any text, including none, spaces and newlines. The match
+/// is exact: it succeeds if and only if some choice of text for every `*` turns the pattern into
+/// the value, so `a*b` matches `abxb`. A pattern without `*` matches only itself.
+///
+/// The work is linear in the length of the pattern plus the length of the value, for any number
+/// of `*`.
 #[must_use]
 pub fn glob_matches(pattern: &str, value: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let mut remainder = value;
-    let parts = pattern.split('*');
-    let mut first = true;
-    for part in parts {
-        if part.is_empty() {
-            continue;
-        }
-        if first && !pattern.starts_with('*') {
-            let Some(next) = remainder.strip_prefix(part) else {
-                return false;
-            };
-            remainder = next;
-        } else if let Some(index) = remainder.find(part) {
-            remainder = &remainder[index + part.len()..];
-        } else {
+    let Some((prefix, rest)) = pattern.split_once('*') else {
+        return pattern == value;
+    };
+    let (middle, suffix) = rest.rsplit_once('*').unwrap_or(("", rest));
+    // The ends are fixed, so only the parts between two stars have a choice of position. Taking
+    // the first occurrence of each leaves the most text for those after it, so it finds a match
+    // whenever there is one.
+    let Some(mut remainder) = value
+        .strip_prefix(prefix)
+        .and_then(|value| value.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    for part in middle.split('*') {
+        let Some(index) = remainder.find(part) else {
             return false;
-        }
-        first = false;
+        };
+        remainder = &remainder[index + part.len()..];
     }
-    pattern.ends_with('*') || remainder.is_empty()
+    true
 }
 
 /// Return Pi/OpenCode-style rule specificity.
