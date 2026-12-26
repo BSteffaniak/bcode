@@ -61,7 +61,8 @@ enum Command {
 
 #[derive(Debug, Clone, Args)]
 pub struct Resume {
-    #[arg(value_parser=document_id)]
+    /// Generation ID: the document ID, or `DOCUMENT_ID-rNEXT_REVISION` for a refinement.
+    #[arg(value_parser = generation_id)]
     pub id: String,
     /// Approve repeating unresolved calls; provider work or billing may have occurred.
     #[arg(long)]
@@ -312,6 +313,14 @@ pub fn nonempty(value: &str) -> Result<String, String> {
         Err("must not be blank".into())
     } else {
         Ok(value.to_owned())
+    }
+}
+
+fn generation_id(value: &str) -> Result<String, String> {
+    if bcode_recap::generation::is_generation_id(value) {
+        Ok(value.to_owned())
+    } else {
+        Err("use a document ID, or DOCUMENT_ID-rNEXT_REVISION for a refinement".into())
     }
 }
 
@@ -1004,6 +1013,16 @@ mod tests {
         assert!(options.focus.is_none());
         assert_eq!(options.source, "lesson.mp4");
         assert_eq!(options.budget.max_frames, 12);
+    }
+
+    #[test]
+    fn resume_accepts_the_refinement_of_the_longest_document_id() {
+        let longest = "x".repeat(128);
+        let refinement = bcode_recap::generation::refinement_id(&longest, 2);
+        assert!(Cli::try_parse_from(["recap", "resume", &refinement]).is_ok());
+        assert!(Cli::try_parse_from(["recap", "inspect", &longest]).is_ok());
+        assert!(Cli::try_parse_from(["recap", "inspect", &refinement]).is_err());
+        assert!(Cli::try_parse_from(["recap", "resume", "../escape-r2"]).is_err());
     }
 
     #[test]

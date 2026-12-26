@@ -248,10 +248,9 @@ impl App {
         if let Request::RefineAndExport(value) = &request
             && let Some(document) = &self.document
         {
-            self.resume_id = Some(format!(
-                "{}-r{}",
-                value.id,
-                document.revision.saturating_add(1)
+            self.resume_id = Some(bcode_recap::generation::refinement_id(
+                &value.id,
+                document.revision.saturating_add(1),
             ));
         }
         if let Request::CreateAndExport(value) = &mut request {

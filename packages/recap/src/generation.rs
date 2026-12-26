@@ -95,6 +95,24 @@ pub fn identity(value: &str) -> String {
             text
         })
 }
+/// Name the generation that refines `document` into `revision`.
+#[must_use]
+pub fn refinement_id(document: &str, revision: u64) -> String {
+    format!("{document}-r{revision}")
+}
+/// Whether `id` can name a generation: a document ID, or one extended by [`refinement_id`],
+/// which can therefore be longer than a document ID.
+#[must_use]
+pub fn is_generation_id(id: &str) -> bool {
+    let valid = |id| crate::contracts::validate_id(id).is_ok();
+    valid(id)
+        || id.rsplit_once("-r").is_some_and(|(document, revision)| {
+            valid(document)
+                && revision
+                    .parse::<u64>()
+                    .is_ok_and(|number| refinement_id(document, number) == id)
+        })
+}
 fn directory(path: &Path) -> Result<PathBuf> {
     let created = match fs::create_dir(path) {
         Ok(()) => true,
@@ -192,8 +210,13 @@ impl Journal {
         retry_uncertain: bool,
         kind: Kind,
     ) -> Result<Self> {
-        crate::contracts::validate_id(&request.id)
-            .map_err(|_| Error::Invalid("invalid generation ID"))?;
+        let valid = match kind {
+            Kind::Create => crate::contracts::validate_id(&request.id).is_ok(),
+            Kind::Refine => is_generation_id(&request.id),
+        };
+        if !valid {
+            return Err(Error::Invalid("invalid generation ID"));
+        }
         fs::create_dir_all(root)?;
         let store = directory(root)?;
         let generations = directory(&store.join("generations"))?;
@@ -289,7 +312,9 @@ impl Journal {
     /// # Errors
     /// Rejects missing, damaged and future headers or unsafe roots.
     pub fn inspect(store: &Path, id: &str) -> Result<Status> {
-        crate::contracts::validate_id(id).map_err(|_| Error::Invalid("invalid generation ID"))?;
+        if !is_generation_id(id) {
+            return Err(Error::Invalid("invalid generation ID"));
+        }
         if store.symlink_metadata()?.file_type().is_symlink() {
             return Err(Error::Invalid("unsafe store root"));
         }
@@ -620,6 +645,45 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+    }
+    #[test]
+    fn generation_ids_cover_every_refinement_without_widening_document_ids() {
+        let longest = "x".repeat(128);
+        for id in [
+            longest.clone(),
+            refinement_id(&longest, 2),
+            refinement_id(&longest, u64::MAX),
+            refinement_id("a-r2", 3),
+        ] {
+            assert!(is_generation_id(&id), "{id}");
+        }
+        for id in [
+            "x".repeat(129),
+            format!("{longest}-r"),
+            format!("{longest}-r+2"),
+            format!("{longest}-r02"),
+            refinement_id("../escape", 2),
+            refinement_id("", 2).replace("-r", "/r"),
+        ] {
+            assert!(!is_generation_id(&id), "{id}");
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let mut request = request();
+        request.id = refinement_id(&longest, 2);
+        let identity = Some("offline-model-v1".to_owned());
+        let open = |kind| {
+            Journal::open_kind(
+                directory.path(),
+                &request,
+                identity.clone(),
+                "policy".into(),
+                false,
+                kind,
+            )
+        };
+        assert!(open(Kind::Create).is_err(), "a document ID stays bounded");
+        drop(open(Kind::Refine).unwrap());
+        assert!(Journal::inspect(directory.path(), &request.id).is_ok());
     }
     #[test]
     fn ownership_versions_damage_and_changed_selection_fail_closed() {

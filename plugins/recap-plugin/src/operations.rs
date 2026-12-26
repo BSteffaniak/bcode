@@ -75,7 +75,13 @@ pub fn validate(
     {
         return Err("unsupported recap operation".into());
     }
-    if !valid_id(args.get("id").ok_or("id is required")?) {
+    let id = args.get("id").ok_or("id is required")?;
+    let valid = if operation == "recap.resume" {
+        bcode_recap::generation::is_generation_id(id)
+    } else {
+        valid_id(id)
+    };
+    if !valid {
         return Err("invalid recap identity".into());
     }
     if args.keys().any(|key| {
@@ -547,6 +553,22 @@ mod tests {
         );
         args.insert("transcript".into(), "../outside.vtt".into());
         assert!(super::transcript(&args, &root).is_err());
+    }
+    #[test]
+    fn resume_accepts_the_refinement_of_the_longest_id() {
+        let root = std::env::temp_dir();
+        let validate = |operation: &str, id: String| {
+            let args = std::collections::BTreeMap::from([("id".into(), id)]);
+            super::validate(operation, &args, &root)
+        };
+        let longest = "x".repeat(128);
+        let refinement = bcode_recap::generation::refinement_id(&longest, u64::MAX);
+        assert!(validate("recap.inspect", longest.clone()).is_ok());
+        assert!(validate("recap.resume", longest).is_ok());
+        assert!(validate("recap.resume", refinement.clone()).is_ok());
+        assert!(validate("recap.inspect", refinement).is_err());
+        assert!(validate("recap.resume", "x".repeat(129)).is_err());
+        assert!(validate("recap.resume", "../escape-r2".into()).is_err());
     }
     #[test]
     fn rejects_bad_identity_and_missing_refinement_before_side_effects() {
