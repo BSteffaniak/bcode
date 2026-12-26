@@ -2,6 +2,8 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
+//! OCR plugin providing the `ocr.extract` and `ocr.status` tools, backed by Tesseract.
+
 #[cfg(feature = "tui")]
 mod ocr_tui;
 
@@ -366,6 +368,7 @@ impl OcrPlugin {
     }
 }
 
+/// Arguments of the `ocr.extract` tool. Exactly one of `path` and `url` must be nonempty.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ExtractRequest {
     #[serde(default)]
@@ -398,22 +401,34 @@ struct OcrOptions {
     extra: serde_json::Map<String, Value>,
 }
 
+/// Text recognized in one image.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExtractResponse {
+    /// Recognized text, cut at a character boundary to fit the request's byte limit.
     pub text: String,
+    /// Recognized text before the cut. Not serialized, so it is empty after deserialization.
     #[serde(skip)]
     pub full_text: String,
+    /// Where the image came from.
     pub source: SourceResponse,
+    /// Name of the OCR engine that ran.
     pub engine: String,
     pub language: String,
+    /// Whether `full_text` exceeded the byte limit, so that `text` is only its beginning.
     pub truncated: bool,
+    /// The smaller of `full_text_bytes` and the byte limit. This is more than the length of
+    /// `text` when the limit fell inside a character.
     pub text_bytes: usize,
+    /// Length of `full_text` in bytes.
     pub full_text_bytes: usize,
 }
 
+/// Origin of the image that was read.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceResponse {
+    /// Local path of the image; empty when it was downloaded from a URL.
     pub path: String,
+    /// URL the image was downloaded from; `None` for a local image.
     pub url: Option<String>,
 }
 
@@ -479,10 +494,15 @@ enum OcrError {
 
 /// Extract text from a local image path without model participation.
 ///
+/// Blocks the calling thread. Uses the default engine and language, and cuts
+/// [`ExtractResponse::text`] to 4 MiB.
+///
 /// # Errors
 ///
-/// Returns an error when the runtime cannot start, the path or working directory is unavailable,
-/// the input is invalid or oversized, or the selected OCR engine fails.
+/// Returns an error when the runtime cannot start, the working directory is unavailable, the path
+/// is empty, or the OCR engine fails, for example because it cannot read the image. The
+/// `tesseract-cli` engine also fails when the `tesseract` executable is not found or runs longer
+/// than 30 seconds.
 pub fn extract_path(path: &Path) -> Result<ExtractResponse, String> {
     let runtime = ProviderRuntime::new().map_err(|error| error.to_string())?;
     runtime
@@ -1068,6 +1088,7 @@ bcode_plugin_sdk::declared_plugin!(
     frontend = product_registrations(),
 );
 
+/// Build the registry with the TUI adapter that renders OCR request, result and status cards.
 #[cfg(feature = "tui")]
 #[must_use]
 pub fn ocr_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
