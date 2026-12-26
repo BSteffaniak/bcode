@@ -29,6 +29,8 @@ pub enum MetadataSource {
 }
 
 /// User override behavior for configured model metadata.
+///
+/// An output price override is ignored unless the input price is overridden too.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataOverrideMode {
@@ -66,7 +68,8 @@ pub struct MetadataProvenance {
     /// Name or identifier of the specific source, such as a documentation title.
     pub source_label: Option<String>,
     pub source_url: Option<String>,
-    /// The user's stated reason for a metadata override.
+    /// The user's stated reason for a metadata override. `OpenAI` Codex usage
+    /// data instead records where in the provider's response it was found.
     pub reason: Option<String>,
     /// When the value was verified or fetched, in Unix milliseconds.
     pub verified_at_ms: Option<u64>,
@@ -114,6 +117,10 @@ pub struct CatalogModelMetadata {
     pub provider_kind: String,
     /// Vendor grouping within the provider kind, such as `openai` or
     /// `anthropic`, used together with the kind to match configured providers.
+    ///
+    /// Routing setup uses `anthropic` for Anthropic providers, `openai` for
+    /// Codex providers and for OpenAI-compatible ones whose base URL contains
+    /// `openai.com`, and otherwise the provider ID.
     pub provider_family: String,
     /// Model name as the provider knows it, matched exactly.
     pub upstream_model: String,
@@ -121,9 +128,10 @@ pub struct CatalogModelMetadata {
     /// routeable model of its own.
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
-    /// Price per million input tokens.
+    /// Price per million input tokens. Routing treats `None` as zero.
     pub input_cost_per_million: Option<f64>,
-    /// Price per million output tokens.
+    /// Price per million output tokens. Routing treats `None` as zero, and
+    /// ignores this price for configured models if the input price is `None`.
     pub output_cost_per_million: Option<f64>,
     /// Capability names; unrecognized names are ignored during routing setup.
     pub capabilities: Vec<String>,
