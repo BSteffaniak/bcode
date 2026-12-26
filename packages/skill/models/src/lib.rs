@@ -122,6 +122,9 @@ pub struct SkillPermissionPolicy {
 }
 
 /// Skill-requested permission enforcement mode.
+///
+/// Except in [`Self::Disabled`] mode, a policy with unknown or ambiguous tool references asks
+/// about every tool call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillPermissionMode {
@@ -129,14 +132,13 @@ pub enum SkillPermissionMode {
     /// before undeclared tool use.
     #[default]
     Inherit,
-    /// Enforce declared skill permissions.
+    /// Ask before undeclared tool use, the same as [`Self::Ask`].
     Enforce,
     /// Ask before undeclared tool use.
     Ask,
     /// Warn but continue when undeclared tools are requested.
     Warn,
-    /// Deny undeclared tool use without asking. A policy with unknown or ambiguous tool
-    /// references asks instead.
+    /// Deny undeclared tool use without asking.
     Strict,
     /// Disable skill permission enforcement for this skill.
     Disabled,
@@ -441,7 +443,9 @@ pub struct SkillToolDecisionState {
 }
 
 impl SkillToolDecisionState {
-    /// Return the remembered decision matching `key`, if any.
+    /// Return the remembered decision whose key equals `key`, if any.
+    ///
+    /// A [`SkillToolDecisionScope::Global`] entry does not match a workspace key.
     #[must_use]
     pub fn decision_for(&self, key: &SkillToolDecisionKey) -> Option<&SkillToolDecisionEntry> {
         self.decisions.iter().find(|entry| &entry.key == key)

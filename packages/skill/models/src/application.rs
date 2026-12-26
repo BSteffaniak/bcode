@@ -16,6 +16,8 @@ pub struct SkillApplicationFailure {
 pub trait SkillApplication: Sync {
     /// Read the current skill inventory and discovery diagnostics.
     ///
+    /// When skills are disabled, the result is an empty inventory, not an error.
+    ///
     /// # Errors
     ///
     /// Returns an error when the owning application cannot serve the request.
