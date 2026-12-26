@@ -1,7 +1,7 @@
 //! Worktree contributions to the Atlas plane (`atlas/v1`).
 //!
-//! * Each Git worktree of a repository the plane shows becomes a node in that repository's
-//!   zone, titled by its branch (by its directory name when detached).
+//! * Each Git worktree of a repository the plane shows becomes a node in the zone of the
+//!   worktree's own directory, titled by its branch (by its directory name when detached).
 //! * A "Worktrees" view preset groups sessions by project, then worktree.
 //! * Session panels running inside a worktree under `.bcode/worktrees/` (the default worktree
 //!   root) carry a badge naming it.
