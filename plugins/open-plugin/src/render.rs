@@ -226,7 +226,8 @@ pub fn print_lines(document: &bmux_html::Document, width: u16, styled: bool) -> 
         .unwrap_or_default()
 }
 
-/// The text of a page for builds without the page engine: its title and visible text.
+/// The text of a page for builds without the page engine: its title and visible text, cut off
+/// at [`bcode_page::MAX_FALLBACK_BYTES`].
 #[must_use]
 pub fn fallback_lines(html: &str) -> Vec<Line> {
     bcode_page::fallback_text(None, html)

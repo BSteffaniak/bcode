@@ -25,7 +25,7 @@ struct OpenCli {
     /// When to use page colors and text styles.
     #[arg(long, value_enum)]
     color: Option<ColorMode>,
-    /// Layout width in cells (default: the terminal width, or 80 when stdout is not a terminal).
+    /// Print layout width in cells (default: terminal width, else 80); ignored with -i.
     #[arg(long)]
     width: Option<u16>,
 }

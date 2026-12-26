@@ -80,7 +80,7 @@ struct Page {
     next_wake: Option<Duration>,
 }
 
-/// Opens pages in the user's browser.
+/// Opens a URL or file path in the user's browser.
 pub type BrowserOpener = fn(&str) -> io::Result<()>;
 
 fn open_in_browser(target: &str) -> io::Result<()> {

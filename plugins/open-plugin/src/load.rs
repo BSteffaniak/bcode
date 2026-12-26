@@ -8,7 +8,8 @@
 //!   ones are skipped unless [`Transport`] admits them. What a fetched stylesheet references on
 //!   its own origin is fetched with it, without asking, unless denied. These checks apply to
 //!   the referenced URL: a redirect from it to another `https` URL is followed. Fetched
-//!   subresources are inlined into the document, so the engine needs no network for them.
+//!   subresources are inlined into the document, so the engine needs no network for them,
+//!   except those in `srcset` or SVG image `href`s, which are left as paths nothing serves.
 //! * Files next to an opened file (relative references) are read from its directory, never
 //!   outside it.
 //! * Runtime requests (`fetch()`, `XMLHttpRequest`) of a page opened from a URL reach its own
@@ -289,7 +290,9 @@ impl Loaded {
 }
 
 /// Fetch the allowed subresources of `page` (and the asked ones when `allow_asked`) and
-/// inline them into the document.
+/// inline them into the document (but see the [module](self) on `srcset` and SVG images).
+///
+/// Fetching is bounded by [`FetchLimits::default`]; `[page.limits] library_mb` is not applied.
 #[must_use]
 pub fn finish(
     page: Fetched,
