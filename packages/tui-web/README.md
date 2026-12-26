@@ -29,8 +29,11 @@ The manifest is an asset inventory, not an asserted native-parity feature list.
 For a checkout-built executable with the web-renderer feature, use:
 
 ```sh
-/path/to/bcode web --tui-assets /absolute/path/to/NEW_OUTPUT_DIRECTORY
+/path/to/bcode web --tui-assets /absolute/path/to/NEW_OUTPUT_DIRECTORY --session UUID
 ```
+
+The browser TUI has no session picker, so `--session` is required, with embedded
+assets too.
 
 A web-enabled build embeds those same files in the executable when
 `BCODE_TUI_WEB_BUNDLE` names the built directory; release builds require it. Its
@@ -44,7 +47,8 @@ browser history.
 
 Static embedding additionally sets `backend` in the launch hash and supplies
 trusted `globalThis.bcodeTuiConfig.allowedBackendOrigins` before bootstrap. The
-backend independently needs explicit CORS policy. Never accept a URL-owned
+backend independently needs explicit CORS policy (repeatable
+`bcode web --allow-browser-origin ORIGIN`). Never accept a URL-owned
 allowlist. `src/browser-session.js` exports `mountBrowserSession` for hosts.
 
 ## Capability and evidence matrix
@@ -88,17 +92,18 @@ The production fixture requires explicit `BCODE_E2E_BUNDLE`,
 BCODE_E2E_BUNDLE=/absolute/extracted/bcode-browser-bundle \
 BCODE_E2E_CHROMIUM=/absolute/chromium BCODE_E2E_PYTHON=/absolute/python3 \
   nix develop --command cargo test --locked -p bcode_hyperchad \
-  --features renderer-html-actix --test browser_e2e \
+  --features renderer-html-actix,static-bundled-question-plugin --test browser_e2e \
   real_wasm_registered_router_durable_retry_and_restart -- --ignored --exact --nocapture
 ```
 
 That fixture exercises production Actix with an isolated fake provider; by itself
 it does not prove the extracted CLI's normal packaged launch. Release verification
-currently exercises negative packaged discovery: a deliberately mismatched asset
-must fail before daemon startup, rather than downgrade to another frontend.
+currently checks the embedded distribution (`web --verify-tui-assets`) and that a
+deliberately mismatched `--tui-assets` directory fails before daemon startup,
+rather than downgrading to another frontend.
 Successful packaged launch needs separate browser evidence: invoke the extracted
 executable's ordinary `web --session UUID` without `--tui-assets`, capture its
-normal platform-opener URL privately, and verify the adjacent assets, scoped
+normal platform-opener URL privately, and verify the embedded assets, scoped
 session and authenticated Canvas load. A test must not print that capability URL.
 The fixture must seed its session through the same extracted executable's matching
 daemon and explicit test configuration, not an integration-test daemon.
