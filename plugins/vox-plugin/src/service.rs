@@ -89,7 +89,7 @@ const fn runtime_action(action: Action) -> bcode_vox::contracts::Action {
     }
 }
 
-/// Read the redacted status of the bound local runtime.
+/// Read the status of the bound local runtime.
 ///
 /// # Errors
 /// Returns the runtime's normalized `(code, message)` failure.
@@ -107,10 +107,8 @@ pub fn status(control: Option<&dyn LocalControl>) -> Result<StatusResponse, Fail
             Status::Transcribing { operation }
         }
         bcode_vox::contracts::Status::Delivering { operation } => Status::Delivering { operation },
-        // Even a nominally safe runtime diagnostic is normalized at this boundary.
-        bcode_vox::contracts::Status::Failed { .. } => Status::Failed {
-            message: "Vox local operation failed".into(),
-        },
+        // The runtime writes these for users: no audio, transcripts or credentials.
+        bcode_vox::contracts::Status::Failed { message } => Status::Failed { message },
     };
     Ok(StatusResponse {
         local_frontend: true,
@@ -224,20 +222,20 @@ pub fn command(
     };
     let message = if let Some(selected) = selected {
         action(selected, control)?;
-        "Vox action accepted; completion is reported by local status"
+        "Vox action accepted; completion is reported by local status".to_owned()
     } else {
         match status(control.as_deref())?.status {
-            None => "Vox unavailable: no client-local frontend",
-            Some(Status::Idle) => "Vox idle",
-            Some(Status::Recording { .. }) => "Vox recording",
-            Some(Status::Transcribing { .. }) => "Vox transcribing",
-            Some(Status::Delivering { .. }) => "Vox delivering",
-            Some(Status::Failed { .. }) => "Vox local operation failed",
+            None => "Vox unavailable: no client-local frontend".to_owned(),
+            Some(Status::Idle) => "Vox idle".to_owned(),
+            Some(Status::Recording { .. }) => "Vox recording".to_owned(),
+            Some(Status::Transcribing { .. }) => "Vox transcribing".to_owned(),
+            Some(Status::Delivering { .. }) => "Vox delivering".to_owned(),
+            Some(Status::Failed { message }) => format!("Vox failed: {message}"),
         }
     };
     Ok(InvokeCommandResponse {
         success: true,
-        message: Some(message.to_owned()),
+        message: Some(message),
         updated_model: None,
         updated_provider: None,
         updated_thinking: None,

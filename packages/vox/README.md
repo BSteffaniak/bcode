@@ -38,9 +38,11 @@ See `examples/config.toml` and `examples/hyprland.conf`; `vox shortcuts hyprland
 
 Ctrl-C (SIGINT) and SIGTERM, which `systemctl --user stop` sends, end `serve` cleanly: it cancels current work, removes its socket and exits with status 0. If it was killed instead, the next `serve` replaces the socket it left behind. While a service runs, a second `serve` fails with `another Vox operation is active` and leaves the first untouched.
 
-If `serve` cannot initialize the model, audio or delivery, it keeps running and `vox status` reports `failed`. Fix the configuration, then restart it. Local recognition also fails to initialize when `vocabulary` is set, as in `examples/config.toml`, and the model does not support it; remove that setting for such a model.
+If `serve` cannot initialize the model, audio or delivery, it keeps running, writes the reason to stderr and reports it as `failed` in `vox status`. The next `vox start` or `vox toggle` reads the configuration again and makes a new attempt, so there is no need to restart the service.
 
-While the model is loading, `vox status` reports `idle` but `vox start` and `vox toggle` fail with `another Vox operation is active`; try again once it has loaded. `vox cancel` during loading leaves the service unable to record until you restart it.
+While the model is loading, `vox start` already records; the recording is transcribed once the model has loaded. `vox cancel` discards what is recorded or transcribed at that moment, and the next start records at once, even if the cancelled transcription has not returned yet.
+
+Local recognition fails to initialize when `vocabulary` is set, as in `examples/config.toml`, and the model does not support it; remove that setting for such a model.
 
 `vox doctor` rejects unknown settings and values and names the allowed values; `serve` and `transcribe` refuse them as well. An unknown value of a setting without use, such as `compute` with the cloud backend, is only a warning of `vox doctor`.
 

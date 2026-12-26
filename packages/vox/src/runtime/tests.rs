@@ -3,6 +3,8 @@
 mod initialization;
 #[path = "lifecycle_tests.rs"]
 mod lifecycle;
+#[path = "recovery_tests.rs"]
+mod recovery;
 use super::*;
 use crate::contracts::{Capture, RecognitionOptions, Transcript};
 use std::rc::Rc;
@@ -188,6 +190,14 @@ fn start_and_stop(handle: &Handle) {
     handle.action(Action::Stop).expect("stop accepted");
 }
 
+fn wait_for_drops(counts: &Counts, drops: usize) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while counts.drops.load(Ordering::SeqCst) < drops {
+        assert!(Instant::now() < deadline, "capture was not dropped");
+        thread::yield_now();
+    }
+}
+
 fn settled(handle: &Handle) {
     let shared = &handle.controller.shared;
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -253,20 +263,18 @@ fn cancellation_is_responsive_during_noncooperative_inference_and_fences_late_te
         Status::Idle
     );
     assert_eq!(f.handle.status(), Status::Idle);
-    assert!(matches!(f.handle.action(Action::Start), Err(Error::Busy)));
-    f.release.send(()).expect("release inference");
-    settled(&f.handle);
-    assert_eq!(f.handle.status(), Status::Idle);
-    assert!(f.handle.take_final_text().is_none());
-    assert_eq!(f.counts.delivery.load(Ordering::SeqCst), 0);
     assert!(matches!(
         f.handle.action(Action::Start),
         Ok(Status::Recording { operation: 2 })
     ));
-    f.handle
-        .action(Action::Cancel)
-        .expect("cancel second generation");
+    f.handle.action(Action::Stop).expect("stop second");
+    f.release.send(()).expect("release cancelled inference");
+    f.release.send(()).expect("release second inference");
     settled(&f.handle);
+    assert_eq!(f.handle.status(), Status::Idle);
+    // Only the second generation was delivered.
+    assert_eq!(f.counts.recognition.load(Ordering::SeqCst), 2);
+    assert_eq!(f.counts.delivery.load(Ordering::SeqCst), 1);
 }
 
 #[test]

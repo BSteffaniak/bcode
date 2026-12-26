@@ -18,7 +18,7 @@ impl Handler for Fake {
 
     fn status(&self) -> Status {
         Status::Failed {
-            message: "private transcript and credential".into(),
+            message: "the model was not found".into(),
         }
     }
 
@@ -104,14 +104,14 @@ fn errors_are_cached_and_never_disclose_runtime_error_text() {
 }
 
 #[test]
-fn polling_is_redacted_and_is_no_mutation() {
+fn polling_shows_the_reason_of_a_failure_and_is_no_mutation() {
     let mut server = Dispatcher::new(Fake::default(), INSTANCE.into());
     for _ in 0..10 {
         let response = server.dispatch(&request(Command::Status));
         assert_eq!(
             response.result,
             Ok(Status::Failed {
-                message: "Vox operation failed; check local configuration and capabilities".into(),
+                message: "the model was not found".into(),
             })
         );
     }
@@ -219,6 +219,75 @@ fn shutdown_ends_the_service_once_even_if_the_runtime_refuses_actions() {
             assert!(server.stopping);
             assert_eq!(server.handler.actions, [Action::Cancel]);
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod with_a_runtime {
+    use super::*;
+    use crate::runtime::fakes::{Stage, dictate, until_status};
+
+    fn act(server: &mut Dispatcher<RuntimeHandler>, client: usize, action: Action) -> Status {
+        server
+            .dispatch(&request(Command::Action {
+                id: other_client(client),
+                action,
+            }))
+            .result
+            .unwrap()
+    }
+
+    #[test]
+    fn a_cancel_during_loading_does_not_end_dictation() {
+        let stage = Stage::default();
+        stage.with(|script| script.hold_load = true);
+        let handle = stage.spawn(Config::default());
+        let mut server = Dispatcher::new(RuntimeHandler(handle.clone()), INSTANCE.into());
+        assert_eq!(act(&mut server, 1, Action::Cancel), Status::Idle);
+        assert_eq!(
+            act(&mut server, 2, Action::Toggle),
+            Status::Recording { operation: 1 }
+        );
+        stage.until("it records", |script| script.recordings == 1);
+        act(&mut server, 3, Action::Toggle);
+        stage.with(|script| script.hold_load = false);
+        until_status(&handle, "it is recognized", |status| {
+            *status == Status::Idle
+        });
+        assert_eq!(handle.take_final_text().unwrap().text, "text 1");
+    }
+
+    #[test]
+    fn a_failed_load_can_be_read_retried_and_shut_down() {
+        let stage = Stage::default();
+        stage.with(|script| {
+            script.load_errors.extend([
+                Error::Backend("first".into()),
+                Error::Backend("second".into()),
+            ]);
+        });
+        let handle = stage.spawn(Config::default());
+        let mut server = Dispatcher::new(RuntimeHandler(handle.clone()), INSTANCE.into());
+        for reason in ["first", "second"] {
+            until_status(
+                &handle,
+                reason,
+                |status| matches!(status, Status::Failed { message } if message.contains(reason)),
+            );
+            let status = server.dispatch(&request(Command::Status)).result.unwrap();
+            assert_eq!(status, handle.status());
+            if reason == "first" {
+                act(&mut server, 1, Action::Start);
+            }
+        }
+        dictate(&stage, &handle);
+        assert_eq!(
+            server
+                .dispatch(&request(Command::Shutdown { id: id(1) }))
+                .result,
+            Ok(Status::Idle)
+        );
+        assert!(server.stopping);
     }
 }
 

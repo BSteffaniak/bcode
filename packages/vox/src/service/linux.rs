@@ -429,11 +429,20 @@ fn connection<H: Handler>(
     write_frame(stream, &response, deadline)
 }
 
-pub(super) fn serve(config: Config) -> Result<()> {
-    config.validate()?;
+pub(super) fn serve<C, R>(mut configuration: C, report: R) -> Result<()>
+where
+    C: FnMut() -> Result<Config> + Send + 'static,
+    R: Fn(&str) + Send + Sync + 'static,
+{
+    let first = configuration()?;
+    first.validate()?;
     let termination = Termination::new()?;
     let (listener, _endpoint) = bind(directory(true)?)?;
-    let handler = RuntimeHandler(crate::runtime::spawn(config)?);
+    let mut first = Some(first);
+    let handler = RuntimeHandler(crate::runtime::spawn_with(
+        move || first.take().map_or_else(&mut configuration, Ok),
+        report,
+    )?);
     let mut dispatcher = Dispatcher::new(handler, token()?);
     let served = accept(&listener, &mut dispatcher, &termination);
     // A signal ends the loop without a shutdown request; repeating one is harmless.

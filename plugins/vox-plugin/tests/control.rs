@@ -28,7 +28,7 @@ impl LocalControl for Fake {
     }
     fn status(&self) -> bcode_vox::Result<Status> {
         Ok(Status::Failed {
-            message: "private transcript credential".into(),
+            message: "the model was not found".into(),
         })
     }
 }
@@ -97,7 +97,7 @@ fn bound_frontend_consumes_each_user_action_once() {
 }
 
 #[test]
-fn unsafe_diagnostics_are_normalized_and_failures_not_retried() {
+fn error_details_are_normalized_and_failures_not_retried() {
     let fake = Fake {
         fail: true,
         ..Fake::default()
@@ -116,7 +116,7 @@ fn unsafe_diagnostics_are_normalized_and_failures_not_retried() {
     assert_eq!(
         value.status,
         Some(service::Status::Failed {
-            message: "Vox local operation failed".into()
+            message: "the model was not found".into()
         })
     );
     assert_eq!(observed.borrow().len(), 1);

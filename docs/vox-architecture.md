@@ -6,6 +6,8 @@ The Vox plugin contributes user commands and frontend callbacks. A generic front
 
 Platform contracts do not expose Wayland, CPAL, or transcribe-cpp handles. Linux-specific code is cfg-gated, and unsupported platforms/features report errors instead of pretending delivery succeeded. Future macOS/Windows implementations belong behind the same contracts; no support claim is implied by an interface.
 
+Capture and recognition run on two workers. The capture worker owns the microphone; the engine worker loads the models, recognizes and delivers, one recording at a time. A start is therefore accepted while a model loads or a cancelled recognition has not returned. Loading is never cancelled. After a failed load the workers stay, the status carries the reason, and the next start reads the configuration and loads again. Until then the per-user capture lock is free, so another process can dictate; while it does, that start fails as busy.
+
 Cancellation prevents subsequent pipeline delivery; bytes already typed cannot be undone. Control protocol replies distinguish admission from completion. Clients do not retry ambiguous mutations or switch sinks after a partial delivery. A recognition failure never selects cloud or clipboard automatically.
 
 The initial model-free speech gate is an energy baseline, not a reliable speech/noise classifier. Explicit Silero model configuration selects the neural gate. Recognition and speech models require separate explicit downloads and licenses. Live accuracy/latency and compositor compatibility require acceptance on the actual target environment.

@@ -27,7 +27,8 @@ vox model remove tiny.en
 ```
 
 `serve` is foreground-only. Start it separately before sending actions; action
-clients never start a service implicitly. A service uses its startup configuration;
+clients never start a service implicitly. A service reads its configuration
+at startup, and again for the first start after a failed one;
 client `--config` does not reconfigure an existing service. Stop means stop the
 recording and process/deliver it, not terminate the service. Cancel discards the
 active operation. Each action is submitted once, never automatically retried after
@@ -59,7 +60,9 @@ An embedding host must account for that process-level behavior when calling run(
 
 `--json` is global (accepted before or after a command). Status watch emits one
 JSON line per changed state, polling every 250 ms; service failures terminate the
-watch, with no reconnect or action retry. Errors go to stderr and are redacted.
+watch, with no reconnect or action retry. A `failed` state carries the reason.
+Errors go to stderr and are redacted. `serve` also writes each failed dictation to
+stderr; with `--json` as `{ "notice": ... }`.
 Exit codes: 0 success, 2 invalid input/config, 130 cancellation, 1 other failure.
 Doctor fails for unknown settings and values and names the allowed values. Unknown
 values of settings that the backend or delivery does not use are warnings

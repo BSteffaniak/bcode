@@ -38,15 +38,19 @@ command registry (`PluginTuiRegistry::register_frontend_command`), and the TUI h
    there goes to the daemon. A registered command that fails reports its error and does not fall
    back.
 2. The first Start or Toggle creates one embedded Vox runtime from `VOX_CONFIG`, shared by the five
-   commands, with `DeliveryMode::Host` forced. Recognition and capture stay on the runtime's worker.
+   commands, with `DeliveryMode::Host` forced. Recognition and capture stay on the runtime's
+   workers. After a failed load, the next Start or Toggle reads `VOX_CONFIG` and loads again.
 3. On its ticks the TUI drains final text (`drain_frontend_text_completions`) and pastes it into the
    composer, unless a modal or child panel has the focus, in which case it waits. It never submits
    the text. Vox puts no transcript into status, command messages, logs or artifacts, and sends none
    to the daemon. Pasted text is ordinary composer text, though, so the TUI autosaves it through the
    daemon as part of the draft.
+   On the same ticks it drains the runtime's messages about failures and settings without effect
+   (`drain_frontend_messages`) and shows them in the status line.
 4. When the TUI ends, `shutdown_frontend_commands` closes admission and shuts the runtime down.
 
-A dynamically loaded frontend takes the same path through the `tui-frontend` contract.
+A dynamically loaded frontend takes the same path through the `tui-frontend` contract. The reason of
+a refused command arrives there as such a message as well, because the command runs on a worker.
 
 ## Other local consumers
 
@@ -54,7 +58,8 @@ These adapters serve clients other than the TUI, which does not use them:
 
 * `service::LocalControl` has `action(&mut self, Action) -> bcode_vox::Result<()>` and
   `status(&self) -> bcode_vox::Result<Status>`. The service functions that call it normalize all
-  failures and Failed status diagnostics rather than reflecting backend strings.
+  failures rather than reflecting backend strings. A Failed status keeps its message, which the
+  runtime writes for users.
 * `frontend::LocalFrontend<C: LocalControl>::new(control)` binds an explicitly local resource
   without capture. `invoke(&mut self, &ServiceRequest)` dispatches either the control interface or
   `commands/v1:invoke` payloads. `shutdown()` sends Cancel, once, and reports failure. The adapter is

@@ -27,7 +27,7 @@ Run these from the slash prompt or command palette. They take no arguments:
 * `/vox-stop` stops recording and transcribes.
 * `/vox-toggle` starts or stops.
 * `/vox-cancel` discards the current operation.
-* `/vox-status` reports an error if the runtime has failed.
+* `/vox-status` reports the reason if the runtime has failed.
 
 In the chat, keys can run the same commands. None has a default key; bind them in
 `bcode.toml` by command ID (`vox.start`, `vox.stop`, `vox.toggle`, `vox.cancel`,
@@ -41,9 +41,10 @@ In the chat, keys can run the same commands. None has a default key; bind them i
 
 While you type into a running command, it receives these keys instead.
 
-The first start or toggle begins loading the runtime and can report
-`Vox is busy`; run it again once loading has finished. If loading fails, or you
-cancel during it, restart the TUI before trying again. Recording also ends at
+The first start or toggle loads the runtime and already records; the recording is
+transcribed once the model has loaded. If loading fails, the status line shows the
+reason, and the next start or toggle reads the configuration and loads again.
+Until then another process can dictate. Recording also ends at
 `max_recording_seconds` (default 120). The final text is inserted into the
 composer and is not submitted.
 
@@ -59,7 +60,7 @@ composer and is not submitted.
   All defaults are deliberately unbound; see [Usage](#usage) for binding a key.
 * Invoke `PluginFrontendCommand::invoke()` only from explicit local user actions.
   Initialization reserves local ownership and starts model/adapters on the Vox
-  worker on the first Start/Toggle; recognition and capture stay on that worker.
+  workers on the first Start/Toggle; recognition and capture stay on them.
   Registration, status, stop, cancel, text
   polling, and shutdown never initialize the runtime or read configuration.
 * Poll `drain_text()` on a bounded/coalesced completion cadence after Stop (and
@@ -83,7 +84,9 @@ selected cloud backend is not silently rewritten to local, nor used as fallback.
 The adapter forces `DeliveryMode::Host` on the loaded configuration. It never
 selects external typing, stdout, or clipboard sinks. It consumes actual
 `Handle::take_final_text()` values (moving the string, without cloning a per-command
-result). Error/status diagnostics are normalized, including backend failure text.
+result). Action errors are normalized, including backend failure text. The runtime's
+own messages, about failures and settings without effect, arrive once through
+`drain_message()` of any command, never as an error of `drain_text()`.
 Status invocation checks availability/failure; today's `invoke() -> Result<(),
 String>` contract cannot return a rich Recording/Transcribing state. The separate
 typed status service remains available for consumers needing structured status,

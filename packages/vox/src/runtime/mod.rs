@@ -5,15 +5,22 @@
 //! `Handle::status` reads a redacted snapshot. `Handle::take_final_text` consumes
 //! the one retained host result. There is deliberately no transcript history.
 //!
-//! The worker alone creates, finishes, and drops capture handles (which need not
-//! be `Send`). Control is shared state, not an unbounded command queue. Cancel
-//! publishes `Idle` immediately, but a cancelled operation keeps its exclusive
-//! reservation until its backend returns. A backend ignoring cancellation cannot
-//! cause parallel inference or an accumulation of abandoned worker threads.
+//! Two workers share the work. The capture worker alone creates, finishes, and drops
+//! capture handles (which need not be `Send`). The engine worker loads the adapters and
+//! recognizes, processes and delivers. Recording therefore neither waits for a model that
+//! still loads nor for a cancelled recognition that has not returned yet; the recording
+//! waits for the engine instead.
+//!
+//! Control is shared state, not an unbounded command queue: one operation is active, and at
+//! most one finished recording waits for the engine. Cancel publishes `Idle` and frees the
+//! active operation at once. A backend ignoring cancellation cannot cause parallel inference
+//! or an accumulation of abandoned worker threads. Cancellation never stops loading.
 //! Cancellation cannot undo bytes already delivered by an external sink. The
 //! delivery transition is the commit boundary: cancellation observed before it
 //! prevents sink entry; cancellation after it is cooperative via the sink token.
 //! No state mutex is held across sink calls, so shutdown cannot block on delivery.
+//!
+//! A failed load leaves both workers running. The next start loads again.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -48,100 +55,224 @@ impl TextSink for HostOnlySink {
 /// # Panics
 /// With the cloud backend, can panic when called from within an async runtime.
 pub fn build(config: &Config) -> Result<Runtime> {
-    config.validate()?;
-    let mut runtime = Runtime::new(
-        config.clone(),
-        crate::audio::source(config)?,
-        crate::recognition::recognizer(config)?,
-        crate::speech::gate(config)?,
-        crate::text::processor(config)?,
-        if config.delivery == DeliveryMode::Host {
-            Box::new(HostOnlySink)
-        } else {
-            crate::delivery::sink(config)?
-        },
-    );
-    runtime.real_pipeline = true;
-    Ok(runtime)
+    let (microphone, engine) = open(config.clone())?;
+    Ok(Runtime {
+        microphone,
+        engine: engine()?,
+        real_pipeline: true,
+    })
 }
 
-/// Reserve cooperative per-user capture ownership and initialize on the worker.
+/// Reserve cooperative per-user capture ownership and load the adapters on a worker.
 ///
-/// No microphone is opened until a start action is accepted.
-/// During initialization status remains `Idle`, start/toggle returns `Busy`,
-/// and cancel/shutdown are responsive. Initialization failure becomes `Failed`
-/// and retires the handle.
-/// Cancelling initialization retires the handle (create another to retry) and
-/// discards late constructor output; its singleton stays held until it returns.
+/// Like [`spawn_with`], but a new attempt after a failed one uses the same configuration, and
+/// diagnostics are only visible in the status.
 ///
 /// # Errors
-/// Returns invalid configuration, singleton contention (`Busy`), an unavailable
-/// secure runtime directory, or failure to create the dedicated thread.
+/// Returns the errors of [`spawn_with`].
 pub fn spawn(config: Config) -> Result<Handle> {
-    config.validate()?;
-    // Acquire before loading models or creating any real adapters. The worker
-    // retains ownership through initialization and non-cooperative shutdown.
-    let reservation = singleton::reserve()?;
-    spawn_worker(move || build(&config), true, Some(reservation))
+    spawn_with(move || Ok(config.clone()), |_| {})
+}
+
+/// Reserve cooperative per-user capture ownership and load the adapters on a worker.
+///
+/// No microphone is opened until a start action is accepted. A start during loading records
+/// at once; its recording is recognized after loading.
+///
+/// If loading fails, the status becomes `Failed` with the reason, and an operation in progress
+/// ends. The next start loads again, with the configuration that `configuration` then returns.
+/// Until then the capture ownership is free, so another process can dictate; while it does,
+/// loading again fails as busy.
+///
+/// `report` receives each failure when it happens. It runs on a worker and must not block.
+/// The messages contain no audio, transcripts or credentials.
+///
+/// # Errors
+/// Returns an error of `configuration`, invalid configuration, singleton contention (`Busy`),
+/// an unavailable secure runtime directory, or failure to create the dedicated threads.
+pub fn spawn_with<C, R>(mut configuration: C, report: R) -> Result<Handle>
+where
+    C: FnMut() -> Result<Config> + Send + 'static,
+    R: Fn(&str) + Send + Sync + 'static,
+{
+    let first = configuration()?;
+    first.validate()?;
+    // Acquire before loading models or creating any real adapters. The workers
+    // retain ownership through loading and non-cooperative shutdown.
+    let ownership = Ownership::acquire()?;
+    let mut first = Some(first);
+    spawn_workers(
+        move || open(first.take().map_or_else(&mut configuration, Ok)?),
+        report,
+        Some(ownership),
+    )
 }
 
 mod singleton;
 
-fn spawn_worker<F>(
-    factory: F,
-    initializing: bool,
-    reservation: Option<singleton::Reservation>,
-) -> Result<Handle>
-where
-    F: FnOnce() -> Result<Runtime> + Send + 'static,
-{
-    let shared = Arc::new(Shared::default());
-    shared.lock().initializing = initializing;
-    let worker_state = Arc::clone(&shared);
-    let _worker = thread::Builder::new().name("vox-runtime".into()).spawn(move || {
-        let _reservation = reservation;
-        // Do not change process-wide panic hooks. Adapters must never panic with
-        // sensitive payloads; caught payloads are not copied to public status.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Ok(runtime) = factory() {
-                let mut state = worker_state.lock();
-                state.initializing = false;
-                let shutdown = state.shutdown;
-                drop(state);
-                worker_state.changed.notify_all();
-                if shutdown { return; }
-                runtime.run(&worker_state);
-            } else {
-                let mut state = worker_state.lock();
-                if !state.shutdown {
-                    state.status = failure("runtime initialization failed; check configured capabilities and model");
-                }
-            }
-        }));
-        let mut state = worker_state.lock();
-        state.initializing = false;
-        state.alive = false;
-        if let Some(active) = state.active.take() { active.cancel.cancel(); }
-        if outcome.is_err() && !state.shutdown {
-            state.status = failure("dictation worker stopped unexpectedly");
-        }
-        drop(state);
-        worker_state.changed.notify_all();
-    }).map_err(Error::Io)?;
-    Ok(Handle {
-        controller: Arc::new(Controller { shared }),
-    })
+/// The rest of a load: slow, and run while the microphone may already record.
+type LoadEngine = Box<dyn FnOnce() -> Result<Engine>>;
+
+/// Make the configured adapters: at once those that are quick to make or to refuse, and the
+/// models with the returned function.
+fn open(config: Config) -> Result<(Microphone, LoadEngine)> {
+    config.validate()?;
+    let microphone = Microphone {
+        audio: crate::audio::source(&config)?,
+        seconds: config.max_recording_seconds,
+    };
+    let processor = crate::text::processor(&config)?;
+    let sink = if config.delivery == DeliveryMode::Host {
+        Box::new(HostOnlySink)
+    } else {
+        crate::delivery::sink(&config)?
+    };
+    let load = move || {
+        Ok(Engine {
+            gate: crate::speech::gate(&config)?,
+            recognizer: crate::recognition::recognizer(&config)?,
+            processor,
+            sink,
+            config,
+        })
+    };
+    Ok((microphone, Box::new(load)))
 }
 
-/// Owned adapters, moved together onto one dedicated worker by `into_handle`.
+type Reserve = Box<dyn FnMut() -> Result<singleton::Reservation> + Send>;
+
+/// Per-user capture ownership, held except after a failed load.
+struct Ownership {
+    held: singleton::Reservation,
+    /// Reserve it again for the next load.
+    reserve: Reserve,
+}
+
+impl Ownership {
+    fn acquire() -> Result<Self> {
+        Ok(Self {
+            held: singleton::reserve()?,
+            reserve: Box::new(singleton::reserve),
+        })
+    }
+}
+
+fn spawn_workers<L, R>(load: L, report: R, ownership: Option<Ownership>) -> Result<Handle>
+where
+    L: FnMut() -> Result<(Microphone, LoadEngine)> + Send + 'static,
+    R: Fn(&str) + Send + Sync + 'static,
+{
+    let (reservation, reserve) =
+        ownership.map_or((None, None), |own| (Some(own.held), Some(own.reserve)));
+    let shared = Arc::new(Shared {
+        state: Mutex::new(State {
+            reservation,
+            ..State::default()
+        }),
+        changed: Condvar::new(),
+        report: Box::new(report),
+    });
+    // Shuts down the first worker if the second cannot start.
+    let handle = Handle {
+        controller: Arc::new(Controller {
+            shared: Arc::clone(&shared),
+        }),
+    };
+    let capture_shared = Arc::clone(&shared);
+    thread::Builder::new()
+        .name("vox-capture".into())
+        .spawn(move || run_capture(&capture_shared))?;
+    thread::Builder::new()
+        .name("vox-engine".into())
+        .spawn(move || run_engine(&shared, load, reserve))?;
+    Ok(handle)
+}
+
+/// Call adapters. `None` if they panic.
+///
+/// Process-wide panic hooks stay unchanged: adapters must never panic with sensitive payloads.
+/// Caught payloads are not copied to public status.
+fn guarded<T>(call: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).ok()
+}
+
+fn run_capture(shared: &Shared) {
+    while let Some(mut claim) = shared.claim() {
+        let recorded = guarded(|| record(shared, &mut claim)).unwrap_or_else(|| Err(panicked()));
+        let operation = claim.operation;
+        shared.return_microphone(claim);
+        match recorded {
+            Ok(Some(recording)) => shared.submit(operation, recording),
+            Ok(None) => shared.complete(operation, Ok(None)),
+            Err(error) => shared.complete(operation, Err(error)),
+        }
+    }
+}
+
+fn run_engine<L>(shared: &Shared, mut load: L, mut reserve: Option<Reserve>)
+where
+    L: FnMut() -> Result<(Microphone, LoadEngine)>,
+{
+    let mut engine = None;
+    while let Some(work) = shared.work() {
+        match work {
+            Work::Load => {
+                // Release a broken engine first: two models may not fit into memory.
+                guarded(|| engine = None);
+                let loaded = guarded(|| {
+                    shared.reserve(reserve.as_mut())?;
+                    let (microphone, rest) = load()?;
+                    shared.offer_microphone(microphone);
+                    rest()
+                });
+                match loaded.unwrap_or_else(|| Err(panicked())) {
+                    Ok(loaded) => {
+                        engine = Some(loaded);
+                        shared.loaded();
+                    }
+                    Err(error) => shared.load_failed(&error),
+                }
+            }
+            Work::Recognize(job) => {
+                let outcome = guarded(|| {
+                    engine.as_mut().map_or_else(
+                        || Err(panicked()),
+                        |engine| engine.recognize_and_deliver(shared, &job),
+                    )
+                });
+                let broken = outcome.is_none();
+                shared.complete(job.operation, outcome.unwrap_or_else(|| Err(panicked())));
+                if broken {
+                    guarded(|| engine = None);
+                    shared.engine_broke();
+                }
+            }
+        }
+    }
+    guarded(|| engine = None);
+    shared.engine_ended();
+}
+
+/// Owned adapters, moved together onto dedicated workers by `into_handle`.
 pub struct Runtime {
-    config: Config,
+    microphone: Microphone,
+    engine: Engine,
+    real_pipeline: bool,
+}
+
+/// Used by the capture worker alone.
+struct Microphone {
     audio: Box<dyn AudioSource>,
+    seconds: u32,
+}
+
+/// Used by the engine worker alone.
+struct Engine {
+    config: Config,
     recognizer: Box<dyn Recognizer>,
     gate: Box<dyn SpeechGate>,
     processor: Box<dyn TextProcessor>,
     sink: Box<dyn TextSink>,
-    real_pipeline: bool,
 }
 
 impl Runtime {
@@ -160,89 +291,111 @@ impl Runtime {
         sink: Box<dyn TextSink>,
     ) -> Self {
         Self {
-            config,
-            audio,
-            recognizer,
-            gate,
-            processor,
-            sink,
+            microphone: Microphone {
+                audio,
+                seconds: config.max_recording_seconds,
+            },
+            engine: Engine {
+                config,
+                recognizer,
+                gate,
+                processor,
+                sink,
+            },
             real_pipeline: false,
         }
     }
 
-    /// Start the dedicated worker, initially idle. Dropping the last handle
+    /// Start the dedicated workers, initially idle. Dropping the last handle
     /// requests cancellation and shutdown without waiting on a blocking backend.
+    ///
+    /// If recognition or delivery panics, the next start makes the adapters again from their
+    /// configuration. Injected adapters cannot be made again, so that start fails.
     ///
     /// # Errors
     /// Returns invalid configuration, real-pipeline singleton contention, or
     /// thread creation failure. Unlike `spawn`, eager `build` plus `into_handle`
     /// performs adapter initialization on the caller; frontends should use `spawn`.
     pub fn into_handle(self) -> Result<Handle> {
-        self.config.validate()?;
-        let reservation = if self.real_pipeline {
-            Some(singleton::reserve()?)
+        let config = self.engine.config.clone();
+        config.validate()?;
+        let real = self.real_pipeline;
+        let ownership = if real {
+            Some(Ownership::acquire()?)
         } else {
             None
         };
-        spawn_worker(move || Ok(self), false, reservation)
+        let mut made = Some(self);
+        spawn_workers(
+            move || match made.take() {
+                Some(runtime) => {
+                    let engine = runtime.engine;
+                    Ok((
+                        runtime.microphone,
+                        Box::new(move || Ok(engine)) as LoadEngine,
+                    ))
+                }
+                None if real => open(config.clone()),
+                None => Err(Error::Unsupported(
+                    "injected adapters cannot be made again".into(),
+                )),
+            },
+            |_| {},
+            ownership,
+        )
     }
+}
 
-    fn run(mut self, shared: &Shared) {
+/// Record until stop or the duration limit. `None` if nothing was recorded.
+fn record(shared: &Shared, claim: &mut Claim) -> Result<Option<Recording>> {
+    let seconds = claim.microphone.seconds;
+    claim.cancel.check()?;
+    let capture = claim
+        .microphone
+        .audio
+        .start(seconds)
+        .map_err(|_| failure_error("audio capture could not start"))?;
+    // The timeout includes audio startup, not just the wait after it.
+    let deadline = claim.started + Duration::from_secs(u64::from(seconds));
+    {
+        let mut state = shared.lock();
         loop {
-            let Some((operation, cancel, started)) = shared.next() else {
-                return;
-            };
-            let outcome = self.record_and_deliver(shared, operation, &cancel, started);
-            shared.complete(operation, outcome);
+            claim.cancel.check()?;
+            let active = state.active.as_ref().ok_or(Error::Cancelled)?;
+            if active.operation != claim.operation {
+                return Err(Error::Cancelled);
+            }
+            if active.stop || Instant::now() >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            state = shared
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
     }
+    // Cancellation above drops capture on this same worker without finishing it.
+    let recording = capture
+        .finish()
+        .map_err(|_| failure_error("audio capture could not finish"))?;
+    claim.cancel.check()?;
+    validate_recording(&recording, seconds)?;
+    Ok(Some(recording).filter(|recording| !recording.samples.is_empty()))
+}
 
-    fn record_and_deliver(
-        &mut self,
-        shared: &Shared,
-        operation: u64,
-        cancel: &Cancellation,
-        started: Instant,
-    ) -> Result<Option<String>> {
+impl Engine {
+    fn recognize_and_deliver(&mut self, shared: &Shared, job: &Job) -> Result<Option<String>> {
+        let Job {
+            operation,
+            cancel,
+            recording,
+        } = job;
         cancel.check()?;
-        let capture = self
-            .audio
-            .start(self.config.max_recording_seconds)
-            .map_err(|_| failure_error("audio capture could not start"))?;
-        // The timeout includes audio startup, not just the wait after it.
-        let deadline = started + Duration::from_secs(u64::from(self.config.max_recording_seconds));
-        {
-            let mut state = shared.lock();
-            loop {
-                cancel.check()?;
-                let active = state.active.as_ref().ok_or(Error::Cancelled)?;
-                if active.operation != operation || state.shutdown {
-                    return Err(Error::Cancelled);
-                }
-                if active.stop || Instant::now() >= deadline {
-                    break;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                state = shared
-                    .changed
-                    .wait_timeout(state, remaining)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .0;
-            }
-        }
-        // Cancellation above drops capture on this same worker without finishing it.
-        let recording = capture
-            .finish()
-            .map_err(|_| failure_error("audio capture could not finish"))?;
-        cancel.check()?;
-        shared.transition(operation, Status::Transcribing { operation })?;
-        validate_recording(&recording, self.config.max_recording_seconds)?;
-        if recording.samples.is_empty() {
-            return Ok(None);
-        }
         let speech = self
             .gate
-            .has_speech(&recording)
+            .has_speech(recording)
             .map_err(|_| failure_error("speech detection failed"))?;
         cancel.check()?;
         if !speech {
@@ -250,7 +403,7 @@ impl Runtime {
         }
         let transcript = self
             .recognizer
-            .recognize(&recording, &self.config.recognition, cancel)
+            .recognize(recording, &self.config.recognition, cancel)
             .map_err(|_| failure_error("transcription failed"))?;
         cancel.check()?;
         validate_text(&transcript.text)?;
@@ -263,7 +416,7 @@ impl Runtime {
         if text.trim().is_empty() {
             return Ok(None);
         }
-        shared.transition(operation, Status::Delivering { operation })?;
+        shared.start_delivery(*operation)?;
         cancel.check()?;
         if self.config.delivery == DeliveryMode::Host {
             return Ok(Some(text));
@@ -299,10 +452,8 @@ fn validate_text(text: &str) -> Result<()> {
     Ok(())
 }
 
-fn failure(message: &str) -> Status {
-    Status::Failed {
-        message: message.into(),
-    }
+fn panicked() -> Error {
+    failure_error("dictation worker stopped unexpectedly")
 }
 
 fn failure_error(message: &str) -> Error {
@@ -327,18 +478,19 @@ impl Handle {
     /// Accept an action and return its immediate state, not eventual completion.
     ///
     /// Stop/toggle request finalization asynchronously. Cancellation immediately
-    /// masks all later results, including failures, from the cancelled generation.
+    /// masks all later results, including failures, from the cancelled generation, and the
+    /// next start is accepted at once. A start after a failed load loads again.
     /// A new start or a cancel discards any unconsumed host result.
     ///
     /// # Errors
-    /// Returns `Busy` for a start (including a toggle that resolves to start) during
-    /// initialization or until existing work (even cancelled work) releases its
-    /// reservation, or a safe error when the worker is unavailable or IDs exhaust.
+    /// Returns `Busy` for a start (including a toggle that resolves to start) while another
+    /// operation is neither finished nor cancelled, or a safe error after shutdown or when
+    /// IDs exhaust.
     pub fn action(&self, action: Action) -> Result<Status> {
         let shared = &self.controller.shared;
         let mut state = shared.lock();
-        if !state.alive || state.shutdown {
-            return Err(failure_error("dictation worker is unavailable"));
+        if state.shutdown {
+            return Err(failure_error("dictation has shut down"));
         }
         let action = if action == Action::Toggle {
             if matches!(state.status, Status::Recording { .. }) {
@@ -351,7 +503,7 @@ impl Handle {
         };
         match action {
             Action::Start => {
-                if state.initializing || state.active.is_some() {
+                if state.active.is_some() {
                     return Err(Error::Busy);
                 }
                 let operation = state
@@ -359,6 +511,11 @@ impl Handle {
                     .checked_add(1)
                     .ok_or_else(|| failure_error("operation identifier exhausted"))?;
                 state.generation = operation;
+                if state.adapters == Adapters::Failed {
+                    state.adapters = Adapters::Wanted;
+                    state.load += 1;
+                    state.microphone = None;
+                }
                 state.final_text = None;
                 state.active = Some(Active {
                     operation,
@@ -376,15 +533,8 @@ impl Handle {
                 }
             }
             Action::Cancel => {
-                // Construction cannot be interrupted through the frozen adapter
-                // API. Cancel initialization by retiring this handle: a late
-                // success/failure must not reopen or overwrite its Idle state.
-                if state.initializing {
-                    state.shutdown = true;
-                }
-                if let Some(active) = &state.active {
-                    active.cancel.cancel();
-                }
+                // Loading goes on: the next start needs the adapters as well.
+                state.discard_active();
                 state.final_text = None;
                 state.status = Status::Idle;
             }
@@ -414,7 +564,7 @@ impl Handle {
     }
 
     /// Request shutdown and cancel pending work for every clone. This never joins
-    /// the worker; a non-cooperative backend may outlive this call.
+    /// the workers; a non-cooperative backend may outlive this call.
     pub fn shutdown(&self) {
         self.controller.shared.shutdown();
     }
@@ -438,34 +588,86 @@ struct Active {
     started: Instant,
 }
 
+/// An operation that the capture worker records.
+struct Claim {
+    operation: u64,
+    cancel: Cancellation,
+    started: Instant,
+    microphone: Microphone,
+    /// The load that made the microphone.
+    load: u64,
+}
+
+/// A finished recording for the engine.
+struct Job {
+    operation: u64,
+    cancel: Cancellation,
+    recording: Recording,
+}
+
+enum Work {
+    Load,
+    Recognize(Job),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Adapters {
+    /// The engine worker has to load them.
+    #[default]
+    Wanted,
+    Loading,
+    Ready,
+    /// The next start wants them again.
+    Failed,
+}
+
+#[derive(Default)]
 struct State {
     status: Status,
     generation: u64,
     active: Option<Active>,
     final_text: Option<FinalText>,
-    alive: bool,
-    initializing: bool,
+    adapters: Adapters,
+    /// Number of the current load.
+    load: u64,
+    /// Absent before the load made it, and while the capture worker uses it.
+    microphone: Option<Microphone>,
+    job: Option<Job>,
     shutdown: bool,
+    /// Whether the capture worker uses the microphone.
+    capturing: bool,
+    /// Absent after a failed load, and for injected adapters.
+    reservation: Option<singleton::Reservation>,
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            status: Status::Idle,
-            generation: 0,
-            active: None,
-            final_text: None,
-            alive: true,
-            initializing: false,
-            shutdown: false,
+impl State {
+    /// Cancel the active operation, if any, and forget it: nothing of it is published later.
+    fn discard_active(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.cancel.cancel();
         }
+        self.job = None;
+    }
+
+    /// Let another process dictate if there are no adapters, neither loading nor recording.
+    fn release_ownership(&mut self) {
+        if self.adapters == Adapters::Failed && !self.capturing {
+            self.reservation = None;
+        }
+    }
+
+    fn is_active(&self, operation: u64) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.operation == operation)
     }
 }
 
-#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    /// Called without the state lock.
+    report: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl Shared {
@@ -475,29 +677,15 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn shutdown(&self) {
-        let mut state = self.lock();
-        state.shutdown = true;
-        if let Some(active) = &state.active {
-            active.cancel.cancel();
-        }
-        state.final_text = None;
-        state.status = Status::Idle;
-        drop(state);
-        self.changed.notify_all();
-    }
-
-    fn next(&self) -> Option<(u64, Cancellation, Instant)> {
+    /// Wait until `take` finds something. `None` after shutdown.
+    fn wait_for<T>(&self, mut take: impl FnMut(&mut State) -> Option<T>) -> Option<T> {
         let mut state = self.lock();
         loop {
             if state.shutdown {
                 return None;
             }
-            if let Some(active) = state.active.as_mut()
-                && !active.claimed
-            {
-                active.claimed = true;
-                return Some((active.operation, active.cancel.clone(), active.started));
+            if let Some(found) = take(&mut state) {
+                return Some(found);
             }
             state = self
                 .changed
@@ -506,53 +694,181 @@ impl Shared {
         }
     }
 
-    fn transition(&self, operation: u64, status: Status) -> Result<()> {
+    fn shutdown(&self) {
         let mut state = self.lock();
-        let active = state.active.as_ref().ok_or(Error::Cancelled)?;
-        if active.operation != operation || active.cancel.is_cancelled() || state.shutdown {
+        state.shutdown = true;
+        state.discard_active();
+        state.final_text = None;
+        state.status = Status::Idle;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn claim(&self) -> Option<Claim> {
+        self.wait_for(|state| {
+            let active = state.active.as_mut().filter(|active| !active.claimed)?;
+            let microphone = state.microphone.take()?;
+            active.claimed = true;
+            state.capturing = true;
+            Some(Claim {
+                operation: active.operation,
+                cancel: active.cancel.clone(),
+                started: active.started,
+                microphone,
+                load: state.load,
+            })
+        })
+    }
+
+    fn return_microphone(&self, claim: Claim) {
+        let mut state = self.lock();
+        // A newer load brings its own, possibly for another device.
+        if state.load == claim.load && state.microphone.is_none() {
+            state.microphone = Some(claim.microphone);
+        }
+        state.capturing = false;
+        state.release_ownership();
+    }
+
+    /// Have the capture ownership for a load. It may still be held, as when only the engine
+    /// broke or the recording that a failed load ended has not returned.
+    fn reserve(&self, reserve: Option<&mut Reserve>) -> Result<()> {
+        let Some(reserve) = reserve else {
+            return Ok(());
+        };
+        // Nobody releases or takes it while the engine loads.
+        if self.lock().reservation.is_none() {
+            let reservation = reserve()?;
+            self.lock().reservation = Some(reservation);
+        }
+        Ok(())
+    }
+
+    fn offer_microphone(&self, microphone: Microphone) {
+        self.lock().microphone = Some(microphone);
+        self.changed.notify_all();
+    }
+
+    fn work(&self) -> Option<Work> {
+        self.wait_for(|state| match state.adapters {
+            Adapters::Wanted => {
+                state.adapters = Adapters::Loading;
+                Some(Work::Load)
+            }
+            Adapters::Ready => state.job.take().map(Work::Recognize),
+            Adapters::Loading | Adapters::Failed => None,
+        })
+    }
+
+    fn loaded(&self) {
+        self.lock().adapters = Adapters::Ready;
+        self.changed.notify_all();
+    }
+
+    fn load_failed(&self, error: &Error) {
+        let message = format!("dictation could not start: {error}");
+        let mut state = self.lock();
+        state.adapters = Adapters::Failed;
+        state.microphone = None;
+        state.release_ownership();
+        if state.shutdown {
+            return;
+        }
+        state.discard_active();
+        state.status = Status::Failed {
+            message: message.clone(),
+        };
+        drop(state);
+        self.changed.notify_all();
+        (self.report)(&message);
+    }
+
+    /// Load again: at once if a newer operation already records, else for the next start.
+    fn engine_broke(&self) {
+        let mut state = self.lock();
+        state.adapters = if state.active.is_some() {
+            Adapters::Wanted
+        } else {
+            Adapters::Failed
+        };
+        state.release_ownership();
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// After shutdown, once no adapter of the engine runs any more.
+    fn engine_ended(&self) {
+        let mut state = self.lock();
+        state.adapters = Adapters::Failed;
+        state.release_ownership();
+    }
+
+    /// Hand a recording to the engine, unless its operation was cancelled.
+    fn submit(&self, operation: u64, recording: Recording) {
+        let mut state = self.lock();
+        let Some(active) = state
+            .active
+            .as_ref()
+            .filter(|active| active.operation == operation)
+        else {
+            return;
+        };
+        let cancel = active.cancel.clone();
+        state.job = Some(Job {
+            operation,
+            cancel,
+            recording,
+        });
+        state.status = Status::Transcribing { operation };
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn start_delivery(&self, operation: u64) -> Result<()> {
+        let mut state = self.lock();
+        if !state.is_active(operation) {
             return Err(Error::Cancelled);
         }
-        state.status = status;
+        state.status = Status::Delivering { operation };
         drop(state);
         self.changed.notify_all();
         Ok(())
     }
 
+    /// Publish the outcome, unless the operation was cancelled: never stale text or errors.
     fn complete(&self, operation: u64, outcome: Result<Option<String>>) {
         let mut state = self.lock();
-        let Some(active) = state.active.as_ref() else {
-            return;
-        };
-        if active.operation != operation {
+        if !state.is_active(operation) {
             return;
         }
-        let cancelled = active.cancel.is_cancelled() || state.shutdown;
         state.active = None;
-        if cancelled {
-            // Preserve the cancellation terminal state, never publish stale text/error.
-            state.status = Status::Idle;
-        } else {
-            match outcome {
-                Ok(text) => {
-                    state.final_text = text.map(|text| FinalText { operation, text });
-                    state.status = Status::Idle;
-                }
-                Err(Error::Backend(message)) => {
-                    // Only runtime-authored messages reach this point: every
-                    // adapter error is replaced at the call boundary above.
-                    state.status = Status::Failed { message };
-                }
-                Err(_) => {
-                    state.status = failure(
-                        "dictation failed; check configured audio, model, and delivery capabilities",
-                    );
-                }
+        let failure = match outcome {
+            Ok(text) => {
+                state.final_text = text.map(|text| FinalText { operation, text });
+                state.status = Status::Idle;
+                None
             }
+            // Only runtime-authored messages reach this point: every
+            // adapter error is replaced at the call boundary above.
+            Err(Error::Backend(message)) => Some(message),
+            Err(_) => Some(
+                "dictation failed; check configured audio, model, and delivery capabilities".into(),
+            ),
+        };
+        if let Some(message) = &failure {
+            state.status = Status::Failed {
+                message: message.clone(),
+            };
         }
         drop(state);
         self.changed.notify_all();
+        if let Some(message) = failure {
+            (self.report)(&message);
+        }
     }
 }
 
+#[cfg(test)]
+pub(crate) mod fakes;
 #[cfg(test)]
 mod tests;

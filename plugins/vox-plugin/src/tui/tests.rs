@@ -22,7 +22,7 @@ impl RuntimeControl for Fake {
     fn status(&self) -> Status {
         if self.0.failed {
             Status::Failed {
-                message: "private transcript credential".into(),
+                message: "the model was not found".into(),
             }
         } else {
             Status::Idle
@@ -37,7 +37,7 @@ impl RuntimeControl for Fake {
 }
 fn registry(observed: &Arc<Observed>) -> PluginTuiRegistry {
     let observed = observed.clone();
-    registry_with_factory(Box::new(move || {
+    registry_with_factory(Box::new(move |_| {
         observed.builds.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Fake(observed.clone())))
     }))
@@ -134,7 +134,7 @@ fn runtime_failures_are_normalized_without_automatic_action_retries() {
         .unwrap()
         .invoke()
         .unwrap_err();
-    assert_eq!(error, "Vox local operation failed");
+    assert_eq!(error, "Vox failed: the model was not found");
     assert_eq!(observed.actions.lock().unwrap().len(), 1);
 }
 
@@ -142,7 +142,7 @@ fn runtime_failures_are_normalized_without_automatic_action_retries() {
 fn failed_initialization_does_not_install_a_runtime_or_retry_it_implicitly() {
     let builds = Arc::new(AtomicUsize::new(0));
     let count = builds.clone();
-    let registry = registry_with_factory(Box::new(move || {
+    let registry = registry_with_factory(Box::new(move |_| {
         count.fetch_add(1, Ordering::SeqCst);
         Err("Cannot load the explicit VOX_CONFIG file".into())
     }));
@@ -167,6 +167,134 @@ fn failed_initialization_does_not_install_a_runtime_or_retry_it_implicitly() {
         .invoke()
         .unwrap();
     assert_eq!(builds.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn messages_of_the_runtime_are_told_once_beside_the_text() {
+    let observed = Arc::new(Observed::default());
+    let seen = Arc::new(Mutex::new(None));
+    let (runtime, messages) = (observed.clone(), seen.clone());
+    let registry = registry_with_factory(Box::new(move |messages_of_runtime| {
+        *messages.lock().unwrap() = Some(messages_of_runtime.clone());
+        Ok(Box::new(Fake(runtime.clone())))
+    }));
+    registry
+        .frontend_command("vox.start")
+        .unwrap()
+        .invoke()
+        .unwrap();
+    let messages: Messages = seen.lock().unwrap().clone().unwrap();
+    messages.push("no vocabulary");
+    messages.push("no model");
+    messages.push("no model");
+    *observed.text.lock().unwrap() = Some("spoken".into());
+    assert_eq!(
+        registry.drain_frontend_messages(),
+        ["Vox: no vocabulary; no model"]
+    );
+    assert_eq!(registry.drain_frontend_text().unwrap(), ["spoken"]);
+    assert_eq!(registry.drain_frontend_messages(), [""; 0]);
+}
+
+mod with_a_runtime {
+    use super::*;
+    use bcode_vox::contracts::{
+        AudioSource, Cancellation, Capture, RecognitionOptions, Recognizer, Recording, SpeechGate,
+        TextProcessor, TextSink, Transcript,
+    };
+    use std::time::{Duration, Instant};
+
+    /// All adapters at once. Recognition ignores cancellation until released.
+    #[derive(Clone)]
+    struct Adapters(Arc<AtomicUsize>);
+
+    impl AudioSource for Adapters {
+        fn start(&mut self, _: u32) -> bcode_vox::Result<Box<dyn Capture>> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+    impl Capture for Adapters {
+        fn finish(self: Box<Self>) -> bcode_vox::Result<Recording> {
+            Ok(Recording {
+                samples: vec![0.5; 32],
+                sample_rate: 16_000,
+            })
+        }
+    }
+    impl Recognizer for Adapters {
+        fn recognize(
+            &mut self,
+            _: &Recording,
+            _: &RecognitionOptions,
+            _: &Cancellation,
+        ) -> bcode_vox::Result<Transcript> {
+            wait("the release", || self.0.load(Ordering::SeqCst) > 0);
+            Ok(Transcript {
+                text: "spoken".into(),
+            })
+        }
+    }
+    impl SpeechGate for Adapters {
+        fn has_speech(&mut self, _: &Recording) -> bcode_vox::Result<bool> {
+            Ok(true)
+        }
+    }
+    impl TextProcessor for Adapters {
+        fn process(&self, text: &str) -> bcode_vox::Result<String> {
+            Ok(text.into())
+        }
+    }
+    impl TextSink for Adapters {
+        fn deliver(&mut self, _: &str, _: &Cancellation) -> bcode_vox::Result<()> {
+            unreachable!("host delivery uses no sink")
+        }
+    }
+
+    fn wait(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "waited too long for {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_start_right_after_a_cancel_dictates() {
+        let released = Arc::new(AtomicUsize::new(0));
+        let adapters = Adapters(released.clone());
+        let registry = registry_with_factory(Box::new(move |_| {
+            let part = || Box::new(adapters.clone());
+            let runtime = bcode_vox::runtime::Runtime::new(
+                host_config(Config::default()),
+                part(),
+                part(),
+                part(),
+                part(),
+                part(),
+            );
+            Ok(Box::new(runtime.into_handle().unwrap()))
+        }));
+        let run = |name: &str| {
+            let command = registry.frontend_command(&format!("vox.{name}")).unwrap();
+            command.invoke().unwrap();
+        };
+        run("cancel");
+        for _ in 0..3 {
+            run("start");
+            run("stop");
+            run("cancel");
+        }
+        run("toggle");
+        run("toggle");
+        released.store(1, Ordering::SeqCst);
+        let mut text = Vec::new();
+        wait("the text", || {
+            text = registry.drain_frontend_text().unwrap();
+            !text.is_empty()
+        });
+        assert_eq!(text, ["spoken"]);
+        registry.shutdown_frontend_commands();
+    }
 }
 
 #[test]

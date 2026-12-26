@@ -2,6 +2,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs::File;
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -57,6 +58,23 @@ impl Bench {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         command
+    }
+
+    fn output(&self, verb: &str) -> String {
+        let output = self.vox(verb).stdout(Stdio::piped()).output().unwrap();
+        assert!(output.status.success(), "vox {verb}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Write the configuration that every command reads by default.
+    fn configure(&self, source: &str) {
+        std::fs::create_dir_all(self.runtime.path().join("vox")).unwrap();
+        std::fs::set_permissions(
+            self.runtime.path().join("vox"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::write(self.runtime.path().join("vox/config.toml"), source).unwrap();
     }
 
     fn socket(&self) -> PathBuf {
@@ -147,6 +165,36 @@ fn of_two_services_started_at_once_one_stays() {
     assert_eq!(bench.socket().symlink_metadata().unwrap().ino(), inode);
     assert!(bench.answers());
     assert!(end_with(winner, Signal::TERM).success());
+}
+
+#[test]
+fn a_failed_start_tells_its_reason_and_tries_again_with_the_changed_configuration() {
+    let Some(bench) = Bench::new() else { return };
+    // No build can record from a device without a name.
+    bench.configure("audio_device = ''\n");
+    let mut service = bench.start_and_wait();
+    let failed = |reason: &str| {
+        until(reason, || {
+            let status = bench.output("status");
+            (status.starts_with("failed: ") && status.contains(reason)).then_some(())
+        });
+    };
+    failed("audio device selection must not be empty");
+
+    bench.output("cancel");
+    assert_eq!(bench.output("status"), "idle\n");
+    bench.configure("compute = 'gpu'\n");
+    bench.output("start");
+    failed("compute must be one of: cpu, cpu-accel, auto, vulkan, metal");
+
+    assert!(end_with(&mut service, Signal::TERM).success());
+    let mut errors = String::new();
+    let mut stderr = service.0.stderr.take().unwrap();
+    stderr.read_to_string(&mut errors).unwrap();
+    let lines: Vec<_> = errors.lines().collect();
+    assert_eq!(lines.len(), 2, "{errors}");
+    assert!(lines[0].contains("audio device selection"), "{errors}");
+    assert!(lines[1].contains("compute must be one of"), "{errors}");
 }
 
 #[test]

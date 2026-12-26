@@ -34,7 +34,34 @@ impl RuntimeControl for Handle {
     }
 }
 
-type Factory = dyn Fn() -> Result<Box<dyn RuntimeControl>, String> + Send + Sync;
+type Factory = dyn Fn(&Messages) -> Result<Box<dyn RuntimeControl>, String> + Send + Sync;
+
+/// What the runtime's workers tell the user, until the host's next poll shows it.
+#[derive(Clone, Default)]
+struct Messages(Arc<Mutex<Vec<String>>>);
+
+impl Messages {
+    fn push(&self, message: &str) {
+        let mut messages = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if messages.last().is_none_or(|last| last != message) {
+            messages.push(message.to_owned());
+        }
+    }
+
+    /// All messages as one, because the host shows only the latest.
+    fn take(&self) -> Option<String> {
+        let messages = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        (!messages.is_empty()).then(|| format!("Vox: {}", messages.join("; ")))
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -45,6 +72,7 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     factory: Box<Factory>,
+    messages: Messages,
 }
 
 #[derive(Clone, Copy)]
@@ -86,13 +114,17 @@ const fn host_config(mut config: Config) -> Config {
     config
 }
 
-fn create_runtime() -> Result<Box<dyn RuntimeControl>, String> {
+fn create_runtime(messages: &Messages) -> Result<Box<dyn RuntimeControl>, String> {
     let path = config_path(std::env::var_os("VOX_CONFIG"))?;
-    // Validated by the runtime, once delivery is the host's: that ignores `delivery_backend`.
-    let config = Config::read(&path).map_err(|error| safe_error(&error))?;
-    bcode_vox::runtime::spawn(host_config(config))
-        .map(|handle| Box::new(handle) as Box<dyn RuntimeControl>)
-        .map_err(|error| safe_error(&error))
+    let messages = messages.clone();
+    bcode_vox::runtime::spawn_with(
+        // Read again for each attempt after a failed one. The runtime validates it, once
+        // delivery is the host's: that ignores `delivery_backend`.
+        move || Config::read(&path).map(host_config),
+        move |message| messages.push(message),
+    )
+    .map(|handle| Box::new(handle) as Box<dyn RuntimeControl>)
+    .map_err(|error| safe_error(&error))
 }
 
 impl PluginFrontendCommand for FrontendCommand {
@@ -112,7 +144,7 @@ impl PluginFrontendCommand for FrontendCommand {
                 Command::Action(Action::Start | Action::Toggle)
             )
         {
-            state.runtime = Some((self.shared.factory)()?);
+            state.runtime = Some((self.shared.factory)(&self.shared.messages)?);
         }
         let Some(runtime) = &state.runtime else {
             return Ok(());
@@ -120,7 +152,7 @@ impl PluginFrontendCommand for FrontendCommand {
         let result = match self.command {
             Command::Action(action) => runtime.action(action).map_err(|error| safe_error(&error)),
             Command::Status => match runtime.status() {
-                Status::Failed { .. } => Err("Vox local operation failed".into()),
+                Status::Failed { message } => Err(format!("Vox failed: {message}")),
                 _ => Ok(()),
             },
         };
@@ -145,6 +177,10 @@ impl PluginFrontendCommand for FrontendCommand {
             .and_then(|runtime| runtime.take_text()))
     }
 
+    fn drain_message(&self) -> Option<String> {
+        self.shared.messages.take()
+    }
+
     fn shutdown(&self) {
         let mut state = self
             .shared
@@ -162,6 +198,7 @@ fn registry_with_factory(factory: Box<Factory>) -> PluginTuiRegistry {
     let shared = Arc::new(Shared {
         state: Mutex::new(State::default()),
         factory,
+        messages: Messages::default(),
     });
     let mut registry = PluginTuiRegistry::default();
     for (name, command) in [
@@ -193,10 +230,10 @@ fn registry_with_factory(factory: Box<Factory>) -> PluginTuiRegistry {
 /// Register five commands sharing one lazy, frontend-owned Host-delivery runtime.
 ///
 /// Registration does not read configuration, create adapters, or start capture.
-/// Only Start/Toggle initializes from the required `VOX_CONFIG` file. Initialization
-/// continues on the runtime worker, so the invocation that triggers it can report
-/// busy without recording. If it fails or is cancelled on the worker, this registry
-/// never retries it. No standalone socket is claimed, but each runtime takes the
+/// Only Start/Toggle initializes from the required `VOX_CONFIG` file. Models load on a
+/// runtime worker while the invocation that triggers it already records. If loading fails,
+/// `drain_message` returns the reason once, and the next Start/Toggle reads the
+/// file and loads again. No standalone socket is claimed, but each runtime takes the
 /// per-user capture lock: while another registry or process holds it,
 /// initialization fails as busy. Hosts must poll `drain_text` and insert its literal
 /// result once into the currently focused editor; never submit it automatically or

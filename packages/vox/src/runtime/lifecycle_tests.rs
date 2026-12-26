@@ -18,7 +18,7 @@ fn cancelled_capture_is_dropped_on_its_worker_without_finalizing() {
         thread::yield_now();
     }
     f.handle.action(Action::Cancel).expect("cancel capture");
-    settled(&f.handle);
+    wait_for_drops(&f.counts, 1);
     assert_eq!(f.handle.status(), Status::Idle);
     assert_eq!(f.counts.finishes.load(Ordering::SeqCst), 0);
     assert_eq!(f.counts.drops.load(Ordering::SeqCst), 1);
@@ -43,16 +43,10 @@ fn dropping_last_controller_cancels_inflight_work() {
     assert!(shared.lock().shutdown);
     f.release.send(()).expect("release inference");
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut state = shared.lock();
-    while state.alive {
-        assert!(Instant::now() < deadline, "worker did not exit");
-        state = shared
-            .changed
-            .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0;
+    while Arc::strong_count(&shared) > 1 {
+        assert!(Instant::now() < deadline, "workers did not exit");
+        thread::yield_now();
     }
-    assert!(state.final_text.is_none());
-    drop(state);
+    assert!(shared.lock().final_text.is_none());
     assert_eq!(f.counts.delivery.load(Ordering::SeqCst), 0);
 }

@@ -1,4 +1,5 @@
-//! Private, versioned local control IPC. No transcript or configuration crosses this boundary.
+//! Private, versioned local control IPC. No transcript or configuration crosses this boundary;
+//! a failed status carries the runtime's own diagnostic, which contains neither.
 //!
 //! Linux uses an owner-only `$XDG_RUNTIME_DIR/vox` directory, which one service at a time
 //! claims with a lock. Starting removes a socket only if nobody listens on it, as after a
@@ -94,22 +95,11 @@ impl Failure {
 
 #[cfg(any(target_os = "linux", test))]
 fn safe_result(result: Result<Status>) -> std::result::Result<Status, Failure> {
-    result.map(redact_status).map_err(|error| match error {
+    result.map_err(|error| match error {
         Error::Busy => Failure::Busy,
         Error::Cancelled => Failure::Cancelled,
         _ => Failure::Backend,
     })
-}
-
-// Runtime diagnostics are not trusted to be suitable for a public IPC boundary.
-#[cfg(any(target_os = "linux", test))]
-fn redact_status(status: Status) -> Status {
-    match status {
-        Status::Failed { .. } => Status::Failed {
-            message: "Vox operation failed; check local configuration and capabilities".into(),
-        },
-        status => status,
-    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -171,7 +161,7 @@ impl<H: Handler> Dispatcher<H> {
     fn dispatch(&mut self, request: &Request) -> Response {
         let result = if request.version == VERSION {
             match &request.command {
-                Command::Status => Ok(redact_status(self.handler.status())),
+                Command::Status => Ok(self.handler.status()),
                 Command::Action { id, .. } | Command::Shutdown { id } => {
                     self.mutate(id, &request.command)
                 }
@@ -211,7 +201,7 @@ impl<H: Handler> Dispatcher<H> {
             Command::Shutdown { .. } => {
                 self.handler.shutdown();
                 self.stopping = true;
-                Ok(redact_status(self.handler.status()))
+                Ok(self.handler.status())
             }
             Command::Status => unreachable!("only mutations enter deduplication"),
         };
@@ -251,8 +241,11 @@ fn valid_token(token: &str) -> bool {
 /// Each of these cancels current work, removes the socket and returns `Ok`. The process
 /// keeps ignoring the default action of both signals afterwards.
 /// Model and adapter initialization failures do not end serving; they appear as a
-/// failed status. A killed process leaves its socket behind, which the next one
-/// replaces. The socket of a running service is never replaced.
+/// failed status with the reason, and the next start tries again. `configuration` is read at
+/// the start and for each new attempt. `report` receives what the user should learn, as in
+/// [`runtime::spawn_with`](crate::runtime::spawn_with).
+/// A killed process leaves its socket behind, which the next one replaces. The socket of a
+/// running service is never replaced.
 ///
 /// # Errors
 /// Returns `Busy` if another service or Vox runtime of this user is running. Also fails
@@ -260,14 +253,18 @@ fn valid_token(token: &str) -> bool {
 /// something other than a socket in its place, unsupported platforms, signal handling
 /// or runtime startup failure, or listener failure.
 /// It never starts another process.
-pub fn serve(config: Config) -> Result<()> {
+pub fn serve<C, R>(configuration: C, report: R) -> Result<()>
+where
+    C: FnMut() -> Result<Config> + Send + 'static,
+    R: Fn(&str) + Send + Sync + 'static,
+{
     #[cfg(target_os = "linux")]
     {
-        linux::serve(config)
+        linux::serve(configuration, report)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        drop(config);
+        drop((configuration, report));
         Err(unsupported())
     }
 }
@@ -316,7 +313,7 @@ pub fn action_with_id(id: OperationId, action: Action) -> Result<Status> {
     exchange(Command::Action { id, action })
 }
 
-/// Obtain a redacted state snapshot; callers may poll for status changes.
+/// Obtain a state snapshot; callers may poll for status changes.
 ///
 /// # Errors
 /// Returns connection, ownership, timeout, framing, version, or unsupported-platform

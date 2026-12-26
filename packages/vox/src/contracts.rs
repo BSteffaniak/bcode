@@ -170,11 +170,11 @@ pub enum Action {
     Cancel,
 }
 /// Portable runtime state.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Status {
-    /// No operation shown. A start can still be [`Error::Busy`] during
-    /// initialization or while cancelled work winds down.
+    /// No operation. The adapters may still be loading.
+    #[default]
     Idle,
     /// Capturing.
     Recording {
@@ -193,7 +193,7 @@ pub enum Status {
     },
     /// Safe diagnostic only.
     Failed {
-        /// Redacted actionable message.
+        /// Actionable message without audio, transcripts or credentials; may be shown.
         message: String,
     },
 }

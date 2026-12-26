@@ -140,7 +140,7 @@ mod tests {
         let reservation = reserve_in(&directory, uid).expect("reserve");
         let (entered_tx, entered) = mpsc::sync_channel(1);
         let (release, release_rx) = mpsc::sync_channel(1);
-        let handle = super::super::spawn_worker(
+        let handle = super::super::spawn_workers(
             move || {
                 entered_tx.send(()).expect("signal constructor");
                 release_rx
@@ -148,8 +148,11 @@ mod tests {
                     .expect("release constructor");
                 Err(Error::Cancelled)
             },
-            true,
-            Some(reservation),
+            |_| {},
+            Some(super::super::Ownership {
+                held: reservation,
+                reserve: Box::new(|| unreachable!("it is held")),
+            }),
         )
         .expect("spawn deferred worker");
         entered
@@ -169,6 +172,48 @@ mod tests {
                 Err(error) => panic!("unexpected reservation failure: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn a_failed_load_lets_others_dictate_until_the_next_start() {
+        use super::super::fakes::{Stage, dictate, until_status};
+        use super::super::{Action, Config, Ownership, Status};
+        let (temp, directory, uid) = private_root();
+        let own = open_directory(temp.path()).expect("own descriptor");
+        let stage = Stage::default();
+        stage.with(|script| {
+            script.load_errors.extend([
+                Error::Backend("no model".into()),
+                Error::Backend("still no model".into()),
+            ]);
+        });
+        let ownership = Ownership {
+            held: reserve_in(&directory, uid).expect("reserve"),
+            reserve: Box::new(move || reserve_in(&own, uid)),
+        };
+        let handle = stage.spawn_owning(Config::default(), Some(ownership));
+        let fails = |reason: &str| {
+            until_status(
+                &handle,
+                reason,
+                |status| matches!(status, Status::Failed { message } if message.contains(reason)),
+            );
+        };
+        fails("no model");
+        let other = reserve_in(&directory, uid).expect("released by the failed load");
+        handle.action(Action::Start).expect("start");
+        fails("could not start: Vox is busy");
+        drop(other);
+
+        // This load fails while the microphone records; the next start needs no patience.
+        stage.with(|script| script.hold_load = true);
+        let recordings = stage.with(|script| script.recordings);
+        handle.action(Action::Start).expect("start");
+        stage.until("it records", |script| script.recordings > recordings);
+        stage.with(|script| script.hold_load = false);
+        fails("still no model");
+        assert_eq!(dictate(&stage, &handle), "text 1");
+        assert!(matches!(reserve_in(&directory, uid), Err(Error::Busy)));
     }
 
     #[test]

@@ -358,18 +358,6 @@ fn configuration_errors_tell_what_to_change() {
 }
 
 #[test]
-fn status_serialization_redacts_failures_but_preserves_operation_identity() {
-    let status = safe_status(Status::Failed {
-        message: "private transcript or key".into(),
-    });
-    let encoded = serde_json::to_string(&status).unwrap();
-    assert!(!encoded.contains("private transcript or key"));
-    assert!(matches!(status, Status::Failed { .. }));
-    let recording = Status::Recording { operation: 42 };
-    assert_eq!(safe_status(recording.clone()), recording);
-}
-
-#[test]
 fn json_output_is_one_round_trippable_line_with_escaped_transcript() {
     let transcript = Transcript {
         text: "one\ntwo\"three".into(),

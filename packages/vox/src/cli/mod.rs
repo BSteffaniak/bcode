@@ -191,7 +191,13 @@ pub fn diagnostic(error: &Error) -> Cow<'static, str> {
 
 fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Serve => crate::service::serve(load_config(cli.config.as_deref())?),
+        Command::Serve => {
+            let (path, json) = (cli.config, cli.json);
+            crate::service::serve(
+                move || load_config(path.as_deref()),
+                move |message| notify(message, json),
+            )
+        }
         Command::Start => control(Action::Start, cli.json),
         Command::Stop => control(Action::Stop, cli.json),
         Command::Toggle => control(Action::Toggle, cli.json),
@@ -213,7 +219,12 @@ fn dispatch(cli: Cli) -> Result<()> {
                 gate.as_mut(),
                 processor.as_ref(),
                 &cancel,
-                || crate::recognition::recognizer(&config),
+                || {
+                    // As in a failed status: the reason of a failed load is made for users.
+                    crate::recognition::recognizer(&config).inspect_err(|error| {
+                        notify(&format!("recognition could not start: {error}"), cli.json);
+                    })
+                },
             )?;
             cancel.check()?;
             let mut output = io::stdout().lock();
@@ -328,6 +339,16 @@ fn apply_transcribe_options(config: &mut Config, args: &TranscribeArgs) -> Resul
     config.validate()
 }
 
+/// Tell the user something that is neither output nor the command's error.
+fn notify(message: &str, json: bool) {
+    let mut stderr = io::stderr().lock();
+    let _ = if json {
+        write_json(&mut stderr, &serde_json::json!({"notice": message}))
+    } else {
+        writeln!(stderr, "vox: {message}").map_err(Error::from)
+    };
+}
+
 fn transcribe_recording<F>(
     recording: &Recording,
     config: &Config,
@@ -384,18 +405,7 @@ fn status(watch: bool, json: bool) -> Result<()> {
     }
 }
 
-fn safe_status(status: Status) -> Status {
-    match status {
-        Status::Failed { .. } => Status::Failed {
-            message: "Vox operation failed; check configuration and capabilities".into(),
-        },
-        status => status,
-    }
-}
-
 fn emit_status(status: Status, json: bool) -> Result<()> {
-    // Defense in depth: do not expose arbitrary runtime diagnostic strings.
-    let status = safe_status(status);
     let mut output = io::stdout().lock();
     if json {
         write_json(&mut output, &status)?;
@@ -405,9 +415,7 @@ fn emit_status(status: Status, json: bool) -> Result<()> {
             Status::Recording { operation } => writeln!(output, "recording {operation}")?,
             Status::Transcribing { operation } => writeln!(output, "transcribing {operation}")?,
             Status::Delivering { operation } => writeln!(output, "delivering {operation}")?,
-            Status::Failed { .. } => {
-                writeln!(output, "failed: check configuration and capabilities")?;
-            }
+            Status::Failed { message } => writeln!(output, "failed: {message}")?,
         }
     }
     output.flush()?;
