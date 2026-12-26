@@ -34,6 +34,8 @@ impl Default for ToolExecutionOptions {
 }
 
 /// Host-context schema containing invocation-scoped nested service routes.
+///
+/// The version 1 payload is a list of [`ToolInvocationServiceRoute`].
 pub const TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA: &str = "bcode.tool.service-routes";
 /// Host-context schema containing the invocation workspace selected by the host.
 pub const TOOL_WORKSPACE_CONTEXT_SCHEMA: &str = "bcode.workspace-context";
@@ -150,6 +152,9 @@ pub struct ToolInvocationServiceRequest {
     /// Producer-assigned request identifier.
     pub request_id: String,
     /// Opaque host-issued route identifier obtained during preparation.
+    ///
+    /// A routed service is unsupported without it. Use `None` for host interfaces that are not
+    /// routed, such as those in [`crate::admission`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_id: Option<String>,
     /// Versioned service interface identifier.
@@ -157,6 +162,9 @@ pub struct ToolInvocationServiceRequest {
     /// Operation within `interface_id`.
     pub operation: String,
     /// Opaque service request payload.
+    ///
+    /// A routed service requires a JSON object, and the host silently overwrites any keys its
+    /// route fixes, such as `provider_context`.
     pub payload: serde_json::Value,
 }
 
