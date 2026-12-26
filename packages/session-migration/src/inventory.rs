@@ -1322,7 +1322,9 @@ pub struct ReleasedRecordDescriptor {
     pub treatment: ReleasedRecordTreatment,
 }
 
-/// Complete treatment inventory for released persisted tables.
+/// Treatment inventory for released persisted tables.
+///
+/// The list is not exhaustive: tables that later writers added, such as `submissions`, are missing.
 pub const RELEASED_RECORD_TREATMENTS: &[ReleasedRecordDescriptor] = &[
     ReleasedRecordDescriptor {
         table: "artifact_references",
@@ -1983,7 +1985,8 @@ pub struct ReleasedLedgerPrefixFixtureCase {
     pub endpoint_treatment: ReleasedMigrationTreatment,
 }
 
-/// Return one deterministic fixture case for every released per-session ledger endpoint.
+/// Return one deterministic fixture case for every per-session ledger endpoint in
+/// [`RELEASED_MIGRATION_IDS`].
 ///
 /// Materialized current migrations form one ordered prefix in current-schema order. Retired
 /// superseded identities are represented as standalone historical-ledger cases because they never
@@ -2049,7 +2052,9 @@ pub fn released_session_ledger_prefix_fixture_cases() -> Vec<ReleasedLedgerPrefi
     cases
 }
 
-/// Complete released migration-ID inventory observed across Git history.
+/// Released migration-ID inventory observed across Git history.
+///
+/// The list is not exhaustive: later migrations, such as `043_submissions_table`, are missing.
 pub const RELEASED_MIGRATION_IDS: &[ReleasedMigrationDescriptor] = &[
     ReleasedMigrationDescriptor {
         id: "001_events_table",
@@ -2268,7 +2273,7 @@ pub const RELEASED_HISTORICAL_ROOTS: &[ReleasedRootDescriptor] = &[ReleasedRootD
     treatment: ReleasedRootTreatment::RelocateToCanonical,
 }];
 
-/// Names of all released persisted tables, including global-domain ones, in sorted order.
+/// Names of the tables in [`RELEASED_RECORD_TREATMENTS`], in sorted order.
 pub const RELEASED_PERSISTED_TABLES: &[&str] = &[
     "artifact_references",
     "composer_drafts",
@@ -2608,7 +2613,7 @@ pub const RELEASED_HISTORICAL_WRITER_EPOCHS: &[u32] = &[
 ///
 /// Schemas 33, 34, and 36 were never released. Schema 40 was emitted by an epoch-5
 /// development build and is retained as supported historical input. Schemas 43, 44, and 45 were
-/// emitted by epoch-6 builds and migrate forward without a writer-epoch change. Schema 55
+/// emitted by epoch-6 builds. Schema 55
 /// remains supported for released writers 20 through 23; reserved schema 56 is never input.
 /// Schema 57 is the selected-model representation emitted by writer 25. Schema 58 is the
 /// native-parity representation emitted by writers 26 and 27. Schema 59 is the account-reference

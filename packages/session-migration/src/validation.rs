@@ -34,7 +34,7 @@ pub struct MigrationTargetValidation {
 /// Failure to validate a rebuilt current-format migration target.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MigrationTargetValidationError {
-    /// A required materialized projection is absent or behind canonical history.
+    /// The checkpoint of a required materialized projection is not at the canonical tail.
     #[error(
         "migration projection {projection} is stale: checkpoint={checkpoint:?} expected={expected:?}"
     )]
@@ -46,7 +46,7 @@ pub enum MigrationTargetValidationError {
         /// Canonical tail required by validation.
         expected: Option<u64>,
     },
-    /// A required materialized projection uses a non-current schema.
+    /// A required materialized projection is absent or uses a non-current schema.
     #[error(
         "migration projection {projection} schema is incompatible: actual={actual:?} expected={expected}"
     )]
@@ -58,7 +58,7 @@ pub enum MigrationTargetValidationError {
         /// Required current schema version.
         expected: u64,
     },
-    /// The model-context projection is absent or behind canonical history.
+    /// The checkpoint of the model-context projection is not at the canonical tail.
     #[error(
         "migration model-context projection is stale: checkpoint={checkpoint:?} expected={expected:?}"
     )]
@@ -68,7 +68,7 @@ pub enum MigrationTargetValidationError {
         /// Canonical tail required by validation.
         expected: Option<u64>,
     },
-    /// The model-context projection uses a non-current schema.
+    /// The model-context projection is absent or uses a non-current schema.
     #[error(
         "migration model-context schema is incompatible: actual={actual:?} expected={expected}"
     )]
