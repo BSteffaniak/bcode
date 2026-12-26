@@ -206,7 +206,7 @@ pub struct JudgeOutput {
     /// Goal checkpoints, carried between iterations.
     #[serde(default)]
     pub checkpoints: Vec<Checkpoint>,
-    /// The judgement model's answer, when one was asked.
+    /// The judgement model's answer, when it gave one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judgement: Option<JudgementRecord>,
 }
