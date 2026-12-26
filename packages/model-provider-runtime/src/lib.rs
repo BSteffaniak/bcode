@@ -980,8 +980,9 @@ impl TurnStore {
 
 const REDACTED_DIAGNOSTIC: &str = "[REDACTED]";
 const MAX_PROVIDER_DIAGNOSTIC_CHARS: usize = 4_096;
+/// Headers whose value is a scheme and its credentials.
+const AUTHORIZATION_KEYS: &[&str] = &["authorization", "proxy-authorization"];
 const SENSITIVE_DIAGNOSTIC_KEYS: &[&str] = &[
-    "authorization",
     "api_key",
     "apikey",
     "x-api-key",
@@ -1001,14 +1002,18 @@ const SENSITIVE_DIAGNOSTIC_KEYS: &[&str] = &[
 ///
 /// Adapters must apply this before copying an upstream message into `ProviderError::message`,
 /// `provider_message`, or a preserved source. The sanitizer recognizes common header, JSON, form,
-/// query-string, URL-userinfo, bearer/basic-token, and AWS access-key shapes. It deliberately does
-/// not promise reversible or lossless diagnostics.
+/// query-string, URL-userinfo, bearer/basic-token, and AWS access-key shapes. An `Authorization`
+/// value is redacted whole, whatever its scheme. It deliberately does not promise reversible or
+/// lossless diagnostics.
 #[must_use]
 pub fn sanitize_provider_diagnostic(message: &str) -> String {
     let lower = message.to_ascii_lowercase();
     let mut spans = Vec::new();
     for key in SENSITIVE_DIAGNOSTIC_KEYS {
-        collect_assignment_spans(message, &lower, key, &mut spans);
+        collect_assignment_spans(message, &lower, key, assignment_value_span, &mut spans);
+    }
+    for key in AUTHORIZATION_KEYS {
+        collect_assignment_spans(message, &lower, key, authorization_value_span, &mut spans);
     }
     for scheme in ["bearer ", "basic "] {
         collect_scheme_spans(message, &lower, scheme, &mut spans);
@@ -1023,6 +1028,7 @@ fn collect_assignment_spans(
     message: &str,
     lower: &str,
     key: &str,
+    value_span: fn(&[u8], usize) -> (usize, usize),
     spans: &mut Vec<(usize, usize)>,
 ) {
     let bytes = message.as_bytes();
@@ -1034,7 +1040,8 @@ fn collect_assignment_spans(
         if start > 0 && is_identifier_byte(bytes[start - 1]) {
             continue;
         }
-        let mut cursor = key_end;
+        // The quotes of JSON inside a JSON text are escaped.
+        let mut cursor = skip(bytes, key_end, |byte| byte == b'\\');
         if cursor < bytes.len() && matches!(bytes[cursor], b'\'' | b'"') {
             cursor += 1;
         }
@@ -1051,7 +1058,7 @@ fn collect_assignment_spans(
         if cursor >= bytes.len() {
             continue;
         }
-        let (value_start, value_end) = assignment_value_span(bytes, cursor);
+        let (value_start, value_end) = value_span(bytes, cursor);
         if value_start < value_end {
             spans.push((value_start, value_end));
         }
@@ -1062,44 +1069,128 @@ const fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
 
-const fn assignment_value_span(bytes: &[u8], cursor: usize) -> (usize, usize) {
-    if matches!(bytes[cursor], b'\'' | b'"') {
-        let quote = bytes[cursor];
-        let mut end = cursor + 1;
-        while end < bytes.len() {
-            if bytes[end] == quote && bytes[end.saturating_sub(1)] != b'\\' {
-                break;
-            }
+/// The first position from `cursor` on whose byte `skipped` does not hold for.
+fn skip(bytes: &[u8], cursor: usize, skipped: impl Fn(u8) -> bool) -> usize {
+    bytes[cursor..]
+        .iter()
+        .position(|byte| !skipped(*byte))
+        .map_or(bytes.len(), |offset| cursor + offset)
+}
+
+const fn is_quote(byte: u8) -> bool {
+    matches!(byte, b'\'' | b'"')
+}
+
+/// The inside of the quoted text at `cursor`, when there is one. Its closing quote has no more
+/// backslashes before it than the opening one; without a closing quote it goes to the end.
+fn quoted_span(bytes: &[u8], cursor: usize) -> Option<(usize, usize)> {
+    let opening = skip(bytes, cursor, |byte| byte == b'\\');
+    let quote = bytes.get(opening).copied().filter(|byte| is_quote(*byte))?;
+    let escapes = opening - cursor;
+    let start = opening + 1;
+    let mut backslashes = 0;
+    for (offset, byte) in bytes[start..].iter().enumerate() {
+        if *byte == quote && backslashes <= escapes {
+            return Some((start, start + offset - backslashes));
+        }
+        backslashes = if *byte == b'\\' { backslashes + 1 } else { 0 };
+    }
+    Some((start, bytes.len()))
+}
+
+fn assignment_value_span(bytes: &[u8], cursor: usize) -> (usize, usize) {
+    quoted_span(bytes, cursor).unwrap_or_else(|| (cursor, unquoted_end(bytes, cursor)))
+}
+
+fn unquoted_end(bytes: &[u8], cursor: usize) -> usize {
+    skip(bytes, cursor, |byte| {
+        !byte.is_ascii_whitespace() && !matches!(byte, b'&' | b',' | b';' | b'}' | b']')
+    })
+}
+
+/// The value of an `Authorization` header: a scheme and its credentials, which are one word or a
+/// list of `name=value` parameters separated by commas.
+fn authorization_value_span(bytes: &[u8], cursor: usize) -> (usize, usize) {
+    if let Some(span) = quoted_span(bytes, cursor) {
+        return span;
+    }
+    if let Some(span) = quoted_list_span(bytes, cursor) {
+        return span;
+    }
+    let is_space = |byte| matches!(byte, b' ' | b'\t');
+    let scheme_end = unquoted_end(bytes, cursor);
+    let credentials = skip(bytes, scheme_end, is_space);
+    if credentials == scheme_end {
+        return (cursor, scheme_end);
+    }
+    let mut end = credential_end(bytes, credentials);
+    loop {
+        let comma = skip(bytes, end, is_space);
+        if bytes.get(comma) != Some(&b',') {
+            return (cursor, end);
+        }
+        let next = skip(bytes, comma + 1, is_space);
+        let next_end = credential_end(bytes, next);
+        if !bytes[next..next_end].contains(&b'=') {
+            return (cursor, end);
+        }
+        end = next_end;
+    }
+}
+
+/// From the first to the last value of the list of quoted texts at `cursor`, as `["a", "b"]`, without
+/// the outer quotes. A list that does not end goes to the end.
+fn quoted_list_span(bytes: &[u8], cursor: usize) -> Option<(usize, usize)> {
+    if bytes.get(cursor) != Some(&b'[') {
+        return None;
+    }
+    let separates = |byte: u8| byte.is_ascii_whitespace() || matches!(byte, b'[' | b',');
+    let (start, mut end) = quoted_span(bytes, skip(bytes, cursor, separates))?;
+    loop {
+        let quote = skip(bytes, end, |byte| byte == b'\\');
+        let next = skip(bytes, (quote + 1).min(bytes.len()), separates);
+        match quoted_span(bytes, next) {
+            Some((_, next_end)) => end = next_end,
+            None => return Some((start, end)),
+        }
+    }
+}
+
+/// The end of the credential or `name=value` parameter at `cursor`, whose value can be quoted.
+fn credential_end(bytes: &[u8], cursor: usize) -> usize {
+    let mut end = cursor;
+    while end < bytes.len() {
+        let opens = end == cursor || bytes[end - 1] == b'=';
+        if opens && let Some((_, closing)) = quoted_span(bytes, end) {
+            // The closing quote, with the backslashes that escape it.
+            let quote = skip(bytes, closing, |byte| byte == b'\\');
+            end = (quote + 1).min(bytes.len());
+        } else if bytes[end].is_ascii_whitespace()
+            || is_quote(bytes[end])
+            || matches!(bytes[end], b',' | b'}' | b']')
+        {
+            break;
+        } else {
             end += 1;
         }
-        return (cursor + 1, end);
     }
-    let mut end = cursor;
-    while end < bytes.len()
-        && !bytes[end].is_ascii_whitespace()
-        && !matches!(bytes[end], b'&' | b',' | b';' | b'}' | b']')
-    {
-        end += 1;
-    }
-    (cursor, end)
+    end
 }
 
 fn collect_scheme_spans(message: &str, lower: &str, scheme: &str, spans: &mut Vec<(usize, usize)>) {
     let bytes = message.as_bytes();
     let mut search_from = 0;
     while let Some(relative) = lower[search_from..].find(scheme) {
-        let start = search_from + relative + scheme.len();
-        let mut end = start;
-        while end < bytes.len()
-            && !bytes[end].is_ascii_whitespace()
-            && !matches!(bytes[end], b',' | b';' | b'"' | b'\'')
-        {
-            end += 1;
-        }
+        let start = skip(bytes, search_from + relative + scheme.len(), |byte| {
+            matches!(byte, b' ' | b'\t')
+        });
+        let end = skip(bytes, start, |byte| {
+            !byte.is_ascii_whitespace() && !matches!(byte, b',' | b';' | b'"' | b'\'')
+        });
         if start < end {
             spans.push((start, end));
         }
-        search_from = end.max(start + 1);
+        search_from = end;
     }
 }
 
@@ -1121,7 +1212,7 @@ fn collect_url_userinfo_spans(message: &str, spans: &mut Vec<(usize, usize)>) {
         {
             spans.push((authority_start, authority_start + at_offset));
         }
-        search_from = authority_end.max(authority_start + 1);
+        search_from = authority_end;
     }
 }
 
