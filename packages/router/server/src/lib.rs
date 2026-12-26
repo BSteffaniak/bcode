@@ -74,6 +74,8 @@ pub enum ServerError {
     },
     #[error("telemetry error: {0}")]
     Telemetry(#[from] TelemetryError),
+    /// The environment variable named by `server.api_key_env` is not set, or
+    /// its value is not valid Unicode.
     #[error("server API key environment variable {env_var} is not set")]
     MissingServerApiKey { env_var: String },
     #[error("HTTP server error: {0}")]
@@ -159,8 +161,14 @@ struct AttemptTelemetry {
 /// # Errors
 ///
 /// Returns an error when the configuration is invalid, the bind address cannot
-/// be parsed, the TCP listener cannot be created, or the HTTP server exits with
-/// an I/O error.
+/// be parsed, the configured telemetry database cannot be opened or
+/// initialized, the configured server API key environment variable cannot be
+/// read, the TCP listener cannot be created, or the HTTP server exits with an
+/// I/O error.
+///
+/// # Panics
+///
+/// Panics if the HTTP client used to reach providers cannot be initialized.
 pub async fn serve(config: BrouterConfig) -> Result<(), ServerError> {
     brouter_config::validate_config(&config)?;
     let bind_address = config.server.bind_address();
