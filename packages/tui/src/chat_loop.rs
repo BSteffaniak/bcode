@@ -2814,26 +2814,17 @@ impl ChatLoopState {
             ),
             bcode_client::ClientError,
         >,
+        keymap: &super::keymap::BmuxKeyMap,
     ) {
         let Some(picker) = self.session_picker.as_mut() else {
             return;
         };
+        let go_on = keymap.hint("session_search", "tui.search.nextMatch");
         match result {
-            Ok((response, _)) if response.hits.is_empty() => {
-                picker.set_search_results(&response, Vec::new());
-                let status = if !response.query_complete {
-                    "Search incomplete; inspect provider failures and retry"
-                } else if !response.coverage_complete {
-                    "No matches in searched data; corpus coverage is incomplete"
-                } else if !response.failures.is_empty() {
-                    "No matches; one or more providers failed"
-                } else {
-                    "No transcript matches in complete searchable coverage"
-                };
-                picker.set_status(status.to_owned());
+            Ok((response, hydrated)) => picker.record_search_step(response, hydrated, &go_on),
+            Err(error) => {
+                picker.stop_search_step(&format!("Transcript search failed: {error}."), &go_on);
             }
-            Ok((response, hydrated)) => picker.set_search_results(&response, hydrated),
-            Err(error) => picker.set_status(format!("Transcript search failed: {error}")),
         }
     }
 
@@ -2942,14 +2933,13 @@ impl ChatLoopState {
                             );
                         } else {
                             picker.start_transcript_search();
-                            let Ok((request, policy)) = picker.search_request(&query, false) else {
+                            let Ok((request, policy)) = picker.begin_search(&query) else {
                                 picker.set_status(
                                     "Invalid search controls; invoke Search syntax for details"
                                         .to_owned(),
                                 );
                                 return SessionPickerRootOutcome::Handled;
                             };
-                            picker.set_status("Searching transcripts…".to_owned());
                             chat.replace_effect(TuiEffect::SearchSessions {
                                 request: Box::new(request),
                                 policy,
@@ -3040,26 +3030,40 @@ impl ChatLoopState {
                 super::session_picker::SessionPickerMode::TranscriptSearch => match keymap
                     .action("session_search", *stroke)
                 {
-                    Some("tui.control.cancel") => picker.close_search_results(),
+                    Some("tui.control.cancel") => {
+                        if let Some((request, policy)) = picker.running_search_step() {
+                            chat.cancel_effect(TuiEffect::SearchSessions {
+                                request: Box::new(request),
+                                policy,
+                            });
+                            picker.stop_search_step(
+                                "Search stopped.",
+                                &keymap.hint("session_search", "tui.search.nextMatch"),
+                            );
+                        } else {
+                            picker.close_search_results();
+                        }
+                    }
                     Some("tui.control.submit") => {
-                        if let Some(hit) = picker.selected_search_result().cloned() {
+                        let query = picker.filter().buffer().text().trim().to_owned();
+                        if picker.shows_results_for(&query)
+                            && let Some(hit) = picker.selected_search_result().cloned()
+                        {
                             self.session_picker = None;
                             return SessionPickerRootOutcome::SearchHit(hit);
                         }
-                        let query = picker.filter().buffer().text().trim().to_owned();
                         if query.is_empty() {
                             picker.set_status(
                                 "Type a transcript query, then confirm Search".to_owned(),
                             );
                         } else {
-                            let Ok((request, policy)) = picker.search_request(&query, false) else {
+                            let Ok((request, policy)) = picker.begin_search(&query) else {
                                 picker.set_status(
                                     "Invalid search controls; invoke Search syntax for details"
                                         .to_owned(),
                                 );
                                 return SessionPickerRootOutcome::Handled;
                             };
-                            picker.set_status("Searching transcripts…".to_owned());
                             chat.replace_effect(TuiEffect::SearchSessions {
                                 request: Box::new(request),
                                 policy,
@@ -3076,22 +3080,13 @@ impl ChatLoopState {
                         picker.cycle_search_sort();
                     }
                     Some("tui.search.nextMatch") => {
-                        let query = picker.filter().buffer().text().trim().to_owned();
-                        if query.is_empty() || !picker.has_next_search_page() {
-                            picker.set_status("No next search page available".to_owned());
-                        } else {
-                            let Ok((request, policy)) = picker.search_request(&query, true) else {
-                                picker.set_status(
-                                    "Invalid search controls; invoke Search syntax for details"
-                                        .to_owned(),
-                                );
-                                return SessionPickerRootOutcome::Handled;
-                            };
-                            picker.set_status("Loading next search page…".to_owned());
+                        if let Some((request, policy)) = picker.continue_search() {
                             chat.replace_effect(TuiEffect::SearchSessions {
                                 request: Box::new(request),
                                 policy,
                             });
+                        } else if picker.running_search_step().is_none() {
+                            picker.set_status("There is no search to go on with".to_owned());
                         }
                     }
                     Some("tui.search.index") => {
@@ -4152,7 +4147,7 @@ pub fn apply_effect_result_with_frontend(
             loop_state.restart_session_picker_subscription(chat);
         }
         TuiEffectResult::SessionsSearched { result } => {
-            loop_state.apply_session_search_result(result);
+            loop_state.apply_session_search_result(result, &settings.keymap);
         }
         TuiEffectResult::BulkMigrationUpdated { result } => {
             if let Some(picker) = loop_state.session_picker.as_mut() {

@@ -4494,6 +4494,7 @@ dependencies = [
  "bcode_bundled_plugins",
  "bcode_client",
  "bcode_command",
+ "bcode_compressed_session_search_plugin",
  "bcode_config",
  "bcode_daemon_lifecycle",
  "bcode_fake_provider_plugin",
