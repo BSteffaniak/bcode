@@ -30,12 +30,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Operation {
-    /// Get a repository ready: add the workflows it lacks and choose what its agents sign in with.
+    /// Get repositories ready: add the workflows they lack and choose what their agents sign in with.
     ///
     /// Run it again at any time to see the sign-ins and to change them.
     Init {
-        /// The repository, as OWNER/REPOSITORY [default: the one of this directory].
-        repository: Option<String>,
+        /// The repositories, as OWNER/REPOSITORY [default: the one of this directory]. A sign-in is
+        /// asked for once and used for all of them.
+        repositories: Vec<String>,
         /// Jobs to have a workflow for.
         #[arg(long, value_delimiter = ',', default_values_t = job::bundled_names().map(str::to_owned))]
         jobs: Vec<String>,
@@ -159,16 +160,11 @@ fn execute(command: Operation) -> Result<(), String> {
     let root = std::env::current_dir().map_err(|error| error.to_string())?;
     match command {
         Operation::Init {
-            repository,
+            repositories,
             jobs,
             sign_in,
             sign_out,
-        } => init::init(
-            &root,
-            repository.as_deref(),
-            &jobs,
-            &Changes { sign_in, sign_out },
-        ),
+        } => init::init(&root, repositories, &jobs, &Changes { sign_in, sign_out }),
         Operation::Plan {
             job: name,
             parts,

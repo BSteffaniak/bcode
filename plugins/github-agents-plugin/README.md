@@ -24,6 +24,9 @@ subscription also Claude Code (`claude`). It commits a workflow for each bundled
 on GitHub, such as `agents-rustdoc.yml`; `--jobs NAME,...` names other jobs. None of them runs until
 somebody starts it.
 
+Several repositories can be named, as `init OWNER/ONE OWNER/TWO`. You paste a sign-in once then, and all
+of them get it.
+
 `init` shows what the agents can sign in with and lets you add, replace and remove it. Run it again at
 any time: what is right already stays. `--sign-in` and `--sign-out` do the same without the list; both
 take `anthropic-key` or `claude-subscription`. Signing out deletes the secret; revoke the key or token

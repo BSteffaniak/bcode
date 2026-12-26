@@ -78,13 +78,12 @@ pub struct Changes {
 /// time.
 pub fn init(
     root: &Path,
-    repository: Option<&str>,
+    mut repositories: Vec<String>,
     jobs: &[String],
     changes: &Changes,
 ) -> Result<(), String> {
-    let repository = match repository {
-        Some(repository) => repository.to_owned(),
-        None => output(
+    if repositories.is_empty() {
+        let own = output(
             root,
             "gh",
             &[
@@ -95,35 +94,48 @@ pub fn init(
                 "--jq",
                 ".nameWithOwner",
             ],
-        )?
-        .trim()
-        .to_owned(),
-    };
-    for job in jobs {
-        add_workflow(root, &repository, job)?;
+        )?;
+        repositories.push(own.trim().to_owned());
+    }
+    for repository in &repositories {
+        for job in jobs {
+            add_workflow(root, repository, job)?;
+        }
     }
     if changes.sign_in.is_empty() && changes.sign_out.is_empty() {
-        choose(root, &repository)?;
+        choose(root, &repositories)?;
     } else {
         for sign_in in &changes.sign_out {
-            leave(root, &repository, *sign_in)?;
+            leave(root, &repositories, *sign_in)?;
         }
         for sign_in in &changes.sign_in {
-            enter(root, &repository, *sign_in)?;
+            enter(root, &repositories, *sign_in)?;
         }
     }
-    allow_pull_requests(root, &repository)
+    for repository in &repositories {
+        allow_pull_requests(root, repository)?;
+    }
+    Ok(())
 }
 
-/// Shows the sign-ins and changes them until the user is done.
-fn choose(root: &Path, repository: &str) -> Result<(), String> {
+/// Shows the sign-ins and changes them, in all of the repositories alike, until the user is done.
+fn choose(root: &Path, repositories: &[String]) -> Result<(), String> {
+    let question = if repositories.len() > 1 {
+        "Number to change in all of them, or Enter when done: "
+    } else {
+        "Number to change, or Enter when done: "
+    };
     loop {
-        let secrets = secrets(root, repository)?;
-        println!(
-            "\n{repository}: what its agents sign in with\n{}",
-            table(&secrets)
-        );
-        let answer = ask("Number to change, or Enter when done: ")?;
+        let mut there = Vec::new();
+        for repository in repositories {
+            let secrets = secrets(root, repository)?;
+            println!(
+                "\n{repository}: what its agents sign in with\n{}",
+                table(&secrets)
+            );
+            there.extend(secrets);
+        }
+        let answer = ask(question)?;
         if answer.is_empty() {
             return Ok(());
         }
@@ -135,15 +147,15 @@ fn choose(root: &Path, repository: &str) -> Result<(), String> {
             println!("There is no {answer}.");
             continue;
         };
-        let there = secrets.iter().any(|secret| secret.name == chosen.secret());
+        let there = there.iter().any(|secret| secret.name == chosen.secret());
         let result = if there {
             match ask("r to replace it, d to sign out, or Enter to keep it: ")?.as_str() {
-                "r" => enter(root, repository, chosen),
-                "d" => leave(root, repository, chosen),
+                "r" => enter(root, repositories, chosen),
+                "d" => leave(root, repositories, chosen),
                 _ => Ok(()),
             }
         } else {
-            enter(root, repository, chosen)
+            enter(root, repositories, chosen)
         };
         // One that did not work is no reason to end; the user sees what is there now.
         if let Err(error) = result {
@@ -196,37 +208,38 @@ fn secrets(root: &Path, repository: &str) -> Result<Vec<Secret>, String> {
     serde_json::from_str(&text).map_err(|error| format!("gh: {error}"))
 }
 
-fn enter(root: &Path, repository: &str, sign_in: SignIn) -> Result<(), String> {
+fn enter(root: &Path, repositories: &[String], sign_in: SignIn) -> Result<(), String> {
     let value = sign_in.obtain()?;
     if value.is_empty() {
         return Err("Nothing was given, so nothing changed.".to_owned());
     }
-    run(
-        root,
-        "gh",
-        &["secret", "set", sign_in.secret(), "--repo", repository],
-        Some(&value),
-    )?;
-    println!("{repository} has the secret {}.", sign_in.secret());
+    for repository in repositories {
+        run(
+            root,
+            "gh",
+            &["secret", "set", sign_in.secret(), "--repo", repository],
+            Some(&value),
+        )?;
+        println!("{repository} has the secret {}.", sign_in.secret());
+    }
     Ok(())
 }
 
-fn leave(root: &Path, repository: &str, sign_in: SignIn) -> Result<(), String> {
-    if secrets(root, repository)?
-        .iter()
-        .any(|secret| secret.name == sign_in.secret())
-    {
-        output(
-            root,
-            "gh",
-            &["secret", "delete", sign_in.secret(), "--repo", repository],
-        )?;
+fn leave(root: &Path, repositories: &[String], sign_in: SignIn) -> Result<(), String> {
+    for repository in repositories {
+        if secrets(root, repository)?
+            .iter()
+            .any(|secret| secret.name == sign_in.secret())
+        {
+            output(
+                root,
+                "gh",
+                &["secret", "delete", sign_in.secret(), "--repo", repository],
+            )?;
+        }
+        println!("{repository} has no secret {}.", sign_in.secret());
     }
-    println!(
-        "{repository} has no secret {}. What it held stays valid until you revoke it where you \
-         made it.",
-        sign_in.secret()
-    );
+    println!("What it held stays valid until you revoke it where you made it.");
     Ok(())
 }
 
