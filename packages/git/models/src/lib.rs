@@ -293,7 +293,7 @@ impl StatusEntry {
 pub struct StatusSnapshot {
     /// Branch header.
     pub branch: BranchStatus,
-    /// Changed entries in porcelain order.
+    /// Changed entries, in porcelain order or, from `bcode_git_live`, sorted by path.
     pub entries: Vec<StatusEntry>,
 }
 
