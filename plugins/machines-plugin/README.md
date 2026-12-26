@@ -39,6 +39,17 @@ A machine that comes without Bcode gets it in `create` and `setup`: the publishe
 your version, checked against its checksum, or the newest release when yours is not published. To use
 your own build instead, set `bcode` below to a Linux program or release archive.
 
+This computer remembers which provider each machine that it set up belongs to. A command that names
+such a machine asks only that provider. Any other name is looked for at all of them at once. A provider
+that fails is reported and hides no other's machines; `list` and `sessions` then show what was found and
+fail.
+
+A command refuses a name that several machines have, or that may belong to a machine of a provider that
+cannot be asked. `delete` refuses every name that is not remembered while a provider cannot be asked. Name
+the provider too, as in `bcode machine delete github/web`, to say which one you mean. If a machine is gone
+together with its provider, `bcode machine forget boat/web` drops what is remembered of it. That deletes no
+machine and ends no access.
+
 ## What a machine gets from you
 
 A new machine starts with your setup:
@@ -78,7 +89,7 @@ With `inherit = false`, what earlier levels share does not count either. Only `c
 
 `open` and `start` send what changed here since the last time. When Bcode's settings were edited on
 the machine, they leave those alone and say so; changed instructions, skills and the like then do not
-arrive either. `sync` always sends everything, runs the commands of
+arrive either, and you are told each time until you `sync`. `sync` always sends everything, runs the commands of
 your credentials again, and keeps an edited `bcode.toml` as `bcode.toml.replaced`; `sync --all` does
 it for every running machine you set up from this computer. Only `bcode machine setup NAME` copies the
 [`files`](#configuration) you list again and repeats your `setup` script.

@@ -11,6 +11,7 @@ mod channel;
 mod claude;
 pub mod cli;
 mod config;
+mod find;
 mod github;
 mod install;
 mod layers;

@@ -4,10 +4,11 @@
 //! computer: a process in the background waits until a machine is about to end. When this computer
 //! was off then, it goes on with what the machine saved last.
 use crate::{
-    cli::{Continue, Create, all_machines, create, find, now, settings_of, status},
+    cli::{Continue, Create, create, now, settings_of, status},
     config::Settings,
-    providers::Provider,
-    record::{self, Record},
+    find::{Answers, Looked, Purpose, find, look_up},
+    providers::{Provider, Providers},
+    record::{self, Named, Record},
     setup, stores,
     work::{self, InUse, Work},
 };
@@ -69,7 +70,7 @@ async fn try_to_keep(
     record.work = Some(work::keep(&store, provider, machine).await?);
     // One that can start again has its work.
     record.moves_on = info.disposable && config.auto_continue != Some(false);
-    record::save(&info.provider_id, machine, &record)?;
+    record::save(provider, machine, &record)?;
     if record.moves_on {
         start_watch()?;
     }
@@ -98,26 +99,101 @@ pub async fn forget_work(
 
 /// The machines that ended and left saved work, the last to end first. One whose provider cannot
 /// be asked may still be there.
-pub fn ended(
-    providers: &[Provider<'_>],
-    known: &[(&Provider<'_>, Machine)],
-) -> Vec<(Work, Record)> {
-    record::with_work()
-        .into_iter()
-        .filter(|(work, _)| {
-            providers.iter().any(|provider| {
-                provider.info.provider_id == work.provider && provider.info.problem.is_none()
-            }) && !known.iter().any(|(provider, machine)| {
-                provider.info.provider_id == work.provider && machine.id == work.machine
-            })
-        })
-        .collect()
+pub async fn ended(answers: &Answers<'_, '_>) -> Vec<(Work, Record)> {
+    let mut left = Vec::new();
+    for (work, record) in record::with_work() {
+        let mut providers = answers.providers.iter();
+        let Some(provider) = providers.find(|provider| provider.info.provider_id == work.provider)
+        else {
+            continue;
+        };
+        let is_there = (answers.machines.iter())
+            .any(|(owner, machine)| std::ptr::eq(*owner, *provider) && machine.id == work.machine);
+        let is_gone = !is_there
+            && (answers.is_whole(provider)
+                || provider.info.problem.is_none()
+                    && matches!(provider.look_up(&work.machine).await, Ok(None)));
+        if is_gone {
+            left.push((work, record));
+        }
+    }
+    left
+}
+
+/// The work of a machine that ended, the first of those that are given. Only its provider is asked.
+/// One that cannot tell stops this, so that older work is not taken for it.
+async fn ended_work(
+    providers: &Providers<'_>,
+    named: Named<'_>,
+    works: Vec<(Work, Record)>,
+) -> Result<Option<(Work, Record)>, String> {
+    for (work, record) in works {
+        if !named.did(&work) {
+            continue;
+        }
+        let owner = match &record.plugin {
+            Some(plugin) => providers.of(plugin).await,
+            None => owner_of(providers, &work).await?,
+        };
+        // One that is disabled or not set up has no machines here.
+        let Some(owner) = owner.filter(|owner| !owner.info.not_set_up) else {
+            continue;
+        };
+        let there = match owner.problem() {
+            Some(problem) => Err(problem),
+            None => owner.look_up(&work.machine).await,
+        };
+        match there {
+            Ok(None) => return Ok(Some((work, record))),
+            Ok(Some(_)) => {}
+            Err(problem) => return Err(untold(&work, &problem)),
+        }
+    }
+    Ok(None)
+}
+
+/// The provider of work whose record does not tell the plugin, unless that is disabled.
+async fn owner_of<'a, 'b>(
+    providers: &'b Providers<'a>,
+    work: &Work,
+) -> Result<Option<&'b Provider<'a>>, String> {
+    let all = providers.all().await;
+    let owner = all
+        .iter()
+        .find(|owner| owner.info.provider_id == work.provider);
+    if let Some(owner) = owner {
+        return Ok(Some(owner));
+    }
+    // It may be one that did not even tell its identifier.
+    let silent = all.iter().find(|owner| !owner.is_described);
+    silent
+        .and_then(|owner| owner.problem())
+        .map_or(Ok(None), |problem| Err(untold(work, &problem)))
+}
+
+fn untold(work: &Work, problem: &str) -> String {
+    let Work { name, provider, .. } = work;
+    format!(
+        "{name} saved work on {provider}, which cannot tell now whether that machine ended:\n\
+         {problem}\nTry again later. If you mean a machine of another provider, name both, as in \
+         PROVIDER/{name}. `bcode machine forget {provider}/{name} --discard` deletes the work."
+    )
+}
+
+/// Where the work of a machine goes on: the new machine, as the user would name it. Without a name
+/// for it, one that was named with its provider stays there, unless another is chosen.
+fn target_of(arguments: &Continue) -> String {
+    match (&arguments.target, &arguments.provider) {
+        (Some(target), _) => target.clone(),
+        (None, Some(provider)) => format!("{provider}/{}", Named::new(&arguments.name).name),
+        (None, None) => arguments.name.clone(),
+    }
 }
 
 /// Continue the work of one machine on another.
 pub async fn go_on(
     client: &BcodeClient,
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     settings: &Settings,
     arguments: Continue,
 ) -> Result<(), String> {
@@ -125,33 +201,36 @@ pub async fn go_on(
         .await?
         .ok_or("saved work is in a store, and none is ready")?;
     let name = &arguments.name;
-    let known = all_machines(providers).await?;
-    let gone = ended(providers, &known)
-        .into_iter()
-        .find(|(work, _)| work.name == *name);
+    let gone = ended_work(providers, Named::new(name), record::with_work()).await?;
     let has_ended = gone.is_some();
     let (work, record) = match gone {
         Some(gone) => gone,
         None => running(providers, name, arguments.target.is_some()).await?,
     };
-    let target = arguments.target.clone().unwrap_or_else(|| name.clone());
-    let mut there = false;
-    for (owner, machine) in &known {
-        if machine.name != target {
-            continue;
-        }
-        there = true;
+    let target = target_of(&arguments);
+    let there = match look_up(providers, &target, Purpose::Use).await? {
         // An attempt to move this work on failed before the new machine was set up.
-        if record.moving.is_some()
-            && owner.info.disposable
-            && record::load(&owner.info.provider_id, machine).is_none()
+        Looked::Found(owner, machine)
+            if record.moving.is_some()
+                && owner.info.disposable
+                && owner.info.provider_id
+                    == *arguments.provider.as_ref().unwrap_or(&work.provider)
+                && record::load(&owner.info.provider_id, &machine).is_none() =>
         {
             owner.delete(&machine.id).await?;
-            there = false;
+            false
         }
-    }
+        Looked::Found(..) => true,
+        Looked::Missing(_) => false,
+    };
     if !there {
-        let new = like(&record, &work, arguments.clone(), target.clone());
+        let mut asked = arguments.clone();
+        let new = Named::new(&target);
+        // Its project and size are for the provider it was on.
+        if let Some(provider) = new.provider.filter(|provider| *provider != work.provider) {
+            asked.provider = Some(provider.to_owned());
+        }
+        let new = like(&record, &work, asked, new.name.to_owned());
         Box::pin(create(client, providers, settings, new)).await?;
     }
     let (owner, machine) = find(providers, &target).await?;
@@ -180,10 +259,9 @@ pub async fn go_on(
     }
     if has_ended {
         if let Some(in_use) = &record.moving {
-            let provider = &owner.info.provider_id;
-            let mut new = record::load(provider, &machine).unwrap_or_default();
+            let mut new = record::load(&owner.info.provider_id, &machine).unwrap_or_default();
             new.shown = in_use.shown;
-            record::save(provider, &machine, &new)?;
+            record::save(owner, &machine, &new)?;
             work::resume(owner, &machine, &in_use.working).await?;
         }
         // The new machine has saved the same before this is gone.
@@ -196,7 +274,7 @@ pub async fn go_on(
 
 /// The work of a machine that is still there, saved just now.
 async fn running(
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     name: &str,
     has_target: bool,
 ) -> Result<(Work, Record), String> {
@@ -335,7 +413,7 @@ pub async fn watch() -> Result<(), String> {
 /// Move the work of a machine on, if someone or something is busy there.
 pub async fn hand_over(
     client: &BcodeClient,
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     settings: &Settings,
     provider: &str,
     id: &str,
@@ -346,15 +424,20 @@ pub async fn hand_over(
     else {
         return Ok(());
     };
-    let owner = providers
-        .iter()
-        .find(|owner| owner.info.provider_id == provider)
-        .ok_or_else(|| format!("{provider} is not enabled"))?;
+    let recorded = match &record.plugin {
+        Some(plugin) => providers.of(plugin).await,
+        None => None,
+    };
+    let owner = match recorded {
+        Some(owner) => owner,
+        None => (providers.all().await.into_iter())
+            .find(|owner| owner.info.provider_id == provider)
+            .ok_or_else(|| format!("{provider} is not enabled"))?,
+    };
     if let Some(problem) = &owner.info.problem {
         return Err(format!("{provider} is not ready: {problem}"));
     }
-    let machines = owner.machines().await?;
-    if let Some(machine) = machines.into_iter().find(|machine| machine.id == id) {
+    if let Some(machine) = owner.look_up(id).await? {
         if machine.state != MachineState::Running {
             return Ok(());
         }
@@ -369,7 +452,7 @@ pub async fn hand_over(
         eprintln!("{}: moving on to a new machine", work.name);
         // Noted before anything changes, so that another attempt goes on from here.
         record.moving = Some(in_use);
-        record::save(provider, &machine, &record)?;
+        record::save(owner, &machine, &record)?;
         work::pause(owner, &machine).await?;
         work::save_now(owner, &machine).await?;
         let (_, config) = settings_of(settings, owner, &machine)?;
@@ -390,7 +473,7 @@ pub async fn hand_over(
         }
     }
     let arguments = Continue {
-        name: work.name,
+        name: format!("{}/{}", work.provider, work.name),
         ..Continue::default()
     };
     go_on(client, providers, settings, arguments).await
@@ -399,7 +482,7 @@ pub async fn hand_over(
 /// After a connection ended: wait for the machine that this one's work moves on to. Returns the
 /// session that was shown, or nothing when the work does not move on.
 pub async fn follow(
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     provider: &Provider<'_>,
     machine: &Machine,
 ) -> Result<Option<Option<SessionId>>, String> {
@@ -423,7 +506,8 @@ pub async fn follow(
             Some(_) => return Ok(None),
             // Forgotten once the new one has everything.
             None => {
-                let (owner, new) = find(providers, &machine.name).await?;
+                // It stays with its provider, and others may have one of the same name.
+                let (owner, new) = find(providers, &format!("{id}/{}", machine.name)).await?;
                 if new.id == machine.id {
                     return Ok(None);
                 }
@@ -439,7 +523,97 @@ pub async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AgentConfig;
+    use crate::{
+        config::AgentConfig,
+        find::tests::{Fake, Fakes, machine},
+    };
+
+    #[tokio::test]
+    async fn older_work_is_not_taken_for_work_that_cannot_be_told_about() {
+        let work = |provider: &str, id: &str, plugin: Option<&str>| {
+            let work = Work {
+                provider: provider.to_owned(),
+                machine: id.to_owned(),
+                name: "web".to_owned(),
+                ..Work::default()
+            };
+            let record = Record {
+                plugin: plugin.map(str::to_owned),
+                ..Record::default()
+            };
+            (work, record)
+        };
+        let ended = async |fakes: &Fakes, name: &str, works| {
+            let found = ended_work(&fakes.providers(), Named::new(name), works).await;
+            found.map(|found| found.map(|(work, _)| work.machine))
+        };
+        let both = |plugin| vec![work("one", "new", plugin), work("one", "old", plugin)];
+        for plugin in [Some("plugin.one"), None] {
+            let works = Fakes::new([("one", Fake::default())]);
+            let found = ended(&works, "web", both(plugin)).await;
+            assert_eq!(found, Ok(Some("new".to_owned())));
+
+            // One request fails, or the provider as a whole.
+            let once = Fake {
+                fails_for: Some("new"),
+                ..Fake::default()
+            };
+            let always = Fake {
+                fails: Some("no answer"),
+                ..Fake::default()
+            };
+            for fails in [once, always] {
+                let fakes = Fakes::new([("one", fails), ("two", Fake::default())]);
+                let error = ended(&fakes, "web", both(plugin)).await;
+                assert!(error.expect_err("not told").contains("no answer"));
+                let two = Some("plugin.two");
+                let works = vec![work("one", "new", plugin), work("two", "other", two)];
+                assert!(ended(&fakes, "web", works.clone()).await.is_err());
+                let found = ended(&fakes, "two/web", works).await;
+                assert_eq!(found, Ok(Some("other".to_owned())));
+            }
+
+            // One that is not used any more is not waited for.
+            let unused = Fake {
+                not_set_up: true,
+                ..Fake::default()
+            };
+            let fakes = Fakes::new([("one", unused)]);
+            assert_eq!(ended(&fakes, "web", both(plugin)).await, Ok(None));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_terminal_follows_work_on_its_provider() {
+        let has = |id| Fake {
+            machines: vec![machine(id, "web")],
+            ..Fake::default()
+        };
+        let fakes = Fakes::new([("one", has("new")), ("two", has("other"))]);
+        let providers = fakes.providers();
+        let one = providers.of("plugin.one").await.expect("provider");
+        let followed = follow(&providers, one, &machine("old", "web")).await;
+        assert_eq!(followed, Ok(Some(None)));
+        let two = providers.of("plugin.two").await.expect("provider");
+        let followed = follow(&providers, two, &machine("other", "web")).await;
+        assert_eq!(followed, Ok(None), "it is still the same machine");
+    }
+
+    #[test]
+    fn work_goes_on_where_it_was_named() {
+        let continued = |name: &str, target: Option<&str>, provider: Option<&str>| {
+            target_of(&Continue {
+                name: name.to_owned(),
+                target: target.map(str::to_owned),
+                provider: provider.map(str::to_owned),
+                ..Continue::default()
+            })
+        };
+        assert_eq!(continued("web", None, None), "web");
+        assert_eq!(continued("one/web", None, None), "one/web");
+        assert_eq!(continued("one/web", None, Some("two")), "two/web");
+        assert_eq!(continued("one/web", Some("api"), Some("two")), "api");
+    }
 
     #[test]
     fn a_machine_that_takes_over_is_like_the_one_before_it() {

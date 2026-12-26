@@ -3,11 +3,12 @@ use crate::{
     carry::{self, ended, forget_work, keep_work},
     claude::{self, ClaudeSignIn, SignIn},
     config::{self, AgentConfig, MachinesConfig, Settings},
+    find::{Looked, Purpose, all_machines, find, look_up, missing},
     github, install,
     layers::{self, Layer},
     packs::Packs,
-    providers::{self, Provider},
-    record::{self, Record},
+    providers::{self, Provider, Providers},
+    record::{self, Named, Record},
     setup,
     share::{self, Share},
     stores,
@@ -160,6 +161,15 @@ enum Operation {
     /// Move the work of one machine on when it is about to end or has ended.
     #[command(hide = true)]
     HandOver { provider: String, machine: String },
+    /// Drop what this computer remembers of a machine that its provider can no longer tell about.
+    ///
+    /// Asks no provider and deletes no machine: one that is still there stays, with its access.
+    Forget {
+        name: String,
+        /// Drop it with the work that it saved, which is deleted.
+        #[arg(long)]
+        discard: bool,
+    },
     /// End a machine's access and delete it with its disk.
     ///
     /// A computer added with `add` is only taken off the list. A running machine whose checkouts
@@ -352,7 +362,7 @@ async fn run(command: Operation) -> Result<(), String> {
     // A provider may take its time to start a machine, and would go on after we gave up.
     let patience = client.request_timeout().max(PROVIDER_LIMIT);
     let client = client.with_request_timeout(patience);
-    let providers = providers::all(&client).await?;
+    let providers = providers::enabled(&client).await?;
     match command {
         Operation::Create(arguments) => create(&client, &providers, &settings, *arguments).await,
         Operation::Task(arguments) => give_task(&client, &providers, &settings, arguments).await,
@@ -422,32 +432,62 @@ async fn run(command: Operation) -> Result<(), String> {
         Operation::Delete { name, discard } => {
             delete(&client, &providers, &settings, &name, discard).await
         }
+        Operation::Forget { name, discard } => forget(&client, &settings, &name, discard).await,
     }
 }
 
-async fn delete(
+async fn forget(
     client: &BcodeClient,
-    providers: &[Provider<'_>],
     settings: &Settings,
     name: &str,
     discard: bool,
 ) -> Result<(), String> {
-    let known = all_machines(providers).await?;
-    if !known.iter().any(|(_, machine)| machine.name == name)
-        && let Some((work, _)) = ended(providers, &known)
-            .into_iter()
-            .find(|(work, _)| work.name == name)
-    {
-        if !discard {
-            return Err(format!(
-                "{name} ended, and only its saved work is left.\n\
-                 Go on with it with `bcode machine continue {name}`, or delete it with \
-                 `bcode machine delete {name} --discard`."
-            ));
-        }
-        return forget_work(client, settings, &work).await;
+    let found = record::all_named(Named::new(name))?;
+    if !discard && found.iter().any(|(_, record)| record.work.is_some()) {
+        return Err(format!(
+            "{name} saved work, which `bcode machine continue {name}` goes on with once it ended.\n\
+             Drop it with that work with `bcode machine forget {name} --discard`."
+        ));
     }
-    let (provider, machine) = find(providers, name).await?;
+    for (known, record) in found {
+        match record.work {
+            Some(work) => forget_work(client, settings, &work).await?,
+            None => record::forget(&known.provider, &known.id)?,
+        }
+        eprintln!(
+            "{name}: forgotten here. If the machine is still there, delete it at its provider."
+        );
+    }
+    Ok(())
+}
+
+async fn delete(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &Settings,
+    name: &str,
+    discard: bool,
+) -> Result<(), String> {
+    let (provider, machine) = match look_up(providers, name, Purpose::Delete).await? {
+        Looked::Found(provider, machine) => (provider, machine),
+        Looked::Missing(answers) => {
+            let left = ended(&answers).await;
+            let Some((work, _)) = left
+                .into_iter()
+                .find(|(work, _)| Named::new(name).did(work))
+            else {
+                return Err(missing(name, &answers).await);
+            };
+            if !discard {
+                return Err(format!(
+                    "{name} ended, and only its saved work is left.\n\
+                     Go on with it with `bcode machine continue {name}`, or delete it with \
+                     `bcode machine delete {name} --discard`."
+                ));
+            }
+            return forget_work(client, settings, &work).await;
+        }
+    };
     if !discard && !provider.info.existing && machine.state == MachineState::Running {
         nothing_unsaved(provider, &machine).await?;
     }
@@ -518,7 +558,7 @@ impl Wares {
             self.sign_in.as_ref(),
         )
         .await?;
-        record::save(&provider.info.provider_id, machine, &self.record)
+        record::save(provider, machine, &self.record)
     }
 
     /// Send what may have changed, without setting the machine up from the start.
@@ -542,7 +582,7 @@ impl Wares {
         if shares {
             setup::use_new_settings(provider, machine).await?;
         }
-        record::save(&provider.info.provider_id, machine, &self.record)
+        record::save(provider, machine, &self.record)
     }
 }
 
@@ -550,7 +590,7 @@ impl Wares {
 /// and the machine is used as it is.
 async fn refresh(
     client: &BcodeClient,
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     settings: &Settings,
     name: &str,
 ) -> Result<(), String> {
@@ -583,7 +623,7 @@ async fn refresh(
 }
 
 async fn sync(
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     settings: &Settings,
     name: Option<&str>,
 ) -> Result<(), String> {
@@ -596,8 +636,9 @@ async fn sync(
         let wares = Wares::read(settings, provider, record, false).await?;
         return wares.send(provider, &machine, true).await;
     }
-    let mut failed = false;
-    for (provider, machine) in all_machines(providers).await? {
+    let answers = all_machines(providers).await;
+    let mut failed = answers.problems().next().is_some();
+    for (provider, machine) in answers.machines {
         // Prepared machines have no record. They stay signed out.
         let Some(record) = record::load(&provider.info.provider_id, &machine) else {
             continue;
@@ -657,7 +698,7 @@ fn wanted_layers(
 }
 
 async fn apply(
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     settings: &Settings,
     arguments: Apply,
 ) -> Result<(), String> {
@@ -690,31 +731,40 @@ const fn which(again: bool) -> layers::Run {
 
 async fn prepare(
     client: &BcodeClient,
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     settings: &Settings,
     arguments: Prepare,
 ) -> Result<(), String> {
     let Prepare {
-        name,
+        name: called,
         profile,
         with,
         again,
         provider,
         hours,
     } = arguments;
+    let on = Named::new(&called);
+    let name = on.name.to_owned();
     check_name(&name)?;
+    let provider = on.provider.map(str::to_owned).or(provider);
     let profile = settings.profile(profile.as_deref())?;
     let (_, layers) = wanted_layers(settings, profile.as_deref(), with)?;
     let usual = settings.unplaced(profile.as_deref())?;
     let named = provider.as_deref().or(usual.provider.as_deref());
-    let known = all_machines(providers).await?;
-    let known = known.into_iter().find(|(_, machine)| machine.name == name);
+    let known = match look_up(providers, &called, Purpose::Use).await? {
+        Looked::Found(owner, machine) => Some((owner, machine)),
+        Looked::Missing(_) => None,
+    };
     let owner = match &known {
         Some((owner, _)) if owner.info.existing => {
             return Err(format!("{name} is your own computer, which is not copied"));
         }
         Some((owner, _)) => *owner,
-        None => providers::choose(providers, named, false)?,
+        None => {
+            let owner = providers::choose(providers, named, false).await?;
+            unused(owner, &name).await?;
+            owner
+        }
     };
     let mut packs = packs_to_prepare(client, settings, owner, &layers).await?;
     let record = Record {
@@ -849,7 +899,7 @@ fn apply_command(name: &str, layers: &[String]) -> String {
 /// Where to create a machine, and the name of the one it copies. A copy has to be made where the
 /// original is.
 async fn place<'a, 'b>(
-    providers: &'b [Provider<'a>],
+    providers: &'b Providers<'a>,
     named: Option<&str>,
     copy_of: Option<&str>,
     usual_copy: Option<&str>,
@@ -860,7 +910,7 @@ async fn place<'a, 'b>(
         (None, None) => None,
     };
     let Some(source) = source else {
-        return Ok((providers::choose(providers, named, false)?, None));
+        return Ok((providers::choose(providers, named, false).await?, None));
     };
     let (owner, _) = find(providers, &source).await?;
     if named.is_some_and(|named| named != owner.info.provider_id) {
@@ -899,7 +949,7 @@ async fn packed<'a>(
 
 pub(crate) async fn create(
     client: &BcodeClient,
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     settings: &Settings,
     mut arguments: Create,
 ) -> Result<(), String> {
@@ -925,7 +975,7 @@ pub(crate) async fn create(
 /// Create a machine and set it up.
 async fn make<'a, 'b>(
     client: &BcodeClient,
-    providers: &'b [Provider<'a>],
+    providers: &'b Providers<'a>,
     settings: &Settings,
     arguments: Create,
 ) -> Result<(&'b Provider<'a>, Machine), String> {
@@ -1044,7 +1094,7 @@ fn the_task(text: Option<String>, file: Option<&Path>) -> Result<Option<String>,
 
 async fn give_task(
     client: &BcodeClient,
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     settings: &Settings,
     arguments: Task,
 ) -> Result<(), String> {
@@ -1147,11 +1197,7 @@ async fn equip(
         })
 }
 
-async fn add(
-    providers: &[Provider<'_>],
-    settings: &Settings,
-    arguments: Add,
-) -> Result<(), String> {
+async fn add(providers: &Providers<'_>, settings: &Settings, arguments: Add) -> Result<(), String> {
     let Add {
         address,
         name,
@@ -1160,7 +1206,7 @@ async fn add(
     } = arguments;
     let name = name.unwrap_or_else(|| host_name(&address).to_owned());
     check_name(&name).map_err(|error| format!("{error}; choose one with --name"))?;
-    let provider = providers::choose(providers, provider.as_deref(), true)?;
+    let provider = providers::choose(providers, provider.as_deref(), true).await?;
     unused(provider, &name).await?;
     let record = Record {
         claude,
@@ -1219,8 +1265,11 @@ fn host_name(address: &str) -> &str {
 }
 
 async fn unused(provider: &Provider<'_>, name: &str) -> Result<(), String> {
-    let machines = provider.machines().await?;
-    if machines.iter().any(|old| old.name == name) {
+    let list = provider.machines().await?;
+    for problem in &list.problems {
+        eprintln!("{}", provider.says(problem));
+    }
+    if list.machines.iter().any(|old| old.name == name) {
         return Err(format!("there is already a machine called {name}"));
     }
     Ok(())
@@ -1230,22 +1279,20 @@ async fn unused(provider: &Provider<'_>, name: &str) -> Result<(), String> {
 /// long. It also does not serve machines of another provider. While a provider cannot be asked,
 /// the name is kept and looking it up explains why.
 async fn usual_source(
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     source: &str,
     named: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let known = all_machines(providers).await?;
-    let owner = known
-        .iter()
-        .find(|(_, machine)| machine.name == source)
+    let answers = all_machines(providers).await;
+    let owner = (answers.machines.iter())
+        .find(|(owner, machine)| Named::new(source).is(&owner.info.provider_id, &machine.name))
         .map(|(owner, _)| &*owner.info.provider_id);
     if owner.is_some() && named.is_some() && owner != named {
         return Ok(None);
     }
     let gone = owner.is_none()
-        && providers
-            .iter()
-            .all(|provider| provider.info.problem.is_none() || provider.info.not_set_up);
+        && (answers.failed.iter())
+            .all(|(provider, _)| provider.info.not_set_up || provider.info.no_copies);
     if gone {
         eprintln!("{source}, which new machines copy, no longer exists; starting without it");
     }
@@ -1304,35 +1351,15 @@ async fn wait(provider: &Provider<'_>, mut machine: Machine) -> Result<Machine, 
     }
 }
 
-/// The machines of every ready provider. The others' problems are shown, unless they were never
-/// set up and there are machines without them.
-pub(crate) async fn all_machines<'a, 'b>(
-    providers: &'b [Provider<'a>],
-) -> Result<Vec<(&'b Provider<'a>, Machine)>, String> {
-    let mut machines = Vec::new();
-    for provider in providers {
-        if provider.info.problem.is_none() {
-            for machine in provider.machines().await? {
-                machines.push((provider, machine));
-            }
-        }
-    }
-    for Provider { info, .. } in providers {
-        if let Some(problem) = &info.problem
-            && (!info.not_set_up || machines.is_empty())
-        {
-            eprintln!("{}: {problem}", info.display_name);
-        }
-    }
-    Ok(machines)
-}
-
-async fn list(providers: &[Provider<'_>], json: bool) -> Result<(), String> {
-    let machines = all_machines(providers).await?;
-    let left: Vec<_> = ended(providers, &machines)
+async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
+    let answers = all_machines(providers).await;
+    let left: Vec<_> = ended(&answers)
+        .await
         .into_iter()
         .map(|(work, record)| (work, record.moving.is_some()))
         .collect();
+    let whole = answers.check_whole();
+    let machines = answers.machines;
     if json {
         let machines: Vec<_> = machines
             .iter()
@@ -1368,54 +1395,12 @@ async fn list(providers: &[Provider<'_>], json: bool) -> Result<(), String> {
             }
         }
     }
-    Ok(())
-}
-
-/// The named machine. Every ready provider is asked, so that a name is never taken for another's.
-pub(crate) async fn find<'a, 'b>(
-    providers: &'b [Provider<'a>],
-    name: &str,
-) -> Result<(&'b Provider<'a>, Machine), String> {
-    let mut found = Vec::new();
-    for provider in providers {
-        if provider.info.problem.is_none() {
-            let machines = provider.machines().await?;
-            found.extend(
-                machines
-                    .into_iter()
-                    .filter(|machine| machine.name == name)
-                    .map(|machine| (provider, machine)),
-            );
-        }
-    }
-    if found.len() > 1 {
-        return Err(format!("several machines are called {name}"));
-    }
-    found.pop().ok_or_else(|| {
-        let problems: String = providers
-            .iter()
-            .filter(|provider| !provider.info.not_set_up)
-            .filter_map(|provider| {
-                let problem = provider.info.problem.as_ref()?;
-                Some(format!("\n{}: {problem}", provider.info.display_name))
-            })
-            .collect();
-        if problems.is_empty()
-            && record::with_work()
-                .iter()
-                .any(|(work, _)| work.name == name)
-        {
-            return format!(
-                "{name} ended; go on with its work with `bcode machine continue {name}`"
-            );
-        }
-        format!("no machine is called {name}{problems}")
-    })
+    whole
 }
 
 /// Connect this process's input and output to a command on the machine.
 async fn attach(
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     name: &str,
     terminal: bool,
     command: Option<&str>,
@@ -1491,18 +1476,19 @@ async fn nothing_unsaved(provider: &Provider<'_>, machine: &Machine) -> Result<(
 
 /// Show Bcode on a machine. When its work moves on to another one meanwhile, that is shown next.
 async fn open(
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     name: &str,
     mut directory: Option<String>,
     mut session: Option<SessionId>,
 ) -> Result<(), String> {
+    let mut name = name.to_owned();
     loop {
         // Bcode resumes a session only from the session's own directory.
         if let Some(session) = session {
-            directory = Some(session_directory(providers, name, session).await?);
+            directory = Some(session_directory(providers, &name, session).await?);
         }
         let command = setup::login(&open_command(directory.as_deref(), session));
-        let (provider, machine) = find(providers, name).await?;
+        let (provider, machine) = find(providers, &name).await?;
         let closed = connect(provider, &machine, true, Some(&command)).await;
         if closed.is_ok() {
             remind(provider, &machine).await;
@@ -1512,6 +1498,7 @@ async fn open(
             remind(provider, &machine).await;
             return closed;
         };
+        name = format!("{}/{}", provider.info.provider_id, machine.name);
         session = shown;
     }
 }
@@ -1526,7 +1513,7 @@ fn open_command(directory: Option<&str>, session: Option<SessionId>) -> String {
 
 /// Where a session on the machine works.
 async fn session_directory(
-    providers: &[Provider<'_>],
+    providers: &Providers<'_>,
     name: &str,
     session: SessionId,
 ) -> Result<String, String> {
@@ -1546,14 +1533,13 @@ async fn session_directory(
 }
 
 /// Ask every running machine at once. One that does not answer hides none of the others.
-async fn sessions(
-    providers: &[Provider<'_>],
-    name: Option<&str>,
-    json: bool,
-) -> Result<(), String> {
-    let machines = match name {
-        Some(name) => vec![find(providers, name).await?],
-        None => all_machines(providers).await?,
+async fn sessions(providers: &Providers<'_>, name: Option<&str>, json: bool) -> Result<(), String> {
+    let (machines, whole) = if let Some(name) = name {
+        (vec![find(providers, name).await?], Ok(()))
+    } else {
+        let answers = all_machines(providers).await;
+        let whole = answers.check_whole();
+        (answers.machines, whole)
     };
     if let (Some(name), [(_, machine)]) = (name, &machines[..])
         && machine.state != MachineState::Running
@@ -1608,7 +1594,7 @@ async fn sessions(
             );
         }
     }
-    Ok(())
+    whole
 }
 
 /// The sessions among a machine's output lines, without those its own pickers hide.
@@ -1850,3 +1836,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "cli_list_tests.rs"]
+mod list_tests;

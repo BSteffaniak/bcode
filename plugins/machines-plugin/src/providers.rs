@@ -3,24 +3,169 @@ use crate::channel::Channels;
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
     Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineExtendRequest,
-    MachineProviderInfo, MachineRequest, contract, contract::client as api,
+    MachineList, MachineProviderInfo, MachineRequest, MachineState, contract,
+    contract::client as api,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
+use futures_util::future::{BoxFuture, join_all};
+use tokio::sync::OnceCell;
+
+/// What reaches plugins: the daemon's client.
+pub trait Host: Sync {
+    fn invoke(&self, plugin_id: String, request: ServiceRequest) -> BoxFuture<'_, ServiceResponse>;
+}
+
+impl Host for BcodeClient {
+    fn invoke(&self, plugin_id: String, request: ServiceRequest) -> BoxFuture<'_, ServiceResponse> {
+        Box::pin(async move {
+            let response = self
+                .invoke_plugin_service(
+                    plugin_id,
+                    request.interface_id,
+                    request.operation,
+                    request.payload,
+                )
+                .await;
+            match response {
+                Ok(response) => ServiceResponse {
+                    payload: response.payload,
+                    error: response.error.map(|error| ServiceError {
+                        code: error.code,
+                        message: error.message,
+                    }),
+                },
+                Err(error) => ServiceResponse::error("daemon_unavailable", error.to_string()),
+            }
+        })
+    }
+}
+
+/// The enabled provider plugins. Each is first asked when it is needed, because that may take time
+/// and requests to its service.
+pub struct Providers<'a> {
+    host: &'a dyn Host,
+    plugins: Vec<(String, OnceCell<Provider<'a>>)>,
+}
+
+impl<'a> Providers<'a> {
+    pub fn new(host: &'a dyn Host, plugin_ids: impl IntoIterator<Item = String>) -> Self {
+        let plugins = plugin_ids
+            .into_iter()
+            .map(|plugin_id| (plugin_id, OnceCell::new()))
+            .collect();
+        Self { host, plugins }
+    }
+
+    /// Every provider, whether or not it can be used now.
+    pub async fn all(&self) -> Vec<&Provider<'a>> {
+        let plugins = self.plugins.iter();
+        join_all(plugins.map(|(plugin_id, provider)| self.described(plugin_id, provider))).await
+    }
+
+    /// The provider of a plugin, unless that is not enabled.
+    pub async fn of(&self, plugin_id: &str) -> Option<&Provider<'a>> {
+        let (plugin_id, provider) = self.plugins.iter().find(|(id, _)| id == plugin_id)?;
+        Some(self.described(plugin_id, provider).await)
+    }
+
+    /// The provider that the user named. Its plugin's identifier will do, as when it cannot tell
+    /// its own.
+    pub async fn named(&self, id: &str) -> Result<&Provider<'a>, String> {
+        let all = self.all().await;
+        let named = |provider: &&&Provider<'a>| provider.info.provider_id == id;
+        if let Some(provider) = all.iter().find(named) {
+            return Ok(provider);
+        }
+        if let Some(provider) = all.iter().find(|provider| provider.plugin_id == id) {
+            return Ok(provider);
+        }
+        let known: Vec<_> = all.iter().map(|one| &*one.info.provider_id).collect();
+        let silent = all.iter().filter(|provider| !provider.is_described);
+        let problems: String = silent
+            .filter_map(|provider| provider.problem())
+            .flat_map(|problem| ["\n".to_owned(), problem])
+            .collect();
+        Err(format!(
+            "no provider is called {id}; there are {}{problems}",
+            known.join(", ")
+        ))
+    }
+
+    async fn described<'b>(
+        &self,
+        plugin_id: &str,
+        provider: &'b OnceCell<Provider<'a>>,
+    ) -> &'b Provider<'a> {
+        let describe = async || {
+            let info = call::<api::DescribeEndpoint>(self.host, plugin_id, &()).await;
+            Provider {
+                is_described: info.is_ok(),
+                host: self.host,
+                plugin_id: plugin_id.to_owned(),
+                // One that cannot even say this must not stop the others.
+                info: info.unwrap_or_else(|error| MachineProviderInfo {
+                    provider_id: plugin_id.to_owned(),
+                    display_name: plugin_id.to_owned(),
+                    problem: Some(error.message),
+                    not_set_up: false,
+                    existing: false,
+                    no_copies: false,
+                    disposable: false,
+                }),
+                channels: Channels::default(),
+            }
+        };
+        provider.get_or_init(describe).await
+    }
+}
 
 /// One provider plugin.
 pub struct Provider<'a> {
-    client: &'a BcodeClient,
+    host: &'a dyn Host,
     plugin_id: String,
+    /// Whether it told about itself. Otherwise its identifier here is that of its plugin.
+    pub is_described: bool,
     pub info: MachineProviderInfo,
     pub channels: Channels,
 }
 
 impl Provider<'_> {
-    pub async fn machines(&self) -> Result<Vec<Machine>, String> {
-        self.call::<api::ListMachinesEndpoint>(&())
-            .await
-            .map(|list| list.machines)
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    /// A message with the provider's name.
+    pub fn says(&self, message: &str) -> String {
+        format!("{}: {message}", self.info.display_name)
+    }
+
+    /// Why it cannot be used now, if it cannot.
+    pub fn problem(&self) -> Option<String> {
+        self.info
+            .problem
+            .as_deref()
+            .map(|problem| self.says(problem))
+    }
+
+    pub async fn machines(&self) -> Result<MachineList, String> {
+        self.call::<api::ListMachinesEndpoint>(&()).await
+    }
+
+    /// The machine as it is now, or nothing when it no longer exists.
+    pub async fn look_up(&self, id: &str) -> Result<Option<Machine>, String> {
+        let request = api::GetRequest {
+            request: MachineRequest { id: id.to_owned() },
+        };
+        match call::<api::GetEndpoint>(self.host, &self.plugin_id, &request).await {
+            // One that keeps nothing is no machine any more once it has ended.
+            Ok(machine) if self.info.disposable && machine.state == MachineState::Failed => {
+                Ok(None)
+            }
+            Ok(machine) => Ok(Some(machine)),
+            Err(error) if error.code == "machine_not_found" => Ok(None),
+            Err(error) => Err(self.says(&error.message)),
+        }
     }
 
     pub async fn get(&self, id: &str) -> Result<Machine, String> {
@@ -80,77 +225,48 @@ impl Provider<'_> {
         &self,
         request: &E::Request,
     ) -> Result<E::Response, String> {
-        call::<E>(self.client, &self.plugin_id, request)
+        call::<E>(self.host, &self.plugin_id, request)
             .await
-            .map_err(|error| format!("{}: {}", self.info.display_name, error.message))
+            .map_err(|error| self.says(&error.message))
     }
 }
 
 /// Call one operation of a selected plugin.
 pub async fn call<E: TypedServiceEndpoint>(
-    client: &BcodeClient,
+    host: &dyn Host,
     plugin_id: &str,
     request: &E::Request,
 ) -> Result<E::Response, ServiceError> {
     bcode_plugin_sdk::call_endpoint::<E, _, _>(
-        |request: ServiceRequest| async move {
-            let response = client
-                .invoke_plugin_service(
-                    plugin_id.to_owned(),
-                    request.interface_id,
-                    request.operation,
-                    request.payload,
-                )
-                .await;
-            match response {
-                Ok(response) => ServiceResponse {
-                    payload: response.payload,
-                    error: response.error.map(|error| ServiceError {
-                        code: error.code,
-                        message: error.message,
-                    }),
-                },
-                Err(error) => ServiceResponse::error("daemon_unavailable", error.to_string()),
-            }
-        },
+        |request: ServiceRequest| host.invoke(plugin_id.to_owned(), request),
         request,
     )
     .await
 }
 
-/// Every enabled provider, whether or not it can be used now.
-pub async fn all(client: &BcodeClient) -> Result<Vec<Provider<'_>>, String> {
+/// The enabled providers.
+pub async fn enabled(client: &BcodeClient) -> Result<Providers<'_>, String> {
     let services = client
         .plugin_services()
         .await
         .map_err(|error| error.to_string())?;
-    let mut providers = Vec::new();
-    for service in services {
-        if service.interface_id != contract::INTERFACE_ID_STR {
-            continue;
-        }
-        let info = call::<api::DescribeEndpoint>(client, &service.plugin_id, &())
-            .await
-            .map_err(|error| format!("{}: {}", service.plugin_id, error.message))?;
-        providers.push(Provider {
-            client,
-            plugin_id: service.plugin_id,
-            info,
-            channels: Channels::default(),
-        });
-    }
-    Ok(providers)
+    let plugin_ids = services
+        .into_iter()
+        .filter(|service| service.interface_id == contract::INTERFACE_ID_STR)
+        .map(|service| service.plugin_id);
+    Ok(Providers::new(client, plugin_ids))
 }
 
 /// The provider to make a machine with, or with `existing` to add a computer with: the named one,
 /// or the only one that is ready.
-pub fn choose<'a, 'b>(
-    providers: &'b [Provider<'a>],
+pub async fn choose<'a, 'b>(
+    providers: &'b Providers<'a>,
     named: Option<&str>,
     existing: bool,
 ) -> Result<&'b Provider<'a>, String> {
+    let providers = providers.all().await;
     let infos: Vec<_> = providers.iter().map(|provider| &provider.info).collect();
-    choose_index(&infos, named, existing).map(|index| &providers[index])
+    choose_index(&infos, named, existing).map(|index| providers[index])
 }
 
 fn choose_index(

@@ -1,0 +1,321 @@
+use super::*;
+use crate::providers::Host;
+use bcode_machine_models::{
+    MachineCommand, MachineList, MachineProviderInfo, MachineState, contract,
+    contract::client as api,
+};
+use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
+use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
+use futures_util::future::BoxFuture;
+use std::{collections::BTreeMap, sync::Mutex};
+
+/// One provider plugin that is not there.
+#[derive(Clone, Default)]
+pub struct Fake {
+    pub machines: Vec<Machine>,
+    /// Why it fails, whatever it is asked.
+    pub fails: Option<&'static str>,
+    /// The machine about which alone it cannot tell.
+    pub fails_for: Option<&'static str>,
+    /// It says that it was never set up, or no longer is.
+    pub not_set_up: bool,
+    /// Why its list is not whole.
+    pub problems: Vec<String>,
+    /// How its machines are reached.
+    pub reach: Vec<String>,
+    pub disposable: bool,
+}
+
+/// Stands in for the daemon and its plugins, and notes what they are asked.
+#[derive(Default)]
+pub struct Fakes {
+    pub plugins: BTreeMap<&'static str, Fake>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Fakes {
+    pub fn new(plugins: impl IntoIterator<Item = (&'static str, Fake)>) -> Self {
+        Self {
+            plugins: plugins.into_iter().collect(),
+            asked: Mutex::default(),
+        }
+    }
+
+    pub fn providers(&self) -> Providers<'_> {
+        Providers::new(self, self.plugins.keys().map(|id| format!("plugin.{id}")))
+    }
+
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut *self.asked.lock().expect("asked"))
+    }
+
+    fn answer(&self, plugin: &str, request: &ServiceRequest) -> ServiceResponse {
+        let id = plugin.strip_prefix("plugin.").expect("plugin");
+        let fake = &self.plugins[id];
+        if let Some(reason) = fake.fails {
+            return ServiceResponse::error("failed", reason.to_owned());
+        }
+        let body = service_contract::decode_for(
+            contract::INTERFACE_ID_STR,
+            contract::SERVICE_CONTRACT,
+            &request.payload,
+        )
+        .expect("request");
+        let payload = match &*request.operation {
+            "describe" => encode_service_message(&MachineProviderInfo {
+                provider_id: id.to_owned(),
+                display_name: id.to_uppercase(),
+                problem: fake.not_set_up.then(|| "install it".to_owned()),
+                not_set_up: fake.not_set_up,
+                existing: false,
+                no_copies: false,
+                disposable: fake.disposable,
+            }),
+            "list-machines" => encode_service_message(&MachineList {
+                machines: fake.machines.clone(),
+                problems: fake.problems.clone(),
+            }),
+            "get" => {
+                let wanted: api::GetRequest = decode_service_message(body).expect("get");
+                if fake.fails_for == Some(&*wanted.request.id) {
+                    return ServiceResponse::error("failed", "no answer".to_owned());
+                }
+                let mut machines = fake.machines.iter();
+                match machines.find(|machine| machine.id == wanted.request.id) {
+                    Some(machine) => encode_service_message(machine),
+                    None => return ServiceResponse::error("machine_not_found", "gone".to_owned()),
+                }
+            }
+            "reach" => encode_service_message(&MachineCommand {
+                program: "sh".to_owned(),
+                args: fake.reach.clone(),
+            }),
+            other => panic!("{other} was not expected"),
+        };
+        ServiceResponse {
+            payload: service_contract::encode_response(&payload.expect("answer")),
+            error: None,
+        }
+    }
+}
+
+impl Host for Fakes {
+    fn invoke(&self, plugin_id: String, request: ServiceRequest) -> BoxFuture<'_, ServiceResponse> {
+        let mut asked = self.asked.lock().expect("asked");
+        asked.push(format!("{plugin_id} {}", request.operation));
+        drop(asked);
+        let answer = self.answer(&plugin_id, &request);
+        Box::pin(std::future::ready(answer))
+    }
+}
+
+pub fn machine(id: &str, name: &str) -> Machine {
+    Machine {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        state: MachineState::Running,
+        detail: None,
+        stops_at: None,
+        size: None,
+    }
+}
+
+fn with(machines: &[(&str, &str)]) -> Fake {
+    let machines = machines.iter().map(|(id, name)| machine(id, name));
+    Fake {
+        machines: machines.collect(),
+        ..Fake::default()
+    }
+}
+
+fn failing() -> Fake {
+    Fake {
+        fails: Some("API rate limit exceeded"),
+        ..Fake::default()
+    }
+}
+
+async fn looked_for(
+    fakes: &Fakes,
+    name: &str,
+    purpose: Purpose,
+    records: &[Known],
+) -> Result<String, String> {
+    let providers = fakes.providers();
+    let looked = look_up_with(&providers, Named::new(name), purpose, records).await?;
+    Ok(match looked {
+        Looked::Found(provider, machine) => {
+            format!("{} {}", provider.info.provider_id, machine.id)
+        }
+        Looked::Missing(answers) => missing(name, &answers).await,
+    })
+}
+
+async fn looked(fakes: &Fakes, records: &[Known]) -> Result<String, String> {
+    looked_for(fakes, "web", Purpose::Use, records).await
+}
+
+const SEVERAL: &str = "several machines are called web; name one of one/web, two/web";
+
+#[tokio::test]
+async fn only_the_provider_in_the_record_is_asked() {
+    let fakes = Fakes::new([("one", with(&[("a", "web")])), ("two", failing())]);
+    for purpose in [Purpose::Use, Purpose::Delete] {
+        let found = looked_for(&fakes, "web", purpose, &[Known::new("one", "a", true)]).await;
+        assert_eq!(found.as_deref(), Ok("one a"));
+        assert_eq!(fakes.asked(), ["plugin.one describe", "plugin.one get"]);
+    }
+}
+
+#[tokio::test]
+async fn all_are_asked_when_the_record_is_of_no_use() {
+    let mut ended = with(&[("old", "web")]);
+    ended.machines[0].state = MachineState::Failed;
+    ended.disposable = true;
+    let fakes = Fakes::new([
+        ("one", with(&[("a", "web"), ("b", "renamed")])),
+        ("two", ended),
+    ]);
+    for (provider, id) in [("one", "gone"), ("one", "b"), ("disabled", "a")] {
+        let found = looked(&fakes, &[Known::new(provider, id, true)]).await;
+        // The ended machine is still in this list, so that the name is there twice.
+        assert_eq!(found, Err(SEVERAL.to_owned()), "{provider} {id}");
+    }
+    // It keeps nothing, so it is none any more.
+    let records = [Known::new("two", "old", true), Known::new("one", "a", true)];
+    let found = looked(&fakes, &records).await;
+    assert_eq!(found.as_deref(), Ok("one a"));
+}
+
+#[tokio::test]
+async fn a_provider_that_fails_hides_no_other_machine() {
+    let fakes = Fakes::new([("one", failing()), ("two", with(&[("b", "web")]))]);
+    assert_eq!(looked(&fakes, &[]).await, Ok("two b".to_owned()));
+    let providers = fakes.providers();
+    let answers = all_machines(&providers).await;
+    assert_eq!(answers.machines.len(), 1);
+    let problems: Vec<_> = answers.problems().collect();
+    assert_eq!(problems, ["plugin.one: API rate limit exceeded"]);
+    let all = providers.all().await;
+    assert!(!answers.is_whole(all[0]) && answers.is_whole(all[1]));
+    let error = missing("api", &answers).await;
+    assert_eq!(
+        error,
+        "no machine is called api\nplugin.one: API rate limit exceeded"
+    );
+
+    // The same for a part of one provider's machines.
+    let mut part = with(&[("a", "api")]);
+    part.problems = vec!["me/x is gone".to_owned()];
+    let fakes = Fakes::new([("one", part)]);
+    let providers = fakes.providers();
+    let answers = all_machines(&providers).await;
+    assert_eq!(answers.machines.len(), 1);
+    assert_eq!(
+        answers.problems().collect::<Vec<_>>(),
+        ["ONE: me/x is gone"]
+    );
+    assert!(!answers.is_whole(providers.all().await[0]));
+}
+
+#[tokio::test]
+async fn a_name_is_not_taken_for_another_machine() {
+    // Its own provider fails, and another one has a machine of that name.
+    let fakes = Fakes::new([("one", failing()), ("two", with(&[("b", "web")]))]);
+    let both = [Known::new("one", "a", true), Known::new("two", "b", true)];
+    for records in [&both[..1], &both] {
+        let error = looked(&fakes, records).await.expect_err("refused");
+        assert!(error.contains("rate limit"), "{error}");
+        assert!(error.contains("`bcode machine forget one/web`"), "{error}");
+        assert!(error.contains("PROVIDER/web"), "{error}");
+    }
+    let named = looked_for(&fakes, "two/web", Purpose::Use, &both[1..]).await;
+    assert_eq!(named.as_deref(), Ok("two b"));
+
+    let twice = Fakes::new([
+        ("one", with(&[("a", "web")])),
+        ("two", with(&[("b", "web")])),
+    ]);
+    assert_eq!(looked(&twice, &[]).await, Err(SEVERAL.to_owned()));
+    assert_eq!(looked(&twice, &both).await, Err(SEVERAL.to_owned()));
+    for purpose in [Purpose::Use, Purpose::Delete] {
+        let named = looked_for(&twice, "one/web", purpose, &[]).await;
+        assert_eq!(named.as_deref(), Ok("one a"));
+    }
+
+    // An earlier version noted neither the plugin nor the name.
+    let mut lists_nothing = with(&[]);
+    lists_nothing.problems = vec!["me/x cannot be read".to_owned()];
+    let fakes = Fakes::new([("one", lists_nothing), ("two", with(&[("b", "web")]))]);
+    let error = looked(&fakes, &[Known::new("one", "a", false)]).await;
+    assert!(error.expect_err("refused").contains("me/x"));
+    let of_the_other = looked(&fakes, &[Known::new("two", "c", false)]).await;
+    assert_eq!(of_the_other.as_deref(), Ok("two b"));
+
+    // The provider cannot even tell its identifier.
+    let fakes = Fakes::new([("one", failing()), ("two", with(&[("b", "web")]))]);
+    let error = looked(&fakes, &[Known::new("one", "a", false)]).await;
+    assert!(error.expect_err("refused").contains("`two/web`"));
+    let of_the_other = looked(&fakes, &[Known::new("two", "c", false)]).await;
+    assert_eq!(of_the_other.as_deref(), Ok("two b"));
+}
+
+#[tokio::test]
+async fn a_leftover_record_does_not_lock_out_another_machine() {
+    let unused = Fake {
+        not_set_up: true,
+        ..Fake::default()
+    };
+    let fakes = Fakes::new([("one", unused), ("two", with(&[("b", "web")]))]);
+    let both = [Known::new("one", "a", true), Known::new("two", "b", true)];
+    for purpose in [Purpose::Use, Purpose::Delete] {
+        for records in [&both[..1], &both] {
+            let found = looked_for(&fakes, "web", purpose, records).await;
+            assert_eq!(found.as_deref(), Ok("two b"));
+        }
+    }
+    // It may still be there, so that it is not kept quiet where there is no other.
+    let told = looked_for(&fakes, "api", Purpose::Use, &both[..1]).await;
+    let told = told.expect("missing");
+    assert!(told.starts_with("no machine is called api\napi is remembered as a machine of ONE"));
+    assert!(told.contains("`bcode machine forget one/api`"));
+}
+
+#[tokio::test]
+async fn nothing_is_deleted_while_a_provider_may_have_the_one_that_is_meant() {
+    let mut part = with(&[("a", "web")]);
+    part.problems = vec!["me/x cannot be read".to_owned()];
+    let fakes = Fakes::new([("one", failing()), ("two", with(&[("b", "web")]))]);
+    let partly = Fakes::new([("one", part), ("two", with(&[]))]);
+    for (fakes, named, problem) in [
+        (&fakes, "two/web", "plugin.one: API rate limit exceeded"),
+        (&partly, "one/web", "ONE: me/x cannot be read"),
+    ] {
+        assert!(looked(fakes, &[]).await.is_ok());
+        let gone = [Known::new("two", "gone", true)];
+        for records in [&[][..], &gone] {
+            let error = looked_for(fakes, "web", Purpose::Delete, records).await;
+            let error = error.expect_err("refused");
+            assert!(error.contains(problem), "{error}");
+            let command = format!("`bcode machine delete {named}`");
+            assert!(error.contains(&command), "{error}");
+        }
+        let found = looked_for(fakes, named, Purpose::Delete, &[]).await;
+        assert!(found.is_ok_and(|found| found.starts_with(&named[..3])));
+    }
+}
+
+#[tokio::test]
+async fn a_provider_can_be_named() {
+    let fakes = Fakes::new([("one", failing()), ("two", with(&[("b", "web")]))]);
+    let looked = async |name| looked_for(&fakes, name, Purpose::Use, &[]).await;
+    assert_eq!(
+        looked("two/api").await.as_deref(),
+        Ok("no machine is called two/api")
+    );
+    fakes.asked();
+    let error = looked("one/web").await.expect_err("does not answer");
+    assert!(error.contains("no provider is called one") && error.contains("rate limit"));
+    let asked = fakes.asked();
+    assert!(asked.iter().all(|asked| asked.ends_with("describe")));
+}
