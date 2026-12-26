@@ -36,7 +36,7 @@ use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-/// Maximum providers invoked concurrently for one federated search.
+/// Maximum providers invoked for one federated search; further ones are reported as failures.
 pub const MAX_FEDERATED_PROVIDERS: usize = 8;
 /// Maximum providers included in one complete historical-backfill operation.
 pub const MAX_COMPLETE_BACKFILL_PROVIDERS: usize = 64;
@@ -747,9 +747,10 @@ pub struct SessionSearchProviderInfo {
     pub status: SessionSearchStatus,
 }
 
-/// One provider that was discovered but could not report usable typed state.
+/// One failure of a provider, or of planning itself, at the given stage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSearchProviderFailure {
+    /// Provider plugin ID, or `policy` or `route` when the plan policy or a route was rejected.
     pub plugin_id: String,
     pub error: SessionSearchServiceError,
     #[serde(default)]
@@ -1494,7 +1495,7 @@ pub struct SessionSearchRecord {
     /// Zero-based ordinal when one canonical invocation is split into bounded search chunks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_ordinal: Option<u32>,
-    /// Total chunk count when known for the finalized canonical invocation.
+    /// Total chunk count for the finalized canonical invocation; set together with `chunk_ordinal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_count: Option<u32>,
     pub normalization_version: u16,
@@ -1899,7 +1900,8 @@ pub struct CompleteSessionSearchBackfillProgress {
     pub catalog_revision_started: u64,
     pub convergence_pass: usize,
     pub providers_completed: usize,
-    /// Sessions selected from bounded catalog pages during this convergence pass.
+    /// Sessions selected from bounded catalog pages during this convergence pass, counted once per
+    /// provider like the counters below.
     #[serde(default)]
     pub selected_sessions: usize,
     /// Selected sessions that reached a complete, incomplete, or failed result.

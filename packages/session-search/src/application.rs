@@ -75,7 +75,9 @@ pub trait SearchApplication: Sync {
     ) -> impl Future<
         Output = Result<crate::SessionSearchMaintenanceResponse, SearchApplicationFailure>,
     > + Send;
-    /// Explicitly rebuild the selected provider's derived state with required confirmation.
+    /// Explicitly recreate the selected provider's derived state empty, with required confirmation.
+    ///
+    /// Searches find nothing there until a backfill or new commits supply records again.
     /// This delegates the provider maintenance operation rather than implicitly repairing reads.
     /// Backfill admission/status/wait/cancel below are the distinct progress-bearing lifecycle;
     /// rebuild itself does not manufacture a cancellation handle or terminal backfill result.
