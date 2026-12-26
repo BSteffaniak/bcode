@@ -3579,6 +3579,9 @@ impl ModelMiddleware for RateLimitMiddleware {
 pub trait ModelMiddleware: Send + Sync {
     /// Transform or reject a complete model request before provider invocation.
     ///
+    /// Middleware can remove tools from the request; a removed tool is neither offered nor run.
+    /// Tools that the agent does not enable are dropped from the returned request.
+    ///
     /// # Errors
     ///
     /// Returns an error to stop the request before provider execution.
@@ -3925,6 +3928,76 @@ const fn bcode_error_origin(error: &BcodeError) -> &'static str {
         | BcodeError::StructuredRepairExhausted(_)
         | BcodeError::StructuredStreamingRepairsUnsupported { .. } => "structured_output",
         _ => "sdk",
+    }
+}
+
+/// Keep only the tools of `request` that `available` has, and return exactly those.
+fn narrow_offered_tools(
+    request: &mut AgentTurnRequest,
+    available: &UnifiedToolCatalog,
+) -> UnifiedToolCatalog {
+    let mut offered = UnifiedToolCatalog::new();
+    request.tools.retain(|definition| {
+        available
+            .find_tool(&definition.name)
+            .map(|tool| offered.insert(tool))
+            .is_some()
+    });
+    offered
+}
+
+/// Planner and tool catalog of one turn, kept in step with each other.
+///
+/// The host's planner may return another request for each round. As a planner, this narrows that
+/// request to the tools of the turn. As a catalog, it then resolves only the tools of the request
+/// planned last, which is the one that produced the calls being run.
+struct RoundTools {
+    planner: Arc<dyn ProviderRoundPlanner>,
+    turn: UnifiedToolCatalog,
+    round: Mutex<UnifiedToolCatalog>,
+}
+
+impl RoundTools {
+    fn new(planner: Arc<dyn ProviderRoundPlanner>, turn: UnifiedToolCatalog) -> Self {
+        Self {
+            planner,
+            turn,
+            round: Mutex::new(UnifiedToolCatalog::new()),
+        }
+    }
+
+    fn round(&self) -> std::sync::MutexGuard<'_, UnifiedToolCatalog> {
+        self.round
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl ProviderRoundPlanner for RoundTools {
+    fn plan_round<'a>(
+        &'a self,
+        context: ProviderRoundPlanContext<'a>,
+    ) -> RuntimeFuture<'a, ProviderRoundPlan> {
+        let plan = self.planner.plan_round(context);
+        Box::pin(async move {
+            let mut plan = plan.await?;
+            if let ProviderRoundPlan::Proceed { request }
+            | ProviderRoundPlan::RetryAfter { request, .. } = &mut plan
+            {
+                *self.round() = narrow_offered_tools(request, &self.turn);
+            }
+            Ok(plan)
+        })
+    }
+}
+
+impl ToolCatalog for RoundTools {
+    fn tools(&self) -> Vec<RegisteredTool> {
+        self.round().tools()
+    }
+
+    fn find_tool(&self, name: &str) -> Option<RegisteredTool> {
+        self.round().find_tool(name)
     }
 }
 
@@ -9368,7 +9441,7 @@ impl Agent {
         );
         async move {
             self.hooks.run_before_model(&context)?;
-            let request = self.middleware.before_request(
+            let (request, tool_catalog) = self.prepare_request(
                 self.turn_request_with_structured_output_messages_and_cancellation(
                     prompt,
                     structured_output,
@@ -9415,6 +9488,7 @@ impl Agent {
                 let runtime_response = Box::pin(self.run_provider_tool_loop(
                     provider,
                     request.clone(),
+                    tool_catalog,
                     Arc::clone(&self.invocation_event_sink),
                 ))
                 .await;
@@ -9662,13 +9736,13 @@ impl Agent {
             streaming = true,
         );
         let _request_enter = request_span.enter();
-        let request = self
+        let prepared = self
             .hooks
             .run_before_model(&context)
-            .and_then(|()| self.middleware.before_request(request));
+            .and_then(|()| self.prepare_request(request));
         let observer = Arc::new(SdkToolRoundObserver::new(self));
-        let request = match request {
-            Ok(request) => request,
+        let (request, tool_catalog) = match prepared {
+            Ok(prepared) => prepared,
             Err(error) => {
                 return ScopedAgentStream {
                     stream: None,
@@ -9708,10 +9782,14 @@ impl Agent {
                 };
             }
         };
+        let round_tools = Arc::new(RoundTools::new(
+            Arc::clone(&self.provider_round_planner),
+            tool_catalog,
+        ));
         let stream = self.runtime.run_streaming_provider_tool_loop(
             provider,
             request.clone(),
-            Arc::new(self.tool_catalog.clone()),
+            round_tools.clone(),
             authorization,
             invoker,
             self.permission_context(),
@@ -9720,7 +9798,7 @@ impl Agent {
             Arc::clone(&self.invocation_event_sink),
             self.invocation_capabilities.clone(),
             observer.clone(),
-            Arc::clone(&self.provider_round_planner),
+            round_tools,
         );
         ScopedAgentStream {
             stream: Some(stream),
@@ -9748,8 +9826,9 @@ impl Agent {
     /// delegates scheduling exactly once to the canonical runtime, and returns per-call results in
     /// provider order.
     ///
-    /// SDK tool hooks are not run, and calls resolve against every registered tool, including those
-    /// excluded by [`AgentBuilder::restrict_tools`] or [`AgentBuilder::read_only_tools`].
+    /// SDK tool hooks are not run. A call to a tool that this agent does not enable, such as one
+    /// excluded by [`AgentBuilder::restrict_tools`] or [`AgentBuilder::read_only_tools`], yields
+    /// [`RuntimeError::ToolNotFound`] as its per-call result.
     ///
     /// # Errors
     ///
@@ -9792,11 +9871,12 @@ impl Agent {
             .authorization_coordinator
             .as_deref()
             .unwrap_or(&policy_authorization);
+        let tool_catalog = self.effective_tool_catalog();
         let host_context = self.tool_host_context()?;
         let result = self
             .runtime
             .execute_prepared_tool_batch_with_host_context(
-                &self.tool_catalog,
+                &tool_catalog,
                 authorization,
                 invoker,
                 calls,
@@ -9822,11 +9902,12 @@ impl Agent {
             .await
     }
 
-    /// Execute a registered tool call through this agent's unified tool catalog.
+    /// Execute a tool call through the tools that this agent enables.
     ///
     /// # Errors
     ///
-    /// Returns an error when the tool is unknown, denied, or its handler fails.
+    /// Returns an error when the tool is unknown, not enabled for this agent, denied, or its
+    /// handler fails.
     pub async fn execute_tool_call(&self, call: &ToolCall) -> Result<ToolExecutionOutput> {
         let mut rounds = self.tool_round_state();
         self.execute_tool_call_with_round_state(call, &mut rounds)
@@ -9838,7 +9919,7 @@ impl Agent {
     /// # Errors
     ///
     /// Returns an error when the maximum number of tool rounds is exhausted, the tool is unknown,
-    /// denied, or its handler fails.
+    /// not enabled for this agent, denied, or its handler fails.
     pub async fn execute_tool_call_with_round_state(
         &self,
         call: &ToolCall,
@@ -9870,6 +9951,7 @@ impl Agent {
         &self,
         provider: &mut P,
         request: AgentTurnRequest,
+        tool_catalog: UnifiedToolCatalog,
         events: Arc<dyn TurnEventSink>,
     ) -> Result<AgentTurnResponse>
     where
@@ -9901,14 +9983,14 @@ impl Agent {
             .as_deref()
             .unwrap_or(&policy_authorization);
         let observer = SdkToolRoundObserver::new(self);
-        let effective_tool_catalog = self.effective_tool_catalog();
         let host_context = self.tool_host_context()?;
+        let round_tools = RoundTools::new(Arc::clone(&self.provider_round_planner), tool_catalog);
         let result = self
             .runtime
             .run_provider_tool_loop(
                 provider,
                 request,
-                &effective_tool_catalog,
+                &round_tools,
                 authorization,
                 invoker,
                 &self.permission_context(),
@@ -9917,7 +9999,7 @@ impl Agent {
                 events,
                 self.invocation_capabilities.clone(),
                 &observer,
-                self.provider_round_planner.as_ref(),
+                &round_tools,
             )
             .await;
         drop(default_invoker);
@@ -10024,55 +10106,63 @@ impl Agent {
         Ok(context)
     }
 
+    /// Run request middleware, then settle which tools the request may use.
+    ///
+    /// Every generation path offers and runs tools through this result: the request offers only
+    /// tools that this agent enables, and the catalog resolves only tools that the request offers.
+    /// Middleware can therefore narrow the enabled tools but not extend them.
+    fn prepare_request(
+        &self,
+        request: AgentTurnRequest,
+    ) -> Result<(AgentTurnRequest, UnifiedToolCatalog)> {
+        let mut request = self.middleware.before_request(request)?;
+        let catalog = narrow_offered_tools(&mut request, &self.effective_tool_catalog());
+        Ok((request, catalog))
+    }
+
+    /// Registered tools enabled by the active agent profile and this agent's own restrictions.
+    ///
+    /// A profile that enables tools by name enables only those. A profile that only switches tools
+    /// off leaves all others enabled.
     fn effective_tool_catalog(&self) -> UnifiedToolCatalog {
-        let enabled = self
-            .enabled_tool_definitions()
-            .into_iter()
-            .map(|definition| definition.name)
-            .collect::<BTreeSet<_>>();
+        let active_tools = active_tools_for(&self.policy_config);
         let mut catalog = UnifiedToolCatalog::new();
         for tool in self.tool_catalog.tools() {
-            if enabled.contains(&tool.definition.name) {
+            let name = &tool.definition.name;
+            if self.policy_config.tools.get(name) != Some(&false)
+                && (active_tools.is_empty() || active_tools.contains(name))
+                && self
+                    .tool_restriction
+                    .as_ref()
+                    .is_none_or(|tools| tools.contains(name))
+                && (!self.read_only_tools || self.declares_read_only(name))
+            {
                 catalog.insert(tool);
             }
         }
         catalog
     }
 
-    fn enabled_tool_definitions(&self) -> Vec<ToolDefinition> {
-        let active_tools = active_tools_for(&self.policy_config);
-        self.tool_catalog
-            .definitions()
-            .into_iter()
-            .filter(|definition| active_tools.is_empty() || active_tools.contains(&definition.name))
-            .filter(|definition| {
-                self.tool_restriction
-                    .as_ref()
-                    .is_none_or(|tools| tools.contains(&definition.name))
+    /// Whether an inline tool's policy preparation declares a web, read, or read-only operation.
+    fn declares_read_only(&self, tool_name: &str) -> bool {
+        self.inline_tool_policy_preparations
+            .get(tool_name)
+            .is_some_and(|prepare| {
+                let request = ToolPreparationRequest {
+                    invocation: ToolInvocationDescriptor {
+                        invocation_id: String::new(),
+                        tool_name: tool_name.to_owned(),
+                        arguments: serde_json::Value::Null,
+                    },
+                    host_context: Vec::new(),
+                };
+                matches!(
+                    prepare(&request).operation,
+                    ToolPolicyOperation::Web { .. }
+                        | ToolPolicyOperation::Read { .. }
+                        | ToolPolicyOperation::ReadOnly
+                )
             })
-            .filter(|definition| {
-                !self.read_only_tools
-                    || self
-                        .inline_tool_policy_preparations
-                        .get(&definition.name)
-                        .is_some_and(|prepare| {
-                            let request = ToolPreparationRequest {
-                                invocation: ToolInvocationDescriptor {
-                                    invocation_id: String::new(),
-                                    tool_name: definition.name.clone(),
-                                    arguments: serde_json::Value::Null,
-                                },
-                                host_context: Vec::new(),
-                            };
-                            matches!(
-                                prepare(&request).operation,
-                                ToolPolicyOperation::Web { .. }
-                                    | ToolPolicyOperation::Read { .. }
-                                    | ToolPolicyOperation::ReadOnly
-                            )
-                        })
-            })
-            .collect()
     }
 
     fn model_call_context(&self, prompt: String) -> ModelCallContext {
@@ -10130,7 +10220,7 @@ impl Agent {
             messages: Vec::new(),
             prompt,
             append_prompt: true,
-            tools: self.enabled_tool_definitions(),
+            tools: self.effective_tool_catalog().definitions(),
             tool_call_policy: self
                 .parallel_tool_capabilities
                 .negotiate(self.execution_options.parallel, self.tool_choice.clone()),
@@ -11084,9 +11174,8 @@ impl AgentBuilder {
     /// Restrict this agent to an exact set of tool names.
     ///
     /// This only narrows the tools enabled by the active agent profile; it cannot expose a tool
-    /// disabled by that profile. It limits the tools advertised to the model and those resolved by
-    /// non-streaming generation; streaming turns and the direct tool execution methods still
-    /// resolve calls to any registered tool.
+    /// disabled by that profile. It limits both the tools offered to the model and the tools that
+    /// generation, streaming, and the direct tool execution methods run.
     #[must_use]
     pub fn restrict_tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.tool_restriction = Some(tools.into_iter().map(Into::into).collect());
@@ -11096,9 +11185,8 @@ impl AgentBuilder {
     /// Restrict this agent to inline tools whose policy preparation declares a web, read, or
     /// read-only operation.
     ///
-    /// Plugin-backed tools are excluded, whatever their owners declare. As with
-    /// [`Self::restrict_tools`], streaming turns and the direct tool execution methods still
-    /// resolve calls to any registered tool.
+    /// Plugin-backed tools are excluded, whatever their owners declare. This limits the same paths
+    /// as [`Self::restrict_tools`].
     #[must_use]
     pub const fn read_only_tools(mut self) -> Self {
         self.read_only_tools = true;
