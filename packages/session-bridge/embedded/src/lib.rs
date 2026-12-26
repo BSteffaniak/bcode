@@ -36,14 +36,21 @@ pub fn embedded() -> Arc<dyn EmbeddedBcode> {
     Arc::new(Embedded)
 }
 
-/// Whether this process hosts the embedded Bcode.
+/// Whether this process hosts the embedded Bcode. Hosting begins with the first attach, before
+/// any daemon has started, and stays true after [`shutdown`].
 #[must_use]
 pub fn running() -> bool {
     EmbeddedDaemonHost::get().is_some()
 }
 
 /// Stop the embedded Bcode, if this process hosts one, waiting up to `wait` for it to release
-/// its sessions and plugins.
+/// its sessions and plugins. This is final: the embedded Bcode cannot be started again in this
+/// process.
+///
+/// # Panics
+///
+/// When this process hosts the embedded Bcode and this is awaited outside a Tokio runtime with
+/// its timer enabled.
 pub async fn shutdown(wait: Duration) {
     if let Some(host) = EmbeddedDaemonHost::get()
         && !host.shutdown(wait).await
@@ -79,7 +86,8 @@ fn host(options: &RuntimeOptions) -> Result<&'static EmbeddedDaemonHost, AttachE
     .map_err(|error| AttachError::Failed(error.to_string()))
 }
 
-/// Start (or find) the embedded daemon and serve the session bridge to it in-process.
+/// Register the embedded daemon host and serve the session bridge in-process. The daemon itself
+/// starts only once the bridge's client needs it and none answers.
 async fn attach(options: &RuntimeOptions) -> Result<Attached, AttachError> {
     let host = host(options)?;
     let (app_side, bridge_side) = tokio::io::duplex(BRIDGE_PIPE_BYTES);
