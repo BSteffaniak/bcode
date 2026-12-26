@@ -118,12 +118,13 @@ owner publishes, and other builds follow what it publishes (`bcode_session_feed`
   artifact, protocol, storage epoch, instance, process), whether it owns the session now, whether
   a model turn or runtime work is running, a generation, and the feed and event schema versions.
   It is rewritten atomically when work starts or stops and when the owner takes or gives up the
-  session. It lives beside the lease directory, not in it, because lease maintenance prunes the
-  records there.
+  session. A feed that is opened again takes the running work from the session itself. It lives
+  beside the lease directory, not in it, because lease maintenance prunes the records there.
 * `sessions/feed/<id>/events.jsonl`, the **session feed**: one record per committed event,
   appended after the commit, each with a SHA-256 checksum of the event's JSON, so a torn or
-  damaged line is never trusted (it reads as a gap). A gap record marks events the owner could not
-  publish (it lagged behind its commits). Past 8 MiB the file starts over with a gap record.
+  damaged line is never trusted (it reads as a gap). A gap record marks events the owner did not
+  publish: it lagged behind its commits, a write failed, or the next event does not follow the
+  last one in the file. Past 8 MiB the file starts over with a gap record.
 
 The daemon publishes every session it commits events for (`session_feed_publisher`). Readers
 follow with filesystem notifications, no timers:

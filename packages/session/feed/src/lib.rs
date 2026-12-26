@@ -16,7 +16,7 @@
 //! never affects the database. Readers follow it with filesystem notifications, without timers.
 
 use bcode_session_models::{
-    CURRENT_SESSION_EVENT_SCHEMA_VERSION, SessionEvent, SessionEventKind, SessionId,
+    CURRENT_SESSION_EVENT_SCHEMA_VERSION, SessionEvent, SessionEventKind, SessionId, WorkId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -72,8 +72,8 @@ pub struct ActivityMarker {
     /// Whether the owner holds the session (false once it released the feed). It stays true if
     /// the owner ended without releasing it, so it does not show that the owner is still alive.
     pub owning: bool,
-    /// Whether a model turn or runtime work is running, as far as the events published since the
-    /// owner's writer opened the feed show.
+    /// Whether a model turn or runtime work is running, from what was running when the owner's
+    /// writer opened the feed and the events published since.
     pub busy: bool,
     /// Increases with every marker one writer writes. A newly opened writer starts over at 0.
     pub generation: u64,
@@ -136,6 +136,13 @@ struct Work {
 }
 
 impl Work {
+    fn running(work: impl IntoIterator<Item = WorkId>) -> Self {
+        Self {
+            turns: BTreeSet::new(),
+            runtime: work.into_iter().map(|id| id.0).collect(),
+        }
+    }
+
     fn observe(&mut self, kind: &SessionEventKind) {
         match kind {
             SessionEventKind::ModelTurnStarted { turn_id, .. } => {
@@ -161,6 +168,53 @@ impl Work {
     }
 }
 
+/// The sequence of the last event in the file, if any is readable, and whether the last line was
+/// written completely.
+fn read_tail(events: &mut File) -> io::Result<(Option<u64>, bool)> {
+    let length = events.metadata()?.len();
+    let mut window = 64 * 1024;
+    loop {
+        let start = length.saturating_sub(window);
+        events.seek(io::SeekFrom::Start(start))?;
+        let mut tail = Vec::new();
+        io::Read::by_ref(events)
+            .take(length - start)
+            .read_to_end(&mut tail)?;
+        // The first line of a window that begins inside the file may be cut, and then does not
+        // parse as a record.
+        let last = tail
+            .rsplit(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Record>(line).ok())
+            .find_map(|record| record.seq);
+        if last.is_some() || start == 0 {
+            return Ok((last, tail.last() == Some(&b'\n')));
+        }
+        window *= 4;
+    }
+}
+
+/// End a last line that was not written completely, and find the sequence that follows the last
+/// event in the file: `None` for an empty file, 0 when it holds no readable event.
+fn repair_tail(events: &mut File) -> io::Result<Option<u64>> {
+    if events.metadata()?.len() == 0 {
+        return Ok(None);
+    }
+    let (last, complete) = read_tail(events)?;
+    if !complete {
+        events.write_all(b"\n")?;
+    }
+    Ok(Some(last.map_or(0, |last| last.saturating_add(1))))
+}
+
+/// Whether `session_id`'s feed already holds an event of `sequence` or a later one. `false` when
+/// the feed cannot be read.
+#[must_use]
+pub fn feed_reaches(sessions_root: &Path, session_id: SessionId, sequence: u64) -> bool {
+    File::open(feed_dir(sessions_root, session_id).join(EVENTS_FILE))
+        .and_then(|mut events| read_tail(&mut events))
+        .is_ok_and(|(last, _)| last.is_some_and(|last| last >= sequence))
+}
+
 /// Publishes one session's feed. Only the session's owning daemon writes it.
 #[derive(Debug)]
 pub struct FeedWriter {
@@ -170,39 +224,79 @@ pub struct FeedWriter {
     events: File,
     work: Work,
     marker: Option<ActivityMarker>,
+    /// The sequence after the last event in the file; `None` while the file is new. An event
+    /// beyond it means that some were missed.
+    next_sequence: Option<u64>,
 }
 
 impl FeedWriter {
     /// Open (or create) `session_id`'s feed under `sessions_root` as its owner, and mark it
-    /// owned. Earlier records stay: a reader skips what it has seen by sequence.
+    /// owned, and busy when any work is `running` in the session now. Earlier records stay: a
+    /// reader skips what it has seen by sequence. A last line that was not written completely
+    /// is ended, so that it reads as a gap and does not swallow the next record.
     ///
     /// # Errors
-    /// Returns an error when the feed directory or files cannot be created or written.
-    pub fn open(sessions_root: &Path, session_id: SessionId, owner: FeedOwner) -> io::Result<Self> {
+    /// Returns an error when the feed directory or files cannot be created, read or written.
+    pub fn open(
+        sessions_root: &Path,
+        session_id: SessionId,
+        owner: FeedOwner,
+        running: impl IntoIterator<Item = WorkId>,
+    ) -> io::Result<Self> {
         let dir = feed_dir(sessions_root, session_id);
         bcode_confined_fs::create_private_dir_all(&dir)?;
-        let events = OpenOptions::new()
+        let mut events = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(dir.join(EVENTS_FILE))?;
+        let next_sequence = repair_tail(&mut events)?;
         let mut writer = Self {
             dir,
             session_id,
             owner,
             events,
-            work: Work::default(),
+            work: Work::running(running),
             marker: None,
+            next_sequence,
         };
         writer.write_marker(true)?;
         Ok(writer)
     }
 
+    /// Whether the feed holds no records yet.
+    #[must_use]
+    pub const fn is_new(&self) -> bool {
+        self.next_sequence.is_none()
+    }
+
+    /// Whether this writer still writes the feed that readers see: no other daemon took the
+    /// feed over since, and its file was not replaced.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        let same_file = fs::metadata(self.dir.join(EVENTS_FILE))
+            .and_then(|there| Ok(identity(&there) == identity(&self.events.metadata()?)))
+            .unwrap_or(false);
+        same_file && self.owns_marker()
+    }
+
+    fn owns_marker(&self) -> bool {
+        fs::read(self.dir.join(MARKER_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ActivityMarker>(&bytes).ok())
+            .is_some_and(|marker| marker.owner == self.owner)
+    }
+
     /// Publish one committed event, and the marker when the session's work started or stopped.
+    /// A gap record goes before an event that does not follow the last one in the feed.
     ///
     /// # Errors
     /// Returns an error when the feed cannot be written; the session itself is unaffected. The
     /// event may then be missing from the feed: record that with [`Self::gap`].
     pub fn publish(&mut self, event: &SessionEvent) -> io::Result<()> {
+        if self.next_sequence.is_some_and(|next| event.sequence > next) {
+            self.gap()?;
+        }
         let json = serde_json::to_string(event).map_err(io::Error::other)?;
         let record = Record {
             v: FEED_FORMAT_VERSION,
@@ -212,6 +306,8 @@ impl FeedWriter {
             gap: false,
         };
         self.append(&record)?;
+        let next = event.sequence.saturating_add(1);
+        self.next_sequence = Some(self.next_sequence.map_or(next, |known| known.max(next)));
         let busy = self.work.busy();
         self.work.observe(&event.kind);
         if self.work.busy() != busy {
@@ -235,11 +331,15 @@ impl FeedWriter {
         })
     }
 
-    /// Give the session up: the marker says it is no longer owned, and not busy.
+    /// Give the session up: the marker says it is no longer owned, and not busy. The marker of
+    /// another daemon that owns the session by now stays.
     ///
     /// # Errors
     /// Returns an error when the marker cannot be written.
     pub fn release(mut self) -> io::Result<()> {
+        if !self.owns_marker() {
+            return Ok(());
+        }
         self.work = Work::default();
         self.write_marker(false)
     }

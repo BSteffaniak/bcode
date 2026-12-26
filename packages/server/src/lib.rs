@@ -5117,6 +5117,10 @@ async fn run_constructed_server_inner(
     state.start_catalog_event_forwarder().await;
     state.start_session_search_ingestion().await;
     start_catalog_refresh(&state).await;
+    // Before anything commits events: recovery does, for work that feeds show as running.
+    if let Some(sessions_root) = state.sessions.store_root() {
+        session_feed_publisher::start(&state, sessions_root);
+    }
     orphan_recovery::start(&state).await;
     // Background jobs outlive daemons; follow the ones no live daemon follows.
     background_jobs::start(&state);
@@ -5130,9 +5134,6 @@ async fn run_constructed_server_inner(
         state
             .start_idle_shutdown_watcher(Duration::from_secs(daemon.idle_shutdown_after_secs))
             .await;
-    }
-    if let Some(sessions_root) = state.sessions.store_root() {
-        session_feed_publisher::start(&state, sessions_root);
     }
     start_termination_signal_watcher(&state);
     let phase = bcode_metrics::startup::phase("server.agent_registration");

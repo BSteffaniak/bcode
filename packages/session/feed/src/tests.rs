@@ -41,7 +41,7 @@ async fn next(follower: &mut FeedFollower) -> FeedUpdate {
 async fn a_follower_sees_the_owner_and_each_committed_event_in_order() {
     let root = tempfile::tempdir().expect("root");
     let session = SessionId::new();
-    let mut writer = FeedWriter::open(root.path(), session, owner()).expect("writer");
+    let mut writer = FeedWriter::open(root.path(), session, owner(), []).expect("writer");
     writer
         .publish(&event(session, 0, renamed("one")))
         .expect("publish");
@@ -63,7 +63,7 @@ async fn a_follower_sees_the_owner_and_each_committed_event_in_order() {
 async fn work_starting_and_stopping_rewrites_the_marker_and_release_ends_ownership() {
     let root = tempfile::tempdir().expect("root");
     let session = SessionId::new();
-    let mut writer = FeedWriter::open(root.path(), session, owner()).expect("writer");
+    let mut writer = FeedWriter::open(root.path(), session, owner(), []).expect("writer");
     writer
         .publish(&event(
             session,
@@ -103,7 +103,7 @@ async fn work_starting_and_stopping_rewrites_the_marker_and_release_ends_ownersh
 async fn seen_events_are_skipped_and_torn_or_damaged_lines_are_never_trusted() {
     let root = tempfile::tempdir().expect("root");
     let session = SessionId::new();
-    let mut writer = FeedWriter::open(root.path(), session, owner()).expect("writer");
+    let mut writer = FeedWriter::open(root.path(), session, owner(), []).expect("writer");
     for sequence in 0..3 {
         writer
             .publish(&event(session, sequence, renamed("name")))
@@ -180,7 +180,7 @@ fn a_newer_build_is_reported_not_guessed() {
 async fn a_rotated_feed_is_read_from_its_start_with_a_gap() {
     let root = tempfile::tempdir().expect("root");
     let session = SessionId::new();
-    let mut writer = FeedWriter::open(root.path(), session, owner()).expect("writer");
+    let mut writer = FeedWriter::open(root.path(), session, owner(), []).expect("writer");
     writer
         .publish(&event(session, 0, renamed("before")))
         .expect("publish");
@@ -193,4 +193,103 @@ async fn a_rotated_feed_is_read_from_its_start_with_a_gap() {
         .expect("publish");
     assert_eq!(next(&mut follower).await, FeedUpdate::Gap);
     assert!(matches!(next(&mut follower).await, FeedUpdate::Event(event) if event.sequence == 1));
+}
+
+fn started(turn: &str) -> SessionEventKind {
+    SessionEventKind::ModelTurnStarted {
+        turn_id: turn.into(),
+    }
+}
+
+/// What a new follower reads after the marker, up to the last record.
+async fn records(root: &Path, session: SessionId, count: usize) -> Vec<Option<u64>> {
+    let mut follower = FeedFollower::open(root, session, None).expect("follower");
+    assert!(matches!(next(&mut follower).await, FeedUpdate::Marker(_)));
+    let mut records = Vec::new();
+    for _ in 0..count {
+        records.push(match next(&mut follower).await {
+            FeedUpdate::Event(event) => Some(event.sequence),
+            FeedUpdate::Gap => None,
+            other => panic!("unexpected {other:?}"),
+        });
+    }
+    assert!(follower.pending.is_empty());
+    records
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torn_last_line_is_a_gap_and_does_not_swallow_the_next_record() {
+    let root = tempfile::tempdir().expect("root");
+    let session = SessionId::new();
+    let mut writer = FeedWriter::open(root.path(), session, owner(), []).expect("writer");
+    writer
+        .publish(&event(session, 0, renamed("whole")))
+        .expect("publish");
+    drop(writer);
+    let path = feed_dir(root.path(), session).join(EVENTS_FILE);
+    let mut file = OpenOptions::new().append(true).open(&path).expect("open");
+    write!(file, "{{\"v\":1,\"seq\":1,\"sum\":\"").expect("torn");
+    drop(file);
+    let mut writer = FeedWriter::open(root.path(), session, owner(), []).expect("reopened");
+    assert!(!writer.is_new());
+    writer
+        .publish(&event(session, 1, renamed("again")))
+        .expect("publish");
+    assert_eq!(
+        records(root.path(), session, 3).await,
+        [Some(0), None, Some(1)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_that_does_not_follow_the_last_one_comes_after_a_gap() {
+    let root = tempfile::tempdir().expect("root");
+    let session = SessionId::new();
+    let mut writer = FeedWriter::open(root.path(), session, owner(), []).expect("writer");
+    // A feed may begin after the session did; an event larger than the first look at the tail.
+    let large = "x".repeat(200 * 1024);
+    for (sequence, name) in [(4, "first"), (5, large.as_str())] {
+        writer
+            .publish(&event(session, sequence, renamed(name)))
+            .expect("publish");
+    }
+    drop(writer);
+    let mut writer = FeedWriter::open(root.path(), session, owner(), []).expect("reopened");
+    writer
+        .publish(&event(session, 6, renamed("next")))
+        .expect("publish");
+    writer
+        .publish(&event(session, 9, renamed("later")))
+        .expect("publish");
+    assert_eq!(
+        records(root.path(), session, 5).await,
+        [Some(4), Some(5), Some(6), None, Some(9)]
+    );
+}
+
+#[test]
+fn a_reopened_feed_shows_the_work_that_runs_and_leaves_the_marker_of_a_new_owner() {
+    let root = tempfile::tempdir().expect("root");
+    let session = SessionId::new();
+    let marker = || {
+        read_marker(root.path(), session)
+            .expect("readable")
+            .expect("marker")
+    };
+    let mut writer = FeedWriter::open(root.path(), session, owner(), []).expect("writer");
+    writer
+        .publish(&event(session, 0, started("turn")))
+        .expect("publish");
+    drop(writer);
+    let running = [WorkId::new("work")];
+    let writer = FeedWriter::open(root.path(), session, owner(), running).expect("reopened");
+    assert!(marker().busy && writer.is_current());
+    let next_owner = FeedOwner {
+        daemon_instance_id: Some("instance-b".into()),
+        ..owner()
+    };
+    let _next = FeedWriter::open(root.path(), session, next_owner.clone(), []).expect("next");
+    assert!(!writer.is_current());
+    writer.release().expect("release");
+    assert!(marker().owning && marker().owner == next_owner);
 }

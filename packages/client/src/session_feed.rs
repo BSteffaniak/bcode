@@ -134,6 +134,7 @@ mod tests {
             &sessions_root,
             session,
             owner(bcode_ipc::BUILD_FINGERPRINT, std::process::id()),
+            [],
         )
         .expect("ours");
         assert!(matches!(
@@ -147,6 +148,7 @@ mod tests {
             &sessions_root,
             other,
             owner("another-build", std::process::id()),
+            [],
         )
         .expect("theirs");
         assert!(matches!(
@@ -155,8 +157,13 @@ mod tests {
         ));
         // An owner that crashed without giving the session up is no owner.
         let stale = SessionId::new();
-        let _stale = FeedWriter::open(&sessions_root, stale, owner("another-build", u32::MAX - 1))
-            .expect("stale");
+        let _stale = FeedWriter::open(
+            &sessions_root,
+            stale,
+            owner("another-build", u32::MAX - 1),
+            [],
+        )
+        .expect("stale");
         assert_eq!(client.session_owner(stale), SessionOwner::None);
         assert!(client.follow_session_feed(other, None).is_ok());
     }
