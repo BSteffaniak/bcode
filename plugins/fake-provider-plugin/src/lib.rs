@@ -77,6 +77,11 @@ const LAST_TOOL_RESULT_PLACEHOLDER: &str = "{{last_tool_result:";
 ///
 /// Passed as JSON in the `fake_event_script` provider setting. A turn rejects a script without
 /// steps, with more than 1024 steps, or with an empty gate name.
+///
+/// The turn emits `TurnStarted` itself and stays open until a step emits `TurnFinished` or
+/// `Cancelled`, or the call is cancelled. `fake_event_script` replays on every request, including
+/// those returning a tool result. The cache models of [`prompt_cache`] ignore scripts except on
+/// compaction requests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FakeProviderEventScript {
@@ -207,8 +212,9 @@ pub fn fake_compaction_summary_signal_started(key: &str) -> bool {
 
 /// Return the last provider-visible parallel tool-call policy observed by the fake adapter.
 ///
-/// `true` only when that request explicitly enabled parallel calls. Rejected requests and turns
-/// served by the cache simulator are not observed.
+/// `true` only when that request explicitly enabled parallel calls. Requests that fail request
+/// validation or credential persistence, and turns served by the cache simulator, are not
+/// observed; a request refused for `fake_expected_parallel_tool_policy` is.
 #[cfg(feature = "script-controls")]
 #[must_use]
 pub fn fake_last_parallel_tool_policy() -> bool {
@@ -2057,9 +2063,9 @@ fn fake_array_for_schema(schema: &serde_json::Value, depth: usize) -> Option<ser
 /// Detect model parameters this provider does not implement.
 ///
 /// The guard exists to catch the host sending sampling parameters the provider never advertised.
-/// Reasoning controls are cleared before comparison, as is `max_output_tokens`, which this
-/// provider reports in its model list and therefore must accept when the host resolves it into a
-/// request.
+/// Reasoning effort and summary are cleared before comparison, as is `max_output_tokens`, which
+/// this provider reports in its model list and therefore must accept when the host resolves it
+/// into a request.
 fn unsupported_fake_sampling_parameters(
     parameters: &bcode_model::ModelParameters,
 ) -> Option<(&'static str, &'static str)> {

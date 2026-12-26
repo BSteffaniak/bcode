@@ -375,6 +375,10 @@ pub fn validate(
 /// with tool choice `None`, is a short text reply. Usage always comes from the simulator so cache
 /// accounting reflects the real prefix. A failure is pushed as an `Error` event and an errored
 /// finish.
+///
+/// Without `root`, cache state lives in `store`. With it, state persists on disk in that
+/// directory, which must be absolute and is created if missing; a concurrent holder of its lock
+/// is a failure, not a wait.
 pub fn serve_turn(
     profile: &PromptCacheSimulatorProfile,
     request: &ModelTurnRequest,
