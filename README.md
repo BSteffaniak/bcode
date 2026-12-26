@@ -18,7 +18,7 @@ The same provider, tool, and session building blocks are available as a lean Rus
 
 ## Run Bcode
 
-Bcode currently requires the [stable Rust toolchain](https://www.rust-lang.org/tools/install) and a source build:
+Bcode currently requires a source build with the [stable Rust toolchain](https://www.rust-lang.org/tools/install) and [Node.js](https://nodejs.org/) 20.19+ or 22.12+ with npm, which the build helper uses to build the embedded X-ray web assets:
 
 ```sh
 git clone https://github.com/BSteffaniak/bcode.git
