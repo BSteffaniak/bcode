@@ -3886,7 +3886,8 @@ fn validate_tool_host_context(host_context: &[bcode_tool::ToolHostContextEntry])
 /// Strict provider dialects require every declared property, so an optional argument the model
 /// leaves out arrives as `null`. Those `null`s are removed before preparation, permission
 /// checks and invocation see the arguments; values the tool schema accepts are unchanged.
-fn canonical_tool_call(call: &ToolCall, definition: &ToolDefinition) -> ToolCall {
+#[must_use]
+pub fn canonical_tool_call(call: &ToolCall, definition: &ToolDefinition) -> ToolCall {
     ToolCall {
         arguments: bcode_model_schema::omit_null_optional_properties(
             &definition.input_schema,

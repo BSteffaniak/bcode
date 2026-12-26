@@ -3569,7 +3569,7 @@ fn anthropic_content_blocks(
                 }));
             }
             ContentBlock::ToolCall { call } => blocks.push(serde_json::json!({
-                "type": "tool_use", "id": call.id, "name": bedrock_tool_name(&call.name), "input": call.arguments,
+                "type": "tool_use", "id": call.id, "name": bedrock_tool_name(&call.name), "input": tool_use_input(&call.arguments),
             })),
             ContentBlock::ToolResult { result } => {
                 let mut content = Vec::with_capacity(result.content.len() + 1);
@@ -4073,7 +4073,7 @@ fn bedrock_content_blocks(
                     ToolUseBlock::builder()
                         .tool_use_id(call.id.clone())
                         .name(bedrock_tool_name(&call.name))
-                        .input(json_value_to_document(&call.arguments))
+                        .input(json_value_to_document(&tool_use_input(&call.arguments)))
                         .build()
                         .map_err(|error| build_error(&error))?,
                 ));
@@ -4331,6 +4331,17 @@ fn original_tool_name(name: &str, name_map: &BTreeMap<String, String>) -> String
         .get(name)
         .cloned()
         .unwrap_or_else(|| name.to_string())
+}
+
+/// The recorded arguments of a call as tool use input, which must be an object.
+///
+/// Arguments of another kind were rejected before the tool ran; its error result says so.
+fn tool_use_input(arguments: &serde_json::Value) -> serde_json::Value {
+    if arguments.is_object() {
+        arguments.clone()
+    } else {
+        serde_json::json!({})
+    }
 }
 
 fn bedrock_tool_name(name: &str) -> String {
@@ -11508,6 +11519,19 @@ mod tests {
 
         assert_eq!(models[0].context_window, None);
         assert_eq!(models[0].max_output_tokens, None);
+    }
+
+    #[test]
+    fn rejected_arguments_are_replayed_as_an_object() {
+        for arguments in [
+            serde_json::Value::Null,
+            serde_json::json!("text"),
+            serde_json::json!(["list"]),
+        ] {
+            assert_eq!(tool_use_input(&arguments), serde_json::json!({}));
+        }
+        let arguments = serde_json::json!({"path": null});
+        assert_eq!(tool_use_input(&arguments), arguments);
     }
 
     #[test]
