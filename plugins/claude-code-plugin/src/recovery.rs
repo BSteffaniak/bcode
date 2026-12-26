@@ -65,7 +65,7 @@ fn validate_release(
 /// The resumed process is launched with `--resume=<native id>` (never `--continue` or
 /// most-recent selection) and with stdin input only: the native CLI sends nothing until
 /// the host submits a new turn. The resumed normalizer starts with `fresh = false`, so
-/// execution coverage is unknown until native evidence re-establishes it; unresolved
+/// execution coverage stays unknown for the life of that process; unresolved
 /// prior work is never replayed or certified from identity alone.
 /// # Errors
 /// Rejects invalid selection, mismatched instance/generation or an unusable native version.
