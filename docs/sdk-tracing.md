@@ -35,6 +35,9 @@ Events use the `event` field as their stable identity:
 * `bcode.retry_scheduled`: `turn_id`, `provider_id`, `model_id`, `round`, `attempt`, and `delay_ms`.
 * `bcode.cache_lookup`: `cache_hit`, `provider_id`, and `model_id`.
 * `bcode.cache_store`: `provider_id` and `model_id`.
+* `bcode.cache_store_failed`: `cache_failure`, `provider_id`, and `model_id`. The call still
+  returned its answer. `cache_failure` is `ownership_lost`, `adapter_error`, or `panic`; the
+  adapter's own text is excluded.
 * `bcode.cache_bypass`: `provider_id` and `model_id`.
 * `bcode.usage`: provider-reported `input_tokens`, `output_tokens`, `total_tokens`,
   `cached_input_tokens`, `cache_write_input_tokens`, `reasoning_tokens`, and `usage_available`.
@@ -64,13 +67,13 @@ The lean SDK has no OpenTelemetry or metrics dependency. Applications opt in exp
   application-owned `bcode_metrics::MetricsRegistry`.
 
 The metrics adapter derives request/provider/tool latency, active streams, retries and delay,
-application/provider rate limits, cache hit/miss/store/bypass, cancellations, structured errors,
-provider-reported token buckets, and estimated cost micros. Labels are intentionally bounded to
-provider/model/operation/tool name/error category/limiter/currency/pricing source/streaming status.
-Prompts, transcript content, tool inputs/results, provider extensions, cache keys, session/turn IDs,
-error messages, and credentials are never metric labels. Cost metrics are labeled `estimated` and
-include pricing source and currency; unavailable usage or pricing increments explicit unavailable
-counters rather than fabricating zero spend.
+application/provider rate limits, cache hit/miss/store/store failure/bypass, cancellations,
+structured errors, provider-reported token buckets, and estimated cost micros. Labels are
+intentionally bounded to provider/model/operation/tool name/error category/limiter/cache failure
+category/currency/pricing source/streaming status. Prompts, transcript content, tool inputs/results,
+provider extensions, cache keys, session/turn IDs, error messages, and credentials are never metric
+labels. Cost metrics are labeled `estimated` and include pricing source and currency; unavailable
+usage or pricing increments explicit unavailable counters rather than fabricating zero spend.
 
 A deterministic subscriber test validates every documented span/event, required correlation field,
 stream-task span propagation, retry/cache behavior, session wrapping, tool IDs, and cancellation.

@@ -42,7 +42,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
+// The response cache measures expiry on the clock its waits sleep on.
+use switchy::unsync::time::Instant;
 use thiserror::Error;
 use tracing::Instrument as _;
 
@@ -2449,6 +2451,10 @@ pub enum BcodeError {
     /// Response cache lookup, storage, or coordination failed.
     #[error("response cache error: {0}")]
     Cache(String),
+    /// A response cache refused to store because another owner replaced the reservation, or an
+    /// invalidation revoked it.
+    #[error("response cache error: cache reservation is no longer owned")]
+    CacheReservationLost,
     /// Application-owned rate limiter denied a model request.
     #[error("application rate limiter {limiter_id} denied the request: {reason}")]
     RateLimited {
@@ -2721,7 +2727,7 @@ pub enum ModelResponseCachePrivacy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ModelResponseCacheStatus {
-    /// No cache was configured or policy bypassed it.
+    /// No cache was configured, policy bypassed it, or the cache could not store this response.
     #[default]
     Bypassed,
     /// Cache miss; this response was produced by provider/tool execution and stored successfully.
@@ -2812,7 +2818,8 @@ pub trait ModelResponseCache: Send + Sync {
         self.get(request)
     }
 
-    /// Complete an owned miss. Fenced adapters reject revoked or replaced owners.
+    /// Complete an owned miss. Fenced adapters reject revoked or replaced owners with
+    /// [`BcodeError::CacheReservationLost`].
     ///
     /// Legacy adapters delegate to `put`.
     /// # Errors
@@ -2839,6 +2846,24 @@ pub trait ModelResponseCache: Send + Sync {
         _response: &'a GenerateTextResponse,
         _reservation: &'a ModelResponseCacheReservation,
     ) -> Option<ModelResponseCacheStoreFuture<'a>> {
+        None
+    }
+
+    /// Extend the lease of an owned miss while its request is still being answered.
+    ///
+    /// The SDK calls this when it acquires a miss and again after each returned interval, until
+    /// provider and tool work ends. Return the time until the next renewal, well within the
+    /// lease, or `None` when nothing is left to renew: the adapter has no expiring lease, or the
+    /// acquisition was revoked or replaced. The SDK stops renewing after `None`.
+    ///
+    /// This runs on the async executor and must not block. The default suits adapters whose
+    /// reservations do not expire. An adapter whose leases expire must implement it, or a
+    /// follower can repeat a request that is still running.
+    fn renew_reserved(
+        &self,
+        _request: &AgentTurnRequest,
+        _reservation: &ModelResponseCacheReservation,
+    ) -> Option<Duration> {
         None
     }
 
@@ -2876,13 +2901,14 @@ pub trait ModelResponseCache: Send + Sync {
 
     /// Store a completed response for this request.
     ///
+    /// The SDK logs a failure and still returns the response to its caller.
+    ///
     /// Responses include complete ordered steps, tool results, provider metadata, and usage. Cache
     /// hits preserve those values; provider usage remains historical and is not billed again.
     ///
     /// # Errors
     ///
-    /// Returns an error when cache storage fails and the application treats that failure as
-    /// terminal.
+    /// Returns an error when cache storage fails.
     fn put(&self, request: &AgentTurnRequest, response: &GenerateTextResponse) -> Result<()>;
 
     /// Abort a miss reservation after provider/tool/cache processing fails.
@@ -2952,11 +2978,13 @@ impl InMemoryModelResponseCache {
         }
     }
 
-    /// Configure how long a miss leader holds its reservation, 30 seconds by default.
+    /// Configure how long a miss leader holds its reservation without renewal, 30 seconds by
+    /// default.
     ///
-    /// After this, a follower can replace the leader, and storing the leader's response fails with
-    /// [`BcodeError::Cache`], which fails its generation. Set it longer than generation takes;
-    /// zero makes every cache miss fail this way.
+    /// The SDK renews the reservation while generation runs, so this need not cover the whole
+    /// generation. It bounds how long followers wait for a leader that stopped without releasing
+    /// its reservation; after this a follower can replace the leader, whose response is then no
+    /// longer stored. Zero lets every follower replace the leader at once.
     /// A duration exceeding the selected clock's range returns [`BcodeError::Cache`] when
     /// acquiring a miss reservation.
     #[must_use]
@@ -3062,6 +3090,29 @@ impl ModelResponseCache for InMemoryModelResponseCache {
         self.store_response(request, response, Some(reservation))
     }
 
+    fn renew_reserved(
+        &self,
+        request: &AgentTurnRequest,
+        reservation: &ModelResponseCacheReservation,
+    ) -> Option<Duration> {
+        if self.single_flight_timeout.is_zero() {
+            return None;
+        }
+        let key = Self::key(request).ok()?;
+        let mut state = self.state.lock().ok()?;
+        if !state
+            .reservations
+            .get(&key)
+            .is_some_and(|owner| owner.same_acquisition(reservation))
+        {
+            return None;
+        }
+        let expires = Instant::now().checked_add(self.single_flight_timeout)?;
+        state.in_flight.insert(key, expires);
+        drop(state);
+        Some(self.single_flight_timeout / 3)
+    }
+
     fn abort_reserved(
         &self,
         request: &AgentTurnRequest,
@@ -3151,7 +3202,7 @@ impl InMemoryModelResponseCache {
             if request.cancellation.is_cancelled() {
                 return Err(BcodeError::Runtime(RuntimeError::Cancelled));
             }
-            let now = switchy::time::instant_now();
+            let now = Instant::now();
             if let Some(entry) = state.entries.get(&key) {
                 if entry.expires_at > now {
                     return Ok(CacheLookupStep::Ready(Some(Box::new(
@@ -3219,6 +3270,7 @@ impl InMemoryModelResponseCache {
         if request.cancellation.is_cancelled() {
             return Err(BcodeError::Runtime(RuntimeError::Cancelled));
         }
+        // An expired lease only lets a follower take over. Until one does, the owner may store.
         let owns_reservation = reservation.map_or_else(
             || !state.reservations.contains_key(&key),
             |reservation| {
@@ -3226,18 +3278,12 @@ impl InMemoryModelResponseCache {
                     .reservations
                     .get(&key)
                     .is_some_and(|owner| owner.same_acquisition(reservation))
-                    && state
-                        .in_flight
-                        .get(&key)
-                        .is_some_and(|expiry| *expiry > switchy::time::instant_now())
             },
         );
         if !owns_reservation {
-            return Err(BcodeError::Cache(
-                "cache reservation is no longer owned".into(),
-            ));
+            return Err(BcodeError::CacheReservationLost);
         }
-        let expires_at = switchy::time::instant_now()
+        let expires_at = Instant::now()
             .checked_add(self.ttl)
             .ok_or_else(|| BcodeError::Cache("cache TTL exceeds clock range".into()))?;
         state.next_sequence = state.next_sequence.saturating_add(1);
@@ -3297,6 +3343,49 @@ fn record_cache_store(request: &AgentTurnRequest) {
     );
 }
 
+/// Why a response was not stored, without any text from the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheStoreFailure {
+    /// The request was cancelled before storage ended.
+    Cancelled,
+    /// The adapter reported that this request no longer owns the reservation.
+    OwnershipLost,
+    /// The adapter returned another error.
+    Adapter,
+    /// The adapter panicked.
+    Panic,
+}
+
+impl CacheStoreFailure {
+    const fn category(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::OwnershipLost => "ownership_lost",
+            Self::Adapter => "adapter_error",
+            Self::Panic => "panic",
+        }
+    }
+}
+
+impl From<BcodeError> for CacheStoreFailure {
+    fn from(error: BcodeError) -> Self {
+        match error {
+            BcodeError::CacheReservationLost => Self::OwnershipLost,
+            _ => Self::Adapter,
+        }
+    }
+}
+
+fn record_cache_store_failure(request: &AgentTurnRequest, failure: CacheStoreFailure) {
+    tracing::warn!(
+        target: "bcode::sdk",
+        event = "bcode.cache_store_failed",
+        cache_failure = failure.category(),
+        provider_id = request.provider_plugin_id.as_deref().unwrap_or(""),
+        model_id = %request.model_id,
+    );
+}
+
 fn record_cost_estimate(
     request: &AgentTurnRequest,
     pricing: Option<&ModelPricingInfo>,
@@ -3349,16 +3438,54 @@ struct ResponseCacheMiss {
     completed: bool,
 }
 
+/// Shortest wait between two lease renewals, whatever interval an adapter asks for.
+const MIN_CACHE_LEASE_RENEWAL_INTERVAL: Duration = Duration::from_millis(1);
+
 impl ResponseCacheMiss {
-    fn store(mut self, response: &GenerateTextResponse) -> Result<()> {
+    fn renew(&self) -> Option<Duration> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.cache.renew_reserved(&self.request, &self.reservation)
+        }))
+        .unwrap_or_else(|_| {
+            tracing::error!(
+                target: "bcode::sdk",
+                event = "bcode.cache_renew_failed",
+                "cache renewal callback panicked; a follower may repeat this request"
+            );
+            None
+        })
+    }
+
+    /// Drive `work` to completion, renewing this miss's lease for as long as `work` is polled.
+    async fn hold_during<F>(&self, work: F) -> F::Output
+    where
+        F: std::future::Future + Unpin,
+    {
+        let renewal = async {
+            while let Some(interval) = self.renew() {
+                switchy::unsync::time::sleep(interval.max(MIN_CACHE_LEASE_RENEWAL_INTERVAL)).await;
+            }
+            std::future::pending::<std::convert::Infallible>().await
+        };
+        switchy::unsync::select! {
+            biased;
+            output = work => output,
+            never = renewal => match never {},
+        }
+    }
+
+    fn store(
+        mut self,
+        response: &GenerateTextResponse,
+    ) -> std::result::Result<(), CacheStoreFailure> {
         if self.request.cancellation.is_cancelled() {
-            return Err(BcodeError::Runtime(RuntimeError::Cancelled));
+            return Err(CacheStoreFailure::Cancelled);
         }
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.cache
                 .put_reserved(&self.request, response, &self.reservation)
         }))
-        .map_err(|_| BcodeError::Cache("cache storage task failed".into()))??;
+        .map_err(|_| CacheStoreFailure::Panic)??;
         self.completed = true;
         Ok(())
     }
@@ -3453,10 +3580,10 @@ async fn response_cache_get(
 async fn response_cache_put(
     mut miss: ResponseCacheMiss,
     response: GenerateTextResponse,
-) -> Result<()> {
+) -> std::result::Result<(), CacheStoreFailure> {
     let cancellation = miss.request.cancellation.clone();
     if cancellation.is_cancelled() {
-        return Err(BcodeError::Runtime(RuntimeError::Cancelled));
+        return Err(CacheStoreFailure::Cancelled);
     }
     {
         use futures::FutureExt as _;
@@ -3464,13 +3591,13 @@ async fn response_cache_put(
             miss.cache
                 .put_reserved_async(&miss.request, &response, &miss.reservation)
         }))
-        .map_err(|_| BcodeError::Cache("cache storage task failed".into()))?;
+        .map_err(|_| CacheStoreFailure::Panic)?;
         if let Some(storage) = asynchronous {
             switchy::unsync::select! {
                 biased;
-                () = cancellation.cancelled() => return Err(BcodeError::Runtime(RuntimeError::Cancelled)),
+                () = cancellation.cancelled() => return Err(CacheStoreFailure::Cancelled),
                 result = std::panic::AssertUnwindSafe(storage).catch_unwind() => result
-                    .map_err(|_| BcodeError::Cache("cache storage task failed".into()))??,
+                    .map_err(|_| CacheStoreFailure::Panic)??,
             }
             miss.completed = true;
             return Ok(());
@@ -3479,10 +3606,31 @@ async fn response_cache_put(
     let storage = switchy::unsync::task::spawn_blocking(move || miss.store(&response));
     switchy::unsync::select! {
         biased;
-        () = cancellation.cancelled() => Err(BcodeError::Runtime(RuntimeError::Cancelled)),
+        () = cancellation.cancelled() => Err(CacheStoreFailure::Cancelled),
         result = storage => result
-            .map_err(|_| BcodeError::Cache("cache storage task failed".into()))?,
+            .map_err(|_| CacheStoreFailure::Panic)?,
     }
+}
+
+/// Store an answer whose status is already `Stored`, and return it with the status that holds.
+///
+/// The model answered and was paid, so only cancellation of the request loses the answer.
+async fn store_answer(
+    miss: ResponseCacheMiss,
+    request: &AgentTurnRequest,
+    mut response: GenerateTextResponse,
+) -> Result<GenerateTextResponse> {
+    match response_cache_put(miss, response.clone()).await {
+        Ok(()) => record_cache_store(request),
+        Err(_) if request.cancellation.is_cancelled() => {
+            return Err(BcodeError::Runtime(RuntimeError::Cancelled));
+        }
+        Err(failure) => {
+            response.cache_status = ModelResponseCacheStatus::Bypassed;
+            record_cache_store_failure(request, failure);
+        }
+    }
+    Ok(response)
 }
 
 /// Typed application-owned model rate-limit decision.
@@ -3926,7 +4074,7 @@ const fn bcode_error_origin(error: &BcodeError) -> &'static str {
     match error {
         BcodeError::Runtime(_) => "runtime",
         BcodeError::Hook(_) => "hook",
-        BcodeError::Cache(_) => "cache",
+        BcodeError::Cache(_) | BcodeError::CacheReservationLost => "cache",
         BcodeError::RateLimited { .. } | BcodeError::RateLimiter { .. } => "rate_limit",
         BcodeError::ToolExecution(_) => "tool",
         BcodeError::StructuredOutput(_)
@@ -9494,21 +9642,21 @@ impl Agent {
                 };
                 response
             } else {
-                let runtime_response = Box::pin(self.run_provider_tool_loop(
+                let work = Box::pin(self.run_provider_tool_loop(
                     provider,
                     request.clone(),
                     tool_catalog,
                     Arc::clone(&self.invocation_event_sink),
-                ))
-                .await;
-                let runtime_response = runtime_response?;
-                let mut response = GenerateTextResponse::from(runtime_response);
+                ));
+                let runtime_response = match &miss {
+                    Some(miss) => miss.hold_during(work).await,
+                    None => work.await,
+                };
+                let mut response = GenerateTextResponse::from(runtime_response?);
                 if let Some(miss) = miss {
-                    response.cache_status = ModelResponseCacheStatus::Stored {
-                        key: key.expect("cache key exists for cache storage"),
-                    };
-                    response_cache_put(miss, response.clone()).await?;
-                    record_cache_store(&request);
+                    let key = key.expect("cache key exists for cache storage");
+                    response.cache_status = ModelResponseCacheStatus::Stored { key };
+                    response = store_answer(miss, &request, response).await?;
                 }
                 response
             };

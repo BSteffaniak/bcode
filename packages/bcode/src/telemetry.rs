@@ -49,6 +49,8 @@ mod metrics {
         pub const CACHE_LOOKUPS: &str = "bcode.sdk.cache.lookups";
         /// Cache store count.
         pub const CACHE_STORES: &str = "bcode.sdk.cache.stores";
+        /// Count of answers that the cache failed to store, labeled with `cache_failure`.
+        pub const CACHE_STORE_FAILURES: &str = "bcode.sdk.cache.store_failures";
         /// Cache bypass count.
         pub const CACHE_BYPASSES: &str = "bcode.sdk.cache.bypasses";
         /// Cancellation count.
@@ -323,6 +325,10 @@ mod metrics {
                     self.registry
                         .add_counter_with_labels(names::CACHE_STORES, 1, labels);
                 }
+                "bcode.cache_store_failed" => {
+                    self.registry
+                        .add_counter_with_labels(names::CACHE_STORE_FAILURES, 1, labels);
+                }
                 "bcode.cache_bypass" => {
                     self.registry
                         .add_counter_with_labels(names::CACHE_BYPASSES, 1, labels);
@@ -393,6 +399,7 @@ mod metrics {
             "error_origin",
             "provider_error_category",
             "limiter_id",
+            "cache_failure",
             "currency",
             "pricing_source",
             "estimated",

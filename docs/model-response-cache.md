@@ -28,7 +28,7 @@ A cache entry is a complete `GenerateTextResponse`, including canonical text, or
 steps, structured/tool results, provider metadata, stop reason, latency, and provider-reported
 usage. On a hit those fields are historical evidence from the original provider execution; cached
 usage is not new billable usage. `ModelResponseCacheStatus::{Stored,Hit,Bypassed}` makes provenance
-explicit.
+explicit. `Bypassed` also marks a response that the cache failed to store.
 
 Request middleware runs in registration order before key derivation and lookup. Cache storage gets
 the successful provider/tool response before response middleware. Response middleware runs in
@@ -71,7 +71,7 @@ while holding its state lock. Neither check makes cancellation and commit atomic
 can occur after the check, and an executing custom adapter cannot be interrupted or rolled back
 by the SDK. A cancellation check is not a substitute for reservation-owner fencing.
 
-Lookup/storage task join failures return fixed SDK cache diagnostics without including the join
+Lookup task join failures return fixed SDK cache diagnostics without including the join
 error or panic payload. The SDK catches unwinding lookup/write panics at the callback boundary;
 lookup adapters still own any partial cleanup before returning a miss. After a caught storage
 panic, the miss guard calls `abort` once outside that panic's unwind. This does not sanitize
@@ -86,9 +86,25 @@ simulated blocking-operation scheduling, rollback, or stale-owner fencing. The c
 suite exercises lookup/storage panic handling and storage-panic recovery, but still fails its
 mandatory active-provider future-drop regression; it is not an overall certification.
 
-The bundled in-memory adapter also expires single-flight leases (30 seconds by default,
-configurable). Provider/tool failures are never cached. Cache lookup/storage failures are typed
-terminal SDK errors rather than silent corruption.
+Provider/tool failures are never cached. A lookup failure is a typed terminal SDK error, because no
+model has answered yet. A storage failure never fails the call: the SDK returns the model's answer
+with `ModelResponseCacheStatus::Bypassed` and emits the `bcode.cache_store_failed` warning. Its
+`cache_failure` field, also a metric label, says `ownership_lost` (the adapter returned
+`BcodeError::CacheReservationLost`), `adapter_error` (any other error), or `panic`. The adapter's
+error text is not recorded. Only cancellation of the request itself still ends the call during
+storage.
+
+### Leases
+
+The bundled in-memory adapter expires single-flight leases (30 seconds by default, configurable),
+so that followers do not wait forever for a leader that stopped without releasing its miss. While
+provider and tool work runs, the SDK renews the lease through
+`ModelResponseCache::renew_reserved`, so a follower does not repeat a request that is still
+running, however long it takes. Renewal stops when the generation future is no longer polled.
+
+An expired lease lets a follower take the reservation over; until one does, its owner can still
+store. An owner that was replaced or invalidated cannot. Custom adapters whose leases expire must
+implement `renew_reserved`; its default renews nothing.
 
 ### Known borrowed-provider future-drop limitation
 

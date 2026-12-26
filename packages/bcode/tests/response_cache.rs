@@ -175,13 +175,12 @@ async fn async_cache_storage_owns_completion_panic_and_abandonment() {
             drop(request);
         } else {
             cache.release.cancel();
-            let result = request.await;
-            if mode == 1 {
-                assert!(matches!(result, Err(bcode::BcodeError::Cache(message))
-                    if message == "cache storage task failed"));
-            } else {
-                assert_eq!(result.expect("async completion").text, "cached response");
-            }
+            let response = request.await.expect("storage never fails an answered call");
+            assert_eq!(response.text, "cached response");
+            assert_eq!(
+                response.cache_status == ModelResponseCacheStatus::Bypassed,
+                mode == 1
+            );
         }
         assert_eq!(cache.aborts.load(Ordering::SeqCst), usize::from(mode != 0));
     }
@@ -578,7 +577,7 @@ async fn unrepresentable_cache_durations_do_not_poison_state() {
 }
 
 #[tokio::test]
-async fn sdk_propagates_cache_clock_errors_without_stuck_reservations() {
+async fn cache_clock_errors_leave_no_stuck_reservations_and_keep_answers() {
     for lease_overflow in [false, true] {
         let cache = Arc::new(
             InMemoryModelResponseCache::new(
@@ -604,7 +603,14 @@ async fn sdk_propagates_cache_clock_errors_without_stuck_reservations() {
             )
             .await
             .expect("cache error must not leave the next request waiting for a lease");
-            assert!(matches!(result, Err(bcode::BcodeError::Cache(_))));
+            if lease_overflow {
+                assert!(matches!(result, Err(bcode::BcodeError::Cache(_))));
+            } else {
+                assert_eq!(
+                    result.expect("answer survives failed storage").cache_status,
+                    ModelResponseCacheStatus::Bypassed
+                );
+            }
             assert_eq!(provider.starts, if lease_overflow { 0 } else { attempt });
         }
         cache
@@ -1624,7 +1630,7 @@ async fn cache_policy_panic_prevents_lookup_and_provider_execution() {
 }
 
 #[tokio::test]
-async fn cache_abort_panic_preserves_storage_failure() {
+async fn cache_abort_panic_preserves_the_answer() {
     struct PanickingAbortCache {
         aborts: AtomicUsize,
         panic_on_put: bool,
@@ -1661,12 +1667,9 @@ async fn cache_abort_panic_preserves_storage_failure() {
             .generate_text_with_provider(&mut provider, "store miss")
             .await;
         drop(agent);
-        let expected = if panic_on_put {
-            "cache storage task failed"
-        } else {
-            "original storage failure"
-        };
-        assert!(matches!(result, Err(bcode::BcodeError::Cache(message)) if message == expected));
+        let response = result.expect("cache cleanup never fails an answered call");
+        assert_eq!(response.text, "cached response");
+        assert_eq!(response.cache_status, ModelResponseCacheStatus::Bypassed);
         assert_eq!(cache.aborts.load(Ordering::SeqCst), 1);
         assert_eq!(provider.starts, 1);
     }
@@ -1690,17 +1693,16 @@ async fn cache_storage_disarms_or_aborts_miss_exactly_once() {
         let result = agent
             .generate_text_with_provider(&mut provider, "store miss")
             .await;
+        let response = result.expect("storage never fails an answered call");
+        assert_eq!(response.text, "cached response");
         match outcome {
             StoreOutcome::Success => assert!(matches!(
-                result.expect("storage succeeds").cache_status,
+                response.cache_status,
                 ModelResponseCacheStatus::Stored { .. }
             )),
-            StoreOutcome::Error => assert!(
-                matches!(result, Err(bcode::BcodeError::Cache(message)) if message == "fixture storage failure")
-            ),
-            StoreOutcome::Panic => assert!(
-                matches!(result, Err(bcode::BcodeError::Cache(message)) if message == "cache storage task failed")
-            ),
+            StoreOutcome::Error | StoreOutcome::Panic => {
+                assert_eq!(response.cache_status, ModelResponseCacheStatus::Bypassed);
+            }
         }
         assert_eq!(provider.starts, 1);
         assert_eq!(cache.puts.load(Ordering::SeqCst), 1);
@@ -2120,7 +2122,7 @@ async fn async_cache_follower_cancellation_preserves_leader() {
 }
 
 #[tokio::test]
-async fn expired_owned_cache_completion_is_rejected() {
+async fn expired_owner_stores_until_a_follower_replaces_it() {
     let cache = InMemoryModelResponseCache::new(
         Duration::from_secs(60),
         NonZeroUsize::new(2).expect("positive capacity"),
@@ -2138,16 +2140,22 @@ async fn expired_owned_cache_completion_is_rejected() {
         .generate_text_with_provider(&mut provider, "fixture response")
         .await
         .expect("response fixture");
-    assert!(cache.put_reserved(&request, &response, &old).is_err());
     assert!(
         cache
             .get_reserved(&request, &replacement)
             .expect("replacement")
             .is_none()
     );
+    assert!(cache.renew_reserved(&request, &old).is_none());
     cache.abort_reserved(&request, &old);
-    assert!(cache.put_reserved(&request, &response, &old).is_err());
-    cache.abort_reserved(&request, &replacement);
+    assert!(matches!(
+        cache.put_reserved(&request, &response, &old),
+        Err(bcode::BcodeError::CacheReservationLost)
+    ));
+    cache
+        .put_reserved(&request, &response, &replacement)
+        .expect("an expired lease that nobody took over still belongs to its owner");
+    assert!(cache.get(&request).expect("stored response").is_some());
 }
 
 #[test]

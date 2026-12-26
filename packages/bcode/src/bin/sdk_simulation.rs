@@ -1079,11 +1079,13 @@ async fn run_cache_storage_panic() -> bcode::Result<()> {
         ScriptedProviderTurn::complete_text("recovered after storage panic"),
     ]);
     let probe = provider.probe();
-    let result = agent
+    let response = agent
         .generate_text_with_provider(&mut provider, "storage panic")
-        .await;
-    assert!(
-        matches!(result, Err(bcode::BcodeError::Cache(message)) if message == "cache storage task failed")
+        .await?;
+    assert_eq!(response.text, "completed before storage");
+    assert_eq!(
+        response.cache_status,
+        bcode::ModelResponseCacheStatus::Bypassed
     );
     assert_eq!(probe.requests().len(), 1);
     probe
@@ -1154,7 +1156,14 @@ async fn run_cache_clock_errors() -> bcode::Result<()> {
             let result = agent
                 .generate_text_with_provider(&mut provider, "overflow")
                 .await;
-            assert!(matches!(result, Err(bcode::BcodeError::Cache(_))));
+            if lease_overflow {
+                assert!(matches!(result, Err(bcode::BcodeError::Cache(_))));
+            } else {
+                assert_eq!(
+                    result?.cache_status,
+                    bcode::ModelResponseCacheStatus::Bypassed
+                );
+            }
             let expected = if lease_overflow { 0 } else { attempt };
             assert_eq!(probe.requests().len(), expected);
             probe

@@ -160,3 +160,140 @@ fn sdk_metrics_layer_records_unavailable_usage_and_cost_honestly() {
     assert_eq!(snapshot.counters[metric_names::COST_UNAVAILABLE], 1);
     assert!(!snapshot.counters.contains_key(metric_names::COST_MICROS));
 }
+
+#[cfg(feature = "testing")]
+mod cache_store_failures {
+    use super::*;
+    use bcode::{
+        Agent, AgentTurnRequest, BcodeError, GenerateTextResponse, InMemoryModelResponseCache,
+        ModelResponseCache, ModelResponseCacheReservation, ModelResponseCacheStatus,
+        ModelResponseCacheStoreFuture,
+        testing::{ScriptedProvider, ScriptedProviderTurn},
+    };
+    use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+
+    const SECRET: &str = "secret-adapter-text";
+
+    #[derive(Debug, Clone, Copy)]
+    enum Failure {
+        /// Another party revokes the reservation just before storage.
+        Revoked,
+        Error,
+        Panic,
+        AsyncError,
+        AsyncPanic,
+    }
+
+    /// In-memory cache whose storage fails as told.
+    struct FailingStore {
+        inner: InMemoryModelResponseCache,
+        failure: Failure,
+    }
+
+    impl ModelResponseCache for FailingStore {
+        fn get(&self, request: &AgentTurnRequest) -> bcode::Result<Option<GenerateTextResponse>> {
+            self.inner.get(request)
+        }
+
+        fn put(&self, _: &AgentTurnRequest, _: &GenerateTextResponse) -> bcode::Result<()> {
+            unreachable!("the SDK stores through the reservation")
+        }
+
+        fn get_reserved(
+            &self,
+            request: &AgentTurnRequest,
+            reservation: &ModelResponseCacheReservation,
+        ) -> bcode::Result<Option<GenerateTextResponse>> {
+            self.inner.get_reserved(request, reservation)
+        }
+
+        fn put_reserved(
+            &self,
+            request: &AgentTurnRequest,
+            response: &GenerateTextResponse,
+            reservation: &ModelResponseCacheReservation,
+        ) -> bcode::Result<()> {
+            match self.failure {
+                Failure::Revoked => {
+                    self.inner.invalidate_all()?;
+                    self.inner.put_reserved(request, response, reservation)
+                }
+                Failure::Error => Err(BcodeError::Cache(SECRET.to_owned())),
+                _ => panic!("{SECRET}"),
+            }
+        }
+
+        fn put_reserved_async<'a>(
+            &'a self,
+            _: &'a AgentTurnRequest,
+            _: &'a GenerateTextResponse,
+            _: &'a ModelResponseCacheReservation,
+        ) -> Option<ModelResponseCacheStoreFuture<'a>> {
+            match self.failure {
+                Failure::AsyncError => Some(Box::pin(async {
+                    Err(BcodeError::Cache(SECRET.to_owned()))
+                })),
+                Failure::AsyncPanic => Some(Box::pin(async { panic!("{SECRET}") })),
+                _ => None,
+            }
+        }
+
+        fn abort_reserved(
+            &self,
+            request: &AgentTurnRequest,
+            reservation: &ModelResponseCacheReservation,
+        ) {
+            self.inner.abort_reserved(request, reservation);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_store_is_counted_by_category_without_adapter_text() {
+        for (failure, category) in [
+            (Failure::Revoked, "ownership_lost"),
+            (Failure::Error, "adapter_error"),
+            (Failure::Panic, "panic"),
+            (Failure::AsyncError, "adapter_error"),
+            (Failure::AsyncPanic, "panic"),
+        ] {
+            let registry = MetricsRegistry::in_memory();
+            let subscriber =
+                tracing_subscriber::registry().with(SdkMetricsLayer::new(registry.clone()));
+            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let agent = Agent::builder()
+                .response_cache(Arc::new(FailingStore {
+                    inner: InMemoryModelResponseCache::new(
+                        Duration::from_secs(60),
+                        NonZeroUsize::MIN,
+                    ),
+                    failure,
+                }))
+                .build();
+            let mut provider = ScriptedProvider::new([ScriptedProviderTurn::complete_text("paid")]);
+            let response = agent
+                .generate_text_with_provider(&mut provider, "store")
+                .await
+                .expect("a failed store never fails an answered call");
+            assert_eq!(response.text, "paid", "{failure:?}");
+            assert_eq!(response.cache_status, ModelResponseCacheStatus::Bypassed);
+
+            let report = registry.report();
+            let counters = &report.snapshot.counters;
+            assert_eq!(counters[metric_names::CACHE_STORE_FAILURES], 1);
+            assert!(!counters.contains_key(metric_names::CACHE_STORES));
+            let categories: Vec<_> = report
+                .events
+                .iter()
+                .filter(|event| event.name == metric_names::CACHE_STORE_FAILURES)
+                .map(|event| event.labels["cache_failure"].as_str())
+                .collect();
+            assert_eq!(categories, [category], "{failure:?}");
+            assert!(
+                report
+                    .events
+                    .iter()
+                    .all(|event| event.labels.values().all(|value| !value.contains(SECRET)))
+            );
+        }
+    }
+}
