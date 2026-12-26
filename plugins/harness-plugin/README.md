@@ -34,6 +34,19 @@ config_namespace = "/path/to/claude-config"
 auth = { provider_id = "claude-code", profile = "native", credential_namespace = "/path/to/claude-config", custody = "native_managed" }
 ```
 
+Setup also registers the adapter plugin's settings; a declared instance may need them declared
+too. Claude Code refuses an instance without an entry of the same ID, and does not launch with its
+own login unless native authentication is attested (see
+[its settings](../claude-code-plugin/README.md#integration)):
+
+```toml
+[plugins.config."bcode.claude-code".instances.claude]
+executable = "/path/to/claude"
+config_directory = "/path/to/claude-config"
+exact_version = "<claude --version output>"
+verified_native_auth_status = true # only after testing `claude auth status` of this version
+```
+
 ## Native Bcode children
 
 `harness.delegate` with `instance_id: "bcode"` (or without `instance_id` when no default external
@@ -63,8 +76,10 @@ For native children:
   host-authored one-line `detail`.
 * `failed_transient` marks a turn that failed because its provider, account or credentials were
   unavailable; the hint is to `harness.continue` the same child.
-* `harness.wait` fits every child into a 12 KiB output, shortening latest results
-  (`latest_result_truncated`) before identities, statuses, failures or prompts.
+* `harness.wait` fits every child into a 12 KiB output. With several children it always shortens
+  long titles, failures and prompts and lists at most three prompts per child (`pending_omitted`
+  counts the rest); latest results share the remaining space (`latest_result_truncated`).
+  `harness.result` returns the longer text.
 * `harness.context` reports `can_delegate`, `remaining_depth`, `active_children`,
   `active_children_headroom` and `disk` (free space for the workspace and new worktrees, the
   floor, and a `note` sizing worktree fan-out).
