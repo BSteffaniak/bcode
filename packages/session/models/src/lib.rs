@@ -2566,8 +2566,8 @@ pub struct SessionDerivationRequest {
     pub version: u32,
     /// Stable operation identity used for status, cancellation, and duplicate delivery.
     pub operation_id: SessionDerivationOperationId,
-    /// Producer-scoped idempotency key. Identical retries return the same terminal operation;
-    /// conflicting payloads using this key fail closed.
+    /// Producer-scoped idempotency key. Retries must also repeat `operation_id`: identical ones
+    /// return the same terminal operation, and conflicting payloads fail closed.
     pub idempotency_key: String,
     /// Exact source snapshot selected by the caller.
     pub source: SessionDerivationSourceSnapshot,

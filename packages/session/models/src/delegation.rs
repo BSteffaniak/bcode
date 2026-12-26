@@ -744,7 +744,7 @@ pub struct NativeControlResponse {
 pub struct NativeDelegationAgent {
     /// Agent identity accepted by delegate.
     pub id: String,
-    /// Whether the agent is the session default.
+    /// Whether the agent is the calling session's current one.
     #[serde(default)]
     pub default: bool,
 }
@@ -776,8 +776,8 @@ pub struct NativeContextResponse {
     pub children_after: Option<SessionId>,
     /// Limits the plugin enforces.
     pub limits: NativeDelegationLimits,
-    /// Whether this session's agent is offered the delegate tool; unknown when the request
-    /// named no tool.
+    /// Whether this session's agent is offered the delegate tool and a nesting level remains;
+    /// unknown when the request named no tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_delegate: Option<bool>,
     /// Nesting levels still available below this session (`max_depth - depth`): a child of

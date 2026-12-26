@@ -8,11 +8,12 @@
 //!
 //! Every delivery is a complete bounded replacement of the subscription's state. Deliveries for
 //! one subscription are ordered and carry a contiguous per-subscription sequence starting at
-//! zero; there is no ordering between subscriptions. Backpressure coalesces: a subscription
-//! produces its next delivery only after the previous one was written, so a slow consumer
-//! observes fewer, newer replacements instead of an unbounded queue. Continuity that cannot be
-//! coalesced ends the subscription with an explicit terminal delivery; resynchronization is a
-//! fresh subscription, never replay. None of this is a durable resume protocol.
+//! zero; there is no ordering between subscriptions. A subscription produces its next delivery
+//! only after the previous one was written. Backpressure coalesces activity and plugin
+//! notifications, so a slow consumer observes fewer, newer replacements instead of an unbounded
+//! queue. Window updates are not coalesced but wait in a bounded queue. Losing any of them ends
+//! the subscription with an explicit terminal delivery; resynchronization is a fresh
+//! subscription, never replay. None of this is a durable resume protocol.
 
 use crate::observation::{SessionObservationEnvelope, SessionObservationRequest};
 use crate::{SessionActivityWatchDelivery, SessionActivityWatchScope};
