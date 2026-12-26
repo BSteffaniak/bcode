@@ -1,2 +1,3 @@
 extends = "tests"
 context = ["AGENTS.md"]
+model = "claude-opus-5-6"
