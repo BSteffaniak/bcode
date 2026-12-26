@@ -453,6 +453,7 @@ fn empty_anchor(target: &LayerTarget) -> DraftAnchor {
         group: None,
         head_oid: Some(target.head_oid.clone()),
         blob_oid: None,
+        other_blob_oid: None,
         reply_to: None,
     }
 }

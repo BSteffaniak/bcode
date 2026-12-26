@@ -435,6 +435,20 @@ pub fn output_with_input(
     args: &[&str],
     input: &str,
 ) -> Result<Vec<u8>, DataError> {
+    output_with_bytes(repo_root, args, input.as_bytes())
+}
+
+/// [`output_with_input`] with input that need not be text.
+///
+/// # Errors
+///
+/// * [`DataError::Io`] when git cannot be started or written to.
+/// * [`DataError::Git`] when git exits unsuccessfully.
+pub fn output_with_bytes(
+    repo_root: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> Result<Vec<u8>, DataError> {
     use std::io::Write as _;
     let _slot = Slot::acquire();
     let mut child = command(repo_root, args).stdin(Stdio::piped()).spawn()?;
@@ -444,7 +458,7 @@ pub fn output_with_input(
         .ok_or_else(|| DataError::Git("git stdin unavailable".to_owned()))?;
     let input = input.to_owned();
     // Written on another thread so a large input cannot fill both pipes and stall.
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
     let output = child.wait_with_output()?;
     writer
         .join()

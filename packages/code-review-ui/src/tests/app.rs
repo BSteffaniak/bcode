@@ -1126,6 +1126,7 @@ fn a_review_with_path_only_viewed_marks_opens_with_its_viewed_files_and_drafts()
     anchor.blob_oid = None;
     let scope = NoteScope::for_workspace(&workspace);
     let _: SaveDraftResponse = backend.call_now(SaveDraftRequest {
+        thread_id: None,
         repo_path: scope.repo_path.display().to_string(),
         target: scope.target,
         scope: scope.scope,

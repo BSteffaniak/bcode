@@ -152,6 +152,10 @@ data_operations! {
         "review.revisions.compare", revisions_compare;
     models::ReviewPatchIdsRequest => models::ReviewPatchIdsResponse,
         "review.patch_ids.get", patch_ids_get;
+    models::ReviewCommentsFollowRequest => models::ReviewCommentsFollowResponse,
+        "review.comments.follow", comments_follow;
+    models::ReviewContentPinRequest => models::ReviewContentPinResponse,
+        "review.content.pin", content_pin;
     models::ReviewCompareLayersRequest => models::ReviewCompareLayersResponse,
         "review.compare.layers", compare_layers;
     models::ReviewCompareMarksRequest => models::ReviewCompareMarksResponse,

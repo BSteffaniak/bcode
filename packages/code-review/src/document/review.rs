@@ -2232,6 +2232,7 @@ impl ReviewDocument {
                 target: AnchorTarget::File,
                 head_oid: self.head_oid(&item.file),
                 blob_oid: None,
+                other_blob_oid: None,
             }),
             item @ (ReviewItem::Line(_) | ReviewItem::LinePair(_)) => {
                 self.range_anchor_between(index, index, item.file()?.clone())
@@ -2315,16 +2316,24 @@ impl ReviewDocument {
             LineKind::Context | LineKind::Expanded => ReviewLineKind::Context,
         };
         let span = |range: Option<(u32, u32)>| range.is_some_and(|(s, e)| s != e);
+        let other_side = match end_side {
+            ReviewLineSide::Old => new.map(|_| ReviewLineSide::New),
+            ReviewLineSide::New => old.map(|_| ReviewLineSide::Old),
+        };
+        let is_range = lines > 1 || span(old) || span(new);
         Some(DocAnchor {
             head_oid: self.head_oid(&file),
             blob_oid: self.blob_oid(&file, end_side),
+            other_blob_oid: other_side
+                .filter(|_| is_range)
+                .and_then(|side| self.blob_oid(&file, side)),
             file: Some(file),
             target: AnchorTarget::Lines(anchors::AnchorLines {
                 old,
                 new,
                 end_side,
                 end_kind,
-                is_range: lines > 1 || span(old) || span(new),
+                is_range,
             }),
         })
     }

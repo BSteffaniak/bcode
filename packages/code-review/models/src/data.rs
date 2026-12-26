@@ -141,6 +141,12 @@ impl ReviewIndexEntry {
 
 /// Maximum paths one `patch-ids-get` request may name.
 pub const REVIEW_PATCH_IDS_MAX_PATHS: usize = 500;
+/// Maximum comments one `comments-follow` request may name.
+pub const REVIEW_FOLLOW_MAX_COMMENTS: usize = 2_000;
+/// Maximum original lines `comments-follow` returns per comment.
+pub const REVIEW_FOLLOW_MAX_LINES: usize = 20;
+/// Maximum characters of each original line `comments-follow` returns.
+pub const REVIEW_FOLLOW_MAX_LINE_CHARS: usize = 400;
 /// Upper bound on [`crate::ReviewRevisionsCompareResponse::commits_ahead`].
 pub const REVIEW_REVISIONS_MAX_AHEAD: u32 = 10_000;
 

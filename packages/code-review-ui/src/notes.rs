@@ -1182,6 +1182,7 @@ fn review_anchor() -> DraftAnchor {
         source_id: None,
         head_oid: None,
         blob_oid: None,
+        other_blob_oid: None,
         reply_to: None,
     }
 }
@@ -1313,6 +1314,7 @@ pub async fn run(services: ReviewServices, scope: NoteScope, mutation: Mutation)
                 target,
                 scope,
                 anchor,
+                thread_id: None,
                 resolved,
             })
             .await
@@ -1328,6 +1330,7 @@ pub async fn run(services: ReviewServices, scope: NoteScope, mutation: Mutation)
                 target,
                 scope,
                 anchor,
+                thread_id: None,
                 thread_kind: kind,
                 severity,
             })
@@ -1418,6 +1421,7 @@ pub async fn move_drafts(
                 target: to.target.clone(),
                 scope: to.scope.clone(),
                 anchor: draft.anchor.clone(),
+                thread_id: None,
                 body: draft.body.clone(),
             })
             .await
@@ -1430,6 +1434,7 @@ pub async fn move_drafts(
                     target: to.target.clone(),
                     scope: to.scope.clone(),
                     anchor: draft.anchor.clone(),
+                    thread_id: None,
                     thread_kind: draft.thread_kind,
                     severity: draft.severity,
                 })
@@ -1442,6 +1447,7 @@ pub async fn move_drafts(
                         target: to.target.clone(),
                         scope: to.scope.clone(),
                         anchor: draft.anchor.clone(),
+                        thread_id: None,
                         resolved: true,
                     })
                     .await
@@ -1549,6 +1555,7 @@ async fn save(
             target: target.clone(),
             scope: scope.clone(),
             anchor: anchor.clone(),
+            thread_id: None,
             body,
         })
         .await?;
@@ -1559,6 +1566,7 @@ async fn save(
                 target,
                 scope,
                 anchor,
+                thread_id: None,
                 thread_kind: kind,
                 severity,
             })
@@ -1638,6 +1646,7 @@ mod tests {
             source_id: None,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
             reply_to: None,
         }
     }

@@ -107,6 +107,8 @@ impl contract::v1::CodeReview for CodeReviewPlugin {
         repo_state(ReviewRepoStateRequest) -> ReviewRepoStateResponse = repo_state,
         revisions_compare(ReviewRevisionsCompareRequest) -> ReviewRevisionsCompareResponse = revisions_compare,
         patch_ids_get(ReviewPatchIdsRequest) -> ReviewPatchIdsResponse = patch_ids_get,
+        comments_follow(ReviewCommentsFollowRequest) -> ReviewCommentsFollowResponse = comments_follow,
+        content_pin(ReviewContentPinRequest) -> ReviewContentPinResponse = content_pin,
         compare_layers(ReviewCompareLayersRequest) -> ReviewCompareLayersResponse = compare_layers,
         compare_marks(ReviewCompareMarksRequest) -> ReviewCompareMarksResponse = compare_marks,
         versions_keep(ReviewVersionsKeepRequest) -> ReviewVersionsKeepResponse = versions_keep,

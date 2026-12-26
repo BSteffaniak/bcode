@@ -866,6 +866,7 @@ impl<'a> CodeReviewDb<'a> {
                 "head_oid",
                 "group_json",
                 "blob_oid",
+                "other_blob_oid",
                 "reply_to",
             ])
             .filter(Box::new(where_eq("review_key", review_key)))
@@ -948,6 +949,7 @@ impl<'a> CodeReviewDb<'a> {
         Ok((thread_count, draft_count, latest))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn save_draft(
         &self,
         review_key: &str,
@@ -955,10 +957,23 @@ impl<'a> CodeReviewDb<'a> {
         target_kind: &str,
         target_json: &str,
         anchor: DraftAnchor,
+        reply_in: Option<&str>,
         body: &str,
     ) -> Result<DraftComment, StoreError> {
         let now = now_ms();
-        let thread_id = thread_id(review_key, &anchor)?;
+        let thread_id = match reply_in {
+            // A thread whose last comment was deleted meanwhile starts again with the reply.
+            Some(id)
+                if self.has_thread(review_key, id).await?
+                    || thread_ids_at(review_key, &anchor)?
+                        .iter()
+                        .any(|at| at == id) =>
+            {
+                id.to_owned()
+            }
+            Some(id) => return Err(StoreError::UnknownThread(id.to_owned())),
+            None => self.thread_of(review_key, &anchor).await?,
+        };
         let comment_id = comment_id(&thread_id, body, now);
         self.ensure_review(review_key, repo_root, target_kind, target_json, now)
             .await?;
@@ -1021,6 +1036,7 @@ impl<'a> CodeReviewDb<'a> {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn link_thread_session(
         &self,
         review_key: &str,
@@ -1028,10 +1044,18 @@ impl<'a> CodeReviewDb<'a> {
         target_kind: &str,
         target_json: &str,
         anchor: &DraftAnchor,
+        named: Option<&str>,
         session_id: &str,
     ) -> Result<LinkThreadSessionResponse, StoreError> {
         let now = now_ms();
-        let thread_id = thread_id(review_key, anchor)?;
+        if let Some(id) = named
+            && !self.has_thread(review_key, id).await?
+        {
+            return Ok(LinkThreadSessionResponse {
+                thread_id: id.to_owned(),
+            });
+        }
+        let thread_id = self.named_or_at(review_key, anchor, named).await?;
         self.ensure_review(review_key, repo_root, target_kind, target_json, now)
             .await?;
         self.ensure_thread(review_key, &thread_id, anchor, now)
@@ -1079,6 +1103,7 @@ impl<'a> CodeReviewDb<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn resolve_thread(
         &self,
         review_key: &str,
@@ -1086,10 +1111,11 @@ impl<'a> CodeReviewDb<'a> {
         target_kind: &str,
         target_json: &str,
         anchor: &DraftAnchor,
+        named: Option<&str>,
         resolved: bool,
     ) -> Result<ResolveThreadResponse, StoreError> {
         let now = now_ms();
-        let thread_id = thread_id(review_key, anchor)?;
+        let thread_id = self.named_or_at(review_key, anchor, named).await?;
         self.ensure_review(review_key, repo_root, target_kind, target_json, now)
             .await?;
         self.ensure_thread(review_key, &thread_id, anchor, now)
@@ -1116,11 +1142,12 @@ impl<'a> CodeReviewDb<'a> {
         target_kind: &str,
         target_json: &str,
         anchor: &DraftAnchor,
+        named: Option<&str>,
         kind: ReviewThreadKind,
         severity: ReviewThreadSeverity,
     ) -> Result<bcode_code_review_models::ClassifyThreadResponse, StoreError> {
         let now = now_ms();
-        let thread_id = thread_id(review_key, anchor)?;
+        let thread_id = self.named_or_at(review_key, anchor, named).await?;
         self.ensure_review(review_key, repo_root, target_kind, target_json, now)
             .await?;
         self.ensure_thread(review_key, &thread_id, anchor, now)
@@ -1172,6 +1199,58 @@ impl<'a> CodeReviewDb<'a> {
             .execute(self.db)
             .await?;
         Ok(())
+    }
+
+    /// Whether the review `review_key` has the thread `thread_id`.
+    async fn has_thread(&self, review_key: &str, thread_id: &str) -> Result<bool, StoreError> {
+        let row = self
+            .db
+            .select("draft_threads")
+            .columns(&["review_key"])
+            .filter(Box::new(where_eq("thread_id", thread_id)))
+            .execute_first(self.db)
+            .await?;
+        Ok(row.is_some_and(|row| optional_text(&row, "review_key").as_deref() == Some(review_key)))
+    }
+
+    /// The thread a request names, which must exist, or without a name the one of `anchor`.
+    async fn named_or_at(
+        &self,
+        review_key: &str,
+        anchor: &DraftAnchor,
+        named: Option<&str>,
+    ) -> Result<String, StoreError> {
+        match named {
+            Some(id) if self.has_thread(review_key, id).await? => Ok(id.to_owned()),
+            Some(id) => Err(StoreError::UnknownThread(id.to_owned())),
+            None => self.thread_of(review_key, anchor).await,
+        }
+    }
+
+    /// The thread `anchor` belongs to: the one at its location, unless that one was made on
+    /// other content of the file, or only one of the two names its content. The same line number
+    /// of two versions is not the same place, so such a comment starts a thread of its own.
+    async fn thread_of(
+        &self,
+        review_key: &str,
+        anchor: &DraftAnchor,
+    ) -> Result<String, StoreError> {
+        let [base, of_content] = thread_ids_at(review_key, anchor)?;
+        if anchor.kind != bcode_code_review_models::ReviewAnchorKind::Range {
+            return Ok(base);
+        }
+        if self.has_thread(review_key, &of_content).await? {
+            return Ok(of_content);
+        }
+        let row = self
+            .db
+            .select("draft_threads")
+            .columns(&["blob_oid"])
+            .filter(Box::new(where_eq("thread_id", base.as_str())))
+            .execute_first(self.db)
+            .await?;
+        let other = row.is_some_and(|row| optional_text(&row, "blob_oid") != anchor.blob_oid);
+        Ok(if other { of_content } else { base })
     }
 
     pub async fn ensure_thread(
@@ -1229,6 +1308,7 @@ impl<'a> CodeReviewDb<'a> {
                     .transpose()?,
             )
             .value("blob_oid", anchor.blob_oid.clone())
+            .value("other_blob_oid", anchor.other_blob_oid.clone())
             .value("reply_to", anchor.reply_to.clone())
             .value("resolved_at_ms", Option::<i64>::None)
             .value("created_at_ms", u64_to_i64(now))
@@ -1718,6 +1798,22 @@ fn add_later_migrations(source: &mut CodeMigrationSource<'static>) {
         None,
     ));
     source.add_migration(super::guides::review_guide_pages_table_migration());
+    source.add_migration(thread_other_blob_oid_column_migration());
+}
+
+/// Anchors with lines on both file sides record the other side's blob too
+/// (`DraftAnchor::other_blob_oid`); older rows read as none.
+fn thread_other_blob_oid_column_migration() -> CodeMigration<'static> {
+    CodeMigration::new(
+        "040_thread_other_blob_oid_column".to_string(),
+        Box::new(alter_table("draft_threads").add_column(
+            "other_blob_oid".to_string(),
+            DataType::Text,
+            true,
+            None,
+        )),
+        None,
+    )
 }
 
 /// The thread an AI exchange was asked from (see `ReviewAiExchange::thread_id`); older rows
@@ -2227,6 +2323,7 @@ fn draft_anchor_from_row(row: &Row) -> Result<DraftAnchor, StoreError> {
             .map(|json| serde_json::from_str(&json))
             .transpose()?,
         blob_oid: optional_text(row, "blob_oid"),
+        other_blob_oid: optional_text(row, "other_blob_oid"),
         reply_to: optional_text(row, "reply_to"),
     })
 }
@@ -2336,14 +2433,30 @@ pub fn review_key(repo_root: &Path, target: &ReviewTarget) -> Result<String, Sto
 /// not part of it, so a thread keeps its identity however its anchor was recorded (and anchors
 /// without them hash exactly as they did before the fields existed).
 pub fn thread_id(review_key: &str, anchor: &DraftAnchor) -> Result<String, StoreError> {
-    let mut location = anchor.clone();
-    location.head_oid = None;
-    location.blob_oid = None;
+    let location = anchor.without_versions();
     let mut hasher = Sha256::new();
     hasher.update(review_key.as_bytes());
     hasher.update(b"\0");
     hasher.update(serde_json::to_string(&location)?.as_bytes());
     Ok(format!("thread-{}", hex::encode(hasher.finalize())))
+}
+
+/// The ids a thread at `anchor` can have: the one of its location, and the one of its location
+/// in the content it records (or in content that is not known).
+fn thread_ids_at(review_key: &str, anchor: &DraftAnchor) -> Result<[String; 2], StoreError> {
+    let base = thread_id(review_key, anchor)?;
+    let blob_oid = anchor.blob_oid.as_deref().unwrap_or_default();
+    let of_content = content_thread_id(&base, blob_oid);
+    Ok([base, of_content])
+}
+
+/// Identity of a thread on the same line numbers as thread `base`, but of other content.
+fn content_thread_id(base: &str, blob_oid: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(blob_oid.as_bytes());
+    format!("thread-{}", hex::encode(hasher.finalize()))
 }
 
 pub fn comment_id(thread_id: &str, body: &str, now: u64) -> String {

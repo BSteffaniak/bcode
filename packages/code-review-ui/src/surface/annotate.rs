@@ -640,6 +640,7 @@ impl ReviewSurface {
             DocAnchor {
                 head_oid: review.doc.head_oid(&file),
                 blob_oid: None,
+                other_blob_oid: None,
                 file: Some(file),
                 target: AnchorTarget::File,
             }
@@ -1545,6 +1546,7 @@ impl ReviewSurface {
             target: bcode_code_review::document::target_of(anchor),
             head_oid: anchor.head_oid.clone(),
             blob_oid: anchor.blob_oid.clone(),
+            other_blob_oid: anchor.other_blob_oid.clone(),
         }
     }
 

@@ -258,6 +258,7 @@ fn comments_persist_in_the_shared_store_with_the_anchor_head() {
     headless_anchor.head_oid = None;
     let scope = NoteScope::for_workspace(&setup.workspace);
     let reply: SaveDraftResponse = setup.backend.call_now(SaveDraftRequest {
+        thread_id: None,
         repo_path: scope.repo_path.display().to_string(),
         target: scope.target,
         scope: scope.scope,
@@ -1451,6 +1452,7 @@ fn anchors_are_outdated_only_when_their_content_changed() {
         (current, "made now"),
     ] {
         let _: SaveDraftResponse = backend.call_now(SaveDraftRequest {
+            thread_id: None,
             repo_path: scope.repo_path.display().to_string(),
             target: scope.target.clone(),
             scope: scope.scope.clone(),

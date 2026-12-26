@@ -52,6 +52,7 @@ fn line_anchor(source: &str, path: &str, line: u32, kind: ReviewLineKind) -> Dra
         group: None,
         head_oid: None,
         blob_oid: None,
+        other_blob_oid: None,
         reply_to: None,
     }
 }
@@ -72,6 +73,7 @@ fn scoped_anchor(kind: ReviewAnchorKind, path: &str, source: Option<&str>) -> Dr
 fn save_draft(backend: &TestBackend, workspace: &ReviewWorkspace, anchor: DraftAnchor, body: &str) {
     let scope = NoteScope::for_workspace(workspace);
     let _: SaveDraftResponse = backend.call_now(SaveDraftRequest {
+        thread_id: None,
         repo_path: scope.repo_path.display().to_string(),
         target: scope.target,
         scope: scope.scope,

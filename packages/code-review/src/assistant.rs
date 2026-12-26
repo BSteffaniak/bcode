@@ -1742,6 +1742,7 @@ impl<'a> ReviewTools<'a> {
             source_id: None,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
             reply_to: None,
         };
         let Some(path) = location
@@ -1881,6 +1882,7 @@ impl<'a> ReviewTools<'a> {
                     target,
                     scope: Some(scope),
                     anchor,
+                    thread_id: None,
                     thread_kind,
                     severity,
                 })?;
@@ -1906,6 +1908,7 @@ impl<'a> ReviewTools<'a> {
                 target,
                 scope: Some(scope),
                 anchor,
+                thread_id: None,
                 body,
             })?
             .draft)
@@ -1973,6 +1976,7 @@ impl<'a> ReviewTools<'a> {
             target,
             scope: Some(scope),
             anchor,
+            thread_id: None,
             resolved,
         })?;
         Ok(Written {

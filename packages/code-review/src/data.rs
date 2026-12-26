@@ -13,6 +13,7 @@
 mod blob;
 mod commit_series;
 mod flight;
+mod follow;
 pub(crate) mod git;
 pub(crate) mod grep;
 mod hunks;
@@ -32,14 +33,15 @@ use bcode_code_review_models::{
     REVIEW_ERROR_CURSOR_STALE, REVIEW_ERROR_GIT_FAILED, REVIEW_ERROR_INVALID_REQUEST,
     REVIEW_ERROR_NOT_FOUND, REVIEW_ERROR_PATH_REJECTED, REVIEW_ERROR_TOO_LARGE,
     ResolveReviewSourcesRequest, ResolveReviewSourcesResponse, ReviewBlobLinesRequest,
-    ReviewBlobLinesResponse, ReviewCommitsPageRequest, ReviewCommitsPageResponse,
-    ReviewFileHunksRequest, ReviewFileHunksResponse, ReviewFilesSearchRequest,
-    ReviewFilesSearchResponse, ReviewIndexManyRequest, ReviewIndexManyResponse, ReviewIndexOutcome,
-    ReviewIndexRequest, ReviewIndexResponse, ReviewPatchIdsRequest, ReviewPatchIdsResponse,
-    ReviewRefsSearchRequest, ReviewRefsSearchResponse, ReviewRepoStateRequest,
-    ReviewRepoStateResponse, ReviewRevisionsCompareRequest, ReviewRevisionsCompareResponse,
-    ReviewSourcesTokenRequest, ReviewSourcesTokenResponse, ReviewStackAttributionRequest,
-    ReviewStackAttributionResponse,
+    ReviewBlobLinesResponse, ReviewCommentsFollowRequest, ReviewCommentsFollowResponse,
+    ReviewCommitsPageRequest, ReviewCommitsPageResponse, ReviewContentPinRequest,
+    ReviewContentPinResponse, ReviewFileHunksRequest, ReviewFileHunksResponse,
+    ReviewFilesSearchRequest, ReviewFilesSearchResponse, ReviewIndexManyRequest,
+    ReviewIndexManyResponse, ReviewIndexOutcome, ReviewIndexRequest, ReviewIndexResponse,
+    ReviewPatchIdsRequest, ReviewPatchIdsResponse, ReviewRefsSearchRequest,
+    ReviewRefsSearchResponse, ReviewRepoStateRequest, ReviewRepoStateResponse,
+    ReviewRevisionsCompareRequest, ReviewRevisionsCompareResponse, ReviewSourcesTokenRequest,
+    ReviewSourcesTokenResponse, ReviewStackAttributionRequest, ReviewStackAttributionResponse,
 };
 use bcode_code_review_models::{
     ReviewPathsFindRequest, ReviewPathsFindResponse, ReviewPathsListRequest,
@@ -229,6 +231,38 @@ impl ReviewData {
     ) -> Result<ReviewPatchIdsResponse, DataError> {
         let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         rereview::patch_ids(&root, request)
+    }
+
+    /// Where comments' lines are in the versions under review. Nothing is stored: the same
+    /// request gives the same answer while the content is there.
+    ///
+    /// # Errors
+    ///
+    /// * [`DataError::InvalidRequest`] for an invalid repository path or more than
+    ///   [`bcode_code_review_models::REVIEW_FOLLOW_MAX_COMMENTS`] comments.
+    ///
+    /// Content that is gone or cannot be read is an answer for its own comments, not an error.
+    pub fn comments_follow(
+        &self,
+        request: &ReviewCommentsFollowRequest,
+    ) -> Result<ReviewCommentsFollowResponse, DataError> {
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
+        follow::follow(&self.blobs, &root, request)
+    }
+
+    /// Keep a working-tree file's content as a Git object, when it still has the given lines.
+    ///
+    /// # Errors
+    ///
+    /// * [`DataError::InvalidRequest`] when the repository path is invalid.
+    /// * [`DataError::PathRejected`] for unconfined paths.
+    /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
+    pub fn content_pin(
+        &self,
+        request: &ReviewContentPinRequest,
+    ) -> Result<ReviewContentPinResponse, DataError> {
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
+        follow::pin(&self.blobs, &root, request)
     }
 
     /// Compare layers between versions, the rebase taken out (see

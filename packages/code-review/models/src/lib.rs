@@ -81,21 +81,23 @@ pub use bpdl::review_model::{
     ResolvedSourcePart, ResolvedStackLayer, ReviewAiExchange, ReviewAiExchangeStatus,
     ReviewAnchorKind, ReviewBlobLinesRequest, ReviewBlobLinesResponse, ReviewBlobRef,
     ReviewBlobSelector, ReviewBundle, ReviewBundleLine, ReviewBundleThread, ReviewChangeCount,
-    ReviewCommentsResponse, ReviewCommitEntry, ReviewCommitsPageRequest, ReviewCommitsPageResponse,
-    ReviewCompareBaseline, ReviewCompareChoice, ReviewCompareLayersRequest,
-    ReviewCompareLayersResponse, ReviewCompareMarksRequest, ReviewCompareMarksResponse,
-    ReviewContextRequest, ReviewContextResponse, ReviewConversationSnapshot, ReviewDecision,
-    ReviewDiffResponse, ReviewFile, ReviewFileDiff, ReviewFileExpansion, ReviewFileHunksRequest,
-    ReviewFileHunksResponse, ReviewFileSearchEntry, ReviewFileStatus, ReviewFileSummary,
-    ReviewFilesSearchRequest, ReviewFilesSearchResponse, ReviewGroupKey, ReviewHunk,
+    ReviewCommentsFollowRequest, ReviewCommentsFollowResponse, ReviewCommentsResponse,
+    ReviewCommitEntry, ReviewCommitsPageRequest, ReviewCommitsPageResponse, ReviewCompareBaseline,
+    ReviewCompareChoice, ReviewCompareLayersRequest, ReviewCompareLayersResponse,
+    ReviewCompareMarksRequest, ReviewCompareMarksResponse, ReviewContentPinRequest,
+    ReviewContentPinResponse, ReviewContextRequest, ReviewContextResponse,
+    ReviewConversationSnapshot, ReviewDecision, ReviewDiffResponse, ReviewFile, ReviewFileDiff,
+    ReviewFileExpansion, ReviewFileHunksRequest, ReviewFileHunksResponse, ReviewFileSearchEntry,
+    ReviewFileStatus, ReviewFileSummary, ReviewFilesSearchRequest, ReviewFilesSearchResponse,
+    ReviewFollowComment, ReviewFollowOutcome, ReviewFollowedComment, ReviewGroupKey, ReviewHunk,
     ReviewHunksTruncation, ReviewImporterManifest, ReviewIndexEntry, ReviewIndexFlag,
     ReviewIndexManyRequest, ReviewIndexManyResponse, ReviewIndexOutcome, ReviewIndexRequest,
     ReviewIndexResponse, ReviewItemKey, ReviewLayoutMode, ReviewLine, ReviewLineInterval,
-    ReviewLineKind, ReviewLineSide, ReviewPanelState, ReviewPatchIdsRequest,
+    ReviewLineKind, ReviewLineSide, ReviewOriginalLine, ReviewPanelState, ReviewPatchIdsRequest,
     ReviewPatchIdsResponse, ReviewPathEntry, ReviewPathKind, ReviewPathMatch, ReviewPathMatchKind,
     ReviewPathStatus, ReviewPathsFindRequest, ReviewPathsFindResponse, ReviewPathsListRequest,
     ReviewPathsListResponse, ReviewPathsResolveRequest, ReviewPathsResolveResponse,
-    ReviewPathsSearchRequest, ReviewPathsSearchResponse, ReviewPresentationState,
+    ReviewPathsSearchRequest, ReviewPathsSearchResponse, ReviewPinnedLine, ReviewPresentationState,
     ReviewPreviewResponse, ReviewPublishRecord, ReviewPublisherCapabilities,
     ReviewPublisherManifest, ReviewPublisherRoute, ReviewPullFetchResult, ReviewPullFetchTarget,
     ReviewPullRequestTarget, ReviewRefEntry, ReviewRefKind, ReviewRefsSearchRequest,
@@ -146,6 +148,30 @@ use std::path::{Component, Path};
 
 /// Current persisted schema version for review AI exchanges.
 pub const REVIEW_AI_EXCHANGE_SCHEMA_VERSION: u16 = 1;
+
+impl DraftAnchor {
+    /// This anchor without the versions it was made at: the same place written at any version.
+    #[must_use]
+    pub fn without_versions(&self) -> Self {
+        Self {
+            head_oid: None,
+            blob_oid: None,
+            other_blob_oid: None,
+            ..self.clone()
+        }
+    }
+
+    /// Whether `other` is the same place: equal but for the versions, whose content must not be
+    /// known to differ. Line 5 of one content is not line 5 of another.
+    #[must_use]
+    pub fn same_place(&self, other: &Self) -> bool {
+        let differ = |a: &Option<String>, b: &Option<String>| {
+            a.as_ref().zip(b.as_ref()).is_some_and(|(a, b)| a != b)
+        };
+        self.without_versions() == other.without_versions()
+            && !(self.kind == ReviewAnchorKind::Range && differ(&self.blob_oid, &other.blob_oid))
+    }
+}
 
 impl ViewedMark {
     /// Build a migrated mark with unknown identity for a legacy viewed path.
@@ -1636,6 +1662,7 @@ mod tests {
                 source_id: Some("source-1".to_string()),
                 head_oid: None,
                 blob_oid: None,
+                other_blob_oid: None,
                 reply_to: None,
             },
             thread_id: None,
@@ -1693,6 +1720,7 @@ mod tests {
                 source_id: Some("source-1".to_string()),
                 head_oid: None,
                 blob_oid: None,
+                other_blob_oid: None,
                 reply_to: None,
             },
             body: "Handle the error explicitly.".to_string(),
