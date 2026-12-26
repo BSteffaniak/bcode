@@ -485,18 +485,29 @@ impl SessionSearch for TantivySessionSearchPlugin {
 
     /// Search the index with a bounded portable query.
     ///
+    /// Pages are cut by relevance. A `sort` other than relevance only reorders the hits within a
+    /// page: `NewestFirst` by descending sequence, the others by session, then sequence.
+    ///
+    /// `Terms` text is parsed as Tantivy query syntax, where words are alternatives by default.
+    /// `Regex` has to match a whole indexed word, which is lowercase. The `inspection_categories`
+    /// filter and `deadline_ms` do not restrict the search. The `roles` filter matches only a
+    /// record whose `role` attribute is spelled like `User`.
+    ///
     /// # Errors
     ///
     /// Besides the errors common to every operation, listed on `capabilities`, returns:
     ///
-    /// * `invalid_request` for a malformed request, or a cursor that is unreadable or belongs to
-    ///   a different query,
+    /// * `invalid_request` for a malformed request, or a cursor that is unreadable or comes from
+    ///   a request that differs in more than the cursor, such as in `limit` or `deadline_ms`,
     /// * `unsupported_query` when the provider's capabilities do not cover the request,
     /// * `cancelled` when the call is cancelled,
     /// * `invalid_configuration` when the storage root is missing or unacceptable, or the query
     ///   targets a match field other than title or text,
     /// * `incompatible_index` when a rebuild was interrupted or stored data is incompatible,
     /// * `index_error` when the index cannot be opened or read, or the query cannot be parsed.
+    ///
+    /// For 30 seconds after a failed open, searching, `apply_batch` and `remove_session` return
+    /// `index_error`, whatever made the open fail.
     async fn search(
         &self,
         cx: &Call,
