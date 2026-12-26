@@ -22,5 +22,5 @@ bcode machine delete big                # off the list; the computer keeps every
 * A computer that asks for a password or a host key confirmation works in commands that you run in a
   terminal. Keys with an agent are easier: several commands connect more than once.
 * The list is in `~/.local/share/ssh-machines`, or in `$XDG_DATA_HOME/ssh-machines` when that is
-  set, which `bmux machine` shares.
+  set, which `bmux machine` shares. A lock beside it keeps two commands from losing each other's changes.
 * Bcode cannot create, copy, start or stop these computers, nor set when they stop.
