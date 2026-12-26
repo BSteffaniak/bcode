@@ -326,7 +326,7 @@ pub enum BridgeRequest {
     },
     /// Agents that can be selected.
     ListAgents,
-    /// Models that can be selected, with pricing and effort values.
+    /// The default provider's selectable models, with pricing and effort values.
     ListModels,
     /// A session's token and cost totals.
     Usage {
@@ -705,7 +705,7 @@ pub struct OriginFilter {
 /// A model choice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelChoice {
-    /// Provider plugin; the configured default when absent.
+    /// Provider plugin; when absent, the session's selected one, or else the configured default.
     #[serde(default)]
     pub provider: Option<String>,
     /// Model id.
@@ -841,7 +841,8 @@ pub struct SessionPage {
     #[serde(default)]
     pub next_cursor: Option<String>,
     /// Examined sessions whose origin could not be read, so an origin filter could not
-    /// classify them. They are not hidden from unfiltered listing.
+    /// classify them. Unfiltered listing leaves them out too, without counting them here, and
+    /// sets `degraded`.
     #[serde(default)]
     pub unclassified: usize,
     /// Whether discovery was incomplete, so the page may miss sessions. Currently always set
