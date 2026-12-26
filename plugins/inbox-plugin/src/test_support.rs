@@ -182,7 +182,7 @@ pub type GateFixture<'a> = (
     Option<Value>,
 );
 
-/// An active run started by `session`, created at `created_at`, whose agent step `step` runs in
+/// An active run started by `session`, created at `created_at`, whose agent step `build` runs in
 /// `step_session`, with `gates` as `(task, signal, key, kind, prompt, schema)`.
 pub fn run(
     id: &str,

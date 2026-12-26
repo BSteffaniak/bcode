@@ -83,8 +83,8 @@ pub trait InboxSource: Send + Sync {
     ///
     /// # Errors
     ///
-    /// * When the service call fails. A value the gate does not take is not an error: the
-    ///   returned [`SignalDelivery`] says what became of it.
+    /// * When the service call fails, or the value does not match the gate's schema. A gate that
+    ///   no longer waits is not an error: the returned [`SignalDelivery`] says so.
     async fn signal(
         &self,
         target: SignalTarget,
