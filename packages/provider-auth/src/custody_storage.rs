@@ -168,6 +168,7 @@ const OWNER_LOCK: &str = "owner.lock";
 const PENDING: &str = "pending";
 const CUSTODY: &str = "custody";
 const PROVISIONING: &str = "provisioning-v1";
+/// Name of a file in the custody directory that holds a refresh fence.
 pub const REFRESH: &str = "refresh-v1";
 /// A coordination record being written; it replaces its target only once it is complete.
 const RECORD_DRAFT: &str = "record-draft";

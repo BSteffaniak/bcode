@@ -78,7 +78,7 @@ pub enum AuthVaultLifecycleError {
     SchemeMismatch { expected: String, actual: String },
     #[error("auth vault is unavailable: {0}")]
     VaultUnavailable(String),
-    /// Another credential operation held the vault exclusively past the bounded read wait.
+    /// Another credential operation held the vault past the bounded wait.
     #[error("auth vault is busy with another credential operation; retry")]
     VaultBusy,
     #[error("auth vault profile is unavailable: {0}")]
