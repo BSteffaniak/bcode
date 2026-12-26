@@ -613,8 +613,8 @@ pub fn list() -> ToolList {
 ///
 /// Returns the refusal to answer with for an unknown tool; a missing, unreadable or relative
 /// session workspace; a declared path (including the `publish` output path) that is absolute or
-/// contains `..`; a `publish` submit of an unknown review or publisher; and guide or code read tool arguments that cannot be read or name too many
-/// paths.
+/// contains `..`; a `publish` submit of an unknown review or publisher; and guide or code read tool
+/// arguments that cannot be read or name too many paths.
 pub fn prepare_call(
     settings: &PluginConfigContext,
     request: &ToolPreparationRequest,
