@@ -1,0 +1,22 @@
+{"answer":"4 lines in 1 files","ms":7337.0,"step":"start"}
+{"fresh":true,"ms":[64.7,55.2],"round":1,"step":"edit"}
+{"fresh":true,"ms":[52.5,52.7],"round":2,"step":"edit"}
+{"fresh":true,"ms":[52.7,75.4],"round":3,"step":"edit"}
+{"fresh":true,"ms":[55.4,54.1],"round":4,"step":"edit"}
+{"fresh":true,"ms":[48.1,51.6],"round":5,"step":"edit"}
+{"fresh":true,"ms":[50.7,66.1],"round":6,"step":"edit"}
+{"fresh":true,"ms":[51.3,53.4],"round":7,"step":"edit"}
+{"fresh":true,"ms":[56.2,67.1],"round":8,"step":"edit"}
+{"fresh":true,"ms":[57.9,58.7],"round":9,"step":"edit"}
+{"fresh":true,"ms":[55.1,70.0],"round":10,"step":"edit"}
+{"fresh":true,"ms":600.1,"step":"new file"}
+{"fresh":true,"ms":1402.5,"step":"file removed"}
+{"cargo":["packages/path-display/src/lib.rs:448:15: error: this file contains an unclosed delimiter"],"cargo_ms":496.1,"kind":"syntax","ms":1008.4,"server":["  448: error: Syntax Error: expected R_PAREN","  448: error: Syntax Error: expected value parameter","(1 files changed since the last question)"],"step":"mistake"}
+{"cargo":["packages/path-display/src/lib.rs:448:15: error[E0425]: cannot find function `missing` in this scope: not found in this scope"],"cargo_ms":526.3,"kind":"unknown name","ms":59.5,"server":["(1 files changed since the last question)"],"step":"mistake"}
+{"cargo":["packages/path-display/src/lib.rs:448:25: error[E0599]: no method named `missing` found for reference `&Path` in the current scope: method not found in `&Path`"],"cargo_ms":592.7,"kind":"unknown method","ms":77.6,"server":["(1 files changed since the last question)"],"step":"mistake"}
+{"cargo":["packages/path-display/src/lib.rs:448:22: error[E0308]: mismatched types: expected `u32`, found `&str`"],"cargo_ms":556.0,"kind":"wrong type","ms":54.2,"server":["  448: error: expected u32, found &'static str","(1 files changed since the last question)"],"step":"mistake"}
+{"cargo":["packages/path-display/src/lib.rs:448:23: error[E0061]: this function takes 1 argument but 0 arguments were supplied"],"cargo_ms":578.7,"kind":"missing argument","ms":72.9,"server":["  448: error: expected 1 argument, found 0","(1 files changed since the last question)"],"step":"mistake"}
+{"cargo":["packages/path-display/src/lib.rs:448:39: error[E0369]: binary operation `<` cannot be applied to type `DisplayPath`"],"cargo_ms":537.9,"kind":"missing trait","ms":56.7,"server":["(1 files changed since the last question)"],"step":"mistake"}
+{"cargo":["packages/path-display/src/lib.rs:448:39: error[E0382]: use of moved value: `p`: value used here after move"],"cargo_ms":572.3,"kind":"borrow","ms":73.3,"server":["(1 files changed since the last question)"],"step":"mistake"}
+{"cargo":["packages/path-display/src/lib.rs:448:23: warning: unused variable: `unused`: help: if this is intentional, prefix it with an underscore: `_unused`"],"cargo_ms":511.5,"kind":"unused variable","ms":79.6,"server":["(1 files changed since the last question)"],"step":"mistake"}
+{"mib":1790,"step":"end"}

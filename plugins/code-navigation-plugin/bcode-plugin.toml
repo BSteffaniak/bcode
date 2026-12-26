@@ -1,0 +1,22 @@
+id      = "bcode.code-navigation"
+name    = "Bcode Code Navigation Plugin (experiment)"
+version = "0.0.1"
+
+[[services]]
+class        = "tool_execution"
+description  = "Read-only code navigation tools answered by language servers"
+interface_id = "tool/v2"
+name         = "Code Navigation Tools"
+
+[config]
+categories = ["tools"]
+section    = "code_navigation"
+
+[concurrency]
+max  = 4
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_code_navigation_plugin.dylib"
+type        = "native"
