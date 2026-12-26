@@ -408,6 +408,9 @@ pub struct InitiativeGuidanceRequest {
     /// Initiative id receiving the guidance.
     pub initiative_id: String,
     /// Guidance text.
+    ///
+    /// The id is built from its ASCII letters and digits, and guidance already stored under that
+    /// id is replaced. Texts without any replace each other within the initiative.
     pub guidance: String,
     /// Guidance strength label.
     #[serde(default = "default_guidance_strength")]
@@ -429,6 +432,9 @@ pub struct GuidanceSetRequest {
     /// Workspace or repository directory.
     pub working_directory: PathBuf,
     /// Guidance text.
+    ///
+    /// The id is built from its ASCII letters and digits, and guidance already stored under that
+    /// id is replaced. Texts without any replace each other.
     pub guidance: String,
     /// Guidance strength label.
     #[serde(default = "default_guidance_strength")]
@@ -543,13 +549,18 @@ pub enum BlimsCommand {
     /// Advance lightweight company/world simulation. Nothing advances unless the company is
     /// running.
     TickWorld {
-        /// Caller tick id for deterministic event correlation.
+        /// Caller tick id, part of the simulation's seed.
+        ///
+        /// The events are correlated by the command id, not by this.
         #[serde(default)]
         tick_id: Option<String>,
         /// Optional wall-clock milliseconds supplied by the frontend/daemon.
         #[serde(default)]
         now_ms: Option<i64>,
     },
+    /// Switch the starter office template.
+    ///
+    /// The new rooms do not last, as [`WorldTemplateSelectRequest`] describes.
     SelectWorldTemplate {
         /// Starter template id.
         template_id: String,
@@ -588,7 +599,9 @@ pub enum BlimsCommand {
     },
     /// Advance the world as [`Self::TickWorld`] does. It runs during submission, not later.
     ScheduleCompanyTick {
-        /// Caller tick id for deterministic event correlation.
+        /// Caller tick id, part of the simulation's seed.
+        ///
+        /// The events are correlated by the command id, not by this.
         #[serde(default)]
         tick_id: Option<String>,
         /// Optional wall-clock milliseconds supplied by the daemon.

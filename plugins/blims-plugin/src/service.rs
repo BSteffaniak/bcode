@@ -222,7 +222,7 @@ impl Serve for client::AgentListEndpoint {
     }
 }
 
-/// The company's world, or the starter office before a company exists.
+/// The company's world, or the starter office on any failure, such as before a company exists.
 impl Serve for client::WorldSnapshotEndpoint {
     fn serve(request: WorkspaceRequest) -> author::Result<WorldSnapshot> {
         Ok(
@@ -238,8 +238,8 @@ impl Serve for client::WorldTemplateListEndpoint {
     }
 }
 
-/// The company's report, or an introduction before a company exists. It is recorded under the
-/// operation's own context.
+/// The company's report, or an introduction on any failure, such as before a company exists. It
+/// is recorded under the operation's own context.
 impl Serve for client::ReportMorningEndpoint {
     fn serve(command: Command<WorkspaceRequest>) -> author::Result<MorningReport> {
         let context = EventContext::of_operation(Self::OPERATION.as_str());
