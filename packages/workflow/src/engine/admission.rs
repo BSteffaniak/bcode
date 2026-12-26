@@ -418,7 +418,7 @@ pub async fn deliver_signal(
     key: SignalKey,
     value: Value,
 ) -> Result<SignalDelivery, EngineError> {
-    if key.signal.is_empty() || key.key.is_empty() || key.signal.contains('/') {
+    if !key.is_deliverable() {
         return Ok(SignalDelivery::Invalid);
     }
     if let Some(record) = core.storage.task(run, task).await?

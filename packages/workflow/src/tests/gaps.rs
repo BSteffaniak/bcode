@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use bcode_workflow_models::{
-    Body, Exhaustion, LoopStep, RetryPolicy, RunId, RunStatus, Step, StepKind, TaskOutcome,
-    TaskStatus, Workflow,
+    Body, Exhaustion, LoopStep, RetryPolicy, RunId, RunStatus, Schema, Step, StepKind, TaskOutcome,
+    TaskStatus, TimeoutBehavior, WaitStep, Workflow,
 };
 use serde_json::{Value, json};
 
@@ -324,4 +324,36 @@ async fn a_busy_engine_stops_when_asked() {
         engine.owned_runs().await.is_empty(),
         "the lease is released"
     );
+}
+
+#[tokio::test]
+async fn a_wait_no_signal_can_end_fails_at_once() {
+    let store = Store::new(Backend::Memory).await;
+    let (clock, world) = setup();
+    let engine = engine(&store, "a", &clock, &world);
+    let workflow = Workflow::new(
+        "gate",
+        vec![Step::new(
+            "approve".into(),
+            StepKind::Wait(WaitStep {
+                signal: "approval".into(),
+                signal_key: Some("''".into()),
+                schema: Some(Schema(json!({}))),
+                prompt: None,
+                on_timeout: TimeoutBehavior::Fail,
+            }),
+        )],
+    );
+    let run = engine
+        .submit(submission(workflow, Value::Null))
+        .await
+        .expect("submit")
+        .run
+        .id;
+    engine.run_until_idle().await.expect("run");
+    let task = task_by_step(&engine, &run, "approve").await;
+    match task.terminal_outcome() {
+        Some(TaskOutcome::Failed { error }) => assert_eq!(error.code, "invalid_signal"),
+        other => panic!("the wait fails: {other:?}"),
+    }
 }
