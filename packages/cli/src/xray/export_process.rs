@@ -481,7 +481,8 @@ fn report(status: &Status) -> Result<(), ConsumerFailure> {
 ///
 /// Must run before runtime construction, configuration, plugins and daemon initialization.
 /// An already-entered runtime fails closed.
-/// Returns an exit code only for the exact private marker invocation.
+/// Returns `None` unless the first argument is the private marker; otherwise returns the
+/// exit code, including for a rejected invocation with further arguments.
 #[must_use]
 pub fn xray_export_process_entry(build_info: &bcode_build_info::BuildInfo) -> Option<i32> {
     let mut args = std::env::args_os().skip(1);

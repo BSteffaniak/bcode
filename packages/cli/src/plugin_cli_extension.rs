@@ -132,7 +132,9 @@ impl SelectedCliExtension {
 /// Present a validated native command result only at the local CLI boundary.
 ///
 /// # Errors
-/// Refuses mixed output/terminal ownership and reports I/O or host-action failure.
+/// Refuses oversized output and mixed output/terminal ownership, and reports I/O or
+/// host-action failure. A nonzero plugin exit status is returned as
+/// [`crate::CliError::PluginCliExit`] after its output is written.
 pub async fn present_outcome(
     _plugin_id: &str,
     outcome: CliOutcome,

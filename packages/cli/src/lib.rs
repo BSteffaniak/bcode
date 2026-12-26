@@ -103,7 +103,8 @@ pub enum CliError {
     #[error("server error: {0}")]
     Server(#[from] bcode_server::ServerError),
 
-    /// Manual compression was cancelled or had unavailable/failed candidates.
+    /// Manual compression was cancelled or had unavailable/failed candidates, or a storage
+    /// admission report was busy or invalid.
     #[error("session compression incomplete; see reported outcomes")]
     SessionCompressionIncomplete,
     /// Some named import files were not imported; each failure was reported.
@@ -118,7 +119,8 @@ pub enum CliError {
     /// Plugin command/effect outcome was unsuccessful and has already been printed.
     #[error("plugin command or effect failed; inspect JSON result before retrying")]
     PluginCommandNotApplied,
-    /// Semantic controller rejected input or returned a cancelled terminal output.
+    /// Semantic controller rejected input or returned a cancelled terminal output, or a driven
+    /// input batch did not end in submission.
     #[error("interaction controller did not apply successful work; inspect JSON result")]
     InteractionControllerNotApplied,
     /// A permission or raw exchange resolution was not applied.
@@ -165,11 +167,14 @@ pub enum CliError {
     Signal(#[from] std::io::Error),
     #[error("--new cannot be combined with a subcommand")]
     NewSessionWithCommand,
+    /// An authentication, account or credential setup operation failed or was refused.
     #[error("{0}")]
     LoginProfile(String),
     /// Provider authentication ended with an explicit cancelled outcome.
     #[error("Provider authentication flow was cancelled.")]
     AuthFlowCancelled,
+    /// Despite the name, also reports auth vault, auth profile storage, auth security check and
+    /// random generation failures.
     #[error("bundled plugin install failed: {0}")]
     BundledPluginInstallFailed(String),
     #[error("plugin service error {code}: {message}")]
@@ -203,6 +208,7 @@ pub enum CliError {
     ThemeIo(std::io::Error),
     #[error("plugin surface repository path error: {0}")]
     SurfaceRepoPath(String),
+    /// Priming auth profiles or using a usage reset credit failed or was not confirmed.
     #[error("{0}")]
     AuthPrimeFailed(String),
 }
@@ -310,6 +316,9 @@ fn build_info() -> &'static bcode_build_info::BuildInfo {
 /// # Errors
 ///
 /// Returns an error when the requested command fails.
+///
+/// # Panics
+/// Panics when CLI startup is initialized more than once in one process.
 #[allow(clippy::future_not_send)] // Interactive screens retain foreground terminal ownership.
 pub async fn run(build_info: bcode_build_info::BuildInfo) -> Result<(), CliError> {
     run_with_static_bundled(build_info, Vec::new()).await
@@ -839,7 +848,7 @@ fn validate_cli_execution_mode(
 /// other process start. No advertised replacement identity is accepted.
 ///
 /// # Errors
-/// Returns an error if writing or flushing the identity fails.
+/// Returns an error if resolving, writing or flushing the identity fails.
 pub fn try_run_artifact_id_probe() -> Result<bool, CliError> {
     if !is_artifact_id_probe(std::env::args_os()) {
         return Ok(false);
@@ -2569,7 +2578,9 @@ pub fn root_command() -> clap::Command {
 /// explicitly so this path never changes process config or state-location guards.
 ///
 /// # Errors
-/// Reports declaration conflicts or bounded descriptor transport/decode failures.
+/// Reports invalid bundled plugin metadata, invalid descriptors and declaration conflicts.
+/// A selected native extension whose descriptor cannot be fetched or decoded is logged and
+/// skipped instead.
 pub async fn selected_root_command(
     config: &bcode_config::BcodeConfig,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],

@@ -6,10 +6,15 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetiredCatalogAction {
+    /// Dry run: the catalog was inspected and nothing was removed.
     WouldRemove,
+    /// The namespace directory was removed, or was already gone at removal time.
     Removed,
+    /// A daemon for the namespace is or may be live, or that could not be determined.
     RefusedLiveOrAmbiguousDaemon,
+    /// The directory has no `catalog.db` and was left alone.
     SkippedNotCatalog,
+    /// Inspection, draft migration or removal failed.
     Failed,
 }
 
@@ -22,24 +27,36 @@ pub enum CatalogNamespaceClassification {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogDaemonEvidence {
+    /// The first check found no daemon, or no check was made. A refusal by the second check,
+    /// made under the catalog locks, leaves this value in place.
     Clear,
     LiveOrAmbiguous,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RetiredCatalogReport {
+    /// Directory name of the namespace under `catalogs/`.
     pub namespace: String,
     pub classification: CatalogNamespaceClassification,
     pub daemon_evidence: CatalogDaemonEvidence,
+    /// The namespace directory.
     pub path: PathBuf,
+    /// Size of `catalog.db` before any action; zero if it could not be read.
     pub database_bytes: u64,
+    /// Size of the write-ahead log sidecar before any action; zero if it could not be read.
     pub wal_bytes: u64,
+    /// Size of the shared-memory sidecar before any action; zero if it could not be read.
     pub shm_bytes: u64,
+    /// Composer drafts found in the retired catalog.
     pub draft_rows: usize,
+    /// Drafts written to the active catalog; zero on a dry run.
     pub migrated_drafts: usize,
+    /// Drafts for which the active catalog already held one at least as new.
     pub skipped_draft_conflicts: usize,
+    /// Sum of the database and sidecar sizes, set only when this run removed the directory.
     pub removed_bytes: u64,
     pub action: RetiredCatalogAction,
+    /// Why the action is [`RetiredCatalogAction::Failed`].
     pub error: Option<String>,
 }
 
@@ -230,7 +247,8 @@ async fn inventory_one(
 ///
 /// # Errors
 ///
-/// Returns an error when the namespace directory cannot be read.
+/// Returns an error when the namespace directory cannot be read; a missing one yields no
+/// reports. Failures within one namespace are recorded in its report instead.
 pub async fn retired_catalog_reports(
     state_dir: &Path,
     session_root: &Path,

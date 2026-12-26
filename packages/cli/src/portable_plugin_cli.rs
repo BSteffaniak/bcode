@@ -21,7 +21,7 @@ pub struct PortableCliContribution {
     pub policy: CliCommandPolicy,
 }
 
-/// Invalid or conflicting declarations are rejected before invoking clap.
+/// A rejected plugin CLI declaration, argument list or command outcome.
 #[derive(Debug, thiserror::Error)]
 #[error("invalid portable plugin CLI declaration: {0}")]
 pub struct PortableCliError(String);
@@ -368,7 +368,8 @@ fn build_arg(argument: &PluginCommandArgument) -> Arg {
 /// The caller supplies its transport's negotiated bound, not an ABI buffer size.
 ///
 /// # Errors
-/// Rejects oversized output, undeclared actions, or mixed terminal/output ownership.
+/// Rejects oversized output, undeclared actions, host actions with a nonzero exit status,
+/// or mixed terminal/output ownership.
 pub fn validate_outcome(
     policy: &CliCommandPolicy,
     outcome: &CliOutcome,
