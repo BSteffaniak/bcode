@@ -289,6 +289,20 @@ If no rule matches, the operation decides:
 
 Path globs use the same syntax as ripgrep (`globset`): `*` and `**` match any number of characters, including `/`; `?` matches a single character, `[...]` character classes, `{a,b}` alternation. A glob must match the whole path as the tool reports it. The bundled filesystem tools report absolute paths, so `src/**` does not match their files; write `**/src/**` or `/path/to/repository/src/**`.
 
+A glob ending in `/**` matches what is below a directory, not the directory itself: `/work/secret/**` does not match `/work/secret`. Write `/work/secret{,/**}` to cover both, for example so that `filesystem.list` cannot list it.
+
+### Files found below a named directory
+
+A call is judged by the paths its arguments name. A tool that finds more files below them can ask the host which of those it may read (`read-admission/v1` in `packages/tool/bpdl/admission.bpdl`; plugins call `bcode_plugin_sdk::read_admission`). The host answers for each file by the `read` and `external_directory` rules of the call's agent, and never prompts:
+
+* A file that a rule denies may not be read.
+* A file that a rule asks about may not be read either, unless the same rule already asked about the directory that the call names, and the call was approved. So a call approved for a directory outside the workspace, or under `"**" = "ask"`, reads the files there, but not those that a rule of their own asks about.
+* With permission bypass, or without an agent policy provider, every file may be read, as for calls.
+
+`filesystem.grep` works this way. It searches only files that may be read, whatever directory it was given, and reports the number of the others as `skipped.denied`, never their names or content. A file that a rule asks about can be searched by naming it as `path`. The other tools that walk directories, such as `filesystem.list` and `filesystem.find`, do not ask yet: they return names below a directory that they were allowed to read.
+
+In the SDK the agent's permission policy answers (`PermissionPolicy::readable_paths`). A custom policy that does not implement it, or a custom authorization coordinator without a service router that answers, gives no answer, and `filesystem.grep` then refuses to search directories.
+
 ### Shell command analysis
 
 On Unix, `shell.run` is analyzed as one complete POSIX/`sh` program before authorization. Quotes, escapes, heredoc bodies, assignment prefixes, pipelines, lists, newlines, background execution, groups, loops, conditionals, subshells, and command substitutions are interpreted as shell syntax rather than split as plain text. Every executable leaf is evaluated independently, including leaves nested in control flow and substitutions. The aggregate decision is `deny > ask > allow`, so an allowed preamble or sibling can never hide a denied command.

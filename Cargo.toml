@@ -542,6 +542,9 @@ gix-config = { version = "0.62.0", default-features = false, features = [
     "sha256",
 ] }
 globset = { version = "0.4.18", default-features = false }
+grep-matcher = { version = "0.1.10", default-features = false }
+grep-regex = { version = "0.1.15", default-features = false }
+grep-searcher = { version = "0.1.18", default-features = false }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 html5ever = { version = "0.40.1", default-features = false }
 http = { version = "1.4.0", default-features = false }
