@@ -169,6 +169,9 @@ impl From<ReviewSourceError> for ProviderCallError {
 /// Long answers are cut without notice: a listing holds the 100 most recently updated open pull
 /// requests, a push history the newest 100 items, and a conversation the first 100 threads (100
 /// comments each), the last 100 reviews and conversation comments, and the first 100 checks.
+///
+/// Call it from a blocking thread: methods that ask GitHub can panic in an asynchronous context of
+/// a Tokio runtime.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GitHubReviewSource;
 
