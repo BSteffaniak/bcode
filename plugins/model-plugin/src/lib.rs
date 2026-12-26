@@ -143,7 +143,7 @@ fn model_command(id: &str, title: &str, description: &str, category: &str) -> Co
     }
 }
 
-/// Component capabilities retained by the same shared plugin instance.
+/// Frontend registrations; the command service comes from [`Plugin::declare`].
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
