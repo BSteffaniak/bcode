@@ -221,6 +221,7 @@ impl Work<'_> {
         let mut request = prompt.clone();
         let mut spent = 0.0;
         let mut repairs = 1;
+        let mut review = self.job.review;
         loop {
             let mut unfinished = false;
             let message = match self.agents.run(checkout, &request) {
@@ -236,6 +237,17 @@ impl Work<'_> {
                 }
                 Outcome::Failed(reason) => return ended(part, State::Failed, reason),
                 Outcome::Stopped(reason) => return ended(part, State::Left, reason),
+            };
+            let message = if std::mem::take(&mut review) && !unfinished {
+                match self.look_through(checkout, &prompt, message) {
+                    Ok((message, cost)) => {
+                        spent += cost;
+                        message
+                    }
+                    Err(reason) => return ended(part, State::Left, reason),
+                }
+            } else {
+                message
             };
             if let Some(command) = &tidy {
                 // It can fail for the same reason as a check, which tells the agent.
@@ -293,6 +305,33 @@ impl Work<'_> {
                     };
                 }
             }
+        }
+    }
+
+    /// Has another agent look through the changes, if there are any. Gives what is said about them
+    /// then and what that cost, or why no agent can work any more.
+    fn look_through(
+        &self,
+        checkout: &Path,
+        prompt: &str,
+        message: String,
+    ) -> Result<(String, f64), String> {
+        let changes = changes(checkout);
+        if changes.is_empty() {
+            return Ok((message, 0.0));
+        }
+        let request = review_request(prompt, &changes, &message);
+        match self.agents.run(checkout, &request) {
+            Outcome::Done { message, cost } => Ok((message, cost)),
+            // The checks still decide whether the changes are accepted.
+            Outcome::OutOfTime | Outcome::Failed(_) => {
+                println!(
+                    "The changes in {} were not looked through",
+                    checkout.display()
+                );
+                Ok((message, 0.0))
+            }
+            Outcome::Stopped(reason) => Err(reason),
         }
     }
 
@@ -441,6 +480,35 @@ impl Work<'_> {
             || is_test_module(&self.root.join(&part.path), path)
             || (new && is_test_module(&checkout.join(&part.path), path))
     }
+}
+
+/// Everything that differs from the commit, or nothing when that cannot be told.
+fn changes(checkout: &Path) -> String {
+    let changes = git(checkout, &["add", "--all"])
+        .and_then(|_| git(checkout, &["diff", "--cached", "HEAD"]))
+        .unwrap_or_default();
+    let _ = git(checkout, &["reset", "--quiet"]);
+    changes
+}
+
+/// Asks somebody who did not make the changes to look through them.
+fn review_request(prompt: &str, changes: &str, message: &str) -> String {
+    format!(
+        "{prompt}\n\nAnother agent did this already, and its changes are in the files. You did not \
+         make them, so do not defend them. Do not do the task again either: look through these \
+         changes only, one after the other.\n\n\
+         * Compare what each says or does with the code, not with what the agent says about it. \
+         Correct what is wrong, inexact or misleading in it.\n\
+         * Then ask what would go wrong for somebody without it, and whether the task above names \
+         that as a reason. If you cannot name it, put back exactly what was there before. A true \
+         sentence is not a reason by itself, and undoing most or all of the changes can be right.\n\
+         * Put back what was true and useful and got lost, such as why something is as it is.\n\
+         * Add nothing else.\n\n\
+         These are the changes:\n\n{changes}\n\n\
+         This is what the agent said about them. End with a complete text in its place, which tells \
+         only of the changes that are left and keeps the problems to report that are true:\n\n\
+         {message}\n"
+    )
 }
 
 /// Time for the command that tidies up.

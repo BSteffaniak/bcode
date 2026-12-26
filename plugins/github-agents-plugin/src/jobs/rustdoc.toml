@@ -32,7 +32,10 @@ make a mistake in ordinary use without it. In particular these are no reasons:
   caller can tell apart or prevent, not each step that can fail.
 * One more limit, special case or side effect that is true but harms nobody who does not know it. There
   is always another one, and each makes the rest harder to find.
-* Rare details of the implementation that no caller notices or should rely on.
+* Rare details of the implementation that no caller notices or should rely on, and what another
+  component, such as a program that uses the package, does at present. That goes stale when the other
+  one changes. Say it only where the reader has to act on it.
+* A comment on a private item or a test that is not false.
 * A defect of the code. Documentation must not make it look intended. Leave the text and report the
   defect instead.
 * Wording, order, length or style that could be better.
@@ -43,7 +46,8 @@ only after you checked: a wrong claim that you overlook is as bad as a needless 
 Begin each with a paragraph of one short sentence, and say more in further ones. Put the names of code
 in backticks, or in links where they resolve.
 
-Change as few words as the correction needs, and shorten where you can. Do not restate names or types in
+Change as few words as the correction needs, and shorten where you can. Keep a reason that is true, such
+as why something is done, when you correct what is done. Do not restate names or types in
 other words. Private items need documentation only where the present one is wrong. Do not add code
 examples.
 

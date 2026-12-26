@@ -33,6 +33,12 @@ case $request in
 *"fix in good"*) echo '// fixed' >>good/src/lib.rs; say false "<summary>Fixed one.</summary><elsewhere>\\n* Hole in x.rs.\\n</elsewhere>" ;;
 *"fix in code"*) echo '// refused' >>code/src/lib.rs; say false "<summary>Hole.</summary>" ;;
 *"fix in same"*) say false "<summary>Left the hole.</summary><elsewhere>\\n* Hole in y.rs.\\n</elsewhere>" ;;
+*"look at good"*"look through these changes only"*"+/// Vain."*"Two changes."*) printf '/// Right.\nfn a() {}\n' >good/src/lib.rs; say false "<summary>One change.</summary>" ;;
+*"look at good"*) printf '/// Wrong.\n/// Vain.\nfn a() {}\n' >good/src/lib.rs; say false "<summary>Two changes.</summary>" ;;
+*"look at code"*"look through these changes only"*) printf 'fn a() {}\n' >code/src/lib.rs; say false "<summary>No changes needed.</summary>" ;;
+*"look at code"*) printf '/// Vain.\nfn a() {}\n' >code/src/lib.rs; say false "<summary>Vain.</summary>" ;;
+*"look at same"*"look through these changes only"*) say true "Overloaded" ;;
+*"look at same"*) printf '/// A.\nfn a() {}\n' >same/src/lib.rs; say false "<summary>One.</summary>" ;;
 *"work on slow"*) printf '/// A.\nfn a() {}\n' >slow/src/lib.rs; exec sleep 100000 ;;
 *"work on limit"*) say true "You've hit your session limit" ;;
 esac
@@ -69,7 +75,7 @@ esac
 fn job() -> Job {
     toml::from_str(
         "title = 'T'\ncommit = 'docs({package}): x'\nprompt = 'work on {package} in {path}'\n\
-         edits = ['src/**']\nonly_docs = true\n",
+         edits = ['src/**']\nonly_docs = true\nreview = false\n",
     )
     .expect("job")
 }
@@ -200,7 +206,7 @@ fn a_job_for_tests_leaves_the_product_alone() {
     let fake = fake();
     let job = toml::from_str(
         "title = 'T'\ncommit = 'x'\nprompt = 'tests of {package}'\nedits = ['src/**', 'tests/**']\n\
-         only_tests = true\n",
+         only_tests = true\nreview = false\n",
     )
     .expect("job");
     let place = tempfile::tempdir().expect("reports");
@@ -213,7 +219,7 @@ fn a_job_for_tests_leaves_the_product_alone() {
 fn fixes(check: &str, prompt: &str) -> Job {
     toml::from_str(&format!(
         "title = 'T'\ncommit = 'x'\nprompt = 'fix in {{package}}{prompt}'\nedits = ['src/**']\n\
-         check = {check}\nconfidential = true\n"
+         check = {check}\nconfidential = true\nreview = false\n"
     ))
     .expect("job")
 }
@@ -285,6 +291,7 @@ echo '{"result":"Done."}'
     fake.agents.program = program;
     let mut job = Job::load(fake.root.path(), "tests").expect("job");
     job.prompt = "the package `{package}`".to_owned();
+    job.review = false;
     let place = tempfile::tempdir().expect("reports");
     let reports = work_on(
         &fake,
@@ -309,6 +316,31 @@ echo '{"result":"Done."}'
         same.patch.contains("+fn new() {}"),
         "it is tidied: {same:?}"
     );
+}
+
+#[test]
+fn another_agent_looks_through_the_changes() {
+    let fake = fake();
+    let mut job = job();
+    job.prompt = "look at {package}".to_owned();
+    job.review = true;
+    let place = tempfile::tempdir().expect("reports");
+    let names = ["good", "code", "same"];
+    let reports = work_on(&fake, &job, &names, 3, None, place.path());
+    let [code, good, same] = reports.as_slice() else {
+        panic!("{reports:?}");
+    };
+    assert_eq!(code.state, State::Unchanged, "all is undone: {code:?}");
+    assert_eq!(good.state, State::Changed, "{good:?}");
+    assert!(good.patch.contains("+/// Right.\n"), "{good:?}");
+    assert!(!good.patch.contains("Vain"), "{good:?}");
+    assert_eq!(good.note, "One change.");
+    assert!(
+        (good.cost - 0.5).abs() < f64::EPSILON,
+        "both count: {good:?}"
+    );
+    assert_eq!(same.state, State::Changed, "nobody could look: {same:?}");
+    assert_eq!(same.note, "One.");
 }
 
 #[test]

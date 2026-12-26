@@ -155,6 +155,7 @@ check = "npx markdownlint {path}/CHANGELOG.md"   # after each agent; a list for 
 check_minutes = 30                         # for one of these commands
 verify = "cargo test --workspace"          # once, with all changes
 minutes = 20                               # for one agent
+review = false                             # do without the second agent
 prompt = "Bring CHANGELOG.md of {package} in {path} up to date with the code."
 ```
 
@@ -162,6 +163,10 @@ prompt = "Bring CHANGELOG.md of {package} in {path} up to date with the code."
 change what the code does. `only_tests = true` accepts changes below a package's `tests` directory, and
 in other Rust files to what has `#[cfg(test)]`, with the files of modules that are declared so.
 `confidential = true` treats what stays unfixed as described above.
+
+When an agent changed something, a second one looks through its changes, corrects what is wrong in them
+and undoes what the prompt gives no reason for. It sees them with fresh eyes, since the first one tends
+to defend them. `review = false` leaves it out.
 
 `tidy` is left out for a package that it would change before the agent begins. Packages are those of the
 Cargo workspace; one in the repository's root directory counts only as part of the repository as a whole

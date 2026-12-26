@@ -55,6 +55,10 @@ pub struct Job {
     /// Minutes that one of these commands may take.
     #[serde(default = "default_check_minutes")]
     pub check_minutes: u64,
+    /// Whether a second agent looks through the changes of each, corrects what is wrong in them and
+    /// undoes what the prompt gives no reason for. The one who made a change defends it.
+    #[serde(default = "yes")]
+    pub review: bool,
     /// Whether what the agents find and do not fix is kept from the public.
     #[serde(default)]
     pub confidential: bool,
@@ -67,6 +71,10 @@ pub struct Job {
     /// Minutes one agent may take.
     #[serde(default = "default_minutes")]
     pub minutes: u64,
+}
+
+const fn yes() -> bool {
+    true
 }
 
 const fn default_minutes() -> u64 {
