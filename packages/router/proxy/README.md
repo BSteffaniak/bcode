@@ -25,9 +25,8 @@ For an installed binary, run:
 brouter-proxy up
 ```
 
-`up` needs Cargo and must be run inside this repository, even when installed. Without
-`--no-build`, it builds `brouter`, then runs the `brouter` binary next to
-`brouter-proxy`, or the one on `PATH` if there is none there.
+`up` needs Cargo and must be run inside this repository, even when installed. It makes a
+debug build of `brouter` and runs that, not a `brouter` that is installed.
 
 `brouter` needs a model provider: set a provider variable such as `OPENROUTER_API_KEY`,
 or pass a config file with `--config`. See [Build and run](../README.md#build-and-run).
@@ -38,7 +37,7 @@ or pass a config file with `--config`. See [Build and run](../README.md#build-an
 | ----------------------- | ------------------------------------------------ |
 | `brouter-proxy serve`   | Starts only the forwarding proxy                 |
 | `brouter-proxy up`      | Builds/starts brouter and the proxy together     |
-| `brouter-proxy up --no-build` | Uses `cargo run` for the backend instead of a prebuilt binary |
+| `brouter-proxy up --no-build` | Starts the backend with `cargo run` instead of building it first |
 
 Useful options:
 
