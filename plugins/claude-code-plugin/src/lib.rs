@@ -293,9 +293,6 @@ struct Process {
     instance: HarnessInstance,
     open: HarnessOpenRequest,
     prepared: HarnessPreparedSession,
-    /// Configured expected version at launch; a later configuration change conflicts.
-    /// The prepared target carries the actual probed native version.
-    configured_version: String,
     /// Init-advertised native models; the only keys accepted by mid-session switching.
     models: Vec<bcode_claude_code::NativeModel>,
     client: ClaudeClient,
@@ -310,8 +307,7 @@ struct Process {
 ///
 /// Operations on retained state run on the plugin's own runtime, which also drives the
 /// retained native sessions, and serialize on that state; the host only awaits their answers.
-/// Candidate discovery runs on that runtime without the state, and login preparation runs
-/// inline.
+/// Candidate discovery and login preparation run on that runtime without the state.
 #[derive(Default)]
 pub struct ClaudeCodePlugin {
     runtime: RetainedRuntime,
@@ -644,21 +640,40 @@ impl bcode_harness_models::models_contract::v1::HarnessModels for ClaudeCodePlug
     }
 }
 
-/// Explicit native login preparation; it launches nothing and needs no plugin state.
+/// Explicit native login preparation: it launches only the version probe, never the login, and
+/// needs no plugin state.
 impl bcode_harness_models::terminal_auth_contract::v1::HarnessTerminalAuth for ClaudeCodePlugin {
-    fn prepare_login(
+    async fn prepare_login(
         &self,
         cx: &Call,
         request: bcode_harness_models::HarnessLoginRequest,
-    ) -> impl Future<Output = author::Result<bcode_harness_models::HarnessLoginReply>> + Send {
-        std::future::ready(
-            service_context(
-                cx,
-                bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR,
-                bcode_harness_models::terminal_auth_contract::OP_PREPARE_LOGIN.as_str(),
-            )
-            .and_then(|context| prepare_handoff(&context, request)),
-        )
+    ) -> author::Result<bcode_harness_models::HarnessLoginReply> {
+        let context = service_context(
+            cx,
+            bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR,
+            bcode_harness_models::terminal_auth_contract::OP_PREPARE_LOGIN.as_str(),
+        )?;
+        self.installed_handoff(&context, request).await
+    }
+}
+
+impl ClaudeCodePlugin {
+    /// The login plan for the version that is installed now.
+    async fn installed_handoff(
+        &self,
+        context: &NativeServiceContext,
+        request: bcode_harness_models::HarnessLoginRequest,
+    ) -> author::Result<bcode_harness_models::HarnessLoginReply> {
+        let (mut reply, options) = prepare_handoff(context, request)?;
+        // The client must find the version that is installed now, which an update makes differ
+        // from the configured one.
+        reply.plan.expected_version = self
+            .on_runtime(async move { options.verify().await })
+            .await?
+            .map_err(|_| {
+                Error::service("unavailable", "Native executable reports no usable version")
+            })?;
+        Ok(reply)
     }
 }
 
@@ -1055,16 +1070,6 @@ impl PluginState {
             || request.instance.config_namespace != selected.config_directory.to_string_lossy()
         {
             return Err(HarnessFailure::Policy);
-        }
-        // A running process launched under a different configured version conflicts.
-        let configured = selected.exact_version.as_str();
-        if self
-            .processes
-            .values()
-            .filter(|process| process.instance.instance_id == request.instance.instance_id)
-            .any(|process| process.configured_version != configured)
-        {
-            return Err(HarnessFailure::Conflict);
         }
         match &request.kind {
             HarnessRequestKind::Inspect => {
@@ -1792,7 +1797,6 @@ impl PluginState {
                 instance: instance.clone(),
                 open: open.clone(),
                 prepared,
-                configured_version: selected.exact_version.clone(),
                 models,
                 client,
                 stream,
@@ -2281,7 +2285,10 @@ fn open_response(target: &HarnessSessionTarget) -> HarnessServiceResponseKind {
 fn prepare_handoff(
     context: &NativeServiceContext,
     request: bcode_harness_models::HarnessLoginRequest,
-) -> author::Result<bcode_harness_models::HarnessLoginReply> {
+) -> author::Result<(
+    bcode_harness_models::HarnessLoginReply,
+    bcode_claude_code::LaunchOptions,
+)> {
     if request.validate().is_err() {
         return Err(Error::service(
             "invalid_request",
@@ -2298,20 +2305,26 @@ fn prepare_handoff(
             "Unknown native handoff instance",
         ));
     };
-    let plan = selected
+    let (plan, options) = selected
         .options(&request.instance, selected.config_directory.clone(), None)
-        .and_then(|options| native_login_handoff_data(&request.instance, &options))
+        .and_then(|options| {
+            Ok((
+                native_login_handoff_data(&request.instance, &options)?,
+                options,
+            ))
+        })
         .map_err(|_| {
             Error::service(
                 "policy",
                 "Native handoff selection unsupported or mismatched",
             )
         })?;
-    Ok(bcode_harness_models::HarnessLoginReply {
+    let reply = bcode_harness_models::HarnessLoginReply {
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: request.request_id,
         plan,
-    })
+    };
+    Ok((reply, options))
 }
 
 /// Native-account readiness of an instance with a connected live process.
