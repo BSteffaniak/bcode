@@ -8,6 +8,8 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 /// A path formatted relative to a working directory when it remains concise.
+///
+/// Values from [`display_without_base`] are only normalized, with no working directory applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayPath(PathBuf);
 
@@ -23,6 +25,10 @@ impl fmt::Display for DisplayPath {
 /// Descendants of `working_directory` are displayed without a `./` prefix. Paths elsewhere
 /// within its immediate parent are displayed with one `../` prefix. Paths requiring more parent
 /// traversal are displayed as normalized absolute paths.
+///
+/// A relative `path` is resolved against `working_directory`, and `working_directory` itself is
+/// displayed as `.`. The rules above assume an absolute `working_directory`; with a relative one,
+/// a result need not be absolute, and it may not be correct relative to `working_directory`.
 ///
 /// Normalization is lexical: this function performs no filesystem access and works for paths that
 /// do not exist.
@@ -141,7 +147,8 @@ pub struct BoundedPathDisplay<G> {
 /// Bounded path display rejection.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PathDisplayError<E> {
-    /// Structural limit or checked arithmetic exhausted before allocation.
+    /// Structural limit or checked arithmetic exhausted before allocation, or formatted output
+    /// exceeded its preallocated buffer.
     LimitReached,
     /// Caller refused the peak reservation before allocation.
     Admission(E),
