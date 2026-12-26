@@ -92,10 +92,8 @@ absolute, and `executable` and `gemini_dir` must match the harness instance. The
 top-level `auth_working_directory` (absolute; default: the instance's Gemini directory) is the
 working directory for account inspection, login status checks and `agy models`.
 
-Update `exact_version` after upgrading `agy`: a stale value blocks the sign-in handoff and
-resuming sessions opened with the new version. Setup saves this value too, but running it again
-does not update it; instead, declare the instance in `bcode.toml` under the same ID
-(`antigravity-harness`, unless that was taken), which replaces the saved entry. A session
+Update `exact_version` after upgrading `agy`: a stale value blocks resuming sessions opened with
+the new version. For an instance that Setup saved, run Setup again and select it. A session
 can be resumed only with the `agy` version recorded in its binding.
 
 ## Tests

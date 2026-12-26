@@ -325,8 +325,9 @@ tools, and nothing here authorizes a native action.
   version. Setup preparation sets `verified_native_auth` from verified native status and
   `verified_session_state` from tested-version membership. Output exactly equal to the
   configured `exact_version` is accepted (untested unless listed); other unparseable
-  versions and wrappers still fail closed. A running process conflicts only if the configured
-  `exact_version` changes under it.
+  versions and wrappers still fail closed. The sign-in handoff names the version installed at
+  that time. A process that runs already goes on, and can be closed and released, when the
+  configured `exact_version` changes.
 * **Executable path.** Discovery keeps the canonical file as the inspected identity but
   configures the search-path entry the user's shell resolves (for example a profile
   symlink) as the instance executable, so a package-manager update that replaces the

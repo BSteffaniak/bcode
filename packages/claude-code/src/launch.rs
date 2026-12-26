@@ -212,7 +212,12 @@ impl LaunchOptions {
     /// from `expected_version`; callers bind the returned probed version and gate verified
     /// behavior on [`crate::is_tested_version`]. Other unparseable output (wrappers, other
     /// vendors, extra lines) still fails closed.
-    pub(crate) async fn verify(&self) -> Result<String, Error> {
+    ///
+    /// # Errors
+    ///
+    /// Invalid options, process failure, timeout, bounded output overflow or an unparseable
+    /// version.
+    pub async fn verify(&self) -> Result<String, Error> {
         self.validate()?;
         let mut command = self.command();
         command.arg("--version");
