@@ -23,10 +23,12 @@ mod service;
 mod terminal_auth;
 mod tool_invocation;
 mod tool_queue;
+mod usage_limit;
 pub use lifecycle::*;
 pub use service::*;
 pub use tool_invocation::*;
 pub use tool_queue::*;
+pub use usage_limit::*;
 
 use serde::{Deserialize, Serialize};
 
@@ -114,6 +116,9 @@ pub use bpdl::harness_tool_queue::{
 /// Detail `{"code": "compacted"}` reports that the native agent summarized earlier turns,
 /// dropping context the host added to them.
 pub const NATIVE_CONTEXT_NAMESPACE: &str = "bcode.harness.context";
+/// Vendor observation namespace of a turn that ended because of a usage limit that resets by
+/// itself; see [`HarnessUsageLimit`].
+pub const NATIVE_USAGE_LIMIT_NAMESPACE: &str = "bcode.harness.usage_limit";
 
 /// Current envelope schema; other versions are rejected, not coerced.
 pub const HARNESS_SCHEMA_VERSION: u16 = 1;

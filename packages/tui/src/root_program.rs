@@ -5584,8 +5584,12 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 }
             }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::SessionStream(update)) => {
-                // Held native input leaves the queue as the native agent takes it.
-                if !self.chat.app.managed_queue().is_empty() {
+                // Held native input leaves the queue as the native agent takes it, and a wait for
+                // a usage limit ends as it goes on.
+                if !self.chat.app.managed_queue().is_empty()
+                    || self.chat.app.waits_for_limit()
+                    || reports_usage_limit(&update)
+                {
                     self.chat
                         .replace_effect(super::effects::TuiEffect::LoadManagedQueue);
                 }
@@ -6301,6 +6305,28 @@ mod child_product_tests;
 #[cfg(all(test, unix))]
 #[path = "page_message_tests.rs"]
 mod page_message_tests;
+
+/// Whether `update` brings the evidence that a usage limit ended a turn of the native agent.
+fn reports_usage_limit(update: &super::history_flow::SessionStreamUpdate) -> bool {
+    use bcode_session_models::{
+        SessionEventKind, external_harness::ExternalHarnessOperationRecord,
+    };
+    let super::history_flow::SessionStreamUpdate::Event(event) = update else {
+        return false;
+    };
+    let bcode_ipc::Event::Session(event) = event.as_ref() else {
+        return false;
+    };
+    let SessionEventKind::ExternalHarnessOperation { operation } = &event.kind else {
+        return false;
+    };
+    let ExternalHarnessOperationRecord::ObservationPage { page, .. } = &operation.record else {
+        return false;
+    };
+    page.observations.iter().any(|observation| {
+        bcode_harness_models::HarnessUsageLimit::from_observation(&observation.kind).is_some()
+    })
+}
 
 #[cfg(test)]
 mod tests {

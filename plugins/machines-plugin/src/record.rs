@@ -4,6 +4,7 @@ use crate::{
     claude::ClaudeSignIn,
     config::AgentConfig,
     providers::Provider,
+    rest::Resting,
     work::{InUse, Work},
 };
 use bcode_machine_models::Machine;
@@ -48,6 +49,10 @@ pub struct Record {
     pub moving: Option<InUse>,
     /// Session to show on the machine that work moved on to.
     pub shown: Option<SessionId>,
+    /// It is off until a usage limit is reset.
+    pub resting: Option<Resting>,
+    /// UNIX-seconds time until which it is looked at for that, when it should be.
+    pub may_rest_until: Option<u64>,
 }
 
 impl Record {
@@ -57,7 +62,22 @@ impl Record {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIRECTORY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Have the records of this test elsewhere.
+#[cfg(test)]
+pub fn use_directory(directory: PathBuf) {
+    DIRECTORY.set(Some(directory));
+}
+
 pub fn directory() -> PathBuf {
+    #[cfg(test)]
+    if let Some(directory) = DIRECTORY.with_borrow(Clone::clone) {
+        return directory;
+    }
     bcode_config::default_state_dir().join("machines")
 }
 
@@ -68,6 +88,11 @@ fn safe(provider: &str) -> String {
 
 fn file(provider: &str, id: &str) -> PathBuf {
     directory().join(format!("{}-{id}.json", safe(provider)))
+}
+
+/// Locked by whoever uses the machine from this computer.
+pub fn use_file(provider: &str, id: &str) -> PathBuf {
+    directory().join(format!("{}-{id}.use", safe(provider)))
 }
 
 /// How the user names a machine: its name, which may follow its provider, as in `boat/web`.
@@ -148,19 +173,26 @@ fn named_in(directory: &Path, named: Named<'_>) -> Vec<Known> {
 
 /// The records that may be of a machine.
 fn known(directory: &Path, named: Named<'_>) -> impl Iterator<Item = (Known, Record)> {
-    records(directory).filter_map(move |(path, record)| {
-        let (provider, id) = path.file_stem()?.to_str()?.split_once('-')?;
-        let fits =
-            named.may_be_on(provider) && record.its_name().is_none_or(|name| name == named.name);
-        fits.then(|| {
-            let known = Known {
-                provider: provider.to_owned(),
-                id: id.to_owned(),
-                plugin: record.plugin.clone(),
-            };
-            (known, record)
-        })
+    known_in(directory).filter(move |(known, record)| {
+        named.may_be_on(&known.provider) && record.its_name().is_none_or(|name| name == named.name)
     })
+}
+
+fn known_in(directory: &Path) -> impl Iterator<Item = (Known, Record)> {
+    records(directory).filter_map(|(path, record)| {
+        let (provider, id) = path.file_stem()?.to_str()?.split_once('-')?;
+        let known = Known {
+            provider: provider.to_owned(),
+            id: id.to_owned(),
+            plugin: record.plugin.clone(),
+        };
+        Some((known, record))
+    })
+}
+
+/// Every machine that is remembered.
+pub fn known_all() -> Vec<(Known, Record)> {
+    known_in(&directory()).collect()
 }
 
 /// Every record of a machine, also of one that must have ended, for dropping them.
@@ -238,6 +270,8 @@ pub fn with_work() -> Vec<(Work, Record)> {
 }
 
 pub fn forget(provider: &str, id: &str) -> Result<(), String> {
+    // Whoever holds it keeps it.
+    let _ = std::fs::remove_file(use_file(provider, id));
     match std::fs::remove_file(file(provider, id)) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
         _ => Ok(()),

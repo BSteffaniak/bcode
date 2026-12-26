@@ -557,8 +557,11 @@ pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, Cl
             commands.withdraw_queued_input(input.submission_id).await?;
         }
     }
+    let waited = commands
+        .end_limit_wait(managed::ManagedLimitAction::Cancel)
+        .await?;
     if !is_working(&commands).await? {
-        return Ok(false);
+        return Ok(waited);
     }
     let generation = commands.binding().await?.target.generation();
     let response = commands
@@ -569,6 +572,100 @@ pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, Cl
             Err(failed(format!("the agent did not stop ({response:?})")))
         }
         _ => Ok(true),
+    }
+}
+
+/// The sessions that wait until a usage limit is reset.
+pub async fn limits(json: bool) -> Result<(), CliError> {
+    let waits = BcodeClient::default_endpoint()
+        .managed_limit_waits(None)
+        .await?;
+    if json {
+        let sessions = waits
+            .iter()
+            .map(|wait| {
+                // In the order in which the machines plugin reads them.
+                serde_json::json!({
+                    "continues_at_ms": wait.continues_at_ms,
+                    "limit": wait.window,
+                    "resets_at_ms": wait.resets_at_ms,
+                    "session_id": wait.session_id,
+                })
+            })
+            .collect::<Vec<_>>();
+        println!("{}", serde_json::json!({ "sessions": sessions }));
+        return Ok(());
+    }
+    if waits.is_empty() {
+        println!("No session waits for a usage limit.");
+    }
+    for wait in waits {
+        println!("{}  {}", wait.session_id, limit_wait_words(&wait));
+    }
+    Ok(())
+}
+
+/// What a wait for a usage limit is waiting for, in the local time.
+fn limit_wait_words(wait: &managed::ManagedLimitWait) -> String {
+    let local = |at: u64| {
+        i64::try_from(at)
+            .ok()
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map_or_else(
+                || "an unknown time".to_owned(),
+                |at| {
+                    at.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                },
+            )
+    };
+    let resets = wait.resets_at_ms.map_or_else(
+        || "the time of the reset is not known".to_owned(),
+        |at| format!("resets at {}", local(at)),
+    );
+    wait.continues_at_ms.map_or_else(
+        || format!("{resets}; does not go on by itself"),
+        |at| format!("{resets}; goes on at {}", local(at)),
+    )
+}
+
+/// Go on with a session that waits for a usage limit, without waiting for the reset.
+pub async fn go_on(session_id: SessionId) -> Result<(), CliError> {
+    let waited = BcodeClient::default_endpoint()
+        .end_managed_limit_wait(session_id, managed::ManagedLimitAction::GoOn)
+        .await?;
+    if !waited {
+        return Err(failed(format!(
+            "session {session_id} does not wait to go on by itself after a usage limit. Send it a \
+             message instead"
+        )));
+    }
+    println!("The session goes on now.");
+    Ok(())
+}
+
+/// Lets sessions of the daemon go on after a usage limit, through [`attend`].
+pub struct Continuer;
+
+impl bcode_server::SessionContinuer for Continuer {
+    fn go_on(
+        &self,
+        session: SessionId,
+        directory: PathBuf,
+        text: &'static str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bcode_server::Continued> + Send>> {
+        use bcode_server::Continued;
+        Box::pin(async move {
+            match hand_over(session, &directory, text).await {
+                Ok(_) => Continued::Delivered,
+                Err(NotGiven {
+                    error,
+                    perhaps: true,
+                }) => Continued::Uncertain(error.to_string()),
+                Err(NotGiven { error, .. }) => Continued::Failed(error.to_string()),
+            }
+        })
     }
 }
 

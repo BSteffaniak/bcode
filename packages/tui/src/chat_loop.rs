@@ -20,7 +20,7 @@ use super::activity::ActivityState;
 use super::artifact_stream::{ActiveArtifactFetchCompletion, ArtifactStreamCoordinator};
 use super::command_palette::BmuxCommandPalette;
 use super::daemon_issue;
-use super::effects::{DaemonObservation, TuiEffect, TuiEffectResult};
+use super::effects::{DaemonObservation, LimitWaitRead, TuiEffect, TuiEffectResult};
 use super::interactive_surface::{
     InteractiveSurfaceEventOutcome, InteractiveSurfaceQueue, InteractiveSurfaceRequest,
     InteractiveSurfaceState,
@@ -4653,7 +4653,14 @@ pub fn apply_effect_result_with_frontend(
             &setting,
             &result,
         ),
-        TuiEffectResult::ManagedQueueLoaded { withdrawal, result } => {
+        TuiEffectResult::ManagedQueueLoaded {
+            withdrawal,
+            result,
+            limit_wait,
+        } => {
+            if let LimitWaitRead::Known(limit_wait) = limit_wait {
+                chat.app.set_limit_wait(limit_wait);
+            }
             super::managed_flow::apply_queue_result(chat, withdrawal, result);
         }
         TuiEffectResult::ManagedSessionDetected {
@@ -5208,7 +5215,13 @@ fn apply_root_slash_command_outcome(
             }
         }
         SlashCommandOutcome::PresetImport(text) => chat.app.push_ephemeral_system_plain(text),
-        SlashCommandOutcome::Handled(status) => chat.app.set_status(status),
+        SlashCommandOutcome::Handled(status) => {
+            chat.app.set_status(status);
+            if chat.app.waits_for_limit() {
+                // `/stop` ends the wait, which no session event tells.
+                chat.replace_effect(TuiEffect::LoadManagedQueue);
+            }
+        }
         SlashCommandOutcome::SystemMarkdown(text) => chat.append_durable_presentation_note(
             "bcode.host",
             text,

@@ -109,6 +109,52 @@ interface managed-session {
         submission_id: string,
     }
 
+    /// A session whose last turn a usage limit ended, and which waits for the reset.
+    @strict
+    record managed-limit-wait {
+        session_id: uuid,
+        /// When the limit resets, in milliseconds since the Unix epoch, if known.
+        resets_at_ms: u64?,
+        /// When the session goes on by itself, if it does.
+        continues_at_ms: u64?,
+        /// The harness's own name of the limit, such as `five_hour`.
+        window: string?,
+    }
+
+    /// List the sessions of this daemon that wait for a usage limit.
+    @strict
+    record managed-limit-waits-request {
+        /// Only this session.
+        session_id: uuid?,
+    }
+
+    /// Sessions that wait for a usage limit.
+    @strict
+    record managed-limit-waits {
+        waits: list<managed-limit-wait>,
+    }
+
+    /// What to do with a session that waits for a usage limit.
+    enum managed-limit-action {
+        /// Go on now, without waiting for the reset.
+        go_on,
+        /// Wait no longer, and do not go on.
+        cancel,
+    }
+
+    /// End the wait of one session.
+    @strict
+    record managed-end-limit-wait-request {
+        session_id: uuid,
+        action: managed-limit-action,
+    }
+
+    /// Whether the session waited, so that the request had an effect.
+    @strict
+    record managed-end-limit-wait {
+        waited: bool,
+    }
+
     /// Held input, oldest first, and whether a requested withdrawal took effect.
     @strict
     record managed-queued-input {
@@ -381,6 +427,10 @@ interface managed-session {
     command queued-input(request: managed-queued-input-request) -> managed-queued-input;
     /// Withdraw one held input.
     command withdraw-queued-input(request: managed-withdraw-queued-input-request) -> managed-queued-input;
+    /// List the sessions that wait for a usage limit.
+    command limit-waits(request: managed-limit-waits-request) -> managed-limit-waits;
+    /// Go on with a session that waits for a usage limit, or cancel its wait.
+    command end-limit-wait(request: managed-end-limit-wait-request) -> managed-end-limit-wait;
     /// Opt-in execution inventory; selects no ambient provider.
     command execution-catalog(request: managed-execution-catalog-request) -> managed-execution-catalog;
     /// Exact model-selected creation, never a legacy open fallback.

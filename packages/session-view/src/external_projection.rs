@@ -809,6 +809,11 @@ fn project_observation(
                     .effects
                     .push(ExternalEffect::ContextCompacted);
             }
+            if bcode_harness_models::HarnessUsageLimit::from_observation(&observation.kind)
+                .is_some()
+            {
+                builder.notice(format!("{} reached its usage limit", builder.label()));
+            }
             return Ok(());
         }
     };

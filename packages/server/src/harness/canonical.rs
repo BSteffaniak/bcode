@@ -647,6 +647,16 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
             target: selected.target,
         })
     }
+    async fn waits_for_limits(&self, owner: &HarnessOwner) -> bool {
+        let Some(state) = self.state.upgrade() else {
+            return false;
+        };
+        state
+            .sessions
+            .session_summary_non_owning(owner.session_id)
+            .await
+            .is_ok_and(|summary| summary.parent_id.is_none())
+    }
     async fn assistance_guard(
         &self,
         owner: &HarnessOwner,

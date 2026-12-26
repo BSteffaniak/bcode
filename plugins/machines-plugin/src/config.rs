@@ -74,6 +74,9 @@ pub struct MachinesConfig {
     pub save_work: Option<bool>,
     /// Whether work that is in progress when such a machine ends moves on to a new one by itself.
     pub auto_continue: Option<bool>,
+    /// Whether a machine stops while every agent there waits for a usage limit, and starts again
+    /// after the reset. They do without this.
+    pub stop_for_limits: Option<bool>,
 }
 
 impl MachinesConfig {

@@ -498,6 +498,47 @@ impl BcodeClient {
         .await
     }
 
+    /// The sessions of the daemon that wait for a usage limit, or only `session_id`.
+    /// # Errors
+    /// Returns authorization or transport failures.
+    pub async fn managed_limit_waits(
+        &self,
+        session_id: Option<SessionId>,
+    ) -> Result<Vec<bcode_plugin_sdk::managed_session::ManagedLimitWait>, ClientError> {
+        Ok(self
+            .managed_session_endpoint::<endpoint::LimitWaitsEndpoint>(
+                &endpoint::LimitWaitsRequest {
+                    request: bcode_plugin_sdk::managed_session::ManagedLimitWaitsRequest {
+                        session_id: session_id.map(Into::into),
+                    },
+                },
+            )
+            .await?
+            .waits)
+    }
+
+    /// Go on with a session that waits for a usage limit, or cancel its wait. Returns whether it
+    /// did wait.
+    /// # Errors
+    /// Returns authorization or transport failures.
+    pub async fn end_managed_limit_wait(
+        &self,
+        session_id: SessionId,
+        action: bcode_plugin_sdk::managed_session::ManagedLimitAction,
+    ) -> Result<bool, ClientError> {
+        Ok(self
+            .managed_session_endpoint::<endpoint::EndLimitWaitEndpoint>(
+                &endpoint::EndLimitWaitRequest {
+                    request: bcode_plugin_sdk::managed_session::ManagedEndLimitWaitRequest {
+                        session_id: session_id.into(),
+                        action,
+                    },
+                },
+            )
+            .await?
+            .waited)
+    }
+
     /// Read one bounded canonical observation page independently of native resume availability.
     /// # Errors
     /// Returns canonical-history/transport/compatibility failures without repair or replay.

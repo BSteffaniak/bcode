@@ -150,7 +150,7 @@ It prints the session's ID.
 ```sh
 bcode session start --harness claude-code --model opus --cwd ~/web 'Fix the failing test'
 bcode send ID 'Also update the docs'   # another message, queued while the agent is busy
-bcode session activity ID              # running, permission_wait, input_wait, idle, ...
+bcode session activity ID              # running, permission_wait, limit_wait, idle, ...
 bcode cancel ID                        # end what it does now
 bcode tui ID                           # look at it, answer it, go on by hand
 ```
@@ -176,6 +176,44 @@ bcode tui ID                           # look at it, answer it, go on by hand
 * **`send` resumes.** A session whose native agent was let go, or whose daemon ended, is resumed
   first. `--steering`, `--wait`, `--background` and `--idempotency-key` are for Bcode's own agent
   and refused here.
+
+## Usage limits
+
+A turn that ends because the usage limit of the sign-in is reached is no failure like others. Its
+session waits, with the activity `limit_wait`, and goes on by itself after the reset.
+
+```sh
+bcode session limits       # what waits, and until when; --json for programs
+bcode session go-on ID     # do not wait any longer
+bcode cancel ID            # do not go on; so does /stop in the terminal
+```
+
+* **The harness reports it** as a `bcode.harness.usage_limit` observation in the page that ends the
+  turn, with the time of the reset and the kind of limit where it knows them. Claude Code and Codex
+  do, from their structured events. A server that is only busy, or a budget that is not reset, is
+  no usage limit.
+* **The daemon decides.** It asks the agent once to go on where it stopped, half a minute to one and
+  a half minutes after the reset. The sessions of one sign-in go on at least 15 seconds apart. A
+  permission or a question still waits for somebody, as always.
+* **Without a known reset**, or when the limit is still reached, it tries again after 5, 10, 20 and 40
+  minutes, and then every hour.
+* **Your own message** goes to the agent at once and ends the wait. Messages that were queued before
+  stay queued and follow once the session goes on. The empty composer tells until when it waits.
+* **It survives restarts.** Each wait is a file in `usage-limits` beside the sessions, which the next
+  daemon takes over. It is marked before the agent is asked, so a daemon that ends in between leaves
+  the session as it is, and never asks twice. A daemon with waiting sessions does not stop for
+  idleness; when the computer was off at the reset, they go on once a daemon runs.
+* **Child sessions do not wait.** The turn's outcome goes to the parent, which decides what to do.
+
+To leave going on to you, set this. It counts from the next start of the daemon:
+
+```toml
+[harness]
+continue_after_limit = false
+```
+
+`bcode machine` can [stop a machine](../plugins/machines-plugin/README.md#usage-limits) on which
+every agent waits.
 
 ## Agents in native conversations
 

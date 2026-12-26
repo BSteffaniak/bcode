@@ -25,8 +25,8 @@ const RESTORE: &str = include_str!("restore.sh");
 const LONGEST_LINK: u64 = 7 * 24 * 60 * 60;
 /// For one that is used right away.
 const SHORT_LINK: u64 = 60 * 60;
-/// Assumed of a machine that does not tell when it stops.
-const USUAL_LIFE: u64 = 24 * 60 * 60;
+/// Assumed of a machine that does not tell when it stops, in seconds.
+pub const USUAL_LIFE: u64 = 24 * 60 * 60;
 
 const GO_ON: &str = "The machine you were working on reached its time limit, so this session goes on \
 on a new one. Files and Git state are as they were. Programs that were running have ended, and what \
@@ -60,27 +60,54 @@ pub struct InUse {
     pub working: Vec<SessionId>,
     /// One that somebody looks at.
     pub shown: Option<SessionId>,
+    /// These wait for a usage limit.
+    pub limited: Vec<Limited>,
+}
+
+/// A session that waits until a usage limit is reset.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Limited {
+    pub id: SessionId,
+    /// UNIX-seconds time at which it goes on by itself, or 0 when nobody can tell.
+    pub until: u64,
+}
+
+impl Limited {
+    pub const fn doing(&self) -> Doing {
+        Doing::Limited(if self.until == 0 {
+            None
+        } else {
+            Some(self.until)
+        })
+    }
 }
 
 impl InUse {
     pub const fn is_empty(&self) -> bool {
-        self.working.is_empty() && self.shown.is_none()
+        self.working.is_empty() && self.shown.is_none() && self.limited.is_empty()
     }
 
     fn read(text: &str) -> Self {
         let mut found = Self::default();
         for line in text.lines() {
             let mut words = line.split_whitespace();
-            let (Some(state @ ("working" | "shown")), Some(terminals), Some(id), None) =
-                (words.next(), words.next(), words.next(), words.next())
-            else {
+            let (Some(state), Some(terminals), Some(id), until, None) = (
+                words.next(),
+                words.next(),
+                words.next(),
+                words.next(),
+                words.next(),
+            ) else {
                 continue;
             };
             let Ok(id) = id.parse::<SessionId>() else {
                 continue;
             };
-            if state == "working" {
-                found.working.push(id);
+            match (state, until.map(str::parse)) {
+                ("working", None) => found.working.push(id),
+                ("shown", None) => {}
+                ("limited", Some(Ok(until))) => found.limited.push(Limited { id, until }),
+                _ => continue,
             }
             if terminals != "0" {
                 found.shown.get_or_insert(id);
@@ -91,29 +118,66 @@ impl InUse {
 }
 
 /// What the agent of a session does now.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Doing {
     Working,
     /// It asked something, or needs a permission.
     Waiting,
+    /// It waits for a usage limit, until this UNIX-seconds time if somebody can tell.
+    Limited(Option<u64>),
 }
 
 impl Doing {
-    /// How it is shown.
-    pub const fn label(self) -> &'static str {
+    /// Its name in JSON.
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Working => "working",
-            Self::Waiting => "waits for you",
+            Self::Waiting => "waiting",
+            Self::Limited(_) => "limited",
         }
     }
+
+    /// Until when it does that, if that is known.
+    pub const fn until(self) -> Option<u64> {
+        match self {
+            Self::Limited(until) => until,
+            Self::Working | Self::Waiting => None,
+        }
+    }
+
+    /// How it is shown.
+    pub fn label(self) -> String {
+        match self {
+            Self::Working => "working".to_owned(),
+            Self::Waiting => "waits for you".to_owned(),
+            Self::Limited(None) => "waits for its limit".to_owned(),
+            Self::Limited(Some(until)) => {
+                format!("waits for its limit until {}", local_time(until))
+            }
+        }
+    }
+}
+
+/// A UNIX-seconds time as this computer's user reads it, with the day when it is not today.
+pub fn local_time(at: u64) -> String {
+    let Some(at) = i64::try_from(at)
+        .ok()
+        .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+    else {
+        return "a later time".to_owned();
+    };
+    let at = at.with_timezone(&chrono::Local);
+    let today = at.date_naive() == chrono::Local::now().date_naive();
+    let format = if today { "%H:%M" } else { "%Y-%m-%d %H:%M" };
+    at.format(format).to_string()
 }
 
 /// The command that lists a machine's sessions, and after them what the newest ones do.
 pub fn list_sessions() -> String {
     format!(
         "{IN_USE}\n{LIST_SESSIONS} </dev/null || exit\n\
-         newest 20 | while read -r id; do activity \"$id\"; done"
+         newest 20 | while read -r id; do activity \"$id\"; done\n\
+         limits | sed 's/^/limit /'"
     )
 }
 
@@ -122,10 +186,18 @@ pub const LIST_SESSIONS: &str = "bcode session list --all-directories --json";
 
 /// What the sessions do whose agents do something.
 pub fn doing(output: &str) -> BTreeMap<SessionId, Doing> {
+    let limits: BTreeMap<SessionId, u64> = output
+        .lines()
+        .filter_map(|line| {
+            let (id, until) = line.strip_prefix("limit ")?.split_once(' ')?;
+            Some((id.parse().ok()?, until.parse().ok()?))
+        })
+        .collect();
     output
         .lines()
         .filter_map(|line| {
             let (id, states) = line.split_once('\t')?;
+            let id = id.parse().ok()?;
             let states: Vec<SessionActivityState> = serde_json::from_str(states).ok()?;
             let has =
                 |wanted: &[SessionActivityState]| states.iter().any(|state| wanted.contains(state));
@@ -136,10 +208,12 @@ pub fn doing(output: &str) -> BTreeMap<SessionId, Doing> {
                 Doing::Waiting
             } else if has(&[SessionActivityState::Running, SessionActivityState::Queued]) {
                 Doing::Working
+            } else if has(&[SessionActivityState::LimitWait]) {
+                Doing::Limited(limits.get(&id).copied())
             } else {
                 return None;
             };
-            Some((id.parse().ok()?, doing))
+            Some((id, doing))
         })
         .collect()
 }
@@ -151,15 +225,38 @@ pub async fn in_use(provider: &Provider<'_>, machine: &Machine) -> Result<InUse,
     Ok(InUse::read(&output))
 }
 
+/// The sessions in use on a running machine, and whether somebody has a terminal open there.
+pub async fn in_use_and_terminals(
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<(InUse, bool), String> {
+    let command = login(&format!("{IN_USE}\nin_use; terminals"));
+    let output = remote(provider, machine, &command, &[]).await?;
+    let has_terminal = output.lines().any(|line| line.trim() == "terminal");
+    Ok((InUse::read(&output), has_terminal))
+}
+
+/// Have Bcode run on a machine, so that it goes on with the sessions that wait there.
+pub async fn start_bcode(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    let command = login("bcode server start </dev/null >&2");
+    remote(provider, machine, &command, &[]).await.map(drop)
+}
+
 /// The sessions that were in use when an ended machine last saved its work.
 pub async fn were_in_use(store: &Store<'_>, work: &Work) -> Result<InUse, String> {
     let text = store.read(&work.in_use_file()).await?;
     Ok(InUse::read(&text.unwrap_or_default()))
 }
 
-/// End what agents are doing on a machine, so that their sessions can go on elsewhere.
-pub async fn pause(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
-    let command = login(&format!("{IN_USE}\npause_work"));
+/// End what agents are doing on a machine, so that their sessions can go on elsewhere. With
+/// `stops`, Bcode ends there too, so that it does not go on with one that waits for a usage limit.
+pub async fn pause(provider: &Provider<'_>, machine: &Machine, stops: bool) -> Result<(), String> {
+    let stop = if stops {
+        "\nbcode server stop </dev/null >&2 || :"
+    } else {
+        ""
+    };
+    let command = login(&format!("{IN_USE}\npause_work{stop}"));
     remote(provider, machine, &command, &[]).await.map(drop)
 }
 
@@ -320,6 +417,8 @@ mod tests {
             cd ..; git init -q -b main "own work"; cd "own work"; echo alone >new
             mkdir -p "$HOME/.local/state/bcode/sessions/s1" "$HOME/.claude/projects/p"
             echo db >"$HOME/.local/state/bcode/sessions/s1/session.db"
+            mkdir "$HOME/.local/state/bcode/sessions/usage-limits"
+            echo waits >"$HOME/.local/state/bcode/sessions/usage-limits/s1.json"
             mkdir "$HOME/.local/state/bcode/daemon-execution-lifetimes"
             echo ran >"$HOME/.local/state/bcode/daemon-execution-lifetimes/a.json"
             echo log >"$HOME/.claude/projects/p/log.jsonl""#;
@@ -350,7 +449,14 @@ mod tests {
             "git clone -q ../origin web && ! ls web/four 2>/dev/null",
             "",
         );
+        let limits = ".local/state/bcode/sessions/usage-limits";
+        sh(
+            &new,
+            &format!("mkdir -p {limits}; echo own >{limits}/s2.json"),
+            "",
+        );
         let output = sh(&new, RESTORE, &format!("{link}\n"));
+        assert_eq!(sh(&new, &format!("cat {limits}/*"), ""), "waits\nown\n");
         let result = restored(&output);
         assert_eq!(result.failed, Vec::<String>::new());
         assert_eq!(result.checkouts.len(), 3);
@@ -395,11 +501,16 @@ case "$1 $2" in
 "session activity")
     case $3 in
     *a10 | *a13) if grep -q "^cancel $3" "$HOME/asked"; then state=interrupted; else state=running; fi ;;
+    *a11) state=$(cat "$HOME/state") ;;
     *) state=idle ;;
     esac
     printf '%s\t["%s"]\n' "$3" $state ;;
+"session limits")
+    printf '[{"continues_at_ms":1800000030500,"limit":"five_hour","resets_at_ms":1800000000000,"session_id":"%s"}' 6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a11
+    printf ',{"continues_at_ms":1800000060500,"limit":null,"resets_at_ms":null,"session_id":"%s"}]\n' 6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a12 ;;
 esac
 END
+echo idle >state
 cat >bin/ps <<'END'
 #!/bin/sh
 cat "$HOME/programs"
@@ -428,8 +539,34 @@ printf '?? bcode server run\npts/0 -bash\npts/1 bcode tui 6e1d0c1a-0a55-4a52-8a3
         assert_eq!(doing(&output), BTreeMap::from([(working, Doing::Working)]));
         let asks = format!("{working}\t[\"running\",\"input_wait\"]\n{shown}\t[\"idle\"]");
         assert_eq!(doing(&asks), BTreeMap::from([(working, Doing::Waiting)]));
+
+        // One that waits for a usage limit is no work, and is left as it is.
+        sh(home, "echo limit_wait >state; echo '?? x' >programs", "");
+        let limited = |until| Limited { id: shown, until };
+        let waits = ask("in_use");
+        assert_eq!(waits.working, [working]);
+        assert_eq!(waits.shown, None);
+        assert_eq!(waits.limited, [limited(1_800_000_030)]);
+        let output = sh(home, &script, "");
+        let until = Doing::Limited(Some(1_800_000_030));
+        assert_eq!(doing(&output).get(&shown), Some(&until));
+        assert!(until.label().starts_with("waits for its limit until "));
+        assert_eq!(limited(0).doing().label(), "waits for its limit");
+        let unknown = format!("{shown}\t[\"limit_wait\"]");
+        assert_eq!(
+            doing(&unknown),
+            BTreeMap::from([(shown, Doing::Limited(None))])
+        );
+
+        for (programs, has_terminal) in [("??\n?  \n-", false), ("?\npts/0", true)] {
+            std::fs::write(home.join("programs"), programs).expect("programs");
+            let script = format!("PATH=\"$HOME/bin:$PATH\"\n{IN_USE}\nterminals");
+            assert_eq!(!sh(home, &script, "").is_empty(), has_terminal);
+        }
+        sh(home, "echo '?? x' >programs", "");
         let after = ask("pause_work; in_use");
         assert_eq!(after.working, Vec::<SessionId>::new());
+        assert_eq!(after.limited, waits.limited);
         assert!(!after.is_empty() && InUse::default().is_empty());
     }
 }

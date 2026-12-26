@@ -9,12 +9,13 @@ use crate::{
     packs::Packs,
     providers::{self, Provider, Providers},
     record::{self, Named, Record},
+    rest::{self, Resting},
     setup,
     share::{self, Share},
     stores,
     task::{self, NotGiven},
     unsaved,
-    work::{self, Doing},
+    work::{self, Doing, Limited},
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{Machine, MachineCreateRequest, MachineState};
@@ -161,6 +162,9 @@ enum Operation {
     /// Move the work of one machine on when it is about to end or has ended.
     #[command(hide = true)]
     HandOver { provider: String, machine: String },
+    /// Stop a machine whose agents all wait for a usage limit, or start it again after the reset.
+    #[command(hide = true)]
+    Rest { plugin: String, machine: String },
     /// Drop what this computer remembers of a machine that its provider can no longer tell about.
     ///
     /// Asks no provider and deletes no machine: one that is still there stays, with its access.
@@ -389,14 +393,9 @@ async fn run(command: Operation) -> Result<(), String> {
         }
         Operation::Start { name, hours } => {
             let (provider, machine) = find(&providers, &name).await?;
-            let config = settings_of(&settings, provider, &machine)?.1;
-            let lifetime = lifetime(hours.or(config.hours))?;
-            let machine = provider.start(&machine.id, lifetime).await?;
-            let machine = wait(provider, machine).await?;
-            refresh(&client, &providers, &settings, &name).await?;
-            // It ended with the machine.
-            keep_work(&client, &settings, provider, &machine).await;
-            Ok(())
+            start_again(&client, &providers, &settings, provider, &machine, hours)
+                .await
+                .map(drop)
         }
         Operation::Extend { name, hours } => {
             let (provider, machine) = find(&providers, &name).await?;
@@ -406,7 +405,8 @@ async fn run(command: Operation) -> Result<(), String> {
         }
         Operation::Stop { name } => {
             let (provider, machine) = find(&providers, &name).await?;
-            provider.stop(&machine.id).await.map(drop)
+            provider.stop(&machine.id).await?;
+            rest::stays_off(provider, &machine)
         }
         Operation::Setup {
             name,
@@ -427,13 +427,45 @@ async fn run(command: Operation) -> Result<(), String> {
         // Handled above: they need neither providers nor a daemon.
         Operation::ClaudeToken { .. } | Operation::GithubLogin { .. } | Operation::Watch => Ok(()),
         Operation::HandOver { provider, machine } => {
-            carry::hand_over(&client, &providers, &settings, &provider, &machine).await
+            carry::hand_over(
+                &client,
+                &providers,
+                &settings,
+                &provider,
+                &machine,
+                None,
+                now(),
+            )
+            .await
+        }
+        Operation::Rest { plugin, machine } => {
+            rest::look(&client, &providers, &settings, &plugin, &machine, now()).await
         }
         Operation::Delete { name, discard } => {
             delete(&client, &providers, &settings, &name, discard).await
         }
         Operation::Forget { name, discard } => forget(&client, &settings, &name, discard).await,
     }
+}
+
+/// Start a machine that is stopped, and make it as ready as a new one.
+pub(crate) async fn start_again(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    hours: Option<f64>,
+) -> Result<Machine, String> {
+    let config = settings_of(settings, provider, machine)?.1;
+    let lifetime = lifetime(hours.or(config.hours))?;
+    let machine = provider.start(&machine.id, lifetime).await?;
+    let machine = wait(provider, machine).await?;
+    let name = format!("{}/{}", provider.info.provider_id, machine.name);
+    refresh(client, providers, settings, &name).await?;
+    // It ended with the machine.
+    keep_work(client, settings, provider, &machine).await;
+    Ok(machine)
 }
 
 async fn forget(
@@ -596,6 +628,7 @@ async fn refresh(
     name: &str,
 ) -> Result<(), String> {
     let (provider, machine) = find(providers, name).await?;
+    let _used = rest::using(&provider.info.provider_id, &machine.id);
     let Some(record) = record::load(&provider.info.provider_id, &machine) else {
         return Ok(());
     };
@@ -1312,7 +1345,10 @@ async fn usual_source(
 }
 
 /// Wait for a machine that is stopping. Any other is returned as it is.
-async fn stopped(provider: &Provider<'_>, mut machine: Machine) -> Result<Machine, String> {
+pub(crate) async fn stopped(
+    provider: &Provider<'_>,
+    mut machine: Machine,
+) -> Result<Machine, String> {
     let started = Instant::now();
     if machine.state == MachineState::Stopping {
         eprintln!("{}: {}", machine.name, status(&machine));
@@ -1368,7 +1404,7 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
     let left: Vec<_> = ended(&answers)
         .await
         .into_iter()
-        .map(|(work, record)| (work, record.moving.is_some()))
+        .map(|(work, record)| (work, record.moving.is_some(), record.resting))
         .collect();
     let whole = answers.check_whole();
     let machines = answers.machines;
@@ -1386,15 +1422,25 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
     } else {
         for (provider, machine) in machines {
             println!(
-                "{}\t{}\t{}",
+                "{}\t{}\t{}{}",
                 machine.name,
                 provider.info.provider_id,
-                status(&machine)
+                status(&machine),
+                rests(provider, &machine).map_or_else(String::new, |resting| format!(
+                    ", starts again at {} after a usage limit",
+                    work::local_time(resting.until)
+                ))
             );
         }
-        for (work, moves) in left {
+        for (work, moves, resting) in left {
             let name = &work.name;
-            if moves {
+            if let Some(resting) = resting.filter(|resting| moves && now() < resting.until) {
+                println!(
+                    "{name}\t{}\tended, goes on at {} after a usage limit",
+                    work.provider,
+                    work::local_time(resting.until)
+                );
+            } else if moves {
                 println!(
                     "{name}\t{}\tended, moving on to a new machine",
                     work.provider
@@ -1408,6 +1454,17 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
         }
     }
     whole
+}
+
+/// Why a machine is off, when that is for a usage limit.
+fn rests(provider: &Provider<'_>, machine: &Machine) -> Option<Resting> {
+    if !matches!(
+        machine.state,
+        MachineState::Stopped | MachineState::Stopping
+    ) {
+        return None;
+    }
+    record::load(&provider.info.provider_id, machine)?.resting
 }
 
 /// Connect this process's input and output to a command on the machine.
@@ -1431,6 +1488,7 @@ async fn connect(
     if machine.state != MachineState::Running {
         return Err(format!("{name} is {}", status(machine)));
     }
+    let _used = rest::using(&provider.info.provider_id, &machine.id);
     let reach = provider.reach(&machine.id, terminal).await?;
     let status = tokio::process::Command::new(&reach.program)
         .args(&reach.args)
@@ -1544,17 +1602,43 @@ async fn session_directory(
         .ok_or_else(|| format!("{name} has no session {session}; see `bcode machine sessions`"))
 }
 
+/// The sessions whose machine is gone until a usage limit is reset, with its name. They are only
+/// known from when it ended.
+fn moved_off(name: Option<&str>) -> Vec<(String, Limited)> {
+    let mut waiting = Vec::new();
+    for (work, record) in record::with_work() {
+        let is_meant = name.is_none_or(|name| Named::new(name).did(&work));
+        let sessions = record
+            .resting
+            .filter(|_| is_meant && record.moving.is_some());
+        for limited in sessions.map_or_else(Vec::new, |rest| rest.sessions) {
+            waiting.push((work.name.clone(), limited));
+        }
+    }
+    waiting
+}
+
 /// Ask every running machine at once. One that does not answer hides none of the others.
 async fn sessions(providers: &Providers<'_>, name: Option<&str>, json: bool) -> Result<(), String> {
+    let mut waiting = moved_off(name);
     let (machines, whole) = if let Some(name) = name {
-        (vec![find(providers, name).await?], Ok(()))
+        match find(providers, name).await {
+            Err(_) if !waiting.is_empty() => (Vec::new(), Ok(())),
+            found => (vec![found?], Ok(())),
+        }
     } else {
         let answers = all_machines(providers).await;
         let whole = answers.check_whole();
         (answers.machines, whole)
     };
+    for (provider, machine) in &machines {
+        for limited in rests(provider, machine).map_or_else(Vec::new, |rest| rest.sessions) {
+            waiting.push((machine.name.clone(), limited));
+        }
+    }
     if let (Some(name), [(_, machine)]) = (name, &machines[..])
         && machine.state != MachineState::Running
+        && waiting.is_empty()
     {
         return Err(format!("{name} is {}", status(machine)));
     }
@@ -1585,12 +1669,26 @@ async fn sessions(providers: &Providers<'_>, name: Option<&str>, json: bool) -> 
     }
     found.sort_by_key(|(_, session, _)| std::cmp::Reverse(session.updated_at_ms));
     if json {
-        let found: Vec<_> = found
+        let mut found: Vec<_> = found
             .iter()
             .map(|(machine, session, doing)| {
-                serde_json::json!({"machine": machine, "session": session, "doing": doing})
+                serde_json::json!({
+                    "machine": machine,
+                    "session": session,
+                    "doing": doing.map(Doing::name),
+                    "until": doing.and_then(Doing::until),
+                })
             })
             .collect();
+        found.extend(waiting.iter().map(|(machine, limited)| {
+            let doing = limited.doing();
+            serde_json::json!({
+                "machine": machine,
+                "session": {"id": limited.id},
+                "doing": doing.name(),
+                "until": doing.until(),
+            })
+        }));
         println!(
             "{}",
             serde_json::to_string_pretty(&found).map_err(|error| error.to_string())?
@@ -1603,6 +1701,13 @@ async fn sessions(providers: &Providers<'_>, name: Option<&str>, json: bool) -> 
                 printable(&session.working_directory.to_string_lossy()),
                 printable(session.display_title()),
                 doing.map_or_else(String::new, |doing: Doing| format!("\t{}", doing.label()))
+            );
+        }
+        for (machine, limited) in waiting {
+            println!(
+                "{machine}\t{}\t\t\t{}, and the machine is off",
+                limited.id,
+                limited.doing().label()
             );
         }
     }

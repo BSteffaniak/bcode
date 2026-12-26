@@ -368,6 +368,8 @@ pub struct BmuxApp {
     pub(crate) managed_composer: ManagedComposerState,
     /// Native input the daemon holds for this conversation, oldest first.
     managed_queue: Vec<bcode_session_models::external_harness::QueuedNativeInput>,
+    /// The usage limit this conversation waits for.
+    limit_wait: Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>,
     /// Bcode agent last announced to the native agent, with the native compaction count then.
     native_agent_announced: Option<(String, u64)>,
     /// Automatic resends per native submission whose delivery could not be confirmed.
@@ -580,6 +582,7 @@ impl BmuxApp {
             interactive_history: None,
             managed_composer: ManagedComposerState::default(),
             managed_queue: Vec::new(),
+            limit_wait: None,
             native_agent_announced: None,
             native_resends: std::collections::BTreeMap::new(),
             input_history: InputHistory::from_entries(input_history),
@@ -5052,6 +5055,51 @@ impl BmuxApp {
     #[must_use]
     pub fn managed_queue(&self) -> &[bcode_session_models::external_harness::QueuedNativeInput] {
         &self.managed_queue
+    }
+
+    /// Show, or stop showing, that this conversation waits for a usage limit.
+    pub fn set_limit_wait(
+        &mut self,
+        wait: Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>,
+    ) {
+        self.limit_wait = wait;
+    }
+
+    /// Whether this conversation waits for a usage limit.
+    #[must_use]
+    pub const fn waits_for_limit(&self) -> bool {
+        self.limit_wait.is_some()
+    }
+
+    /// What the empty composer says while this conversation waits for a usage limit, with times
+    /// in the zone of `now`.
+    #[must_use]
+    pub fn limit_wait_text<Z: chrono::TimeZone>(&self, now: &chrono::DateTime<Z>) -> Option<String>
+    where
+        Z::Offset: std::fmt::Display,
+    {
+        let wait = self.limit_wait.as_ref()?;
+        let time = |at: u64| {
+            let at = chrono::DateTime::from_timestamp_millis(i64::try_from(at).ok()?)?
+                .with_timezone(&now.timezone());
+            let format = if at.date_naive() == now.date_naive() {
+                "%-I:%M %p"
+            } else {
+                "%b %-d, %-I:%M %p"
+            };
+            Some(at.format(format).to_string())
+        };
+        Some(match (wait.continues_at_ms, wait.resets_at_ms) {
+            (Some(at), _) => format!(
+                "Usage limit reached · goes on by itself at {} · write to go on now, /stop to cancel",
+                time(at).unwrap_or_else(|| "a later time".to_owned())
+            ),
+            (None, Some(at)) => format!(
+                "Usage limit reached · resets at {}",
+                time(at).unwrap_or_else(|| "a later time".to_owned())
+            ),
+            (None, None) => "Usage limit reached".to_owned(),
+        })
     }
 
     pub fn apply_submission_records(&mut self, records: &[bcode_session_models::SubmissionRecord]) {

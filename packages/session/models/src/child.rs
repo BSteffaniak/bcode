@@ -101,6 +101,8 @@ pub enum SessionActivityState {
     Unknown,
     /// The last turn completed. This does not imply acceptance of the assignment.
     Settled,
+    /// A usage limit ended the last turn, and the session waits for its reset.
+    LimitWait,
 }
 
 /// Non-owning portable activity for one session.

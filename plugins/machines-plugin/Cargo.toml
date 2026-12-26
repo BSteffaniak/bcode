@@ -24,6 +24,7 @@ bcode_plugin_sdk           = { workspace = true }
 bcode_project_instructions = { workspace = true }
 bcode_session_models       = { workspace = true }
 bmux_plugin_sdk            = { workspace = true }
+chrono                     = { workspace = true }
 clap                       = { workspace = true, features = ["derive", "std"] }
 futures-util               = { workspace = true }
 rpassword                  = { workspace = true }

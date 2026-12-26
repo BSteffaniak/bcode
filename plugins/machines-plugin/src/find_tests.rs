@@ -1,7 +1,7 @@
 use super::*;
 use crate::providers::Host;
 use bcode_machine_models::{
-    MachineCommand, MachineList, MachineProviderInfo, MachineState, contract,
+    MachineCommand, MachineDeleted, MachineList, MachineProviderInfo, MachineState, contract,
     contract::client as api,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
@@ -31,6 +31,8 @@ pub struct Fake {
 pub struct Fakes {
     pub plugins: BTreeMap<&'static str, Fake>,
     asked: Mutex<Vec<String>>,
+    /// What machines were changed to since, or nothing for those that were deleted.
+    states: Mutex<BTreeMap<String, Option<MachineState>>>,
 }
 
 impl Fakes {
@@ -38,6 +40,7 @@ impl Fakes {
         Self {
             plugins: plugins.into_iter().collect(),
             asked: Mutex::default(),
+            states: Mutex::default(),
         }
     }
 
@@ -45,8 +48,23 @@ impl Fakes {
         Providers::new(self, self.plugins.keys().map(|id| format!("plugin.{id}")))
     }
 
-    fn asked(&self) -> Vec<String> {
+    pub fn asked(&self) -> Vec<String> {
         std::mem::take(&mut *self.asked.lock().expect("asked"))
+    }
+
+    fn change(&self, id: &str, state: Option<MachineState>) {
+        let mut states = self.states.lock().expect("states");
+        states.insert(id.to_owned(), state);
+    }
+
+    fn current(&self, fake: &Fake, id: &str) -> Option<Machine> {
+        let mut machine = (fake.machines.iter())
+            .find(|machine| machine.id == id)?
+            .clone();
+        if let Some(state) = self.states.lock().expect("states").get(id) {
+            machine.state = (*state)?;
+        }
+        Some(machine)
     }
 
     fn answer(&self, plugin: &str, request: &ServiceRequest) -> ServiceResponse {
@@ -80,9 +98,8 @@ impl Fakes {
                 if fake.fails_for == Some(&*wanted.request.id) {
                     return ServiceResponse::error("failed", "no answer".to_owned());
                 }
-                let mut machines = fake.machines.iter();
-                match machines.find(|machine| machine.id == wanted.request.id) {
-                    Some(machine) => encode_service_message(machine),
+                match self.current(fake, &wanted.request.id) {
+                    Some(machine) => encode_service_message(&machine),
                     None => return ServiceResponse::error("machine_not_found", "gone".to_owned()),
                 }
             }
@@ -90,6 +107,23 @@ impl Fakes {
                 program: "sh".to_owned(),
                 args: fake.reach.clone(),
             }),
+            "start" => {
+                let wanted: api::StartRequest = decode_service_message(body).expect("start");
+                self.change(&wanted.request.id, Some(MachineState::Running));
+                encode_service_message(&self.current(fake, &wanted.request.id).expect("machine"))
+            }
+            "stop" => {
+                let wanted: api::StopRequest = decode_service_message(body).expect("stop");
+                self.change(&wanted.request.id, Some(MachineState::Stopped));
+                encode_service_message(&self.current(fake, &wanted.request.id).expect("machine"))
+            }
+            "delete" => {
+                let wanted: api::DeleteRequest = decode_service_message(body).expect("delete");
+                self.change(&wanted.request.id, None);
+                encode_service_message(&MachineDeleted {
+                    id: wanted.request.id,
+                })
+            }
             other => panic!("{other} was not expected"),
         };
         ServiceResponse {

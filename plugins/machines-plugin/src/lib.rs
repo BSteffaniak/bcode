@@ -18,6 +18,7 @@ mod layers;
 mod packs;
 mod providers;
 mod record;
+mod rest;
 mod setup;
 mod share;
 mod stores;

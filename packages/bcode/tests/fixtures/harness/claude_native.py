@@ -290,6 +290,8 @@ def main():
             # Sequential foreground turns on one live process; each ends with its own
             # attributed result. Only the first turn confirms the native identity.
             content = frame.get("message", {}).get("content")
+            if isinstance(content, str) and content.startswith("The usage limit that stopped you"):
+                content = "turn-after-limit"
             if not isinstance(content, str) or not content.startswith("turn-"):
                 (root / "unexpected-user.rejected").touch()
                 raise ValueError()
@@ -308,6 +310,22 @@ def main():
                 raise SystemExit(90)
             if (root / "noisy").exists():
                 noisy_turn(session, content)
+            limit = root / "usage-limit"
+            if limit.exists():
+                # What Claude Code 2.1.358 sends when a plan limit ends the turn. The file holds
+                # in how many seconds the limit resets.
+                info = {"status":"rejected", "rateLimitType":"five_hour", "isUsingOverage":False,
+                        "resetsAt":int(time.time()) + int(limit.read_text(encoding="ascii"))}
+                emit({"type":"rate_limit_event", "rate_limit_info":info,
+                      "session_id":session, "uuid":str(uuid.uuid4())})
+                emit({"type":"result", "subtype":"success", "session_id":session,
+                      "is_error":True, "terminal_reason":"api_error", "api_error_status":429,
+                      "api_error":"usage_limit_reached",
+                      "result":"You've hit your 5-hour limit", "uuid":str(uuid.uuid4()),
+                      "user_message_uuid":submission_uuid, "queued_turn_count":0})
+                emit({"type":"system", "subtype":"session_state_changed",
+                      "session_id":session, "state":"idle"})
+                continue
             rich = (root / "rich-output").exists()
             if rich:
                 rich_turn(root, session, submission_uuid, content)

@@ -799,6 +799,33 @@ mod tests {
     }
 
     #[test]
+    fn the_empty_composer_tells_until_when_a_usage_limit_is_waited_for() {
+        let owner = bcode_session_models::SessionId::new();
+        let mut chat = chat(owner);
+        let now = chrono::DateTime::from_timestamp_millis(1_790_000_000_000).unwrap();
+        assert_eq!(chat.app.limit_wait_text(&now), None);
+        let mut wait = bcode_plugin_sdk::managed_session::ManagedLimitWait {
+            session_id: owner.into(),
+            resets_at_ms: Some(1_790_003_600_000),
+            continues_at_ms: Some(1_790_003_660_000),
+            window: Some("five_hour".into()),
+        };
+        chat.app.set_limit_wait(Some(wait.clone()));
+        let text = chat.app.limit_wait_text(&now).unwrap();
+        assert!(text.contains("goes on by itself at 3:14 PM"), "{text}");
+        // Another day is named.
+        wait.continues_at_ms = Some(1_790_000_000_000 + 3 * 86_400_000);
+        chat.app.set_limit_wait(Some(wait.clone()));
+        let text = chat.app.limit_wait_text(&now).unwrap();
+        assert!(text.contains("Sep 24, 2:13 PM"), "{text}");
+        wait.continues_at_ms = None;
+        chat.app.set_limit_wait(Some(wait));
+        let text = chat.app.limit_wait_text(&now).unwrap();
+        assert!(text.ends_with("resets at 3:13 PM"), "{text}");
+        drop(chat);
+    }
+
+    #[test]
     fn queued_rows_follow_the_daemon_and_withdrawing_returns_text_to_edit() {
         let owner = bcode_session_models::SessionId::new();
         let mut chat = chat(owner);

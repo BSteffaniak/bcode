@@ -208,8 +208,8 @@ agent = { model = "sonnet" }
 * The tool must be installed and signed in there. On a new machine it may answer slowly at first, so
   Bcode tries for some minutes, but never gives a task twice. When a task cannot begin, the machine
   stays, and you are told how to give the task later, and whether an agent may have it already.
-* `bcode machine sessions` shows which sessions are `working` and which `waits for you`. Open one to
-  answer it.
+* `bcode machine sessions` shows which sessions are `working`, which `waits for you` and which `waits
+  for its limit`, with the time. Open one to answer it.
 * What the agent should do besides the task, such as how to hand in its work, belongs in your
   [instructions](#instructions).
 
@@ -392,6 +392,29 @@ their disk, for `continue` to copy; `save_work = false` turns all of this off, a
 `delete` refuses while a running machine's checkouts hold work that was not pushed, unless told
 `--discard`.
 
+## Usage limits
+
+When the usage limit of a subscription is reached, the agents that use it wait and [go on by
+themselves](../../docs/managed-external-sessions.md#usage-limits) after the reset. A machine on which
+nothing else happens does not have to run meanwhile:
+
+* **It stops**, and is started again after the reset, for its usual number of hours. `bcode machine
+  list` and `sessions` tell when. `bcode machine start NAME` starts it earlier, and one that you
+  `stop` yourself stays off.
+* **One that keeps nothing** when it is off, and whose work [moves on by
+  itself](#machines-that-run-out-of-time), saves the work and is deleted. After the reset, a new
+  machine under the same name goes on with it, or earlier with `bcode machine continue NAME`.
+* **Only when nobody uses it.** No agent there works or asks something, no terminal is open there,
+  not even a detached one of `tmux`, and no `bcode machine` command of this computer is connected.
+  Anything else that runs there ends with the machine, such as a server or a long build.
+* **Only when it is worth it.** The time of the reset is known for all sessions that wait, and the
+  first is at least ten minutes away.
+
+The process in the background that moves work on does this too, so this computer has to run. It looks
+at each running machine that it may stop every five minutes. When this computer was off at the
+reset, the machine starts as soon as Bcode runs again, within a day. The computers you `add` are
+never stopped. `stop_for_limits = false` leaves machines running.
+
 ## Configuration
 
 Everything is optional, and comes from your own configuration only: a repository's `bcode.toml` could
@@ -418,6 +441,7 @@ claude = "subscription"   # or "broker" or "none"; see below
 setup = "/home/me/machine-setup.sh"   # local script, run on each new machine
 save_work = true      # or `false`; by default for machines that keep nothing
 auto_continue = true  # work in progress there moves on to a new machine by itself
+stop_for_limits = true   # off while every agent there waits for a usage limit; see above
 
 [plugins.config."bcode.machines".broker]
 url = "https://broker.example"
