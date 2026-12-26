@@ -59,8 +59,13 @@ pub struct Route {
 impl Route {
     /// Parse a route such as `GET /v1/things/*`.
     ///
+    /// The method may be `*` for any method. The path is below the upstream's base; in it, `*` is
+    /// any one part and `{machine}` the calling machine's own name.
+    ///
     /// # Errors
     /// * The route has no method or no path from `/`
+    /// * The method is neither `*` nor made of uppercase ASCII letters
+    /// * The path has an empty part
     pub fn parse(route: &str) -> Result<Self, &'static str> {
         const INVALID: &str = "invalid relay route";
         let (method, path) = route.split_once(' ').ok_or(INVALID)?;
@@ -109,7 +114,7 @@ impl Upstream {
     /// Relay to `base`, an origin with an optional path prefix.
     ///
     /// # Errors
-    /// * `base` is not an HTTPS URL, unless it is a loopback address
+    /// * `base` is not a URL that uses HTTPS, or HTTP to `127.0.0.1` or `[::1]`
     /// * `base` contains credentials, a query or a fragment
     pub fn new(
         base: &str,
@@ -310,7 +315,8 @@ impl Relay {
         self.machines().authorize_owner(token, now)
     }
 
-    /// Routes for sign-in, owner administration and relayed requests.
+    /// Routes for sign-in, owner administration, relayed requests, issued tokens and machines
+    /// asking for credentials.
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/v1/credentials", get(credentials))

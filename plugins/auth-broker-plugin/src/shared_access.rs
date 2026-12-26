@@ -154,11 +154,13 @@ impl SharedAccess {
 
     /// The current token, waiting for a renewal only when no usable token remains.
     ///
-    /// Must be called within a Tokio runtime.
-    ///
     /// # Errors
-    /// * [`AccessError::Unavailable`] when the token expired and renewal has not succeeded yet
+    /// * [`AccessError::Unavailable`] when no usable token remains (expired, about to expire or
+    ///   refused) and no renewal has produced one within the time a client waits
     /// * [`AccessError::SignInRequired`] when the upstream refused the login
+    ///
+    /// # Panics
+    /// When it has to start or wait for a renewal outside a Tokio runtime with time enabled.
     pub async fn acquire(&self) -> Result<Arc<Access>, AccessError> {
         let running = {
             let mut state = self.inner.lock();
@@ -195,6 +197,9 @@ impl SharedAccess {
     /// # Errors
     /// * [`AccessError::Refused`] when the refused token was only just issued
     /// * Otherwise as [`Self::acquire`]
+    ///
+    /// # Panics
+    /// As [`Self::acquire`].
     pub async fn replace_rejected(&self, generation: u64) -> Result<Arc<Access>, AccessError> {
         {
             let mut state = self.inner.lock();

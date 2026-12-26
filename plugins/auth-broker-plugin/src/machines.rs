@@ -52,11 +52,12 @@ impl Machine {
 /// Why a request was denied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Denied {
-    /// The caller did not prove it is an active, registered machine.
+    /// The caller did not prove it is an owner or an active, registered machine.
     Unauthenticated,
-    /// The machine is known but was not granted this credential.
+    /// The caller is known but may not do this: a machine lacks the credential or tries to
+    /// administer, or an owner tries what only a machine does.
     Forbidden,
-    /// The machine already holds as many tokens as it may.
+    /// The machine or owner already holds as many tokens as it may.
     TooManyTokens,
 }
 
@@ -175,7 +176,8 @@ impl Machines {
     ///
     /// # Errors
     /// * An owner identifier or public key is malformed
-    /// * The existing list is damaged or has an unsupported version; it is left unchanged
+    /// * The existing list is unreadable, damaged or has an unsupported version; it is left
+    ///   unchanged
     pub fn open(
         audience: String,
         owners: BTreeMap<String, String>,
@@ -304,11 +306,12 @@ impl Machines {
         Ok(())
     }
 
-    /// Exchange a machine's signed assertion for a token and its UNIX-seconds expiry.
+    /// Exchange a machine's or owner's signed assertion for a token and its UNIX-seconds expiry.
     ///
     /// # Errors
-    /// * [`Denied::Unauthenticated`] for any invalid, expired, repeated or unknown assertion
-    /// * [`Denied::TooManyTokens`] when the machine holds too many live tokens
+    /// * [`Denied::Unauthenticated`] for any invalid, expired, repeated or unknown assertion, or
+    ///   when no random token can be generated
+    /// * [`Denied::TooManyTokens`] when the signer holds too many live tokens
     pub fn sign_in(&mut self, assertion: &str, now: u64) -> Result<(String, u64), Denied> {
         self.tokens.retain(|_, token| token.expires_at > now);
         self.used_assertions

@@ -34,7 +34,7 @@ type Day = BTreeMap<String, BTreeMap<String, BTreeMap<String, Used>>>;
 /// By UTC date.
 type Days = BTreeMap<String, Day>;
 
-/// The record of the last two months, shared by every request.
+/// The record of the latest 62 days that saw use, shared by every request.
 #[derive(Clone, Default)]
 pub struct Usage {
     days: Arc<Mutex<Days>>,
@@ -80,7 +80,7 @@ impl Usage {
         }
     }
 
-    /// Everything recorded.
+    /// Everything recorded, by UTC date, machine, credential and model.
     ///
     /// # Errors
     /// * The record cannot be represented

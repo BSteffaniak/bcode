@@ -13,7 +13,9 @@ impl ServeRequest {
     /// Validate before binding or making any network requests.
     ///
     /// # Errors
-    /// Rejects blank/broad policy, invalid limits, and unprotected public listeners.
+    /// Rejects blank/broad policy, invalid limits, and unprotected public listeners. Also rejects a
+    /// `bind` that is not a socket address, and a configuration with neither allowed workflows nor
+    /// a relay. The relay's own settings are checked when it is built.
     pub fn validate(&self) -> Result<(), &'static str> {
         if !(1..=900).contains(&self.lease_seconds) {
             return Err("broker lease_seconds must be between 1 and 900; renewal is unsupported");
