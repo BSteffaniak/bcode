@@ -6283,6 +6283,10 @@ impl Bcode {
     }
 
     /// Start building an agent attached to this SDK handle.
+    ///
+    /// Agents of one handle share its runtime, which runs one generation at a time: starting
+    /// another cancels the one in progress. Give agents that run concurrently a new
+    /// [`AgentRuntime`] each with [`AgentBuilder::runtime`].
     #[must_use]
     pub fn agent(&self) -> AgentBuilder {
         self.configure_agent(AgentBuilder::default())
@@ -6722,12 +6726,12 @@ impl Bcode {
     ///
     /// Like [`Self::provider_models`], the configured provider request context is sent only to
     /// the provider it was resolved for; other providers receive an empty context. Providers
-    /// without usage discovery answer with `supported: false`.
+    /// without usage discovery answer with `supported: false` or refuse the operation.
     ///
     /// # Errors
     ///
-    /// Returns an error when no embedded plugin runtime is configured or the provider service
-    /// cannot be invoked or decoded.
+    /// Returns an error when no embedded plugin runtime is configured, the provider refuses the
+    /// operation, or its service cannot be invoked or decoded.
     #[cfg(feature = "embedded-plugins")]
     pub async fn provider_auth_usage(
         &self,
@@ -9027,6 +9031,9 @@ async fn retrieve_memory(
 }
 
 /// Configured agent facade for text generation, tools, streaming, hooks, and sessions.
+///
+/// An agent and its clones run one generation or stream at a time: starting another cancels the
+/// one in progress.
 #[derive(Clone)]
 pub struct Agent {
     runtime: AgentRuntime,
