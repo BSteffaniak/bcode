@@ -492,7 +492,8 @@ impl SessionSearch for TantivySessionSearchPlugin {
     /// `Prefix` currently finds only whole words, not longer words that start with the text.
     /// `Regex` has to match a whole indexed word, which is lowercase. The `inspection_categories`
     /// filter and `deadline_ms` do not restrict the search. The `roles` filter matches only a
-    /// record whose `role` attribute is spelled like `User`.
+    /// record whose `role` attribute is spelled like `User`. Words of 40 or more bytes, such as
+    /// full commit hashes, are not indexed, so no search finds them.
     ///
     /// # Errors
     ///
@@ -581,7 +582,8 @@ impl SessionSearch for TantivySessionSearchPlugin {
         .await
     }
 
-    /// Delete the storage root and everything in it. Does nothing when no storage root is set.
+    /// Delete the storage root and everything in it. When none is configured, that is the state
+    /// root the host manages for this plugin; without either, this does nothing.
     ///
     /// # Errors
     ///
