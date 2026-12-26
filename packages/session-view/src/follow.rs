@@ -4,7 +4,7 @@
 //! live, and runtime-work events to a [`SessionView`], and delivers each changed snapshot to a
 //! [`SessionViewSink`]. When the daemon asks for a resynchronization or the event stream fails, it
 //! reports `Reconnecting`, reattaches with backoff, and continues from the fresh attachment. It
-//! returns when the sink closes.
+//! returns when the sink closes or the first attachment fails.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,7 +70,8 @@ impl std::fmt::Debug for SessionViewFollow {
 pub enum SessionViewFollowUpdate {
     /// Complete authoritative state; it replaces any earlier snapshot of the session.
     Snapshot(Box<SessionViewSnapshot>),
-    /// Following stopped because the first attachment failed.
+    /// Following stopped because the first attachment or subscription failed, or the
+    /// subscription connection was lost.
     Disconnected {
         /// Human-readable failure message.
         message: String,
@@ -305,8 +306,6 @@ async fn follow_attached(
     }
 }
 
-/// Attach to the session and build its view from the projection window, submissions, pending
-/// permissions, runtime work, and pending interactions.
 /// Daemon codes for a session whose stored history an older Bcode wrote: opening it (preparing it)
 /// migrates it forward, as any client opening it does.
 const MIGRATION_REQUIRED: [&str; 2] = [
@@ -343,6 +342,8 @@ async fn attach(
     }
 }
 
+/// Attach to the session and build its view from the projection window, submissions, pending
+/// permissions, runtime work, and pending interactions.
 async fn attach_once(
     client: &BcodeClient,
     connection: &mut ClientConnection,

@@ -5179,7 +5179,8 @@ impl SessionView {
     }
 
     /// Inspect projector correlation maps and terminal fences, independently
-    /// of snapshot fields and the other cache components.
+    /// of snapshot fields and the other cache components. The unattributed usage
+    /// cost summary is also counted here.
     ///
     /// # Errors
     /// Returns an error on any structural limit, owning inspection failure, or overflow.
@@ -5437,6 +5438,7 @@ impl SessionView {
     /// Set the renderer-neutral live text presentation policy.
     ///
     /// Switching to immediate presentation flushes all accepted pending text.
+    /// Returns whether renderer-visible text changed, not whether the policy did.
     pub fn set_streaming_presentation_policy(
         &mut self,
         policy: StreamingPresentationPolicy,
@@ -5528,6 +5530,8 @@ impl SessionView {
     }
 
     /// Replace cumulative runtime accounting from the canonical session usage projection.
+    ///
+    /// Once a checkpointed summary is applied, stale or repeated summaries are ignored.
     pub fn set_usage_summary(&mut self, summary: bcode_session_models::SessionUsageSummary) {
         if self.usage_checkpoint.is_some_and(|current| {
             summary.through_sequence.is_none_or(|next| next < current)
@@ -5559,7 +5563,6 @@ impl SessionView {
         self.bump_revision();
     }
 
-    /// Apply canonical session metadata from an attach or catalog response.
     /// Set summary metadata with admission of the summary and display replicas.
     ///
     /// The ledger includes this view and enclosing retained owners. The borrowed
@@ -5754,7 +5757,6 @@ impl SessionView {
         }
     }
 
-    /// Replace renderer-selected model identity while retaining unrelated runtime state.
     /// Replace the exact account selection supplied by canonical events or daemon hydration.
     pub fn set_account_reference(&mut self, account_reference: Option<String>) {
         if self.snapshot.runtime.account_reference != account_reference {
@@ -5763,6 +5765,7 @@ impl SessionView {
         }
     }
 
+    /// Replace renderer-selected model identity while retaining unrelated runtime state.
     pub fn set_model_selection(
         &mut self,
         provider_plugin_id: Option<String>,
@@ -5849,7 +5852,6 @@ impl SessionView {
         }
     }
 
-    /// Replace authoritative request-context occupancy when it is newer than current state.
     /// Record the session's runtime permission mode (`None` while unknown).
     pub fn set_permission_mode(&mut self, mode: Option<bcode_session_models::TurnPermissionMode>) {
         if self.snapshot.runtime.permission_mode != mode {
@@ -5858,6 +5860,9 @@ impl SessionView {
         }
     }
 
+    /// Replace authoritative request-context occupancy unless it is older than current state.
+    ///
+    /// `None` clears the current occupancy.
     pub fn set_context_occupancy(
         &mut self,
         occupancy: Option<bcode_session_models::RequestContextOccupancy>,

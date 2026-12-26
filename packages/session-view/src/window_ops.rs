@@ -147,7 +147,7 @@ impl SessionView {
     /// Apply one durable event at the window tail (live delivery or a buffered event), recording
     /// it in the resident window. Its item changes accumulate for
     /// [`Self::drain_transcript_changes`]. An event at or below the newest applied sequence is
-    /// ignored (SD1).
+    /// ignored (SD1), as is an event with sequence 0.
     pub fn apply_window_event(&mut self, event: &SessionEvent) {
         let applies = event.sequence != 0
             && self
@@ -400,7 +400,9 @@ impl SessionView {
         changes
     }
 
-    /// Replace the window (jump, head, tail); equivalent to [`Self::rebuild_history_window`].
+    /// Replace the window (jump, head, tail). Like [`Self::rebuild_history_window`], but it also
+    /// records the resident window, and resolved interactions come only from the new window's
+    /// events instead of being retained.
     ///
     /// Live-only items survive unless a durable event in the new window supersedes them. The
     /// change set reports item-level differences against the previous window, comparing
@@ -410,7 +412,9 @@ impl SessionView {
     }
 
     /// Replace the window with a detached one: like [`Self::replace_history_window`], but
-    /// live-only items are discarded because a detached window does not contain the tail (W2).
+    /// live-only stream items are discarded because a detached window does not contain the tail
+    /// (W2). State that [`Self::clear_history_window`] retains, such as live tool request drafts
+    /// and pending interactions, is still re-applied.
     pub fn replace_history_window_detached(
         &mut self,
         events: &[SessionEvent],

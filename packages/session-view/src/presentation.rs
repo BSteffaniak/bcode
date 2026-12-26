@@ -4,7 +4,8 @@ use bcode_session_view_models::SessionViewSnapshot;
 
 pub use bcode_session_view_models::presentation::model_output_text;
 
-/// Current activity label from existing plugin status and host-correlated presentation.
+/// Current activity label: the text of the first plugin status carrying a `run_id`, unless that
+/// status is completed, failed, or cancelled.
 /// A status contribution is required: old transcript entries cannot resurrect terminal work.
 #[must_use]
 pub fn persistent_activity_text(snapshot: &SessionViewSnapshot) -> Option<String> {

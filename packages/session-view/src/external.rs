@@ -39,6 +39,7 @@ pub enum ExternalInteractionAvailability {
 ///
 /// # Errors
 /// Rejects excessive entry counts or total retained UTF-8 bytes; never silently drops history.
+/// Choice descriptions, tool names, and input previews are not counted toward the byte total.
 pub fn validate_external_view(view: &ExternalSessionView) -> Result<(), HarnessContractError> {
     let lifecycle = &view.execution_lifecycle;
     if !lifecycle.is_bounded() {
@@ -718,10 +719,12 @@ fn canonical_operation_text(
 
 /// Normalize one canonical external event into literal transcript content.
 ///
-/// Used by the ordinary `SessionView` reducer, so all existing renderers and offline history see the same
-/// semantics even when no plugin or native process can be loaded.
+/// A literal fallback that works even when no plugin or native process can be loaded. The
+/// `SessionView` reducer uses [`crate::external_projection`] instead. Returns `None` for events
+/// that are not managed external events.
 /// # Errors
-/// Rejects malformed reserved envelopes without exposing raw protocol content.
+/// Rejects malformed reserved envelopes, invalid operations or observations, and text over
+/// [`MAX_EXTERNAL_VIEW_BYTES`], without exposing raw protocol content.
 pub fn canonical_external_text(
     event: &bcode_session_models::SessionEvent,
 ) -> Result<Option<String>, String> {

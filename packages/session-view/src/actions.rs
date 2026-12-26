@@ -25,7 +25,9 @@ pub async fn hydrate_submission_queue(
 /// # Errors
 ///
 /// Returns an error when the daemon cannot be reached, rejects the request, or the action requires
-/// data that was not supplied by the renderer.
+/// data that was not supplied by the renderer. Also returns an error for session switching and
+/// history loading actions, which are not daemon effects, and for message submission to a session
+/// managed by an external harness.
 #[allow(clippy::too_many_lines)]
 pub async fn execute_session_view_action(
     client: &BcodeClient,

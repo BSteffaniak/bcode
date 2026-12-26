@@ -10,13 +10,15 @@ use bcode_session_view_models::SessionRuntimeViewState;
 pub enum CompactionActivityUpdate {
     /// Start or refresh compaction with bounded, public diagnostic text only.
     Active {
+        /// Progress text to show: a trace message or a summary of typed progress.
+        detail: String,
+    },
+    /// Compaction stopped unsuccessfully; do not imply model dispatch is proceeding.
+    Failed {
+        /// Failure message from the trace, truncated and with control characters blanked.
         detail: String,
     },
     /// Compaction stopped; model request preparation may continue.
-    /// Compaction stopped unsuccessfully; do not imply model dispatch is proceeding.
-    Failed {
-        detail: String,
-    },
     PreparingModelRequest,
 }
 
@@ -30,8 +32,9 @@ pub enum CompactionActivityUpdate {
 /// work. An unattributed (`turn_id: None`) session diagnostic cannot safely be bound
 /// to the current turn: it may be late work from a cancelled or replaced turn.
 /// Reasons are deliberately opaque: checkpoint acceptance, resume and repair remain
-/// progress until an explicit finished/skipped phase. No summary or provider payload
-/// is inspected or displayed.
+/// progress until an explicit finished/skipped phase. No summary or raw provider payload
+/// is displayed; the only provider-event detail parsed is the typed compaction progress
+/// observation.
 // Option already carries must-use semantics; repository policy avoids duplicate attributes.
 #[allow(clippy::must_use_candidate)]
 pub fn compaction_activity_update(

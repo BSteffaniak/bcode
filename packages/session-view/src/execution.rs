@@ -343,7 +343,7 @@ fn apply_submission(
     true
 }
 
-/// Apply one canonical observation to a bounded display projection. Invalid evidence leaves a fence.
+/// Apply one canonical event to a bounded display projection. Invalid evidence leaves a fence.
 /// Returns whether this event contains managed execution evidence or a tracking gap.
 #[must_use]
 pub fn apply(view: &mut ExecutionLifecycleView, event: &SessionEvent) -> bool {

@@ -478,8 +478,8 @@ pub fn is_submission_item(item_id: &str, submission_id: &str) -> bool {
 /// Project one canonical external event into native-like effects.
 ///
 /// # Errors
-/// Rejects malformed reserved envelopes or invalid canonical observations without exposing raw
-/// protocol content.
+/// Rejects malformed reserved envelopes or invalid canonical operations, bindings, or
+/// observations without exposing raw protocol content.
 pub fn project_external_event(
     event: &SessionEvent,
     context: ExternalProjectionContext<'_>,
@@ -920,7 +920,7 @@ pub const USER_DENIAL_REASON: &str = "the user denied this request";
 /// Format a concise `[BCODE BRIDGED TOOLS]` note mapping canonical Bcode tool names to the
 /// exact tool names exposed to an external harness (with optional `bridge_tool_prefix`).
 ///
-/// Returns `None` when `bridged_canonical_tools` is empty.
+/// Returns `None` when `bridged_canonical_tools` is empty or yields no tool name mapping.
 #[must_use]
 pub fn format_bridged_tools_note(
     bridged_canonical_tools: &[String],
