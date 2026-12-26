@@ -12,6 +12,9 @@ recognition are not. Build them in with the `vox-native-dictation` feature:
 cargo build -p bcode --features distribution,vox-native-dictation
 ```
 
+This feature needs the [Vox build prerequisites](../../packages/vox/README.md#build),
+including the ALSA development headers.
+
 The embedded runtime is Linux-only. Set `VOX_CONFIG` in the TUI's environment to
 a Vox configuration file before starting it; see the
 [example configuration](../../packages/vox/examples/config.toml). Local
