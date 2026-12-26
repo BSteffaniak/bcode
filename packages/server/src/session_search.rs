@@ -1638,6 +1638,25 @@ pub(crate) async fn process_dirty_sessions(state: &ServerState) {
     }
 }
 
+/// Whether new commits belong into the index of this provider.
+fn takes_commits(provider: &SessionSearchProviderInfo) -> bool {
+    provider
+        .capabilities
+        .features
+        .contains(&SearchFeature::IncrementalIngestion)
+        && provider.status.state != bcode_session_search::SearchProviderState::Disabled
+}
+
+/// Whether the provider can ingest now. One that is degraded or rebuilding cannot.
+const fn accepts_writes(provider: &SessionSearchProviderInfo) -> bool {
+    matches!(
+        provider.status.state,
+        bcode_session_search::SearchProviderState::Ready
+            | bcode_session_search::SearchProviderState::CatchingUp
+            | bcode_session_search::SearchProviderState::Stale
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 async fn ingest_session_tail(
     state: &ServerState,
@@ -1659,22 +1678,11 @@ async fn ingest_session_tail(
     let providers = inventory
         .providers
         .into_iter()
-        .filter(|provider| {
-            provider
-                .capabilities
-                .features
-                .contains(&SearchFeature::IncrementalIngestion)
-                && provider.status.state != bcode_session_search::SearchProviderState::Disabled
-        })
+        .filter(takes_commits)
         .filter(|provider| {
             // A provider that already reports itself unable to accept writes cannot ingest this
             // batch; skipping it avoids paying canonical reads and a failing apply to learn that.
-            let accepts_writes = matches!(
-                provider.status.state,
-                bcode_session_search::SearchProviderState::Ready
-                    | bcode_session_search::SearchProviderState::CatchingUp
-                    | bcode_session_search::SearchProviderState::Stale
-            );
+            let accepts_writes = accepts_writes(provider);
             if !accepts_writes {
                 missed = Some(IngestionError::retryable(format!(
                     "session-search provider {} is {:?}{}",
@@ -1769,7 +1777,8 @@ const CHANGE_CHECK_MAX_RETRY_PAUSE: Duration = Duration::from_mins(5);
 /// backfill.
 ///
 /// The pass ends when it has compared every indexed session of every provider once. It comes back
-/// to what it could not compare, such as the sessions of a provider that did not answer.
+/// to what it could not compare, such as the sessions of a provider that did not answer or that
+/// does not accept writes now.
 #[derive(Debug, Default)]
 pub(crate) struct ChangeCheck {
     /// What is compared, by provider and session.
@@ -1787,9 +1796,18 @@ impl ChangeCheck {
             return Some(self.retry_pause());
         }
         let inventory = list_providers(state).await;
+        let mut unanswered = inventory
+            .failures
+            .iter()
+            .any(|failure| failure.error.retryable);
         // The checkpoints that are not compared yet, by session.
         let mut open = BTreeMap::<_, Vec<(String, Option<u64>)>>::new();
-        for provider in inventory.providers {
+        for provider in inventory.providers.into_iter().filter(takes_commits) {
+            // It could not ingest what it lacks, and may not know its checkpoints.
+            if !accepts_writes(&provider) {
+                unanswered = true;
+                continue;
+            }
             for coverage in provider.status.coverage {
                 let session_id = coverage.generation.session_id;
                 let key = (provider.plugin_id.clone(), session_id);
@@ -1824,10 +1842,6 @@ impl ChangeCheck {
                     .map(|(plugin_id, _)| (plugin_id, session_id)),
             );
         }
-        let unanswered = inventory
-            .failures
-            .iter()
-            .any(|failure| failure.error.retryable);
         (unanswered || !self.busy.is_empty()).then(|| self.retry_pause())
     }
 

@@ -255,8 +255,8 @@ After it starts, and after its queue of sessions overflowed, the daemon compares
 sessions with their checkpoints, at most 32 sessions at a time with a pause in between. It queues the
 ones that go on after their checkpoint for ordinary ingestion, also when a daemon or a backfill stopped
 in the middle of them. It comes back, after pauses of up to five minutes, to sessions that were locked or
-slow, to providers that did not answer, and to a catalog that did not load. It neither indexes sessions
-that no provider holds nor replaces an outdated projection of a session that did not go on; that remains
+slow, to enabled providers that did not answer or do not accept writes, such as degraded or rebuilding
+ones, and to a catalog that did not load. It neither indexes sessions that no provider holds nor replaces an outdated projection of a session that did not go on; that remains
 with backfill or the next commit.
 
 A commit is ingested into every provider that is ready. The session stays queued, within the bounded

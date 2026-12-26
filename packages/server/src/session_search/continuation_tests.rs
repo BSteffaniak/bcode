@@ -707,6 +707,35 @@ async fn the_check_after_a_start_waits_for_a_provider_that_does_not_answer() {
 }
 
 #[tokio::test]
+async fn the_check_after_a_start_waits_for_a_provider_that_accepts_no_writes() {
+    let fixture = Fixture::new().await;
+    fixture.commit_outputs(["text".to_owned()]).await;
+    fixture.ingest().await;
+    fixture.commit_outputs(["needle".to_owned()]).await;
+    let marker = fixture
+        .storage
+        .path()
+        .join("index")
+        .join("rebuild-in-progress");
+    std::fs::write(&marker, b"").expect("rebuild marker");
+    let mut check = ChangeCheck::default();
+    assert!(check.advance(&fixture.state).await.is_some());
+
+    std::fs::remove_file(&marker).expect("remove rebuild marker");
+    let fixture = Box::pin(fixture.restart()).await;
+    // The other provider is compared already. This one is compared only now.
+    assert_eq!(check.advance(&fixture.state).await, None);
+    assert_eq!(
+        fixture.state.session_search_dirty.snapshot().await.0,
+        [fixture.session]
+    );
+    fixture.ingest().await;
+    let run = fixture.search("needle").await;
+    assert_eq!(found(&run), [2]);
+    assert!(run.is_complete(), "{:?}", run.summary());
+}
+
+#[tokio::test]
 async fn a_session_that_a_stopped_daemon_ingested_in_part_is_continued() {
     let fixture = Fixture::new().await;
     let mut outputs = long_outputs("text");
