@@ -51,9 +51,9 @@ impl TelemetryStore {
 
     /// Creates a `SQLite` telemetry store using `switchy_database`.
     ///
-    /// An existing database at `path` is reused. Missing tables are created,
-    /// and an attempt is made to add newer columns to an older `usage_events`
-    /// table; failures to add them are ignored.
+    /// An existing database at `path` is reused. Missing parent directories and
+    /// tables are created, and an attempt is made to add newer columns to an
+    /// older `usage_events` table; failures to add them are ignored.
     ///
     /// # Errors
     ///
