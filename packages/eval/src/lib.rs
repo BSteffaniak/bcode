@@ -1214,8 +1214,23 @@ fn prepare_agent_daemon_isolation(
     })
 }
 
-fn toml_key(key: &str) -> String {
-    format!("\"{}\"", key.replace('\\', "\\\\").replace('"', "\\\""))
+/// A quoted TOML string, which also serves as a key.
+///
+/// The serializer may choose a multi-line string for a value, which is no valid key.
+fn toml_string(value: &str) -> String {
+    let mut quoted = String::from("\"");
+    for character in value.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            control if control.is_control() => {
+                quoted.push_str(&format!("\\u{:04X}", u32::from(control)));
+            }
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// The agent id whose tool policy a variant restricts.
@@ -1241,7 +1256,7 @@ fn write_agent_policy_overlay(
     if variant.allowed_tools.is_empty() {
         return Ok(None);
     }
-    let agent_id = variant_agent_id(variant);
+    let agent_id = toml_string(variant_agent_id(variant));
     let variant_dir = variant_artifact_dir(rep_dir);
     fs::create_dir_all(variant_dir)?;
     let path = variant_dir.join("permissions.toml");
@@ -1257,7 +1272,7 @@ fn write_agent_policy_overlay(
     );
     let allowed = tool_entries
         .iter()
-        .map(|(tool, enabled)| format!("{} = {enabled}", toml_key(tool)))
+        .map(|(tool, enabled)| format!("{} = {enabled}", toml_string(tool)))
         .collect::<Vec<_>>()
         .join("\n");
     let state = format!(
@@ -3189,10 +3204,11 @@ pub fn init_suite(directory: impl AsRef<Path>, id: &str, name: &str) -> Result<(
             display_from_current_dir(&suite_path)
         )));
     }
+    let name = toml_string(name);
     let suite = format!(
         r#"schema_version = 1
 id = "{id}"
-name = "{name}"
+name = {name}
 description = "TODO: describe what this suite evaluates."
 
 [run]
@@ -3458,8 +3474,9 @@ pub fn add_case(
     fs::write(case_dir.join("expected.patch"), "")?;
     let suite_path = suite_dir.join("suite.toml");
     let mut suite = fs::read_to_string(&suite_path)?;
+    let case_name = toml_string(case_name);
     suite.push_str(&format!(
-        "\n[[cases]]\nid = \"{case_id}\"\nname = \"{case_name}\"\nfixture = \"cases/{case_id}/input\"\nprompt = \"TODO: describe the task.\"\ntimeout_ms = 60000\n\n[[cases.judges]]\ntype = \"exact_diff\"\nexpected_patch = \"cases/{case_id}/expected.patch\"\nrequired = true\n"
+        "\n[[cases]]\nid = \"{case_id}\"\nname = {case_name}\nfixture = \"cases/{case_id}/input\"\nprompt = \"TODO: describe the task.\"\ntimeout_ms = 60000\n\n[[cases.judges]]\ntype = \"exact_diff\"\nexpected_patch = \"cases/{case_id}/expected.patch\"\nrequired = true\n"
     ));
     fs::write(suite_path, suite)?;
     Ok(())
@@ -5457,6 +5474,38 @@ required = false
             variant_result("control", "m", 0.0),
         ];
         assert!(!evaluate_comparisons(&suite, &zero_baseline)[0].passed);
+    }
+
+    #[test]
+    fn names_with_quotes_make_a_valid_suite() {
+        let root = tempfile::tempdir().unwrap();
+        let name = "The \"best\" C:\\suite\nand [more]";
+        init_suite(root.path(), "quoted", name).unwrap();
+        add_case(root.path(), "second", name, None).unwrap();
+        let suite = load_suite(root.path().join("suite.toml")).unwrap();
+        assert_eq!(suite.name, name);
+        assert_eq!(suite.cases[1].name.as_deref(), Some(name));
+    }
+
+    #[test]
+    fn an_agent_id_with_a_dot_restricts_that_agent() {
+        let root = tempfile::tempdir().unwrap();
+        let variant: EvalVariant = serde_json::from_value(serde_json::json!({
+            "id": "v", "executor": "agent", "allowed_tools": ["read"],
+            "metadata": {"agent_id": "review.strict"}
+        }))
+        .unwrap();
+        let path = write_agent_policy_overlay(
+            &variant,
+            &root.path().join("repetitions/0001"),
+            &["write".to_owned()].into(),
+        )
+        .unwrap()
+        .unwrap();
+        let overlay: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let tools = &overlay["agent"]["review.strict"]["tools"];
+        assert_eq!(tools["read"].as_bool(), Some(true));
+        assert_eq!(tools["write"].as_bool(), Some(false));
     }
 
     fn usage_event(
