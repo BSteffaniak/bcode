@@ -140,7 +140,8 @@ impl BrowserSession {
         Ok(self.surface()?.advance())
     }
 
-    /// Monotonic milliseconds from the platform clock, before the next input.
+    /// Monotonic milliseconds from the platform clock, before the next input. Multi-tap
+    /// bindings never activate until a time is supplied.
     ///
     /// # Errors
     /// Rejects disposed/busy state and negative, non-finite or too large times.
@@ -170,7 +171,8 @@ impl BrowserSession {
         self.surface()?.take_intents().map_err(error)
     }
 
-    /// Accessible metadata from the last successfully committed BMUX scene.
+    /// Accessible metadata from the last successfully committed BMUX scene. Its text is
+    /// withheld while any policy style is `hidden`.
     ///
     /// # Errors
     /// Rejects disposed/busy state or serialization failure.
@@ -259,7 +261,8 @@ impl BrowserSession {
         Ok(self.surface()?.draft().to_owned())
     }
 
-    /// Configure bounded explicit browser application key overrides.
+    /// Configure bounded explicit browser application key overrides, in the form
+    /// [`SessionSurface::configure_bindings`] describes.
     ///
     /// # Errors
     /// Rejects disposed/busy state or malformed configuration.
@@ -283,6 +286,7 @@ impl BrowserSession {
     }
 
     /// Capture the managed target before any send and preserve it for exact retries.
+    /// This rewrites the retained payload, so send what `retry_submission` returns afterwards.
     /// # Errors
     /// Rejects disposed/busy state and unexpected, mismatched or malformed preparation.
     pub fn accept_submission_preparation(&mut self, json: &str) -> Result<(), JsValue> {
@@ -319,8 +323,8 @@ impl BrowserSession {
         Ok(self.surface()?.page_overlays())
     }
 
-    /// The sandboxed document of a page frame; `None` when its block changed, the page has no
-    /// HTML or its libraries are not all loaded.
+    /// The sandboxed document of a page frame; `None` when its block changed, or a complete
+    /// (not streaming) page has no HTML or its libraries are not all loaded.
     ///
     /// # Errors
     /// Rejects disposed/busy state.
@@ -403,7 +407,8 @@ impl BrowserSession {
         Ok(self.surface()?.prepare_image(item_id, reference))
     }
 
-    /// Admit decoded bounded RGBA pixels through shared generation checks.
+    /// Admit decoded RGBA pixels (at most 2048 a side and 4 MiB) through shared generation
+    /// checks.
     ///
     /// # Errors
     /// Rejects disposed/busy state; stale or invalid pixels return false.
@@ -452,7 +457,7 @@ impl BrowserSession {
     /// Prepare an observation-fenced producer visual range through the narrow artifact port.
     ///
     /// # Errors
-    /// Rejects disposed/busy state, stale references and oversized ranges.
+    /// Rejects disposed/busy state, stale references and ranges that are empty or over 64 KiB.
     pub fn prepare_visual_artifact(
         &mut self,
         item_id: &str,
@@ -477,7 +482,8 @@ impl BrowserSession {
     /// Prepare a bounded canonical artifact range from an accepted semantic reference.
     ///
     /// # Errors
-    /// Rejects disposed, stale or unsupported artifact references and invalid bounds.
+    /// Rejects disposed, stale or unsupported artifact references and invalid bounds (an empty
+    /// range, one over 128 KiB or an offset past the end).
     pub fn prepare_artifact(
         &mut self,
         item_id: &str,

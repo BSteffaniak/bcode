@@ -613,6 +613,8 @@ impl SnapshotState {
     }
 
     /// Retain preparation before native dispatch; an existing captured envelope is immutable.
+    /// This rewrites the retained payload, so send what [`Self::retry_submission`] returns
+    /// afterwards.
     /// # Errors
     /// Rejects oversized, malformed, mismatched or non-preparation responses, a missing or
     /// already prepared submission, a `/native` submission without a native backend and a

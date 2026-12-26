@@ -482,7 +482,8 @@ impl SessionSurface {
     }
 
     /// Supply the platform monotonic clock immediately before an input event.
-    /// This carries no application authority; it only times native multi-tap bindings.
+    /// This carries no application authority; it only times native multi-tap bindings, which
+    /// never activate until a time is supplied.
     pub fn set_event_time(&mut self, millis: u64) {
         self.inner.bindings.effective.set_event_time(millis);
     }
@@ -586,6 +587,8 @@ impl SessionSurface {
     }
 
     /// Accessibility derives only from successfully committed visible BMUX metadata.
+    /// While any style of the installed policy is `hidden`, the description and every region's
+    /// label, description and text are withheld.
     /// # Errors
     /// Returns an error if committed metadata cannot be serialized.
     pub fn accessibility(&self) -> Result<String, &'static str> {
@@ -780,8 +783,8 @@ impl SessionSurface {
     }
 
     /// Claim the next bounded producer artifact page, as `{"claim","request_json"}`; `now` is
-    /// in monotonic milliseconds. One lease is outstanding; a failed or expired page is
-    /// attempted at most twice, after a backoff.
+    /// in monotonic milliseconds. One lease is outstanding and expires after 30 seconds; a
+    /// failed or expired page is attempted at most twice, after a backoff.
     ///
     /// # Errors
     ///
@@ -929,10 +932,12 @@ impl SessionSurface {
     }
 
     /// Prepare bounded bytes for a producer-owned visual, using the existing
-    /// canonical artifact port rather than granting filesystem/service access.
+    /// canonical artifact port rather than granting filesystem/service access. Replaces any
+    /// pending request, including a claimed one.
     ///
     /// # Errors
-    /// Rejects a missing observation, missing/stale references and oversized ranges.
+    /// Rejects a missing observation, missing/stale references and ranges that are empty or
+    /// over 64 KiB.
     pub fn prepare_visual_artifact(
         &mut self,
         item_id: &str,
@@ -970,7 +975,8 @@ impl SessionSurface {
         Ok(request)
     }
 
-    /// Deliver only the exact pending canonical range to its selected producer.
+    /// Deliver only the exact pending canonical range to its selected producer. The pending
+    /// request is consumed even on error.
     ///
     /// # Errors
     /// Rejects a missing request, stale observations, foreign references, changed reference
@@ -1071,7 +1077,7 @@ impl SessionSurface {
     ///
     /// # Errors
     /// Rejects a missing observation, missing or non-artifact items, foreign references and
-    /// invalid bounds.
+    /// invalid bounds (an empty range, one over 128 KiB or an offset past the end).
     pub fn prepare_artifact(
         &self,
         item_id: &str,
@@ -1105,7 +1111,8 @@ impl SessionSurface {
         self.inner.pending_image.is_some()
     }
 
-    /// Accept decoded RGBA pixels only while every captured input still matches.
+    /// Accept decoded RGBA pixels only while every captured input still matches. Images over
+    /// 2048 pixels a side or 4 MiB, or not `width * height * 4` bytes long, are refused.
     #[must_use]
     pub fn accept_image(&mut self, bytes: Vec<u8>, width: u32, height: u32) -> bool {
         let Some(pending) = self.inner.pending_image.take() else {
@@ -1136,9 +1143,10 @@ impl SessionSurface {
         serde_json::to_string(&overlays).unwrap_or_else(|_| "[]".to_owned())
     }
 
-    /// The document of the page frame `key` showing `source` ([`crate::pages::frame_document`]);
-    /// `None` when the block no longer shows that source, the page has no HTML or its libraries
-    /// are not all loaded.
+    /// The document of the page frame `key` showing `source`: [`crate::pages::frame_document`],
+    /// or [`crate::pages::streaming_frame_document`] while the page is being written. `None`
+    /// when the block no longer shows that source, or a complete page has no HTML or its
+    /// libraries are not all loaded.
     #[must_use]
     pub fn page_document(&self, key: &str, source: &str) -> Option<String> {
         let page = self.inner.transcript.page(key, source)?;
@@ -1240,6 +1248,11 @@ impl SessionSurface {
 
     /// Configure explicit application command overrides (bounded JSON key map). They apply only
     /// while no presentation policy is installed.
+    ///
+    /// Keys are lowercase, such as `page_up` or `ctrl+shift+c`, with modifiers in the order
+    /// `ctrl+`, `alt+`, `shift+`, `meta+`; a key spelled otherwise never matches. Values are
+    /// `snake_case` command names such as `submit` or `cancel_turn`. At most 16 KiB and 128
+    /// keys of 64 bytes each; each call replaces the earlier overrides.
     ///
     /// # Errors
     /// Rejects malformed or oversized keymap configuration.

@@ -20,7 +20,7 @@
 //!   frame for its whole stream: [`streaming_frame_document`] loads once with a fixed bootstrap
 //!   script (admitted by its hash, like the reporter) that swaps in each update the host posts
 //!   ([`PageFrames::stream_html`], throttled by the browser host). Its Content Security Policy
-//!   allows no other script and no network, so nothing in the streamed markup runs (inline
+//!   allows no other script and no network host, so nothing in the streamed markup runs (inline
 //!   handlers included). When the page completes, the complete page's frame names the streamed
 //!   one as its predecessor; the host keeps the streamed frame until the new one reports its
 //!   height.
@@ -409,7 +409,8 @@ pub fn frame_document(page: &PageRef, libraries: &PageLibraries) -> Option<Strin
 ///
 /// It holds the page written so far in a container the bootstrap script replaces with every
 /// update, under a policy that admits only the bootstrap
-/// and the height reporter (no page script, no inline handler, no network).
+/// and the height reporter (no page script, no inline handler, no network host; the page
+/// origin, `'self'`, stays admitted).
 #[must_use]
 pub fn streaming_frame_document(page: &PageRef) -> String {
     let policy = bcode_page_models::PagePolicy {
