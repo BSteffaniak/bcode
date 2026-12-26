@@ -29,6 +29,11 @@ pub use bpdl::session_import::{
     SessionImportProviderAdapter, SessionImportService, client,
 };
 
+/// Failure code of a provider asked to load a file without saying which of its sessions.
+///
+/// The message lists the sessions the file holds.
+pub const SESSION_REQUIRED_CODE: &str = "session_required";
+
 impl Default for DiscoverImportableSessionsRequest {
     /// Aggregate discovery over every registered provider, without diagnostics.
     fn default() -> Self {
