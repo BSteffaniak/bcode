@@ -5,7 +5,7 @@
 
 mod cli;
 
-/// Return the plugin-owned CLI grammar and invocation adapter for either packaging mode.
+/// Return the plugin-owned CLI grammar and its invocation adapter for static packaging.
 #[must_use]
 pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
@@ -108,7 +108,7 @@ fn invoke_command(request: &InvokeCommandRequest) -> author::Result<InvokeComman
     })
 }
 
-/// Component capabilities retained by the same shared plugin instance.
+/// Capabilities of the plugin's frontend component, which is separate from its backend instance.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
