@@ -736,6 +736,9 @@ impl ServiceHost {
     /// This host with its UI on this process's terminal: an agent step's session opens in
     /// bcode (`<bcode> tui <session>`) with the terminal handed over until it exits, and the
     /// clipboard and URLs go to the desktop.
+    ///
+    /// Give the UI's loop [`WorkflowCliHost::take_handoff`] as its
+    /// [`bcode_workflow_ui::RunOptions::handoff`]; otherwise opening a session never finishes.
     #[must_use]
     pub fn on_terminal(mut self, bcode: PathBuf) -> Self {
         let (handoff, requests) = bcode_workflow_ui::handoff();
