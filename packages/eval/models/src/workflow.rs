@@ -35,6 +35,9 @@ pub struct WorkflowEvalConfig {
     #[serde(default)]
     pub success_values: Vec<serde_json::Value>,
     /// Substrings the graded answer must contain.
+    ///
+    /// The run output is searched as pretty-printed JSON, so quotes and newlines within its
+    /// strings appear escaped.
     #[serde(default)]
     pub expected_contains: Vec<String>,
     /// A delivered file, relative to the workspace, graded instead of the run output.

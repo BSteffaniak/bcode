@@ -46,7 +46,9 @@ pub struct EvalSuite {
     /// The runner reads these keys:
     ///
     /// * `paired_schedule_seed`: unsigned integer that selects seeded, interleaved execution.
-    /// * `require_paired_quality`: boolean that makes the paired quality report gate the run.
+    /// * `require_paired_quality`: boolean that makes the paired quality report gate the run. The
+    ///   report compares agent variants with the one whose id is `single`; without that baseline, or
+    ///   with a variant of another executor, the run always fails.
     /// * `pricing` or `report.pricing`: table from model to `input_per_million`,
     ///   `output_per_million`, and optional `cached_input_per_million` prices for reports. Entries
     ///   with a missing or invalid rate are ignored.
@@ -433,7 +435,7 @@ pub struct EvalVariant {
     ///   variants.
     /// * `agent_id`: agent selected for agent variant sessions.
     /// * `permission_mode`: `"fail"` (default), `"approve"`, or `"deny"` for agent variant
-    ///   permission prompts.
+    ///   permission prompts. On a shared daemon it also applies to the prompts of other sessions.
     /// * `input_cost_per_million_tokens` and `output_cost_per_million_tokens`: rates for agent
     ///   variant cost measurements.
     /// * `model`: model used for report pricing when the `model` field is unset.
@@ -543,6 +545,8 @@ pub enum EvalJudgeConfig {
         required: bool,
     },
     /// Run a command in the workspace.
+    ///
+    /// More than 1 MiB on stdout or stderr aborts the run instead of failing the judge.
     Command {
         /// Command to execute with `sh -c`; `{{suite_dir}}` is replaced by the suite directory.
         command: String,
