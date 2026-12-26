@@ -193,13 +193,18 @@ impl BridgeClient {
     /// Start the installed Bcode's session bridge and negotiate the protocol version.
     ///
     /// The bridge inherits this process's environment, so it serves the same state and
-    /// configuration scope (`BCODE_STATE_DIR`, `XDG_CONFIG_HOME`). It starts the daemon when
-    /// none is running.
+    /// configuration scope (`BCODE_STATE_DIR`, `XDG_CONFIG_HOME`). It starts the daemon, when
+    /// none is running, only for the first request that needs it; if that fails, the request is
+    /// rejected with `bcode_unavailable`.
     ///
     /// # Errors
     ///
     /// Returns [`installed_bcode_executable`]'s errors, [`BridgeClientError::Spawn`] when the
     /// process cannot start, and [`Self::connect`]'s errors.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::spawn`].
     pub async fn spawn_installed(
         client_name: &str,
     ) -> Result<(Self, BridgeEvents), BridgeClientError> {
@@ -212,6 +217,10 @@ impl BridgeClient {
     ///
     /// Returns [`BridgeClientError::Spawn`] when the process cannot start, and
     /// [`Self::connect`]'s errors.
+    ///
+    /// # Panics
+    ///
+    /// When awaited outside a Tokio runtime with I/O enabled.
     pub async fn spawn(
         executable: &Path,
         client_name: &str,
@@ -243,6 +252,10 @@ impl BridgeClient {
     ///   version with `versions`; its message names the side to update.
     /// * [`BridgeClientError::Closed`] or [`BridgeClientError::Write`] when the transport fails.
     /// * [`BridgeClientError::UnexpectedResponse`] when the answer is not a `hello` response.
+    ///
+    /// # Panics
+    ///
+    /// When awaited outside a Tokio runtime.
     pub async fn connect<R, W>(
         reader: R,
         writer: W,
@@ -455,8 +468,8 @@ impl BridgeClient {
     /// Submit `text` as a new turn with optional context blocks and agent.
     ///
     /// Returns the turn id and a queued flag, which is currently always `false`, even when the
-    /// turn waits behind another one. Do not retry blindly after a transport error: the turn may
-    /// already be admitted.
+    /// turn waits behind another one. Do not retry blindly after a transport error or a
+    /// `bcode_unavailable` rejection: the turn may already be admitted.
     ///
     /// # Errors
     ///
@@ -550,7 +563,8 @@ impl BridgeClient {
     /// Answer a permission request.
     ///
     /// `remember` stores the answer for later calls only when an active skill's policy caused the
-    /// request; for other requests it has no effect and is not reported.
+    /// request; for other requests it has no effect and is not reported. A request recovered after
+    /// a daemon restart is refused with `permission_not_found` when it is set; answer without it.
     ///
     /// # Errors
     ///
@@ -653,7 +667,7 @@ impl BridgeClient {
         }
     }
 
-    /// Models that can be selected.
+    /// The default provider's selectable models.
     ///
     /// # Errors
     ///
@@ -684,7 +698,7 @@ impl BridgeClient {
 
     /// Import one JSON conversation kept with the in-process SDK; returns the session and what
     /// the import could not carry over. Importing identical content again returns the same
-    /// session. `path` and `working_directory` must be absolute; the latter is used only for
+    /// session, but not those warnings. `path` and `working_directory` must be absolute; the latter is used only for
     /// history without its own.
     ///
     /// # Errors
