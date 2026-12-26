@@ -26,11 +26,13 @@ use std::path::{Path, PathBuf};
 
 /// Configuration for every known plugin, statically bundled and discovered.
 ///
-/// Each gets its `bcode.toml` section with secret references kept as
-/// references, a redacted copy for diagnostics, a state directory under
-/// `state_base`, and a resolver that supplies the credentials the plugin owns
-/// at invocation time. `durable_state_root` is left unset: a host whose plugins
-/// persist state must set it, as the daemon does, or they cannot.
+/// Each gets its `[plugins.config."<plugin-id>"]` table (merged over
+/// `[web_search]` or `[page]` if its manifest names that section) with secret
+/// references kept as references, a redacted copy for diagnostics, a state
+/// directory under `state_base`, and a resolver that supplies the credentials
+/// the plugin owns at invocation time. `durable_state_root` is left unset: a
+/// host whose plugins persist state must set it, as the daemon does, or they
+/// cannot.
 ///
 /// Static manifests that do not parse are skipped, and if discovery fails only
 /// the static plugins are configured. A static manifest takes precedence over a
