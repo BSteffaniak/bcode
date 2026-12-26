@@ -20,13 +20,16 @@ use bmux_tui_components::text_input::{
 };
 
 use crate::bands::live::transcript::TranscriptUi;
-use crate::feed::FeedCommand;
+use crate::feed::{FeedCommand, NOT_PAGEABLE};
 use crate::interaction::{self, Answer, Prompt};
 use crate::keymap::{Action, AtlasKeymap, DOCK_SCOPE, PANEL_SCOPE};
 
 /// Transcript items a trim keeps while following the tail. A trim is asked for only once more
 /// than half as many again are resident.
 pub const RESIDENT_ITEMS: usize = 400;
+
+/// Start of notices about loading older history.
+const OLDER_NOTICE: &str = "older history: ";
 
 /// Stable identity of a session panel on the plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -728,25 +731,56 @@ impl SessionPanel {
         }
     }
 
+    /// Whether there is older history to load and the reader is near the top of what is loaded.
+    fn near_older(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.transcript.has_older_history)
+            && self
+                .transcript
+                .list
+                .borrow()
+                .resolved()
+                .is_some_and(|resolved| resolved.top_offset < resolved.viewport_height)
+    }
+
     /// Ask for an older page when the reader nears the top of the loaded history.
     pub fn wants_older(&mut self) -> Option<Effect> {
-        let has_older = self
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.transcript.has_older_history);
-        if !has_older || self.paging || self.paging_failed {
+        if self.paging || self.paging_failed || !self.near_older() {
             return None;
         }
-        let resolved = self.transcript.list.borrow().resolved()?;
-        if resolved.top_offset < resolved.viewport_height {
-            self.paging = true;
-            self.paging_baseline = self
-                .snapshot
-                .as_ref()
-                .map_or(0, |snapshot| snapshot.transcript.items.len());
-            return Some(Effect::Feed(FeedCommand::LoadOlder));
+        self.paging = true;
+        self.paging_baseline = self
+            .snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.transcript.items.len());
+        self.clear_older_notice();
+        Some(Effect::Feed(FeedCommand::LoadOlder))
+    }
+
+    /// The reader scrolled up in a panel whose feed cannot page: say what to do when there is
+    /// older history to load.
+    pub fn refuse_older(&mut self) {
+        if self.near_older() {
+            self.notice = Some(format!("{OLDER_NOTICE}{NOT_PAGEABLE}"));
         }
-        None
+    }
+
+    /// The panel's feed was replaced or ended: it answers no earlier request for older history.
+    pub fn feed_changed(&mut self) {
+        self.paging = false;
+        self.paging_failed = false;
+        self.clear_older_notice();
+    }
+
+    fn clear_older_notice(&mut self) {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.starts_with(OLDER_NOTICE))
+        {
+            self.notice = None;
+        }
     }
 
     /// An older page settled.
@@ -760,7 +794,7 @@ impl SessionPanel {
         // scrolls up.
         self.paging_failed = error.is_some() || resident <= self.paging_baseline;
         if let Some(error) = error {
-            self.notice = Some(format!("older history: {error}"));
+            self.notice = Some(format!("{OLDER_NOTICE}{error}"));
         }
     }
 

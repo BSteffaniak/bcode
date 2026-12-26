@@ -859,7 +859,8 @@ bcode --state-profile work atlas
   `atlas.quit` or `atlas.plane.fit`).
 * **History.** Atlas attaches to a bounded window and loads older pages as you
   scroll toward its top. While you follow the tail, it trims the oldest turns
-  again.
+  again. A page that cannot be loaded (the daemon sleeps, or the session is
+  reconnecting) is reported in the panel; scroll up to ask again.
 
 ## Open risks
 

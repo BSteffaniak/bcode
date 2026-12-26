@@ -681,8 +681,19 @@ fn nearing_the_top_of_loaded_history_asks_for_one_older_page() {
     let _ = atlas.request_pages();
     assert_eq!(atlas.host().feeds.borrow().len(), 3);
     assert!(!atlas.panel(panel).expect("panel").paging);
+    let text = paint(&mut atlas, 60, 20).rows.join("\n");
+    assert!(text.contains("older history: unavailable"), "{text}");
     let _ = atlas.handle_event(&key(KeyCode::PageUp), now());
     assert_eq!(atlas.host().feeds.borrow().len(), 4);
+    assert_eq!(atlas.panel(panel).expect("panel").notice, None);
+    // The feed ended before it answered: the request does not stay open.
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::Failed {
+            message: "gone".to_owned(),
+        },
+    });
+    assert!(!atlas.panel(panel).expect("panel").paging);
 }
 
 #[test]

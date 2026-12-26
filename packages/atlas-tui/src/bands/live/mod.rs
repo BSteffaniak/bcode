@@ -12,7 +12,7 @@ use bcode_session_view_models::SessionConnectionViewStatus;
 use bmux_tui::component::{
     Component, Constraints, Element, EventCx, LayoutCx, LayoutId, LayoutNode,
 };
-use bmux_tui::composition::{Column, Flex, TextBlock};
+use bmux_tui::composition::{Column, Flex, SizeBox, TextBlock};
 use bmux_tui::event::{Event, EventOutcome};
 use bmux_tui::geometry::Rect;
 use bmux_tui::paint::PaintCx;
@@ -40,6 +40,8 @@ pub fn selection_scope(panel: crate::panel::PanelId) -> String {
 pub const TRANSCRIPT_ID: &str = "atlas.transcript";
 /// Layout identity of the composer.
 pub const COMPOSER_ID: &str = "atlas.composer";
+/// Rows a notice (why an action failed) takes at most.
+const NOTICE_ROWS: u64 = 3;
 /// Logical lines of an interaction's request shown by the generic dock (a preview limit).
 const GENERIC_DETAIL_LINES: usize = 6;
 
@@ -129,6 +131,17 @@ impl LiveBand<'_> {
             });
         }
         column = column.child(self.status());
+        // Its own rows: at the end of the status line a narrow panel would cut it off.
+        if let Some(notice) = &self.panel.notice {
+            column = column.child(
+                SizeBox::new(
+                    TextBlock::new(notice.clone())
+                        .wrap(TextWrap::Word)
+                        .style(theme.tool_failed),
+                )
+                .max_height(NOTICE_ROWS),
+            );
+        }
         if let Some(dock) = self.dock() {
             column = column.child_element(dock);
         }
@@ -211,9 +224,6 @@ impl LiveBand<'_> {
             } else if snapshot.transcript.has_older_history {
                 spans.push(Span::styled(" · ↑ older", theme.status));
             }
-        }
-        if let Some(notice) = &self.panel.notice {
-            spans.push(Span::styled(format!(" · {notice}"), theme.tool_failed));
         }
         TextBlock::new(Text::from_lines(vec![Line::from_spans(spans)])).wrap(TextWrap::None)
     }

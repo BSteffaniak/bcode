@@ -62,7 +62,8 @@ pub enum FeedUpdate {
     Snapshot(Box<SessionViewSnapshot>),
     /// The composer draft stored with the session at the first attachment.
     Draft(String),
-    /// An older page finished loading (successfully or not).
+    /// A [`FeedCommand::LoadOlder`] was answered: its page finished loading, or could not be
+    /// loaded now. Every such command a running feed receives is answered.
     PageSettled {
         /// Why it failed, when it did.
         error: Option<String>,
@@ -157,11 +158,43 @@ pub const fn older_page(sequence: u64) -> ProjectionWindowRequest {
     }
 }
 
+/// Why a condensed window loads no older history.
+pub const NOT_PAGEABLE: &str = "select this session to load it";
+
+/// Why no older history loads while the daemon sleeps.
+const ASLEEP: &str = "the daemon is asleep; send a message to wake it, then scroll up again";
+
+/// Wait for `work` while nothing can answer `commands`: each request for older history settles
+/// with `reason` at once, so the reader sees it and can ask again. Trims are dropped; an
+/// oversized window asks for one again. `None` once `commands` closes or `sink` is gone.
+pub(crate) async fn refuse_older_while<T>(
+    commands: &mut mpsc::UnboundedReceiver<FeedCommand>,
+    sink: &FeedSink,
+    reason: &str,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return Some(done),
+            command = commands.recv() => match command? {
+                FeedCommand::LoadOlder => {
+                    let error = Some(reason.to_owned());
+                    if !sink(FeedUpdate::PageSettled { error }) {
+                        return None;
+                    }
+                }
+                FeedCommand::Trim { .. } => {}
+            },
+        }
+    }
+}
+
 /// Follow `session_id` until `sink` reports it is gone, `commands` closes or the first
 /// attachment fails.
 ///
-/// A closed `commands` is not noticed while a resynchronization is still
-/// reattaching. A command that arrives while the feed waits for a dormant daemon is discarded.
+/// While the daemon sleeps, and after a failed attempt to reattach, a request for older history
+/// is answered with an error. A request made during an attempt waits for that attempt.
 pub async fn run_feed(
     client: BcodeClient,
     session_id: SessionId,
@@ -218,13 +251,12 @@ pub async fn run_feed(
                         if !sink(FeedUpdate::Dormant(true)) {
                             return;
                         }
-                        tokio::select! {
-                            () = client.daemon_live() => {}
-                            command = commands.recv() => {
-                                if command.is_none() {
-                                    return;
-                                }
-                            }
+                        let live = client.daemon_live();
+                        if refuse_older_while(&mut commands, &sink, ASLEEP, live)
+                            .await
+                            .is_none()
+                        {
+                            return;
                         }
                         true
                     }
@@ -242,7 +274,7 @@ pub async fn run_feed(
                 };
                 if resync {
                     let Some((next_connection, next_view)) =
-                        reattach(&client, session_id, window_items, &sink).await
+                        reattach(&client, session_id, window_items, &mut commands, &sink).await
                     else {
                         return;
                     };
@@ -307,18 +339,22 @@ async fn first_attach(
     None
 }
 
+/// Attach again, however many attempts it takes; `None` when the feed is no longer wanted.
 async fn reattach(
     client: &BcodeClient,
     session_id: SessionId,
     items: usize,
+    commands: &mut mpsc::UnboundedReceiver<FeedCommand>,
     sink: &FeedSink,
 ) -> Option<(ClientConnection, SessionView)> {
     let mut delay = INITIAL_RECONNECT_DELAY;
     loop {
-        if let Ok(attached) = attach(client, session_id, latest_window(items), false, sink).await {
-            return Some(attached);
-        }
-        tokio::time::sleep(delay).await;
+        let error = match attach(client, session_id, latest_window(items), false, sink).await {
+            Ok(attached) => return Some(attached),
+            Err(error) => error,
+        };
+        let reason = format!("reconnecting to the session: {error}");
+        refuse_older_while(commands, sink, &reason, tokio::time::sleep(delay)).await?;
         delay = (delay * 2).min(MAX_RECONNECT_DELAY);
     }
 }
@@ -506,4 +542,86 @@ fn trim(view: &mut SessionView, keep: usize) -> bool {
     let first = view.window_first_sequence();
     view.set_history_window_metadata(first, end, true, has_newer);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// A sink recording how each request for older history settled.
+    fn recording() -> (FeedSink, Arc<Mutex<Vec<Option<String>>>>) {
+        let settled = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&settled);
+        let sink: FeedSink = Arc::new(move |update| {
+            if let FeedUpdate::PageSettled { error } = update {
+                recorded.lock().expect("settled").push(error);
+            }
+            true
+        });
+        (sink, settled)
+    }
+
+    async fn settle(settled: &Mutex<Vec<Option<String>>>, count: usize) {
+        while settled.lock().expect("settled").len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn older_history_asked_for_while_the_daemon_sleeps_ends_with_an_error() {
+        let (sink, settled) = recording();
+        let (sender, mut commands) = mpsc::unbounded_channel();
+        let (wake, live) = tokio::sync::oneshot::channel::<()>();
+        let asked = async {
+            for count in 1..=2 {
+                sender.send(FeedCommand::Trim { keep: 1 }).expect("feed");
+                sender.send(FeedCommand::LoadOlder).expect("feed");
+                settle(&settled, count).await;
+            }
+            wake.send(()).expect("still waiting for the daemon");
+        };
+        let (woken, ()) = tokio::join!(
+            refuse_older_while(&mut commands, &sink, ASLEEP, live),
+            asked
+        );
+        assert_eq!(woken, Some(Ok(())), "requests do not end the wait");
+        assert_eq!(
+            *settled.lock().expect("settled"),
+            [Some(ASLEEP.to_owned()), Some(ASLEEP.to_owned())]
+        );
+        // Closing the panel ends the wait.
+        drop(sender);
+        let waited =
+            refuse_older_while(&mut commands, &sink, ASLEEP, std::future::pending::<()>()).await;
+        assert_eq!(waited, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn older_history_asked_for_while_reattaching_fails_ends_with_an_error() {
+        let endpoint =
+            bcode_ipc::IpcEndpoint::unix_socket("/nonexistent/bcode-atlas-feed-test.sock");
+        let client = BcodeClient::new(endpoint);
+        let (sink, settled) = recording();
+        let (sender, mut commands) = mpsc::unbounded_channel();
+        sender.send(FeedCommand::LoadOlder).expect("feed");
+        let closing = async {
+            settle(&settled, 1).await;
+            drop(sender);
+        };
+        let (attached, ()) = tokio::join!(
+            reattach(&client, SessionId::new(), 1, &mut commands, &sink),
+            closing
+        );
+        assert!(attached.is_none());
+        let settled = settled.lock().expect("settled").clone();
+        assert!(
+            settled[0]
+                .as_deref()
+                .is_some_and(|error| error.starts_with("reconnecting to the session: ")),
+            "{settled:?}"
+        );
+    }
 }

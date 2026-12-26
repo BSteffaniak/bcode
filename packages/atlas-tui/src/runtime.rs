@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -42,7 +43,7 @@ use bmux_tui_runtime::{
 use tokio::sync::mpsc;
 
 use crate::app::{AppMessage, Atlas, Host, Outcome};
-use crate::feed::{FeedCommand, FeedSink, FeedUpdate, run_feed};
+use crate::feed::{FeedCommand, FeedSink, FeedUpdate, NOT_PAGEABLE, refuse_older_while, run_feed};
 use crate::keymap::AtlasKeymap;
 use crate::panel::{Dispatch, PanelId};
 use crate::visuals::VisualRequest;
@@ -116,11 +117,12 @@ async fn window_subscriptions(
     Ok(opened)
 }
 
-/// Forwards a subscribed window follow's snapshots to a panel, until the panel's command
-/// channel closes (it is no longer followed).
+/// Forwards a subscribed window follow's snapshots to a panel, until the panel is no longer
+/// followed.
 struct WindowSink {
     sink: FeedSink,
-    commands: mpsc::UnboundedReceiver<FeedCommand>,
+    /// Set once the panel's command channel closed.
+    closed: Arc<AtomicBool>,
     disconnected: Option<String>,
 }
 
@@ -142,23 +144,52 @@ impl SessionViewSink for WindowSink {
     }
 
     fn is_closed(&self) -> bool {
-        self.commands.is_closed()
+        self.closed.load(Ordering::Relaxed)
     }
 }
 
-/// Follow `session_id`'s latest window on the multiplexed connection (a condensed panel),
-/// resubscribing on a fresh connection after the daemon restarts.
+/// Follow `session_id`'s latest window (a condensed panel) until `commands` closes or its first
+/// subscription fails. The window cannot page: a request for older history is answered with why.
 async fn follow_window(
     inner: Arc<HostInner>,
     session_id: SessionId,
-    commands: mpsc::UnboundedReceiver<FeedCommand>,
+    mut commands: mpsc::UnboundedReceiver<FeedCommand>,
     sink: FeedSink,
 ) {
-    let mut sink = WindowSink {
-        sink,
-        commands,
-        disconnected: None,
-    };
+    let closed = Arc::new(AtomicBool::new(false));
+    let window = follow_latest_window(
+        inner,
+        session_id,
+        WindowSink {
+            sink: Arc::clone(&sink),
+            closed: Arc::clone(&closed),
+            disconnected: None,
+        },
+    );
+    answer_window_commands(&mut commands, &sink, &closed, window).await;
+}
+
+/// Run `window` while answering its panel's `commands`; `closed` tells it that they ended.
+async fn answer_window_commands(
+    commands: &mut mpsc::UnboundedReceiver<FeedCommand>,
+    sink: &FeedSink,
+    closed: &AtomicBool,
+    window: impl Future<Output = ()>,
+) {
+    tokio::pin!(window);
+    if refuse_older_while(commands, sink, NOT_PAGEABLE, &mut window)
+        .await
+        .is_none()
+    {
+        // The window unsubscribes when it notices.
+        closed.store(true, Ordering::Relaxed);
+        window.await;
+    }
+}
+
+/// Follow `session_id`'s latest window on the multiplexed connection, resubscribing on a fresh
+/// connection after the daemon restarts.
+async fn follow_latest_window(inner: Arc<HostInner>, session_id: SessionId, mut sink: WindowSink) {
     let mut window = crate::feed::latest_window(CONDENSED_ITEMS);
     window.limits.max_bytes = CONDENSED_BYTES;
     let request = SessionObservationRequest {
@@ -212,7 +243,7 @@ async fn follow_window(
         tokio::select! {
             () = inner.client.daemon_live() => {}
             () = async {
-                while !sink.commands.is_closed() {
+                while !sink.is_closed() {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             } => return,
@@ -549,14 +580,23 @@ impl Host for ClientHost {
     }
 
     fn feed(&self, panel: PanelId, command: FeedCommand) {
-        if let Some(feed) = self
+        let sent = self
             .inner
             .feeds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&panel)
+            .is_some_and(|feed| feed.send(command).is_ok());
+        // A feed that ended answers nothing: the request must not stay open.
+        if !sent
+            && command == FeedCommand::LoadOlder
+            && let Some(handle) = self.inner.handle.get()
         {
-            let _ = feed.send(command);
+            let update = FeedUpdate::PageSettled {
+                error: Some("the session is not attached".to_owned()),
+            };
+            let message = Message::App(AppMessage::Feed { panel, update });
+            deliver(&self.inner.tasks, handle, message);
         }
     }
 
@@ -573,10 +613,10 @@ impl Host for ClientHost {
         let tasks = self.inner.tasks.clone();
         let key = MessageKey::new(format!("atlas.feed.{}.snapshot", panel.0));
         let requested = Instant::now();
-        let first = std::sync::atomic::AtomicBool::new(true);
+        let first = AtomicBool::new(true);
         let sink: FeedSink = Arc::new(move |update| {
             let snapshot = matches!(update, FeedUpdate::Snapshot(_));
-            if snapshot && first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            if snapshot && first.swap(false, Ordering::Relaxed) {
                 tracing::debug!(
                     target: "bcode_atlas_tui::attach",
                     %session_id,
@@ -945,5 +985,40 @@ pub async fn run_terminal(
             bmux_tui_runtime::RuntimeError::Program { error, .. }
             | bmux_tui_runtime::RuntimeError::Presenter { error, .. },
         ) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_condensed_window_answers_requests_for_older_history() {
+        let (settled, mut answers) = mpsc::unbounded_channel();
+        let sink: FeedSink = Arc::new(move |update| settled.send(update).is_ok());
+        let (sender, mut commands) = mpsc::unbounded_channel();
+        let closed = AtomicBool::new(false);
+        let window = async {
+            while !closed.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let panel = async {
+            for _ in 0..2 {
+                sender.send(FeedCommand::LoadOlder).expect("followed");
+                assert_eq!(
+                    answers.recv().await,
+                    Some(FeedUpdate::PageSettled {
+                        error: Some(NOT_PAGEABLE.to_owned())
+                    })
+                );
+            }
+            drop(sender);
+        };
+        // The window ends by itself once the panel is gone.
+        tokio::join!(
+            answer_window_commands(&mut commands, &sink, &closed, window),
+            panel
+        );
     }
 }

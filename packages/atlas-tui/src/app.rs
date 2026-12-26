@@ -75,7 +75,8 @@ use crate::world::{DrawnZone, ROOT, Relayout, World};
 pub trait Host {
     /// Run `dispatch` for `panel`; its settlement comes back as [`AppMessage::Settled`].
     fn dispatch(&self, panel: PanelId, dispatch: Dispatch);
-    /// Send `command` to `panel`'s feed. Only a live follow acts on it.
+    /// Send `command` to `panel`'s feed. Only a live follow pages or trims; a request for older
+    /// history is always answered ([`FeedUpdate::PageSettled`]).
     fn feed(&self, panel: PanelId, command: FeedCommand);
     /// Start following `session` for `panel`: `live` for the selected panel (a pageable
     /// window with its composer state), otherwise a condensed window.
@@ -1280,7 +1281,7 @@ impl<H: Host> Atlas<H> {
                     let panel = self.ensure_panel(session);
                     let live = self.selected == Some(NodeId::Session(session));
                     if self.followed.insert(panel) {
-                        self.host.follow(panel, session, live);
+                        self.follow(panel, session, live);
                         if live {
                             self.live_follow = Some(panel);
                         }
@@ -1302,6 +1303,14 @@ impl<H: Host> Atlas<H> {
         if !rest.is_empty() {
             self.host.submit(rest);
         }
+    }
+
+    /// Start `panel`'s feed. What an earlier feed was asked for is not answered any more.
+    fn follow(&mut self, panel: PanelId, session: SessionId, live: bool) {
+        if let Some(state) = self.panels.get_mut(&panel) {
+            state.feed_changed();
+        }
+        self.host.follow(panel, session, live);
     }
 
     /// Forget a panel nobody shows or types into.
@@ -2081,13 +2090,13 @@ impl<H: Host> Atlas<H> {
             && let Some(session) = self.world.ids.session(panel)
         {
             self.host.unfollow(panel);
-            self.host.follow(panel, session, false);
+            self.follow(panel, session, false);
         }
         if let Some(session) = node.session_id() {
             let panel = self.world.ids.panel(session);
             if self.followed.contains(&panel) {
                 self.host.unfollow(panel);
-                self.host.follow(panel, session, true);
+                self.follow(panel, session, true);
                 self.live_follow = Some(panel);
             }
         }
@@ -2905,6 +2914,12 @@ impl<H: Host> Atlas<H> {
             WHEEL_ROWS
         };
         let _ = panel.transcript.list.get_mut().scroll_by(delta, rows);
+        if mouse.kind == MouseEventKind::ScrollUp
+            && entry.band == DetailBand::Live
+            && self.live_follow != Some(panel.id)
+        {
+            panel.refuse_older();
+        }
         Some(Outcome::REDRAW)
     }
 
@@ -3016,21 +3031,17 @@ impl<H: Host> Atlas<H> {
         outcome.merge(self.request_pages())
     }
 
-    /// Ask for older pages where a reader nears the top of the loaded history. Call after each
-    /// committed frame too: a resize or a short window can reveal the top without input.
+    /// Ask for an older page when the reader of the selected panel nears the top of the loaded
+    /// history (only its live follow can page). Call after each committed frame too: a resize or
+    /// a short window can reveal the top without input.
     pub fn request_pages(&mut self) -> Outcome {
-        let mut redraw = false;
-        let ids: Vec<PanelId> = self.followed.iter().copied().collect();
-        for id in ids {
-            if let Some(effect) = self.panels.get_mut(&id).and_then(SessionPanel::wants_older) {
-                redraw = true;
-                let _ = self.run_effects(id, vec![effect], false);
-            }
-        }
-        Outcome {
-            redraw,
-            ..Outcome::default()
-        }
+        let effect = self.live_follow.and_then(|id| {
+            let effect = self.panels.get_mut(&id)?.wants_older()?;
+            Some((id, effect))
+        });
+        effect.map_or_else(Outcome::default, |(id, effect)| {
+            self.run_effects(id, vec![effect], true)
+        })
     }
 
     // ---------------------------------------------------------------------------------------
@@ -3491,6 +3502,7 @@ impl<H: Host> Atlas<H> {
                 }
                 if let Some(state) = self.panels.get_mut(&panel) {
                     state.failed = Some(message);
+                    state.feed_changed();
                 }
                 Vec::new()
             }

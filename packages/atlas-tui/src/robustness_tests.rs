@@ -249,6 +249,34 @@ fn the_daemon_going_away_mid_flight_and_while_snapped_recovers() {
 }
 
 #[test]
+fn a_replaced_feed_leaves_no_request_for_older_history_open() {
+    let mut atlas = nested();
+    let at = settle(&mut atlas, AREA, now());
+    let panel = atlas.panel_of(id(ROOT)).expect("panel");
+    let mut older = snapshot(2, "resident");
+    older.transcript.has_older_history = true;
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::Snapshot(older),
+    });
+    let _ = paint(&mut atlas, AREA);
+    let _ = atlas.request_pages();
+    assert!(atlas.panel(panel).expect("panel").paging);
+    // Another session is selected: the root's live feed gives way to a condensed window, which
+    // cannot page and is not asked to.
+    let _ = atlas.snap_to(&node(OTHER));
+    let _ = settle(&mut atlas, AREA, at);
+    let _ = atlas.request_pages();
+    assert!(
+        atlas
+            .panel(panel)
+            .is_none_or(|panel| !panel.paging && panel.notice.is_none())
+    );
+    let asked = atlas.host().feeds.borrow().len();
+    assert_eq!(asked, 1);
+}
+
+#[test]
 fn very_long_transcripts_draw_live_and_condensed() {
     let mut atlas = nested();
     let panel = atlas.panel_of(id(ROOT)).expect("panel");
