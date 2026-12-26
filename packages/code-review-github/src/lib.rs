@@ -9,9 +9,13 @@
 //!
 //! Lists open pull requests through `bcode_forge`, detects stacks of pull requests by walking
 //! their base/head branch relationships on GitHub (Graphite-style and GitHub native stacked pull
-//! requests; no tool-specific metadata), and fetches a pull request's head and base commits into a
+//! requests; no tool-specific metadata, though Graphite's synthetic `graphite-base/<N>` branches
+//! are matched to parents by commit), and fetches a pull request's head and base commits into a
 //! review-owned reference namespace (`refs/bcode-review/pull/<N>/{head,base}`) so they never
 //! touch the user's branches or remote-tracking references.
+//!
+//! It also reads pull requests' push history and conversations, watches them for changes, and
+//! posts replies, comments, thread resolutions, and reviews.
 
 mod base_aliases;
 mod conversation;
@@ -51,22 +55,24 @@ pub const FETCH_REF_NAMESPACE: &str = "refs/bcode-review/pull";
 /// Errors of the review-source operations; each maps to a stable service error code.
 #[derive(Debug, Error)]
 pub enum ReviewSourceError {
-    /// The request was malformed.
+    /// The request was malformed, or cannot be carried out as given (for example review comments
+    /// that cannot be placed on the diff).
     #[error("invalid request: {0}")]
     InvalidRequest(String),
-    /// The repository is not on a GitHub host.
+    /// No repository was given and no git remote names one, or its host is not served.
     #[error("{0}")]
     UnsupportedRepository(String),
     /// No GitHub credentials were found.
     #[error("{0}")]
     Unauthenticated(String),
-    /// The pull request is not open in the repository.
+    /// The pull request was not found in the repository, or cannot start a stack because its
+    /// head branch is in a fork.
     #[error("pull request #{0} is not open in {1}")]
     PullNotFound(u64, String),
     /// The pull request exists but was merged (`true`) or closed without merging.
     #[error("pull request #{0} in {1} was {state}", state = if *.2 { "merged" } else { "closed" })]
     PullClosed(u64, String, bool),
-    /// `git fetch` or reading the fetched references failed.
+    /// A git command that checks, fetches, or updates commits and references failed.
     #[error("fetch failed: {0}")]
     Fetch(String),
     /// GitHub could not be reached or answered with an error.
@@ -432,7 +438,7 @@ impl Repository {
     }
 
     /// A forge client for this repository's host, running `gh` in `repo_path`. Clients are kept
-    /// for the plugin's lifetime per repository path and host, so successive operations (a
+    /// for the process's lifetime per repository path and host, so successive operations (a
     /// lookup, a stack resolution, a fetch) reuse one token and connection.
     fn github(&self, repo_path: &Path) -> bcode_forge::GitHub {
         static CLIENTS: std::sync::OnceLock<
@@ -496,8 +502,8 @@ fn parse_repository(identifier: &str) -> Option<RepositoryRef> {
 type RemotesByRepo = BTreeMap<std::path::PathBuf, (std::time::SystemTime, Vec<(String, String)>)>;
 
 /// Local remotes and their fetch URLs, `origin` first. Every provider call needs them and reading
-/// them takes two git processes, so they are kept per repository path until its git config (where
-/// remotes are stored) changes.
+/// them takes a git process to list them and one more per remote, so they are kept per repository
+/// path until its git config (where remotes are stored) changes.
 fn remotes(repo_path: &Path) -> Vec<(String, String)> {
     static REMOTES: std::sync::OnceLock<std::sync::Mutex<RemotesByRepo>> =
         std::sync::OnceLock::new();
@@ -763,7 +769,8 @@ fn fetch_versions(
     }
 }
 
-/// The open pull requests `query` names (see [`parse_pull_query`]), as a list.
+/// The pull requests `query` names (see [`parse_pull_query`]), as a list: the one with that
+/// number in any state, or the open ones with that head branch.
 fn lookup_pulls(
     github: &bcode_forge::GitHub,
     repository: &Repository,
@@ -788,8 +795,6 @@ fn lookup_pulls(
     })
 }
 
-/// Open pull requests whose head branch lives in the repository itself. A fork's head branch
-/// names a branch in another repository, so it cannot be a stack layer's base.
 /// Why pull request `number` cannot start a stack: closed or merged when GitHub knows it (`pull`),
 /// else not found.
 fn closed_or_missing(
@@ -807,6 +812,8 @@ fn closed_or_missing(
     }
 }
 
+/// Open pull requests whose head branch lives in the repository itself. A fork's head branch
+/// names a branch in another repository, so it cannot be a stack layer's base.
 fn stack_candidates(repository: &Repository, pulls: &[PullRequest]) -> Vec<PullRequestSummary> {
     let full_name = repository.0.full_name();
     pulls
@@ -822,13 +829,16 @@ fn stack_candidates(repository: &Repository, pulls: &[PullRequest]) -> Vec<PullR
 }
 
 /// Resolve the stack containing open pull request `number` by walking GitHub branch by branch:
-/// one query for the pull request, then one per layer (see [`walk_stack`]). The cost follows the
-/// stack's depth, not how many pull requests the repository has.
+/// one query for the pull request, then batched branch lookups (see [`walk_stack`] and
+/// [`ForgeBranches`]). The cost follows the stack's depth, not how many pull requests the
+/// repository has.
 ///
 /// # Errors
 ///
-/// * [`ReviewSourceError::PullNotFound`] when `number` is not an open pull request whose head
-///   branch is in the repository.
+/// * [`ReviewSourceError::PullClosed`] when `number` was merged or closed.
+/// * [`ReviewSourceError::PullNotFound`] when `number` is otherwise not an open pull request
+///   whose head branch is in the repository.
+/// * [`ReviewSourceError::Cancelled`] when the caller cancels before a branch lookup.
 /// * The forge's errors when GitHub cannot be asked or answers with an error.
 fn resolve_stack(
     repository: &Repository,
@@ -1029,11 +1039,16 @@ impl StackBranches for ForgeBranches<'_> {
 /// targets the current head branch. The default branch itself is never looked up (it may have
 /// thousands of pull requests), so a stack of `n` layers costs about `n` lookups.
 ///
+/// Going down, when the base of pull request `N` is Graphite's `graphite-base/N`, a candidate
+/// that `branches` lists under it also matches if its head commit is `N`'s base commit.
+///
 /// * A missing layer (no open pull request for a base branch other than the default branch)
-///   ends the chain early; the stack reports `rooted_at_default_branch: false` and a warning.
-/// * Branching: when several pull requests target the same layer, the chain does not continue
-///   past it; the other pull requests are reported as siblings. Below `start`, when several
-///   open pull requests share a head branch, the most recently updated one is used.
+///   ends the chain early; the stack reports `rooted_at_default_branch: false` and, when the
+///   default branch is known, a warning.
+/// * Branching: when several pull requests target `start` or a layer above it, the chain does
+///   not continue above that layer. Pull requests that target any layer but are not in the
+///   chain are reported as siblings. Below `start`, when several open pull requests share a
+///   head branch, the most recently updated one is used.
 /// * Cycles are guarded: the chain stops at the first repeated pull request, with a warning.
 /// * With `max_layers`, chains are cut at that many layers with a warning: below `start` first,
 ///   then above it. Without it the whole stack is walked (cycles still end the walk).
@@ -1284,9 +1299,10 @@ pub fn fetch_pull(
 ///
 /// # Errors
 ///
-/// * [`ReviewSourceError::InvalidRequest`] when `remote` or a base branch is not a safe name.
-/// * [`ReviewSourceError::Fetch`] when `git fetch` or a reference update fails, or a reference
-///   does not resolve afterwards.
+/// * [`ReviewSourceError::InvalidRequest`] when `remote`, or a base branch that has to be
+///   fetched, is not a safe name.
+/// * [`ReviewSourceError::Fetch`] when checking for local commits, `git fetch`, or a reference
+///   update fails, or a reference does not resolve afterwards.
 pub fn fetch_pulls(
     repo_path: &Path,
     remote: &str,
