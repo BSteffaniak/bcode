@@ -25,7 +25,8 @@
 //!
 //! A request refused through a feed rather than by a call exits 4, not 3: with the
 //! daemon-client host, `inspect` or `watch` of an unknown run does. `bcode workflows` has its
-//! arguments parsed by `bcode`, so an argument error there exits 2.
+//! arguments parsed and its daemon started by `bcode`, so an argument error there exits 2 and
+//! a daemon that cannot start exits 1.
 
 mod commands;
 
@@ -240,6 +241,9 @@ pub enum WorkflowsCommand {
         /// The receiving step's key, or a task id written `t<N>`.
         target: Option<String>,
         /// The signal, as `name` (keyed by the target step) or `name/key`.
+        ///
+        /// A wait with another key, such as a script's, needs `name/key` as `inspect` prints
+        /// it: a signal under a wrong key is reported as delivered but wakes nothing.
         signal: Option<String>,
         /// The event payload or signal value, as JSON (`null` when absent).
         #[arg(long, value_name = "VALUE")]
