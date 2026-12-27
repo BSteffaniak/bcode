@@ -52,6 +52,8 @@ pub struct World {
     /// Each request, with its body.
     pub asked: Vec<String>,
     pub tokens: BTreeMap<String, String>,
+    /// What it calls the next token, instead of one that stands alone.
+    pub new_id: Option<&'static str>,
     pub deletes_after: u32,
     /// Whether a copy does not get the labels of its source.
     pub drops_labels: bool,
@@ -287,11 +289,14 @@ impl World {
                     let told = json!({ "error": "token does not allow this request" });
                     return (403, told.to_string());
                 }
-                self.tokens.insert(NARROW.to_owned(), "narrow".to_owned());
-                (201, json!({ "id": "narrow", "token": NARROW }).to_string())
+                let id = self.new_id.unwrap_or("narrow").to_owned();
+                self.tokens.insert(NARROW.to_owned(), id.clone());
+                (201, json!({ "id": id, "token": NARROW }).to_string())
             }
             ("DELETE", ["tokens", id]) => {
-                self.tokens.retain(|_, known| known != id);
+                let below = format!("{id}:");
+                self.tokens
+                    .retain(|_, known| known != id && !known.starts_with(&below));
                 (204, String::new())
             }
             _ => panic!("nobody answers {method} {path}"),

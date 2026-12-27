@@ -5,33 +5,46 @@ Offers [Fly.io Sprites](https://docs.fly.io/sprites/sprites-2/overview) to
 and, where Fly.io can save their memory, its running programs. It wakes in a second or two when you use it.
 
 ```sh
-bcode machine login sprites
-bcode machine create web --provider sprites
+bcode machine create web --provider sprites      # signs in first
 bcode machine create web --provider sprites --size large --hours 8
 ```
 
-You need OpenSSH's `ssh`, and neither `fly` nor a key of your own at Fly.io.
+You need OpenSSH's `ssh`, and no key of your own at Fly.io. With
+[`flyctl`](https://fly.io/docs/flyctl/install/), signing in needs nothing from you.
 
 ## Signing in
 
-`login` asks for a token that you create at `https://fly.io/dashboard/ORGANIZATION/sprites/tokens`, without
-an end or other limits. With it, Bcode has Fly.io make a token that only reaches sprites whose names begin
-with `bcode-` and that have the label `machine=managed`, and that may read what was used. Only that one is saved, in
-`~/.config/bcode/sprites-token`, which only you can read. Yours is not needed any more, and `login` offers to
-revoke it.
+The first command that names this provider signs in, and so does `bcode machine login sprites`:
+
+* `flyctl` makes a token, “Bcode sign-in”. When nobody is signed in to `flyctl`, that comes first, in your
+  browser.
+* You choose the organization when you have several. `FLY_ORG=NAME` says it before.
+* Without `flyctl`, or when it makes no token, `login` says why, and where you create one to paste. It must have
+  no expiry and no other limits, because Fly.io lets only such a token make another. `login` offers to end it
+  afterwards.
+* Without a terminal, only an explicit `login` signs in: with a token from standard input, or with `flyctl` when
+  nothing comes from there: `bcode machine login sprites </dev/null`.
+
+With that token, Bcode has Fly.io make one of its own, “Bcode machines”, that only reaches sprites whose names begin
+with `bcode-` and that have the label `machine=managed`, and that may read what was used. Only this one is saved, in
+`~/.config/bcode/sprites-token`, which only you can read. It does not end with the token that it was made with, so
+Bcode ends “Bcode sign-in” at once, also when the sign-in fails. When you interrupt `login`, that one may stay, with
+rights to the whole organization and without an end: revoke it.
 
 `login` names the organization that the token is for. Bcode shows and reaches the machines of one organization
-at a time, so it asks before a sign-in to another one replaces the first; with `--token-stdin` it refuses, and
-you use `logout` before. Each `login` makes another “Bcode machines” token. The one before is valid until you
-revoke it at Fly.io.
+at a time, so it asks before a sign-in to another one replaces the first; without a terminal it refuses, and
+you use `logout` before.
+
+To end Bcode's access, revoke “Bcode machines” among the tokens of the organization's Sprites at
+[Fly.io](https://fly.io/dashboard). `logout` only forgets it here. Each `login` makes another one, and the one before
+is valid until you revoke it.
 
 Commands reach a machine with `ssh`, a key that Bcode makes for this only, and a certificate with a second token. That one
 works only over SSH and with this key, only runs commands and writes files on Bcode's sprites, and ends after 30
 days; Bcode makes the next one in time. All of it is in `~/.config/bcode/sprites-ssh`. Your own keys and
 `~/.ssh/config` are not used.
 
-No token ever gets to a machine, into an argument or into a message. `logout` deletes these files; revoke
-“Bcode machines” at Fly.io to end the token itself. A token in `SPRITE_TOKEN`, where the daemon and your
+No token ever gets to a machine, into an argument or into a message. `logout` deletes these files. A token in `SPRITE_TOKEN`, where the daemon and your
 terminal both have it, is used instead of the saved one, as it is.
 
 ## Sleeping

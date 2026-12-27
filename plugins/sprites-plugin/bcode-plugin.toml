@@ -28,6 +28,12 @@ name         = "Sprites Account"
 
 [[services]]
 class        = "service"
+description  = "Whether a sign-in at Fly.io Sprites is missing"
+interface_id = "machine-sign-in/v1"
+name         = "Sprites Sign-in"
+
+[[services]]
+class        = "service"
 description  = "What a sprite used up"
 interface_id = "machine-care/v1"
 name         = "Sprites Usage"

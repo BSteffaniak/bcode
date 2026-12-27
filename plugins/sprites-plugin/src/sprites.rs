@@ -242,6 +242,11 @@ impl Sprites {
         }
     }
 
+    /// Whether there is no token.
+    pub fn lacks_sign_in(&self) -> bool {
+        matches!(token::find(&self.token), Ok(None))
+    }
+
     fn signed_in(&self) -> Result<(Service, bool), Failure> {
         let Token { text, is_own } =
             token::find(&self.token)?.ok_or_else(|| Failure::failed(SIGNED_OUT))?;
@@ -501,7 +506,7 @@ impl Sprites {
 
     pub async fn check(&self) -> Result<AccountCheck, Failure> {
         let (account, problem) = match token::organization(&self.service()?).await {
-            Ok(name) => (name, None),
+            Ok(name) => (name.map(|name| format!("organization {name}")), None),
             Err(failure) => (None, Some(failure.message)),
         };
         Ok(AccountCheck {

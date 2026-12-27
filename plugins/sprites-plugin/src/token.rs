@@ -92,20 +92,35 @@ pub fn forget(saved: &Path) -> Result<(), Failure> {
     }
 }
 
-/// Have the service make a token that only reaches the sprites of this plugin, and save that. Returns
-/// the identifier of the given one, which is not kept.
-pub async fn narrow(service: &Service, saved: &Path) -> Result<String, Failure> {
+/// The token that another one was made with.
+#[derive(Debug)]
+pub struct Given {
+    pub id: String,
+    /// The new one goes on without it. A token that was made below another has the other's
+    /// identifier before a colon in its own, and ends with it.
+    pub can_end: bool,
+}
+
+/// What the service calls the token that is used.
+pub async fn id(service: &Service) -> Result<String, Failure> {
     #[derive(Deserialize)]
-    struct Given {
+    struct Told {
         id: String,
     }
+    let told: Told = service.read("/tokens/self", &[]).await?;
+    Ok(told.id)
+}
+
+/// Have the service make a token that only reaches the sprites of this plugin, and save that. Returns
+/// the given one, which is not kept.
+pub async fn narrow(service: &Service, saved: &Path) -> Result<Given, Failure> {
     #[derive(Deserialize)]
     struct Made {
         id: String,
         token: String,
     }
-    let given: Given = service.read("/tokens/self", &[]).await?;
-    // One without an end, which does not end with the given one either.
+    let given = id(service).await?;
+    // Without a `ttl` it is a token of its own, without an end.
     let wanted = serde_json::json!({
         "description": CALLED,
         "policy": { "name_prefix": PREFIX, "label": LABEL },
@@ -116,8 +131,7 @@ pub async fn narrow(service: &Service, saved: &Path) -> Result<String, Failure> 
         .await
         .map_err(|failure| Failure {
             message: format!(
-                "it cannot make a token that is only for Bcode's machines, so nothing was saved. \
-                 Create one without an end or other limits. {}",
+                "it cannot make a token that is only for Bcode's machines, so nothing was saved: {}",
                 failure.message
             ),
             ..failure
@@ -127,7 +141,10 @@ pub async fn narrow(service: &Service, saved: &Path) -> Result<String, Failure> 
         let path = saved.display();
         return Err(Failure::failed(format!("could not write {path}: {error}")));
     }
-    Ok(given.id)
+    Ok(Given {
+        can_end: made.id != given && !made.id.contains(':'),
+        id: given,
+    })
 }
 
 /// End a token, and those that were made from it.

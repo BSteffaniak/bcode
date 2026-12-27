@@ -1,4 +1,5 @@
 mod fake;
+mod signing_in;
 
 use super::*;
 use crate::reach::tests::{carried, replace};
@@ -96,6 +97,7 @@ async fn the_contract_is_kept() {
     let provider = Provider::new(&plugin, include_str!("../../bcode-plugin.toml"))
         .with_offers(&plugin)
         .with_account(&plugin)
+        .with_sign_in(&plugin)
         .with_care(&plugin)
         .with_sleep(&plugin);
     let given = Given {
@@ -496,7 +498,8 @@ async fn the_given_token_is_replaced_by_a_narrow_one() {
         body["policy"],
         json!({ "name_prefix": PREFIX, "label": LABEL })
     );
-    token::revoke(&service, &given).await.expect("revoked");
+    assert!(given.can_end);
+    token::revoke(&service, &given.id).await.expect("revoked");
     let narrow = Service::new(&it.fake.address, NARROW.to_owned()).expect("service");
     // The new one outlives it. One that cannot make another is not saved instead.
     let other = it.directory.path().join("other");
@@ -525,6 +528,7 @@ async fn without_a_valid_token_the_user_is_told_to_sign_in() {
     let it = setup();
     let id = it.fake.world().add("bcode-web", "running");
     assert_eq!(it.sprites.describe().problem, None);
+    assert!(!it.sprites.lacks_sign_in());
     it.fake.world().tokens.clear();
     let ended = it.sprites.get(&id).await.expect_err("revoked").message;
     let checked = it.sprites.check().await.expect("told");
@@ -533,7 +537,7 @@ async fn without_a_valid_token_the_user_is_told_to_sign_in() {
     it.fake.world().asked.clear();
     let info = it.sprites.describe();
     let missing = it.sprites.list().await.expect_err("signed out").message;
-    assert!(info.not_set_up);
+    assert!(info.not_set_up && it.sprites.lacks_sign_in());
     for told in [ended, missing, info.problem.expect("told")] {
         assert!(told.contains("bcode machine login sprites"), "{told}");
     }

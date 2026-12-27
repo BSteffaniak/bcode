@@ -5,6 +5,7 @@
 //! them. They are controlled over HTTPS and reached over SSH.
 
 mod cli;
+mod flyctl;
 mod offers;
 mod reach;
 mod service;
@@ -15,8 +16,8 @@ use bcode_machine_models::{
     AccountCheck, KeptMachines, LogRequest, Machine, MachineCommand, MachineCommandRequest,
     MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
     MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest, SignInRequest,
-    SignedOut, SleepingMachines, account, bpdl::SERVICE_PACKAGES, care, contract,
-    offers as offers_api, sleep,
+    SignInState, SignedOut, SleepingMachines, account, bpdl::SERVICE_PACKAGES, care, contract,
+    offers as offers_api, sign_in, sleep,
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bmux_plugin_sdk::author::{self, Call, Deactivation, Declarations, Plugin};
@@ -65,6 +66,7 @@ impl Plugin for SpritesPlugin {
         d.provide::<dyn sleep::v1::MachineSleep>();
         d.provide::<dyn offers_api::v1::MachineOffers>();
         d.provide::<dyn account::v1::MachineAccount>();
+        d.provide::<dyn sign_in::v1::MachineSignIn>();
         d.provide::<dyn care::v1::MachineCare>();
     }
 
@@ -176,6 +178,13 @@ impl account::v1::MachineAccount for SpritesPlugin {
     }
 }
 
+impl sign_in::v1::MachineSignIn for SpritesPlugin {
+    fn state(&self, _cx: &Call) -> impl Future<Output = author::Result<SignInState>> + Send {
+        let missing = self.sprites.lacks_sign_in();
+        ready(Ok(SignInState { missing }))
+    }
+}
+
 impl care::v1::MachineCare for SpritesPlugin {
     fn rename(
         &self,
@@ -225,6 +234,7 @@ bcode_plugin_sdk::declared_plugin!(
         (sleep::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (offers_api::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (account::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (sign_in::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (care::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
     ],
 );
