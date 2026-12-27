@@ -44,7 +44,7 @@ async fn an_agent_at_a_usage_limit_is_not_listed_as_working() {
     fleet.agents("web", &[working("Works"), open, limited("Waits", true)]);
     let fakes = fleet.fakes();
     let found = find_sessions(&fakes.providers(), Some("web")).await;
-    let (found, _) = found.expect("sessions");
+    let found = found.expect("sessions").running;
     let told = |title: &str| {
         let one = found
             .iter()

@@ -361,3 +361,24 @@ async fn sending_the_settings_asks_where_something_was_changed_there() {
         record::forget("one", name).expect("forgotten");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_machine_that_is_off_for_a_usage_limit_keeps_it_off() {
+    let mut fleet = Fleet::new(["bm1"]);
+    fleet.fake.machines[0].state = MachineState::Stopped;
+    let fakes = fleet.fakes();
+    let machine = &fleet.fake.machines[0];
+    let rests = Record {
+        resting: Some(rest::Resting {
+            until: now() + 60 * 60,
+            ..rest::Resting::default()
+        }),
+        may_rest_until: Some(now() + 60 * 60),
+        ..Record::default()
+    };
+    record::save(fakes.providers().all().await[0], machine, &rests).expect("saved");
+    assert_eq!(does(&fakes, &["stop", "bm1"]).await, Ok(()));
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+    let record = record::load("one", machine).expect("record");
+    assert_eq!((record.resting, record.may_rest_until), (None, None));
+}

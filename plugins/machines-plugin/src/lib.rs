@@ -33,6 +33,7 @@ mod panel;
 mod placement;
 mod providers;
 mod record;
+mod rest;
 mod run;
 mod service;
 mod setup;

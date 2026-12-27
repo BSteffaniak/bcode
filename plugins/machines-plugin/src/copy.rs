@@ -6,6 +6,7 @@ use crate::{
     ending::{self, Agreed, Lost},
     find::find,
     providers::{Provider, Providers},
+    rest::{self, Used},
     run::Printed,
     setup::quote,
 };
@@ -206,19 +207,27 @@ fn name_here(path: &str) -> Result<String, String> {
 }
 
 /// A shell, here or behind a connection.
-struct Side(MachineCommand);
+struct Side {
+    reach: MachineCommand,
+    /// Held while the machine is used.
+    _used: Option<Used>,
+}
 
 impl Side {
     fn here() -> Self {
-        Self(MachineCommand {
-            program: "sh".to_owned(),
-            args: vec!["-c".to_owned()],
-        })
+        Self {
+            reach: MachineCommand {
+                program: "sh".to_owned(),
+                args: vec!["-c".to_owned()],
+            },
+            _used: None,
+        }
     }
 
     async fn on(provider: &Provider<'_>, machine: Machine) -> Result<Self, String> {
-        let machine = provider.usable(machine)?;
-        provider.reach(&machine.id, false).await.map(Self)
+        let (used, machine) = rest::keep_running(provider, &machine).await?;
+        let reach = provider.reach(&machine.id, false).await?;
+        Ok(Self { reach, _used: used })
     }
 
     /// Run a script with these names set. A connection may begin in a shell that is no POSIX shell.
@@ -234,15 +243,15 @@ impl Side {
             let option = if value.starts_with('-') { "./" } else { "" };
             format!("{name}={}\n", quote(&format!("{option}{value}")))
         });
-        tokio::process::Command::new(&self.0.program)
-            .args(&self.0.args)
+        tokio::process::Command::new(&self.reach.program)
+            .args(&self.reach.args)
             .arg(names.collect::<String>() + script)
             .stdin(input)
             .stdout(output)
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|error| format!("could not run {}: {error}", self.0.program))
+            .map_err(|error| format!("could not run {}: {error}", self.reach.program))
     }
 
     /// Put these paths in a file there, one on each line, and tell its name. There may be more than

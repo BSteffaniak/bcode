@@ -398,6 +398,7 @@ fn earlier_state(states: &[SessionActivityState]) -> AgentState {
     match work::doing_in(states) {
         Some(Doing::Working) => AgentState::Working,
         Some(Doing::Waiting) => AgentState::NeedsAnswer { asks: Vec::new() },
+        Some(Doing::Limited(until)) => work::waits_for_limit(until),
         None if states.contains(&SessionActivityState::Unknown) => AgentState::Unknown,
         None => AgentState::Ended,
     }

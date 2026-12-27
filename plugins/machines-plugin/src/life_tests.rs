@@ -254,7 +254,8 @@ async fn a_machine_is_not_given_up_for_one_that_its_provider_would_refuse() {
     remember("over-short", Some(3.0));
     let failed = error(&short.fakes(), &["hand-over", "one", "over-short"]).await;
     assert!(failed.contains("could not save its work"), "{failed}");
-    assert!(is_moving("over-short"));
+    // Agents go on there until their work is saved.
+    assert!(!is_moving("over-short"));
     for id in ["over-silent", "over-short", "over-fixed"] {
         record::forget("one", id).expect("forgotten");
     }

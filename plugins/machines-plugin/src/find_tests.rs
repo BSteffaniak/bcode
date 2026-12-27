@@ -69,6 +69,8 @@ pub struct Fake {
     pub id: &'static str,
     /// Its machines never leave this state.
     pub stays: Option<MachineState>,
+    /// Stopping fails, though the machine may have stopped.
+    pub stops: Option<bool>,
 }
 
 impl Fake {
@@ -347,7 +349,14 @@ impl Fakes {
                 let wanted: api::StopRequest = decode_service_message(body).expect("stop");
                 let id = &wanted.request.id;
                 let stopped = Some(MachineState::Stopped);
-                encode_service_message(&self.change(fake, id, &format!("stop {id}"), stopped))
+                if fake.stops == Some(false) {
+                    return ServiceResponse::error("failed", "no answer".to_owned());
+                }
+                let machine = self.change(fake, id, &format!("stop {id}"), stopped);
+                if fake.stops.is_some() {
+                    return ServiceResponse::error("failed", "no answer".to_owned());
+                }
+                encode_service_message(&machine)
             }
             "delete" => {
                 if let Some(reason) = fake.keeps_all {

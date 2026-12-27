@@ -4,6 +4,7 @@ use crate::{
     claude::ClaudeSignIn,
     config::AgentConfig,
     providers::Provider,
+    rest::Resting,
     work::{InUse, Work},
 };
 use bcode_machine_models::Machine;
@@ -55,11 +56,17 @@ pub struct Record {
     pub moves_on: bool,
     /// Its work is moving on, with these sessions.
     pub moving: Option<InUse>,
+    /// Checkouts of which not everything could be saved the last time. It is not deleted for as long.
+    pub unsaved: Vec<String>,
     /// Session to show on the machine that work moved on to.
     pub shown: Option<SessionId>,
     /// Fingerprints of the credentials that it has, by their kind. Nothing is known of a kind that
     /// is missing, as in records of earlier versions.
     pub holds: BTreeMap<String, BTreeSet<String>>,
+    /// It is off until a usage limit is reset.
+    pub resting: Option<Resting>,
+    /// UNIX-seconds time until which it is looked at for that, when it should be.
+    pub may_rest_until: Option<u64>,
 }
 
 impl Record {
@@ -67,6 +74,17 @@ impl Record {
         let saved = self.work.as_ref().map(|work| &*work.name);
         self.name.as_deref().or(saved)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIRECTORY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Have the records of this test elsewhere.
+#[cfg(test)]
+pub fn use_directory(directory: PathBuf) {
+    DIRECTORY.set(Some(directory));
 }
 
 #[cfg(not(test))]
@@ -77,9 +95,11 @@ pub fn directory() -> PathBuf {
 /// Tests leave what this computer remembers alone.
 #[cfg(test)]
 pub fn directory() -> PathBuf {
-    static DIRECTORY: std::sync::LazyLock<tempfile::TempDir> =
+    static SHARED: std::sync::LazyLock<tempfile::TempDir> =
         std::sync::LazyLock::new(|| tempfile::tempdir().expect("directory"));
-    DIRECTORY.path().join("machines")
+    DIRECTORY
+        .with_borrow(Clone::clone)
+        .unwrap_or_else(|| SHARED.path().join("machines"))
 }
 
 /// A provider's identifier in the names of files. It has no `-`.
@@ -94,6 +114,11 @@ fn file(provider: &str, id: &str) -> PathBuf {
 /// The file about a machine in a directory that has one for each.
 pub fn file_in(directory: &Path, provider: &str, id: &str) -> PathBuf {
     directory.join(format!("{}-{id}.json", safe(provider)))
+}
+
+/// Locked by whoever uses the machine from this computer.
+pub fn use_file(provider: &str, id: &str) -> PathBuf {
+    directory().join(format!("{}-{id}.use", safe(provider)))
 }
 
 /// How the user names a machine: its name, which may follow its provider, as in `boat/web`.
@@ -197,6 +222,11 @@ pub fn all() -> Vec<(Known, Record)> {
     let directory = directory();
     let every = all_in(&directory);
     every.filter(|(_, it)| it.its_name().is_some()).collect()
+}
+
+/// Every machine that is remembered.
+pub fn known_all() -> Vec<(Known, Record)> {
+    all_in(&directory()).collect()
 }
 
 /// Every record of a machine, also of one that must have ended.
@@ -383,6 +413,8 @@ pub fn with_work() -> Vec<(Work, Record)> {
 
 pub fn forget(provider: &str, id: &str) -> Result<(), String> {
     crate::look::forget(provider, id);
+    // Whoever holds it keeps it.
+    let _ = std::fs::remove_file(use_file(provider, id));
     match std::fs::remove_file(file(provider, id)) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
         _ => Ok(()),

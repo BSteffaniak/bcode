@@ -7,6 +7,7 @@ use crate::{
     look::{self, At},
     providers::{Provider, Providers},
     record::Named,
+    rest,
     setup::{login, quote, remote},
     work::LIST_SESSIONS,
 };
@@ -139,7 +140,7 @@ pub async fn send(providers: &Providers<'_>, options: Send) -> Result<(), String
         .in_state(&which, &[MachineState::Running])
         .each(|provider, machine| {
             Box::pin(async move {
-                let machine = provider.usable(machine)?;
+                let (_used, machine) = rest::keep_running(provider, &machine).await?;
                 let on = &provider.info.provider_id;
                 let mut wanted: Vec<_> = sessions
                     .iter()
@@ -276,7 +277,7 @@ pub async fn answer(providers: &Providers<'_>, options: Answer) -> Result<(), St
         return Err("name the one machine whose agent asked".to_owned());
     }
     let (provider, machine) = crate::find::find(providers, &which.names[0]).await?;
-    let machine = provider.usable(machine)?;
+    let (_used, machine) = rest::keep_running(provider, &machine).await?;
     let mut payload = Vec::new();
     let reply = options.reply;
     let kind = if reply.approve || reply.deny {

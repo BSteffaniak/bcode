@@ -24,12 +24,12 @@ use crate::{
     },
     providers::{self, Provider, Providers},
     record::{self, Named, Record},
-    run, service, setup,
+    rest, run, service, setup,
     share::{self, Share},
     stores, talk,
     task::{self, NotGiven},
     unsaved,
-    work::{self, Doing, Work},
+    work::{self, Doing, Limited, Work},
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
@@ -321,6 +321,9 @@ enum Operation {
     /// Move the work of one machine on when it is about to end or has ended.
     #[command(hide = true)]
     HandOver { provider: String, machine: String },
+    /// Stop a machine whose agents all wait for a usage limit, or start it again after the reset.
+    #[command(hide = true)]
+    Rest { plugin: String, machine: String },
     /// Drop what this computer remembers of a machine that its provider can no longer tell about.
     ///
     /// Asks no provider and deletes no machine: one that is still there stays, with its access.
@@ -526,15 +529,15 @@ impl Needs {
 }
 
 #[derive(Debug, Args)]
-struct Task {
+pub(crate) struct Task {
     /// The machine to work on, if it is there already, and what to do.
     #[arg(value_name = "MACHINE] [TASK", num_args = 1..=2, required_unless_present = "file")]
-    words: Vec<String>,
+    pub words: Vec<String>,
     /// Read what to do from this file. `-` is standard input.
     #[arg(long, value_name = "FILE")]
-    file: Option<PathBuf>,
+    pub file: Option<PathBuf>,
     #[command(flatten)]
-    fresh: Fresh,
+    pub fresh: Fresh,
 }
 
 #[derive(Debug, Args)]
@@ -780,6 +783,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Continue(_)
         | Operation::Watch
         | Operation::HandOver { .. }
+        | Operation::Rest { .. }
         | Operation::Forget { .. }
         | Operation::Delete { .. } => true,
     }
@@ -857,6 +861,7 @@ async fn run_with(
             yes,
         } => {
             let (provider, machine) = find(providers, &name).await?;
+            let (_used, machine) = rest::keep_running(provider, &machine).await?;
             let mut record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
             if profile.is_some() {
                 record.profile = settings.profile(profile.as_deref())?;
@@ -883,7 +888,19 @@ async fn run_with(
         // Handled above.
         Operation::Watch | Operation::Queue(_) | Operation::Settle | Operation::Wait(_) => Ok(()),
         Operation::HandOver { provider, machine } => {
-            carry::hand_over(client, providers, settings, &provider, &machine).await
+            carry::hand_over(
+                client,
+                providers,
+                settings,
+                &provider,
+                &machine,
+                None,
+                now(),
+            )
+            .await
+        }
+        Operation::Rest { plugin, machine } => {
+            rest::look(client, providers, settings, &plugin, &machine, now()).await
         }
         Operation::Delete { names, yes } => delete(client, providers, settings, &names, yes).await,
         Operation::Forget { name, yes } => forget(client, settings, &name, yes).await,
@@ -933,8 +950,13 @@ async fn stop(providers: &Providers<'_>, which: &Which, yes: bool) -> Result<(),
     chosen
         .each(|provider, machine| {
             Box::pin(async move {
-                let machine = provider.stop(&machine.id).await?;
-                Ok(status(&machine))
+                if !provider.is_asleep(&machine) && rest::of(provider, &machine).is_some() {
+                    rest::stays_off(provider, &machine)?;
+                    return Ok(format!("{}, and stays off", status(&machine)));
+                }
+                let stopped = provider.stop(&machine.id).await?;
+                rest::stays_off(provider, &machine)?;
+                Ok(status(&stopped))
             })
         })
         .await
@@ -963,13 +985,24 @@ async fn start(
     chosen
         .each(|provider, machine| {
             Box::pin(async move {
-                let lifetime = usual_lifetime(settings, provider, &machine, hours)?;
-                let machine = provider.start(&machine.id, lifetime).await?;
-                let machine = started(client, settings, provider, machine).await?;
+                let machine = start_again(client, settings, provider, &machine, hours).await?;
                 Ok(status(&machine))
             })
         })
         .await
+}
+
+/// Start a machine that is stopped, and give it what it needs to be used again.
+pub(crate) async fn start_again(
+    client: &BcodeClient,
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    hours: Option<f64>,
+) -> Result<Machine, String> {
+    let lifetime = usual_lifetime(settings, provider, machine, hours)?;
+    let machine = provider.start(&machine.id, lifetime).await?;
+    started(client, settings, provider, machine).await
 }
 
 /// How many seconds a machine runs, unless `hours` says it.
@@ -1019,7 +1052,7 @@ async fn run_on(
         .in_state(&which, &[MachineState::Running])
         .each(|provider, machine| {
             Box::pin(async move {
-                let machine = provider.usable(machine)?;
+                let (_used, machine) = rest::keep_running(provider, &machine).await?;
                 let reach = provider.reach(&machine.id, false).await?;
                 run::run(&reach, command, limit).await
             })
@@ -1450,6 +1483,7 @@ async fn refresh_one(
     machine: &Machine,
 ) {
     let name = &machine.name;
+    let _used = rest::using(&provider.info.provider_id, &machine.id);
     let Some(mut record) = record::load(&provider.info.provider_id, machine) else {
         return;
     };
@@ -1558,7 +1592,7 @@ async fn sync(
         .each(|provider, machine| {
             Box::pin(async move {
                 let key = (provider.info.provider_id.clone(), machine.id.clone());
-                let machine = provider.usable(machine)?;
+                let (_used, machine) = rest::keep_running(provider, &machine).await?;
                 let mut record =
                     record::load(&provider.info.provider_id, &machine).unwrap_or_default();
                 if as_given {
@@ -1679,7 +1713,7 @@ async fn apply(
         .in_state(&which, &[MachineState::Running])
         .each(|provider, machine| {
             Box::pin(async move {
-                let machine = provider.usable(machine)?;
+                let (_used, machine) = rest::keep_running(provider, &machine).await?;
                 layers::apply(provider, &machine, layers, runs(again)).await?;
                 Ok("has the layers".to_owned())
             })
@@ -2653,7 +2687,7 @@ async fn there_already(
     Ok(Some(name))
 }
 
-async fn give_task(
+pub(crate) async fn give_task(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &Settings,
@@ -2681,7 +2715,7 @@ async fn give_task(
             error
         }
     })?;
-    let machine = provider.usable(machine)?;
+    let (_used, machine) = rest::keep_running(provider, &machine).await?;
     refresh(client, providers, settings, &name).await?;
     start_task(
         settings,
@@ -2995,7 +3029,10 @@ async fn usual_source(
 }
 
 /// Wait for a machine that is stopping. Any other is returned as it is.
-async fn stopped(provider: &Provider<'_>, mut machine: Machine) -> Result<Machine, String> {
+pub(crate) async fn stopped(
+    provider: &Provider<'_>,
+    mut machine: Machine,
+) -> Result<Machine, String> {
     let started = Instant::now();
     if machine.state == MachineState::Stopping {
         eprintln!("{}: {}", machine.name, status(&machine));
@@ -3067,7 +3104,7 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
     let left: Vec<_> = ended(&answers)
         .await
         .into_iter()
-        .map(|(work, record)| (work, record.moving.is_some()))
+        .map(|(work, record)| (work, record.moving.is_some(), record.resting))
         .collect();
     let whole = answers.check_whole();
     let machines = answers.machines;
@@ -3104,15 +3141,22 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
             let days = kept(provider, &machine).map(|until| until.saturating_sub(now()) / 86_400);
             let days = days.map_or_else(String::new, |days| format!(", kept for {days} more days"));
             println!(
-                "{}\t{}\t{}{days}",
+                "{}\t{}\t{}{days}{}",
                 machine.name,
                 provider.info.provider_id,
-                provider.status(&machine)
+                provider.status(&machine),
+                noted(provider, &machine)
             );
         }
-        for (work, moves) in left {
+        for (work, moves, resting) in left {
             let name = &work.name;
-            if moves {
+            if let Some(resting) = resting.filter(|resting| moves && now() < resting.until) {
+                println!(
+                    "{name}\t{}\tended, goes on at {} after a usage limit",
+                    work.provider,
+                    work::local_time(resting.until)
+                );
+            } else if moves {
                 println!(
                     "{name}\t{}\tended, moving on to a new machine",
                     work.provider
@@ -3126,6 +3170,22 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
         }
     }
     whole
+}
+
+/// What this computer knows about a machine beside its state: when it starts again, and what could
+/// not be saved.
+fn noted(provider: &Provider<'_>, machine: &Machine) -> String {
+    let mut text = String::new();
+    if let Some(resting) = rest::of(provider, machine) {
+        let at = work::local_time(resting.until);
+        let _ = write!(text, ", starts again at {at} after a usage limit");
+    }
+    let record = record::load(&provider.info.provider_id, machine).unwrap_or_default();
+    if !record.unsaved.is_empty() {
+        let paths = work::in_home(&record.unsaved);
+        let _ = write!(text, ", could not save everything in {paths}");
+    }
+    text
 }
 
 /// Connect this process's input and output to a command on the machine.
@@ -3146,7 +3206,7 @@ async fn connect(
     command: Option<&str>,
 ) -> Result<(), String> {
     let name = &machine.name;
-    provider.usable(machine.clone())?;
+    let (_used, machine) = rest::keep_running(provider, machine).await?;
     let reach = provider.reach(&machine.id, terminal).await?;
     let status = tokio::process::Command::new(&reach.program)
         .args(&reach.args)
@@ -3233,7 +3293,7 @@ async fn session_directory(
     session: SessionId,
 ) -> Result<String, String> {
     let (provider, machine) = find(providers, name).await?;
-    let machine = provider.usable(machine)?;
+    let (_used, machine) = rest::keep_running(provider, &machine).await?;
     let command = setup::login(work::LIST_SESSIONS);
     let answer = setup::remote(provider, &machine, &command, &[]);
     let output = tokio::time::timeout(SESSIONS_LIMIT, answer)
@@ -3256,15 +3316,12 @@ struct FoundSession {
 
 impl FoundSession {
     fn json(&self) -> serde_json::Value {
+        let doing = self.doing.map(Doing::name);
         let mut found = serde_json::json!({
-            "machine": self.machine, "session": self.session, "doing": self.doing
+            "machine": self.machine, "session": self.session, "doing": doing
         });
-        if let Some(AgentState::UsageLimit {
-            until_ms, goes_on, ..
-        }) = &self.limit
-        {
-            found["doing"] = "limited".into();
-            found["limit"] = serde_json::json!({"until_ms": until_ms, "goes_on": goes_on});
+        if let Some(limit) = &self.limit {
+            add_limit(&mut found, limit);
         }
         found
     }
@@ -3272,13 +3329,30 @@ impl FoundSession {
     /// What its agent does, unless it does nothing.
     fn label(&self) -> Option<String> {
         match &self.limit {
-            Some(limit @ AgentState::UsageLimit { until_ms, .. }) => {
-                let ends = until_ms.map(|until| format!(", {}", overview::ends_in(until)));
-                Some(overview::word(limit).to_owned() + &ends.unwrap_or_default())
-            }
-            _ => self.doing.map(|doing| doing.label().to_owned()),
+            Some(limit) => Some(limit_label(limit)),
+            None => self.doing.map(|doing| doing.label().to_owned()),
         }
     }
+}
+
+fn add_limit(found: &mut serde_json::Value, limit: &AgentState) {
+    if let AgentState::UsageLimit {
+        until_ms, goes_on, ..
+    } = limit
+    {
+        found["doing"] = "limited".into();
+        found["limit"] = serde_json::json!({"until_ms": until_ms, "goes_on": goes_on});
+    }
+}
+
+/// A usage limit that an agent is at, with when it ends.
+fn limit_label(limit: &AgentState) -> String {
+    let ends = match limit {
+        AgentState::UsageLimit { until_ms, .. } => *until_ms,
+        _ => None,
+    };
+    let ends = ends.map(|until| format!(", {}", overview::ends_in(until)));
+    overview::word(limit).to_owned() + &ends.unwrap_or_default()
 }
 
 /// The agents of a machine that are at a usage limit. Without an answer nothing is known of any.
@@ -3292,20 +3366,62 @@ async fn limits(provider: &Provider<'_>, machine: &Machine) -> BTreeMap<SessionI
         .collect()
 }
 
-/// Ask every running machine at once. One that does not answer hides none of the others. Returns also
-/// whether all were asked.
+/// The sessions whose machine is gone until a usage limit is reset, with its name. They are only
+/// known from when it ended.
+fn moved_off(name: Option<&str>) -> Vec<(String, Limited)> {
+    let mut waiting = Vec::new();
+    for (work, record) in record::with_work() {
+        let is_meant = name.is_none_or(|name| Named::new(name).did(&work));
+        let sessions = record
+            .resting
+            .filter(|_| is_meant && record.moving.is_some());
+        for limited in sessions.map_or_else(Vec::new, |rest| rest.sessions) {
+            waiting.push((work.name.clone(), limited));
+        }
+    }
+    waiting
+}
+
+/// What was found of the sessions on machines.
+struct FoundSessions {
+    running: Vec<FoundSession>,
+    /// Those that wait for a usage limit while their machine is off, with its name.
+    off: Vec<(String, Limited)>,
+    /// Whether all machines were asked.
+    whole: Result<(), String>,
+}
+
+/// Ask every running machine at once. One that does not answer hides none of the others.
 async fn find_sessions(
     providers: &Providers<'_>,
     name: Option<&str>,
-) -> Result<(Vec<FoundSession>, Result<(), String>), String> {
+) -> Result<FoundSessions, String> {
+    let mut waiting = moved_off(name);
     let (machines, whole) = if let Some(name) = name {
-        let (provider, machine) = find(providers, name).await?;
-        (vec![(provider, provider.usable(machine)?)], Ok(()))
+        match find(providers, name).await {
+            Err(_) if !waiting.is_empty() => (Vec::new(), Ok(())),
+            found => {
+                let (provider, machine) = found?;
+                let machine = provider.usable(machine.clone()).unwrap_or(machine);
+                (vec![(provider, machine)], Ok(()))
+            }
+        }
     } else {
         let answers = all_machines(providers).await;
         let whole = answers.check_whole();
         (answers.machines, whole)
     };
+    for (provider, machine) in &machines {
+        for limited in rest::of(provider, machine).map_or_else(Vec::new, |rest| rest.sessions) {
+            waiting.push((machine.name.clone(), limited));
+        }
+    }
+    if let (Some(name), [(provider, machine)]) = (name, &machines[..])
+        && machine.state != MachineState::Running
+        && waiting.is_empty()
+    {
+        return Err(format!("{name} is {}", provider.status(machine)));
+    }
     let command = setup::login(&work::list_sessions());
     let asked = machines
         .iter()
@@ -3326,11 +3442,15 @@ async fn find_sessions(
         match answer {
             Ok(output) => {
                 let doing = work::doing(&output);
-                found.extend(summaries(&output).map(|session| FoundSession {
-                    machine: machine.clone(),
-                    doing: doing.get(&session.id).copied(),
-                    limit: limits.remove(&session.id),
-                    session,
+                found.extend(summaries(&output).map(|session| {
+                    let doing = doing.get(&session.id).copied();
+                    FoundSession {
+                        machine: machine.clone(),
+                        doing,
+                        limit: (limits.remove(&session.id))
+                            .or_else(|| doing.and_then(Doing::limit)),
+                        session,
+                    }
                 }));
             }
             Err(error) if name.is_some() => return Err(error),
@@ -3338,19 +3458,32 @@ async fn find_sessions(
         }
     }
     found.sort_by_key(|found| std::cmp::Reverse(found.session.updated_at_ms));
-    Ok((found, whole))
+    Ok(FoundSessions {
+        running: found,
+        off: waiting,
+        whole,
+    })
 }
 
 async fn sessions(providers: &Providers<'_>, name: Option<&str>, json: bool) -> Result<(), String> {
-    let (found, whole) = find_sessions(providers, name).await?;
+    let FoundSessions {
+        running,
+        off,
+        whole,
+    } = find_sessions(providers, name).await?;
     if json {
-        let found: Vec<_> = found.iter().map(FoundSession::json).collect();
+        let mut found: Vec<_> = running.iter().map(FoundSession::json).collect();
+        found.extend(off.iter().map(|(machine, limited)| {
+            let mut found = serde_json::json!({"machine": machine, "session": {"id": limited.id}});
+            add_limit(&mut found, &limited.state());
+            found
+        }));
         println!(
             "{}",
             serde_json::to_string_pretty(&found).map_err(|error| error.to_string())?
         );
     } else {
-        for found in found {
+        for found in running {
             println!(
                 "{}\t{}\t{}\t{}{}",
                 found.machine,
@@ -3358,6 +3491,13 @@ async fn sessions(providers: &Providers<'_>, name: Option<&str>, json: bool) -> 
                 printable(&found.session.working_directory.to_string_lossy()),
                 printable(found.session.display_title()),
                 (found.label()).map_or_else(String::new, |label| format!("\t{label}"))
+            );
+        }
+        for (machine, limited) in off {
+            println!(
+                "{machine}\t{}\t\t\t{}, and the machine is off",
+                limited.id,
+                limit_label(&limited.state())
             );
         }
     }
