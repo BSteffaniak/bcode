@@ -629,6 +629,17 @@ async fn cancelling_a_skill_turn_that_waits_for_permission_ends_it() {
 /// The turn is outside the queue and no actor runs it, so its cancellation has to reach the children.
 #[tokio::test]
 async fn cancelling_a_skill_turn_that_waits_ends_the_children_tied_to_it() {
+    Box::pin(cancel_a_skill_turn_with_children(false)).await;
+}
+
+/// The request is gone then, so a second cancellation would not find the turn.
+#[tokio::test]
+async fn a_turn_whose_end_is_not_stored_still_ends_the_children_tied_to_it() {
+    Box::pin(cancel_a_skill_turn_with_children(true)).await;
+}
+
+async fn cancel_a_skill_turn_with_children(end_fails: bool) {
+    use crate::restart_answers::storage_faults::{Step, arm, left};
     let interrupted = Interrupted::of_skill(1).await;
     interrupted.ask(0).await;
     interrupted.recover().await;
@@ -647,11 +658,26 @@ async fn cancelling_a_skill_turn_that_waits_ends_the_children_tied_to_it() {
         let (turn, _hold) = interrupted.run_in(child, name).await;
         children.push((child, turn));
     }
-    assert!(interrupted.escape().await);
-    assert_eq!(
-        interrupted.outcomes(&interrupted.turn).await,
-        [ModelTurnOutcome::Cancelled]
-    );
+    if end_fails {
+        arm(Step::End, interrupted.session, 1);
+        let client = ClientId::new();
+        let cancelled = crate::session_operations::cancel_turn(
+            &interrupted.state,
+            interrupted.session,
+            false,
+            client,
+            None,
+        );
+        assert!(Box::pin(cancelled).await.is_err());
+        assert_eq!(left(Step::End, interrupted.session), 0);
+        assert_eq!(interrupted.outcomes(&interrupted.turn).await, []);
+    } else {
+        assert!(interrupted.escape().await);
+        assert_eq!(
+            interrupted.outcomes(&interrupted.turn).await,
+            [ModelTurnOutcome::Cancelled]
+        );
+    }
     let (tied, turn) = &children[0];
     let outcome = tokio::time::timeout(Duration::from_secs(20), async {
         loop {

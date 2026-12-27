@@ -181,7 +181,7 @@ pub async fn cancel_waiting_turn(
         // Whoever answered it first has settled it.
         interaction_operations::cancel_pending_permission(state, permission_id).await;
     }
-    {
+    let ended = {
         let lock = recovery_lock(state, session_id).await;
         let _serialized = lock.lock().await;
         for call in unfinished_calls(state, session_id, turn_id).await? {
@@ -205,13 +205,15 @@ pub async fn cancel_waiting_turn(
             ModelTurnOutcome::Cancelled,
             None,
         )
-        .await?;
-    }
-    // No actor ran the turn that could have done this. It comes before later input runs.
+        .await
+    };
+    // No actor ran the turn that could have done this. It comes before later input runs, and also
+    // when the end was not stored: the request is gone, so a second cancellation does not get here.
     Box::pin(native_delegation::cancel_turn_dependents(
         state, session_id, turn_id,
     ))
     .await;
+    ended?;
     continue_session(state, session_id).await;
     Ok(true)
 }
