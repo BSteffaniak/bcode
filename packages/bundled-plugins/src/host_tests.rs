@@ -313,7 +313,7 @@ mod provider_diagnostics {
             &["adapted_request", "operation_outcome"],
             "never-captured",
         );
-        // Whether the broker started the turn is unknown, so the plugin refuses to go.
-        assert!(!deactivated);
+        // Nothing listens on the port, so the broker started no turn and nothing holds the plugin.
+        assert!(deactivated);
     }
 }
