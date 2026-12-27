@@ -185,10 +185,7 @@ pub fn format_question_outcome_output(outcome: &QuestionToolOutcome) -> String {
 /// has more than 100 options, a question text or option label is missing, blank or longer than
 /// 16 KiB or 4 KiB respectively, or a question has neither options nor a custom answer. Unknown
 /// fields are ignored, as are wrongly typed `header`, `value`, `description`, `custom`,
-/// `required` and `multiple` fields.
-///
-/// `submit_on_choice` in the input currently has no effect: key normalization removes its
-/// underscores before it is looked up, so the result never submits on choice.
+/// `required`, `multiple` and `submit_on_choice` fields.
 pub fn parse_question_request(value: Value) -> Result<NormalizedQuestionRequest, String> {
     let value = normalize_value_keys(value);
     let submit_on_choice = value
@@ -337,6 +334,7 @@ fn canonical_key(key: &str) -> String {
     match normalized_key(key).as_str() {
         "selectionmode" => "selection_mode".to_string(),
         "custommode" => "custom_mode".to_string(),
+        "submitonchoice" => "submit_on_choice".to_string(),
         key => key.to_string(),
     }
 }

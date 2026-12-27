@@ -121,9 +121,7 @@ impl QuestionInteractionController {
     /// Reuse the presentation for the same identity to preserve editor history/selection.
     ///
     /// # Errors
-    /// Rejects malformed requests, answers, selection identities, focus or revisions. A request
-    /// that submits on choice is rejected too, because [`super::parse_question_request`] does
-    /// not preserve that setting.
+    /// Rejects malformed requests, answers, selection identities, focus or revisions.
     pub fn from_snapshot(snapshot: QuestionSnapshot) -> Result<Self, QuestionSnapshotError> {
         let request = super::parse_question_request(
             serde_json::to_value(&snapshot.request).map_err(|_| QuestionSnapshotError)?,
@@ -970,6 +968,23 @@ mod tests {
             panic!("expected submitted output");
         };
         assert_eq!(payload["questions"][0]["selected"], json!(["Use Postgres"]));
+    }
+
+    #[test]
+    fn a_form_restored_from_its_snapshot_still_submits_on_choice() {
+        let request = crate::parse_question_request(json!({
+            "submit_on_choice": true,
+            "questions": [{"question": "Proceed?", "options": ["Yes", "No"]}],
+        }))
+        .expect("request");
+        let snapshot = QuestionInteractionController::new(request).snapshot();
+        let mut restored = QuestionInteractionController::from_snapshot(snapshot).expect("form");
+        assert!(matches!(
+            restored.handle_input(InteractionInput::Activate {
+                control_id: option_control_id(0, 0),
+            }),
+            InteractionOutput::Submitted { .. }
+        ));
     }
 
     #[test]
