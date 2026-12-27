@@ -14,10 +14,10 @@ use brouter_api_models::{ChatCompletionRequest, ChatMessage, MessageContent, Rea
 use brouter_introspection_models::{DynamicPolicyEffect, ResourceSelector};
 use brouter_provider_models::{ModelCapability, ModelId, RouteableModel};
 use brouter_router_models::{
-    CandidateDenyRule, CandidateSelector, ContextPolicy, ExcludedCandidate, MatchedMessage,
-    PromptFeatures, PromptIntent, ReasoningLevel, RoutingDecision, RoutingObjective,
-    RoutingOptions, RoutingPreference, RoutingProfile, RoutingRule, ScoredCandidate,
-    ScoringWeights,
+    CandidateDenyRule, CandidateOrigin, CandidateSelector, ContextPolicy, ExcludedCandidate,
+    MatchedMessage, PromptFeatures, PromptIntent, ReasoningLevel, RoutingDecision,
+    RoutingObjective, RoutingOptions, RoutingPreference, RoutingProfile, RoutingRule,
+    ScoredCandidate, ScoringWeights,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -1143,6 +1143,7 @@ fn score_model(
 
     ScoredCandidate {
         model_id: model.id.clone(),
+        origin: candidate_origin(model, features),
         score,
         estimated_cost,
         reasons,
@@ -1303,11 +1304,37 @@ fn has_negative_cost_metadata(model: &RouteableModel) -> bool {
     model.input_cost_per_million < 0.0 || model.output_cost_per_million < 0.0
 }
 
+fn candidate_origin(model: &RouteableModel, features: &PromptFeatures) -> CandidateOrigin {
+    let has = |attribute: &str| {
+        model
+            .attributes
+            .get(attribute)
+            .is_some_and(|value| value == "true")
+    };
+    if !has("discovered") {
+        CandidateOrigin::Configured
+    } else if has("guessed_code")
+        && features
+            .required_capabilities
+            .contains(&ModelCapability::Code)
+    {
+        CandidateOrigin::Guessed
+    } else {
+        CandidateOrigin::Discovered
+    }
+}
+
+/// Orders the best candidate first. A model that the user did not configure comes after
+/// all that they did, as it is there to fill gaps.
 fn compare_candidate_scores(left: &ScoredCandidate, right: &ScoredCandidate) -> Ordering {
-    right
-        .score
-        .partial_cmp(&left.score)
-        .unwrap_or(Ordering::Equal)
+    left.origin
+        .cmp(&right.origin)
+        .then_with(|| {
+            right
+                .score
+                .partial_cmp(&left.score)
+                .unwrap_or(Ordering::Equal)
+        })
         .then_with(|| left.estimated_cost.total_cmp(&right.estimated_cost))
         .then_with(|| left.model_id.cmp(&right.model_id))
 }

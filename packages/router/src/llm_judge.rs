@@ -78,7 +78,8 @@ struct JudgeResponse {
 ///
 /// Of candidates with the same provider, upstream model and attributes, such as a
 /// model and its alias, only the best is kept, as there is nothing to decide
-/// between them.
+/// between them. All have the origin of the best candidate, so that the judge does not
+/// choose a discovered model in place of a configured one.
 #[must_use]
 pub fn judge_shortlist(
     candidates: &[ScoredCandidate],
@@ -86,8 +87,10 @@ pub fn judge_shortlist(
     config: &JudgeShortlistConfig,
 ) -> Vec<ScoredCandidate> {
     let mut seen = BTreeSet::new();
+    let origin = candidates.first().map(|best| best.origin);
     candidates
         .iter()
+        .filter(|candidate| Some(candidate.origin) == origin)
         .filter(|candidate| config.min_score.is_none_or(|min| candidate.score >= min))
         .filter(|candidate| {
             models
@@ -350,7 +353,7 @@ pub fn top_2_score_gap(candidates: &[ScoredCandidate]) -> f64 {
 #[cfg(test)]
 mod tests {
     use brouter_provider_models::ProviderId;
-    use brouter_router_models::{CandidateSelector, PromptIntent, ReasoningLevel};
+    use brouter_router_models::{CandidateOrigin, CandidateSelector, PromptIntent, ReasoningLevel};
     use serde_json::json;
 
     use super::*;
@@ -375,6 +378,7 @@ mod tests {
     fn candidate(id: &str, score: f64) -> ScoredCandidate {
         ScoredCandidate {
             model_id: ModelId::new(id),
+            origin: CandidateOrigin::Configured,
             score,
             estimated_cost: 0.0,
             reasons: Vec::new(),

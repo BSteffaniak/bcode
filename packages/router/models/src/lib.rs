@@ -388,10 +388,28 @@ pub struct PromptFeatures {
     pub is_first_message: bool,
 }
 
+/// How a candidate came to be known to the router. Earlier variants come first in the
+/// ranking of candidates, whatever the scores are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateOrigin {
+    /// The user configured the model.
+    #[default]
+    Configured,
+    /// The model was discovered at its provider or is in the fallback catalog.
+    Discovered,
+    /// Like `Discovered`, but it is only a guess that the model can write code, which
+    /// the request needs.
+    Guessed,
+}
+
 /// One scored router candidate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoredCandidate {
     pub model_id: ModelId,
+    /// Candidates are ranked by this first, and only then by score.
+    #[serde(default)]
+    pub origin: CandidateOrigin,
     /// Higher is better.
     pub score: f64,
     /// Cost of the estimated tokens at the model's per-million prices, with

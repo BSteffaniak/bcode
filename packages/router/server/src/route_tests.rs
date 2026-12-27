@@ -10,6 +10,10 @@ use axum::routing::post;
 use axum::{Json, Router as AxumRouter};
 use brouter_api_models::ChatCompletionRequest;
 use brouter_config_models::BrouterConfig;
+use brouter_introspection_models::{
+    CatalogModel, IntrospectionSnapshot, ModelCatalogSnapshot, SnapshotSource, SnapshotSourceKind,
+};
+use brouter_provider_models::{ModelCapability, ProviderId};
 use brouter_telemetry::TelemetryStore;
 use brouter_telemetry_models::{RoutingEvent, RoutingEventKind};
 use serde_json::{Value, json};
@@ -1005,12 +1009,20 @@ async fn explain_can_force_the_judge_and_a_later_message() {
 
 /// The upstream model that a configuration picks for a prompt if no provider reports its models.
 fn picked(config: &BrouterConfig, prompt: &str) -> String {
+    picked_with(config, Vec::new(), prompt)
+}
+
+fn picked_with(
+    config: &BrouterConfig,
+    snapshots: Vec<IntrospectionSnapshot>,
+    prompt: &str,
+) -> String {
     let request = serde_json::from_value(json!({
         "model": "auto",
         "messages": [{"role": "user", "content": prompt}],
     }))
     .expect("the request is valid");
-    let router = build_runtime_routing_state(config, Vec::new(), None).router;
+    let router = build_runtime_routing_state(config, snapshots, None).router;
     let selected = router
         .route_chat(&request, true)
         .expect("a model should fit")
@@ -1047,6 +1059,128 @@ fn catalog_models_do_not_win_over_a_configured_model() {
     for prompt in ["Hello there", "Write a Rust function", long.as_str()] {
         assert_eq!(picked(&config, prompt), "gpt-4.1", "{prompt:.40}");
     }
+}
+
+/// What a provider reports that lists its models with their capabilities.
+fn discovered(provider: &str, models: &[(&str, &[ModelCapability])]) -> IntrospectionSnapshot {
+    let models = models.iter().map(|(id, capabilities)| {
+        let mut model = CatalogModel {
+            upstream_model: (*id).to_string(),
+            ..CatalogModel::default()
+        };
+        model.fields.context_window.value = Some(2_000_000);
+        model.fields.capabilities.value = Some(capabilities.to_vec());
+        ((*id).to_string(), model)
+    });
+    IntrospectionSnapshot {
+        provider: ProviderId::new(provider),
+        fetched_at_ms: 0,
+        source: SnapshotSource {
+            kind: SnapshotSourceKind::ProviderApi,
+            endpoint: None,
+            label: None,
+        },
+        catalog: Some(ModelCatalogSnapshot {
+            models: models.collect(),
+        }),
+        account: None,
+        warnings: Vec::new(),
+    }
+}
+
+const DISCOVERED: &[(&str, &[ModelCapability])] = &[
+    (
+        "openai/gpt-5-nano",
+        &[
+            ModelCapability::Chat,
+            ModelCapability::Tools,
+            ModelCapability::Json,
+            ModelCapability::Reasoning,
+        ],
+    ),
+    (
+        "some/free-model",
+        &[ModelCapability::Chat, ModelCapability::Tools],
+    ),
+];
+
+#[test]
+fn discovered_models_do_not_win_over_a_configured_model() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../brouter.example.toml");
+    let mut config = brouter_config::load_config(&path).expect("the example should load");
+    config.providers.insert(
+        "openrouter".to_string(),
+        serde_json::from_value(json!({"base_url": "https://openrouter.ai/api/v1"}))
+            .expect("the provider is valid"),
+    );
+    let picked = |config: &BrouterConfig, prompt: &str| {
+        picked_with(config, vec![discovered("openrouter", DISCOVERED)], prompt)
+    };
+
+    for objective in ["balanced", "cheapest", "strongest", "fastest"] {
+        config.router.default_objective = objective.to_string();
+        for prompt in ["Hello there", "Write a Rust function"] {
+            let selected = picked(&config, prompt);
+            assert!(!selected.contains('/'), "{objective} {prompt}: {selected}");
+        }
+    }
+
+    // Without a quality of its own the configured model still comes first.
+    config.router.default_objective = "balanced".to_string();
+    config.models.retain(|id, _| id == "strong_cloud");
+    let strong = config.models.get_mut("strong_cloud");
+    strong.expect("the example has this model").quality = None;
+    assert_eq!(picked(&config, "Write a Rust function"), "gpt-4.1");
+    // Only what no configured model can do goes to a discovered one.
+    config.router.metadata.allow_fallback_catalog = false;
+    let strong = config.models.get_mut("strong_cloud");
+    strong.expect("the example has this model").capabilities = vec!["chat".to_string()];
+    assert_eq!(picked(&config, "Hello there"), "gpt-4.1");
+    assert_eq!(
+        picked(&config, "Write a Rust function"),
+        "openai/gpt-5-nano"
+    );
+}
+
+#[test]
+fn a_guessed_capability_only_fills_a_gap() {
+    let config = serde_json::from_value::<BrouterConfig>(json!({
+        "providers": {
+            "openai": {"base_url": "https://api.openai.com/v1"},
+            "openrouter": {"base_url": "https://openrouter.ai/api/v1"},
+        },
+    }))
+    .expect("the configuration is valid");
+    let snapshot = || vec![discovered("openrouter", DISCOVERED)];
+    let code = "Write a Rust function";
+    assert_eq!(picked_with(&config, snapshot(), code), "gpt-4.1");
+
+    let mut only_discovered = config;
+    only_discovered.providers.remove("openai");
+    let selected = picked_with(&only_discovered, snapshot(), code);
+    assert_eq!(selected, "openai/gpt-5-nano");
+}
+
+#[tokio::test]
+async fn the_judge_does_not_prefer_a_discovered_model() {
+    let provider = Provider::choosing("second/gpt-5").await;
+    let config = parse(
+        config(&provider, &provider),
+        &json!({"router": {"llm_judge": {
+            "model": "good",
+            "trigger": {"score_gap_threshold": 1000.0},
+        }}}),
+    );
+    let snapshots = vec![discovered("second", &[("gpt-5", &[ModelCapability::Chat])])];
+    let state = app_state(&config, TelemetryStore::memory(), None, snapshots);
+
+    let route = planned_by(&state, &request(&json!({}))).await;
+
+    let ids = route.decision.candidates.iter();
+    let mut ids = ids.map(|candidate| candidate.model_id.as_str());
+    assert_eq!(ids.next_back(), Some("second/gpt-5"), "it stays a fallback");
+    assert_eq!(route.decision.selected_model.as_str(), "good");
+    assert!(route.decision.reasoning.is_some(), "the judge was asked");
 }
 
 #[test]

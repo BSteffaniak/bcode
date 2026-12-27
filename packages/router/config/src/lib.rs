@@ -1117,6 +1117,15 @@ fn catalog_model_to_routeable(
     if snapshot.provider.as_str() == "ollama" && !capabilities.contains(&ModelCapability::Local) {
         capabilities.push(ModelCapability::Local);
     }
+    let mut attributes = discovered_attributes(config, snapshot, catalog_model);
+    // No provider says whether a model can write code. Models that call tools are made for
+    // agents, so they likely can. The router uses them for code if no other model can.
+    if capabilities.contains(&ModelCapability::Tools)
+        && !capabilities.contains(&ModelCapability::Code)
+    {
+        capabilities.push(ModelCapability::Code);
+        attributes.insert("guessed_code".to_string(), "true".to_string());
+    }
     let model_id = discovered_model_id(&snapshot.provider, &catalog_model.upstream_model);
     Some(RouteableModel {
         id: ModelId::new(model_id),
@@ -1139,7 +1148,7 @@ fn catalog_model_to_routeable(
         ),
         quality: discovered_quality(&capabilities, &catalog_model.upstream_model),
         capabilities,
-        attributes: discovered_attributes(config, snapshot, catalog_model),
+        attributes,
         display_badges: Vec::new(),
         max_estimated_cost: None,
         metadata: ResolvedModelMetadata {

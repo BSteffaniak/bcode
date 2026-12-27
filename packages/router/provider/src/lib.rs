@@ -983,6 +983,12 @@ fn openai_compatible_catalog(value: &Value) -> ModelCatalogSnapshot {
         {
             capabilities.push(ModelCapability::Json);
         }
+        if supported_parameters
+            .iter()
+            .any(|value| value == "reasoning")
+        {
+            capabilities.push(ModelCapability::Reasoning);
+        }
         let prompt_cost = model
             .get("pricing")
             .and_then(|pricing| pricing.get("prompt"))
@@ -1815,6 +1821,33 @@ mod tests {
             response_format: None,
             metadata: None,
             extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn capabilities_of_discovered_models_follow_their_parameters() {
+        for (parameters, expected) in [
+            (json!(null), vec![ModelCapability::Chat]),
+            (
+                json!(["tools", "temperature"]),
+                vec![ModelCapability::Chat, ModelCapability::Tools],
+            ),
+            (
+                json!(["reasoning", "response_format"]),
+                vec![
+                    ModelCapability::Chat,
+                    ModelCapability::Json,
+                    ModelCapability::Reasoning,
+                ],
+            ),
+        ] {
+            let listed = json!({"data": [{"id": "m", "supported_parameters": parameters}]});
+            let catalog = openai_compatible_catalog(&listed);
+            assert_eq!(
+                catalog.models["m"].fields.capabilities.value,
+                Some(expected),
+                "{parameters}"
+            );
         }
     }
 

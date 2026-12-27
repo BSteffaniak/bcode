@@ -84,9 +84,7 @@ Start with no config if you have a supported provider environment variable: `OPE
 cargo run -p brouter_cli -- serve
 ```
 
-With only `OPENROUTER_API_KEY`, prompts detected as coding, debugging, or
-high-reasoning are rejected, because the discovered models lack those
-capabilities. `OLLAMA_HOST` and `DEEPSEEK_API_KEY` also add providers, but you
+`OLLAMA_HOST` and `DEEPSEEK_API_KEY` also add providers, but you
 must configure their models, because brouter routes only to models with a known
 context window.
 
