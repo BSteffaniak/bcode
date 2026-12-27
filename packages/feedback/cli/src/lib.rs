@@ -18,7 +18,8 @@
 //! Fields set with `set` stay the person's whatever later triage says.
 //!
 //! `fix` and `investigate` start an agent session on items, in the repository given with
-//! `--repo` or configured for the item's application, with a prompt carrying what is
+//! `--repo` or configured for the item's application (`fix` in a new worktree of it, unless
+//! `--no-worktree` is given), with a prompt carrying what is
 //! recorded about them, sensitive values withheld. The session is noted on each item; the agent records what it found
 //! and, when fixing, marks the item agent-resolved, which puts it in `inbox` to verify.
 //!
