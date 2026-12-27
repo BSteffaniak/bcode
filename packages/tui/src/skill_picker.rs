@@ -143,14 +143,16 @@ impl SkillPickerApp {
 }
 
 fn skill_item(skill: &SkillSummary, muted: Style) -> ListItem {
-    let description = skill.description.as_deref().unwrap_or("no description");
+    let description = skill
+        .description_line()
+        .unwrap_or_else(|| "no description".to_owned());
     Line::from_spans(vec![
         Span::styled(
             skill.id.to_string(),
             Style::new().add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
-        Span::styled(description.to_owned(), muted),
+        Span::styled(description, muted),
     ])
 }
 

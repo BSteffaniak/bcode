@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use thiserror::Error;
 
+mod front_matter;
+
 const USER_CONFIG_SOURCE: &str = "user-config:skills";
 const DEFAULT_MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 const SKILL_FILE_NAMES: &[&str] = &["SKILL.md", "skill.md", "README.md"];
@@ -681,8 +683,8 @@ fn skill_fallback_id(skill_path: &Path, skill_file: &Path) -> Option<String> {
 /// Without an `id` in the frontmatter, the file stem becomes the ID (`SKILL` for `SKILL.md`), not
 /// the directory name that [`SkillRegistry::discover`] would use.
 ///
-/// The frontmatter is only a subset of YAML. Block lists directly under a top-level key, such as
-/// `allowed-tools:`, and the further lines of multi-line strings can be lost without an error.
+/// The frontmatter is YAML or TOML. A one-line YAML text that needs quotes but has none, such as
+/// `description: Use when: tests fail`, is read as written.
 ///
 /// # Errors
 ///
@@ -729,9 +731,7 @@ fn parse_skill_markdown(
     fallback_id: Option<&str>,
 ) -> Result<SkillManifest, SkillRegistryError> {
     let (frontmatter, instructions) = split_frontmatter(contents)?;
-    let toml_frontmatter = yamlish_to_toml(frontmatter);
-    let raw: RawSkillFrontmatter = toml::from_str(&toml_frontmatter)
-        .map_err(|error| SkillError::InvalidMetadata(format!("{error}: {toml_frontmatter}")))?;
+    let raw = front_matter::parse::<RawSkillFrontmatter>(frontmatter)?;
     let id = raw
         .id
         .clone()
@@ -746,8 +746,7 @@ fn parse_skill_markdown(
         source: source.clone(),
         activation: raw.activation.clone().unwrap_or_default(),
         diagnostics: Vec::new(),
-        disable_model_invocation: raw.disable_model_invocation
-            || raw.disable_model_invocation_compat,
+        disable_model_invocation: raw.disable_model_invocation,
     };
     let permissions = normalize_permission_hints(&raw, source);
     let permission_policy = normalize_permission_policy(&raw, source);
@@ -774,125 +773,6 @@ fn split_frontmatter(contents: &str) -> Result<(&str, &str), SkillError> {
         ));
     };
     Ok((&rest[..end], &rest[end + "\n---\n".len()..]))
-}
-
-fn yamlish_to_toml(frontmatter: &str) -> String {
-    let mut output = String::new();
-    let mut current_section: Option<String> = None;
-    let mut current_array_key: Option<String> = None;
-    let mut current_array_values: Vec<String> = Vec::new();
-
-    for line in frontmatter.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(item) = trimmed.strip_prefix("- ") {
-            if current_array_key.is_some() {
-                current_array_values.push(item.trim_matches('"').to_string());
-            }
-            continue;
-        }
-
-        flush_array(
-            &mut output,
-            &mut current_array_key,
-            &mut current_array_values,
-        );
-
-        let indent = line
-            .chars()
-            .take_while(|character| character.is_whitespace())
-            .count();
-        if let Some((raw_key, raw_value)) = trimmed.split_once(':') {
-            let raw_key = raw_key.trim().replace('-', "_");
-            let value = raw_value.trim();
-            if indent == 0 && value.is_empty() {
-                current_section = Some(raw_key);
-                continue;
-            }
-
-            let key = if indent > 0 {
-                current_section
-                    .as_ref()
-                    .map_or_else(|| raw_key.clone(), |section| format!("{section}.{raw_key}"))
-            } else {
-                current_section = None;
-                raw_key
-            };
-
-            if value.is_empty() {
-                current_array_key = Some(key);
-            } else if value.starts_with('[') {
-                output.push_str(&key);
-                output.push_str(" = ");
-                output.push_str(&toml_array(value));
-                output.push('\n');
-            } else if value == "true" || value == "false" {
-                output.push_str(&key);
-                output.push_str(" = ");
-                output.push_str(value);
-                output.push('\n');
-            } else {
-                output.push_str(&key);
-                output.push_str(" = ");
-                output.push_str(&toml_string(value.trim_matches('"')));
-                output.push('\n');
-            }
-        }
-    }
-    flush_array(
-        &mut output,
-        &mut current_array_key,
-        &mut current_array_values,
-    );
-    output
-}
-
-fn flush_array(output: &mut String, key: &mut Option<String>, values: &mut Vec<String>) {
-    if let Some(key) = key.take() {
-        output.push_str(&key);
-        output.push_str(" = [");
-        for (index, value) in values.iter().enumerate() {
-            if index > 0 {
-                output.push_str(", ");
-            }
-            output.push_str(&toml_string(value));
-        }
-        output.push_str("]\n");
-        values.clear();
-    }
-}
-
-fn toml_array(value: &str) -> String {
-    let trimmed = value.trim();
-    let Some(inner) = trimmed
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-    else {
-        return trimmed.to_string();
-    };
-    let items = split_compat_list_items(inner);
-    let mut output = String::from("[");
-    for (index, item) in items.iter().enumerate() {
-        if index > 0 {
-            output.push_str(", ");
-        }
-        let item = item.trim();
-        if (item.starts_with('"') && item.ends_with('"'))
-            || (item.starts_with('\'') && item.ends_with('\''))
-        {
-            output.push_str(&toml_string(item.trim_matches('"').trim_matches('\'')));
-        } else {
-            output.push_str(&toml_string(item));
-        }
-    }
-    output.push(']');
-    output
-}
-
-fn toml_string(value: &str) -> String {
-    format!("\"{}\"", value.replace('"', "\\\""))
 }
 
 fn diagnostic(
@@ -1177,23 +1057,25 @@ struct RawSkillFrontmatter {
     version: Option<String>,
     activation: Option<SkillActivation>,
     permissions: Option<RawSkillPermissions>,
-    #[serde(default, alias = "allowed-tools", rename = "allowed_tools")]
+    #[serde(default, alias = "allowed-tools")]
     allowed_tools: RawStringList,
     #[serde(default)]
     tools: RawStringList,
     model: Option<RawSkillModelField>,
     #[serde(default)]
     models: RawSkillModels,
+    #[serde(alias = "preferred-model")]
     preferred_model: Option<String>,
+    #[serde(alias = "required-model")]
     required_model: Option<String>,
+    #[serde(alias = "thinking-effort")]
     thinking_effort: Option<String>,
+    #[serde(alias = "reasoning-effort")]
     reasoning_effort: Option<String>,
     #[serde(default)]
     reasoning: RawSkillReasoning,
-    #[serde(default)]
+    #[serde(default, alias = "disable-model-invocation")]
     disable_model_invocation: bool,
-    #[serde(default, rename = "disable-model-invocation")]
-    disable_model_invocation_compat: bool,
 }
 
 #[derive(Debug, Default, Clone, serde::Deserialize)]
@@ -1219,22 +1101,36 @@ impl<'de> serde::Deserialize<'de> for RawStringList {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum StringListValue {
-            One(String),
-            Many(Vec<String>),
+        struct Texts;
+
+        impl<'de> serde::de::Visitor<'de> for Texts {
+            type Value = RawStringList;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a list of texts, or one text with commas")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RawStringList::default())
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(RawStringList(split_compat_string_list(value)))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(value) = sequence.next_element::<String>()? {
+                    values.extend(split_compat_string_list(&value));
+                }
+                Ok(RawStringList(values))
+            }
         }
 
-        let value = StringListValue::deserialize(deserializer)?;
-        let values = match value {
-            StringListValue::One(value) => split_compat_string_list(&value),
-            StringListValue::Many(values) => values
-                .into_iter()
-                .flat_map(|value| split_compat_string_list(&value))
-                .collect(),
-        };
-        Ok(Self(values))
+        deserializer.deserialize_any(Texts)
     }
 }
 
@@ -1313,7 +1209,9 @@ enum RawSkillModelField {
 struct RawSkillModelRequest {
     model: String,
     provider: Option<String>,
+    #[serde(alias = "thinking-effort")]
     thinking_effort: Option<String>,
+    #[serde(alias = "reasoning-effort")]
     reasoning_effort: Option<String>,
 }
 
@@ -1988,10 +1886,6 @@ allowed-tools: Bash(git:*), Read(*), Edit(*)";
         )
         .expect("compat skill parses");
 
-        assert_eq!(
-            yamlish_to_toml(frontmatter),
-            "name = \"commit-message-staged-write\"\ndescription = \"Generate a commit message from staged changes only\"\nallowed_tools = \"Bash(git:*), Read(*), Edit(*)\"\n"
-        );
         assert_eq!(manifest.summary.id.as_str(), "commit-message-staged-write");
         assert_eq!(
             manifest.permissions.tools,
@@ -2065,6 +1959,64 @@ Do things.",
         assert_eq!(manifest.permissions.tools, vec!["shell.run"]);
         assert_eq!(manifest.instructions, "# Instructions\nDo things.");
     }
+
+    #[test]
+    fn texts_of_a_skill_load_as_their_author_wrote_them() {
+        let root = tempfile::tempdir().unwrap();
+        let mut expected = BTreeMap::new();
+        for (id, front_matter, description) in [
+            (
+                "plain",
+                r"description: Search C:\tools for \d+: fast",
+                r"Search C:\tools for \d+: fast",
+            ),
+            (
+                "quoted",
+                r#"description: 'Say "hi": now'"#,
+                r#"Say "hi": now"#,
+            ),
+            (
+                "block",
+                "description: |-\n  First: line\n\n  - second \\n",
+                "First: line\n\n- second \\n",
+            ),
+            (
+                "folded",
+                "description: >-\n  First\n  second\nactivation:\n  file-patterns: ['*.rs']",
+                "First second",
+            ),
+        ] {
+            let directory = root.path().join(id);
+            fs::create_dir(&directory).unwrap();
+            fs::write(
+                directory.join("SKILL.md"),
+                format!("---\n{front_matter}\n---\nInstructions"),
+            )
+            .unwrap();
+            expected.insert(id.to_string(), Some(description.to_string()));
+        }
+        let registry = SkillRegistry::discover(
+            &[SkillSourceRoot::new(
+                root.path(),
+                SkillSourceKind::Repository,
+                "repo",
+                1,
+            )],
+            SkillRegistryOptions::default(),
+        )
+        .unwrap();
+        let list = registry.list();
+        assert_eq!(list.diagnostics, []);
+        let loaded = list
+            .skills
+            .into_iter()
+            .map(|skill| (skill.id.to_string(), skill.description))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(loaded, expected);
+        let folded = registry.manifest(&SkillId::new("folded")).unwrap();
+        assert_eq!(folded.summary.activation.file_patterns, ["*.rs"]);
+    }
+
     #[test]
     fn infers_directory_skill_id_from_parent_directory() {
         let skill_path = Path::new("skills/commit-message");

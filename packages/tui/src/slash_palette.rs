@@ -396,7 +396,7 @@ async fn slash_items(
             .into_iter()
             .flat_map(|skill| {
                 let description = skill
-                    .description
+                    .description_line()
                     .unwrap_or_else(|| "invoke skill".to_owned());
                 [
                     skill_item(format!("/skill {}", skill.id), description),
@@ -444,7 +444,7 @@ async fn slash_items(
             items.extend(skills.skills.into_iter().filter_map(|skill| {
                 slash_registry::is_non_conflicting_skill_alias(&skill.id).then(|| {
                     let description = skill
-                        .description
+                        .description_line()
                         .unwrap_or_else(|| format!("Invoke skill {}", skill.name));
                     skill_item(format!("/{}", skill.id), description)
                 })

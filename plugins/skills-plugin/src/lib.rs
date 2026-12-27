@@ -572,7 +572,7 @@ fn available_skills_lines() -> Vec<String> {
     std::iter::once(format!("Available skills: {}", list.skills.len()))
         .chain(list.skills.into_iter().map(|skill| {
             let description = skill
-                .description
+                .description_line()
                 .unwrap_or_else(|| "no description".to_string());
             format!("* {} — {description} ({})", skill.id, skill.source.label)
         }))

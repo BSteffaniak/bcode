@@ -94,7 +94,7 @@ pub struct SkillActivation {
     #[serde(default)]
     pub keywords: Vec<String>,
     /// Declared file patterns. Bcode does not currently match files against them.
-    #[serde(default)]
+    #[serde(default, alias = "file-patterns")]
     pub file_patterns: Vec<String>,
 }
 
@@ -267,6 +267,15 @@ pub struct SkillSummary {
     /// Keeps the skill out of the catalog advertised to the model.
     #[serde(default)]
     pub disable_model_invocation: bool,
+}
+
+impl SkillSummary {
+    /// The description on one line, for a list.
+    #[must_use]
+    pub fn description_line(&self) -> Option<String> {
+        let description = self.description.as_deref()?;
+        Some(description.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
 }
 
 /// Full validated skill manifest plus markdown instructions.

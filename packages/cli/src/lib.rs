@@ -5714,7 +5714,7 @@ fn write_skill_list(
             "{}\t{}\t{}",
             skill.id,
             skill.name,
-            skill.description.as_deref().unwrap_or_default()
+            skill.description_line().unwrap_or_default()
         )?;
     }
     output.flush()?;

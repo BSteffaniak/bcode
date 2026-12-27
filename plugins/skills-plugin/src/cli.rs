@@ -268,7 +268,7 @@ fn list_skills(json: bool, visibility: bool) -> Result<(), CliError> {
             skill.id,
             skill.name,
             skill.source.label,
-            skill.description.unwrap_or_default()
+            skill.description_line().unwrap_or_default()
         );
     }
     Ok(())

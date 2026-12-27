@@ -30,7 +30,7 @@ skill-name/
   examples/
 ```
 
-`SKILL.md` uses TOML or YAML-like front matter followed by markdown instructions.
+`SKILL.md` uses YAML or TOML front matter followed by markdown instructions.
 
 Example:
 
@@ -55,6 +55,8 @@ permissions:
 
 Use this skill when investigating Rust build, clippy, test, or runtime failures.
 ```
+
+YAML front matter is read as YAML, with one addition: a text without quotes that YAML would refuse, such as `description: Use when: tests fail`, is read as written. As in any YAML, ` #` starts a comment, and backslashes stand for themselves except in double quotes. A skill whose front matter cannot be read is not loaded, and a diagnostic names the line.
 
 ### Model-invocation visibility
 
