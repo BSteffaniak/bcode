@@ -66,6 +66,8 @@ pub enum Service {
     SessionDerivation,
     /// `model-host/v1`, for the plugin the configuration admits.
     ModelHost,
+    /// `model-host/v1` `native-web-search`, with the provider of the tool's session.
+    NativeWebSearch,
     /// `credential-grants/v1`, for what the configuration grants the plugin.
     CredentialGrants,
     /// `provider-auth/v1`, for the credentials of the plugin's own providers.
@@ -101,7 +103,13 @@ impl Service {
                 .then_some(Self::Judgement),
             // The other services refuse operations they do not have.
             derivation::INTERFACE_ID_STR => Some(Self::SessionDerivation),
-            model_host::INTERFACE_ID_STR => Some(Self::ModelHost),
+            model_host::INTERFACE_ID_STR => Some(
+                if call.names::<model_host::client::NativeWebSearchEndpoint>() {
+                    Self::NativeWebSearch
+                } else {
+                    Self::ModelHost
+                },
+            ),
             grants::INTERFACE_ID_STR => Some(Self::CredentialGrants),
             host_contract::INTERFACE_ID_STR => Some(Self::ProviderAuth),
             process_admission::INTERFACE_ID_STR | web_admission::INTERFACE_ID_STR => {
@@ -127,6 +135,7 @@ impl Caller {
             Self::Tool => &[
                 Service::Judgement,
                 Service::ModelHost,
+                Service::NativeWebSearch,
                 Service::Admission,
                 Service::ReadAdmission,
                 Service::WorktreeRemoval,

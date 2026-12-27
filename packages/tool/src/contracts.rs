@@ -33,10 +33,6 @@ impl Default for ToolExecutionOptions {
     }
 }
 
-/// Host-context schema containing invocation-scoped nested service routes.
-///
-/// The version 1 payload is a list of [`ToolInvocationServiceRoute`].
-pub const TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA: &str = "bcode.tool.service-routes";
 /// Host-context schema containing the invocation workspace selected by the host.
 pub const TOOL_WORKSPACE_CONTEXT_SCHEMA: &str = "bcode.workspace-context";
 /// Current workspace host-context schema version.
@@ -130,17 +126,6 @@ impl ToolSessionRuntimeContext {
             })
             .and_then(|entry| serde_json::from_value(entry.payload.clone()).ok())
     }
-}
-
-/// Opaque host-issued nested service route available to a prepared invocation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolInvocationServiceRoute {
-    /// Opaque route identifier supplied back on service requests.
-    pub route_id: String,
-    /// Versioned service interface reachable through this route.
-    pub interface_id: String,
-    /// Operations permitted through this route.
-    pub operations: Vec<String>,
 }
 
 /// Fully prepared invocation passed from neutral orchestration to an invoker adapter.

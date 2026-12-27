@@ -13,19 +13,18 @@ mod web_search_tui;
 #[path = "providers/exa.rs"]
 pub(crate) mod exa;
 
-use bcode_model::{NativeWebSearchRequest, NativeWebSearchResponse};
+use bcode_model::host_operation::contract as model_host;
 use bcode_model_provider_runtime::RetainedRuntime;
-use bcode_plugin_sdk::PluginCredentialError;
 use bcode_plugin_sdk::activation;
 use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError, PluginCredentialError};
 use bcode_provider_auth_models::{
     AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION, AuthMethodContribution, AuthProviderContribution,
     AuthSecretField, AuthSecretValidation,
 };
 use bcode_tool::{
     ToolArtifact, ToolDefinition, ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage,
-    ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult,
-    ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolList,
+    ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult, ToolList,
 };
 use bcode_tool_runtime::{ProcessExecutionRequest, ProcessTermination, ToolExecutionRuntime};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
@@ -390,9 +389,7 @@ impl WebSearchPlugin {
                     plugin_config,
                     credentials,
                     Some(progress),
-                    context.bridge.clone(),
-                    invocation.tool_call_id.clone(),
-                    invocation.preparation_descriptor.clone(),
+                    context.host.clone(),
                 ),
                 context.cancellation.clone(),
             ))
@@ -1099,9 +1096,7 @@ async fn search_async(
     config: WebSearchConfig,
     credentials: ProviderCredentials,
     progress: Option<ProgressReporter>,
-    bridge: ServiceBridge,
-    invocation_id: String,
-    preparation_descriptor: serde_json::Value,
+    host: InvocationHostPort,
 ) -> Result<SearchResponse, WebError> {
     validate_non_empty("query", &request.query)?;
     normalize_search_request(&mut request);
@@ -1118,9 +1113,7 @@ async fn search_async(
         "gemini" | "google_gemini" => search_gemini(request, &config, &credentials).await,
         "serper" => search_serper(request, &config, &credentials).await,
         "serpapi" | "serp_api" => search_serpapi(request, &config, &credentials).await,
-        "model_native" => {
-            search_model_native(&request, &bridge, &invocation_id, &preparation_descriptor)
-        }
+        "model_native" => search_model_native(&request, &host).await,
         "duckduckgo_html" | "duckduckgo" | "ddg" => search_duckduckgo_html(request, &config).await,
         _ => Err(WebError::InvalidRequest(format!(
             "unsupported web search provider: {provider}"
@@ -1133,12 +1126,6 @@ async fn search_async(
         ));
     }
     Ok(response)
-}
-
-#[derive(Debug, Default, Deserialize, Serialize)]
-struct WebToolPreparationDescriptor {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    model_provider_route_id: Option<String>,
 }
 
 fn web_policy_operation(
@@ -1180,96 +1167,42 @@ fn prepare_web_tool(
     config: &bcode_plugin_sdk::PluginConfigContext,
     credentials: &ProviderCredentials,
 ) -> Result<bcode_tool::ToolPreparationResponse, ServiceResponse> {
-    let mut response = prepare_tool(
+    prepare_tool(
         preparation_request,
         web_tool_definitions(config, credentials),
         web_policy_operation,
-    )?;
-    if preparation_request.invocation.tool_name == "web.search" {
-        let route_id = preparation_request
-            .host_context
-            .iter()
-            .filter(|entry| {
-                entry.schema == bcode_tool::TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA
-                    && entry.schema_version == 1
-            })
-            .find_map(|entry| {
-                serde_json::from_value::<Vec<bcode_tool::ToolInvocationServiceRoute>>(
-                    entry.payload.clone(),
-                )
-                .ok()
-            })
-            .and_then(|routes| {
-                routes.into_iter().find(|route| {
-                    route.interface_id == bcode_model::contract::INTERFACE_ID_STR
-                        && route.operations.iter().any(|operation| {
-                            operation == bcode_model::contract::OP_NATIVE_WEB_SEARCH.as_str()
-                        })
-                })
-            })
-            .map(|route| route.route_id);
-        response.descriptor = serde_json::to_value(WebToolPreparationDescriptor {
-            model_provider_route_id: route_id,
-        })
-        .unwrap_or(serde_json::Value::Null);
-    }
-    Ok(response)
+    )
 }
 
-fn search_model_native(
+/// Search with the provider of the session's selected model, which the host picks.
+async fn search_model_native(
     request: &SearchRequest,
-    bridge: &ServiceBridge,
-    invocation_id: &str,
-    preparation_descriptor: &serde_json::Value,
+    host: &InvocationHostPort,
 ) -> Result<SearchResponse, WebError> {
-    let route_id =
-        serde_json::from_value::<WebToolPreparationDescriptor>(preparation_descriptor.clone())?
-            .model_provider_route_id
-            .ok_or_else(|| {
-                WebError::InvalidRequest(
-                    "model-native search is not supported by this host".to_owned(),
-                )
-            })?;
     let query = request.query.clone();
-    let response = bridge
-        .request(&ServiceBridgeRequest::InvokeService(
-            ToolInvocationServiceRequest {
-                invocation_id: invocation_id.to_string(),
-                request_id: format!("{invocation_id}-model-native-search"),
-                route_id: Some(route_id),
-                interface_id: bcode_model::contract::INTERFACE_ID_STR.to_string(),
-                operation: bcode_model::contract::OP_NATIVE_WEB_SEARCH
-                    .as_str()
-                    .to_string(),
-                payload: serde_json::to_value(NativeWebSearchRequest {
-                    query: request.query.clone(),
-                    max_results: request.max_results.and_then(|max| u64::try_from(max).ok()),
-                    site: request.site.clone(),
-                    freshness: request.freshness.clone(),
-                    region: request.region.clone(),
-                    safe_search: request.safe_search.clone(),
-                    provider_context: bcode_model::ProviderRequestContext::default(),
-                    metadata: std::collections::BTreeMap::new(),
-                })?,
-            },
-        ))
-        .map_err(|error| WebError::InvalidRequest(error.to_string()))?;
-    let ServiceBridgeResponse::Service(response) = response;
-    let payload = match response {
-        ToolInvocationServiceResolution::Responded { payload } => payload,
-        ToolInvocationServiceResolution::Cancelled => return Err(WebError::Cancelled),
-        ToolInvocationServiceResolution::Unsupported => {
-            return Err(WebError::InvalidRequest(
-                "model-native search is not supported by this host".to_string(),
-            ));
-        }
-        ToolInvocationServiceResolution::Failed { code, message } => {
-            return Err(WebError::InvalidRequest(format!(
-                "model-native search failed ({code}): {message}"
-            )));
-        }
+    let search = model_host::client::NativeWebSearchRequest {
+        request: model_host::WebSearchRequest {
+            query: query.clone(),
+            max_results: request.max_results.and_then(|max| u64::try_from(max).ok()),
+            site: request.site.clone(),
+            freshness: request.freshness.clone(),
+            region: request.region.clone(),
+            safe_search: request.safe_search.clone(),
+        },
     };
-    let response = serde_json::from_value::<NativeWebSearchResponse>(payload)?;
+    let response = host
+        .invoke::<model_host::client::NativeWebSearchEndpoint>(&search)
+        .await
+        .map_err(|error| match error {
+            NestedServiceError::Cancelled => WebError::Cancelled,
+            NestedServiceError::Unsupported => WebError::InvalidRequest(
+                "model-native search is not supported by this host".to_owned(),
+            ),
+            NestedServiceError::Failed { code, message } => {
+                WebError::InvalidRequest(format!("model-native search failed ({code}): {message}"))
+            }
+            NestedServiceError::Host(error) => WebError::InvalidRequest(error),
+        })?;
     Ok(SearchResponse {
         query,
         provider: response.provider,
@@ -3357,6 +3290,7 @@ mod tests {
     use bcode_plugin_sdk::definition::invocation_services::{
         ConfiguredCredentials, ConfiguredName, HostAnswer,
     };
+    use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 
     #[test]
     fn shared_definition_tracks_frontend_capability_without_packaging_feature() {
@@ -4261,96 +4195,69 @@ mod tests {
             Some("media.transcript")
         );
     }
-    #[test]
-    fn model_native_search_uses_nested_service_and_decodes_response() {
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
-        let bridge = ServiceBridge::new(
-            Some(test_model_native_bridge),
-            std::ptr::null_mut(),
-            cancellation,
-        );
-        let response = search_model_native(
-            &SearchRequest {
-                query: "rust".to_string(),
-                provider: Some("model_native".to_string()),
-                max_results: Some(3),
-                site: None,
-                freshness: None,
-                region: None,
-                safe_search: None,
-                timeout_ms: None,
-                provider_options: None,
-            },
-            &bridge,
-            "call-native",
-            &serde_json::json!({
-                "model_provider_route_id": "test-provider-route"
-            }),
-        )
-        .expect("model-native nested service succeeds");
+    /// A host that answers model-native searches, and counts them.
+    struct ModelHost {
+        answer: ServiceOutcome,
+        queries: std::sync::Mutex<Vec<String>>,
+    }
 
+    impl bcode_plugin_sdk::InvocationHost for ModelHost {
+        fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+            let asked = call
+                .read::<model_host::client::NativeWebSearchEndpoint>()
+                .expect("a web search");
+            assert_eq!(asked.request.max_results, Some(3));
+            self.queries.lock().unwrap().push(asked.request.query);
+            Box::pin(std::future::ready(self.answer.clone()))
+        }
+    }
+
+    fn model_native(answer: ServiceOutcome) -> Result<SearchResponse, WebError> {
+        let host = std::sync::Arc::new(ModelHost {
+            answer,
+            queries: std::sync::Mutex::default(),
+        });
+        let port = InvocationHostPort::serving(
+            host.clone(),
+            bcode_plugin_sdk::ServiceCancellation::default(),
+        );
+        let request = serde_json::from_value(json!({"query": "rust", "max_results": 3})).unwrap();
+        let searched = futures::executor::block_on(search_model_native(&request, &port));
+        assert_eq!(*host.queries.lock().unwrap(), ["rust"]);
+        searched
+    }
+
+    #[test]
+    fn the_host_searches_with_the_provider_of_the_session() {
+        let found = bcode_model::contract::NativeWebSearchResponse {
+            provider: "provider-native".into(),
+            results: vec![bcode_model::contract::NativeWebSearchResult {
+                title: "Rust".into(),
+                url: "https://www.rust-lang.org/".into(),
+                snippet: "Rust language".into(),
+                published: None,
+                source: None,
+            }],
+            partial: false,
+            message: None,
+        };
+        let response = model_native(ServiceOutcome::answer::<
+            model_host::client::NativeWebSearchEndpoint,
+        >(&found))
+        .expect("the host searches");
+        assert_eq!(response.query, "rust");
         assert_eq!(response.provider, "provider-native");
         assert_eq!(response.results.len(), 1);
         assert_eq!(response.results[0].title, "Rust");
     }
 
     #[test]
-    fn model_native_search_without_provider_route_is_unavailable() {
-        let bridge = ServiceBridge::new(
-            Some(test_model_native_bridge),
-            std::ptr::null_mut(),
-            bcode_plugin_sdk::ServiceCancellation::default(),
-        );
-        let request = serde_json::from_value::<SearchRequest>(json!({"query": "rust"}))
-            .expect("search request");
-        let error = search_model_native(&request, &bridge, "call-native", &json!({}))
-            .expect_err("missing provider must not dispatch a service request");
-        assert!(matches!(error, WebError::InvalidRequest(_)));
-    }
-
-    extern "C" fn test_model_native_bridge(
-        request_ptr: *const u8,
-        request_len: usize,
-        output_ptr: *mut u8,
-        output_capacity: usize,
-        output_len: *mut usize,
-        _user_data: *mut std::ffi::c_void,
-    ) -> i32 {
-        let request = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
-        let request: ServiceBridgeRequest =
-            serde_json::from_slice(request).expect("bridge request decodes");
-        let ServiceBridgeRequest::InvokeService(request) = request;
-        assert_eq!(request.invocation_id, "call-native");
-        assert_eq!(request.route_id.as_deref(), Some("test-provider-route"));
-        assert_eq!(
-            request.interface_id,
-            bcode_model::contract::INTERFACE_ID_STR
-        );
-        assert_eq!(
-            request.operation,
-            bcode_model::contract::OP_NATIVE_WEB_SEARCH.as_str()
-        );
-        let payload: NativeWebSearchRequest =
-            serde_json::from_value(request.payload).expect("provider contract request decodes");
-        assert_eq!(payload.query, "rust");
-        assert_eq!(payload.max_results, Some(3));
-        let response = ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
-            payload: serde_json::json!({
-                "provider": "provider-native",
-                "results": [{
-                    "title": "Rust",
-                    "url": "https://www.rust-lang.org/",
-                    "snippet": "Rust language"
-                }],
-                "partial": false
-            }),
-        });
-        let encoded = serde_json::to_vec(&response).expect("bridge response encodes");
-        assert!(encoded.len() <= output_capacity);
-        unsafe {
-            std::ptr::copy_nonoverlapping(encoded.as_ptr(), output_ptr, encoded.len());
-            *output_len = encoded.len();
-        }
-        bcode_plugin_sdk::SERVICE_BRIDGE_STATUS_OK
+    fn a_search_the_host_does_not_answer_explains_itself() {
+        let refused = model_native(ServiceOutcome::Unsupported).unwrap_err();
+        assert!(refused.to_string().contains("not supported by this host"));
+        let failed = model_native(ServiceOutcome::failed("service_failed", "quota")).unwrap_err();
+        assert!(failed.to_string().contains("(service_failed): quota"));
+        let ended = model_native(ServiceOutcome::Cancelled).unwrap_err();
+        assert!(matches!(ended, WebError::Cancelled));
     }
 }

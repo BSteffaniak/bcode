@@ -21,6 +21,7 @@ use super::background_interactions;
 use super::background_jobs;
 use super::harness_dispatch;
 use super::native_delegation;
+use super::native_web_search;
 use super::nested_services::{self, Asked, Caller, Owner, Service, ServiceHost};
 use super::worktree_removal;
 use super::{
@@ -206,6 +207,15 @@ async fn answer_service(invocation: ToolInvocation<'_>, asked: Asked) {
                 invocation: &tool.id,
             };
             nested_services::answer_model_host(state, Some(owner), asked).await;
+        }
+        // A search that nobody waits for has no effect.
+        Some(Service::NativeWebSearch) => {
+            asked
+                .serve(|call| async move {
+                    native_web_search::answer(state, session_id, &tool.id, cancel_state, &call)
+                        .await
+                })
+                .await;
         }
         Some(Service::ManagedSession) => {
             let caller = harness_dispatch::ManagedCaller::Invocation {

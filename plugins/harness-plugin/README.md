@@ -117,8 +117,8 @@ repeating a native mutation. A delegate retry first reads the derived child's bi
 confirmed target means the first turn was delivered and is reported as `already_submitted`;
 a prepared target resubmits the byte-identical retained submission. A different invocation never
 re-sends an uncertain mutation; uncertain outcomes are reported with the child `session_id` and a
-hint to poll `harness.result`. Preparation binds the normalized input, host workspace scope,
-resolved instance and route in the descriptor; invocation rejects any change.
+hint to poll `harness.result`. Preparation binds the normalized input, host workspace scope and
+resolved instance in the descriptor; invocation rejects any change.
 
 Delegated control (see `docs/managed-external-sessions.md`) is what allows the parent's
 invocation to address the child: the host admits only the active invocation of the child's
@@ -138,17 +138,13 @@ alone is not execution completion.
 The plugin requests `managed-session/v1` (declared in
 `packages/plugin-sdk/bpdl/managed-session.bpdl`), not the native `harness/v1` service.
 Operations map to `Open`, `Inspect | Observe | Reconcile`, `Submit`, `Respond`, `Interrupt`.
-The callback payload is the JSON form of the contract's `ManagedSessionCall`, validated with
-the contract's own rules (`bcode_plugin_sdk::managed_session`) before it leaves the plugin.
-The response is `ToolInvocationServiceResolution::Responded { payload }` containing a
-serialized `HarnessServiceResponse`; the plugin checks the exact operation/correlation,
+The call carries the contract's `ManagedSessionCall`, validated with the contract's own rules
+(`bcode_plugin_sdk::managed_session`) before it leaves the plugin.
+The response is the contract's `HarnessServiceResponse`; the plugin checks the exact operation/correlation,
 family, binding and generation using `validate_for`, bounds and reserializes it before
 presentation. Public failures never contain raw native diagnostics. No failure retries
 an ambiguous mutation.
 
-Tool preparation requires exactly one host-issued invocation service route and binds
-operation, exact payload and route. The host advertises it in service-routes context v1
-and independently checks authenticated invocation/plugin/target authority on callback.
-Commands have no tool route ID; their correlation is the retained harness request ID,
-not authentication.
-Each callback scope must be authenticated by its host bridge closure.
+Preparation binds the operation and the exact request; it asks the host for no route. The host
+offers the service to tools and commands only, and acts for the plugin, session and invocation it
+admitted itself: a call names none of them.

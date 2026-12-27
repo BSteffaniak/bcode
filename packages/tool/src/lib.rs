@@ -21,11 +21,10 @@ pub use bcode_tool_models::{
 pub use contracts::{
     PreparedToolInvocation, TOOL_ARTIFACT_CONTEXT_SCHEMA, TOOL_ARTIFACT_CONTEXT_SCHEMA_VERSION,
     TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA, TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA_VERSION,
-    TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA, TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA,
-    TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA_VERSION, TOOL_WORKSPACE_CONTEXT_SCHEMA,
-    TOOL_WORKSPACE_CONTEXT_SCHEMA_VERSION, ToolArtifactWriteRequest, ToolArtifactWriteResolution,
-    ToolBcodeRuntimeContext, ToolExecutionOptions, ToolInvocationServiceRequest,
-    ToolInvocationServiceResolution, ToolInvocationServiceRoute, ToolSessionRuntimeContext,
+    TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA, TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA_VERSION,
+    TOOL_WORKSPACE_CONTEXT_SCHEMA, TOOL_WORKSPACE_CONTEXT_SCHEMA_VERSION, ToolArtifactWriteRequest,
+    ToolArtifactWriteResolution, ToolBcodeRuntimeContext, ToolExecutionOptions,
+    ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolSessionRuntimeContext,
 };
 
 pub use interaction::{

@@ -123,6 +123,17 @@ interface model-host {
         terminal: bool,
     }
 
+    /// A web search a tool asks for on its session's behalf.
+    @strict
+    record web-search-request {
+        query: string,
+        @default max_results: u64?,
+        @default site: string?,
+        @default freshness: string?,
+        @default region: string?,
+        @default safe_search: string?,
+    }
+
     /// Check fixed-profile admission without reserving work or invoking a provider.
     command admission() -> model-host-ack;
 
@@ -146,4 +157,9 @@ interface model-host {
 
     /// Release a finished turn; refused while its cleanup is still pending.
     command finish-turn(request: turn-request) -> model-host-ack;
+
+    /// Search the web with the provider of the session's selected model, for the tool the host
+    /// is running. It needs no admitted profile: the host picks the provider and its account,
+    /// and serves the call only when the provider offers its search to tools.
+    command native-web-search(request: web-search-request) -> provider.native-web-search-response;
 }

@@ -814,12 +814,6 @@ async fn queue_service_is_not_a_public_or_invocation_routing_capability() {
     )
     .await;
     assert!(discovered.is_err());
-    assert!(
-        crate::managed_callback_route_refusal(
-            bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR
-        )
-        .is_some()
-    );
 }
 
 #[tokio::test]

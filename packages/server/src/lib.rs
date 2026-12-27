@@ -83,6 +83,7 @@ mod model_ignores;
 mod model_request_target;
 #[cfg(test)]
 mod native_delegation_tests;
+mod native_web_search;
 mod nested_services;
 mod page_resources;
 mod permission_mode;
@@ -249,10 +250,10 @@ use bcode_agent_profile::{
 use bcode_agent_runtime::{
     AgentRuntime, ArtifactCommitGuard, CancellationToken, InvocationArtifactSink,
     InvocationCancellation, InvocationCapabilityFuture, InvocationExchangeBroker,
-    InvocationInputRouter, InvocationScope, InvocationServiceRouter, PreparationScope,
-    RegisteredTool, RuntimeError, RuntimeFuture, ScopedTurnEvent, ToolAuthorizationCoordinator,
-    ToolAuthorizationDecision, ToolAuthorizationRequest, ToolCatalog, ToolInvoker, ToolRoundState,
-    ToolSource, TurnEventSink, TurnGeneration, TurnScope, UnifiedToolCatalog,
+    InvocationInputRouter, InvocationScope, PreparationScope, RegisteredTool, RuntimeError,
+    RuntimeFuture, ScopedTurnEvent, ToolAuthorizationCoordinator, ToolAuthorizationDecision,
+    ToolAuthorizationRequest, ToolCatalog, ToolInvoker, ToolRoundState, ToolSource, TurnEventSink,
+    TurnGeneration, TurnScope, UnifiedToolCatalog,
 };
 use bcode_ipc::{
     ClientRuntimeContext, CodecError, DaemonStatus, EnvelopeKind, ErrorResponse, Event,
@@ -267,11 +268,9 @@ use bcode_model::{
     ModelMessage, ModelParameters, ModelTurnRequest, ProviderTurnEvent, ReasoningEffort,
     TokenUsage, ToolCallRequestPolicy, ToolChoice,
 };
-use bcode_plugin::{
-    PluginInvocationBridge, PluginInvocationScope, StreamingServiceInvocationEvent,
-};
+use bcode_plugin::{PluginInvocationScope, StreamingServiceInvocationEvent};
 use bcode_plugin_sdk::path::{display, display_from_current_dir};
-use bcode_plugin_sdk::{NestedCall, ServiceBridgeRequest, ServiceBridgeResponse, ServiceOutcome};
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 use bcode_session::{
     AppendToolCallRequestedInput, CatalogLoadStatus, SessionManager,
     lease::SessionLeaseOwnerContext,
@@ -298,9 +297,8 @@ use bcode_tool::{
     ToolDefinition as ServiceToolDefinition, ToolExchangeRequest, ToolExchangeResolution,
     ToolInvocationDescriptor, ToolInvocationInput, ToolInvocationInputResolution,
     ToolInvocationRequest, ToolInvocationResponse,
-    ToolInvocationResult as ServiceToolInvocationResult, ToolInvocationServiceRequest,
-    ToolInvocationServiceResolution, ToolPreparationRequest, ToolPreparationResponse,
-    ToolResultContent,
+    ToolInvocationResult as ServiceToolInvocationResult, ToolPreparationRequest,
+    ToolPreparationResponse, ToolResultContent,
 };
 use futures::{FutureExt as _, StreamExt};
 use runtime_work::{CancellationHandle, RuntimeWorkManager, RuntimeWorkSpec};
@@ -29574,84 +29572,6 @@ fn tool_error(output: impl Into<String>) -> ToolInvocationResponse {
     }
 }
 
-const MAX_INVOCATION_SERVICE_OPERATIONS: usize = 32;
-const MAX_INVOCATION_SERVICE_IDENTIFIER_BYTES: usize = 128;
-
-async fn invocation_service_routes(
-    state: &ServerState,
-    session_id: SessionId,
-) -> Vec<ServerInvocationServiceRoute> {
-    let selection = session_model_selection(state, session_id).await;
-    invocation_service_routes_for(state, selection)
-}
-
-fn invocation_service_routes_for(
-    state: &ServerState,
-    selection: SessionModelSelection,
-) -> Vec<ServerInvocationServiceRoute> {
-    provider_invocation_service_routes(state, selection)
-}
-
-fn provider_invocation_service_routes(
-    state: &ServerState,
-    selection: SessionModelSelection,
-) -> Vec<ServerInvocationServiceRoute> {
-    let target_plugin_id = selection.provider_plugin_id.or_else(|| {
-        state
-            .plugins
-            .registry()
-            .service_registry()
-            .unique_provider(bcode_model::contract::INTERFACE_ID_STR)
-            .ok()
-            .map(str::to_owned)
-    });
-    let Some(target_plugin_id) = target_plugin_id else {
-        return Vec::new();
-    };
-    let operations = state
-        .plugins
-        .registry()
-        .manifests()
-        .get(&target_plugin_id)
-        .and_then(|manifest| {
-            manifest
-                .services
-                .iter()
-                .find(|service| service.interface_id == bcode_model::contract::INTERFACE_ID_STR)
-        })
-        .map_or_default(|service| service.invocation_operations.clone());
-    if operations.is_empty()
-        || operations.len() > MAX_INVOCATION_SERVICE_OPERATIONS
-        || operations.iter().any(|operation| {
-            operation.is_empty() || operation.len() > MAX_INVOCATION_SERVICE_IDENTIFIER_BYTES
-        })
-        || operations.iter().collect::<BTreeSet<_>>().len() != operations.len()
-    {
-        return Vec::new();
-    }
-    vec![ServerInvocationServiceRoute {
-        advertised: bcode_tool::ToolInvocationServiceRoute {
-            route_id: format!(
-                "service-route:{target_plugin_id}:{}",
-                bcode_model::contract::INTERFACE_ID_STR
-            ),
-            interface_id: bcode_model::contract::INTERFACE_ID_STR.to_owned(),
-            operations,
-        },
-        target_plugin_id: Some(target_plugin_id),
-        payload_overlay: serde_json::json!({
-            "provider_context": selection.provider_context,
-        }),
-    }]
-}
-
-#[derive(Debug)]
-struct ServerInvocationServiceRoute {
-    advertised: bcode_tool::ToolInvocationServiceRoute,
-    target_plugin_id: Option<String>,
-    payload_overlay: serde_json::Value,
-}
-
 fn workspace_host_context_entry(
     working_directory: &Path,
     workspace_id: Option<&str>,
@@ -29760,16 +29680,7 @@ async fn invocation_service_host_context_with(
     let selection = session_model_selection(state, session_id).await;
     let session_runtime =
         session_runtime_host_context_entry(state, session_id, &selection, overrides).await;
-    let routes = invocation_service_routes_for(state, selection)
-        .into_iter()
-        .map(|route| route.advertised)
-        .collect::<Vec<_>>();
     let mut context = vec![
-        bcode_tool::ToolHostContextEntry {
-            schema: bcode_tool::TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA.to_owned(),
-            schema_version: 1,
-            payload: serde_json::to_value(routes).unwrap_or(serde_json::Value::Null),
-        },
         workspace_host_context_entry(working_directory, Some(&session_id.to_string()))?,
         session_runtime,
     ];
@@ -32510,54 +32421,6 @@ fn tool_invocation_metric_labels(
     labels
 }
 
-struct ServerPluginBridgeCall {
-    request: ServiceBridgeRequest,
-    response: std::sync::mpsc::SyncSender<Result<ServiceBridgeResponse, String>>,
-}
-
-fn server_plugin_bridge() -> (
-    PluginInvocationBridge,
-    mpsc::UnboundedReceiver<ServerPluginBridgeCall>,
-) {
-    let (sender, receiver) = mpsc::unbounded_channel::<ServerPluginBridgeCall>();
-    let bridge = PluginInvocationBridge::new(move |request, cancellation| {
-        request_server_plugin_bridge(&sender, request, &cancellation)
-    });
-    (bridge, receiver)
-}
-
-fn request_server_plugin_bridge(
-    sender: &mpsc::UnboundedSender<ServerPluginBridgeCall>,
-    request: ServiceBridgeRequest,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
-) -> Result<ServiceBridgeResponse, String> {
-    let (response, response_receiver) = std::sync::mpsc::sync_channel(1);
-    sender
-        .send(ServerPluginBridgeCall { request, response })
-        .map_err(|_| "server invocation bridge closed".to_string())?;
-    loop {
-        if cancellation.is_cancelled() {
-            return Err("server invocation bridge cancelled".to_string());
-        }
-        match response_receiver.recv_timeout(Duration::from_millis(10)) {
-            Ok(response) => return response,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("server invocation bridge response closed".to_string());
-            }
-        }
-    }
-}
-
-fn managed_callback_route_refusal(route_id: &str) -> Option<ToolInvocationServiceResolution> {
-    (route_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
-        || route_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR)
-        .then(|| ToolInvocationServiceResolution::Failed {
-            code: "managed_session_invocation_context_required".into(),
-            message: "managed sessions require the authenticated plugin callback".into(),
-        })
-}
-
 struct ServerInputRouter<'a> {
     invocation_id: &'a str,
     inputs: &'a Mutex<mpsc::Receiver<ToolInvocationInput>>,
@@ -32801,167 +32664,6 @@ where
     }))
 }
 
-struct ServerServiceRouter<'a> {
-    state: &'a ServerState,
-    session_id: SessionId,
-    call: &'a bcode_model::ToolCall,
-    cancel_state: &'a TurnCancelState,
-}
-
-impl<'a> ServerServiceRouter<'a> {
-    const fn new(
-        state: &'a ServerState,
-        session_id: SessionId,
-        call: &'a bcode_model::ToolCall,
-        cancel_state: &'a TurnCancelState,
-    ) -> Self {
-        Self {
-            state,
-            session_id,
-            call,
-            cancel_state,
-        }
-    }
-}
-
-fn invalid_routed_service_payload() -> ToolInvocationServiceResolution {
-    ToolInvocationServiceResolution::Failed {
-        code: "invalid_request".to_owned(),
-        message: "routed service payload must be a JSON object".to_owned(),
-    }
-}
-
-impl InvocationServiceRouter for ServerServiceRouter<'_> {
-    fn invoke(
-        &self,
-        request: ToolInvocationServiceRequest,
-    ) -> InvocationCapabilityFuture<'_, ToolInvocationServiceResolution> {
-        Box::pin(async move {
-            if request.invocation_id != self.call.id {
-                return ToolInvocationServiceResolution::Failed {
-                    code: "invocation_id_mismatch".to_string(),
-                    message: "service request does not belong to the active invocation".to_string(),
-                };
-            }
-            if self.cancel_state.is_cancelled() {
-                return ToolInvocationServiceResolution::Cancelled;
-            }
-            let Some(route_id) = request.route_id.as_deref() else {
-                return ToolInvocationServiceResolution::Unsupported;
-            };
-            if let Some(refusal) = managed_callback_route_refusal(route_id) {
-                return refusal;
-            }
-            let Some(route) = invocation_service_routes(self.state, self.session_id)
-                .await
-                .into_iter()
-                .find(|route| {
-                    route.advertised.route_id == route_id
-                        && route.advertised.interface_id == request.interface_id
-                        && route
-                            .advertised
-                            .operations
-                            .iter()
-                            .any(|operation| operation == &request.operation)
-                })
-            else {
-                return ToolInvocationServiceResolution::Unsupported;
-            };
-            let Some(mut payload) = request.payload.as_object().cloned() else {
-                return invalid_routed_service_payload();
-            };
-            if let Some(overlay) = route.payload_overlay.as_object() {
-                payload.extend(overlay.clone());
-            }
-            let target_plugin_id = match route.target_plugin_id {
-                Some(plugin_id) => plugin_id,
-                None => match self
-                    .state
-                    .plugins
-                    .registry()
-                    .service_registry()
-                    .unique_provider(&request.interface_id)
-                {
-                    Ok(plugin_id) => plugin_id.to_owned(),
-                    Err(_) => return ToolInvocationServiceResolution::Unsupported,
-                },
-            };
-            let routed_payload = serde_json::Value::Object(payload);
-            let scope =
-                active_plugin_scope_for_tool_call(self.state, self.session_id, &self.call.id).await;
-            let service = routed_service_call(
-                self.state,
-                target_plugin_id,
-                request.interface_id,
-                request.operation,
-                routed_payload,
-                scope,
-            );
-            let response = tokio::select! {
-                biased;
-                () = self.cancel_state.cancelled() => {
-                    return ToolInvocationServiceResolution::Cancelled;
-                }
-                response = service => response,
-            };
-            if self.cancel_state.is_cancelled() {
-                return ToolInvocationServiceResolution::Cancelled;
-            }
-            match response {
-                Ok(payload) => ToolInvocationServiceResolution::Responded { payload },
-                Err(message) => ToolInvocationServiceResolution::Failed {
-                    code: "service_failed".to_string(),
-                    message,
-                },
-            }
-        })
-    }
-}
-
-/// Forward one routed nested service request to its provider.
-///
-/// Routed requests carry JSON payloads. A provider of a BPDL-generated contract takes its
-/// checked frames instead, so a routed model-provider operation is decoded into its typed
-/// request, sent as the generated frame, and its typed response returned as JSON.
-async fn routed_service_call(
-    state: &ServerState,
-    target_plugin_id: String,
-    interface_id: String,
-    operation: String,
-    payload: serde_json::Value,
-    scope: PluginInvocationScope,
-) -> Result<serde_json::Value, String> {
-    if interface_id != bcode_model::contract::INTERFACE_ID_STR {
-        return state
-            .plugins
-            .invoke_service_json_scoped::<_, serde_json::Value>(
-                &target_plugin_id,
-                interface_id,
-                operation,
-                &payload,
-                scope,
-            )
-            .await
-            .map_err(|error| error.to_string());
-    }
-    if operation != bcode_model::contract::OP_NATIVE_WEB_SEARCH.as_str() {
-        return Err(format!(
-            "model-provider operation {operation} is not routable to tools"
-        ));
-    }
-    let request: bcode_model::NativeWebSearchRequest =
-        serde_json::from_value(payload).map_err(|error| error.to_string())?;
-    let response =
-        invoke_model_provider_scoped::<bcode_model::contract::client::NativeWebSearchEndpoint>(
-            state,
-            Some(target_plugin_id),
-            bcode_model::contract::client::NativeWebSearchRequest { request },
-            scope,
-        )
-        .await?;
-    serde_json::to_value(response).map_err(|error| error.to_string())
-}
-
 /// A live exchange ended without its producer transaction (cancellation, consumer loss,
 /// or an ephemeral answer). Storage refuses a bare resolution for a durable wait, so the
 /// ending commits through the producer and the invocation continues with what committed.
@@ -33118,21 +32820,6 @@ impl InvocationExchangeBroker for ServerExchangeBroker<'_> {
             resolution
         })
     }
-}
-
-async fn resolve_server_plugin_bridge_request(
-    state: &Arc<ServerState>,
-    session_id: SessionId,
-    call: &bcode_model::ToolCall,
-    request: ServiceBridgeRequest,
-    cancel_state: &TurnCancelState,
-) -> Result<ServiceBridgeResponse, String> {
-    Ok(match request {
-        ServiceBridgeRequest::InvokeService(request) => {
-            let router = ServerServiceRouter::new(state, session_id, call, cancel_state);
-            ServiceBridgeResponse::Service(router.invoke(request).await)
-        }
-    })
 }
 
 async fn write_plugin_artifact(
@@ -33567,7 +33254,6 @@ async fn invoke_plugin_tool_transport(
     } else {
         active_plugin_scope_for_tool_call(state, session_id, &call.id).await
     };
-    let (bridge, bridge_requests) = server_plugin_bridge();
     let (host, host_calls) = invocation_host::tool_host();
     let mut host_answers = Box::pin(
         invocation_host::serve(
@@ -33584,8 +33270,6 @@ async fn invoke_plugin_tool_transport(
         )
         .fuse(),
     );
-    let mut bridge_requests = Some(bridge_requests);
-    let mut bridge_resolutions = futures::stream::FuturesUnordered::new();
     let mut invocation = state
         .plugins
         .invoke_service_with_events_and_bridge_scoped(
@@ -33594,7 +33278,7 @@ async fn invoke_plugin_tool_transport(
             request.operation,
             request.payload,
             scope,
-            Some(bridge.with_host(host)),
+            Some(nested_services::typed_only(host)),
         )
         .await
         .map_err(|error| ToolTransportFailure::runtime(&error))?;
@@ -33621,7 +33305,6 @@ async fn invoke_plugin_tool_transport(
             biased;
             () = cancel_state.cancelled() => {
                 invocation.cancel.cancel();
-                drop(bridge_resolutions);
                 drop(host_answers);
                 input_receiver.lock().await.close();
                 let response = settle_cancelled_plugin_tool(&mut invocation, invocation_scope).await;
@@ -33639,7 +33322,6 @@ async fn invoke_plugin_tool_transport(
                 }
             } => {
                 invocation.cancel.cancel();
-                drop(bridge_resolutions);
                 drop(host_answers);
                 input_receiver.lock().await.close();
                 let response = settle_cancelled_plugin_tool(&mut invocation, invocation_scope).await;
@@ -33649,29 +33331,6 @@ async fn invoke_plugin_tool_transport(
                 }
                 return Ok(response);
             }
-            bridge_call = async {
-                bridge_requests
-                    .as_mut()
-                    .expect("guarded bridge receiver")
-                    .recv()
-                    .await
-            }, if bridge_requests.is_some() => {
-                if let Some(bridge_call) = bridge_call {
-                    bridge_resolutions.push(async move {
-                        let resolution = resolve_server_plugin_bridge_request(
-                            state,
-                            session_id,
-                            call,
-                            bridge_call.request,
-                            cancel_state,
-                        ).await;
-                        let _ = bridge_call.response.send(resolution);
-                    });
-                } else {
-                    bridge_requests = None;
-                }
-            }
-            _ = bridge_resolutions.next(), if !bridge_resolutions.is_empty() => {}
             () = &mut host_answers => {}
             event = invocation.next_event() => {
                 match event.map_err(|error| ToolTransportFailure::runtime(&error))? {
@@ -33697,7 +33356,6 @@ async fn invoke_plugin_tool_transport(
             }
         }
     };
-    drop(bridge_resolutions);
     drop(host_answers);
     input_receiver.lock().await.close();
     while !cancel_state.is_cancelled()
@@ -42604,6 +42262,22 @@ abi_version = 5
         );
     }
 
+    /// A tool's call for a web search by its session's model provider.
+    fn web_search_call(query: &str) -> NestedCall {
+        use bcode_model::host_operation::contract::{WebSearchRequest, client};
+        NestedCall::new::<client::NativeWebSearchEndpoint>(&client::NativeWebSearchRequest {
+            request: WebSearchRequest {
+                query: query.into(),
+                max_results: None,
+                site: None,
+                freshness: None,
+                region: None,
+                safe_search: None,
+            },
+        })
+        .expect("web search call")
+    }
+
     fn non_returning_search_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
         const MANIFEST: &str = r#"
 id = "test.non-returning-search-provider"
@@ -42636,7 +42310,7 @@ library = "test"
     }
 
     #[tokio::test]
-    async fn server_nested_service_router_aborts_blocked_provider_call_on_cancellation() {
+    async fn a_blocked_provider_search_ends_with_its_turn() {
         NON_RETURNING_SEARCH_STARTED.store(false, Ordering::SeqCst);
         NON_RETURNING_SEARCH_RELEASED.store(false, Ordering::SeqCst);
         NON_RETURNING_SEARCH_FINISHED.store(false, Ordering::SeqCst);
@@ -42655,29 +42329,17 @@ library = "test"
         state.selected_provider_plugin_id = Some("test.non-returning-search-provider".to_string());
         let task_state = Arc::new(state);
         let session_id = SessionId::new();
-        let call = bcode_model::ToolCall {
-            id: "search-call".to_string(),
-            name: "web.search".to_string(),
-            arguments: serde_json::Value::Null,
-        };
         let cancel_state = Arc::new(TurnCancelState::default());
         let task_cancel = Arc::clone(&cancel_state);
         let task = tokio::spawn(async move {
-            ServerServiceRouter::new(task_state.as_ref(), session_id, &call, task_cancel.as_ref())
-                .invoke(ToolInvocationServiceRequest {
-                    invocation_id: "search-call".to_string(),
-                    request_id: "search-request".to_string(),
-                    route_id: Some(
-                        "service-route:test.non-returning-search-provider:model-provider/v1"
-                            .to_owned(),
-                    ),
-                    interface_id: bcode_model::contract::INTERFACE_ID_STR.to_string(),
-                    operation: bcode_model::contract::OP_NATIVE_WEB_SEARCH
-                        .as_str()
-                        .to_string(),
-                    payload: serde_json::json!({"query": "rust"}),
-                })
-                .await
+            native_web_search::answer(
+                task_state.as_ref(),
+                session_id,
+                "search-call",
+                task_cancel.as_ref(),
+                &web_search_call("rust"),
+            )
+            .await
         });
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -42690,9 +42352,9 @@ library = "test"
         cancel_state.close();
         let resolution = tokio::time::timeout(Duration::from_millis(100), task)
             .await
-            .expect("nested service router must abort locally")
-            .expect("router task should not panic");
-        assert_eq!(resolution, ToolInvocationServiceResolution::Cancelled);
+            .expect("the search must end locally")
+            .expect("the search should not panic");
+        assert_eq!(resolution, ServiceOutcome::Cancelled);
         assert!(!NON_RETURNING_SEARCH_FINISHED.load(Ordering::SeqCst));
 
         NON_RETURNING_SEARCH_RELEASED.store(true, Ordering::SeqCst);
@@ -43540,42 +43202,6 @@ library = "test"
             ToolArtifactWriteResolution::Cancelled
         );
     }
-    #[test]
-    fn server_plugin_bridge_round_trips_requests_without_async_runtime_blocking() {
-        let (sender, mut requests) = mpsc::unbounded_channel();
-        let request =
-            ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: "call".to_string(),
-                request_id: "nested".to_string(),
-                route_id: None,
-                interface_id: "test/v1".to_string(),
-                operation: "run".to_string(),
-                payload: serde_json::Value::Null,
-            });
-        let worker = std::thread::spawn(move || {
-            request_server_plugin_bridge(
-                &sender,
-                request,
-                &bcode_plugin_sdk::ServiceCancellation::default(),
-            )
-            .expect("bridge response")
-        });
-        let call = requests.blocking_recv().expect("bridge request");
-        call.response
-            .send(Ok(ServiceBridgeResponse::Service(
-                ToolInvocationServiceResolution::Responded {
-                    payload: serde_json::json!({"ok": true}),
-                },
-            )))
-            .expect("bridge response delivery");
-
-        assert!(matches!(
-            worker.join().expect("bridge worker"),
-            ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded { payload })
-                if payload == serde_json::json!({"ok": true})
-        ));
-    }
-
     #[tokio::test]
     async fn server_exchange_rejects_wrong_invocation_before_registering_interaction() {
         let state = Arc::new(test_server_state(SessionManager::default()));
@@ -59353,10 +58979,6 @@ library = "libbcode_shell_plugin.dylib"
         let (tool, preparation) = prepare_server_tool(&state, session_id, &call)
             .await
             .expect("prepare web search through generic host context");
-        assert_eq!(
-            preparation.descriptor["model_provider_route_id"],
-            "service-route:bcode.fake-provider:model-provider/v1"
-        );
         let policy_metadata =
             tool_policy_authorization_metadata(&preparation.authorization, &call.name)
                 .expect("web search policy");
@@ -59379,7 +59001,7 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[tokio::test]
-    async fn server_service_router_routes_model_native_search_and_validates_identity() {
+    async fn the_provider_of_the_session_searches_the_web_for_its_tools() {
         let sessions = SessionManager::default();
         let summary = sessions
             .create_session(Some("service".to_string()), test_working_directory())
@@ -59395,50 +59017,37 @@ library = "libbcode_shell_plugin.dylib"
                 ..SessionModelSelection::default()
             },
         );
-        let call = bcode_model::ToolCall {
-            id: "service-call".to_string(),
-            name: "web.search".to_string(),
-            arguments: serde_json::Value::Null,
-        };
         let cancel_state = TurnCancelState::default();
-        let (router,) = (ServerServiceRouter::new(
-            &state,
-            session_id,
-            &call,
-            &cancel_state,
-        ),);
-        let resolution = router
-            .invoke(ToolInvocationServiceRequest {
-                invocation_id: call.id.clone(),
-                request_id: "native-search".to_string(),
-                route_id: Some("service-route:bcode.fake-provider:model-provider/v1".to_owned()),
-                interface_id: bcode_model::contract::INTERFACE_ID_STR.to_string(),
-                operation: bcode_model::contract::OP_NATIVE_WEB_SEARCH
-                    .as_str()
-                    .to_string(),
-                payload: serde_json::json!({"query": "rust"}),
-            })
-            .await;
-        let ToolInvocationServiceResolution::Responded { payload } = resolution else {
-            panic!("expected service response, got {resolution:?}");
+        let ask = |session| {
+            let (state, cancel_state) = (&state, &cancel_state);
+            async move {
+                let call = web_search_call("rust");
+                native_web_search::answer(state, session, "call", cancel_state, &call).await
+            }
         };
-        assert_eq!(payload["provider"], "fake-native");
-        assert_eq!(payload["results"][0]["title"], "Result for rust");
+        let ServiceOutcome::Responded { response } = ask(session_id).await else {
+            panic!("expected a search");
+        };
+        let found = bcode_plugin_sdk::decode_endpoint_response_payload::<
+            bcode_model::host_operation::contract::client::NativeWebSearchEndpoint,
+        >(&response)
+        .expect("search response");
+        assert_eq!(found.provider, "fake-native");
+        assert_eq!(found.results[0].title, "Result for rust");
 
-        assert!(matches!(
-            router
-                .invoke(ToolInvocationServiceRequest {
-                    invocation_id: "wrong-call".to_string(),
-                    request_id: "wrong".to_string(),
-                    route_id: Some("service-route:bcode.fake-provider:model-provider/v1".to_owned()),
-                    interface_id: bcode_model::contract::INTERFACE_ID_STR.to_string(),
-                    operation: bcode_model::contract::OP_NATIVE_WEB_SEARCH.as_str().to_string(),
-                    payload: serde_json::json!({"query": "rust"}),
-                })
-                .await,
-            ToolInvocationServiceResolution::Failed { code, .. }
-                if code == "invocation_id_mismatch"
-        ));
+        // The session's provider decides, also when another one offers searches.
+        let other = SessionId::new();
+        state.session_model_selections.lock().await.insert(
+            other,
+            SessionModelSelection {
+                provider_plugin_id: Some("example.not-loaded".to_string()),
+                ..SessionModelSelection::default()
+            },
+        );
+        assert_eq!(ask(other).await, ServiceOutcome::Unsupported);
+        cancel_state.close();
+        assert_eq!(ask(session_id).await, ServiceOutcome::Cancelled);
+        drop(state);
     }
 
     fn test_server_state_with_fake_provider_and_filesystem(

@@ -42,6 +42,11 @@ fn calls() -> Vec<(Service, NestedCall)> {
             provider_auth::OP_UPDATE_CREDENTIALS,
         ),
         (
+            Service::NativeWebSearch,
+            model_host::INTERFACE_ID_STR,
+            model_host::OP_NATIVE_WEB_SEARCH,
+        ),
+        (
             Service::Admission,
             process_admission::INTERFACE_ID_STR,
             process_admission::OP_AUTHORIZE,
@@ -109,6 +114,7 @@ fn each_kind_of_invocation_reaches_only_its_own_services() {
             &[
                 Service::Judgement,
                 Service::ModelHost,
+                Service::NativeWebSearch,
                 Service::Admission,
                 Service::ReadAdmission,
                 Service::WorktreeRemoval,
