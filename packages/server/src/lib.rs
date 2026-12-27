@@ -69207,7 +69207,11 @@ library = "libbcode_shell_plugin.dylib"
                     let stream = stream.expect("client connection");
                     let state = Arc::clone(&state);
                     clients.spawn(async move {
-                        handle_client(stream, state).await.expect("handle client");
+                        match handle_client(stream, state).await {
+                            // As with the daemon, a client that hangs up ends only itself.
+                            Err(ServerError::Codec(error)) if is_expected_disconnect(&error) => {}
+                            result => result.expect("handle client"),
+                        }
                     });
                 }
             }
