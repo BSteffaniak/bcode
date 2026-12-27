@@ -283,7 +283,8 @@ interface agent-profile {
         shell: shell-policy-diagnostic?,
         /// A denial that holds only because the policy cannot tell exactly what the command
         /// does. Interactive callers ask the person instead (and permission bypass allows
-        /// it), unless the agent declares itself read-only.
+        /// it), unless the agent declares itself read-only. Also set for a question that is
+        /// asked because of `configuration_problem`.
         @default uncertain: bool,
         /// Resources an asked operation reaches (the URLs it fetches), for the approval to
         /// show.
@@ -298,6 +299,12 @@ interface agent-profile {
         /// certain, and only `never_asks` made it a denial. Not set for a denial that holds
         /// through uncertainty.
         @default would_ask: bool,
+        /// Why a part of the permission configuration cannot be read, when one cannot. Calls
+        /// that change something then ask, whatever the readable part allows, and so do those
+        /// that only read when the entry could forbid reading. `uncertain` is set for them, and
+        /// with `never_asks` they are denied without `would_ask`: no approval given beforehand
+        /// answers that question.
+        @default configuration_problem: string?,
     }
 
     /// Asks which paths found by an authorized read call it may read.

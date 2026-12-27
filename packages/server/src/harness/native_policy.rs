@@ -13,7 +13,8 @@
 //! A native agent asks only for what its own permission settings do not allow. A harness that
 //! can hold a native tool call back reports each one before those settings apply, and
 //! [`judge_calls`] stops what the agent's rules deny. It allows nothing: what no rule denies is
-//! left to the native settings.
+//! left to the native settings. While a part of the rules cannot be read, a question is not left
+//! to them, because the unreadable part may deny the call.
 //!
 //! Decisions are made before the page that raised the approval is committed and are committed
 //! with it, so an approval the host answers is never offered to the user, and the answer (with
@@ -229,7 +230,8 @@ fn bounded_reason(reason: &str) -> String {
 
 /// What the session's rules say about native tool calls that wait. Bypass, and tools that no
 /// declaration covers, leave a call to the native agent's own settings, as does whatever the rules
-/// do not deny. A call that the rules cannot judge for certain is asked for.
+/// do not deny. A call that the rules cannot judge for certain, also because a part of them cannot
+/// be read, is asked for.
 pub async fn judge_calls(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
@@ -279,7 +281,8 @@ pub fn ask_for_calls(calls: &[HarnessNativeCall]) -> Vec<HarnessNativeVerdict> {
 
 /// The verdict for a call that the policy answered with `response`; `None` when it could not
 /// judge the call. Only a definite denial denies. One that holds through uncertainty is asked for,
-/// and the native request is then decided like any other.
+/// and the native request is then decided like any other. So is a question while a part of the
+/// configuration cannot be read.
 fn call_decision(
     response: Option<bcode_agent_profile::EvaluateToolCallResponse>,
 ) -> (HarnessNativeVerdictKind, Option<String>) {
@@ -288,6 +291,13 @@ fn call_decision(
     };
     match response.decision {
         AgentDecision::Deny if response.uncertain => (HarnessNativeVerdictKind::Ask, None),
+        // The part that cannot be read may deny the call, so the native settings must not answer.
+        AgentDecision::Ask if response.configuration_problem.is_some() => {
+            (HarnessNativeVerdictKind::Ask, None)
+        }
+        AgentDecision::Deny if response.would_ask && response.configuration_problem.is_some() => {
+            (HarnessNativeVerdictKind::Ask, None)
+        }
         // The denial stands in for a question, which the native settings may answer.
         AgentDecision::Deny if response.would_ask => (HarnessNativeVerdictKind::Pass, None),
         AgentDecision::Deny => {
@@ -341,7 +351,8 @@ struct Evaluation {
     read_only: bool,
 }
 
-/// Evaluate `operation` of a native tool under the session's agent.
+/// Evaluate `operation` of a native tool under the session's agent, and tell the session when a
+/// part of its rules cannot be read.
 ///
 /// # Errors
 /// When the policy could not be evaluated: whether the agent refuses instead of asking.
@@ -390,6 +401,12 @@ async fn evaluate(
     .await
     .map(bcode_agent_profile::EvaluateToolCallResponse::from)
     .map_err(|_| config.refuses_instead_of_asking(&agent_id))?;
+    crate::session_notices::show_permission_problem(
+        state,
+        session_id,
+        response.configuration_problem.as_deref(),
+    )
+    .await;
     let read_only = response.uncertain
         && crate::agent_declares_read_only(state, Some(&config), &agent_id).await;
     Ok(Evaluation {

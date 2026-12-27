@@ -276,6 +276,7 @@ impl From<EvaluateToolCallResponse> for wire::EvaluateToolCallResponse {
             remember_options: into_all(value.remember_options),
             never_asks: value.never_asks,
             would_ask: value.would_ask,
+            configuration_problem: value.configuration_problem,
         }
     }
 }
@@ -291,6 +292,7 @@ impl From<wire::EvaluateToolCallResponse> for EvaluateToolCallResponse {
             remember_options: into_all(value.remember_options),
             never_asks: value.never_asks,
             would_ask: value.would_ask,
+            configuration_problem: value.configuration_problem,
         }
     }
 }
@@ -458,6 +460,7 @@ mod tests {
             ],
             never_asks: true,
             would_ask: true,
+            configuration_problem: None,
         };
         assert_eq!(
             EvaluateToolCallResponse::from(wire::EvaluateToolCallResponse::from(response.clone())),
