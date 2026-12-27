@@ -15,6 +15,7 @@ mod claude;
 pub mod cli;
 mod config;
 mod copy;
+mod credentials;
 mod ending;
 mod find;
 #[cfg(test)]

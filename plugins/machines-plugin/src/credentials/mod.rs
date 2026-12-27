@@ -1,0 +1,1403 @@
+//! The credentials that this computer made for machines: which there are, who has them, and how one is
+//! replaced or ended.
+//!
+//! The plugin that owns a service makes, checks and ends its kind of credential, through
+//! `machine-credential/v1`. This keeps them, gives them to machines and remembers which machine has
+//! which. A secret goes to a plugin as the path of a private file, and nowhere else.
+mod ledger;
+mod placed;
+
+use crate::{
+    choose::{AT_ONCE, One, at_once},
+    cli::{now, printable, printable_lines},
+    ending::{self, Lost},
+    look,
+    overview::look_at,
+    providers::{DESCRIBE_LIMIT, Host, Provider, Providers, call},
+    record::Record,
+    setup,
+};
+use bcode_machine_models::{
+    Ending, Losses, Machine, MachineProviderInfo,
+    credential::{
+        CredentialCheck, CredentialCheckRequest, CredentialCreateRequest, CredentialEnd,
+        CredentialKind, CredentialProgram, CredentialRevokeRequest, CredentialRevoked,
+        CredentialStanding, CredentialSteps, client as api,
+    },
+};
+use clap::{Args, Subcommand};
+use futures_util::future::BoxFuture;
+use ledger::{Entry, How};
+use placed::{Has, Holder, Secret, Standing, survey, swap};
+pub use placed::{Slot, given, giving};
+use serde::Serialize;
+use std::{
+    collections::BTreeSet,
+    io::{IsTerminal as _, Write as _},
+    process::Stdio,
+    time::{Duration, SystemTime},
+};
+use tokio::process::Command;
+
+/// How long signing in on a machine may take to try.
+const TRY_LIMIT: Duration = Duration::from_mins(3);
+/// Precedes the exit status of that.
+const TRIED: &str = "--- tried: ";
+/// From when on a machine's user is told that a credential ends.
+const SOON: u64 = 14 * 86_400;
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct Arguments {
+    #[arg(long)]
+    json: bool,
+    #[command(subcommand)]
+    action: Option<Action>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Action {
+    /// Make a new credential, give it to the machines that have the old one, and end the old one.
+    ///
+    /// The old one is only ended when the new one works on every running machine that had it. When
+    /// that is not so yet, the same command goes on later. Stopped machines get the new one when
+    /// they start.
+    Replace {
+        /// Its kind, as `bcode machine credentials` shows it.
+        kind: String,
+        /// Do not ask before the old one is ended.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// End a credential at its service at once, as when somebody else may have seen it.
+    ///
+    /// Then it is deleted here and on every machine that can be reached. It cannot be brought back.
+    Revoke {
+        /// Its kind or its fingerprint, as `bcode machine credentials` shows them.
+        #[arg(value_name = "KIND")]
+        which: String,
+        /// Do not ask, whatever stops working.
+        #[arg(long, short)]
+        yes: bool,
+        /// You ended it on the page of its service.
+        #[arg(long)]
+        done: bool,
+    },
+}
+
+pub async fn run(providers: &Providers<'_>, arguments: Arguments) -> Result<(), String> {
+    match arguments.action {
+        None => show(providers, arguments.json).await,
+        Some(Action::Replace { kind, yes }) => {
+            replace(providers, &kind, yes, &|kind| Box::pin(obtain(kind))).await
+        }
+        Some(Action::Revoke { which, yes, done }) => revoke(providers, &which, yes, done).await,
+    }
+}
+
+/// Text of a service or a machine must not control this terminal.
+fn say(text: &str) {
+    println!("{}", printable_lines(text));
+}
+
+/// One kind of credential, with the plugin that owns its service.
+struct Kind<'a> {
+    host: &'a dyn Host,
+    plugin: String,
+    told: CredentialKind,
+    slot: Slot,
+}
+
+/// Those that machines can get, each once.
+async fn kinds<'a>(providers: &Providers<'a>) -> Vec<Kind<'a>> {
+    let (host, plugins) = providers.credentials();
+    let mut kinds: Vec<Kind<'a>> = Vec::new();
+    for plugin in plugins {
+        let answer = call::<api::DescribeEndpoint>(host, plugin, &());
+        let told = match tokio::time::timeout(DESCRIBE_LIMIT, answer).await {
+            Ok(Ok(told)) => told,
+            Ok(Err(error)) => {
+                eprintln!("{plugin}: {}", printable_lines(&error.message));
+                continue;
+            }
+            Err(_) => {
+                eprintln!("{plugin} did not answer");
+                continue;
+            }
+        };
+        let known = Slot::of(&told.kind);
+        if let Some(slot) = known.filter(|slot| kinds.iter().all(|kind| kind.slot != *slot)) {
+            kinds.push(Kind {
+                host,
+                plugin: plugin.clone(),
+                told,
+                slot,
+            });
+        }
+    }
+    kinds
+}
+
+async fn kind<'a>(providers: &Providers<'a>, name: &str) -> Result<Kind<'a>, String> {
+    let kinds = kinds(providers).await;
+    let names: Vec<_> = kinds.iter().map(|kind| kind.told.kind.clone()).collect();
+    kinds
+        .into_iter()
+        .find(|kind| kind.told.kind == name)
+        .ok_or_else(|| {
+            if names.is_empty() {
+                format!("no enabled plugin makes the credential {name}")
+            } else {
+                format!(
+                    "no enabled plugin makes {name}; there is {}",
+                    names.join(", ")
+                )
+            }
+        })
+}
+
+impl Kind<'_> {
+    async fn create(&self, directory: &std::path::Path) -> Result<CredentialSteps, String> {
+        let request = api::CreateRequest {
+            request: CredentialCreateRequest {
+                directory: directory.display().to_string(),
+            },
+        };
+        let steps = call::<api::CreateEndpoint>(self.host, &self.plugin, &request).await;
+        steps.map_err(|error| error.message)
+    }
+
+    async fn check(&self, secret: &Secret) -> Result<CredentialCheck, String> {
+        let file = private_file(secret)?;
+        let request = api::CheckRequest {
+            request: CredentialCheckRequest {
+                file: file.path().display().to_string(),
+            },
+        };
+        let check = call::<api::CheckEndpoint>(self.host, &self.plugin, &request).await;
+        check.map_err(|error| error.message)
+    }
+
+    async fn revoke(&self, secret: Option<&Secret>) -> Result<CredentialRevoked, String> {
+        let file = secret.map(private_file).transpose()?;
+        let request = api::RevokeRequest {
+            request: CredentialRevokeRequest {
+                file: file.as_ref().map(|file| file.path().display().to_string()),
+            },
+        };
+        let revoked = call::<api::RevokeEndpoint>(self.host, &self.plugin, &request).await;
+        revoked.map_err(|error| error.message)
+    }
+
+    /// A new entry for one that was just made or found.
+    fn entry(&self, secret: &Secret, created: u64) -> Entry {
+        Entry {
+            kind: self.told.kind.clone(),
+            title: self.told.title.clone(),
+            used_by: self.told.used_by.clone(),
+            fingerprint: secret.fingerprint(),
+            account: secret.account.clone(),
+            created,
+            ends: self.told.lasts_seconds.map(|lasts| created + lasts),
+            ..Entry::default()
+        }
+    }
+
+    /// When the saved one was written.
+    fn saved_at(&self) -> u64 {
+        let file = std::fs::metadata(self.slot.file());
+        let time = file.and_then(|file| file.modified()).ok();
+        let since = time.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
+        since.map_or_else(now, |since| since.as_secs())
+    }
+
+    /// Those of this kind that are remembered, the oldest first, with the saved one unless that has
+    /// ended. It may have been saved by an earlier version.
+    fn known(&self) -> Result<(Vec<Entry>, Option<Secret>), String> {
+        let saved = self.slot.saved()?;
+        let mut entries = ledger::change(|entries| {
+            if let Some(secret) = &saved {
+                let fingerprint = secret.fingerprint();
+                let known = |entry: &&mut Entry| entry.fingerprint == fingerprint;
+                if let Some(entry) = entries.iter_mut().find(known) {
+                    entry.forgotten = None;
+                } else {
+                    entries.push(self.entry(secret, self.saved_at()));
+                }
+            }
+            entries.clone()
+        })?;
+        entries.retain(|entry| entry.kind == self.told.kind);
+        entries.sort_by_key(|entry| entry.created);
+        let ended = |secret: &Secret| {
+            (entries.iter()).any(|it| it.has_ended() && it.fingerprint == secret.fingerprint())
+        };
+        let saved = saved.filter(|secret| !ended(secret));
+        Ok((entries, saved))
+    }
+}
+
+fn temporary() -> tempfile::Builder<'static, 'static> {
+    let mut temporary = tempfile::Builder::new();
+    temporary.prefix(ledger::TEMPORARY);
+    temporary
+}
+
+/// A file that only this user can read, for as long as a plugin needs it.
+fn private_file(secret: &Secret) -> Result<tempfile::NamedTempFile, String> {
+    let make = || {
+        bcode_confined_fs::create_private_dir_all(&ledger::directory())?;
+        let mut file = temporary().tempfile_in(ledger::directory())?;
+        file.write_all(secret.token.as_bytes())?;
+        Ok(file)
+    };
+    make().map_err(|error: std::io::Error| format!("could not write a private file: {error}"))
+}
+
+/// Makes the secret of a new credential.
+type Make<'m> = &'m (dyn for<'k> Fn(&'k Kind<'_>) -> BoxFuture<'k, Result<String, String>> + Sync);
+
+/// Sign the user in to make one, unless one is piped in.
+async fn obtain(kind: &Kind<'_>) -> Result<String, String> {
+    if !std::io::stdin().is_terminal() {
+        return std::io::read_to_string(std::io::stdin()).map_err(|error| error.to_string());
+    }
+    let private = ledger::directory();
+    let directory = bcode_confined_fs::create_private_dir_all(&private)
+        .and_then(|()| temporary().tempdir_in(&private))
+        .map_err(|error| error.to_string())?;
+    let steps = kind.create(directory.path()).await?;
+    if let Some(note) = &steps.note {
+        eprintln!("{}", printable_lines(note));
+    }
+    if let Some(secret) = by_steps(&steps).await? {
+        return Ok(secret);
+    }
+    rpassword::prompt_password("Paste the token (input hidden): ")
+        .map_err(|error| error.to_string())
+}
+
+/// Returns nothing when the user has to give the secret.
+async fn by_steps(steps: &CredentialSteps) -> Result<Option<String>, String> {
+    let command = |program: &CredentialProgram| {
+        let mut command = Command::new(&program.program);
+        command.args(&program.args).envs(&program.environment);
+        command
+    };
+    let program = &steps.sign_in.program;
+    let could_not = |error: std::io::Error| format!("could not run {program}: {error}");
+    let status = command(&steps.sign_in).status().await.map_err(could_not)?;
+    if !status.success() {
+        return Err(format!("{program} did not finish"));
+    }
+    let Some(secret) = &steps.secret else {
+        return Ok(None);
+    };
+    let output = command(secret)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .map_err(could_not)?;
+    if !output.status.success() {
+        return Err(format!("{program} did not tell the new credential"));
+    }
+    Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+}
+
+/// What became of a credential.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    InUse,
+    Unfinished,
+    Replaced,
+    Forgotten,
+    Expired,
+    Revoked,
+    RevocationAccepted,
+    EndedByUser,
+}
+
+impl State {
+    fn of(entry: &Entry, saved: Option<&str>) -> Self {
+        match entry.ended.map(|ended| ended.how) {
+            Some(How::Confirmed) => return Self::Revoked,
+            Some(How::Accepted) => return Self::RevocationAccepted,
+            Some(How::ByUser) => return Self::EndedByUser,
+            None => {}
+        }
+        if entry.pending {
+            Self::Unfinished
+        } else if entry.ends.is_some_and(|ends| ends <= now()) {
+            Self::Expired
+        } else if saved == Some(&*entry.fingerprint) {
+            Self::InUse
+        } else if entry.forgotten.is_some() {
+            Self::Forgotten
+        } else {
+            Self::Replaced
+        }
+    }
+
+    const fn words(self) -> &'static str {
+        match self {
+            Self::InUse => "in use",
+            Self::Unfinished => "new, not in use yet",
+            Self::Replaced => "replaced, still valid",
+            Self::Forgotten => "forgotten here, still valid",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+            Self::RevocationAccepted => "revocation accepted, not confirmed",
+            Self::EndedByUser => "ended by you on its page",
+        }
+    }
+}
+
+/// A credential as it is shown.
+#[derive(Clone, Debug, Serialize)]
+pub struct Listed {
+    pub kind: String,
+    pub title: String,
+    pub fingerprint: String,
+    pub account: Option<String>,
+    pub created: u64,
+    pub ends: Option<u64>,
+    pub state: State,
+    /// When it was ended at its service.
+    pub ended: Option<u64>,
+    pub machines: Vec<ListedMachine>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ListedMachine {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+    pub state: &'static str,
+    /// Why it cannot be reached.
+    pub reason: Option<String>,
+    /// Whether it is known to have the credential.
+    pub certain: bool,
+    #[serde(skip)]
+    told: String,
+}
+
+/// Every credential that was made for machines, and who has it.
+pub async fn list(providers: &Providers<'_>) -> Result<Vec<Listed>, String> {
+    for kind in kinds(providers).await {
+        kind.known()?;
+    }
+    let mut entries = ledger::read()?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    entries.sort_by_key(|entry| (entry.kind.clone(), std::cmp::Reverse(entry.created)));
+    let holders = survey(providers).await;
+    let listed = entries.iter().map(|entry| {
+        let saved = Slot::of(&entry.kind)
+            .map(Slot::saved)
+            .transpose()?
+            .flatten();
+        let saved = saved.map(|secret| secret.fingerprint());
+        let state = State::of(entry, saved.as_deref());
+        let machines = holders.iter().filter_map(|holder| {
+            let has = holder.has(entry);
+            // One that is over is of no use to look for.
+            let counts = has == Has::Yes || (has == Has::Maybe && !entry.has_ended());
+            counts.then(|| listed_machine(holder, entry, has))
+        });
+        Ok(Listed {
+            kind: entry.kind.clone(),
+            title: entry.title.clone(),
+            fingerprint: entry.fingerprint.clone(),
+            account: entry.account.clone(),
+            created: entry.created,
+            ends: entry.ends,
+            state,
+            ended: entry.ended.map(|ended| ended.at),
+            machines: machines.collect(),
+        })
+    });
+    listed.collect()
+}
+
+fn listed_machine(holder: &Holder<'_, '_>, entry: &Entry, has: Has) -> ListedMachine {
+    let (state, reason) = match &holder.standing {
+        Standing::Reached => ("running", None),
+        Standing::Stopped => ("stopped", None),
+        Standing::Asleep => ("asleep", None),
+        Standing::Unreachable(why) => ("unreachable", Some(why.clone())),
+    };
+    ListedMachine {
+        provider: holder.provider.clone(),
+        id: holder.id.clone(),
+        name: holder.name.clone(),
+        state,
+        reason,
+        certain: has == Has::Yes,
+        told: holder.told(entry),
+    }
+}
+
+/// The day in UTC.
+fn day(time: u64) -> String {
+    let time = i64::try_from(time).ok();
+    let time = time.and_then(|time| chrono::DateTime::from_timestamp(time, 0));
+    time.map_or_else(String::new, |time| time.format("%Y-%m-%d").to_string())
+}
+
+impl Listed {
+    /// Its account, when it was made and when it ends.
+    #[must_use]
+    pub fn dates(&self) -> String {
+        let account = self.account.as_ref().map(|account| format!("of {account}"));
+        let made = format!("made {}", day(self.created));
+        let ends = match (self.ended, self.ends) {
+            (Some(ended), _) => Some(format!("ended {}", day(ended))),
+            (None, Some(ends)) => Some(format!("ends {}", day(ends))),
+            (None, None) => None,
+        };
+        let parts: Vec<_> = account.into_iter().chain([made]).chain(ends).collect();
+        parts.join(", ")
+    }
+
+    /// The machines that have it.
+    #[must_use]
+    pub fn on(&self) -> String {
+        let machines: Vec<_> = self.machines.iter().map(|one| &*one.told).collect();
+        if machines.is_empty() {
+            "on no machine".to_owned()
+        } else {
+            format!("on {}", machines.join(", "))
+        }
+    }
+}
+
+async fn show(providers: &Providers<'_>, json: bool) -> Result<(), String> {
+    let listed = list(providers).await?;
+    if json {
+        let text = serde_json::to_string_pretty(&listed).map_err(|error| error.to_string())?;
+        println!("{text}");
+        return Ok(());
+    }
+    if listed.is_empty() {
+        let commands = Slot::ALL.map(|slot| format!("`{}`", slot.command()));
+        eprintln!(
+            "No credential was made for machines. {} makes one.",
+            commands.join(" or ")
+        );
+    }
+    for one in listed {
+        let parts = [
+            &*one.kind,
+            &one.fingerprint,
+            &one.title,
+            &one.dates(),
+            one.state.words(),
+            &one.on(),
+        ];
+        println!("{}", parts.map(printable).join("\t"));
+    }
+    Ok(())
+}
+
+/// How a question and an answer name one.
+fn called(entry: &Entry) -> String {
+    let account = entry.account.as_ref();
+    let account = account.map_or_else(String::new, |account| format!(" of {account}"));
+    format!("{} {}{account}", entry.title, entry.fingerprint)
+}
+
+fn joined<'e>(texts: impl IntoIterator<Item = &'e str>) -> String {
+    texts.into_iter().collect::<Vec<_>>().join(", ")
+}
+
+/// The machines that have one of these, by their names, where `which` is so.
+fn holding(
+    holders: &[Holder<'_, '_>],
+    entries: &[&Entry],
+    which: impl Fn(&Holder<'_, '_>) -> bool,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for holder in holders.iter().filter(|holder| which(holder)) {
+        if let Some(entry) = (entries.iter()).find(|entry| holder.has(entry) != Has::No) {
+            names.push(holder.told(entry));
+        }
+    }
+    names
+}
+
+/// The sessions that work on machines with one of these, one line each.
+async fn sessions(holders: &[Holder<'_, '_>], entries: &[&Entry]) -> Vec<String> {
+    let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();
+    for holder in holders {
+        let has = entries.iter().any(|entry| holder.has(entry) == Has::Yes);
+        let Some(one) = holder.one.as_ref().filter(|_| has) else {
+            continue;
+        };
+        if holder.standing != Standing::Reached {
+            continue;
+        }
+        looks.push(Box::pin(async move {
+            let status = look_at(one.clone(), look::LIMIT).await;
+            // The user's own computer is not ended by this, but its sessions lose the same.
+            let info = MachineProviderInfo {
+                existing: false,
+                ..one.provider.info.clone()
+            };
+            let lost = Losses::of(Ending::Stop, &status, &info).sessions;
+            let lines = lost.iter().map(|line| format!("{}: {line}", holder.name));
+            lines.collect::<Vec<_>>()
+        }));
+    }
+    at_once(AT_ONCE, looks).await.concat()
+}
+
+/// Make a new credential, give it to the machines that have an earlier one, and end those.
+///
+/// What is done is noted at each step, so that the same command goes on from there.
+async fn replace(
+    providers: &Providers<'_>,
+    name: &str,
+    yes: bool,
+    make: Make<'_>,
+) -> Result<(), String> {
+    let kind = kind(providers, name).await?;
+    let _alone = ledger::alone()?;
+    let (entries, saved) = kind.known()?;
+    let pending = entries.iter().find(|entry| entry.pending).cloned();
+    // One that took the place of another, which is still valid.
+    let begun = saved.clone().filter(|secret| {
+        let is_new = |entry: &Entry| entry.fingerprint == secret.fingerprint() && !entry.replacing;
+        pending.is_none()
+            && entries.iter().any(|entry| entry.replacing)
+            && entries.iter().any(is_new)
+    });
+    let current = begun.as_ref().map(Secret::fingerprint);
+    let old: Vec<&Entry> = (entries.iter())
+        .filter(|entry| !entry.has_ended() && !entry.pending)
+        .filter(|entry| current.as_ref() != Some(&entry.fingerprint))
+        .collect();
+    if old.is_empty() {
+        return Err(format!(
+            "there is no {} to replace; `{}` makes one",
+            kind.told.title,
+            kind.slot.command()
+        ));
+    }
+    if !yes {
+        let holders = survey(providers).await;
+        ask_to_replace(&kind, &old, &holders).await?;
+    }
+    let new = match (begun, pending) {
+        (Some(new), _) => {
+            say(&format!(
+                "Going on with {}, which is in use already.",
+                new.fingerprint()
+            ));
+            new
+        }
+        (None, pending) => take_up(&kind, &old, saved.as_ref(), pending, make).await?,
+    };
+    // Making it may have taken a while.
+    let holders = survey(providers).await;
+    let later = deliver(&kind, &old, &new, &holders).await?;
+    let mut failures = Vec::new();
+    for entry in &old {
+        let secret = secret_of(entry, saved.as_ref(), &holders);
+        match end(&kind, entry, secret.as_ref(), false).await {
+            Ok(how) => say(&ended(entry, how)),
+            Err(error) => failures.push(error),
+        }
+    }
+    if !later.is_empty() {
+        say(&format!(
+            "Not running now, so they get the new one when they start: {}.",
+            later.join(", ")
+        ));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        failures.insert(
+            0,
+            "the new one is in use, but an old one is still valid:".to_owned(),
+        );
+        Err(failures.join("\n"))
+    }
+}
+
+async fn ask_to_replace(
+    kind: &Kind<'_>,
+    old: &[&Entry],
+    holders: &[Holder<'_, '_>],
+) -> Result<(), String> {
+    let mut lines = vec![
+        "what it gives access to, for good, once the new one works on every running machine that \
+         has it"
+            .to_owned(),
+    ];
+    lines.extend(kind.told.ending.clone());
+    for (machines, what) in [
+        (
+            holding(holders, old, |it| it.standing == Standing::Reached),
+            "these get the new one now",
+        ),
+        (
+            holding(holders, old, is_off),
+            "these get it when they start",
+        ),
+        (
+            holding(holders, old, is_unreachable),
+            "these have to be reached first",
+        ),
+    ] {
+        if !machines.is_empty() {
+            lines.push(format!("{what}: {}", machines.join(", ")));
+        }
+    }
+    lines.extend(sessions(holders, old).await);
+    let names: Vec<_> = old.iter().map(|entry| called(entry)).collect();
+    let lost = Lost::of(joined(names.iter().map(|name| &**name)), &lines);
+    ending::agree_to(("Replace", "replaced"), &[lost], false)
+}
+
+const fn is_off(holder: &Holder<'_, '_>) -> bool {
+    matches!(holder.standing, Standing::Stopped | Standing::Asleep)
+}
+
+const fn is_unreachable(holder: &Holder<'_, '_>) -> bool {
+    matches!(holder.standing, Standing::Unreachable(_))
+}
+
+/// Have a new one that works, and use it from now on in place of the `old` ones.
+async fn take_up(
+    kind: &Kind<'_>,
+    old: &[&Entry],
+    saved: Option<&Secret>,
+    pending: Option<Entry>,
+    make: Make<'_>,
+) -> Result<Secret, String> {
+    let begun = pending.and_then(|entry| ledger::kept(&entry.fingerprint));
+    let mut new = if let Some(new) = begun {
+        say(&format!(
+            "Going on with {}, which was made before.",
+            new.fingerprint()
+        ));
+        new
+    } else {
+        let new = Secret::new(&make(kind).await?);
+        let fingerprint = new.fingerprint();
+        if new.token.is_empty() {
+            return Err("there was no new credential. Nothing was changed".to_owned());
+        }
+        if old.iter().any(|entry| entry.fingerprint == fingerprint) {
+            return Err("this is the old one again. Nothing was changed".to_owned());
+        }
+        ledger::keep(&new)?;
+        ledger::change(|entries| {
+            // Its secret is lost, or it would have been gone on with.
+            entries.retain(|entry| entry.kind != kind.told.kind || !entry.pending);
+            entries.retain(|entry| entry.fingerprint != fingerprint);
+            entries.push(Entry {
+                pending: true,
+                ..kind.entry(&new, now())
+            });
+        })?;
+        new
+    };
+    let fingerprint = new.fingerprint();
+    let check = kind.check(&new).await?;
+    let reason = check
+        .reason
+        .unwrap_or_else(|| "no reason was told".to_owned());
+    match check.standing {
+        CredentialStanding::Works => {}
+        CredentialStanding::Refused => {
+            ledger::drop_kept(&fingerprint)?;
+            ledger::change(|entries| entries.retain(|it| it.fingerprint != fingerprint))?;
+            return Err(format!(
+                "the new one does not work: {reason}. Nothing was changed"
+            ));
+        }
+        CredentialStanding::Unknown => {
+            return Err(format!(
+                "nobody knows yet whether the new one works: {reason}. The old one is still in \
+                 use. The same command goes on with the new one"
+            ));
+        }
+    }
+    new.account.clone_from(&check.account);
+    // Before it is overwritten: without it, some services cannot end it.
+    if let Some(saved) = saved.filter(|saved| **saved != new) {
+        ledger::keep(saved)?;
+    }
+    ledger::change(|entries| {
+        for entry in entries.iter_mut().filter(|it| it.kind == kind.told.kind) {
+            if entry.fingerprint == fingerprint {
+                entry.account.clone_from(&check.account);
+                entry.ends = check.ends_at.or(entry.ends);
+            } else if !entry.has_ended() {
+                entry.replacing = true;
+            }
+        }
+    })?;
+    kind.slot.save(&new)?;
+    ledger::note(&fingerprint, |entry| entry.pending = false)?;
+    ledger::drop_kept(&fingerprint)?;
+    say(&format!("{} {fingerprint} is in use now.", kind.told.title));
+    if let Some(ends) = check.ends_at {
+        say(&format!("It ends on {}.", day(ends)));
+    }
+    Ok(new)
+}
+
+/// Give the new one to every running machine with an old one, and try it there. Returns the machines
+/// that get it later.
+///
+/// # Errors
+/// When a running machine still has an old one, or may have, or cannot sign in with the new one.
+async fn deliver(
+    kind: &Kind<'_>,
+    old: &[&Entry],
+    new: &Secret,
+    holders: &[Holder<'_, '_>],
+) -> Result<Vec<String>, String> {
+    let olds: BTreeSet<_> = old.iter().map(|entry| entry.fingerprint.clone()).collect();
+    let olds = &olds;
+    let mut gifts: Vec<BoxFuture<'_, (String, Result<bool, String>)>> = Vec::new();
+    for holder in holders {
+        let (
+            Standing::Reached,
+            Some(One {
+                provider, machine, ..
+            }),
+        ) = (&holder.standing, &holder.one)
+        else {
+            continue;
+        };
+        let has = holder.there.get(&kind.slot).map(Secret::fingerprint);
+        if !has.is_some_and(|has| has == new.fingerprint() || olds.contains(&has)) {
+            continue;
+        }
+        gifts.push(Box::pin(async move {
+            let given = async {
+                swap(provider, machine, kind.slot, olds, Some(new)).await?;
+                works_there(kind, provider, machine).await
+            };
+            let result = given.await;
+            provider.leave(&machine.id);
+            (holder.name.clone(), result)
+        }));
+    }
+    let mut failures = Vec::new();
+    for (name, result) in at_once(AT_ONCE, gifts).await {
+        match result {
+            Ok(true) => say(&format!("{name}: has the new one, and it works there.")),
+            Ok(false) => say(&format!(
+                "{name}: has the new one. It has no program to try it with."
+            )),
+            Err(why) => failures.push(format!("{name}: {why}")),
+        }
+    }
+    for holder in holders {
+        if let Standing::Unreachable(why) = &holder.standing
+            && let Some(entry) = old.iter().find(|entry| holder.has(entry) != Has::No)
+        {
+            failures.push(format!("{}: {why}", holder.told(entry)));
+        }
+    }
+    if failures.is_empty() {
+        return Ok(holding(holders, old, is_off));
+    }
+    Err(format!(
+        "the old one was not ended, because machines still need it:\n{}\nThe same command goes on \
+         once that is solved. `bcode machine forget NAME` drops a machine that is gone, and `bcode \
+         machine credentials revoke {}` ends the old one in any case",
+        failures.join("\n"),
+        joined(olds.iter().map(|one| &**one))
+    ))
+}
+
+/// Try on a machine what signs in there. Returns whether there is such a program.
+async fn works_there(
+    kind: &Kind<'_>,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<bool, String> {
+    let Some(line) = &kind.told.try_there else {
+        return Ok(false);
+    };
+    let command = setup::login(&format!("( {line} ) 2>/dev/null; echo \"{TRIED}$?\""));
+    let (answer, problem) = setup::remote_within(provider, machine, &command, TRY_LIMIT).await?;
+    let status = answer.rsplit_once(TRIED).map(|(_, status)| status.trim());
+    match (status, problem) {
+        (Some("0"), _) => Ok(true),
+        (Some("3"), _) => Ok(false),
+        (Some(_), _) => Err(format!(
+            "it has the new one, but {} cannot sign in with it there",
+            kind.told.used_by
+        )),
+        (None, problem) => Err(problem.unwrap_or_else(|| "unexpected output".to_owned())),
+    }
+}
+
+/// The secret of one, if anything here still has it.
+fn secret_of(entry: &Entry, saved: Option<&Secret>, holders: &[Holder<'_, '_>]) -> Option<Secret> {
+    let is_it = |secret: &&Secret| secret.fingerprint() == entry.fingerprint;
+    let there = holders.iter().flat_map(|holder| holder.there.values());
+    ledger::kept(&entry.fingerprint).or_else(|| saved.into_iter().chain(there).find(is_it).cloned())
+}
+
+/// End one at its service, and note how far that is known. `done` tells that the user did it.
+async fn end(
+    kind: &Kind<'_>,
+    entry: &Entry,
+    secret: Option<&Secret>,
+    done: bool,
+) -> Result<How, String> {
+    let name = called(entry);
+    let revoked = kind.revoke(secret).await;
+    let revoked = revoked.map_err(|error| format!("{name} was not ended: {error}"))?;
+    let how = match revoked.end {
+        CredentialEnd::Ended => How::Confirmed,
+        CredentialEnd::Accepted => {
+            // To look again, also when only a machine has it, from where it is deleted now.
+            if let Some(secret) = secret {
+                ledger::keep(secret).map_err(|error| {
+                    format!(
+                        "{name}: its service agreed to end it, but it could not be kept: {error}"
+                    )
+                })?;
+            }
+            How::Accepted
+        }
+        CredentialEnd::ByHand => by_hand(kind, entry, secret, &revoked, done).await?,
+    };
+    ledger::end(&entry.fingerprint, how)?;
+    Ok(how)
+}
+
+/// Have the user end one on its page, and look whether they did.
+async fn by_hand(
+    kind: &Kind<'_>,
+    entry: &Entry,
+    secret: Option<&Secret>,
+    revoked: &CredentialRevoked,
+    done: bool,
+) -> Result<How, String> {
+    let standing = async || match secret {
+        Some(secret) => {
+            (kind.check(secret).await).map_or(CredentialStanding::Unknown, |check| check.standing)
+        }
+        None => CredentialStanding::Unknown,
+    };
+    if standing().await == CredentialStanding::Refused {
+        return Ok(How::Confirmed);
+    }
+    let name = called(entry);
+    let mut page = format!("Only you can end {name}, made {}", day(entry.created));
+    if let Some(address) = &revoked.page {
+        page.push_str(", on this page:\n  ");
+        page.push_str(address);
+    }
+    if let Some(look_for) = &revoked.look_for {
+        page.push_str("\nThere, look for ");
+        page.push_str(look_for);
+    }
+    page.push('.');
+    let command = format!(
+        "bcode machine credentials revoke {} --done",
+        entry.fingerprint
+    );
+    if !done {
+        if !std::io::stdin().is_terminal() {
+            return Err(format!("{page}\nThen run `{command}`"));
+        }
+        eprint!("{}\nDid you end it there? [y/N] ", printable_lines(&page));
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|error| error.to_string())?;
+        if !matches!(&*line.trim().to_lowercase(), "y" | "yes") {
+            return Err(format!(
+                "{name} is still valid. Once you ended it, run `{command}`"
+            ));
+        }
+    }
+    match standing().await {
+        CredentialStanding::Refused => Ok(How::Confirmed),
+        CredentialStanding::Works => Err(format!(
+            "{name} still works, so it has not ended. If you ended it just now, run `{command}` in \
+             a minute.\n{page}"
+        )),
+        CredentialStanding::Unknown => Ok(How::ByUser),
+    }
+}
+
+/// What is known of the end of one, and no more.
+fn ended(entry: &Entry, how: How) -> String {
+    let name = called(entry);
+    match how {
+        How::Confirmed => format!("{name} is revoked: its service refuses it."),
+        How::Accepted => format!(
+            "{name}: its service agreed to end it, but was not seen to refuse it yet. `bcode machine \
+             credentials revoke {}` looks again.",
+            entry.fingerprint
+        ),
+        How::ByUser => format!(
+            "{name} has ended, as you say. This could not be checked, because its service did not \
+             tell or nothing here has it any more."
+        ),
+    }
+}
+
+/// End one at its service, and then take it away here and from machines.
+async fn revoke(
+    providers: &Providers<'_>,
+    which: &str,
+    yes: bool,
+    done: bool,
+) -> Result<(), String> {
+    let kinds = kinds(providers).await;
+    for kind in &kinds {
+        // The others can be ended all the same, and this one where a machine has it.
+        if let Err(problem) = kind.known() {
+            eprintln!("{}", printable_lines(&problem));
+        }
+    }
+    let _alone = ledger::alone()?;
+    let chosen = chosen(&ledger::read()?, which, &left_behind())?;
+    let Some(entry) = chosen.first().cloned() else {
+        return Ok(());
+    };
+    let kind = (kinds.into_iter())
+        .find(|kind| kind.told.kind == entry.kind)
+        .ok_or_else(|| format!("no enabled plugin can end {}", called(&entry)))?;
+    // What was damaged was told.
+    let saved = kind.slot.saved().unwrap_or_default();
+    if entry.is_done() {
+        for entry in &chosen {
+            say(&format!(
+                "{} has ended already. What is left of it is deleted now.",
+                called(entry)
+            ));
+            clear(providers, &kind, entry, saved.as_ref()).await?;
+        }
+        return Ok(());
+    }
+    let is_saved = (saved.as_ref()).is_some_and(|it| it.fingerprint() == entry.fingerprint);
+    let mut secret = secret_of(&entry, saved.as_ref(), &[]);
+    // It is to end at once, so nobody waits for machines without a need.
+    if !yes || secret.is_none() {
+        let holders = survey(providers).await;
+        if !yes {
+            ask_to_revoke(&kind, &entry, &holders, is_saved).await?;
+        }
+        secret = secret_of(&entry, saved.as_ref(), &holders);
+    }
+    let how = end(&kind, &entry, secret.as_ref(), done).await?;
+    say(&ended(&entry, how));
+    clear(providers, &kind, &entry, saved.as_ref()).await
+}
+
+/// Delete one that has ended here and on machines, and say what is left of it and how machines get
+/// another one.
+async fn clear(
+    providers: &Providers<'_>,
+    kind: &Kind<'_>,
+    entry: &Entry,
+    saved: Option<&Secret>,
+) -> Result<(), String> {
+    let is_saved = saved.is_some_and(|it| it.fingerprint() == entry.fingerprint);
+    let deleted = if is_saved {
+        kind.slot.forget().map(drop)
+    } else {
+        Ok(())
+    };
+    let current = saved.filter(|it| !is_saved && !has_ended(&it.token).unwrap_or(true));
+    // What is left comes first: a panel shows only so much.
+    let (left, cleaned) = clean(providers, kind, entry, current).await;
+    if !left.is_empty() {
+        say(&format!(
+            "A copy that is of no use any more is left on {}. It goes when they are next started or \
+             opened from here.",
+            left.join(", ")
+        ));
+    }
+    if current.is_none() {
+        say(&format!(
+            "There is no other one for {} on machines now. {}. Then `bcode machine sync --all` \
+             gives it to them.",
+            entry.used_by,
+            kind.slot.ways()
+        ));
+    }
+    for line in cleaned {
+        say(&line);
+    }
+    deleted.map_err(|error| {
+        format!("it has ended, but it is still saved here: {error}. The same command tries again")
+    })
+}
+
+/// The fingerprints of those that are saved here, or that a machine is known to have.
+fn left_behind() -> BTreeSet<String> {
+    let saved = Slot::ALL.map(|slot| slot.saved().unwrap_or_default());
+    let saved = saved.iter().flatten().map(Secret::fingerprint);
+    let records = crate::record::all().into_iter().map(|(_, record)| record);
+    let exist = records.filter(|record| record.gone.is_none_or(|gone| gone >= now()));
+    let there = exist.flat_map(|record| record.holds.into_values().flatten());
+    saved.chain(there).collect()
+}
+
+/// Whether this secret is of one that has ended.
+///
+/// # Errors
+/// When what is remembered cannot be read.
+pub fn has_ended(token: &str) -> Result<bool, String> {
+    let fingerprint = Secret::new(token).fingerprint();
+    let entries = ledger::read()?;
+    Ok((entries.iter()).any(|entry| entry.has_ended() && entry.fingerprint == fingerprint))
+}
+
+/// Whether any of this kind was ended, so that nothing takes its place unless the user says so.
+///
+/// # Errors
+/// When what is remembered cannot be read.
+pub fn any_ended(slot: Slot) -> Result<bool, String> {
+    let entries = ledger::read()?;
+    Ok((entries.iter()).any(|entry| entry.has_ended() && entry.kind == slot.kind()))
+}
+
+/// The one that the user means. Several, when all have ended and only their copies are `left`.
+fn chosen(entries: &[Entry], which: &str, left: &BTreeSet<String>) -> Result<Vec<Entry>, String> {
+    let is_left = |entry: &&Entry| left.contains(&entry.fingerprint);
+    if let Some(entry) = entries.iter().find(|entry| entry.fingerprint == which) {
+        return if entry.is_done() && !is_left(&entry) {
+            Err(format!("{} has ended already", called(entry)))
+        } else {
+            Ok(vec![entry.clone()])
+        };
+    }
+    let of_kind = || entries.iter().filter(|entry| entry.kind == which);
+    let valid: Vec<_> = of_kind().filter(|entry| !entry.has_ended()).collect();
+    let unsure: Vec<_> = of_kind().filter(|entry| !entry.is_done()).collect();
+    match (&valid[..], &unsure[..]) {
+        ([entry], _) | ([], [entry]) => Ok(vec![(*entry).clone()]),
+        ([], []) => {
+            let over: Vec<_> = of_kind().filter(is_left).cloned().collect();
+            if over.is_empty() {
+                return Err(format!(
+                    "there is no credential {which} to end; see `bcode machine credentials`"
+                ));
+            }
+            Ok(over)
+        }
+        ([], several) | (several, _) => {
+            let each = several.iter().map(|entry| {
+                format!(
+                    "\n  bcode machine credentials revoke {}   made {}",
+                    entry.fingerprint,
+                    day(entry.created)
+                )
+            });
+            Err(format!(
+                "there are {} that may be valid; name one:{}",
+                several.len(),
+                each.collect::<String>()
+            ))
+        }
+    }
+}
+
+async fn ask_to_revoke(
+    kind: &Kind<'_>,
+    entry: &Entry,
+    holders: &[Holder<'_, '_>],
+    is_saved: bool,
+) -> Result<(), String> {
+    let mut lines = vec!["what it gives access to, at once and for good".to_owned()];
+    lines.extend(kind.told.ending.clone());
+    let machines = holding(holders, &[entry], |_| true);
+    if !machines.is_empty() {
+        lines.push(format!("{} on {}", entry.used_by, machines.join(", ")));
+    }
+    lines.extend(sessions(holders, &[entry]).await);
+    if is_saved {
+        lines.push("the sign-in of new machines, until you make another one".to_owned());
+    }
+    ending::agree_to(
+        ("Revoke", "revoked"),
+        &[Lost::of(called(entry), &lines)],
+        false,
+    )
+}
+
+/// Take one that has ended off every machine that can be reached, for the one that is in use now, if
+/// there is any. Returns the machines that still have it, and what to say of the others.
+async fn clean(
+    providers: &Providers<'_>,
+    kind: &Kind<'_>,
+    entry: &Entry,
+    current: Option<&Secret>,
+) -> (Vec<String>, Vec<String>) {
+    let holders = survey(providers).await;
+    let old: BTreeSet<_> = [entry.fingerprint.clone()].into();
+    let old = &old;
+    let mut swaps: Vec<BoxFuture<'_, _>> = Vec::new();
+    let (mut left, mut cleaned) = (Vec::new(), Vec::new());
+    for holder in holders.iter().filter(|holder| holder.has(entry) != Has::No) {
+        let (
+            Standing::Reached,
+            Some(One {
+                provider, machine, ..
+            }),
+        ) = (&holder.standing, &holder.one)
+        else {
+            left.push(holder.told(entry));
+            continue;
+        };
+        swaps.push(Box::pin(async move {
+            let swapped = swap(provider, machine, kind.slot, old, current).await;
+            provider.leave(&machine.id);
+            (holder.name.clone(), swapped)
+        }));
+    }
+    for (name, swapped) in at_once(AT_ONCE, swaps).await {
+        match swapped {
+            Ok(_) if current.is_some() => {
+                cleaned.push(format!("{name}: has the current one instead."));
+            }
+            Ok(_) => cleaned.push(format!("{name}: does not have it any more.")),
+            Err(why) => left.push(format!("{name} ({why})")),
+        }
+    }
+    (left, cleaned)
+}
+
+/// Make a credential for new machines, or save one that is piped in.
+pub async fn save(providers: &Providers<'_>, slot: Slot) -> Result<(), String> {
+    save_made(providers, slot, &|kind| Box::pin(obtain(kind))).await
+}
+
+async fn save_made(providers: &Providers<'_>, slot: Slot, make: Make<'_>) -> Result<(), String> {
+    let kind = kind(providers, slot.kind()).await?;
+    let _alone = ledger::alone()?;
+    // One that is damaged is replaced by this.
+    let (_, before) = kind.known().unwrap_or_default();
+    // Before the user signs in for nothing.
+    let entries = ledger::read()?;
+    let mut secret = Secret::new(&make(&kind).await?);
+    let fingerprint = secret.fingerprint();
+    let is_new = entries.iter().all(|it| it.fingerprint != fingerprint);
+    if is_new {
+        // Whatever fails from here on, it can still be ended.
+        ledger::keep(&secret)?;
+        ledger::change(|entries| {
+            entries.push(Entry {
+                pending: true,
+                ..kind.entry(&secret, now())
+            });
+        })?;
+    }
+    let unsaved = |error: String| {
+        if is_new {
+            format!(
+                "{error}\nThe new one is not in use, and may be valid. `bcode machine credentials \
+                 revoke {fingerprint}` ends it"
+            )
+        } else {
+            error
+        }
+    };
+    let check = kind.check(&secret).await.map_err(unsaved)?;
+    let reason = check
+        .reason
+        .unwrap_or_else(|| "no reason was told".to_owned());
+    match check.standing {
+        CredentialStanding::Works => {}
+        CredentialStanding::Refused => {
+            if is_new {
+                ledger::drop_kept(&fingerprint)?;
+                ledger::change(|entries| entries.retain(|it| it.fingerprint != fingerprint))?;
+            }
+            return Err(reason);
+        }
+        CredentialStanding::Unknown => {
+            eprintln!(
+                "It is saved, but nobody knows whether it works: {}",
+                printable_lines(&reason)
+            );
+        }
+    }
+    secret.account.clone_from(&check.account);
+    let before = before.filter(|before| before.token != secret.token);
+    if let Some(before) = &before {
+        ledger::keep(before).map_err(unsaved)?;
+    }
+    slot.save(&secret).map_err(unsaved)?;
+    ledger::change(|entries| {
+        // An earlier one that was never used is only one more that is valid now.
+        for entry in entries.iter_mut().filter(|it| it.kind == slot.kind()) {
+            entry.pending = false;
+        }
+        let new = kind.entry(&secret, now());
+        let old = (entries.iter()).position(|entry| entry.fingerprint == fingerprint);
+        let old = old.map(|at| entries.remove(at));
+        entries.push(Entry {
+            created: old.as_ref().map_or(new.created, |old| old.created),
+            ends: (check.ends_at).or_else(|| old.map_or(new.ends, |old| old.ends)),
+            ..new
+        });
+    })?;
+    ledger::drop_kept(&fingerprint)?;
+    let account = secret.account.as_deref();
+    let account = account.map_or_else(String::new, |account| format!(" as {account}"));
+    say(&format!(
+        "New machines sign in with {} {fingerprint}{account}.",
+        kind.told.title
+    ));
+    if let Some(ends) = check.ends_at {
+        say(&format!(
+            "It ends on {}, also on machines that have it.",
+            day(ends)
+        ));
+    }
+    if let Some(before) = before {
+        let before = before.fingerprint();
+        say(&format!(
+            "The earlier one is still valid, and machines may have it until your settings are sent \
+             to them. `bcode machine credentials revoke {before}` ends it."
+        ));
+    }
+    Ok(())
+}
+
+/// Delete the saved copy. This asks no service and no machine.
+pub fn forget(slot: Slot, yes: bool) -> Result<(), String> {
+    let kind = slot.kind();
+    // One that is damaged can be deleted too.
+    let saved = slot.saved().ok().flatten();
+    let entries = ledger::read()?;
+    let fingerprint = saved.as_ref().map(Secret::fingerprint);
+    let known = (entries.iter()).find(|entry| Some(&entry.fingerprint) == fingerprint.as_ref());
+    if !slot.file().exists() {
+        say("None is saved.");
+        return Ok(());
+    }
+    let name = known.map_or_else(|| format!("the saved credential {kind}"), called);
+    let lines = [
+        "this computer's copy, for good".to_owned(),
+        "It stays valid at its service, and machines that have it keep it. To end it, use `bcode \
+         machine credentials revoke"
+            .to_owned()
+            + &format!(" {kind}` instead."),
+    ];
+    ending::agree_to(("Forget", "forgotten"), &[Lost::of(name, &lines)], yes)?;
+    if let Some(secret) = &saved {
+        let fingerprint = secret.fingerprint();
+        ledger::change(|entries| {
+            if entries.iter().all(|entry| entry.fingerprint != fingerprint) {
+                entries.push(Entry {
+                    kind: kind.to_owned(),
+                    title: format!("{kind} credential"),
+                    used_by: kind.to_owned(),
+                    fingerprint: fingerprint.clone(),
+                    account: secret.account.clone(),
+                    created: now(),
+                    ..Entry::default()
+                });
+            }
+            for entry in entries {
+                if entry.fingerprint == fingerprint {
+                    entry.forgotten = Some(now());
+                }
+            }
+        })?;
+        ledger::drop_kept(&fingerprint)?;
+    }
+    slot.forget()?;
+    say(&format!(
+        "It is forgotten here. It stays valid at its service, and machines that have it keep it; \
+         `bcode machine credentials revoke {kind}` ends it."
+    ));
+    Ok(())
+}
+
+/// Bring a machine up to date that was not there when a credential was replaced or ended.
+pub async fn catch_up(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    record: &mut Record,
+) -> Result<(), String> {
+    let entries = ledger::read()?;
+    let mut problems = Vec::new();
+    for slot in Slot::ALL {
+        let of_kind = || entries.iter().filter(|entry| entry.kind == slot.kind());
+        let saved = slot.saved();
+        // One that is about to be replaced is still in use until the new one is saved.
+        let in_use = (saved.as_ref().ok())
+            .and_then(Option::as_ref)
+            .map(Secret::fingerprint);
+        let over = |entry: &&Entry| {
+            let replaced = entry.replacing && in_use.as_ref() != Some(&entry.fingerprint);
+            replaced || entry.has_ended()
+        };
+        let old: BTreeSet<_> = (of_kind().filter(over))
+            .map(|entry| entry.fingerprint.clone())
+            .collect();
+        let holds = record.holds.get(slot.kind());
+        if !old.is_empty() && holds.is_none_or(|holds| !holds.is_disjoint(&old)) {
+            let swapped = async {
+                // It may have ended before it could be deleted here.
+                let current = saved?.filter(|it| !old.contains(&it.fingerprint()));
+                let swapped = swap(provider, machine, slot, &old, current.as_ref()).await?;
+                Ok::<_, String>((swapped, current))
+            };
+            let (swapped, current) = match swapped.await {
+                Ok(done) => done,
+                // It does not keep the other kind there.
+                Err(problem) => {
+                    problems.push(problem);
+                    continue;
+                }
+            };
+            if swapped {
+                let what = if current.is_some() {
+                    "got the new credential"
+                } else {
+                    "lost the credential that was ended"
+                };
+                eprintln!("{}: {what} {}", machine.name, slot.kind());
+            }
+            let now = crate::record::load(&provider.info.provider_id, machine);
+            record.holds = now.map_or_else(Default::default, |now| now.holds);
+        }
+        // Nobody would notice before it fails.
+        let holds = record.holds.get(slot.kind());
+        for entry in of_kind().filter(|entry| !entry.has_ended() && !entry.replacing) {
+            let soon = entry.ends.filter(|ends| *ends < now() + SOON);
+            if let Some(ends) = soon
+                && holds.is_some_and(|holds| holds.contains(&entry.fingerprint))
+            {
+                eprintln!(
+                    "{}: {} ends on {}; `bcode machine credentials replace {}` replaces it",
+                    machine.name,
+                    printable(&called(entry)),
+                    day(ends),
+                    entry.kind
+                );
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;

@@ -3227,6 +3227,7 @@ dependencies = [
  "bcode_tui_theme",
  "bmux_plugin_sdk",
  "bmux_tui",
+ "chrono",
  "clap",
  "futures-util",
  "rpassword",

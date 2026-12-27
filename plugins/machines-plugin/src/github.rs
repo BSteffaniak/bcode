@@ -1,7 +1,10 @@
 //! What Git and `gh` sign in to GitHub with on a machine.
-use crate::config::{GithubSignIn, MachinesConfig};
+use crate::{
+    config::{GithubSignIn, MachinesConfig},
+    credentials::{self, Slot},
+};
 use serde::{Deserialize, Serialize};
-use std::{io::IsTerminal as _, path::PathBuf, process::Stdio};
+use std::{path::PathBuf, process::Stdio};
 use tokio::process::Command;
 
 /// What a sign-in may do and still go to machines without being asked for: work on code. Others
@@ -22,6 +25,10 @@ const ORDINARY: [&str; 13] = [
     "write:packages",
 ];
 
+/// How machines get a sign-in again after theirs was ended.
+pub const WAYS: &str = "`bcode machine github-login` makes another one, and `github = \"host\"` in \
+                        the settings of machines gives them this computer's own";
+
 /// A sign-in for a machine.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Github {
@@ -39,27 +46,43 @@ impl std::fmt::Debug for Github {
 
 /// Settle the sign-in. The broker, when there is one, is set up elsewhere.
 pub async fn choose(config: &MachinesConfig) -> Result<Option<Github>, String> {
+    choose_with(config, here()).await
+}
+
+/// The same, where `here` is this computer's sign-in and whether it is an ordinary one.
+pub async fn choose_with(
+    config: &MachinesConfig,
+    here: impl Future<Output = Result<Option<(Github, bool)>, String>>,
+) -> Result<Option<Github>, String> {
     match config.github {
         Some(GithubSignIn::None) => Ok(None),
         Some(GithubSignIn::Broker) if brokered(config) => Ok(None),
         Some(GithubSignIn::Broker) => {
             Err("the broker settings name no credential for GitHub".to_owned())
         }
-        Some(GithubSignIn::Machine) => saved()?.map(Some).ok_or_else(|| {
+        Some(GithubSignIn::Machine) => usable()?.map(Some).ok_or_else(|| {
             "no GitHub sign-in for machines is saved; run `bcode machine github-login` first"
                 .to_owned()
         }),
-        Some(GithubSignIn::Host) => here()
+        Some(GithubSignIn::Host) => here
             .await?
             .map(|(github, _)| Some(github))
             .ok_or_else(|| "`gh` is not signed in to GitHub here".to_owned()),
         None if !config.inherits() || brokered(config) => Ok(None),
         None => {
-            if let Some(github) = saved()? {
+            if let Some(github) = usable()? {
                 return Ok(Some(github));
             }
+            // Whoever ended one that was exposed does not expect their own to go to machines.
+            if credentials::any_ended(Slot::Github)? {
+                eprintln!(
+                    "GitHub: machines get no sign-in, because the one that was made for them was \
+                     ended. {WAYS}."
+                );
+                return Ok(None);
+            }
             // Without one, machines work as before, so nothing here stops them.
-            match here().await {
+            match here.await {
                 Ok(Some((github, true))) => Ok(Some(github)),
                 Ok(Some((_, false))) => {
                     eprintln!(
@@ -92,11 +115,11 @@ pub fn brokered(config: &MachinesConfig) -> bool {
         )
 }
 
-fn file() -> PathBuf {
-    bcode_config::default_config_dir().join("github-machines-token.json")
+pub fn file() -> PathBuf {
+    crate::claude::directory().join("github-machines-token.json")
 }
 
-fn saved() -> Result<Option<Github>, String> {
+pub fn saved() -> Result<Option<Github>, String> {
     let path = file();
     match std::fs::read(&path) {
         Ok(text) => serde_json::from_slice(&text)
@@ -107,63 +130,13 @@ fn saved() -> Result<Option<Github>, String> {
     }
 }
 
-/// Sign in once for all machines, or save a token that is piped in. This computer's own sign-in
-/// stays as it is.
-pub async fn sign_in() -> Result<(), String> {
-    let token = if std::io::stdin().is_terminal() {
-        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let gh = || {
-            let mut command = Command::new("gh");
-            command
-                .env("GH_CONFIG_DIR", directory.path())
-                .env_remove("GH_TOKEN")
-                .env_remove("GITHUB_TOKEN");
-            command
-        };
-        eprintln!("Signing in to GitHub for your machines. Your own sign-in stays as it is.");
-        // With `https` it would offer to change this computer's Git settings.
-        let status = gh()
-            .args(["auth", "login", "--hostname", "github.com", "--web"])
-            .args(["--git-protocol", "ssh", "--skip-ssh-key"])
-            .args(["--insecure-storage", "--scopes", "workflow"])
-            .status()
-            .await
-            .map_err(|error| format!("could not run gh: {error}"))?;
-        if !status.success() {
-            return Err("the GitHub sign-in did not finish".to_owned());
-        }
-        let output = gh()
-            .args(["auth", "token", "--hostname", "github.com"])
-            .output()
-            .await
-            .map_err(|error| error.to_string())?;
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    } else {
-        std::io::read_to_string(std::io::stdin()).map_err(|error| error.to_string())?
+/// The saved one, unless it has ended and could only not be deleted yet.
+fn usable() -> Result<Option<Github>, String> {
+    let Some(github) = saved()? else {
+        return Ok(None);
     };
-    let token = parse(&token)?;
-    let login = match account(&token).await {
-        Ok((login, _)) => login,
-        Err(Problem::Missing) => None,
-        Err(Problem::Failed(error)) => return Err(error),
-    };
-    let account = login.clone().unwrap_or_else(|| "GitHub".to_owned());
-    let text =
-        serde_json::to_string(&Github { token, login }).map_err(|error| error.to_string())?;
-    let path = file();
-    crate::claude::write_private(&path, &text)
-        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
-    println!("Machines sign in to GitHub as {account}.");
-    Ok(())
-}
-
-/// Forget the saved sign-in. Machines keep it until what they get is sent to them again, or they
-/// are deleted.
-pub fn forget() -> Result<(), String> {
-    match std::fs::remove_file(file()) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
-        _ => Ok(()),
-    }
+    let ended = credentials::has_ended(&github.token)?;
+    Ok((!ended).then_some(github))
 }
 
 fn parse(text: &str) -> Result<String, String> {

@@ -379,7 +379,7 @@ impl Share {
 
     /// The commands that put credentials and Git's settings in place of the earlier ones.
     fn script(&self) -> Result<String, String> {
-        let mut script = format!("{DIRECTORY}\n{REMOVE}");
+        let mut script = format!("{DIRECTORY}\n{SIGN_GH_OUT}{REMOVE}");
         let mut git = String::new();
         let mut environment = false;
         if self.name.is_some() || self.email.is_some() {
@@ -455,13 +455,38 @@ pub async fn remove(provider: &Provider<'_>, machine: &Machine) -> Result<(), St
         .map(drop)
 }
 
-/// Takes back the earlier credentials, wherever they went.
-const REMOVE: &str = r#"set -e
+/// Put another GitHub sign-in in place of the one that a machine got, or take it away. Nothing else
+/// there changes.
+pub async fn swap_github(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    new: Option<&Github>,
+) -> Result<(), String> {
+    let mut script =
+        format!("{DIRECTORY}\n{SIGN_GH_OUT}rm -f \"$d/gh\" \"$d/credentials/github\"\n");
+    if let Some(Github { token, login }) = new {
+        script.push_str("mkdir -p \"$d/credentials\"\n");
+        put(&mut script, "github", token.as_bytes());
+        script.push_str(&gh_command(token, login.as_deref()));
+    }
+    remote(provider, machine, &login("sh -s"), script.as_bytes())
+        .await
+        .map(drop)
+}
+
+/// Prints the GitHub sign-in that a machine got.
+pub const READ_GITHUB: &str = "cat \"$HOME/.config/bcode/machine/credentials/github\" 2>/dev/null";
+
+/// Takes `gh` its sign-in, when that is the one that the machine got.
+const SIGN_GH_OUT: &str = r#"set -e
 umask 077
 mkdir -p "$d"
 hosts="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"
 if [ -e "$d/gh" ] && [ -s "$d/credentials/github" ] && grep -qF "$(cat "$d/credentials/github")" "$hosts" 2>/dev/null; then rm -f "$hosts"; fi
-if [ -e "$d/files" ]; then while IFS= read -r file; do rm -f "$HOME/$file"; done <"$d/files"; fi
+"#;
+
+/// Takes back the other earlier credentials, wherever they went.
+const REMOVE: &str = r#"if [ -e "$d/files" ]; then while IFS= read -r file; do rm -f "$HOME/$file"; done <"$d/files"; fi
 rm -rf "$d/gh" "$d/files" "$d/credentials" "$d/gitconfig" "$d/environment" "$d/environment.fish"
 mkdir "$d/credentials"
 "#;

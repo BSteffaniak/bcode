@@ -12,7 +12,7 @@ use std::{io::Write as _, path::PathBuf};
 
 const TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// Separates the settings from what a login shell prints first.
-const MARK: &str = "--- claude settings ---";
+pub const MARK: &str = "--- claude settings ---";
 
 /// What Claude Code uses on a machine.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
@@ -27,8 +27,20 @@ pub enum ClaudeSignIn {
 }
 
 /// The saved token's file. Machines get a copy; the broker never does.
-fn token_file() -> PathBuf {
-    bcode_config::default_config_dir().join("claude-token")
+pub fn token_file() -> PathBuf {
+    directory().join("claude-token")
+}
+
+/// Where the credentials for machines are saved.
+#[cfg(not(test))]
+pub fn directory() -> PathBuf {
+    bcode_config::default_config_dir()
+}
+
+/// Tests leave the user's own alone.
+#[cfg(test)]
+pub fn directory() -> PathBuf {
+    crate::record::directory().with_file_name("config")
 }
 
 /// The saved token, if there is one.
@@ -40,40 +52,6 @@ pub fn saved_token() -> Result<Option<String>, String> {
             .map_err(|error| format!("{}: {error}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("could not read {}: {error}", path.display())),
-    }
-}
-
-/// Make a token with Claude Code, unless one is piped in, and save it for new machines.
-pub async fn save_token() -> Result<(), String> {
-    use std::io::IsTerminal as _;
-    let text = if std::io::stdin().is_terminal() {
-        // It signs in with the browser and prints the token. This never reads its output.
-        let status = tokio::process::Command::new("claude")
-            .arg("setup-token")
-            .status()
-            .await
-            .map_err(|error| format!("could not run claude: {error}"))?;
-        if !status.success() {
-            return Err("claude setup-token did not finish".to_owned());
-        }
-        rpassword::prompt_password("Paste the token (input hidden): ")
-    } else {
-        std::io::read_to_string(std::io::stdin())
-    }
-    .map_err(|error| error.to_string())?;
-    let token = parse_token(&text)?;
-    let path = token_file();
-    write_private(&path, &token)
-        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
-    println!("New machines use your Claude subscription.");
-    Ok(())
-}
-
-/// Forget the saved token. Machines that have it keep it.
-pub fn forget_token() -> Result<(), String> {
-    match std::fs::remove_file(token_file()) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
-        _ => Ok(()),
     }
 }
 
@@ -145,7 +123,7 @@ pub async fn apply(
     .map(drop)
 }
 
-fn read_command() -> String {
+pub fn read_command() -> String {
     shell(&format!(
         "echo '{MARK}'; if [ -e \"$file\" ]; then cat \"$file\"; fi"
     ))
@@ -155,6 +133,16 @@ fn write_command() -> String {
     shell(
         "umask 077 && mkdir -p \"${file%/*}\" && cat >\"$file.new\" && mv \"$file.new\" \"$file\"",
     )
+}
+
+/// The token in Claude Code's settings.
+pub fn token_in(settings: &str) -> Result<Option<String>, String> {
+    if settings.trim().is_empty() {
+        return Ok(None);
+    }
+    let settings: Value = serde_json::from_str(settings)
+        .map_err(|_| "Claude Code's settings on the machine are not valid".to_owned())?;
+    Ok(settings["env"][TOKEN].as_str().map(str::to_owned))
 }
 
 fn shell(script: &str) -> String {

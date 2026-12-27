@@ -6,9 +6,10 @@ use crate::{
     claude::{self, ClaudeSignIn, SignIn},
     config::{self, AgentConfig, MachinesConfig, Settings},
     copy,
+    credentials::{self, Slot},
     ending::{self, Agreed, Lost},
     find::{Looked, Purpose, all_machines, find, look_up, missing},
-    github, install,
+    install,
     layers::{self, Layer},
     overview,
     packs::Packs,
@@ -261,21 +262,24 @@ enum Operation {
     /// With a store, what layers keep is also packed. A machine that is gone once it is off is
     /// deleted instead of stopped.
     Prepare(Prepare),
+    /// Show the credentials that were made for machines, replace them or end them.
+    ///
+    /// Shows each with its fingerprint, when it was made and ends, and the machines that have it.
+    /// The secret itself is never shown.
+    Credentials(credentials::Arguments),
     /// Save a token for your Claude subscription, which new machines then sign in with.
     ///
     /// Runs `claude setup-token`, or reads a token from standard input when it is piped in.
     ClaudeToken {
-        /// Delete the saved token. Machines that have it keep it.
-        #[arg(long)]
-        forget: bool,
+        #[command(flatten)]
+        forget: Forgetting,
     },
     /// Sign in to GitHub once for all machines, apart from your own sign-in.
     ///
     /// Signs in with your browser, or reads a token from standard input when it is piped in.
     GithubLogin {
-        /// Delete the saved sign-in. Machines keep it until your settings are sent to them again.
-        #[arg(long)]
-        forget: bool,
+        #[command(flatten)]
+        forget: Forgetting,
     },
     /// Go on with the work of a machine that ended, on a new one.
     ///
@@ -309,6 +313,17 @@ enum Operation {
         #[arg(long, short, visible_alias = "discard")]
         yes: bool,
     },
+}
+
+#[derive(Debug, Args)]
+struct Forgetting {
+    /// Delete this computer's copy. It stays valid at its service, and machines keep it: `bcode
+    /// machine credentials revoke` ends it.
+    #[arg(long)]
+    forget: bool,
+    /// Do not ask before it is deleted.
+    #[arg(long, short, requires = "forget")]
+    yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -470,11 +485,9 @@ struct Add {
 #[must_use]
 pub fn registration() -> StaticCliRegistration {
     StaticCliRegistration {
-        requires_daemon: |matches| {
-            !matches!(
-                matches.subcommand_name(),
-                Some("claude-token" | "github-login" | "watch")
-            )
+        requires_daemon: |matches| !match matches.subcommand() {
+            Some(("claude-token" | "github-login", options)) => options.get_flag("forget"),
+            command => matches!(command, Some(("watch", _))),
         },
         command: Cli::command,
         invoke,
@@ -532,10 +545,12 @@ pub(crate) fn is_understood(words: &[String]) -> bool {
 /// Returns the exit status.
 async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> {
     let done = match command {
-        Operation::ClaudeToken { forget: true } => Some(claude::forget_token()),
-        Operation::ClaudeToken { forget: false } => Some(claude::save_token().await),
-        Operation::GithubLogin { forget: true } => Some(github::forget()),
-        Operation::GithubLogin { forget: false } => Some(github::sign_in().await),
+        Operation::ClaudeToken { ref forget } if forget.forget => {
+            Some(credentials::forget(Slot::Claude, forget.yes))
+        }
+        Operation::GithubLogin { ref forget } if forget.forget => {
+            Some(credentials::forget(Slot::Github, forget.yes))
+        }
         Operation::Watch => Some(carry::watch().await),
         _ => None,
     };
@@ -566,10 +581,14 @@ async fn run_with(
     command: Operation,
 ) -> Result<(), String> {
     match command {
-        Operation::Create(arguments) => create(client, providers, settings, *arguments).await,
+        Operation::Create(arguments) => {
+            Box::pin(create(client, providers, settings, *arguments)).await
+        }
         Operation::Task(arguments) => give_task(client, providers, settings, arguments).await,
         Operation::Apply(arguments) => apply(providers, settings, arguments).await,
-        Operation::Prepare(arguments) => prepare(client, providers, settings, arguments).await,
+        Operation::Prepare(arguments) => {
+            Box::pin(prepare(client, providers, settings, arguments)).await
+        }
         Operation::Add(arguments) => add(providers, settings, arguments).await,
         Operation::List { json } => list(providers, json).await,
         Operation::Sessions { name, json } => sessions(providers, name.as_deref(), json).await,
@@ -647,11 +666,11 @@ async fn run_with(
             };
             sync(providers, settings, &which, before).await
         }
-        // Handled above: they need neither providers nor a daemon.
-        Operation::ClaudeToken { .. }
-        | Operation::GithubLogin { .. }
-        | Operation::Watch
-        | Operation::Wait(_) => Ok(()),
+        Operation::Credentials(arguments) => Box::pin(credentials::run(providers, arguments)).await,
+        Operation::ClaudeToken { .. } => Box::pin(credentials::save(providers, Slot::Claude)).await,
+        Operation::GithubLogin { .. } => Box::pin(credentials::save(providers, Slot::Github)).await,
+        // Handled above.
+        Operation::Watch | Operation::Wait(_) => Ok(()),
         Operation::HandOver { provider, machine } => {
             carry::hand_over(client, providers, settings, &provider, &machine).await
         }
@@ -1054,6 +1073,7 @@ impl Wares {
             }
             self.record.broker = Some(name);
         }
+        self.giving(provider, machine)?;
         setup::prepare(
             provider,
             machine,
@@ -1062,7 +1082,14 @@ impl Wares {
             self.sign_in.as_ref(),
         )
         .await?;
+        Box::pin(credentials::given(provider, machine, &mut self.record)).await;
         record::save(provider, machine, &self.record)
+    }
+
+    /// Note which credentials a machine is about to get.
+    fn giving(&mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+        let (github, sign_in) = (self.share.github.as_ref(), self.sign_in.as_ref());
+        credentials::giving(provider, machine, &mut self.record, github, sign_in)
     }
 
     /// Send what may have changed, without setting the machine up from the start. Returns whether
@@ -1075,6 +1102,7 @@ impl Wares {
     ) -> Result<bool, String> {
         self.share.complete().await?;
         let shares = self.shares(provider, machine);
+        self.giving(provider, machine)?;
         let whole = !shares || self.share.send(provider, machine, agreed).await?;
         if !whole {
             // They differ until they are sent, so that this is told again.
@@ -1086,6 +1114,7 @@ impl Wares {
         if shares {
             setup::use_new_settings(provider, machine).await?;
         }
+        Box::pin(credentials::given(provider, machine, &mut self.record)).await;
         record::save(provider, machine, &self.record)?;
         Ok(whole)
     }
@@ -1115,7 +1144,7 @@ async fn refresh_one(
     machine: &Machine,
 ) {
     let name = &machine.name;
-    let Some(record) = record::load(&provider.info.provider_id, machine) else {
+    let Some(mut record) = record::load(&provider.info.provider_id, machine) else {
         return;
     };
     if machine.state != MachineState::Running {
@@ -1126,6 +1155,9 @@ async fn refresh_one(
         .is_some_and(|work| machine.stops_at.is_some_and(|ends| ends > work.ends))
     {
         keep_work(client, settings, provider, machine).await;
+    }
+    if let Err(error) = Box::pin(credentials::catch_up(provider, machine, &mut record)).await {
+        eprintln!("{name} may still have an old credential: {error}");
     }
     let sent = record.sent.clone();
     let result = match Wares::read(settings, provider, record, false).await {
@@ -1226,7 +1258,11 @@ fn claude_sign_in(
         return Ok(None);
     }
     let token = match choice {
-        None | Some(ClaudeSignIn::Subscription) => claude::saved_token()?,
+        None | Some(ClaudeSignIn::Subscription) => match claude::saved_token()? {
+            // It could only not be deleted yet.
+            Some(token) if credentials::has_ended(&token)? => None,
+            token => token,
+        },
         Some(ClaudeSignIn::Broker | ClaudeSignIn::None) => None,
     };
     let broker = config

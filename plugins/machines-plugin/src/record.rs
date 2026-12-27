@@ -10,7 +10,7 @@ use bcode_machine_models::Machine;
 use bcode_session_models::SessionId;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -51,10 +51,13 @@ pub struct Record {
     pub moving: Option<InUse>,
     /// Session to show on the machine that work moved on to.
     pub shown: Option<SessionId>,
+    /// Fingerprints of the credentials that it has, by their kind. Nothing is known of a kind that
+    /// is missing, as in records of earlier versions.
+    pub holds: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Record {
-    fn its_name(&self) -> Option<&str> {
+    pub fn its_name(&self) -> Option<&str> {
         let saved = self.work.as_ref().map(|work| &*work.name);
         self.name.as_deref().or(saved)
     }
@@ -165,19 +168,29 @@ fn named_in(directory: &Path, named: Named<'_>) -> Vec<Known> {
 
 /// The records that may be of a machine.
 fn known(directory: &Path, named: Named<'_>) -> impl Iterator<Item = (Known, Record)> {
-    records(directory).filter_map(move |(path, record)| {
-        let (provider, id) = path.file_stem()?.to_str()?.split_once('-')?;
-        let fits =
-            named.may_be_on(provider) && record.its_name().is_none_or(|name| name == named.name);
-        fits.then(|| {
-            let known = Known {
-                provider: provider.to_owned(),
-                id: id.to_owned(),
-                plugin: record.plugin.clone(),
-            };
-            (known, record)
-        })
+    all_in(directory).filter(move |(known, record)| {
+        let is_it = record.its_name().is_none_or(|name| name == named.name);
+        is_it && named.may_be_on(&known.provider)
     })
+}
+
+fn all_in(directory: &Path) -> impl Iterator<Item = (Known, Record)> {
+    records(directory).filter_map(|(path, record)| {
+        let (provider, id) = path.file_stem()?.to_str()?.split_once('-')?;
+        let known = Known {
+            provider: provider.to_owned(),
+            id: id.to_owned(),
+            plugin: record.plugin.clone(),
+        };
+        Some((known, record))
+    })
+}
+
+/// Every record, unless it is of a machine whose name is not known.
+pub fn all() -> Vec<(Known, Record)> {
+    let directory = directory();
+    let every = all_in(&directory);
+    every.filter(|(_, it)| it.its_name().is_some()).collect()
 }
 
 /// Every record of a machine, also of one that must have ended.
@@ -224,6 +237,22 @@ pub fn load(provider: &str, machine: &Machine) -> Option<Record> {
 pub fn save(provider: &Provider<'_>, machine: &Machine, record: &Record) -> Result<(), String> {
     let record = noted(provider, machine, record);
     write(&provider.info.provider_id, &machine.id, &record)
+}
+
+/// Note which credentials a machine has, if there is a record of it.
+pub fn note_holds(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    holds: BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), String> {
+    let id = &provider.info.provider_id;
+    let _alone = alone()?;
+    match load(id, machine) {
+        Some(record) if record.holds != holds => {
+            write_alone(id, &machine.id, &Record { holds, ..record })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A record with what is known of the machine now.

@@ -11,7 +11,7 @@ use bcode_machine_models::{
     MachineUsage, Offered, Offers, RenameRequest, SignInRequest, Snapshot, SnapshotCreateRequest,
     SnapshotRequest, SnapshotSaveRequest, account::client as account_api,
     actions::client as actions_api, allowances, care::client as care_api, contract,
-    contract::client as api, offers, offers::client as offers_api, sleep,
+    contract::client as api, credential, offers, offers::client as offers_api, sleep,
     snapshots::client as snapshots_api,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
@@ -25,7 +25,7 @@ use std::{
 use tokio::sync::OnceCell;
 
 /// How long a plugin may take to describe itself, or to declare what it can do. It asks no service for that.
-const DESCRIBE_LIMIT: Duration = Duration::from_secs(10);
+pub const DESCRIBE_LIMIT: Duration = Duration::from_secs(10);
 /// How long it may take to list its machines or to tell of one. One that needs longer must not hide
 /// the others'.
 pub const LIST_LIMIT: Duration = Duration::from_secs(20);
@@ -65,6 +65,8 @@ impl Host for BcodeClient {
 pub struct Providers<'a> {
     host: &'a dyn Host,
     plugins: Vec<(Plugin, OnceCell<Provider<'a>>)>,
+    /// The plugins that serve kinds of credentials.
+    credentials: Vec<String>,
     /// How long one may take to list its machines.
     pub list_limit: Duration,
     /// By plugin, those of providers that were asked before or may be asked.
@@ -78,13 +80,19 @@ type Plugin = (String, BTreeSet<String>);
 
 impl<'a> Providers<'a> {
     pub fn new(host: &'a dyn Host, plugins: impl IntoIterator<Item = Plugin>) -> Self {
-        let plugins = plugins
-            .into_iter()
-            .map(|plugin| (plugin, OnceCell::new()))
-            .collect();
+        let (mut of_machines, mut credentials) = (Vec::new(), Vec::new());
+        for (plugin_id, serves) in plugins {
+            if serves.contains(credential::INTERFACE_ID_STR) {
+                credentials.push(plugin_id.clone());
+            }
+            if serves.contains(contract::INTERFACE_ID_STR) {
+                of_machines.push(((plugin_id, serves), OnceCell::new()));
+            }
+        }
         Self {
             host,
-            plugins,
+            plugins: of_machines,
+            credentials,
             list_limit: LIST_LIMIT,
             channels: BTreeMap::new(),
             only: Mutex::default(),
@@ -96,8 +104,14 @@ impl<'a> Providers<'a> {
         let plugins = self.plugins.iter().map(|(plugin, _)| plugin.clone());
         Self {
             list_limit: self.list_limit,
+            credentials: self.credentials.clone(),
             ..Self::new(self.host, plugins)
         }
+    }
+
+    /// The plugins that serve kinds of credentials, with what reaches them.
+    pub fn credentials(&self) -> (&'a dyn Host, &[String]) {
+        (self.host, &self.credentials)
     }
 
     /// From now on, a name with its provider stands for the machine of this identifier alone, or for
@@ -664,7 +678,6 @@ pub async fn enabled(client: &BcodeClient) -> Result<Providers<'_>, String> {
         let serves = plugins.entry(service.plugin_id).or_default();
         serves.insert(service.interface_id);
     }
-    plugins.retain(|_, serves| serves.contains(contract::INTERFACE_ID_STR));
     Ok(Providers::new(client, plugins))
 }
 
