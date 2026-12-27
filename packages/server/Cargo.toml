@@ -114,6 +114,7 @@ bcode_fake_provider_plugin = { workspace = true, features = [
     "script-controls",
 ] }
 bcode_file_references_plugin = { workspace = true, features = ["tui"] }
+bcode_filesystem_models = { workspace = true }
 bcode_filesystem_plugin = { workspace = true, features = ["tui"] }
 bcode_hyperchad = { workspace = true, features = [
     "renderer-html-actix",
@@ -137,6 +138,7 @@ bcode_tantivy_session_search_plugin = { workspace = true }
 bcode_vim_edit_plugin = { workspace = true, features = ["tui"] }
 bcode_web_search_plugin = { workspace = true, features = ["frontend"] }
 bcode_worktree_plugin = { workspace = true }
+bmux_ipc = { workspace = true }
 hyperchad = { workspace = true, features = ["router", "router-form"] }
 png = { workspace = true }
 switchy = { workspace = true, features = ["database", "database-schema"] }

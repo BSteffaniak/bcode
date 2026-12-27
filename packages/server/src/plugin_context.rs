@@ -8,17 +8,17 @@ use bcode_plugin_sdk::workspace_access::contract::client::{
     AuthorizeEndpoint, AuthorizeExternalResourceEndpoint, AuthorizeResourceEndpoint,
 };
 use bcode_plugin_sdk::workspace_access::{
-    WorkspaceAccessGrant, WorkspaceResourceGrant, contract as workspace_access, grant_payload,
-    read_call,
+    ExternalResourceRequest, Operation, WorkspaceAccessGrant, WorkspaceAccessRequest,
+    WorkspaceResourceGrant, WorkspaceResourceRequest, granted, read_call,
 };
 use bcode_plugin_sdk::{
-    ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation, ServiceOutcome,
+    NestedCall, ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation, ServiceOutcome,
 };
 use bcode_session_models::{ClientId, SessionId};
 use bcode_tool::ToolInvocationServiceResolution;
 
 use super::ServerState;
-use super::nested_services;
+use super::nested_services::{self, Caller, Service};
 use super::plugin_operations::{PluginServiceOperationResult, PublicPluginError};
 
 #[derive(Debug, Default)]
@@ -822,19 +822,38 @@ fn route<'a>(
         // Only the admitted top-level command has a session. Nested providers and composers
         // cannot inherit it.
         let is_command = command_id.is_some();
+        let caller = if is_command {
+            Caller::Command
+        } else {
+            Caller::Context
+        };
         let mut answering = nested_services::Answering::new(service_calls, |asked| {
             Box::pin(async move {
-                if is_command {
-                    // Execution, idempotency and cancellation are fenced by this unique receipt.
-                    let owner = nested_services::Owner {
-                        plugin,
-                        invocation: &bound.id,
-                    };
-                    nested_services::answer_command(state, bound.session, Some(owner), asked).await;
-                } else {
-                    asked
-                        .answer(std::future::ready(ServiceOutcome::Unsupported))
-                        .await;
+                match caller.admit(&asked.call) {
+                    Some(Service::WorkspaceAccess) => {
+                        asked
+                            .serve(|call| async move { authorize(state, bound, &call).await })
+                            .await;
+                    }
+                    Some(Service::Plugin) => {
+                        asked
+                            .serve(|call| route_nested(state, bound, call, depth + 1))
+                            .await;
+                    }
+                    _ if is_command => {
+                        // Execution, idempotency and cancellation are fenced by this unique receipt.
+                        let owner = nested_services::Owner {
+                            plugin,
+                            invocation: &bound.id,
+                        };
+                        nested_services::answer_command(state, bound.session, Some(owner), asked)
+                            .await;
+                    }
+                    _ => {
+                        asked
+                            .answer(std::future::ready(ServiceOutcome::Unsupported))
+                            .await;
+                    }
                 }
             }) as futures::future::BoxFuture<'_, ()>
         });
@@ -870,24 +889,10 @@ fn route<'a>(
                                 &call.cancellation,
                             ).await {
                                 Ok(ServiceBridgeResponse::Service(result)) => result,
-                                _ => denied(),
+                                _ => refused(),
                             }
                         }
-                        ServiceBridgeRequest::InvokeService(request)
-                            if bound_identity(&request.invocation_id, &bound.id) && request.route_id.is_none() => {
-                            if request.interface_id == workspace_access::INTERFACE_ID_STR {
-                                if request.operation == workspace_access::OP_AUTHORIZE.as_str() {
-                                    authorize_workspace(state, bound, request.payload).await
-                                } else if request.operation == workspace_access::OP_AUTHORIZE_RESOURCE.as_str() {
-                                    authorize_resource(state, bound, request.payload).await
-                                } else if request.operation == workspace_access::OP_AUTHORIZE_EXTERNAL_RESOURCE.as_str() {
-                                    authorize_external_resource(state, bound, request.payload).await
-                                } else { ToolInvocationServiceResolution::Unsupported }
-                            } else {
-                                route_nested(state, bound, request, depth + 1).await
-                            }
-                        }
-                        ServiceBridgeRequest::InvokeService(_) => denied(),
+                        ServiceBridgeRequest::InvokeService(_) => refused(),
                     };
                     let _sent = call.response.send(Ok(ServiceBridgeResponse::Service(result)));
                 }
@@ -896,10 +901,19 @@ fn route<'a>(
     })
 }
 
-fn denied() -> ToolInvocationServiceResolution {
+const DENIED: (&str, &str) = (
+    "workspace_access_denied",
+    "invocation workspace discovery denied",
+);
+
+fn denied() -> ServiceOutcome {
+    ServiceOutcome::failed(DENIED.0, DENIED.1)
+}
+
+fn refused() -> ToolInvocationServiceResolution {
     ToolInvocationServiceResolution::Failed {
-        code: "workspace_access_denied".into(),
-        message: "invocation workspace discovery denied".into(),
+        code: DENIED.0.into(),
+        message: DENIED.1.into(),
     }
 }
 
@@ -953,59 +967,69 @@ fn route_policy_allows(
 async fn route_nested(
     state: &ServerState,
     bound: &BoundContext,
-    request: bcode_tool::ToolInvocationServiceRequest,
+    call: NestedCall,
     depth: usize,
-) -> ToolInvocationServiceResolution {
+) -> ServiceOutcome {
     // Only registered plugin service providers participate. Application-only host routes
     // (derivation, inference, etc.) are deliberately not granted here.
     let Ok(plugin) = state
         .plugins
         .registry()
         .service_registry()
-        .unique_provider(&request.interface_id)
+        .unique_provider(&call.interface_id)
     else {
-        return ToolInvocationServiceResolution::Unsupported;
+        return ServiceOutcome::Unsupported;
     };
-    if !declared_route(state, plugin, &request.interface_id, &request.operation)
-        || !route_policy_allows(bound, plugin, &request.interface_id, &request.operation)
+    if !declared_route(state, plugin, &call.interface_id, &call.operation)
+        || !route_policy_allows(bound, plugin, &call.interface_id, &call.operation)
+        || call.request.len() > 256 * 1024
     {
         return denied();
     }
-    let Ok(payload) = serde_json::to_vec(&request.payload) else {
-        return denied();
-    };
-    if payload.len() > 256 * 1024 {
-        return denied();
-    }
-    // A JSON request to a generated contract crosses as its checked frame, through the
-    // schema the provider declares; its response is read back as JSON.
-    let Ok(mut json_call) =
-        state
-            .plugins
-            .prepare_json_call(plugin, &request.interface_id, &request.operation, payload)
-    else {
-        return denied();
-    };
-    let payload = json_call.take_payload();
     match route(
         state,
         bound,
         plugin,
-        request.interface_id,
-        request.operation,
-        payload,
+        call.interface_id,
+        call.operation,
+        call.request,
         depth,
     )
     .await
-    .map(|response| json_call.finish(response))
     {
-        Ok(response) if response.error.is_none() => serde_json::from_slice(&response.payload)
-            .map_or_else(
-                |_| denied(),
-                |payload| ToolInvocationServiceResolution::Responded { payload },
-            ),
+        Ok(response) if response.error.is_none() => ServiceOutcome::Responded {
+            response: response.payload,
+        },
         _ => denied(),
     }
+}
+
+/// Answer a `workspace-access/v1` call within the workspace of `bound`.
+async fn authorize(state: &ServerState, bound: &BoundContext, call: &NestedCall) -> ServiceOutcome {
+    if call.names::<AuthorizeEndpoint>() {
+        grant::<AuthorizeEndpoint, _>(call, |asked| authorize_workspace(state, bound, asked)).await
+    } else if call.names::<AuthorizeResourceEndpoint>() {
+        grant::<AuthorizeResourceEndpoint, _>(call, |asked| authorize_resource(state, bound, asked))
+            .await
+    } else if call.names::<AuthorizeExternalResourceEndpoint>() {
+        grant::<AuthorizeExternalResourceEndpoint, _>(call, |asked| {
+            authorize_external_resource(state, bound, asked)
+        })
+        .await
+    } else {
+        ServiceOutcome::Unsupported
+    }
+}
+
+/// Answer `call` to `E` with what `authorize` grants.
+async fn grant<E: Operation, F: Future<Output = Option<E::Answer>>>(
+    call: &NestedCall,
+    authorize: impl FnOnce(E::Asked) -> F,
+) -> ServiceOutcome {
+    let Some(asked) = read_call::<E>(call) else {
+        return denied();
+    };
+    authorize(asked).await.map_or_else(denied, granted::<E>)
 }
 
 /// Authorize one exact workspace resource read, never discovery or attachment.
@@ -1013,13 +1037,10 @@ async fn route_nested(
 async fn authorize_resource(
     state: &ServerState,
     bound: &BoundContext,
-    payload: serde_json::Value,
-) -> ToolInvocationServiceResolution {
-    let Some(request) = read_call::<AuthorizeResourceEndpoint>(payload) else {
-        return denied();
-    };
+    request: WorkspaceResourceRequest,
+) -> Option<WorkspaceResourceGrant> {
     if !request.is_normalized() {
-        return denied();
+        return None;
     }
     let requested = bound.root.join(&request.path);
     authorize_resource_path(state, bound, requested, bound.root.clone(), request.path).await
@@ -1028,20 +1049,13 @@ async fn authorize_resource(
 async fn authorize_external_resource(
     state: &ServerState,
     bound: &BoundContext,
-    payload: serde_json::Value,
-) -> ToolInvocationServiceResolution {
-    let Some(request) = read_call::<AuthorizeExternalResourceEndpoint>(payload) else {
-        return denied();
-    };
+    request: ExternalResourceRequest,
+) -> Option<WorkspaceResourceGrant> {
     if !request.is_normalized() {
-        return denied();
+        return None;
     }
-    let Some(parent) = request.path.parent() else {
-        return denied();
-    };
-    let Some(name) = request.path.file_name().and_then(|name| name.to_str()) else {
-        return denied();
-    };
+    let parent = request.path.parent()?;
+    let name = request.path.file_name().and_then(|name| name.to_str())?;
     let root = parent.to_path_buf();
     let name = name.to_owned();
     authorize_resource_path(state, bound, request.path, root, name).await
@@ -1053,24 +1067,24 @@ async fn authorize_resource_path(
     requested: std::path::PathBuf,
     authorized_root: std::path::PathBuf,
     relative_path: String,
-) -> ToolInvocationServiceResolution {
+) -> Option<WorkspaceResourceGrant> {
     // A workspace-free command's substitute directory is not a workspace, and its policy
     // context is not one either, so nothing in or around it is granted.
     if !bound.workspace {
-        return denied();
+        return None;
     }
     let Ok(path) = tokio::fs::canonicalize(&requested).await else {
-        return denied();
+        return None;
     };
     // Do not broaden a request for one lexical resource into a symlink target.
     if path != requested || !path.starts_with(&authorized_root) {
-        return denied();
+        return None;
     }
     if !tokio::fs::metadata(&path)
         .await
         .is_ok_and(|metadata| metadata.is_file())
     {
-        return denied();
+        return None;
     }
     let evaluation = bcode_agent_profile::EvaluateToolCallRequest {
         client_profile: None,
@@ -1087,12 +1101,12 @@ async fn authorize_resource_path(
         cwd: Some(bound.root.to_string_lossy().into_owned()),
         effective_config_toml: match bcode_config::encode_effective_config(&bound.config) {
             Ok(config) => Some(Box::new(config)),
-            Err(_) => return denied(),
+            Err(_) => return None,
         },
     };
     let decision = evaluate_read_only(state, evaluation.clone()).await;
     if !decision.is_ok_and(|decision| decision.decision == super::AgentDecision::Allow) {
-        return denied();
+        return None;
     }
     if let Some(session) = bound.session {
         let metadata = super::ToolPolicyAuthorizationMetadata {
@@ -1116,16 +1130,12 @@ async fn authorize_resource_path(
                 | super::SkillToolPolicyOutcome::Allow { .. }
                 | super::SkillToolPolicyOutcome::Warn { .. }
         ) {
-            return denied();
+            return None;
         }
     }
-    let grant = WorkspaceResourceGrant {
+    Some(WorkspaceResourceGrant {
         workspace_root: authorized_root,
         path: relative_path,
-    };
-    // Both resource operations answer the same generated grant.
-    grant_payload::<AuthorizeResourceEndpoint>(grant).map_or_else(denied, |payload| {
-        ToolInvocationServiceResolution::Responded { payload }
     })
 }
 
@@ -1151,23 +1161,20 @@ fn skill_has_no_resource_restrictions(policy: &bcode_skill_models::SkillPermissi
 async fn authorize_workspace(
     state: &ServerState,
     bound: &BoundContext,
-    payload: serde_json::Value,
-) -> ToolInvocationServiceResolution {
+    request: WorkspaceAccessRequest,
+) -> Option<WorkspaceAccessGrant> {
     // A workspace-free command's substitute directory is not a workspace.
     if !bound.workspace {
-        return denied();
+        return None;
     }
-    let Some(request) = read_call::<AuthorizeEndpoint>(payload) else {
-        return denied();
-    };
     if !request.is_normalized() {
-        return denied();
+        return None;
     }
     let Ok(path) = canonical_directory(&bound.root.join(&request.directory)).await else {
-        return denied();
+        return None;
     };
     if !path.starts_with(&bound.root) {
-        return denied();
+        return None;
     }
     // A root-only policy decision cannot certify arbitrary descendant paths. Until
     // restrictions can be represented as literal exclusions, reject configured read
@@ -1184,7 +1191,7 @@ async fn authorize_workspace(
             .values()
             .any(|action| serde_json::to_value(action).ok() != Some(serde_json::json!("allow")))
     }) {
-        return denied();
+        return None;
     }
     let evaluation = bcode_agent_profile::EvaluateToolCallRequest {
         client_profile: None,
@@ -1201,18 +1208,18 @@ async fn authorize_workspace(
         cwd: Some(bound.root.to_string_lossy().into_owned()),
         effective_config_toml: match bcode_config::encode_effective_config(&bound.config) {
             Ok(config) => Some(Box::new(config)),
-            Err(_) => return denied(),
+            Err(_) => return None,
         },
     };
     let decision = evaluate_read_only(state, evaluation.clone()).await;
     if !decision.is_ok_and(|decision| decision.decision == super::AgentDecision::Allow) {
-        return denied();
+        return None;
     }
     if let Some(session) = bound.session {
         // Skill path rules may constrain descendants independently of the requested
         // root. Do not certify recursive enumeration from a root-only evaluation.
         if request.recursive && !recursive_skills_unrestricted(state, session).await {
-            return denied();
+            return None;
         }
         let metadata = super::ToolPolicyAuthorizationMetadata {
             requires_permission: false,
@@ -1235,34 +1242,26 @@ async fn authorize_workspace(
                 | super::SkillToolPolicyOutcome::Allow { .. }
                 | super::SkillToolPolicyOutcome::Warn { .. }
         ) {
-            return denied();
+            return None;
         }
     }
-    let grant = WorkspaceAccessGrant {
+    Some(WorkspaceAccessGrant {
         workspace_root: bound.root.clone(),
         excluded_prefixes: Vec::new(),
-    };
-    grant_payload::<AuthorizeEndpoint>(grant).map_or_else(denied, |payload| {
-        ToolInvocationServiceResolution::Responded { payload }
     })
 }
 
 #[cfg(test)]
 pub mod tests {
-    use bcode_plugin_sdk::workspace_access::read_grant;
-
-    /// A workspace-access request frame carrying `request`.
-    fn frame(request: serde_json::Value) -> serde_json::Value {
-        serde_json::Value::Object(serde_json::Map::from_iter([(
-            "request".to_owned(),
-            request,
-        )]))
-    }
+    use bcode_filesystem_models::contract::client::{SearchPathsEndpoint, SearchPathsRequest};
+    use bcode_filesystem_models::{
+        SearchPathsInput, SearchPathsOutput, SearchPathsScope, SearchPathsState,
+    };
     use std::future::Future;
     use std::sync::Arc;
 
     use super::*;
-    use bcode_plugin_sdk::{activation, composer};
+    use bcode_plugin_sdk::{NestedServiceError, activation, composer};
     use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 
     #[test]
@@ -2480,18 +2479,11 @@ library = "libtest_wait_second.dylib"
 
     /// A composer whose search calls `test.wait/v1` and waits for it.
     #[derive(Default)]
-    struct WaitComposer(bcode_model_provider_runtime::RetainedRuntime);
+    struct WaitComposer;
 
     impl Plugin for WaitComposer {
         fn declare(d: &mut Declarations<Self>) {
             d.provide::<dyn composer::contract::v1::Composer>();
-        }
-
-        async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
-            self.0
-                .release(Duration::from_secs(5))
-                .await
-                .map_err(|error| author::Error::failed(error.to_string()))
         }
     }
 
@@ -2508,32 +2500,40 @@ library = "libtest_wait_second.dylib"
                 composer::contract::OP_SEARCH.as_str(),
                 bcode_plugin_sdk::ServiceEventEmitter::default(),
             )?;
-            self.0
-                .run_blocking(move || Err(nested_wait(&context.bridge)))
-                .await
-                .map_err(|error| author::Error::service("unavailable", error.to_string()))?
+            Err(nested_wait(&context.host).await)
         }
     }
 
     /// Call `test.wait/v1`, which ends only when it is cancelled.
-    fn nested_wait(bridge: &bcode_plugin_sdk::ServiceBridge) -> author::Error {
-        let request = bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(
-            bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: String::new(),
-                request_id: "nested-wait".into(),
-                route_id: None,
-                interface_id: "test.wait/v1".into(),
-                operation: "wait".into(),
-                payload: serde_json::json!({}),
-            },
-        );
-        match bridge.request(&request) {
-            Ok(response) => author::Error::service("nested_wait_returned", format!("{response:?}")),
-            Err(bcode_plugin_sdk::ServiceBridgeError::Cancelled) => {
-                author::Error::service("cancelled", "cancelled")
-            }
-            Err(error) => author::Error::service("bridge", error.to_string()),
+    async fn nested_wait(host: &bcode_plugin_sdk::InvocationHostPort) -> author::Error {
+        match host.invoke::<WaitEndpoint>(&()).await {
+            Ok(()) => author::Error::service("nested_wait_returned", "returned"),
+            Err(NestedServiceError::Cancelled) => author::Error::service("cancelled", "cancelled"),
+            Err(error) => author::Error::service("host", error.to_string()),
         }
+    }
+
+    /// `wait` of `test.wait/v1`.
+    struct WaitEndpoint;
+
+    impl bmux_plugin_sdk::TypedServiceEndpoint for WaitEndpoint {
+        type Request = ();
+        type Response = ();
+        const CAPABILITY: bmux_plugin_sdk::CapabilityId =
+            bmux_plugin_sdk::CapabilityId::from_static("test.wait");
+        const KIND: bmux_ipc::InvokeServiceKind = bmux_ipc::InvokeServiceKind::Command;
+        const INTERFACE_ID: bmux_plugin_sdk::InterfaceId =
+            bmux_plugin_sdk::InterfaceId::from_static("test.wait/v1");
+        const SERVICE_CONTRACT: &'static [u8] = &[1; 32];
+        const OPERATION: bmux_plugin_sdk::OperationId =
+            bmux_plugin_sdk::OperationId::from_static("wait");
+    }
+
+    /// A call of `operation` of `test.wait/v1`.
+    fn wait_call(operation: &str) -> NestedCall {
+        let mut call = NestedCall::new::<WaitEndpoint>(&()).unwrap();
+        operation.clone_into(&mut call.operation);
+        call
     }
 
     /// Serves `test.wait/v1`: runs until the call is cancelled.
@@ -2554,11 +2554,15 @@ library = "libtest_wait_second.dylib"
     }
 
     #[tokio::test]
-    async fn cancelled_nested_bridge_does_not_poison_static_wait_fixture() {
+    async fn a_cancelled_nested_call_does_not_poison_the_static_wait_fixture() {
+        struct NoServices;
+        impl bcode_plugin_sdk::InvocationHost for NoServices {}
+
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
         cancellation.cancel();
-        let bridge = bcode_plugin_sdk::ServiceBridge::new(None, std::ptr::null_mut(), cancellation);
-        assert_eq!(nested_wait(&bridge).service_code(), Some("cancelled"));
+        let host =
+            bcode_plugin_sdk::InvocationHostPort::serving(Arc::new(NoServices), cancellation);
+        assert_eq!(nested_wait(&host).await.service_code(), Some("cancelled"));
         let temp = crate::tests::test_socket_dir().unwrap();
         let (state, _, stop, server) = start_wait_service(temp.path());
         stop.send(()).unwrap();
@@ -2834,17 +2838,25 @@ library = "libtest_wait_second.dylib"
             .unwrap(),
         );
         let bound = bound_fixture(temp.path().canonicalize().unwrap());
-        let request = bcode_tool::ToolInvocationServiceRequest {
-            invocation_id: String::new(),
-            request_id: "ambiguous".into(),
-            route_id: None,
-            interface_id: "test.wait/v1".into(),
-            operation: "wait".into(),
-            payload: serde_json::json!({}),
-        };
-        let result = route_nested(&state, &bound, request, 1).await;
+        let result = route_nested(&state, &bound, wait_call("wait"), 1).await;
         drop(state);
-        assert_eq!(result, ToolInvocationServiceResolution::Unsupported);
+        assert_eq!(result, ServiceOutcome::Unsupported);
+    }
+
+    fn listing(directory: &str, recursive: bool) -> WorkspaceAccessRequest {
+        WorkspaceAccessRequest {
+            directory: directory.into(),
+            recursive,
+            include_hidden: false,
+        }
+    }
+
+    fn resource(path: &str) -> WorkspaceResourceRequest {
+        WorkspaceResourceRequest { path: path.into() }
+    }
+
+    fn external(path: &Path) -> ExternalResourceRequest {
+        ExternalResourceRequest { path: path.into() }
     }
 
     fn bound_fixture(root: PathBuf) -> BoundContext {
@@ -3251,22 +3263,34 @@ library = "libtest_wait_second.dylib"
         drop(state);
     }
 
+    /// What the filesystem plugin finds for `request`, called as a composer calls it.
+    async fn search_nested(
+        state: &ServerState,
+        bound: &BoundContext,
+        request: SearchPathsInput,
+    ) -> SearchPathsOutput {
+        let call = NestedCall::new::<SearchPathsEndpoint>(&SearchPathsRequest { request }).unwrap();
+        match route_nested(state, bound, call, 1).await {
+            ServiceOutcome::Responded { response } => {
+                bcode_plugin_sdk::decode_endpoint_response_payload::<SearchPathsEndpoint>(&response)
+                    .unwrap()
+            }
+            refusal => panic!("nested discovery did not respond: {refusal:?}"),
+        }
+    }
+
     async fn real_search_diagnostics(
         state: &ServerState,
         root: &Path,
-    ) -> Vec<(u64, ToolInvocationServiceResolution)> {
+    ) -> Vec<(u64, SearchPathsOutput)> {
         let bound = bound_fixture(root.to_path_buf());
         let mut results = Vec::new();
         for timeout_ms in [100, 1000] {
-            let request = bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: String::new(),
-                request_id: format!("diagnostic-{timeout_ms}"),
-                route_id: None,
-                interface_id: "filesystem-paths/v1".into(),
-                operation: "search-paths".into(),
-                payload: serde_json::json!({"request": {"search_query":"", "directory":"", "recursive":true, "timeout_ms":timeout_ms}}),
+            let request = SearchPathsInput {
+                timeout_ms,
+                ..SearchPathsInput::default()
             };
-            results.push((timeout_ms, route_nested(state, &bound, request, 1).await));
+            results.push((timeout_ms, search_nested(state, &bound, request).await));
         }
         results
     }
@@ -3354,45 +3378,29 @@ library = "libtest_wait_second.dylib"
         std::fs::write(xdg.join("git/ignore"), "visible-*.rs\n").unwrap();
         let state = bridge_state(&temp.path().join("sessions"));
         let bound = bound_fixture(workspace.canonicalize().unwrap());
-        let request = bcode_tool::ToolInvocationServiceRequest {
-            invocation_id: String::new(),
-            request_id: "nested".into(),
-            route_id: None,
+        let found = search_nested(
+            &state,
+            &bound,
+            SearchPathsInput {
+                search_query: "visible".into(),
+                scope: SearchPathsScope::Workspace,
+                timeout_ms: 1000,
+                ..SearchPathsInput::default()
+            },
+        )
+        .await;
+        assert_eq!(found.state, SearchPathsState::Complete, "{found:?}");
+        let mut paths: Vec<_> = found.entries.iter().map(|entry| &*entry.path).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["visible-tracked.rs", "visible.rs"]);
+        let undeclared = NestedCall {
             interface_id: "filesystem-paths/v1".into(),
-            operation: "search-paths".into(),
-            payload: serde_json::json!({"request": {"search_query":"visible", "directory":"", "recursive":true, "scope":"workspace", "timeout_ms":1000}}),
+            operation: "write".into(),
+            request: Vec::new(),
         };
-        let result = route_nested(&state, &bound, request.clone(), 1).await;
-        let ToolInvocationServiceResolution::Responded { payload } = result else {
-            panic!("nested discovery did not respond: {result:?}");
-        };
-        assert_eq!(payload["state"], "complete", "{payload}");
-        assert!(payload.to_string().contains("visible.rs"), "{payload}");
-        assert!(
-            payload.to_string().contains("visible-tracked.rs"),
-            "{payload}"
-        );
-        assert!(
-            !payload.to_string().contains("visible-excluded.rs"),
-            "{payload}"
-        );
-        let mut undeclared = request;
-        undeclared.operation = "write".into();
-        assert!(matches!(
-            route_nested(&state, &bound, undeclared, 1).await,
-            ToolInvocationServiceResolution::Failed { .. }
-        ));
-        assert!(matches!(
-            authorize_workspace(
-                &state,
-                &bound,
-                frame(
-                    serde_json::json!({"directory":"../", "recursive":true, "include_hidden":false})
-                )
-            )
-            .await,
-            ToolInvocationServiceResolution::Failed { .. }
-        ));
+        assert_eq!(route_nested(&state, &bound, undeclared, 1).await, denied());
+        let outside = authorize_workspace(&state, &bound, listing("../", true)).await;
+        assert_eq!(outside, None);
         drop(state);
     }
 
@@ -3404,19 +3412,13 @@ library = "libtest_wait_second.dylib"
         std::fs::write(root.join("resource.txt"), "must not be returned by host").unwrap();
         let state = bridge_state(&temp.path().join("sessions"));
         let mut bound = bound_fixture(root.canonicalize().unwrap());
-        let payload = serde_json::json!({"path":"resource.txt"});
-        let result = authorize_resource(&state, &bound, frame(payload.clone())).await;
-        let ToolInvocationServiceResolution::Responded { payload: grant } = result else {
-            panic!("resource authorization failed: {result:?}");
-        };
-        let grant = read_grant::<AuthorizeResourceEndpoint>(grant).unwrap();
+        let grant = authorize_resource(&state, &bound, resource("resource.txt")).await;
+        let grant = grant.expect("resource authorization");
         assert_eq!(grant.workspace_root, bound.root);
         assert_eq!(grant.path, "resource.txt");
         for path in ["", "../resource.txt", "/resource.txt", "missing", "."] {
-            assert!(matches!(
-                authorize_resource(&state, &bound, frame(serde_json::json!({"path":path}))).await,
-                ToolInvocationServiceResolution::Failed { .. }
-            ));
+            let refused = authorize_resource(&state, &bound, resource(path)).await;
+            assert_eq!(refused, None, "{path}");
         }
         // A per-resource denial is evaluated, not discarded because discovery is allowed.
         bound
@@ -3430,10 +3432,21 @@ library = "libtest_wait_second.dylib"
                 "*".into(),
                 serde_json::from_value(serde_json::json!("deny")).unwrap(),
             );
-        assert!(matches!(
-            authorize_resource(&state, &bound, frame(payload)).await,
-            ToolInvocationServiceResolution::Failed { .. }
-        ));
+        let refused = authorize_resource(&state, &bound, resource("resource.txt")).await;
+        assert_eq!(refused, None);
+        // The refusal reaches the plugin with a stable code, as does an unreadable request.
+        let mut call = NestedCall::new::<AuthorizeResourceEndpoint>(
+            &AuthorizeResourceEndpoint::request(resource("resource.txt")),
+        )
+        .unwrap();
+        assert_eq!(authorize(&state, &bound, &call).await, denied());
+        call.request.truncate(3);
+        assert_eq!(authorize(&state, &bound, &call).await, denied());
+        call.operation = "revoke".into();
+        assert_eq!(
+            authorize(&state, &bound, &call).await,
+            ServiceOutcome::Unsupported
+        );
         drop(state);
     }
 
@@ -3467,27 +3480,10 @@ library = "libtest_wait_second.dylib"
             .unwrap();
             let mut bound = bound_fixture(root);
             bound.session = Some(session);
-            let read = authorize_resource(
-                &state,
-                &bound,
-                frame(serde_json::json!({"path":"resource.txt"})),
-            )
-            .await;
-            let list = authorize_workspace(
-                &state,
-                &bound,
-                frame(
-                    serde_json::json!({"directory":"", "recursive":false, "include_hidden":false}),
-                ),
-            )
-            .await;
-            for result in [read, list] {
-                assert_eq!(
-                    matches!(result, ToolInvocationServiceResolution::Responded { .. }),
-                    allowed,
-                    "{name}: {result:?}"
-                );
-            }
+            let read = authorize_resource(&state, &bound, resource("resource.txt")).await;
+            let list = authorize_workspace(&state, &bound, listing("", false)).await;
+            assert_eq!(read.is_some(), allowed, "{name}: {read:?}");
+            assert_eq!(list.is_some(), allowed, "{name}: {list:?}");
         }
         drop(state);
     }
@@ -3502,10 +3498,9 @@ library = "libtest_wait_second.dylib"
         std::os::unix::fs::symlink(root.join("target"), root.join("alias")).unwrap();
         let state = bridge_state(&temp.path().join("sessions"));
         let bound = bound_fixture(root.canonicalize().unwrap());
-        assert!(matches!(
-            authorize_resource(&state, &bound, frame(serde_json::json!({"path":"alias"}))).await,
-            ToolInvocationServiceResolution::Failed { .. }
-        ));
+        let refused = authorize_resource(&state, &bound, resource("alias")).await;
+        assert_eq!(refused, None);
+        drop(state);
     }
 
     #[cfg(unix)]
@@ -3519,15 +3514,9 @@ library = "libtest_wait_second.dylib"
         std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
         let state = bridge_state(&temp.path().join("sessions"));
         let bound = bound_fixture(root.canonicalize().unwrap());
-        assert!(matches!(
-            authorize_workspace(
-                &state,
-                &bound,
-                frame(serde_json::json!({"directory":"escape", "recursive":true, "include_hidden":false}))
-            )
-            .await,
-            ToolInvocationServiceResolution::Failed { .. }
-        ));
+        let refused = authorize_workspace(&state, &bound, listing("escape", true)).await;
+        assert_eq!(refused, None);
+        drop(state);
     }
 
     #[tokio::test]
@@ -3539,26 +3528,17 @@ library = "libtest_wait_second.dylib"
         let root = root.canonicalize().unwrap();
         let state = bridge_state(&temp.path().join("sessions"));
         let mut bound = bound_fixture(root.clone());
-        let listing =
-            serde_json::json!({"directory":"", "recursive":false, "include_hidden":false});
-        assert!(matches!(
-            authorize_workspace(&state, &bound, frame(listing.clone())).await,
-            ToolInvocationServiceResolution::Responded { .. }
-        ));
+        let listed = authorize_workspace(&state, &bound, listing("", false)).await;
+        assert!(listed.is_some());
         bound.workspace = false;
-        assert!(matches!(
-            authorize_workspace(&state, &bound, frame(listing)).await,
-            ToolInvocationServiceResolution::Failed { .. }
-        ));
-        assert!(matches!(
-            authorize_resource(&state, &bound, frame(serde_json::json!({"path":"file"}))).await,
-            ToolInvocationServiceResolution::Failed { .. }
-        ));
-        let external = serde_json::json!({"path": root.join("file")});
-        assert!(matches!(
-            authorize_external_resource(&state, &bound, frame(external)).await,
-            ToolInvocationServiceResolution::Failed { .. }
-        ));
+        let refused = authorize_workspace(&state, &bound, listing("", false)).await;
+        assert_eq!(refused, None);
+        let refused = authorize_resource(&state, &bound, resource("file")).await;
+        assert_eq!(refused, None);
+        let refused =
+            authorize_external_resource(&state, &bound, external(&root.join("file"))).await;
+        assert_eq!(refused, None);
+        drop(state);
     }
 
     #[tokio::test]
@@ -3566,56 +3546,28 @@ library = "libtest_wait_second.dylib"
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
         std::fs::create_dir(&root).unwrap();
-        let external = temp.path().join("index");
-        std::fs::write(&external, "metadata").unwrap();
-        let external = external.canonicalize().unwrap();
+        let index = temp.path().join("index");
+        std::fs::write(&index, "metadata").unwrap();
+        let index = index.canonicalize().unwrap();
         let state = bridge_state(&temp.path().join("sessions"));
         let bound = bound_fixture(root.canonicalize().unwrap());
-        let result = authorize_external_resource(
-            &state,
-            &bound,
-            frame(serde_json::json!({"path": external.clone()})),
-        )
-        .await;
-        let ToolInvocationServiceResolution::Responded { payload } = result else {
-            panic!("authorized exact read")
-        };
-        let grant = read_grant::<AuthorizeResourceEndpoint>(payload).unwrap();
-        assert_eq!(grant.workspace_root.join(&grant.path), external);
+        let grant = authorize_external_resource(&state, &bound, external(&index)).await;
+        let grant = grant.expect("authorized exact read");
+        assert_eq!(grant.workspace_root.join(&grant.path), index);
         assert_eq!(bound.root, root.canonicalize().unwrap());
-        assert!(matches!(
-            authorize_resource(
-                &state,
-                &bound,
-                frame(serde_json::json!({"path":"../index"}))
-            )
-            .await,
-            ToolInvocationServiceResolution::Failed { .. }
-        ));
+        let refused = authorize_resource(&state, &bound, resource("../index")).await;
+        assert_eq!(refused, None);
         for path in ["relative/index", "/tmp/../index"] {
-            assert!(matches!(
-                authorize_external_resource(
-                    &state,
-                    &bound,
-                    frame(serde_json::json!({"path":path}))
-                )
-                .await,
-                ToolInvocationServiceResolution::Failed { .. }
-            ));
+            let asked = external(Path::new(path));
+            let refused = authorize_external_resource(&state, &bound, asked).await;
+            assert_eq!(refused, None, "{path}");
         }
         #[cfg(unix)]
         {
             let alias = temp.path().join("alias");
-            std::os::unix::fs::symlink(&external, &alias).unwrap();
-            assert!(matches!(
-                authorize_external_resource(
-                    &state,
-                    &bound,
-                    frame(serde_json::json!({"path":alias}))
-                )
-                .await,
-                ToolInvocationServiceResolution::Failed { .. }
-            ));
+            std::os::unix::fs::symlink(&index, &alias).unwrap();
+            let refused = authorize_external_resource(&state, &bound, external(&alias)).await;
+            assert_eq!(refused, None);
         }
         drop(state);
     }

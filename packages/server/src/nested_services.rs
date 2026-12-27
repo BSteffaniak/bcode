@@ -15,9 +15,11 @@ use bcode_model::judgement::{self, application_contract};
 use bcode_plugin::PluginInvocationBridge;
 use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
 use bcode_plugin_sdk::session_derivation::contract as derivation;
+use bcode_plugin_sdk::workspace_access::contract as workspace_access;
 use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceCancellation, ServiceOutcome};
 use bcode_provider_auth_models::{grants_contract as grants, host_contract};
 use bcode_session_models::SessionId;
+use bcode_tool::admission::{process_admission, web_admission};
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
@@ -37,8 +39,10 @@ pub enum Caller {
     Tool,
     /// A command the host bound to a client and its session.
     Command,
-    /// A service or composer call, also one that another plugin made.
+    /// A service call without a client's context.
     Service,
+    /// A composer call in a client's context, or a service that such a call or a command calls.
+    Context,
     /// The review of a settled turn.
     Review,
     /// An advisory feature of a turn.
@@ -60,22 +64,31 @@ pub enum Service {
     CredentialGrants,
     /// `provider-auth/v1`, for the credentials of the plugin's own providers.
     ProviderAuth,
+    /// `process-admission/v1` and `web-admission/v1`, for effects of the tool's own call.
+    Admission,
+    /// `workspace-access/v1`, for the workspace of a client's context.
+    WorkspaceAccess,
+    /// A service of another plugin, which declares the operation as callable by plugins.
+    Plugin,
 }
 
 impl Service {
+    /// The service `call` names. An interface the host does not serve is a plugin's.
     fn named(call: &NestedCall) -> Option<Self> {
         match call.interface_id.as_str() {
-            application_contract::INTERFACE_ID_STR
-                if call.names::<application_contract::client::OptionalJudgeEndpoint>() =>
-            {
-                Some(Self::Judgement)
-            }
-            // The service refuses operations it does not have.
+            application_contract::INTERFACE_ID_STR => call
+                .names::<application_contract::client::OptionalJudgeEndpoint>()
+                .then_some(Self::Judgement),
+            // The other services refuse operations they do not have.
             derivation::INTERFACE_ID_STR => Some(Self::SessionDerivation),
             model_host::INTERFACE_ID_STR => Some(Self::ModelHost),
             grants::INTERFACE_ID_STR => Some(Self::CredentialGrants),
             host_contract::INTERFACE_ID_STR => Some(Self::ProviderAuth),
-            _ => None,
+            process_admission::INTERFACE_ID_STR | web_admission::INTERFACE_ID_STR => {
+                Some(Self::Admission)
+            }
+            workspace_access::INTERFACE_ID_STR => Some(Self::WorkspaceAccess),
+            _ => Some(Self::Plugin),
         }
     }
 }
@@ -84,8 +97,15 @@ impl Caller {
     /// The service `call` names, when this kind of invocation may call it.
     pub fn admit(self, call: &NestedCall) -> Option<Service> {
         let offered: &[Service] = match self {
-            Self::Tool => &[Service::Judgement, Service::ModelHost],
-            Self::Command => &[Service::SessionDerivation, Service::ModelHost],
+            Self::Tool => &[Service::Judgement, Service::ModelHost, Service::Admission],
+            // Without a client's context a command has no workspace and calls no plugin.
+            Self::Command => &[
+                Service::SessionDerivation,
+                Service::ModelHost,
+                Service::WorkspaceAccess,
+                Service::Plugin,
+            ],
+            Self::Context => &[Service::WorkspaceAccess, Service::Plugin],
             Self::Service => &[
                 Service::Judgement,
                 Service::ModelHost,

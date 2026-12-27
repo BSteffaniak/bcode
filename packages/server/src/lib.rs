@@ -271,7 +271,7 @@ use bcode_plugin::{
     PluginInvocationBridge, PluginInvocationScope, StreamingServiceInvocationEvent,
 };
 use bcode_plugin_sdk::path::{display, display_from_current_dir};
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
+use bcode_plugin_sdk::{NestedCall, ServiceBridgeRequest, ServiceBridgeResponse, ServiceOutcome};
 use bcode_session::{
     AppendToolCallRequestedInput, CatalogLoadStatus, SessionManager,
     lease::SessionLeaseOwnerContext,
@@ -33246,17 +33246,6 @@ async fn resolve_server_plugin_bridge_request(
             ServiceBridgeResponse::Service(resolution)
         }
         ServiceBridgeRequest::InvokeService(request)
-            if request.interface_id
-                == bcode_tool::admission::process_admission::INTERFACE_ID_STR
-                || request.interface_id
-                    == bcode_tool::admission::web_admission::INTERFACE_ID_STR =>
-        {
-            let resolution =
-                admit_plugin_process(state, session_id, call, plugin_id, request, cancel_state)
-                    .await?;
-            ServiceBridgeResponse::Service(resolution)
-        }
-        ServiceBridgeRequest::InvokeService(request)
             if request.interface_id == bcode_tool::admission::read_admission::INTERFACE_ID_STR =>
         {
             let admission = admit_plugin_reads(
@@ -33328,21 +33317,14 @@ impl Drop for ProcessAgentGuard<'_> {
     }
 }
 
-/// The operation one admission request authorizes. The invocation bridge carries JSON, so
-/// a request is its generated request type's JSON, the form the JSON bridge reads.
-fn decode_external_admission(
-    request: &ToolInvocationServiceRequest,
-) -> Result<bcode_agent_profile::ToolPolicyOperation, String> {
+/// The operation `call` asks to admit; `None` when it is not one that can be admitted.
+fn external_admission(call: &NestedCall) -> Option<bcode_agent_profile::ToolPolicyOperation> {
     use bcode_agent_profile::ToolPolicyOperation;
     use bcode_tool::admission::{process_admission, web_admission};
-    if request.interface_id == process_admission::INTERFACE_ID_STR {
-        if request.operation != process_admission::OP_AUTHORIZE.as_str() {
-            return Err("unsupported external admission".into());
-        }
-        let process_admission::client::AuthorizeRequest { operation } =
-            serde_json::from_value(request.payload.clone())
-                .map_err(|_| "invalid operation".to_owned())?;
-        return Ok(ToolPolicyOperation::Process {
+    if let Some(process_admission::client::AuthorizeRequest { operation }) =
+        call.read::<process_admission::client::AuthorizeEndpoint>()
+    {
+        return Some(ToolPolicyOperation::Process {
             executable: operation.executable,
             arguments: operation.arguments,
             working_directory: operation.working_directory,
@@ -33351,23 +33333,16 @@ fn decode_external_admission(
             network_urls: operation.network_urls,
         });
     }
-    if request.interface_id != web_admission::INTERFACE_ID_STR
-        || request.operation != web_admission::OP_AUTHORIZE.as_str()
-    {
-        return Err("unsupported external admission".into());
-    }
     let web_admission::client::AuthorizeRequest { url } =
-        serde_json::from_value(request.payload.clone())
-            .map_err(|_| "invalid operation".to_owned())?;
-    if !url::Url::parse(&url).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.host_str().is_some()
-    }) {
-        return Err("unsupported external admission".into());
-    }
-    Ok(ToolPolicyOperation::Web { url: Some(url) })
+        call.read::<web_admission::client::AuthorizeEndpoint>()?;
+    url::Url::parse(&url)
+        .is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.host_str().is_some()
+        })
+        .then_some(ToolPolicyOperation::Web { url: Some(url) })
 }
 
 /// What a tool is told when its process or page may not run: for an agent that nobody attends,
@@ -33386,11 +33361,8 @@ fn process_denial(decision: &EvaluateToolCallResponse, skill: &SkillToolPolicyOu
     reason.unwrap_or_else(|| "literal subprocess admission denied".to_owned())
 }
 
-fn process_denied(message: String) -> ToolInvocationServiceResolution {
-    ToolInvocationServiceResolution::Failed {
-        code: "process_denied".into(),
-        message,
-    }
+fn process_denied(message: String) -> ServiceOutcome {
+    ServiceOutcome::failed("process_denied", message)
 }
 
 /// Answer which of the paths that a running call found it may read, by the rules that judged
@@ -33469,112 +33441,111 @@ async fn admit_plugin_reads(
     bcode_tool::read_admission_resolution(asked, readable)
 }
 
-async fn admit_plugin_process(
+/// Decide whether the tool of `call` may have the effect that `admission` asks for, by the
+/// policy of the agent the tool was authorized for. The user may be asked.
+async fn admit_external_effect(
     state: &ServerState,
     session_id: SessionId,
     call: &bcode_model::ToolCall,
     plugin_id: &str,
-    request: ToolInvocationServiceRequest,
+    admission: &NestedCall,
     cancel_state: &TurnCancelState,
-) -> Result<ToolInvocationServiceResolution, String> {
-    Ok(
-        if request.invocation_id != call.id
-            || request.route_id.is_some()
-            || cancel_state.is_cancelled()
-        {
-            ToolInvocationServiceResolution::Cancelled
-        } else if let Ok(operation) = decode_external_admission(&request) {
-            let agent = cancel_state
-                .process_admission_agents
-                .lock()
-                .ok()
-                .and_then(|agents| agents.get(&call.id).cloned());
-            let Some(agent) = agent else {
-                return Ok(ToolInvocationServiceResolution::Failed {
-                    code: "process_scope_unavailable".into(),
-                    message: "process admission requires the original authorized tool agent".into(),
-                });
-            };
-            let metadata = ToolPolicyAuthorizationMetadata {
-                requires_permission: true,
-                aliases: Vec::new(),
-                compatibility_aliases: Vec::new(),
-                capabilities: Vec::new(),
-                permission_category: None,
-                operation,
-                summary: None,
-            };
-            let decision = evaluate_agent_tool_policy_with_metadata(
-                state, session_id, &agent, call, &metadata, None,
-            )
+) -> ServiceOutcome {
+    use bcode_tool::admission::{process_admission, web_admission};
+    if cancel_state.is_cancelled() {
+        return ServiceOutcome::Cancelled;
+    }
+    let invalid =
+        || ServiceOutcome::failed("invalid_process", "invalid literal subprocess operation");
+    let Some(operation) = external_admission(admission) else {
+        return invalid();
+    };
+    let agent = cancel_state
+        .process_admission_agents
+        .lock()
+        .ok()
+        .and_then(|agents| agents.get(&call.id).cloned());
+    let Some(agent) = agent else {
+        return ServiceOutcome::failed(
+            "process_scope_unavailable",
+            "process admission requires the original authorized tool agent",
+        );
+    };
+    let metadata = ToolPolicyAuthorizationMetadata {
+        requires_permission: true,
+        aliases: Vec::new(),
+        compatibility_aliases: Vec::new(),
+        capabilities: Vec::new(),
+        permission_category: None,
+        operation,
+        summary: None,
+    };
+    let decision =
+        evaluate_agent_tool_policy_with_metadata(state, session_id, &agent, call, &metadata, None)
             .await;
-            let skill = evaluate_active_skill_tool_policy_with_metadata(
-                state, session_id, &call.name, &metadata,
-            )
+    let skill =
+        evaluate_active_skill_tool_policy_with_metadata(state, session_id, &call.name, &metadata)
             .await;
-            if let SkillToolPolicyOutcome::Deny { reason } = &skill {
-                return Ok(process_denied(format!(
-                    "active skill policy denied process execution: {reason}"
-                )));
-            }
-            let must_ask = matches!(skill, SkillToolPolicyOutcome::Ask { .. });
-            let process_name = match &metadata.operation {
-                bcode_agent_profile::ToolPolicyOperation::Web { .. } => "web.fetch".to_owned(),
-                _ => process_policy_name(&metadata.operation)?,
-            };
-            let mut prompt = call.clone();
-            prompt.name.clone_from(&process_name);
-            prompt.arguments =
-                serde_json::to_value(bcode_agent_profile::contract::ToolPolicyOperation::from(
-                    metadata.operation.clone(),
-                ))
-                .map_err(|_| "invalid process operation".to_owned())?;
-            let denial = process_denial(&decision, &skill);
-            if must_ask || decision.decision == AgentDecision::Ask {
-                let key = skill_tool_decision_key(state, session_id, &call.name).await;
-                if let Some(message) = remembered_skill_denial(key.as_ref()) {
-                    return Ok(process_denied(message));
-                }
-            }
-            let allowed = match decision.decision {
-                AgentDecision::Allow if !must_ask => true,
-                AgentDecision::Deny => false,
-                AgentDecision::Allow if decision.never_asks => false,
-                AgentDecision::Ask | AgentDecision::Allow => {
-                    request_tool_permission(
-                        state,
-                        session_id,
-                        &prompt,
-                        &process_name,
-                        plugin_id,
-                        cancel_state,
-                        PermissionPolicyContext {
-                            source: Some("process".into()),
-                            reason: decision.reason,
-                            skill_decision_key: None,
-                            batch: None,
-                            resources: Vec::new(),
-                            remember_options: Vec::new(),
-                            facts: Some(metadata.clone()),
-                        },
-                    )
-                    .await
-                }
-            };
-            if allowed && !cancel_state.is_cancelled() {
-                ToolInvocationServiceResolution::Responded {
-                    payload: serde_json::Value::Null,
-                }
-            } else {
-                process_denied(denial)
-            }
-        } else {
-            ToolInvocationServiceResolution::Failed {
-                code: "invalid_process".into(),
-                message: "invalid literal subprocess operation".into(),
-            }
+    if let SkillToolPolicyOutcome::Deny { reason } = &skill {
+        return process_denied(format!(
+            "active skill policy denied process execution: {reason}"
+        ));
+    }
+    let must_ask = matches!(skill, SkillToolPolicyOutcome::Ask { .. });
+    let process_name = match &metadata.operation {
+        bcode_agent_profile::ToolPolicyOperation::Web { .. } => "web.fetch".to_owned(),
+        operation => match process_policy_name(operation) {
+            Ok(name) => name,
+            Err(_) => return invalid(),
         },
-    )
+    };
+    let mut prompt = call.clone();
+    prompt.name.clone_from(&process_name);
+    let Ok(arguments) = serde_json::to_value(
+        bcode_agent_profile::contract::ToolPolicyOperation::from(metadata.operation.clone()),
+    ) else {
+        return invalid();
+    };
+    prompt.arguments = arguments;
+    let denial = process_denial(&decision, &skill);
+    if must_ask || decision.decision == AgentDecision::Ask {
+        let key = skill_tool_decision_key(state, session_id, &call.name).await;
+        if let Some(message) = remembered_skill_denial(key.as_ref()) {
+            return process_denied(message);
+        }
+    }
+    let allowed = match decision.decision {
+        AgentDecision::Allow if !must_ask => true,
+        AgentDecision::Deny => false,
+        AgentDecision::Allow if decision.never_asks => false,
+        AgentDecision::Ask | AgentDecision::Allow => {
+            request_tool_permission(
+                state,
+                session_id,
+                &prompt,
+                &process_name,
+                plugin_id,
+                cancel_state,
+                PermissionPolicyContext {
+                    source: Some("process".into()),
+                    reason: decision.reason,
+                    skill_decision_key: None,
+                    batch: None,
+                    resources: Vec::new(),
+                    remember_options: Vec::new(),
+                    facts: Some(metadata.clone()),
+                },
+            )
+            .await
+        }
+    };
+    if !allowed || cancel_state.is_cancelled() {
+        process_denied(denial)
+    } else if admission.names::<web_admission::client::AuthorizeEndpoint>() {
+        ServiceOutcome::answer::<web_admission::client::AuthorizeEndpoint>(&())
+    } else {
+        ServiceOutcome::answer::<process_admission::client::AuthorizeEndpoint>(&())
+    }
 }
 
 #[derive(Debug)]
@@ -79184,19 +79155,13 @@ async fn scoped_permission_response(
 #[cfg(test)]
 mod external_admission_contract_tests {
     use super::*;
-    #[test]
-    fn process_admission_accepts_only_its_contract_request() {
-        use bcode_tool::admission::process_admission;
-        let request = |operation: &str, payload| ToolInvocationServiceRequest {
-            invocation_id: "caller".into(),
-            request_id: "one".into(),
-            route_id: None,
-            interface_id: process_admission::INTERFACE_ID_STR.into(),
-            operation: operation.into(),
-            payload,
-        };
-        let payload = serde_json::to_value(process_admission::client::AuthorizeRequest {
-            operation: process_admission::ProcessOperation {
+    use bcode_agent_profile::ToolPolicyOperation;
+    use bcode_tool::admission::process_admission::client as process;
+    use bcode_tool::admission::web_admission::client as web;
+
+    fn process_call() -> NestedCall {
+        NestedCall::new::<process::AuthorizeEndpoint>(&process::AuthorizeRequest {
+            operation: bcode_tool::admission::process_admission::ProcessOperation {
                 executable: "ffprobe".into(),
                 arguments: vec!["-v".into()],
                 working_directory: None,
@@ -79205,67 +79170,81 @@ mod external_admission_contract_tests {
                 network_urls: Vec::new(),
             },
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    fn web_call(url: &str) -> NestedCall {
+        NestedCall::new::<web::AuthorizeEndpoint>(&web::AuthorizeRequest { url: url.into() })
+            .unwrap()
+    }
+
+    #[test]
+    fn process_admission_accepts_only_its_contract_request() {
         assert_eq!(
-            decode_external_admission(&request("authorize", payload.clone())).unwrap(),
-            bcode_agent_profile::ToolPolicyOperation::Process {
+            external_admission(&process_call()),
+            Some(ToolPolicyOperation::Process {
                 executable: "ffprobe".into(),
                 arguments: vec!["-v".into()],
                 working_directory: None,
                 read_paths: vec!["/work/in.mp4".into()],
                 write_paths: Vec::new(),
                 network_urls: Vec::new(),
-            }
+            })
         );
-        assert!(decode_external_admission(&request("spawn", payload.clone())).is_err());
-        let mut undeclared = payload;
-        undeclared["operation"]["shell"] = serde_json::json!("ffprobe -v | sh");
-        assert!(decode_external_admission(&request("authorize", undeclared)).is_err());
-        assert!(
-            decode_external_admission(&request(
-                "authorize",
-                serde_json::to_value(bcode_agent_profile::contract::ToolPolicyOperation::Web {
-                    url: Some("https://example.com".into())
-                })
-                .unwrap()
-            ))
-            .is_err()
-        );
+        let mut undeclared = process_call();
+        undeclared.operation = "spawn".into();
+        assert_eq!(external_admission(&undeclared), None);
+        // The facts of one interface are not those of the other.
+        let mut disguised = web_call("https://example.com");
+        disguised.interface_id = process_call().interface_id;
+        assert_eq!(external_admission(&disguised), None);
+        let mut disguised = process_call();
+        disguised.interface_id = web_call("https://example.com").interface_id;
+        assert_eq!(external_admission(&disguised), None);
     }
 
     #[test]
-    fn web_admission_does_not_accept_process_facts_or_unsafe_urls() {
-        use bcode_tool::admission::web_admission;
-        let request = |payload| ToolInvocationServiceRequest {
-            invocation_id: "caller".into(),
-            request_id: "one".into(),
-            route_id: None,
-            interface_id: web_admission::INTERFACE_ID_STR.into(),
-            operation: web_admission::OP_AUTHORIZE.as_str().into(),
-            payload,
-        };
-        let url = |url: &str| {
-            serde_json::to_value(web_admission::client::AuthorizeRequest { url: url.into() })
-                .unwrap()
-        };
+    fn web_admission_accepts_only_safe_urls() {
+        let url = "https://commons.wikimedia.org/w/api.php";
         assert_eq!(
-            decode_external_admission(&request(url("https://commons.wikimedia.org/w/api.php")))
-                .unwrap(),
-            bcode_agent_profile::ToolPolicyOperation::Web {
-                url: Some("https://commons.wikimedia.org/w/api.php".into())
-            }
+            external_admission(&web_call(url)),
+            Some(ToolPolicyOperation::Web {
+                url: Some(url.into())
+            })
         );
         for unsafe_url in [
             "http://example.com",
             "https://secret@example.com",
             "file:///tmp/x",
         ] {
-            assert!(decode_external_admission(&request(url(unsafe_url))).is_err());
+            assert_eq!(external_admission(&web_call(unsafe_url)), None);
         }
-        let read = bcode_agent_profile::contract::ToolPolicyOperation::Read {
-            paths: vec!["/tmp/x".into()],
+    }
+
+    #[tokio::test]
+    async fn an_effect_needs_a_live_turn_and_the_tools_own_agent() {
+        let state = tests::test_server_state(bcode_session::SessionManager::default());
+        let call = bcode_model::ToolCall {
+            id: "call".to_owned(),
+            name: "recap".to_owned(),
+            arguments: serde_json::Value::Null,
         };
-        assert!(decode_external_admission(&request(serde_json::to_value(read).unwrap())).is_err());
+        let cancel = TurnCancelState::default();
+        let session = SessionId::new();
+        let ask = async |admission: NestedCall| {
+            admit_external_effect(&state, session, &call, "bcode.recap", &admission, &cancel).await
+        };
+        let code = |outcome| match outcome {
+            ServiceOutcome::Failed { code, .. } => code,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert_eq!(code(ask(process_call()).await), "process_scope_unavailable");
+        let web = web_call("https://example.com");
+        assert_eq!(code(ask(web).await), "process_scope_unavailable");
+        let unsafe_web = web_call("http://example.com");
+        assert_eq!(code(ask(unsafe_web).await), "invalid_process");
+        cancel.cancel().await;
+        assert_eq!(ask(process_call()).await, ServiceOutcome::Cancelled);
     }
 }
 

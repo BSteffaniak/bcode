@@ -2,6 +2,7 @@
 use std::{
     ffi::OsString,
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,19 +21,22 @@ pub struct Cancellation(
     Option<Arc<dyn crate::diagnostics::Observer>>,
 );
 
+/// The decision about one effect, which may wait for a person.
+pub type Admission<'a> = Pin<Box<dyn Future<Output = Result<(), ProcessError>> + Send + 'a>>;
+
 /// Caller-injected authorization for each fully constructed literal process request.
 pub trait ProcessAdmission: Send + Sync + std::fmt::Debug {
     /// Authorize a normalized HTTPS retrieval separately from executable permission.
     /// Existing process-only hosts fail closed until they implement this capability.
     /// # Errors
     /// Returns admission denial without making a network request.
-    fn authorize_web(&self, _url: &str) -> Result<(), ProcessError> {
-        Err(ProcessError::AdmissionDenied)
+    fn authorize_web<'a>(&'a self, _url: &'a str) -> Admission<'a> {
+        Box::pin(std::future::ready(Err(ProcessError::AdmissionDenied)))
     }
     /// Called before spawn. A failure must not start the process.
     /// # Errors
     /// Returns a secret-safe denial when operation policy or ownership cannot be verified.
-    fn authorize(&self, request: &ProcessRequest) -> Result<(), ProcessError>;
+    fn authorize<'a>(&'a self, request: &'a ProcessRequest) -> Admission<'a>;
 }
 
 impl Cancellation {
@@ -69,7 +73,7 @@ impl Cancellation {
     /// # Errors
     /// Returns [`ProcessError::Cancelled`] after cancellation, or denial if host policy cannot
     /// establish authorization.
-    pub fn authorize_web(&self, url: &str) -> Result<(), ProcessError> {
+    pub async fn authorize_web(&self, url: &str) -> Result<(), ProcessError> {
         if self.is_cancelled() {
             return Err(ProcessError::Cancelled);
         }
@@ -79,7 +83,7 @@ impl Cancellation {
             .map_err(|_| ProcessError::AdmissionDenied)?
             .clone();
         if let Some(admission) = admission {
-            admission.authorize_web(url)?;
+            admission.authorize_web(url).await?;
         }
         Ok(())
     }
@@ -220,7 +224,7 @@ async fn run_status(
         .map_err(|_| ProcessError::AdmissionDenied)?
         .clone();
     if let Some(admission) = admission {
-        admission.authorize(request)?;
+        admission.authorize(request).await?;
     }
     if cancellation.is_cancelled() {
         return Err(ProcessError::Cancelled);
@@ -295,8 +299,10 @@ mod tests {
     #[derive(Debug)]
     struct DenyAdmission;
     impl super::ProcessAdmission for DenyAdmission {
-        fn authorize(&self, _: &super::ProcessRequest) -> Result<(), super::ProcessError> {
-            Err(super::ProcessError::AdmissionDenied)
+        fn authorize<'a>(&'a self, _: &'a super::ProcessRequest) -> super::Admission<'a> {
+            Box::pin(std::future::ready(Err(
+                super::ProcessError::AdmissionDenied,
+            )))
         }
     }
     #[tokio::test]

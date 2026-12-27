@@ -430,10 +430,8 @@ fn operation_cancellation(
     if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) {
         cancel.set_process_admission(std::sync::Arc::new(
             super::process_admission::HostProcessAdmission {
-                bridge: context.bridge.clone(),
-                invocation: invocation.into(),
+                host: context.host.clone(),
                 root: root.to_path_buf(),
-                sequence: std::sync::atomic::AtomicU64::new(0),
             },
         ));
     }

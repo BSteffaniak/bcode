@@ -1,7 +1,9 @@
 use super::*;
 
 include!("git_tests.rs");
-use bcode_plugin_sdk::{PluginConfigContext, ServiceCancellation};
+use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
+use bcode_plugin_sdk::workspace_access::{granted, read_call};
+use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceOutcome};
 use std::cell::Cell;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,18 +44,14 @@ fn request() -> SearchPathsRequest {
         ..SearchPathsRequest::default()
     }
 }
-fn search_call(request: SearchPathsRequest) -> ServiceRequest {
-    bcode_plugin_sdk::endpoint_request::<SearchPathsEndpoint>(
-        &bcode_filesystem_models::contract::client::SearchPathsRequest { request },
-    )
-    .unwrap()
-}
-fn searched(context: &NativeServiceContext) -> SearchPathsResponse {
-    bcode_plugin_sdk::decode_endpoint_response::<SearchPathsEndpoint>(&super::invoke(
-        context,
-        &SystemClock,
-    ))
-    .unwrap()
+/// Search as the plugin does for a call that `host` serves.
+async fn searched(host: &InvocationHostPort) -> SearchPathsResponse {
+    let runtime = RetainedRuntime::default();
+    let cancellation = ServiceCancellation::default();
+    let clock = Arc::new(SystemClock);
+    let found = serve_search(host, &cancellation, &runtime, request(), clock).await;
+    runtime.release(Duration::from_secs(5)).await.unwrap();
+    found
 }
 fn search(
     request: &SearchPathsRequest,
@@ -681,76 +679,44 @@ fn cumulative_ignore_rules_stop_before_exhausted_parser_allocation() {
     );
 }
 
-extern "C" fn grant_bridge(
-    request: *const u8,
-    request_len: usize,
-    output: *mut u8,
-    output_capacity: usize,
-    output_len: *mut usize,
-    user_data: *mut std::ffi::c_void,
-) -> i32 {
-    use bcode_plugin_sdk::workspace_access::contract::{self, client};
-    use bcode_plugin_sdk::workspace_access::{grant_payload, read_call};
-    use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
-    // SAFETY: synchronous test bridge receives live request bytes and grant context.
-    let request = unsafe { std::slice::from_raw_parts(request, request_len) };
-    // SAFETY: test retains the immutable grant for the whole callback.
-    let grant = unsafe { &*user_data.cast::<SearchPathsGrant>() };
-    let request: ServiceBridgeRequest = serde_json::from_slice(request).unwrap();
-    let ServiceBridgeRequest::InvokeService(request) = request;
-    assert_eq!(request.interface_id, PATH_SEARCH_AUTHORIZATION_INTERFACE);
-    assert_eq!(request.invocation_id, "");
-    let payload = if request.operation == contract::OP_AUTHORIZE.as_str() {
-        assert_eq!(
-            request.payload,
-            serde_json::json!({"request": {"directory":"", "recursive":true, "include_hidden":false}})
-        );
-        grant_payload::<client::AuthorizeEndpoint>(grant.clone()).unwrap()
-    } else {
-        assert_eq!(request.operation, contract::OP_AUTHORIZE_RESOURCE.as_str());
-        let resource = read_call::<client::AuthorizeResourceEndpoint>(request.payload).unwrap();
-        assert_eq!(resource.path, ".gitignore");
-        grant_payload::<client::AuthorizeResourceEndpoint>(WorkspaceResourceGrant {
-            workspace_root: grant.workspace_root.clone(),
-            path: resource.path,
-        })
-        .unwrap()
-    };
-    let response =
-        ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded { payload });
-    let encoded = serde_json::to_vec(&response).unwrap();
-    assert!(encoded.len() <= output_capacity);
-    // SAFETY: ABI output buffer and length slot are writable and nonoverlapping.
-    unsafe {
-        std::ptr::copy_nonoverlapping(encoded.as_ptr(), output, encoded.len());
-        *output_len = encoded.len();
+/// Grants discovery of a workspace and the reads of its ignore file.
+struct Workspace(SearchPathsGrant);
+
+impl InvocationHost for Workspace {
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        if let Some(asked) = read_call::<AuthorizeEndpoint>(&call) {
+            assert_eq!(
+                asked,
+                WorkspaceAccessRequest {
+                    directory: String::new(),
+                    recursive: true,
+                    include_hidden: false,
+                }
+            );
+            let answer = granted::<AuthorizeEndpoint>(self.0.clone());
+            return Box::pin(std::future::ready(answer));
+        }
+        let asked = read_call::<AuthorizeResourceEndpoint>(&call).expect("resource request");
+        assert_eq!(asked.path, ".gitignore");
+        let answer = granted::<AuthorizeResourceEndpoint>(WorkspaceResourceGrant {
+            workspace_root: self.0.workspace_root.clone(),
+            path: asked.path,
+        });
+        Box::pin(std::future::ready(answer))
     }
-    bcode_plugin_sdk::SERVICE_BRIDGE_STATUS_OK
 }
 
-#[test]
-fn authorized_service_invocation_returns_only_paths() {
+#[tokio::test]
+async fn authorized_service_invocation_returns_only_paths() {
     let root = Fixture::new();
     root.file("file name.rs");
     root.file("ignored.log");
     fs::write(root.0.join(".gitignore"), "*.log\n").unwrap();
-    let grant = root.grant();
-    let cancellation = ServiceCancellation::default();
-    let context = NativeServiceContext {
-        plugin_id: "bcode.filesystem".into(),
-        request: search_call(request()),
-        config: PluginConfigContext::default(),
-        events: ServiceEventEmitter::default(),
-        cancellation: cancellation.clone(),
-        bridge: ServiceBridge::new(
-            Some(grant_bridge),
-            std::ptr::from_ref(&grant).cast_mut().cast(),
-            cancellation,
-        ),
-        host: bcode_plugin_sdk::InvocationHostPort::default(),
-        transient_progress_limits: TransientProgressLimits::default(),
-    };
-    let response = searched(&context);
+    let host = InvocationHostPort::serving(
+        Arc::new(Workspace(root.grant())),
+        ServiceCancellation::default(),
+    );
+    let response = searched(&host).await;
     assert_eq!(response.state, SearchPathsState::Complete);
     assert_eq!(paths(&response), ["file name.rs"]);
     assert!(
@@ -758,6 +724,43 @@ fn authorized_service_invocation_returns_only_paths() {
             .unwrap()
             .contains("never read")
     );
+}
+
+/// Grants discovery, then never answers a read.
+struct SilentReads(SearchPathsGrant, Arc<tokio::sync::Notify>);
+
+impl InvocationHost for SilentReads {
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        if call.names::<AuthorizeEndpoint>() {
+            let answer = granted::<AuthorizeEndpoint>(self.0.clone());
+            return Box::pin(std::future::ready(answer));
+        }
+        self.1.notify_one();
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn an_abandoned_search_ends_its_walk() {
+    let root = Fixture::new();
+    root.file("file.rs");
+    fs::write(root.0.join(".gitignore"), "*.log\n").unwrap();
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let host = InvocationHostPort::serving(
+        Arc::new(SilentReads(root.grant(), Arc::clone(&asked))),
+        ServiceCancellation::default(),
+    );
+    let runtime = RetainedRuntime::default();
+    let cancellation = ServiceCancellation::default();
+    let clock = Arc::new(SystemClock);
+    tokio::select! {
+        found = serve_search(&host, &cancellation, &runtime, request(), clock) => {
+            panic!("the host has not answered: {found:?}")
+        }
+        () = asked.notified() => {}
+    }
+    // The release waits for work that is still running.
+    runtime.release(Duration::from_secs(5)).await.unwrap();
 }
 
 /// A clock that moves only when advanced.
@@ -827,26 +830,12 @@ fn time_budget_counts_only_the_search_clock() {
     assert_eq!(response.state, SearchPathsState::Complete, "{response:?}");
     assert_eq!(paths(&response), ["candidate"]);
 }
-#[test]
-fn missing_bridge_and_caller_supplied_root_fail_closed() {
-    let mut context = NativeServiceContext {
-        plugin_id: "bcode.filesystem".into(),
-        request: search_call(request()),
-        config: PluginConfigContext::default(),
-        events: ServiceEventEmitter::default(),
-        cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::default(),
-        host: bcode_plugin_sdk::InvocationHostPort::default(),
-        transient_progress_limits: TransientProgressLimits::default(),
-    };
+#[tokio::test]
+async fn a_missing_host_fails_closed() {
+    let response = searched(&InvocationHostPort::default()).await;
+    assert_eq!(response.state, SearchPathsState::Unavailable);
     assert_eq!(
-        searched(&context).reason.as_deref(),
+        response.reason.as_deref(),
         Some("authorization_unavailable")
-    );
-    // A caller-supplied root is not a request field: the frame is refused.
-    context.request.payload = br#"{"invocation_id":"x","workspace_root":"/"}"#.to_vec();
-    assert_eq!(
-        searched(&context).reason.as_deref(),
-        Some("invalid_request")
     );
 }

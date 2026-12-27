@@ -156,14 +156,10 @@ impl HostExecutor {
         if cancel.is_cancelled() || self.cancellation.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        report_size(&input)?;
+        check_request(&input)?;
         let scope_id = input.scope_id.clone();
         let expires_at = input.expires_at;
         let expired = || unix_seconds().is_none_or(|now| now >= expires_at);
-        input.validate_public().map_err(|reason| {
-            eprintln!("recap_model_request_rejected: {reason}");
-            ModelError::ExecutionFailed
-        })?;
         let started = self
             .call::<client::StartStructuredTurnEndpoint>(&client::StartStructuredTurnRequest {
                 request: input,
@@ -253,8 +249,8 @@ impl HostExecutor {
     }
 }
 
-/// Print the size of a request, for diagnosis of limits.
-fn report_size(input: &wire::StructuredStartRequest) -> Result<(), ModelError> {
+/// Log the size of `input` and refuse one the host would not take.
+fn check_request(input: &wire::StructuredStartRequest) -> Result<(), ModelError> {
     let request_bytes = serde_json::to_vec(input)
         .map_err(|_| ModelError::ExecutionFailed)?
         .len();
@@ -267,7 +263,10 @@ fn report_size(input: &wire::StructuredStartRequest) -> Result<(), ModelError> {
             .filter(|block| matches!(block, ContentBlock::Image { .. }))
             .count()
     );
-    Ok(())
+    input.validate_public().map_err(|reason| {
+        eprintln!("recap_model_request_rejected: {reason}");
+        ModelError::ExecutionFailed
+    })
 }
 
 fn unix_seconds() -> Option<u64> {

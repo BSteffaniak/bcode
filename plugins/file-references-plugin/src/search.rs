@@ -6,7 +6,7 @@ use bcode_filesystem_models::{
 };
 use bcode_plugin_sdk::composer::{ComposerSearchRequest, ComposerSnapshot};
 use bcode_plugin_sdk::prelude::*;
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
+use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 
@@ -47,7 +47,7 @@ impl Default for Config {
     }
 }
 
-/// Prepare a path-only search; invocation identity comes only from the bound bridge.
+/// Prepare a path-only search; invocation identity comes only from the bound host.
 ///
 /// # Errors
 /// Rejects invalid composer requests, local grammar mismatches, queries over
@@ -137,7 +137,7 @@ fn workspace_query(mut typed: &str) -> &str {
     typed
 }
 
-/// Search via the invocation's nested service bridge.
+/// Search through the invocation's host.
 ///
 /// The filesystem plugin authorizes and discovers paths in the daemon workspace;
 /// there is no local fallback. A tracked search that reports a non-repository is
@@ -147,7 +147,7 @@ fn workspace_query(mut typed: &str) -> &str {
 /// Returns stable path-free diagnostics for invalid configuration and for
 /// unavailable, denied, cancelled, malformed or invalid searches. No partial
 /// invalid snapshot is published.
-pub fn search(
+pub async fn search(
     context: &NativeServiceContext,
     request: &ComposerSearchRequest,
 ) -> Result<ComposerSnapshot, &'static str> {
@@ -159,7 +159,7 @@ pub fn search(
         .typed_or_default::<Config>()
         .map_err(|_| "invalid_config")?;
     let mut prepared = prepare(request, &config)?;
-    let mut paths = discover(context, request, &prepared)?;
+    let mut paths = discover(context, &prepared).await?;
     if paths.state == SearchPathsState::Unavailable
         && paths.reason.as_deref() == Some("non_repository")
         && prepared.scope == SearchPathsScope::Tracked
@@ -167,46 +167,28 @@ pub fn search(
         // An explicit non-repository result is not an authorization failure.
         // Retry under the same bound workspace/policy with truthful scope chrome.
         prepared.scope = SearchPathsScope::Workspace;
-        paths = discover(context, request, &prepared)?;
+        paths = discover(context, &prepared).await?;
     }
     snapshot(request, paths)
 }
 
-fn discover(
+async fn discover(
     context: &NativeServiceContext,
-    request: &ComposerSearchRequest,
     prepared: &SearchPathsRequest,
 ) -> Result<SearchPathsResponse, &'static str> {
-    // The nested route bridges this JSON call to the contract's checked frame. Authority
-    // and cancellation stay in the invocation-bound bridge, never in the request record.
-    let payload = serde_json::to_value(contract::client::SearchPathsRequest {
+    // Authority and cancellation stay with the invocation's host, never in the request.
+    let host: &InvocationHostPort = &context.host;
+    let request = contract::client::SearchPathsRequest {
         request: prepared.clone(),
-    })
-    .map_err(|_| "encode_failed")?;
-    let response = context
-        .bridge
-        .request(&ServiceBridgeRequest::InvokeService(
-            ToolInvocationServiceRequest {
-                invocation_id: String::new(),
-                request_id: format!("{}:paths", request.request_id),
-                route_id: None,
-                interface_id: contract::INTERFACE_ID_STR.to_owned(),
-                operation: contract::OP_SEARCH_PATHS.as_str().to_owned(),
-                payload,
-            },
-        ))
-        .map_err(|_| "search_unavailable")?;
-    match response {
-        ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded { payload }) => {
-            if context.cancellation.is_cancelled() {
-                return Err("cancelled");
-            }
-            serde_json::from_value(payload).map_err(|_| "invalid_response")
-        }
-        ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Cancelled) => {
-            Err("cancelled")
-        }
-        ServiceBridgeResponse::Service(_) => Err("search_unavailable"),
+    };
+    match host
+        .invoke::<contract::client::SearchPathsEndpoint>(&request)
+        .await
+    {
+        Ok(_) if context.cancellation.is_cancelled() => Err("cancelled"),
+        Ok(paths) => Ok(paths),
+        Err(NestedServiceError::Cancelled) => Err("cancelled"),
+        Err(_) => Err("search_unavailable"),
     }
 }
 
@@ -355,6 +337,8 @@ fn presentation(scope: SearchPathsScope) -> bcode_plugin_sdk::composer::Composer
 mod tests {
     use super::*;
     use bcode_plugin_sdk::composer::{ComposerDocument, PluginComposerContributor};
+    use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
+    use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceOutcome};
     use bcode_plugin_sdk::{PluginConfigContext, ServiceCancellation};
 
     fn request(text: &str) -> ComposerSearchRequest {
@@ -481,49 +465,33 @@ mod tests {
         }
     }
 
-    extern "C" fn bound_host(
-        request_ptr: *const u8,
-        request_len: usize,
-        output_ptr: *mut u8,
-        output_capacity: usize,
-        output_len: *mut usize,
-        _user_data: *mut std::ffi::c_void,
-    ) -> i32 {
-        // SAFETY: ServiceBridge supplies live request/output buffers for this callback.
-        let bytes = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
-        let Ok(ServiceBridgeRequest::InvokeService(call)) = serde_json::from_slice(bytes) else {
-            return 1;
-        };
-        if !call.invocation_id.is_empty()
-            || call.interface_id != "filesystem-paths/v1"
-            || call.operation != "search-paths"
-            || call.payload.get("invocation_id").is_some()
-            || call.payload.get("workspace_root").is_some()
-        {
-            return 1;
+    /// Finds one file.
+    struct Paths;
+
+    impl InvocationHost for Paths {
+        fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+            use contract::client::SearchPathsEndpoint;
+            let found =
+                call.read::<SearchPathsEndpoint>()
+                    .map_or(ServiceOutcome::Unsupported, |_| {
+                        ServiceOutcome::answer::<SearchPathsEndpoint>(&SearchPathsResponse {
+                            entries: vec![bcode_filesystem_models::SearchPathEntry {
+                                path: "src/lib.rs".into(),
+                                kind: SearchPathKind::File,
+                                score: 0,
+                                match_ranges: Vec::new(),
+                            }],
+                            visited_entries: 1,
+                            reason: None,
+                            ..SearchPathsResponse::terminal(SearchPathsState::Complete, "")
+                        })
+                    });
+            Box::pin(std::future::ready(found))
         }
-        let response = ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
-            payload: serde_json::json!({
-                "entries": [{"path": "src/lib.rs", "kind": "file", "score": 0}],
-                "state": "complete", "reason": null, "visited_entries": 1, "effective_scope": "tracked"
-            }),
-        });
-        let Ok(encoded) = serde_json::to_vec(&response) else {
-            return 1;
-        };
-        if encoded.len() > output_capacity {
-            return 1;
-        }
-        // SAFETY: capacity was checked; bridge owns valid output_len/output_ptr.
-        unsafe {
-            *output_len = encoded.len();
-            std::ptr::copy_nonoverlapping(encoded.as_ptr(), output_ptr, encoded.len());
-        }
-        bcode_plugin_sdk::SERVICE_BRIDGE_STATUS_OK
     }
 
-    #[test]
-    fn nested_bound_host_search_and_unavailable_without_fallback() {
+    #[tokio::test]
+    async fn nested_bound_host_search_and_unavailable_without_fallback() {
         let request = request("@s");
         let context = NativeServiceContext {
             plugin_id: "bcode.file-references".into(),
@@ -537,26 +505,24 @@ mod tests {
             config: PluginConfigContext::default(),
             events: ServiceEventEmitter::default(),
             cancellation: ServiceCancellation::default(),
-            bridge: ServiceBridge::new(
-                Some(bound_host),
-                std::ptr::null_mut(),
+            bridge: ServiceBridge::default(),
+            host: InvocationHostPort::serving(
+                std::sync::Arc::new(Paths),
                 ServiceCancellation::default(),
             ),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
             transient_progress_limits: TransientProgressLimits::default(),
         };
-        let result = search(&context, &request).unwrap();
+        let result = search(&context, &request).await.unwrap();
         assert_eq!(result.candidates[0].label, "src/lib.rs");
         assert_eq!(
             result.candidates[0].continuation,
             bcode_plugin_sdk::composer::ComposerContinuation::Finish
         );
         let unbound = NativeServiceContext {
-            bridge: ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
+            host: InvocationHostPort::default(),
             ..context
         };
-        assert!(search(&unbound, &request).is_err());
+        assert!(search(&unbound, &request).await.is_err());
     }
 
     #[test]

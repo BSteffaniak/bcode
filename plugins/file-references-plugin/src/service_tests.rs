@@ -2,7 +2,11 @@ use super::*;
 use bcode_plugin_sdk::composer::{
     ComposerDocument, ComposerSearchRequest, PluginComposerContributor,
 };
-use bcode_plugin_sdk::{PluginConfigContext, ServiceCancellation};
+use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
+use bcode_plugin_sdk::{
+    InvocationHost, InvocationHostPort, NestedCall, PluginConfigContext, ServiceCancellation,
+    ServiceOutcome,
+};
 
 fn request() -> ComposerSearchRequest {
     let document = ComposerDocument {
@@ -40,27 +44,25 @@ fn context() -> NativeServiceContext {
     }
 }
 
-#[test]
-fn a_call_without_a_product_host_is_refused() {
-    let host = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let refused = host
-        .block_on(FileReferencesPlugin::default().search(&Call::detached(), request().into()))
+#[tokio::test]
+async fn a_call_without_a_product_host_is_refused() {
+    let refused = FileReferencesPlugin
+        .search(&Call::detached(), request().into())
+        .await
         .unwrap_err();
     assert_eq!(refused.service_code(), Some("unavailable"));
 }
 
-#[test]
-fn an_invalid_document_is_a_bounded_error() {
+#[tokio::test]
+async fn an_invalid_document_is_a_bounded_error() {
     let mut request = request();
     request.document.cursor = usize::MAX;
-    let refused = search(&context(), &request).unwrap_err();
+    let refused = search(&context(), &request).await.unwrap_err();
     assert_eq!(refused.service_code(), Some("invalid_request"));
 }
 
-#[test]
-fn unavailable_and_bad_config_return_valid_error_snapshots() {
+#[tokio::test]
+async fn unavailable_and_bad_config_return_valid_error_snapshots() {
     for (config, expected) in [
         (serde_json::Value::Null, "search_unavailable"),
         (
@@ -72,7 +74,7 @@ fn unavailable_and_bad_config_return_valid_error_snapshots() {
         let mut context = context();
         let request = request();
         context.config.config = config;
-        let snapshot = search(&context, &request).unwrap();
+        let snapshot = search(&context, &request).await.unwrap();
         assert_eq!(
             snapshot.state,
             ComposerSnapshotState::Error {
@@ -87,36 +89,27 @@ fn unavailable_and_bad_config_return_valid_error_snapshots() {
     }
 }
 
-extern "C" fn cancelled_reply(
-    _request: *const u8,
-    _request_len: usize,
-    output: *mut u8,
-    capacity: usize,
-    output_len: *mut usize,
-    _data: *mut std::ffi::c_void,
-) -> i32 {
-    let response =
-        ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Cancelled);
-    let Ok(bytes) = serde_json::to_vec(&response) else {
-        return 1;
-    };
-    if bytes.len() > capacity {
-        return 1;
-    }
-    // SAFETY: bridge provides valid output buffers and capacity was checked.
-    unsafe {
-        *output_len = bytes.len();
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
-    }
-    bcode_plugin_sdk::SERVICE_BRIDGE_STATUS_OK
+/// Answers each search with `outcome`, after cancelling the invocation when it has one.
+struct Answers {
+    outcome: ServiceOutcome,
+    cancels: Option<ServiceCancellation>,
 }
 
-#[test]
-fn contribution_dispatch_accepts_own_and_legacy_only() {
+impl InvocationHost for Answers {
+    fn call_service(&self, _call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        if let Some(cancellation) = &self.cancels {
+            cancellation.cancel();
+        }
+        Box::pin(std::future::ready(self.outcome.clone()))
+    }
+}
+
+#[tokio::test]
+async fn contribution_dispatch_accepts_own_and_legacy_only() {
     for selector in ["", crate::CONTRIBUTION_ID, "another"] {
         let mut request = request();
         selector.clone_into(&mut request.contribution_id);
-        let answer = search(&context(), &request);
+        let answer = search(&context(), &request).await;
         if selector == "another" {
             assert_eq!(
                 answer.unwrap_err().service_code(),
@@ -133,31 +126,17 @@ fn contribution_dispatch_accepts_own_and_legacy_only() {
     }
 }
 
-#[derive(Debug)]
-struct UncertainSearchReply {
-    cancellation: ServiceCancellation,
-}
-
-impl bcode_plugin_sdk::ProductHostBridge for UncertainSearchReply {
-    fn request(
-        &self,
-        _request: &ServiceBridgeRequest,
-    ) -> Result<ServiceBridgeResponse, bcode_plugin_sdk::ServiceBridgeError> {
-        self.cancellation.cancel();
-        Err(bcode_plugin_sdk::ServiceBridgeError::Unavailable)
-    }
-}
-
-#[test]
-fn cancellation_after_nested_dispatch_does_not_claim_no_effects() {
+#[tokio::test]
+async fn cancellation_after_nested_dispatch_does_not_claim_no_effects() {
     let mut context = context();
-    context.bridge = ServiceBridge::from_owned(
-        std::sync::Arc::new(UncertainSearchReply {
-            cancellation: context.cancellation.clone(),
+    context.host = InvocationHostPort::serving(
+        std::sync::Arc::new(Answers {
+            outcome: ServiceOutcome::failed("unavailable", "unavailable"),
+            cancels: Some(context.cancellation.clone()),
         }),
         context.cancellation.clone(),
     );
-    let snapshot = search(&context, &request()).unwrap();
+    let snapshot = search(&context, &request()).await.unwrap();
     assert_eq!(
         snapshot.state,
         ComposerSnapshotState::Error {
@@ -196,20 +175,22 @@ fn unavailable_path_reason_does_not_masquerade_as_typed_cancellation() {
     );
 }
 
-#[test]
-fn cancellation_before_search_and_in_nested_reply_are_truthful() {
+#[tokio::test]
+async fn cancellation_before_search_and_in_nested_reply_are_truthful() {
     for nested in [false, true] {
         let mut context = context();
         if nested {
-            context.bridge = ServiceBridge::new(
-                Some(cancelled_reply),
-                std::ptr::null_mut(),
+            context.host = InvocationHostPort::serving(
+                std::sync::Arc::new(Answers {
+                    outcome: ServiceOutcome::Cancelled,
+                    cancels: None,
+                }),
                 context.cancellation.clone(),
             );
         } else {
             context.cancellation.cancel();
         }
-        let snapshot = search(&context, &request()).unwrap();
+        let snapshot = search(&context, &request()).await.unwrap();
         assert_eq!(
             snapshot.state,
             ComposerSnapshotState::Error {

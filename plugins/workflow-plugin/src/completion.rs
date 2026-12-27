@@ -17,9 +17,8 @@ use bcode_plugin_sdk::composer::{
 };
 use std::path::PathBuf;
 
+use bcode_plugin_sdk::InvocationHostPort;
 use bcode_plugin_sdk::workspace_access::WorkspaceAccessRequest;
-use bcode_plugin_sdk::{NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse};
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use bcode_workflow_plugin_models::contract::client as endpoint;
 use bcode_workflow_plugin_models::{CatalogRequest, ListRunsRequest};
 
@@ -85,33 +84,20 @@ struct Offer {
     detail: String,
 }
 
-/// The canonical workspace of the invocation `context` serves, as its host resolves and
-/// authorizes it; `None` when the host does not say.
-#[must_use]
-pub fn workspace(context: &NativeServiceContext) -> Option<PathBuf> {
+/// The canonical workspace of the invocation `host` serves, as it resolves and authorizes it;
+/// `None` when the host does not say.
+pub async fn workspace(host: &InvocationHostPort) -> Option<PathBuf> {
     use bcode_plugin_sdk::workspace_access::{self, contract::client::AuthorizeEndpoint};
-    let (operation, payload) =
-        workspace_access::bridge_call::<AuthorizeEndpoint>(WorkspaceAccessRequest {
-            directory: String::new(),
-            recursive: false,
-            include_hidden: false,
-        });
-    let request = ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
-        invocation_id: String::new(),
-        request_id: "workflow-targets-workspace".into(),
-        route_id: None,
-        interface_id: workspace_access::contract::INTERFACE_ID_STR.into(),
-        operation,
-        payload,
-    });
-    match context.bridge.request(&request) {
-        Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
-            payload,
-        })) => workspace_access::read_grant::<AuthorizeEndpoint>(payload)
-            .map(|grant| grant.workspace_root)
-            .filter(|root| root.is_absolute()),
-        _ => None,
-    }
+    let asked = WorkspaceAccessRequest {
+        directory: String::new(),
+        recursive: false,
+        include_hidden: false,
+    };
+    workspace_access::authorize::<AuthorizeEndpoint>(host, asked)
+        .await
+        .ok()
+        .map(|grant| grant.workspace_root)
+        .filter(|root| root.is_absolute())
 }
 
 /// Answer a search for `request` from `host`'s catalog seen from `workspace` and its run

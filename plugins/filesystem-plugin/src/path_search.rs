@@ -1,12 +1,12 @@
 //! Path-only composer search over an invocation-authorized workspace.
 //!
 //! Serves `filesystem-paths/v1` (`bcode_filesystem_models::contract`), declared in BPDL.
-//! Authorization is NOT part of the caller's payload: the invocation-bound host
-//! bridge must implement `workspace-access/v1` `authorize`, `authorize-resource` and
+//! Authorization is NOT part of the caller's payload: the invocation's host must
+//! implement `workspace-access/v1` `authorize`, `authorize-resource` and
 //! `authorize-external-resource`.
 //! It must verify the invocation identity, derive canonical workspace context,
 //! evaluate canonical enumeration/read policy facts, and return grants
-//! only after authorization. Unsupported/denied/missing bridges fail closed.
+//! only after authorization. Unsupported/denied/missing hosts fail closed.
 //! Only separately authorized, bounded ignore/Git metadata reads are performed.
 //! No content is returned or attached. Unsupported ignore syntax fails closed.
 
@@ -20,29 +20,24 @@ mod workspace_inventory;
 
 use std::path::PathBuf;
 use std::path::{Component, Path};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bcode_plugin_sdk::prelude::*;
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::workspace_access::contract::client::{
     AuthorizeEndpoint, AuthorizeExternalResourceEndpoint, AuthorizeResourceEndpoint,
 };
 use bcode_plugin_sdk::workspace_access::{
     ExternalResourceRequest, WorkspaceAccessGrant as SearchPathsGrant, WorkspaceAccessRequest,
-    WorkspaceResourceGrant, WorkspaceResourceRequest, bridge_call, read_grant,
+    WorkspaceResourceGrant, WorkspaceResourceRequest, authorize,
 };
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
-
-/// Invocation-bound host authorization interface, version 1.
-pub const PATH_SEARCH_AUTHORIZATION_INTERFACE: &str =
-    bcode_plugin_sdk::workspace_access::contract::INTERFACE_ID_STR;
+use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError, ServiceCancellation};
+use tokio::sync::{mpsc, oneshot};
 
 pub use bcode_filesystem_models::{
     SearchPathEntry, SearchPathKind, SearchPathMatchRange, SearchPathsInput as SearchPathsRequest,
     SearchPathsOutput as SearchPathsResponse, SearchPathsScope, SearchPathsState,
 };
-
-#[cfg(test)]
-type SearchPathsEndpoint = bcode_filesystem_models::contract::client::SearchPathsEndpoint;
 
 /// Source of the instants a search's `timeout_ms` budget is measured on.
 ///
@@ -93,135 +88,103 @@ impl<'a> Deadline<'a> {
 /// Largest encoded search request served; a larger one is refused before any authorization.
 const MAX_REQUEST_BYTES: usize = 16_384;
 
+/// A read the walk of a search needs, and where the host's grant goes.
+enum Read {
+    /// A resource of the workspace.
+    Resource(String, oneshot::Sender<Option<WorkspaceResourceGrant>>),
+    /// A resource outside it.
+    External(PathBuf, oneshot::Sender<Option<WorkspaceResourceGrant>>),
+}
+
+impl Read {
+    /// Answer with what `host` grants.
+    async fn authorize(self, host: &InvocationHostPort) {
+        match self {
+            Self::Resource(path, granted) => {
+                let request = WorkspaceResourceRequest { path };
+                let grant = if request.is_normalized() {
+                    authorize::<AuthorizeResourceEndpoint>(host, request)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                let _ = granted.send(grant);
+            }
+            Self::External(path, granted) => {
+                let request = ExternalResourceRequest { path };
+                let grant = authorize::<AuthorizeExternalResourceEndpoint>(host, request).await;
+                let _ = granted.send(grant.ok());
+            }
+        }
+    }
+}
+
 /// Answer one decoded search request: refused when its encoding exceeds the request bound,
-/// otherwise authorized and run exactly as a framed request is. Every failure is a terminal
-/// search state, never a service error.
-pub(crate) fn serve_search(
-    context: &NativeServiceContext,
-    request: &SearchPathsRequest,
-    clock: &dyn SearchClock,
+/// otherwise authorized by `host` and run on a blocking thread of `runtime`. Every failure is a
+/// terminal search state, never a service error.
+pub(crate) async fn serve_search<C: SearchClock + 'static>(
+    host: &InvocationHostPort,
+    cancellation: &ServiceCancellation,
+    runtime: &RetainedRuntime,
+    request: SearchPathsRequest,
+    clock: Arc<C>,
 ) -> SearchPathsResponse {
-    let oversized = bmux_plugin_sdk::encode_service_message(request)
+    let unavailable = |reason| SearchPathsResponse::terminal(SearchPathsState::Unavailable, reason);
+    let cancelled = || SearchPathsResponse::terminal(SearchPathsState::Cancelled, "cancelled");
+    let oversized = bmux_plugin_sdk::encode_service_message(&request)
         .map_or(true, |encoded| encoded.len() > MAX_REQUEST_BYTES);
     if oversized {
-        return SearchPathsResponse::terminal(SearchPathsState::Unavailable, "request_too_large");
+        return unavailable("request_too_large");
     }
-    authorized_search(context, request, clock)
-}
-
-#[cfg(test)]
-pub(crate) fn invoke(context: &NativeServiceContext, clock: &dyn SearchClock) -> ServiceResponse {
-    let response = if context.request.payload.len() > MAX_REQUEST_BYTES {
-        SearchPathsResponse::terminal(SearchPathsState::Unavailable, "request_too_large")
-    } else {
-        bcode_plugin_sdk::decode_endpoint_request::<SearchPathsEndpoint>(&context.request)
-            .map_or_else(
-                |_| SearchPathsResponse::terminal(SearchPathsState::Unavailable, "invalid_request"),
-                |call| authorized_search(context, &call.request, clock),
-            )
-    };
-    bcode_plugin_sdk::endpoint_response::<SearchPathsEndpoint>(&response)
-}
-
-fn authorized_search(
-    context: &NativeServiceContext,
-    request: &SearchPathsRequest,
-    clock: &dyn SearchClock,
-) -> SearchPathsResponse {
-    use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
-    if context.cancellation.is_cancelled() {
-        return SearchPathsResponse::terminal(SearchPathsState::Cancelled, "cancelled");
+    if cancellation.is_cancelled() {
+        return cancelled();
     }
-    if !valid_request(request) {
-        return SearchPathsResponse::terminal(SearchPathsState::Unavailable, "invalid_request");
+    if !valid_request(&request) {
+        return unavailable("invalid_request");
     }
-    let authorization = WorkspaceAccessRequest {
+    let discovery = WorkspaceAccessRequest {
         directory: request.directory.clone(),
         recursive: request.recursive,
         include_hidden: request.include_hidden,
     };
-    let (operation, payload) = bridge_call::<AuthorizeEndpoint>(authorization);
-    let bridge_request = ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
-        invocation_id: String::new(),
-        request_id: "filesystem-search-paths-authorization".into(),
-        route_id: None,
-        interface_id: PATH_SEARCH_AUTHORIZATION_INTERFACE.into(),
-        operation,
-        payload,
-    });
-    let grant = match context.bridge.request(&bridge_request) {
-        Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
-            payload,
-        })) => match read_grant::<AuthorizeEndpoint>(payload) {
-            Some(grant) => grant,
-            None => {
-                return SearchPathsResponse::terminal(
-                    SearchPathsState::Unavailable,
-                    "invalid_grant",
-                );
-            }
-        },
-        Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Cancelled)) => {
-            return SearchPathsResponse::terminal(SearchPathsState::Cancelled, "cancelled");
-        }
-        _ => {
+    let grant = match authorize::<AuthorizeEndpoint>(host, discovery).await {
+        Ok(grant) => grant,
+        Err(NestedServiceError::Cancelled) => return cancelled(),
+        Err(_) if cancellation.is_cancelled() => {
             return SearchPathsResponse::terminal(
-                if context.cancellation.is_cancelled() {
-                    SearchPathsState::Cancelled
-                } else {
-                    SearchPathsState::Unavailable
-                },
+                SearchPathsState::Cancelled,
                 "authorization_unavailable",
             );
         }
+        Err(_) => return unavailable("authorization_unavailable"),
     };
-    search_with_metadata(
-        request,
-        &grant,
-        clock,
-        &|| context.cancellation.is_cancelled(),
-        &|path| {
-            let request = WorkspaceResourceRequest { path: path.into() };
-            if !request.is_normalized() {
-                return None;
-            }
-            let (operation, payload) = bridge_call::<AuthorizeResourceEndpoint>(request);
-            let nested = ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
-                invocation_id: String::new(),
-                request_id: format!("filesystem-ignore:{path}"),
-                route_id: None,
-                interface_id: PATH_SEARCH_AUTHORIZATION_INTERFACE.into(),
-                operation,
-                payload,
-            });
-            match context.bridge.request(&nested) {
-                Ok(ServiceBridgeResponse::Service(
-                    ToolInvocationServiceResolution::Responded { payload },
-                )) => read_grant::<AuthorizeResourceEndpoint>(payload),
-                _ => None,
-            }
-        },
-        &|path| {
-            let (operation, payload) =
-                bridge_call::<AuthorizeExternalResourceEndpoint>(ExternalResourceRequest {
-                    path: path.to_owned(),
-                });
-            let nested = ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
-                invocation_id: String::new(),
-                request_id: "filesystem-git-metadata-authorization".into(),
-                route_id: None,
-                interface_id: PATH_SEARCH_AUTHORIZATION_INTERFACE.into(),
-                operation,
-                payload,
-            });
-            match context.bridge.request(&nested) {
-                Ok(ServiceBridgeResponse::Service(
-                    ToolInvocationServiceResolution::Responded { payload },
-                )) => read_grant::<AuthorizeExternalResourceEndpoint>(payload),
-                _ => None,
-            }
-        },
-    )
+    let (reads, mut asked) = mpsc::unbounded_channel();
+    let stopped = cancellation.clone();
+    let walk = runtime.run_blocking(move || {
+        // The walk waits for each grant; an abandoned search answers none and ends the walk.
+        let ask = |read: &dyn Fn(oneshot::Sender<_>) -> Read| {
+            let (granted, grant) = oneshot::channel();
+            reads.send(read(granted)).ok()?;
+            grant.blocking_recv().ok().flatten()
+        };
+        search_with_metadata(
+            &request,
+            &grant,
+            &*clock,
+            &|| stopped.is_cancelled() || reads.is_closed(),
+            &|path| ask(&|granted| Read::Resource(path.to_owned(), granted)),
+            &|path| ask(&|granted| Read::External(path.to_owned(), granted)),
+        )
+    });
+    tokio::pin!(walk);
+    loop {
+        tokio::select! {
+            biased;
+            found = &mut walk => return found.unwrap_or_else(|_| unavailable("search_unavailable")),
+            Some(read) = asked.recv() => read.authorize(host).await,
+        }
+    }
 }
 
 /// A request bound as a count, clamped to `min..=max`.

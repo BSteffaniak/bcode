@@ -1,11 +1,10 @@
 /// Invocation-bound workspace discovery and resource authorization. The host
-/// bridge is bound to the active outer invocation: nested calls inherit its
+/// binds each call to the active outer invocation: nested calls inherit its
 /// identity, cancellation, deadline and workspace, and payloads cannot name
 /// invocations or grants. Unsupported or denied authorization fails closed. A
 /// discovery grant never authorizes contents; a resource grant authorizes
 /// bounded reads of one requested resource only; neither authorizes execution,
-/// writes or model attachments. It is served over the tool-invocation bridge,
-/// where it crosses as JSON.
+/// writes or model attachments.
 plugin bcode.workspace_access version 1;
 
 capability WORKSPACE_ACCESS = bcode.workspace_access;

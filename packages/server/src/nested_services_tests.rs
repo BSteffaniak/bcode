@@ -1,6 +1,5 @@
 //! What each kind of invocation may call, and how its calls are answered.
 use super::*;
-use bcode_plugin_sdk::background_job::host_contract;
 use bcode_provider_auth_models::host_contract as provider_auth;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -46,12 +45,46 @@ fn each_kind_of_invocation_reaches_only_its_own_services() {
                 provider_auth::OP_UPDATE_CREDENTIALS.as_str(),
             ),
         ),
+        (
+            Service::Admission,
+            call(
+                process_admission::INTERFACE_ID_STR,
+                process_admission::OP_AUTHORIZE.as_str(),
+            ),
+        ),
+        (
+            Service::Admission,
+            call(
+                web_admission::INTERFACE_ID_STR,
+                web_admission::OP_AUTHORIZE.as_str(),
+            ),
+        ),
+        (
+            Service::WorkspaceAccess,
+            call(
+                workspace_access::INTERFACE_ID_STR,
+                workspace_access::OP_AUTHORIZE.as_str(),
+            ),
+        ),
+        (Service::Plugin, call("filesystem-paths/v1", "search-paths")),
     ];
     for (caller, offered) in [
-        (Caller::Tool, &[Service::Judgement, Service::ModelHost][..]),
+        (
+            Caller::Tool,
+            &[Service::Judgement, Service::ModelHost, Service::Admission][..],
+        ),
         (
             Caller::Command,
-            &[Service::SessionDerivation, Service::ModelHost],
+            &[
+                Service::SessionDerivation,
+                Service::ModelHost,
+                Service::WorkspaceAccess,
+                Service::Plugin,
+            ],
+        ),
+        (
+            Caller::Context,
+            &[Service::WorkspaceAccess, Service::Plugin],
         ),
         (
             Caller::Service,
@@ -69,13 +102,9 @@ fn each_kind_of_invocation_reaches_only_its_own_services() {
             let expected = offered.contains(service).then_some(*service);
             assert_eq!(caller.admit(call), expected, "{caller:?} {service:?}");
         }
-        for unknown in [
-            call(application_contract::INTERFACE_ID_STR, "judge"),
-            call(host_contract::INTERFACE_ID_STR, "register"),
-            call("example/v1", "optional-judge"),
-        ] {
-            assert_eq!(caller.admit(&unknown), None, "{caller:?}");
-        }
+        // The host's own interface is never looked for among the plugins.
+        let other = call(application_contract::INTERFACE_ID_STR, "judge");
+        assert_eq!(caller.admit(&other), None, "{caller:?}");
     }
 }
 

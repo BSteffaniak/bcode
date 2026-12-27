@@ -1,12 +1,13 @@
 //! Generic invocation-bound workspace discovery authorization.
 //!
-//! The host bridge is bound to the active outer invocation. Nested calls inherit
+//! The host binds each call to the active outer invocation. Nested calls inherit
 //! identity, cancellation, deadline and workspace context; callers cannot provide
 //! invocation identities or grants in workspace discovery payloads. Unsupported or
 //! denied authorization fails closed. Discovery grants never authorize contents;
 //! separate resource grants authorize bounded reads of one requested resource only.
 //! Neither grant authorizes execution, writes or model attachments.
 
+use crate::{InvocationHostPort, NestedCall, NestedServiceError, ServiceOutcome};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, PathBuf};
 
@@ -191,9 +192,14 @@ impl From<contract::WorkspaceAccessGrant> for WorkspaceAccessGrant {
 
 /// One operation of `workspace-access/v1`, tying its generated endpoint to the domain request it
 /// asks and the domain grant it answers. Paths cross as their text.
-pub trait Operation: bmux_plugin_sdk::TypedServiceEndpoint {
+pub trait Operation:
+    bmux_plugin_sdk::TypedServiceEndpoint<
+        Request: Serialize + serde::de::DeserializeOwned + Send + Sync,
+        Response: Serialize + serde::de::DeserializeOwned,
+    >
+{
     /// The domain request.
-    type Asked;
+    type Asked: Send;
     /// The domain grant.
     type Answer;
 
@@ -248,41 +254,30 @@ operations! {
     ) -> WorkspaceResourceGrant;
 }
 
-/// The bridge operation and payload of a call to `E` asking `asked`: its operation name and the
-/// JSON of its generated request frame.
-#[must_use]
-pub fn bridge_call<E: Operation>(asked: E::Asked) -> (String, serde_json::Value) {
-    // A request frame of strings and booleans always encodes.
-    let payload = serde_json::to_value(E::request(asked)).unwrap_or(serde_json::Value::Null);
-    (E::OPERATION.as_str().to_owned(), payload)
+/// Ask the invocation's host to authorize what `asked` names.
+///
+/// # Errors
+///
+/// Returns an error when the host does not offer the service or refuses, or when the call was
+/// cancelled or failed.
+pub async fn authorize<E: Operation>(
+    host: &InvocationHostPort,
+    asked: E::Asked,
+) -> Result<E::Answer, NestedServiceError> {
+    let request = E::request(asked);
+    host.invoke::<E>(&request).await.map(E::answer)
 }
 
-/// The domain request a bridge call to `E` carries; `None` for anything else.
+/// The domain request a nested call to `E` carries; `None` for anything else.
 #[must_use]
-pub fn read_call<E: Operation>(payload: serde_json::Value) -> Option<E::Asked>
-where
-    E::Request: serde::de::DeserializeOwned,
-{
-    serde_json::from_value::<E::Request>(payload)
-        .ok()
-        .map(E::asked)
+pub fn read_call<E: Operation>(call: &NestedCall) -> Option<E::Asked> {
+    call.read::<E>().map(E::asked)
 }
 
-/// The JSON of `E`'s generated response granting `answer`.
+/// The outcome granting `answer`.
 #[must_use]
-pub fn grant_payload<E: Operation>(answer: E::Answer) -> Option<serde_json::Value>
-where
-    E::Response: Serialize,
-{
-    serde_json::to_value(E::response(answer)).ok()
-}
-
-/// The domain grant `E`'s generated response (as JSON) carries; `None` for anything else.
-#[must_use]
-pub fn read_grant<E: Operation>(payload: serde_json::Value) -> Option<E::Answer> {
-    serde_json::from_value::<E::Response>(payload)
-        .ok()
-        .map(E::answer)
+pub fn granted<E: Operation>(answer: E::Answer) -> ServiceOutcome {
+    ServiceOutcome::answer::<E>(&E::response(answer))
 }
 
 fn normalized_relative(directory: &str) -> bool {
@@ -369,58 +364,74 @@ mod tests {
             )
             .is_err()
         );
-        let grant = WorkspaceResourceGrant {
-            workspace_root: PathBuf::from("/workspace"),
-            path: "config.txt".into(),
-        };
-        let payload =
-            grant_payload::<contract::client::AuthorizeResourceEndpoint>(grant.clone()).unwrap();
-        assert_eq!(
-            payload,
-            serde_json::json!({"workspace_root": "/workspace", "path": "config.txt"})
-        );
-        assert_eq!(
-            read_grant::<contract::client::AuthorizeResourceEndpoint>(payload),
-            Some(grant)
-        );
-        assert_eq!(
-            read_grant::<contract::client::AuthorizeResourceEndpoint>(
-                serde_json::json!({"workspace_root": "/workspace"})
-            ),
-            None
-        );
     }
 
-    #[test]
-    fn calls_cross_the_bridge_as_their_request_frames() {
-        use contract::client::{AuthorizeEndpoint, AuthorizeExternalResourceEndpoint};
-        let request = WorkspaceAccessRequest {
-            directory: "src".into(),
+    #[tokio::test]
+    async fn a_grant_answers_only_the_operation_that_was_asked() {
+        use contract::client::{AuthorizeEndpoint, AuthorizeResourceEndpoint};
+        struct Host;
+        impl crate::InvocationHost for Host {
+            fn call_service(
+                &self,
+                call: NestedCall,
+            ) -> crate::definition::invocation_services::HostAnswer<ServiceOutcome> {
+                let granted = read_call::<AuthorizeResourceEndpoint>(&call).map_or(
+                    ServiceOutcome::Unsupported,
+                    |asked| {
+                        granted::<AuthorizeResourceEndpoint>(WorkspaceResourceGrant {
+                            workspace_root: PathBuf::from("/workspace"),
+                            path: asked.path,
+                        })
+                    },
+                );
+                Box::pin(std::future::ready(granted))
+            }
+        }
+        let host = InvocationHostPort::serving(
+            std::sync::Arc::new(Host),
+            crate::ServiceCancellation::default(),
+        );
+        let resource = WorkspaceResourceRequest {
+            path: "config.txt".into(),
+        };
+        let grant = authorize::<AuthorizeResourceEndpoint>(&host, resource).await;
+        assert_eq!(
+            grant.unwrap(),
+            WorkspaceResourceGrant {
+                workspace_root: PathBuf::from("/workspace"),
+                path: "config.txt".into(),
+            }
+        );
+        let listing = WorkspaceAccessRequest {
+            directory: String::new(),
             recursive: true,
             include_hidden: false,
         };
-        let (operation, payload) = bridge_call::<AuthorizeEndpoint>(request.clone());
-        assert_eq!(operation, contract::OP_AUTHORIZE.as_str());
-        assert_eq!(
-            read_call::<AuthorizeEndpoint>(payload.clone()),
-            Some(request)
-        );
-        assert_eq!(
-            read_call::<AuthorizeExternalResourceEndpoint>(payload),
-            None
-        );
+        assert!(matches!(
+            authorize::<AuthorizeEndpoint>(&host, listing).await,
+            Err(NestedServiceError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn a_call_is_read_only_as_the_operation_it_names() {
+        use contract::client::{
+            AuthorizeEndpoint, AuthorizeExternalResourceEndpoint, AuthorizeResourceEndpoint,
+        };
         let external = ExternalResourceRequest {
             path: PathBuf::from("/repo/.git/config"),
         };
-        let (_, payload) = bridge_call::<AuthorizeExternalResourceEndpoint>(external.clone());
+        let call = NestedCall::new::<AuthorizeExternalResourceEndpoint>(
+            &AuthorizeExternalResourceEndpoint::request(external.clone()),
+        )
+        .unwrap();
         assert_eq!(
-            payload,
-            serde_json::json!({"request": {"path": "/repo/.git/config"}})
-        );
-        assert_eq!(
-            read_call::<AuthorizeExternalResourceEndpoint>(payload),
+            read_call::<AuthorizeExternalResourceEndpoint>(&call),
             Some(external)
         );
+        // Both name one path, but one authorizes nothing the other does.
+        assert_eq!(read_call::<AuthorizeResourceEndpoint>(&call), None);
+        assert_eq!(read_call::<AuthorizeEndpoint>(&call), None);
     }
 
     #[test]

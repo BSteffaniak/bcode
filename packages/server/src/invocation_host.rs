@@ -160,6 +160,23 @@ async fn answer(invocation: ToolInvocation<'_>, call: HostCall) {
                 };
                 nested_services::answer_model_host(state, Some(owner), asked).await;
             }
+            // The user may be asked, and is asked to the end like any question of the tool:
+            // the answer to a call nobody waits for ends at the latest with the tool.
+            Some(Service::Admission) => {
+                asked
+                    .complete(|call, _| async move {
+                        Box::pin(super::admit_external_effect(
+                            state,
+                            session_id,
+                            tool,
+                            plugin_id,
+                            &call,
+                            cancel_state,
+                        ))
+                        .await
+                    })
+                    .await;
+            }
             _ => {
                 nested_services::answer_judgement(Caller::Tool, asked, |input| {
                     judge(invocation, input)

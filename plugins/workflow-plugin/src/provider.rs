@@ -233,11 +233,7 @@ impl composer::v1::Composer for WorkflowPlugin {
             composer::OP_SEARCH.as_str(),
             ServiceEventEmitter::default(),
         )?;
-        let workspace = self
-            .runtime
-            .run_blocking(move || completion::workspace(&context))
-            .await
-            .map_err(runtime_unavailable)?;
+        let workspace = completion::workspace(&context.host).await;
         let host = self.host();
         self.wait(async move { completion::search(host.as_deref(), workspace, &request).await })
             .await

@@ -1,3 +1,4 @@
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::InvocationHostPort;
 use bcode_plugin_sdk::definition::invocation_services::{Artifact, ArtifactOutcome};
 use bcode_plugin_sdk::path::display;
@@ -15,6 +16,7 @@ use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use text_search::{GrepMatch, GrepRequest, GrepResponse};
 
@@ -35,7 +37,11 @@ const FILESYSTEM_REQUEST_SCHEMA: &str = "bcode.filesystem.request";
 
 /// The filesystem plugin with composer path search budgets measured on `C`.
 #[derive(Default)]
-pub struct FilesystemPluginOn<C>(C);
+pub struct FilesystemPluginOn<C> {
+    clock: Arc<C>,
+    /// Path searches walk directories here, not on the host's executor.
+    runtime: RetainedRuntime,
+}
 
 /// The filesystem plugin.
 pub type FilesystemPlugin = FilesystemPluginOn<path_search::SystemClock>;
@@ -44,6 +50,13 @@ impl<C: path_search::SearchClock + Default + 'static> Plugin for FilesystemPlugi
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn bcode_tool::contract::v2::Tool>()
             .provide::<dyn bcode_filesystem_models::contract::v1::FilesystemPaths>();
+    }
+
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
     }
 }
 
@@ -87,22 +100,21 @@ impl<C: path_search::SearchClock + Default + 'static> bcode_tool::contract::v2::
 impl<C: path_search::SearchClock + Default + 'static>
     bcode_filesystem_models::contract::v1::FilesystemPaths for FilesystemPluginOn<C>
 {
-    fn search_paths(
+    async fn search_paths(
         &self,
         cx: &Call,
         request: bcode_filesystem_models::SearchPathsInput,
-    ) -> impl Future<Output = author::Result<bcode_filesystem_models::SearchPathsOutput>> + Send
-    {
-        std::future::ready(
-            bcode_plugin_sdk::definition::product_service_context(
-                cx,
-                FILESYSTEM_PLUGIN_ID,
-                bcode_filesystem_models::contract::INTERFACE_ID_STR,
-                bcode_filesystem_models::contract::OP_SEARCH_PATHS.as_str(),
-                ServiceEventEmitter::default(),
-            )
-            .map(|context| path_search::serve_search(&context, &request, &self.0)),
-        )
+    ) -> author::Result<bcode_filesystem_models::SearchPathsOutput> {
+        let context = bcode_plugin_sdk::definition::product_service_context(
+            cx,
+            FILESYSTEM_PLUGIN_ID,
+            bcode_filesystem_models::contract::INTERFACE_ID_STR,
+            bcode_filesystem_models::contract::OP_SEARCH_PATHS.as_str(),
+            ServiceEventEmitter::default(),
+        )?;
+        let (host, cancellation) = (context.host, context.cancellation);
+        let clock = Arc::clone(&self.clock);
+        Ok(path_search::serve_search(&host, &cancellation, &self.runtime, request, clock).await)
     }
 }
 

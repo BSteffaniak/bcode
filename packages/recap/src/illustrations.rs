@@ -144,7 +144,7 @@ pub async fn enrich(
         return Ok(());
     }
     let endpoint = "https://commons.wikimedia.org/w/api.php";
-    if cancel.authorize_web(endpoint).is_err() {
+    if cancel.authorize_web(endpoint).await.is_err() {
         return Ok(());
     }
     let sections: Vec<_> = document
@@ -320,7 +320,7 @@ async fn bytes(
             parsed.host_str(),
             Some("commons.wikimedia.org" | "upload.wikimedia.org")
         )
-        || cancel.authorize_web(url).is_err()
+        || cancel.authorize_web(url).await.is_err()
     {
         return None;
     }

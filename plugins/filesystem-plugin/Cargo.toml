@@ -24,6 +24,7 @@ features = ["native", "presentation"]
 [dependencies]
 bcode_confined_fs = { workspace = true, optional = true }
 bcode_filesystem_models = { workspace = true, optional = true }
+bcode_model_provider_runtime = { workspace = true, optional = true }
 bcode_plugin_models = { workspace = true, optional = true }
 bcode_plugin_sdk = { workspace = true, optional = true }
 bcode_session_models = { workspace = true, optional = true }
@@ -56,6 +57,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 sha1_smol = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["macros", "sync"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
@@ -76,6 +78,7 @@ fail-on-warnings = []
 native = [
     "dep:bcode_confined_fs",
     "dep:bcode_filesystem_models",
+    "dep:bcode_model_provider_runtime",
     "dep:bcode_plugin_sdk",
     "dep:bcode_session_models",
     "dep:bcode_tool",
@@ -93,6 +96,7 @@ native = [
     "dep:sha1_smol",
     "dep:sha2",
     "dep:libc",
+    "dep:tokio",
 ]
 presentation = [
     "dep:bcode_plugin_models",
