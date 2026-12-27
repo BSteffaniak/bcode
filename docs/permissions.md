@@ -338,10 +338,13 @@ A program with a part that the analysis cannot judge fails closed. When it also 
 | A shell without a script in a program that gives a heredoc or here-string to a group, a loop, a function or `exec`, or to another shell around it, as in `{ sh; } <<EOF` and `bash -c sh <<EOF`; a script such as `/dev/fd/3` | `sh <<EOF` |
 | `eval`, `source`, a script or a program name that is known only at runtime | The command itself. For a script, single quotes with the values as arguments: `bash -c 'ls "$1"' name "$value"`. |
 | `sh "$file" argument`, where the program sets `$file` to `-c` or to something unknown | `sh -- "$file" argument` |
-| `env NAME=$value command`, where the program sets `$value` to several words or to something unknown | `env NAME="$value" command` |
+| `env NAME=$value command`, where the program sets `$value` to several words or to something unknown, or can set `IFS`, as arithmetic such as `$((n + 1))` can | `env NAME="$value" command` |
 | `alias name=…`, or setting `BASH_ALIASES` | The command itself. |
-| `PS4`, `BASH_ENV` or `ENV` with a substitution in its value; the first two also with an unknown value, or set by `printf -v` or `read` | Fixed text. |
-| Setting a variable whose name is not known and can be one of these, as in `export "$name=$value"`, `export $(cat .env)`, `printf -v "$name"`, `read "$name"` or `declare -n` | The name. `printf -- "$format"` when the format is not known. |
+| `PS4`, `BASH_ENV` or `ENV` with a backquote, a backslash or another `$` than that of `$name` in its value; the first two also with an unknown value, or set by `printf -v` or `read` | Fixed text. |
+| Setting a variable whose name is not known and can be one of these, as in `export "$name=$value"`, `export $(cat .env)`, `printf -v "$name"`, `read "$name"`, `${!name:=value}` or `declare -n` | The name. `printf -- "$format"` when the format is not known. |
+| `read`, `mapfile`, `printf -v`, `getopts`, `declare`, `export` and the like with an argument that is not of a known form: an unknown option, a name that is no name, or a variable without quotes, as in `read -t $time line` | Options and names as they are, and `"$time"` in quotes. |
+| `{name}>file command` | `command {name}>file` |
+| `$'…'` with a byte that is no text, such as `\0`, beside `$`, `[` or a backquote | Two words. |
 | Quotes, backslashes or backquotes in arithmetic or a subscript | Numbers, names, operators and `$(…)`. |
 | `${name@P}`, `${ command; }` | `"$name"`, `$(command)` |
 | Bash syntax in the script of `sh -c` | `bash -c` |
@@ -357,9 +360,9 @@ A script in double quotes may contain variables, as in `bash -c "cd $dir && ls"`
 * `$(mktemp …)` with fixed arguments or `$TMPDIR` in them, when the program does not set `TMPDIR`; or
 * in a `for` loop, such words or a range such as `{1..3}`.
 
-Any other value is unknown, also `$other`, `$1`, `$(pwd)`, and `$PWD` after a `cd`, and so is what `read`, `printf -v`, `mapfile` and `getopts` set. Variables that the shell sets itself, such as `$_`, `$REPLY`, `$OPTARG`, `$IFS` and `$BASH_COMMAND`, are never known. When the program sets a variable whose name is not known, no variable is.
+Any other value is unknown, also `$other`, `$1`, `$(pwd)`, and `$PWD` after a `cd`, and so is what `read`, `printf -v`, `mapfile` and `getopts` set. Variables that the shell sets itself, such as `$_`, `$REPLY`, `$OPTARG`, `$IFS` and `$BASH_COMMAND`, are never known. When the program can set a variable whose name is not known, no variable is: a builtin that takes names is judged only when each of its arguments has a form that is known exactly. In the braces of a script, as in `bash -c "ls {$name}"`, no variable is known either, because a comma in it makes a list.
 
-By the same rule, the value in `env NAME=$value command` stays one word, unless the program sets `IFS` to anything but nothing. `$file` in `bash "$file" argument` is no option when the program does not set it, or only to text that cannot be an option, such as `tests/run.sh`, `$1/run.sh`, or `for file in tests/*.sh`.
+By the same rule, the value in `env NAME=$value command` stays one word, unless the program can set `IFS` to anything but nothing. `$file` in `bash "$file" argument` is no option when the program does not set it, or only to text that cannot be an option, such as `tests/run.sh`, `$1/run.sh`, or `for file in tests/*.sh`.
 
 Some things stay outside of the analysis:
 

@@ -1,7 +1,8 @@
 //! Visits the commands inside the words that a shell expands.
 
 use super::{
-    Adapter, WalkContext, argument_shape, error, literal, nested_shell, parse, word_pieces,
+    Adapter, WalkContext, argument_shape, builtins, error, literal, nested_shell, parse,
+    word_pieces,
 };
 use argument_shape::Part;
 use bcode_shell_command_analysis_models::{
@@ -24,6 +25,9 @@ const EVALUATING_BUILTINS: &[&str] = &[
     "read",
     "mapfile",
     "readarray",
+    "unset",
+    "wait",
+    "getopts",
 ];
 
 /// Commands that evaluate the subscript of the name after `-v`.
@@ -48,6 +52,9 @@ impl Adapter<'_> {
         if self.options.sh_mode && argument_shape::has_dollar_quotes(&pieces) {
             self.mark_unsupported("dollar_quotes", None);
         }
+        if literal::has_hidden_expansion(&pieces) {
+            self.mark_unsupported("undecodable_quotes", None);
+        }
         let mut parts = Vec::new();
         if let Err(construct) = argument_shape::parts(&pieces, quoted, &mut parts) {
             self.mark_unsupported(construct, None);
@@ -69,11 +76,11 @@ impl Adapter<'_> {
                 Part::Arithmetic(expression) => {
                     self.arithmetic(expression, parent_id, context, depth)?;
                 }
-                Part::Indirect => self.evaluates_values = true,
+                Part::Indirect => self.evaluates_values(),
                 Part::Default(Some(name), default) => {
                     self.assigned_default(name, default.text, default.quoted)?;
                 }
-                Part::Default(None, _) => self.assigned_by_reference(),
+                Part::Default(None, _) => self.unknown_name(""),
             }
         }
         let mut scripts = Vec::new();
@@ -107,10 +114,21 @@ impl Adapter<'_> {
             return Ok(());
         }
         self.evaluates_values = true;
+        // Without a name in it, it sets nothing.
+        self.variables.splits |= expression.contains(|character: char| {
+            character.is_ascii_alphabetic() || "_$`".contains(character)
+        });
         if !argument_shape::is_arithmetic(&self.pieces(expression, true)?) {
             self.mark_unsupported("arithmetic", None);
         }
         self.expansions(expression, true, parent_id, context, depth)
+    }
+
+    /// Note that the value of a variable or an argument is evaluated as arithmetic, which can set
+    /// `IFS` to a number.
+    const fn evaluates_values(&mut self) {
+        self.evaluates_values = true;
+        self.variables.splits = true;
     }
 
     /// Note text that reaches a variable or a program as it is written.
@@ -145,15 +163,17 @@ impl Adapter<'_> {
                 self.extended_test(test, context, deeper)
             }
             ast::ExtendedTestExpr::UnaryTest(predicate, word) => {
-                self.evaluates_values |= matches!(
+                if matches!(
                     predicate,
                     ast::UnaryPredicate::ShellVariableIsSetAndAssigned
                         | ast::UnaryPredicate::ShellVariableIsSetAndNameRef
-                );
+                ) {
+                    self.evaluates_values();
+                }
                 self.expansions(&word.value, false, None, context, depth)
             }
             ast::ExtendedTestExpr::BinaryTest(predicate, left, right) => {
-                self.evaluates_values |= matches!(
+                if matches!(
                     predicate,
                     ast::BinaryPredicate::ArithmeticEqualTo
                         | ast::BinaryPredicate::ArithmeticNotEqualTo
@@ -161,7 +181,9 @@ impl Adapter<'_> {
                         | ast::BinaryPredicate::ArithmeticLessThanOrEqualTo
                         | ast::BinaryPredicate::ArithmeticGreaterThan
                         | ast::BinaryPredicate::ArithmeticGreaterThanOrEqualTo
-                );
+                ) {
+                    self.evaluates_values();
+                }
                 self.expansions(&left.value, false, None, context, depth)?;
                 self.expansions(&right.value, false, None, context, depth)
             }
@@ -341,7 +363,15 @@ impl Adapter<'_> {
                     (source, language)
                 }
             };
+            let before = self.commands.len();
             self.shell_script(source, language, executable, id, context, depth)?;
+            // The shell adds an index and a line of the input to the script of `mapfile -C`.
+            let takes_names = self.commands[before..].iter().any(|command| {
+                super::static_word_value(&command.executable).is_some_and(builtins::takes_names)
+            });
+            if takes_names && matches!(language, nested_shell::Language::Same) && name != "trap" {
+                self.unknown_name("");
+            }
         }
         Ok(())
     }
@@ -389,7 +419,7 @@ impl Adapter<'_> {
                     } else if !value.starts_with('-') && !value.contains('=') {
                         break;
                     } else {
-                        self.declared_word(&pieces);
+                        self.assignment_word(&pieces);
                     }
                 }
                 ShellWord::Dynamic { shape, .. } => {
@@ -518,8 +548,9 @@ impl Adapter<'_> {
         }
         let program = parse(self.request.dialect, &source, &options)?;
         // Read as `sh` does, these are other commands; an `sh` that is Bash evaluates them.
-        self.evaluates_values |=
-            options.sh_mode && (source.contains("((") || source.contains("[["));
+        if options.sh_mode && (source.contains("((") || source.contains("[[")) {
+            self.evaluates_values();
+        }
         let request = ShellAnalysisRequest {
             schema_version: self.request.schema_version,
             source,

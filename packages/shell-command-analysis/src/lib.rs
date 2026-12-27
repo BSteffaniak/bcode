@@ -5,6 +5,7 @@
 //! Bounded shell command analysis behind Bcode-owned contracts.
 
 mod argument_shape;
+mod builtins;
 mod expansions;
 mod literal;
 mod nested_shell;
@@ -94,15 +95,23 @@ pub fn analyze(
     let trusted = Variables::trusted();
     let mut collector = Adapter::new(request, options.clone(), &trusted);
     collector.program(&program)?;
-    let mut adapter = Adapter::new(request, options, &collector.variables);
-    adapter.program(&program)?;
-    if adapter.evaluates_values && adapter.evaluable_text.runs_commands() {
-        adapter.mark_unsupported("substitution_in_subscript_text", None);
+    let mut known = collector.variables;
+    loop {
+        let mut adapter = Adapter::new(request, options.clone(), &known);
+        adapter.program(&program)?;
+        let found = std::mem::take(&mut adapter.variables);
+        if !found.has_more_unknown(&known) {
+            if adapter.evaluates_values && adapter.evaluable_text.runs_commands() {
+                adapter.mark_unsupported("substitution_in_subscript_text", None);
+            }
+            if adapter.shell_input.can_be_script() {
+                adapter.mark_unsupported("script_from_outer_input", None);
+            }
+            return Ok(adapter.finish());
+        }
+        // Judged by their values, more variables can be set. This happens twice at most.
+        known.append(found);
     }
-    if adapter.shell_input.can_be_script() {
-        adapter.mark_unsupported("script_from_outer_input", None);
-    }
-    Ok(adapter.finish())
 }
 
 /// Parse a program whose nesting the parser can take.
@@ -494,6 +503,9 @@ impl<'a> Adapter<'a> {
                 self.compound_list(&command.1.list, context, depth)?;
             }
             ast::CompoundCommand::Coprocess(command) => {
+                if let Some(name) = &command.name {
+                    self.assign_unknown(&name.value);
+                }
                 context.relation = ShellCommandRelation::Nested;
                 context.background = true;
                 self.command(&command.body, context, None, depth)?;
@@ -1244,18 +1256,6 @@ const fn is_text_input(redirect: &ast::IoRedirect) -> bool {
     )
 }
 
-/// The word that a program receives for `<(command)`: the path of a file for its output.
-fn process_path() -> ShellArgumentShape {
-    ShellArgumentShape::One {
-        prefix: "/".to_owned(),
-        suffix: String::new(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bcode_shell_command_analysis_models::{
 /// Whether a redirection of a command hands text of the program to it.
 fn has_text_input(command: &ast::SimpleCommand) -> bool {
     command
@@ -1268,6 +1268,18 @@ fn has_text_input(command: &ast::SimpleCommand) -> bool {
         })
 }
 
+/// The word that a program receives for `<(command)`: the path of a file for its output.
+fn process_path() -> ShellArgumentShape {
+    ShellArgumentShape::One {
+        prefix: "/".to_owned(),
+        suffix: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcode_shell_command_analysis_models::{
         ShellAnalysisLimitKind, ShellAnalysisLimits, ShellAnalysisRequest,
     };
 

@@ -540,7 +540,7 @@ fn a_variable_whose_value_is_code_is_set_only_to_fixed_text() {
         "printf \"E$code\\n\"; printf \"P$n: ok\\n\"; printf \"B$i\"; printf \"P$i\" PS4",
         "read -p \"E$x\" y; read -rp PS4 y",
         "printf -v \"y_$n\" x; printf -v \"y[$n]\" x; read -r \"y$n\"",
-        "export \"y_$n=$x\"; declare \"${n}_dir=$x\"",
+        "export \"y_$n=$x\"; declare \"y${n}_dir=$x\"",
         "env \"y_$n=$x\" ls; make PS4",
     ] {
         assert!(is_complete(source), "{source}: {:?}", analysis(source));
@@ -577,6 +577,139 @@ fn a_variable_whose_value_is_code_is_set_only_to_fixed_text() {
         "declare \"BASH_ALIAS$z=touch x\"; ls",
     ] {
         assert!(!is_complete(source), "{source}");
+    }
+}
+
+/// Forms that hid a variable or its value from an earlier version of the analysis.
+#[test]
+fn a_builtin_with_an_argument_of_another_form_can_set_every_variable() {
+    let use_of_d = "bash -c \"ls $d\"";
+    for source in [
+        // An argument that reads like an assignment.
+        "read -r -p Name= d <<< '; touch x'; @",
+        "read -d a=b d <<< '; touch x'; @",
+        "mapfile -t -d a=b d <<< '; touch x'; @",
+        "read -p a=b PS4 <<< '$(touch x)'; set -x; ls",
+        // Text that cannot be decoded.
+        "printf $'\\x2dv\\0' d '; touch x'; @",
+        "read $'-a\\0' d <<< '; touch x'; @",
+        "d=$'; touch x\\0'; @",
+        "y=$'a[$(touch x)]\\0'; ls $((y))",
+        // An argument that can be none or several.
+        "t=; read -p $t -d d <<< '; touch x'; @",
+        "t=; read -p\"$t\" -d d <<< '; touch x'; @",
+        "n='PS4=$(touch x)'; export \"${n}_dir=1\"; set -x; ls",
+        "n='=$(touch x)'; export \"PS4+$n\"; set -x; ls",
+        // Options and names that are not those of the builtin.
+        "read -Z d; @",
+        "read y -r d; @",
+        "printf -v y -v d x; @",
+        "getopts \"$o\" a: d -a '; touch x'; @",
+        "x='a d=;touch${IFS}x'; command export y=$x; @",
+        "x='a d=;touch${IFS}x'; \\export y=$x; @",
+        "declare -Z y; @",
+        "declare +f 'd=; touch x'; @",
+        "mapfile -C export -c 1 y <<< 'd=;touch${IFS}x'; @",
+        "unset \"$n\"; @",
+        "n=-p; wait \"$n\" d; @",
+        "wait -n -p d; @",
+        "exec {d}<file; @",
+        "{d}>file touch x",
+        "coproc d { ls; }; @",
+        "command \"$n\" d; @",
+    ] {
+        let source = source.replace('@', use_of_d);
+        assert!(!is_complete(&source), "{source}");
+    }
+    for source in [
+        "IFS= read -r -d $'\\0' y; @",
+        "read -rp \"Name=$d \" y; read -p a=b y; @",
+        "local -; declare -rx y=$1; export -f d; @",
+        "printf -v y '%s' \"$1\"; printf -- \"$1\" d; printf \"$1: \" d; printf '---'; @",
+        "ls & y=$!; wait $y; wait \"$!\"; wait 1 2; wait; @",
+        "unset y z; unset -f d; @",
+        "exec {y}<file; exec 3>&1; ls {} >file; awk '{d}' >file; @",
+        "getopts \"ab$1\" y -a; getopts :a y \"$@\"; @",
+        "command -v \"$1\"; command -v d; builtin cd y; @",
+    ] {
+        let source = source.replace('@', use_of_d);
+        assert!(is_complete(&source), "{source}: {:?}", analysis(&source));
+    }
+}
+
+#[test]
+fn a_value_that_a_shell_expands_has_only_simple_variables() {
+    for source in [
+        "n=BASH_ENV; : ${!n:='$(touch x)'}; export BASH_ENV; bash x.sh",
+        "x='$(touch x)'; PS4='${x@P}'; set -x; ls",
+        "x='a[$(touch x)]'; PS4='$((x))'; set -x; ls",
+        "PS4='${list[x]}'; ls",
+        "PS4='${!x}'; ls",
+        "PS4='$[x]'; ls",
+        "PS4='`f`'; ls",
+        // The shell decodes the escapes of a prompt first.
+        "PS4='\\044(touch x)'; set -x; ls",
+        "PS4=$'$(touch x)\\0'; ls",
+        "ENV='${x@P}'; ls",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
+    assert!(is_complete("PS4='+ ${BASH_SOURCE}:$LINENO: '; ls"));
+}
+
+#[test]
+fn arithmetic_can_make_several_words_of_a_value() {
+    let is_one = |program: &str| {
+        let analysis = analysis(&format!("{program}; env N=$x ls"));
+        let words = &analysis.commands.last().unwrap().arguments;
+        matches!(
+            &words[0],
+            ShellWord::Dynamic {
+                shape: ShellArgumentShape::One { .. },
+                ..
+            }
+        )
+    };
+    for program in [
+        "x=a1touch1x; ((IFS=1))",
+        "x=a1touch1x; y=IFS=1; ((y))",
+        "x=a1touch1x; y=IFS; ls $(($y=1))",
+        "x=a1touch1x; declare -i y; y=IFS=1",
+        "x=a1touch1x; [[ $y -eq 1 ]]",
+        "x=a1touch1x; let \"$y\"",
+        "x=a1touch1x; read \"y[IFS=1]\"",
+        "x=a1touch1x; test -v \"$y\"",
+        "x=a1touch1x; ls ${y[IFS=1]}",
+        "x=a1touch1x; ls ${!y}",
+        "x=a1touch1x; exec {IFS}<file",
+    ] {
+        assert!(!is_one(program), "{program}");
+    }
+    for program in [
+        "x=a",
+        "x=$((1 + 2))",
+        "x=a; [ \"$y\" = \"$z\" ]",
+        "x=a; export y=1",
+    ] {
+        assert!(is_one(program), "{program}");
+    }
+}
+
+#[test]
+fn a_comma_in_a_value_can_make_a_list_of_the_braces_around_it() {
+    for source in [
+        "d=,; bash -c \"env {A=1${d}touch${d}x}\"",
+        "d=a; bash -c \"ls {$d}\"",
+        "d=a; trap \"ls x{y$d}\" EXIT",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
+    for source in [
+        "d=a; bash -c \"ls '{$d}' ${d}\"",
+        "d=a; bash -c \"ls {1..$d} {a,$d}\"",
+        "d=a; bash -c \"{ ls $d; }\"",
+    ] {
+        assert!(is_complete(source), "{source}: {:?}", analysis(source));
     }
 }
 
@@ -828,6 +961,13 @@ fn a_shell_does_not_read_the_text_of_an_outer_command_unseen() {
         format!("f() {{ sh; }} {input}f"),
         format!("exec {input}bash"),
         "f() { bash -c sh; }; f <<< 'touch x'".to_owned(),
+        "bash -c sh <<< 'touch x'".to_owned(),
+        "bash -c 'ls; bash -s' <<< 'touch x'".to_owned(),
+        "bash 3<<<'touch x' <&3".to_owned(),
+        "bash /dev/fd/3 3<<< 'touch x'".to_owned(),
+        "command exec <<< 'touch x'; bash".to_owned(),
+        "f() { sh; }; command f <<< 'touch x'".to_owned(),
+        format!("sh {} < file", "<<'EOF'") + "\ntouch x\nEOF\n",
     ] {
         assert!(!is_complete(&source), "{source}");
     }
@@ -852,10 +992,3 @@ fn a_separator_after_time_leaves_the_analysis_incomplete() {
     }
     assert!(is_complete("time -p touch x; ls -- y"));
 }
-        "bash -c sh <<< 'touch x'".to_owned(),
-        "bash -c 'ls; bash -s' <<< 'touch x'".to_owned(),
-        "bash 3<<<'touch x' <&3".to_owned(),
-        "bash /dev/fd/3 3<<< 'touch x'".to_owned(),
-        "command exec <<< 'touch x'; bash".to_owned(),
-        "f() { sh; }; command f <<< 'touch x'".to_owned(),
-        format!("sh {} < file", "<<'EOF'") + "\ntouch x\nEOF\n",

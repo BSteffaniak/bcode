@@ -211,12 +211,19 @@ fn explain(construct: &str) -> Option<&'static str> {
         }
         "substitution_in_expanded_variable" => {
             "it sets a variable whose value the shell expands, such as `PS4` or `BASH_ENV`, to text \
-             that has a substitution or is not known; assign fixed text without one"
+             that is not known or has more than `$name` to expand; assign fixed text"
         }
         "unknown_variable_name" => {
-            "it sets a variable whose name is not known and can be one that the shell runs as code, \
-             such as `PS4` or `BASH_ENV`; write the name out, and put `--` before the format of \
-             `printf`"
+            "it can set a variable whose name is not known, also one that the shell runs as code, \
+             such as `PS4`; write the name out, and also the options of a builtin such as `read`, \
+             with quotes around its other values, and put `--` before the format of `printf`"
+        }
+        "descriptor_before_command" => {
+            "it has `{name}>file` before the command; put it behind the command"
+        }
+        "undecodable_quotes" => {
+            "it has a `$'...'` with a byte that is no text beside `$`, `[` or a backquote; write \
+             the two in separate words"
         }
         "substitution_in_subscript_text" => {
             "it has text such as `name[$(command)]` and evaluates values as arithmetic, which \

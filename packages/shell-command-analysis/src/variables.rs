@@ -40,37 +40,6 @@ const SET_BY_SHELL: &[&str] = &[
 /// Beginnings of the names of more such variables.
 const SET_BY_SHELL_PREFIXES: &[&str] = &["BASH_", "COMP_", "READLINE_"];
 
-/// Builtins that set the variables that their arguments name before a `=`.
-const DECLARERS: &[&str] = &["declare", "typeset", "local", "export", "readonly"];
-
-/// The options of a builtin that sets the variables that its arguments name.
-struct Options {
-    /// Those that stand alone.
-    alone: &'static str,
-    /// Those that take a value.
-    with_value: &'static str,
-    /// Those that take the name of a variable.
-    with_name: &'static str,
-    /// Whether the arguments after the options are names too.
-    operands: bool,
-}
-
-fn options(builtin: &str) -> Option<Options> {
-    let (alone, with_value, with_name, operands) = match builtin {
-        "read" => ("eErs", "dinNptu", "a", true),
-        "mapfile" | "readarray" => ("t", "dnOsuCc", "", true),
-        "printf" => ("", "", "v", false),
-        "compgen" => ("abcdefgjksuv", "oAGWFCXPS", "V", false),
-        _ => return None,
-    };
-    Some(Options {
-        alone,
-        with_value,
-        with_name,
-        operands,
-    })
-}
-
 /// What is known of one value, or of all values of a variable.
 #[derive(Clone, Copy)]
 struct Value {
@@ -99,9 +68,9 @@ enum Property {
 pub struct Variables {
     names: BTreeMap<String, Value>,
     /// Whether the program can set a variable whose name is not known.
-    any: bool,
-    /// Whether it sets `IFS` to something, so that plain text can become several words.
-    splits: bool,
+    pub any: bool,
+    /// Whether it can set `IFS` to something, so that plain text can become several words.
+    pub splits: bool,
     /// Whether every variable counts as harmless, for the walk that collects them.
     trusted: bool,
 }
@@ -113,6 +82,11 @@ impl Variables {
             trusted: true,
             ..Self::default()
         }
+    }
+
+    /// Whether these can be set in a way that the others cannot.
+    pub const fn has_more_unknown(&self, other: &Self) -> bool {
+        (self.any && !other.any) || (self.splits && !other.splits)
     }
 
     pub fn append(&mut self, other: Self) {
@@ -253,14 +227,6 @@ impl Variables {
             })
             .collect()
     }
-
-    /// Whether a word can be several, or none.
-    fn is_several(&self, pieces: &Pieces) -> bool {
-        !matches!(
-            argument_shape::shape(&self.quote_plain(pieces)),
-            ShellArgumentShape::One { .. }
-        )
-    }
 }
 
 enum Part {
@@ -289,6 +255,11 @@ fn quotes_around_marks(script: &str, quotes: &mut Vec<Quote>) -> Option<()> {
             Token::Word(word, _) if word.contains(MARK) => {
                 let pieces =
                     super::word_pieces::parse(&word, false, &ParserOptions::default()).ok()?;
+                // A comma in the value can make a list of the braces around it.
+                let is_open = |piece: &WordPieceWithSource| matches!(&piece.piece, WordPiece::Text(text) if text.contains('{'));
+                if pieces.iter().any(is_open) && !literal::has_brace_list(&pieces) {
+                    return None;
+                }
                 quotes_in_word(&pieces, quotes)?;
             }
             Token::Operator(..) | Token::Word(..) => {}
@@ -416,34 +387,39 @@ fn is_plain_template(pieces: &Pieces, quoted: bool) -> bool {
     })
 }
 
-/// Whether the text of a name has no expansion or escape in it.
-fn is_fixed(name: &str) -> bool {
-    !name.contains([EXPANSION, '\\'])
+/// Whether a shell that expands text runs nothing: it has no other `$` than in `$name` and
+/// `${name}`, and no backquote or backslash. In `PS4`, `\044` is a `$`.
+fn is_inert(text: &str) -> bool {
+    !text.contains(['`', '\\'])
+        && text.split('$').skip(1).all(|after| {
+            after.strip_prefix('{').map_or_else(
+                || after.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_'),
+                |inside| {
+                    inside
+                        .split_once('}')
+                        .is_some_and(|(name, _)| is_name(name))
+                },
+            )
+        })
 }
 
-/// Whether text with a mark for each expansion can be `-v` or `-vname`.
-fn can_be_flag(text: &str) -> bool {
-    text.starts_with(EXPANSION)
+/// Whether text is the name of a variable.
+pub fn is_name(text: &str) -> bool {
+    text.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
         && text
-            .replace(EXPANSION, "")
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_[]".contains(&byte))
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// Whether text with a mark for each expansion can be this name.
-fn can_be(text: &str, name: &str) -> bool {
-    let mut parts = text.split(EXPANSION);
-    let first = parts.next().unwrap_or_default();
-    parts.next_back().map_or(text == name, |last| {
-        name.len() >= first.len() + last.len() && name.starts_with(first) && name.ends_with(last)
+/// Whether a word is a number, or none.
+pub fn is_number(pieces: &Pieces) -> bool {
+    pieces.iter().all(|piece| match &piece.piece {
+        WordPiece::Text(text) => text.bytes().all(|byte| byte.is_ascii_digit()),
+        WordPiece::DoubleQuotedSequence(nested) => is_number(nested),
+        WordPiece::ArithmeticExpression(_) => true,
+        WordPiece::ParameterExpansion(expression) => number(expression).is_some(),
+        _ => false,
     })
-}
-
-/// The name in `name`, `name[subscript]` and `name+`, and whether it is the whole.
-fn base_name(text: &str) -> (&str, bool) {
-    let name = text.strip_suffix('+').unwrap_or(text);
-    name.split_once('[')
-        .map_or((name, true), |(name, _)| (name, false))
 }
 
 /// One value that the program gives a variable.
@@ -460,11 +436,12 @@ enum Code {
     None,
     /// Something that is not known.
     Unknown,
-    /// A substitution.
-    Substitution,
+    /// Something that can run a command.
+    Command,
 }
 
 impl Assigned {
+    /// One of which only this is known.
     const fn unknown(value: Value) -> Self {
         Self {
             value,
@@ -481,12 +458,12 @@ impl Adapter<'_> {
         Assigned {
             value: Value {
                 plain: temporary || is_plain(word, quoted),
-                no_option: temporary || is_no_option_text(text),
+                no_option: temporary || is_no_option_text(text) || is_number(word),
                 temporary,
             },
             is_empty: text.is_empty(),
-            code: if literal::has_substitution(text) {
-                Code::Substitution
+            code: if !is_inert(text) {
+                Code::Command
             } else if self.known.parts(word, true, &mut Vec::new()).is_some() {
                 Code::None
             } else {
@@ -547,7 +524,7 @@ impl Adapter<'_> {
     fn assign(&mut self, name: &str, assigned: &Assigned, append: bool) {
         let code = match assigned.code {
             // Two harmless parts can be a substitution together.
-            Code::None if append && !assigned.value.plain => Code::Substitution,
+            Code::None if append && !assigned.value.plain => Code::Command,
             code => code,
         };
         if name == ALIASES {
@@ -555,7 +532,7 @@ impl Adapter<'_> {
         } else if EXPANDED_VARIABLES.contains(&name)
             // Many programs use `ENV` for something else, and only an interactive shell expands
             // it, so its value may be unknown.
-            && (code == Code::Substitution || (code == Code::Unknown && name != "ENV"))
+            && (code == Code::Command || (code == Code::Unknown && name != "ENV"))
         {
             self.mark_unsupported("substitution_in_expanded_variable", None);
         }
@@ -578,7 +555,7 @@ impl Adapter<'_> {
                 ast::AssignmentName::VariableName(name)
                 | ast::AssignmentName::ArrayElementName(name, _),
                 _,
-            ) => self.assign(name, &Assigned::unknown(UNKNOWN), false),
+            ) => self.assign_unknown(name),
         }
         Ok(())
     }
@@ -596,9 +573,9 @@ impl Adapter<'_> {
         Ok(())
     }
 
-    /// Note a variable whose name is not known.
-    pub(super) const fn assigned_by_reference(&mut self) {
-        self.variables.any = true;
+    /// Note a variable that is set to something unknown.
+    pub(super) fn assign_unknown(&mut self, name: &str) {
+        self.assign(name, &Assigned::unknown(UNKNOWN), false);
     }
 
     /// Note the values of a loop.
@@ -608,7 +585,7 @@ impl Adapter<'_> {
     ) -> Result<(), ShellAnalysisError> {
         let name = &command.variable_name;
         let Some(words) = &command.values else {
-            self.assign(name, &Assigned::unknown(UNKNOWN), false);
+            self.assign_unknown(name);
             return Ok(());
         };
         for word in words {
@@ -635,206 +612,49 @@ impl Adapter<'_> {
         Ok(())
     }
 
-    /// Note the variables that the arguments of a builtin set.
-    pub(super) fn assigning_builtin(
-        &mut self,
-        command: &ast::SimpleCommand,
-        executable: &ast::Word,
-    ) -> Result<(), ShellAnalysisError> {
-        let mut words = vec![self.pieces(&executable.value, false)?];
-        for item in command.suffix.iter().flat_map(|suffix| &suffix.0) {
-            match item {
-                ast::CommandPrefixOrSuffixItem::Word(word) => {
-                    words.push(self.pieces(&word.value, false)?);
-                }
-                // The value stays in its word, and is noted with the other assignments.
-                ast::CommandPrefixOrSuffixItem::AssignmentWord(..)
-                | ast::CommandPrefixOrSuffixItem::IoRedirect(_) => {}
-                ast::CommandPrefixOrSuffixItem::ProcessSubstitution(..) => words.push(Vec::new()),
-            }
-        }
-        let mut words = words.as_slice();
-        while let [name, rest @ ..] = words {
-            words = rest;
-            let name = literal::rendered(name);
-            match name.as_str() {
-                "command" | "builtin" => {
-                    while let [option, rest @ ..] = words
-                        && literal::rendered(option).starts_with('-')
-                    {
-                        words = rest;
-                    }
-                    continue;
-                }
-                "cd" | "pushd" | "popd" => {
-                    for name in ["PWD", "OLDPWD"] {
-                        self.assign(name, &Assigned::unknown(UNKNOWN), false);
-                    }
-                }
-                "getopts" => {
-                    let separator = words
-                        .first()
-                        .is_some_and(|word| literal::rendered(word) == "--");
-                    let operands = &words[usize::from(separator)..];
-                    if operands
-                        .iter()
-                        .take(2)
-                        .any(|word| self.known.is_several(word))
-                    {
-                        self.unknown_name("\0");
-                    } else if let Some(name) = operands.get(1) {
-                        self.named(name, &literal::rendered(name));
-                    }
-                }
-                name if DECLARERS.contains(&name) => self.declared(name, words),
-                name => {
-                    if let Some(options) = options(name) {
-                        self.named_by_arguments(&options, words);
-                    }
-                }
-            }
-            break;
-        }
-        Ok(())
-    }
-
-    /// Note the variables that `declare`, `export` and the like set.
-    fn declared(&mut self, builtin: &str, words: &[Vec<WordPieceWithSource>]) {
-        // Any name can be a value of a reference later on.
-        let refers = !matches!(builtin, "export" | "readonly")
-            && words.iter().any(|word| {
-                let text = literal::rendered(word);
-                text.starts_with('-') && text.contains(['n', EXPANSION])
-            });
-        if refers {
-            self.unknown_name("\0");
-        }
-        for word in words {
-            self.declared_word(word);
-        }
-    }
-
-    /// Note `name=value` in one word of a command that takes such words.
-    pub(super) fn declared_word(&mut self, word: &Pieces) {
+    /// Note what a word of the form `name=value` sets.
+    pub(super) fn assignment_word(&mut self, word: &Pieces) {
         let text = literal::rendered(word);
-        let (name, value) = text
-            .split_once('=')
-            .map_or((text.as_str(), None), |(name, value)| (name, Some(value)));
-        let (base, is_whole) = base_name(name);
         // The environment hands functions to Bash in this form.
-        if name.starts_with("BASH_FUNC_") || value.is_some_and(|value| value.starts_with("() {")) {
+        if text.starts_with("BASH_FUNC_") || text.contains("=() {") {
             self.mark_unsupported("exported_function", None);
         }
-        if name.starts_with('-') && !name.contains(EXPANSION) {
-            return;
-        }
-        if self.known.is_several(word) || !is_fixed(base) {
-            self.unknown_name(if self.known.is_several(word) {
-                "\0"
-            } else {
-                base
-            });
-        } else if let Some(value) = value {
-            let assigned = if is_whole {
-                self.value(word, value, false)
-            } else {
-                Assigned::unknown(UNKNOWN)
-            };
-            self.assign(base, &assigned, name.ends_with('+'));
+        // An unknown part before the first of these can hold it, and all of the name.
+        let end = text.find([EXPANSION, '[', '=']).unwrap_or(text.len());
+        let (name, rest) = text.split_at(end);
+        if rest.starts_with(EXPANSION) {
+            self.unknown_name(name);
+        } else if let Some(value) = rest.strip_prefix('=') {
+            let assigned = self.value(word, value, false);
+            let whole = name.strip_suffix('+');
+            self.assign(whole.unwrap_or(name), &assigned, whole.is_some());
+        } else if rest.starts_with('[') {
+            self.assign_unknown(name);
         }
     }
 
     /// Note a word that is not fixed and stands before the command of `env`.
     pub(super) fn env_value(&mut self, word: &Pieces, shape: &ShellArgumentShape) {
-        if matches!(shape, ShellArgumentShape::One { .. }) {
-            if literal::rendered(word).contains('=') {
-                self.declared_word(word);
-            }
+        if matches!(shape, ShellArgumentShape::One { .. }) && literal::rendered(word).contains('=')
+        {
+            self.assignment_word(word);
         } else {
             // The policy does not take such a word.
             self.variables.any = true;
         }
     }
 
-    /// Note the names among the arguments of a builtin such as `read`.
-    fn named_by_arguments(&mut self, options: &Options, words: &[Vec<WordPieceWithSource>]) {
-        let mut words = words.iter();
-        while let Some(word) = words.next() {
-            let text = literal::rendered(word);
-            let is_operand = !text.starts_with('-') || text == "-";
-            if is_operand && !options.operands {
-                // A format can be `-v` when a name can follow it.
-                if can_be_flag(&text) && words.len() > 0 && !self.known.is_no_option(word) {
-                    self.unknown_name("\0");
-                }
-                return;
-            }
-            if self.known.is_several(word) {
-                self.unknown_name("\0");
-                return;
-            }
-            if is_operand || text == "--" {
-                if is_operand {
-                    self.named(word, &text);
-                }
-                if options.operands {
-                    for word in words {
-                        self.named(word, &literal::rendered(word));
-                    }
-                }
-                return;
-            }
-            for (index, option) in text.char_indices().skip(1) {
-                if options.alone.contains(option) {
-                    continue;
-                }
-                if option == EXPANSION {
-                    self.unknown_name("\0");
-                }
-                let is_name = options.with_name.contains(option);
-                if !is_name && !options.with_value.contains(option) {
-                    break;
-                }
-                let attached = &text[index + 1..];
-                let (word, name) = if attached.is_empty() {
-                    let Some(next) = words.next() else {
-                        return;
-                    };
-                    (next, literal::rendered(next))
-                } else {
-                    (word, attached.to_owned())
-                };
-                if is_name {
-                    self.named(word, &name);
-                } else if self.known.is_several(word) {
-                    self.unknown_name("\0");
-                }
-                break;
-            }
-        }
-    }
-
-    /// Note a variable that a builtin sets to a value of its own. The name is the text of a word
-    /// or of its end.
-    fn named(&mut self, word: &Pieces, name: &str) {
-        let (base, _) = base_name(name);
-        if self.known.is_several(word) {
-            self.unknown_name("\0");
-        } else if is_fixed(base) {
-            self.assign(base, &Assigned::unknown(UNKNOWN), false);
-        } else {
-            self.unknown_name(base);
-        }
-    }
-
-    /// Note a variable whose name is known only in part. One whose value is code makes the
-    /// analysis incomplete.
-    fn unknown_name(&mut self, name: &str) {
+    /// Note that a variable can be set of whose name only the beginning is known. One whose value
+    /// is code makes the analysis incomplete.
+    pub(super) fn unknown_name(&mut self, beginning: &str) {
+        // Behind `name+` can be a `=`.
+        let beginning = beginning.trim_end_matches('+');
         self.variables.any = true;
+        self.variables.splits |= "IFS".starts_with(beginning);
         if EXPANDED_VARIABLES
             .iter()
             .chain([&ALIASES])
-            .any(|variable| name.contains('\\') || can_be(name, variable))
+            .any(|variable| variable.starts_with(beginning))
         {
             self.mark_unsupported("unknown_variable_name", None);
         }

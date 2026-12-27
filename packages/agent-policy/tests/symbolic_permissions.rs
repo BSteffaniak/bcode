@@ -77,7 +77,9 @@ fn dsl_cardinality_and_restrictions_are_preserved() {
         ("exit <arg>", "exit $result", AgentDecision::Deny),
         ("exit 0", "exit \"$result\"", AgentDecision::Deny),
         ("exit /[0-9]+/", "exit \"$result\"", AgentDecision::Deny),
-        ("printf ...", "printf \"$@\"", AgentDecision::Allow),
+        ("printf ...", "printf %s \"$@\"", AgentDecision::Allow),
+        // It can be `printf -v name`, which sets any variable.
+        ("printf ...", "printf \"$@\"", AgentDecision::Deny),
         ("git <arg>", "git \"$@\"", AgentDecision::Deny),
     ] {
         assert_eq!(

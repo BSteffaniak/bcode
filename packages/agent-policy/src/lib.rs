@@ -3443,7 +3443,7 @@ mod tests {
         };
         for source in [
             "printf \"$VALUE\"",
-            "printf $VALUE",
+            "printf %s $VALUE",
             "X=1 printf \"$VALUE\"",
         ] {
             assert_eq!(

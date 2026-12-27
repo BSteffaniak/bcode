@@ -93,6 +93,12 @@ fn is_brace_list(text: &[u8]) -> bool {
 /// Decode the text between the quotes of `$'…'`. `None` means a value that is no text, or that
 /// ends at a NUL.
 pub fn ansi_c(text: &str) -> Option<String> {
+    let bytes = ansi_c_bytes(text).filter(|bytes| !bytes.contains(&0))?;
+    String::from_utf8(bytes).ok()
+}
+
+/// The bytes that `$'…'` stands for, or `None` when that depends on the version of the shell.
+fn ansi_c_bytes(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut characters = text.chars().peekable();
     let push = |bytes: &mut Vec<u8>, character: char| {
@@ -143,13 +149,25 @@ pub fn ansi_c(text: &str) -> Option<String> {
             }
         }
     }
-    if bytes.contains(&0) {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
+    Some(bytes)
 }
 
-/// The text of a word as a program receives it, with a mark in place of each expansion.
+/// Whether a word has a `$'…'` that cannot be decoded and can hold something that a shell expands.
+pub fn has_hidden_expansion(pieces: &[WordPieceWithSource]) -> bool {
+    pieces.iter().any(|piece| match &piece.piece {
+        WordPiece::AnsiCQuotedText(text) => {
+            ansi_c(text).is_none()
+                && ansi_c_bytes(text)
+                    .is_none_or(|bytes| bytes.iter().any(|byte| matches!(byte, b'$' | b'`' | b'[')))
+        }
+        WordPiece::DoubleQuotedSequence(nested)
+        | WordPiece::GettextDoubleQuotedSequence(nested) => has_hidden_expansion(nested),
+        _ => false,
+    })
+}
+
+/// The text of a word as a program receives it, with a mark in place of each expansion and of what
+/// cannot be decoded.
 pub fn rendered(pieces: &[WordPieceWithSource]) -> String {
     let mut text = String::new();
     for piece in pieces {
@@ -159,7 +177,7 @@ pub fn rendered(pieces: &[WordPieceWithSource]) -> String {
             }
             WordPiece::EscapeSequence(literal) => text.push_str(escaped(literal)),
             WordPiece::AnsiCQuotedText(literal) => {
-                text.push_str(&ansi_c(literal).unwrap_or_else(|| literal.clone()));
+                text.push_str(&ansi_c(literal).unwrap_or_else(|| EXPANSION.to_string()));
             }
             WordPiece::DoubleQuotedSequence(nested)
             | WordPiece::GettextDoubleQuotedSequence(nested) => text.push_str(&rendered(nested)),
