@@ -16,6 +16,8 @@ fi
 
 put_back() {
     path=$(cat "$1/path")
+    # Files that are in the home directory now could be overwritten, even without Git listing them.
+    [ "$path" != . ] || return 1
     at=$home/$path
     branch=$(cat "$1/branch")
     head=$(cat "$1/head")

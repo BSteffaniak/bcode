@@ -389,6 +389,52 @@ mod tests {
     }
 
     #[test]
+    fn a_home_directory_that_is_a_checkout_is_saved_but_overwrites_nothing() {
+        let directory = tempfile::tempdir().expect("directory");
+        let directory = directory.path().canonicalize().expect("path");
+        let [old, new] = ["old", "new"].map(|name| directory.join(name));
+        std::fs::create_dir(&old).expect("home");
+        std::fs::create_dir(&new).expect("home");
+        let set_up = r"set -e
+            git init -q -b main
+            echo first >.profile; git add .profile
+            git -c user.name=a -c user.email=a@b commit -qm first
+            echo changed >.profile; echo staged >.vimrc; git add .vimrc; echo secret >key";
+        sh(&old, set_up, "");
+        let link = format!("file://{}/saved", directory.display());
+        let start = start_script(0).replace("nohup sh", ": ");
+        sh(
+            &old,
+            &start,
+            &format!("{link}\nfile://{}/in-use", directory.display()),
+        );
+        sh(&old, "echo >.local/state/bcode/work/in_use", "");
+        let once = "sh .local/state/bcode/work/save once";
+        assert_eq!(sh(&old, once, ""), "");
+
+        sh(&new, "echo own >.profile", "");
+        let result = restored(&sh(&new, RESTORE, &format!("{link}\n")));
+        assert_eq!(result.failed, ["."]);
+        let look = r"cat .profile; git clone -q unrestored/1/bundle got 2>/dev/null
+            cd got && git fetch -q origin refs/bcode/work && git ls-tree --name-only FETCH_HEAD
+            git show FETCH_HEAD:.profile";
+        assert_eq!(
+            sh(&new, look, ""),
+            "own\n.profile\n.vimrc\nchanged\n",
+            "everything of the checkout, and nothing else"
+        );
+
+        // Git does not list what it ignores, so a clean checkout there proves nothing.
+        sh(&new, "git init -q -b main; echo '*' >.git/info/exclude", "");
+        let result = restored(&sh(&new, RESTORE, &format!("{link}\n")));
+        assert_eq!(result.failed, ["."]);
+        assert_eq!(
+            sh(&new, "cat .profile; ls .vimrc 2>/dev/null || :", ""),
+            "own\n"
+        );
+    }
+
+    #[test]
     fn sessions_in_use_are_told_by_the_machine() {
         let directory = tempfile::tempdir().expect("directory");
         let home = directory.path();

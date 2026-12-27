@@ -105,6 +105,20 @@ mod tests {
     }
 
     #[test]
+    fn a_home_directory_can_be_a_checkout_itself() {
+        let home = tempfile::tempdir().expect("home");
+        let home = home.path();
+        sh(
+            home,
+            "git init -q; echo >dots; git init -q inner; echo >inner/file",
+        );
+        let found = described(&sh(home, LOOK));
+        // Git shows the checkout inside as one new directory.
+        assert!(found.contains("\n  ~/.: 2 changed files"), "{found}");
+        assert!(found.contains("\n  ~/inner: 1 changed file"), "{found}");
+    }
+
+    #[test]
     fn a_machine_cannot_write_to_the_terminal() {
         assert_eq!(
             described("Welcome!\n1 0 2 a\u{1b}[2J\n0 0 0 b"),

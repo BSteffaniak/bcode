@@ -30,7 +30,9 @@ checkout() {
     [ ! -f "$own/index" ] || cp -p "$own/index" "$GIT_INDEX_FILE" || return 1
     # There is no such tree in the middle of a conflict.
     staged=$(git write-tree 2>/dev/null) || staged=
-    git add -A . 2>/dev/null || return 1
+    # Most of a home directory is not its checkout's, such as keys and the other checkouts.
+    if [ "$1" = . ]; then files=-u; else files=-A; fi
+    git add $files . 2>/dev/null || return 1
     all=$(git write-tree) || return 1
     unset GIT_INDEX_FILE
     staged=$(git commit-tree "${staged:-$all}" ${head:+-p "$head"} -m staged </dev/null) || return 1

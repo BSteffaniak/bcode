@@ -635,7 +635,8 @@ when something changed, and twice shortly before the end.
 * **Saved** are the Git checkouts in the home directory, up to three directories deep, with commits,
   branches and stashes that no remote has and with staged, changed and new files; and the sessions of
   Bcode, Claude Code and Codex. What Git ignores is not, nor is anything outside of checkouts.
-  Checkouts in hidden, `target` or `node_modules` directories are not looked for.
+  Checkouts in hidden, `target` or `node_modules` directories are not looked for. When the home
+  directory is itself a checkout, new files in it are only saved once they are staged.
 * **Work in progress moves on by itself.** When an agent is working or a session is open as the end
   comes near, a machine like it takes over under the same name: agents are told to go on, and `open`
   shows the session there. A machine that nobody uses just ends. When the provider could not make another
@@ -649,7 +650,8 @@ when something changed, and twice shortly before the end.
 
 Running programs do not move: an agent's turn is ended and it is asked to go on. A checkout whose
 remote no longer has the commits it builds on cannot be put back; what was saved of it is then in
-`~/unrestored`.
+`~/unrestored`. The same goes for a home directory that is itself a checkout: it is never put back, as
+that could overwrite files of the new machine.
 
 The machine only gets links that store these two files and expire with it. The store holds your
 unpublished work, so keep it private. `save_work = true` also saves the work of machines that keep
