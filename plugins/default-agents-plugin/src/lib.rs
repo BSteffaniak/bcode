@@ -597,16 +597,17 @@ const NATIVE_COUNTERPARTS: [(&str, bool); 5] = [
 ];
 
 /// Whether `request` is for a native agent's own tool, which names a tool of Bcode as an alias.
+/// A tool of Bcode has its own name among its aliases too.
 fn is_native_tool(request: &EvaluateToolCallRequest) -> bool {
-    NATIVE_COUNTERPARTS
-        .iter()
-        .any(|(tool, _)| request.aliases.iter().any(|alias| alias == tool))
+    let is_counterpart = |name: &str| NATIVE_COUNTERPARTS.iter().any(|(tool, _)| *tool == name);
+    !is_counterpart(&request.tool_name) && request.aliases.iter().any(|alias| is_counterpart(alias))
 }
 
 /// Apply the `[tools]` selection for the evaluation of `request`.
 ///
 /// A native tool follows what the user turns off by one of its aliases. That an alias is merely
-/// not selected counts only for the [counterparts](NATIVE_COUNTERPARTS) that it needs.
+/// not selected counts only for the [counterparts](NATIVE_COUNTERPARTS) that it needs. An alias
+/// that is also the tool's own name, such as `edit`, keeps what was decided for that name.
 fn apply_tool_selection_for_evaluation(
     agent: &mut AgentConfig,
     tools_config: &bcode_config::ToolsConfig,
@@ -625,6 +626,9 @@ fn apply_tool_selection_for_evaluation(
     }
     if native {
         for alias in &request.aliases {
+            if *alias == request.tool_name {
+                continue;
+            }
             let needed = NATIVE_COUNTERPARTS.contains(&(alias.as_str(), true));
             if !needed && !disabled.contains(alias) && agent.tools.get(alias) == Some(&false) {
                 agent.tools.remove(alias);
@@ -2761,10 +2765,29 @@ command_patterns = { "docker <options>* prune" = "deny" }
     }
 
     /// The answer about `tool` in `/work` under `effective` and the runtime state `state`.
+    /// The answer to `build` about a call of a tool of Bcode, with the aliases that the server
+    /// sends: the tool's own name, its category and what its plugin declares.
     fn answer(
         effective: Option<&str>,
         state: &str,
         tool: &str,
+        operation: ToolPolicyOperation,
+    ) -> EvaluateToolCallResponse {
+        let aliases: &[&str] = match tool {
+            "shell.run" => &["shell.run", "command", "shell"],
+            "filesystem.edit" => &["filesystem.edit", "edit"],
+            "filesystem.write" => &["filesystem.write", "write"],
+            _ => &[tool, "read"],
+        };
+        answer_as(BUILD_AGENT, effective, state, tool, aliases, operation)
+    }
+
+    fn answer_as(
+        agent: &str,
+        effective: Option<&str>,
+        state: &str,
+        tool: &str,
+        aliases: &[&str],
         operation: ToolPolicyOperation,
     ) -> EvaluateToolCallResponse {
         let _guard = ENV_LOCK
@@ -2775,20 +2798,15 @@ command_patterns = { "docker <options>* prune" = "deny" }
         let path = root.join("permissions.toml");
         std::fs::write(&path, state).expect("state");
         let _state = StateGuard::set(&path);
-        let aliases = match tool {
-            "shell.run" => ["command", "shell"],
-            "filesystem.edit" => ["edit", "edit"],
-            _ => ["read", "read"],
-        };
         let response = evaluate_tool(&EvaluateToolCallRequest {
             client_profile: None,
             claimed: false,
             session_id: SessionId::new(),
-            agent_id: BUILD_AGENT.to_owned(),
+            agent_id: agent.to_owned(),
             tool_name: tool.to_owned(),
             requires_permission: !only_reads(&operation),
             operation,
-            aliases: aliases.map(str::to_owned).to_vec(),
+            aliases: aliases.iter().map(|&alias| alias.to_owned()).collect(),
             policy_profile: None,
             cwd: Some("/work".to_owned()),
             effective_config_toml: effective.map(|text| Box::new(text.to_owned())),
@@ -3050,6 +3068,83 @@ edit = { "/work/locked" = "deny" }
             let state = format!("[agent.build.tools]\n{tools}\n");
             let response = answer(Some(RULES), &state, "filesystem.edit", edit("/work/a"));
             assert_eq!(response.decision, expected, "{tools}");
+        }
+    }
+
+    #[test]
+    fn a_tool_of_bcode_that_is_off_or_not_selected_is_denied() {
+        use AgentDecision::Deny;
+        for (tool, operation) in [
+            ("shell.run", command("ls")),
+            ("filesystem.read", read("/work/a")),
+        ] {
+            for selection in [
+                format!("[agent.build.tools]\n\"{tool}\" = false\n"),
+                format!("[tools]\ndisabled = [\"{tool}\"]\n"),
+                "[tools]\ndefault = \"none\"\n".to_owned(),
+            ] {
+                let effective = format!("{RULES}{selection}");
+                let response = answer(Some(&effective), "", tool, operation.clone());
+                assert_eq!(response.decision, Deny, "{tool}: {selection}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_native_tool_with_the_name_of_its_category_is_off_with_the_category() {
+        use AgentDecision::{Allow, Deny};
+        for (tool, aliases, operation) in [
+            // As Antigravity names it.
+            ("edit", ["filesystem.edit", "edit"], edit("/work/a")),
+            ("read", ["filesystem.read", "read"], read("/work/a")),
+        ] {
+            let decide = |effective: &str, state: &str| {
+                let operation = operation.clone();
+                let effective = Some(effective);
+                answer_as(BUILD_AGENT, effective, state, tool, &aliases, operation).decision
+            };
+            assert_eq!(decide(RULES, ""), Allow, "{tool}");
+            for name in [tool, aliases[0]] {
+                let state = format!("[agent.build.tools]\n\"{name}\" = false\n");
+                for selection in ["", "[tools]\ndefault = \"all\"\n"] {
+                    let effective = format!("{RULES}{selection}");
+                    assert_eq!(decide(&effective, &state), Deny, "{tool}: {name}");
+                }
+            }
+        }
+        let none = format!("{RULES}[tools]\ndefault = \"none\"\n");
+        let aliases = ["filesystem.read", "read"];
+        let response = answer_as(
+            BUILD_AGENT,
+            Some(&none),
+            "",
+            "read",
+            &aliases,
+            read("/work/a"),
+        );
+        assert_eq!(response.decision, Allow);
+    }
+
+    #[test]
+    fn tools_that_change_files_ask_while_all_tools_are_on() {
+        use AgentDecision::Ask;
+        let all = "[tools]\ndefault = \"all\"\n";
+        let write = ToolPolicyOperation::Write {
+            paths: vec!["/work/a".to_owned()],
+            category: "write".to_owned(),
+        };
+        for (tool, category, operation) in [
+            ("filesystem.write", "write", write),
+            ("filesystem.edit", "edit", edit("/work/a")),
+        ] {
+            let aliases = [tool, category];
+            // The built-in map of `plan` turns them off, and `all` selects them again.
+            let plan = answer_as(PLAN_AGENT, Some(all), "", tool, &aliases, operation.clone());
+            assert_eq!(plan.decision, Ask, "{tool}");
+            // So it does with a map of the user; only `disabled` holds against `all`.
+            let off = format!("{all}[agent.build.tools]\n\"{tool}\" = false\n");
+            let build = answer(Some(&off), "", tool, operation);
+            assert_eq!(build.decision, Ask, "{tool}");
         }
     }
 

@@ -570,7 +570,7 @@ A tool that you turn off is off in native agents too, wherever [your rules reach
 | `filesystem.edit` or `edit` | changing files | `Edit`, `MultiEdit`, `NotebookEdit` |
 | `web.fetch` or `web` | fetching web pages | `WebFetch` |
 
-* This holds for `false` in the agent's `tools` and for an entry in `[tools] disabled`. For a native tool both names in a row are aliases, so `false` for either turns it off: `edit = false` with `"filesystem.edit" = true` leaves Bcode's edit tool on and the native one off.
+* This holds for `false` in the agent's `tools` and for an entry in `[tools] disabled`. For a native tool both names in a row are aliases, so `false` for either turns it off: `edit = false` with `"filesystem.edit" = true` leaves Bcode's edit tool on and the native one off. A native tool that is itself called `edit` or `read` goes by that entry first, as its own name.
 * `[tools] default = "none"` does **not** stop native commands and reads, because you may want just the agent's own tools. To stop them, turn off `shell.run` and `filesystem.read` by name. Native writes, edits and web fetches that no rule matches do need Bcode's tool to be enabled, so `none` denies them unless `enabled` lists it.
 
 An agent whose own `tools` map enables no tool that changes files (`filesystem.write`, `filesystem.edit`, `filesystem.multi_edit` and `vim_edit.apply` are `false` or missing) is also denied the shell equivalents `tee`, `touch`, `cp`, `mv`, `rm`, `mkdir` and `sed -i` in `shell.run`, even where `"*" = "allow"`. The built-in `plan` agent is one.
