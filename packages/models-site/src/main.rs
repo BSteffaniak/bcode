@@ -17,6 +17,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let output_dir = static_output_dir(&std::env::args().skip(1).collect::<Vec<_>>())?;
+
     let runtime = switchy::unsync::runtime::Builder::new().build()?;
     let runtime = Arc::new(runtime);
     let app = bcode_models_site::init()
@@ -27,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     bcode_models_site::build_app(app)?.run()?;
 
     // `gen` clears its output directory first, so the artifacts can only follow it.
-    if let Some(output_dir) = static_output_dir_from_args() {
+    if let Some(output_dir) = output_dir {
         bcode_models_site::build_catalog_artifacts(
             &output_dir,
             bcode_models_site::live_dir_from_env().as_deref(),
@@ -37,22 +39,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Mirror `HyperChad`'s `gen --output <dir>` argument so catalog artifacts land beside the site.
+/// The directory that `HyperChad`'s `gen` writes to, so that catalog artifacts land beside the site.
+/// `None` for other commands.
 ///
 /// Only flags `HyperChad` itself accepts may appear on the command line; its `clap` parser runs
-/// before this and rejects anything else.
-fn static_output_dir_from_args() -> Option<std::path::PathBuf> {
-    let mut args = std::env::args().skip(1);
-    if !std::env::args().skip(1).any(|arg| arg == "gen") {
-        return None;
+/// afterwards and rejects anything else.
+///
+/// # Errors
+///
+/// `gen` names no directory. `HyperChad` would write to one inside its own sources.
+fn static_output_dir(args: &[String]) -> Result<Option<std::path::PathBuf>, &'static str> {
+    let has = |wanted: &[&str]| args.iter().any(|arg| wanted.contains(&arg.as_str()));
+    if !has(&["gen"]) || has(&["-h", "--help"]) {
+        return Ok(None);
     }
+    let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if arg == "--output" || arg == "-o" {
-            return args.next().map(Into::into);
-        }
-        if let Some(value) = arg.strip_prefix("--output=") {
-            return Some(value.into());
+        let value = if arg == "--output" || arg == "-o" {
+            args.next().map(String::as_str)
+        } else if let Some(value) = arg.strip_prefix("--output=") {
+            Some(value)
+        } else if let Some(value) = arg.strip_prefix("-o") {
+            Some(value.strip_prefix('=').unwrap_or(value))
+        } else {
+            continue;
+        };
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            return Ok(Some(value.into()));
         }
     }
-    None
+    Err("usage: bcode-models-site gen --output <dir>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::static_output_dir;
+
+    fn output(args: &[&str]) -> Result<Option<std::path::PathBuf>, &'static str> {
+        let args: Vec<_> = args.iter().map(ToString::to_string).collect();
+        static_output_dir(&args)
+    }
+
+    #[test]
+    fn every_form_of_the_output_option_is_read() {
+        for args in [
+            &["gen", "--output", "dist"][..],
+            &["gen", "--output=dist"],
+            &["gen", "-o", "dist"],
+            &["gen", "-odist"],
+            &["gen", "-o=dist"],
+        ] {
+            assert_eq!(output(args), Ok(Some("dist".into())), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn only_generating_needs_a_directory() {
+        assert!(output(&["gen"]).is_err());
+        assert!(output(&["gen", "--output"]).is_err());
+        for args in [&["serve"][..], &["clean"], &[], &["gen", "--help"]] {
+            assert_eq!(output(args), Ok(None), "{args:?}");
+        }
+    }
 }
