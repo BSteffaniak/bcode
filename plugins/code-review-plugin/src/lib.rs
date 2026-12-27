@@ -25,18 +25,24 @@ use bcode_command::{
     CommandAction, CommandContribution, CommandEffect, CommandList, CommandOwner, CommandSurface,
     InvokeCommandRequest, InvokeCommandResponse,
 };
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::{PluginConfigContext, activation};
 use bcode_tool::{
     ToolInvocationRequest, ToolInvocationResponse, ToolList, ToolPreparationRequest,
     ToolPreparationResponse,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Local code review plugin.
 #[derive(Default)]
 pub struct CodeReviewPlugin {
     /// Repository read state (long-lived `cat-file` processes and bounded caches).
-    data: bcode_code_review::ReviewData,
+    data: Arc<bcode_code_review::ReviewData>,
+    /// Review tools read repositories and wait for the host's answers here, not on the host's
+    /// executor.
+    runtime: RetainedRuntime,
 }
 
 /// Calls run side by side (a fan-out's children each read the review at once).
@@ -51,13 +57,24 @@ impl Plugin for CodeReviewPlugin {
             .provide::<dyn review_discovery_contract::v1::ReviewDiscovery>()
             .extend::<activation::point::Point>();
     }
+
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
+    }
+}
+
+/// What the host resolved for the invocation `cx` serves.
+fn invocation(cx: &Call) -> author::Result<bcode_plugin_sdk::definition::ProductInvocationContext> {
+    bcode_plugin_sdk::definition::product_invocation(cx)
+        .map_err(|error| author::Error::service("unavailable", error.message()))
 }
 
 /// The plugin settings the host resolved for the invocation `cx` serves.
 fn settings(cx: &Call) -> author::Result<PluginConfigContext> {
-    bcode_plugin_sdk::definition::product_invocation(cx)
-        .map(|invocation| invocation.config)
-        .map_err(|error| author::Error::service("unavailable", error.message()))
+    invocation(cx).map(|invocation| invocation.config)
 }
 
 /// The palette commands, contributed when the plugin activates.
@@ -86,16 +103,22 @@ impl bcode_tool::contract::v2::Tool for CodeReviewPlugin {
         }))
     }
 
-    fn invoke_tool(
+    async fn invoke_tool(
         &self,
         cx: &Call,
         request: ToolInvocationRequest,
         _events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
-    ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
-        std::future::ready(
-            settings(cx).map(|settings| tools::invoke_call(&self.data, &settings, &request)),
+    ) -> author::Result<ToolInvocationResponse> {
+        let invocation = invocation(cx)?;
+        Ok(tools::invoke_call(
+            &self.data,
+            &self.runtime,
+            &invocation.config,
+            request,
+            &invocation.host,
         )
+        .await)
     }
 }
 

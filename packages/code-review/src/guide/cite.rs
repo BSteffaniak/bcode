@@ -12,6 +12,7 @@ use super::text::{
     excerpt, find_fragment, find_runs, interval_at, line_similarity, quote_hash, same_exact,
     same_loose, slice,
 };
+use crate::assistant::{NOT_READABLE, ReadCheck, may_read};
 use crate::data::grep;
 use crate::data::search::fuzzy_score;
 use crate::data::{DataError, ReviewData};
@@ -29,7 +30,8 @@ use bcode_code_review_models::{
     RevisionRef, Verification,
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -121,6 +123,15 @@ pub struct SymbolSite {
     pub text: String,
 }
 
+/// Where a symbol is defined, as far as the caller may read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SymbolSites {
+    /// The definitions.
+    pub sites: Vec<SymbolSite>,
+    /// How many files with definitions were left out because the caller may not read them.
+    pub not_readable: usize,
+}
+
 /// What citation checks read.
 pub trait CitationReader {
     /// The pinned sources, primary first.
@@ -158,8 +169,8 @@ pub trait CitationReader {
     }
 
     /// Where `symbol` is defined at `revision`.
-    fn symbol_sites(&self, _revision: &RevisionRef, _symbol: &str) -> Vec<SymbolSite> {
-        Vec::new()
+    fn symbol_sites(&self, _revision: &RevisionRef, _symbol: &str) -> SymbolSites {
+        SymbolSites::default()
     }
 }
 
@@ -642,11 +653,15 @@ impl<'a> Check<'a> {
             );
             return;
         }
-        let sites: Vec<serde_json::Value> = self
+        let SymbolSites {
+            sites,
+            not_readable,
+        } = self
             .request
             .symbol
             .as_deref()
-            .map_or_default(|symbol| reader.symbol_sites(&self.citation.revision, symbol))
+            .map_or_default(|symbol| reader.symbol_sites(&self.citation.revision, symbol));
+        let sites: Vec<serde_json::Value> = sites
             .into_iter()
             .take(MAX_CANDIDATES)
             .map(|site| json!({ "path": site.path, "line": site.line, "text": site.text }))
@@ -656,13 +671,26 @@ impl<'a> Check<'a> {
         } else {
             "the symbol is defined at the suggested sites; cite one of them"
         };
+        let mut message = format!("the quote is not in {}; {hint}", self.citation.path);
+        let mut suggestion = serde_json::Map::new();
+        if !sites.is_empty() {
+            suggestion.insert("symbol_sites".to_owned(), sites.into());
+        }
+        if not_readable > 0 {
+            let _ = write!(
+                message,
+                "; left out: definitions in {not_readable} files that the permission rules do \
+                 not let this call read"
+            );
+            suggestion.insert("not_readable".to_owned(), not_readable.into());
+        }
         self.problem(
             GUIDE_CITE_QUOTE_NOT_FOUND,
-            format!("the quote is not in {}; {hint}", self.citation.path),
-            if sites.is_empty() {
+            message,
+            if suggestion.is_empty() {
                 serde_json::Value::Null
             } else {
-                json!({ "symbol_sites": sites })
+                suggestion.into()
             },
         );
     }
@@ -867,6 +895,7 @@ pub struct ReviewDataReader<'a> {
     resolved: BTreeMap<String, ResolvedSource>,
     files: Mutex<BTreeMap<String, Result<Vec<DiffFile>, String>>>,
     contents: Mutex<BTreeMap<(RevisionRef, String), FileRead>>,
+    readable: Option<&'a ReadCheck<'a>>,
 }
 
 impl<'a> ReviewDataReader<'a> {
@@ -901,6 +930,7 @@ impl<'a> ReviewDataReader<'a> {
                 .collect(),
             files: Mutex::new(BTreeMap::new()),
             contents: Mutex::new(BTreeMap::new()),
+            readable: None,
         }
     }
 
@@ -920,6 +950,13 @@ impl<'a> ReviewDataReader<'a> {
         );
         reader.owners.clone_from(&groups.owners);
         reader
+    }
+
+    /// Ask `readable` about each file before its content is read or a symbol site in it is given.
+    #[must_use]
+    pub const fn with_read_check(mut self, readable: Option<&'a ReadCheck<'a>>) -> Self {
+        self.readable = readable;
+        self
     }
 
     fn list(&self, source: &ResolvedSource) -> Result<Vec<DiffFile>, String> {
@@ -996,7 +1033,11 @@ impl CitationReader for ReviewDataReader<'_> {
         if let Some(known) = lock(&self.contents).get(&key) {
             return known.clone();
         }
-        let read = read_file(self.data, &self.repo_path, revision, path);
+        let read = match may_read(self.readable, &self.repo_path, &[path]).as_deref() {
+            Ok([true]) => read_file(self.data, &self.repo_path, revision, path),
+            Ok(_) => Err(NOT_READABLE.to_owned()),
+            Err(reason) => Err(reason.clone()),
+        };
         lock(&self.contents).insert(key, read.clone());
         read
     }
@@ -1037,12 +1078,12 @@ impl CitationReader for ReviewDataReader<'_> {
         suggestions
     }
 
-    fn symbol_sites(&self, revision: &RevisionRef, symbol: &str) -> Vec<SymbolSite> {
+    fn symbol_sites(&self, revision: &RevisionRef, symbol: &str) -> SymbolSites {
         if !grep::is_identifier(symbol) {
-            return Vec::new();
+            return SymbolSites::default();
         }
         let pattern = grep::definition_pattern(symbol);
-        grep::grep(
+        let hits = grep::grep(
             &self.repo_path,
             revision,
             &grep::GrepQuery {
@@ -1053,15 +1094,30 @@ impl CitationReader for ReviewDataReader<'_> {
             },
             MAX_SYMBOL_SITES,
         )
-        .map_or_default(|(hits, _)| {
-            hits.into_iter()
+        .map_or_default(|(hits, _)| hits);
+        let files: BTreeSet<&str> = hits.iter().map(|hit| hit.path.as_str()).collect();
+        let files: Vec<&str> = files.into_iter().collect();
+        // Without an answer no site is given.
+        let answers = may_read(self.readable, &self.repo_path, &files)
+            .unwrap_or_else(|_| vec![false; files.len()]);
+        let readable: BTreeSet<String> = files
+            .iter()
+            .zip(answers)
+            .filter(|(_, readable)| *readable)
+            .map(|(file, _)| (*file).to_owned())
+            .collect();
+        SymbolSites {
+            not_readable: files.len() - readable.len(),
+            sites: hits
+                .into_iter()
+                .filter(|hit| readable.contains(&hit.path))
                 .map(|hit| SymbolSite {
                     path: hit.path,
                     line: hit.line,
                     text: hit.text,
                 })
-                .collect()
-        })
+                .collect(),
+        }
     }
 }
 

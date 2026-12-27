@@ -184,12 +184,16 @@ impl CitationReader for Fake {
             .collect()
     }
 
-    fn symbol_sites(&self, _revision: &RevisionRef, symbol: &str) -> Vec<SymbolSite> {
-        self.symbols
-            .iter()
-            .filter(|site| site.text.contains(symbol))
-            .cloned()
-            .collect()
+    fn symbol_sites(&self, _revision: &RevisionRef, symbol: &str) -> SymbolSites {
+        SymbolSites {
+            sites: self
+                .symbols
+                .iter()
+                .filter(|site| site.text.contains(symbol))
+                .cloned()
+                .collect(),
+            not_readable: 0,
+        }
     }
 }
 

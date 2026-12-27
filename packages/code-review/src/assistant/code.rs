@@ -104,6 +104,9 @@ pub struct SearchView {
     pub hits: Vec<SearchHitView>,
     /// Whether there were more matches than returned.
     pub truncated: bool,
+    /// How many files with matches were left out because the caller may not read them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub not_readable: usize,
     /// What to do about a cut or empty result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -154,6 +157,14 @@ pub struct RelatedView {
     pub files: Vec<RelatedFile>,
     /// Whether more were found than returned.
     pub truncated: bool,
+    /// How many related files were left out because the caller may not read them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub not_readable: usize,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+const fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// A review's files, by source index, with their path sets.
@@ -320,6 +331,7 @@ impl ReviewTools<'_> {
     /// * [`AssistantError::NotFound`] for an unknown source.
     /// * [`AssistantError::Data`] for a path pattern leaving the repository, or when the
     ///   repository cannot be read.
+    /// * [`AssistantError::Refused`] when nobody can say which files the caller may read.
     pub fn search_code(
         &self,
         review: &OpenReview,
@@ -339,23 +351,30 @@ impl ReviewTools<'_> {
             .max
             .unwrap_or(DEFAULT_SEARCH_HITS)
             .clamp(1, MAX_SEARCH_HITS);
-        let (found, truncated) = find_matches(&review.repo_root, &revision, search, query, max)?;
+        let (mut found, truncated) =
+            find_matches(&review.repo_root, &revision, search, query, max)?;
+        let not_readable = self.retain_readable(review, &mut found, |(hit, _)| &hit.path)?;
         let hits = self.relate_hits(review, index, search.side, found)?;
-        let note = if truncated {
-            Some(format!(
+        let mut notes = Vec::new();
+        if not_readable > 0 {
+            notes.push(format!(
+                "left out: {not_readable} files that the permission rules do not let this call read"
+            ));
+        }
+        if truncated {
+            notes.push(format!(
                 "more than {max} matches; narrow the query or pass `paths`"
-            ))
-        } else if hits.is_empty() {
-            Some("nothing matched at this revision".to_owned())
-        } else {
-            None
-        };
+            ));
+        } else if hits.is_empty() && not_readable == 0 {
+            notes.push("nothing matched at this revision".to_owned());
+        }
         Ok(SearchView {
             revision: revision_label(&revision, &label_of(review, index), search.side),
             source: review.group_key(resolved).selector(),
             hits,
             truncated,
-            note,
+            not_readable,
+            note: (!notes.is_empty()).then(|| notes.join("; ")),
         })
     }
 
@@ -385,6 +404,7 @@ impl ReviewTools<'_> {
                 entry.path
             )));
         }
+        self.check_read(review, path, &super::entry_files(&entry))?;
         if let Some(lines) = &lines
             && lines.start > lines.end
         {
@@ -450,6 +470,7 @@ impl ReviewTools<'_> {
     ///   `source`, a path that occurs in multiple groups.
     /// * [`AssistantError::NotFound`] for an unknown source.
     /// * [`AssistantError::Data`] when the repository cannot be read.
+    /// * [`AssistantError::Refused`] when nobody can say which files the caller may read.
     pub fn related_files(
         &self,
         review: &OpenReview,
@@ -458,7 +479,7 @@ impl ReviewTools<'_> {
         kinds: &[RelatedKind],
         max: Option<usize>,
     ) -> Result<RelatedView, AssistantError> {
-        let path = path.trim().trim_start_matches("./");
+        let path = super::review_path(path);
         if path.is_empty() {
             return Err(AssistantError::Invalid("`path` is required".to_owned()));
         }
@@ -482,18 +503,15 @@ impl ReviewTools<'_> {
         let name = module_name(path);
         let listing = self.listing(review)?;
         let mut files: Vec<RelatedFile> = Vec::new();
+        let mut seen = BTreeSet::from([path.to_owned()]);
         let mut truncated = false;
         for kind in kinds {
             let (found, more) =
                 related_of_kind(&review.repo_root, &revision, path, &name, kind, max)?;
             truncated |= more;
             for (found, why) in found {
-                if found == path || files.iter().any(|file| file.path == found) {
+                if !seen.insert(found.clone()) {
                     continue;
-                }
-                if files.len() >= max {
-                    truncated = true;
-                    break;
                 }
                 files.push(RelatedFile {
                     in_review: listing.paths.contains(&found),
@@ -503,8 +521,12 @@ impl ReviewTools<'_> {
                 });
             }
         }
+        let not_readable = self.retain_readable(review, &mut files, |file| &file.path)?;
+        truncated |= files.len() > max;
+        files.truncate(max);
         Ok(RelatedView {
             truncated,
+            not_readable,
             path: path.to_owned(),
             revision: revision_label(&revision, &label_of(review, index), Side::New),
             name,
@@ -521,6 +543,7 @@ impl ReviewTools<'_> {
     /// * [`AssistantError::Invalid`] for a revision the review does not know, or an ambiguous
     ///   abbreviation.
     /// * [`AssistantError::NotFound`] when the file does not exist at the revision.
+    /// * [`AssistantError::Refused`] when the caller may not read the file.
     /// * [`AssistantError::Store`] / [`AssistantError::Data`] when state or the repository
     ///   cannot be read.
     pub fn file_content_at(
@@ -531,8 +554,9 @@ impl ReviewTools<'_> {
         start_line: Option<u32>,
         count: Option<u32>,
     ) -> Result<String, AssistantError> {
-        let path = path.trim().trim_start_matches("./");
+        let path = super::review_path(path);
         let oid = self.known_revision(review, revision)?;
+        self.check_read(review, path, &[path])?;
         let start = start_line.unwrap_or(1).max(1);
         let count = count
             .unwrap_or(super::DEFAULT_CONTENT_LINES)

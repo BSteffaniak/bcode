@@ -748,7 +748,8 @@ enum AskCause<'a> {
 
 /// Select the paths that an authorized read call may read of those it found.
 ///
-/// `request` is the call as it was authorized: its read operation holds the paths it named.
+/// `request` is the call as it was authorized: its read operations hold the paths it named, also
+/// those that are parts of a compound.
 /// The answers have the order of `paths`.
 ///
 /// * A denied path is not readable, nor is any path when the tool is disabled.
@@ -769,8 +770,17 @@ pub fn readable_paths(
     }
     let mut places = Places::new(cwd);
     let rules = places.compile(&config.permission.read);
-    let named = candidate_paths(request)
+    let parts = match &request.operation {
+        ToolPolicyOperation::Compound { operations } => operations.as_slice(),
+        operation => std::slice::from_ref(operation),
+    };
+    let named = parts
         .iter()
+        .filter_map(|part| match part {
+            ToolPolicyOperation::Read { paths } => Some(paths),
+            _ => None,
+        })
+        .flatten()
         .map(|path| {
             let place = places.find(path);
             let causes = ask_causes(config, &rules, &mut places, &place).unwrap_or_default();
@@ -1914,9 +1924,27 @@ mod tests {
     use bcode_agent_profile::{EvaluateToolCallRequest, ToolPolicyOperation};
 
     fn readable(
-        read: &[(&str, Action)],
+        rules: &[(&str, Action)],
         external_directory: Action,
         named: &str,
+        paths: &[&str],
+    ) -> Vec<bool> {
+        let read = ToolPolicyOperation::Read {
+            paths: vec![named.to_owned()],
+        };
+        let compound = ToolPolicyOperation::Compound {
+            operations: vec![ToolPolicyOperation::ReadOnly, read.clone()],
+        };
+        let [alone, part] = [read, compound]
+            .map(|operation| readable_by(rules, external_directory, operation, paths));
+        assert_eq!(alone, part, "a compound names the paths of its parts");
+        alone
+    }
+
+    fn readable_by(
+        read: &[(&str, Action)],
+        external_directory: Action,
+        operation: ToolPolicyOperation,
         paths: &[&str],
     ) -> Vec<bool> {
         let config = AgentConfig {
@@ -1936,9 +1964,7 @@ mod tests {
             session_id: bcode_session_models::SessionId::new(),
             agent_id: "build".to_owned(),
             tool_name: "example.search".to_owned(),
-            operation: ToolPolicyOperation::Read {
-                paths: vec![named.to_owned()],
-            },
+            operation,
             aliases: Vec::new(),
             requires_permission: false,
             policy_profile: None,

@@ -440,8 +440,10 @@ read-only and allowed; writes and `publish` are mutating and ask, and the prompt
 dock (or the AI card) as above. The plan agent has the writes and `publish` turned off. Some
 calls also declare the resources they touch, so the path and web rules apply to them as well:
 
-* `file_diff` and `file_content` declare the file they read (resolved in the repository), so
-  read rules such as `[permission.read] "**/.env" = "deny"` deny them too. `diff_hunks` and
+* `file_diff` and `file_content` declare the file they read (resolved in the repository, however
+  its path is written), so read rules such as `[permission.read] "**/.env" = "deny"` deny them
+  too. The other name of a renamed file, which their diffs and old sides show, must pass these
+  rules as well. `diff_hunks` and
   `related_files` declare their file, `search_code` its `paths` globs (or the repository when it
   names none), `guide.write` and `guide.check` the files their citations name, and
   `guide.start` and `guide.plan` the configured context files.
