@@ -16,7 +16,7 @@ expression: screen(&mut panel)
  │   Interrupt the agent                    i │ │┃
  │   Give a new task…                       t │ ││
  │   Open a shell                           s │ ││
- │   Create a machine…                      c │ ││
+ │   Start work on a new machine…           c │ ││
  │   Extend the time left…                  e │ ││
  │   Stop                                   x │ ││
  │   Send settings and sign-ins again       u │ ││

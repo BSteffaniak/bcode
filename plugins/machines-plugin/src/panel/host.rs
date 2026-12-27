@@ -2,18 +2,24 @@
 use super::{
     act,
     talk::brief,
-    watch::{Called, Watch},
+    watch::{Called, Known, Watch},
     work::Works,
 };
 use crate::{
-    care::amounts, choose::One, cli::replaced_by_sync, config::Settings, copy, credentials,
+    care::amounts,
+    choose::One,
+    claude::write_private,
+    cli::{DEFAULT_HOURS, replaced_by_sync},
+    config::Settings,
+    copy, credentials, record,
 };
 use bcode_machine_models::{Ability, SnapshotState};
 use bcode_machines_ui::{
-    Cancel, ComponentTheme, Feed, HostError, HostFuture, HostTask, MachinesHost, Progress, Redraw,
+    Cancel, ComponentTheme, Feed, FeedEvent, FeedState, HostError, HostFuture, HostTask,
+    MachinesHost, Outcome, Progress, Redraw,
     models::{
-        Choice, Choices, Command, Conversation, Credential, Direction, Ending, Fleet, MachineKey,
-        Notes, Replaced, SessionKey, Snapshot,
+        Choice, Choices, Command, Configured, Conversation, Credential, Direction, Ending, Fleet,
+        MachineKey, Notes, Replaced, SessionKey, Snapshot,
     },
     run::{ExternalCommand, Handoff},
 };
@@ -48,6 +54,8 @@ pub struct Host {
     theme: Shared<(ComponentTheme, u64)>,
     redraw: Shared<Option<Redraw>>,
     door: Door,
+    /// The snapshots that were found last, until they are looked up again.
+    snapshots: Shared<Vec<Snapshot>>,
 }
 
 impl Host {
@@ -59,6 +67,7 @@ impl Host {
             theme: Arc::new(Mutex::new((ComponentTheme::default(), 0))),
             redraw: Arc::default(),
             door,
+            snapshots: Arc::default(),
         }
     }
 
@@ -166,9 +175,13 @@ impl Host {
     }
 }
 
+fn has_tmux() -> bool {
+    std::env::var_os("TMUX").is_some_and(|session| !session.is_empty())
+}
+
 /// Show it in another window where that is possible, and otherwise tell how to.
 async fn beside(name: &str, words: &[String], command: &str) -> Result<Option<String>, HostError> {
-    if std::env::var_os("TMUX").is_none_or(|session| session.is_empty()) {
+    if !has_tmux() {
         return Err(HostError::failed(format!(
             "this terminal is Bcode's. Run this in another one: {command}"
         )));
@@ -234,15 +247,49 @@ impl MachinesHost for Host {
         }
     }
 
-    fn choices(&self) -> HostFuture<Choices> {
-        let watch = Arc::clone(&self.watch);
-        Box::pin(async move {
-            let settings = Settings::load().map_err(HostError::failed)?;
-            Ok(Choices {
-                snapshots: snapshots(&watch).await,
-                ..choices(&settings)
-            })
-        })
+    fn subscribe_choices(&self) -> Result<Feed<Choices>, HostError> {
+        let (sender, feed) = Feed::channel();
+        let (watch, redraw) = (Arc::clone(&self.watch), self.redraw());
+        let kept = Arc::clone(&self.snapshots);
+        self.runtime.spawn(async move {
+            let tell = async |event| {
+                let told = sender.send(event).await.is_ok();
+                if told && let Some(redraw) = redraw() {
+                    redraw();
+                }
+                told
+            };
+            match Settings::load() {
+                Ok(settings) => {
+                    let project = (crate::cli::origin().await).as_deref().and_then(project);
+                    let known = watch.read(|seen| makers(&seen.providers));
+                    let mut choices = Choices {
+                        project,
+                        last_provider: last_provider(),
+                        snapshots: kept.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+                        ..choices(&settings, &known)
+                    };
+                    // Providers may take long to tell their snapshots, and nobody waits for that.
+                    if !tell(FeedEvent::Snapshot(choices.clone())).await {
+                        return;
+                    }
+                    let found = snapshots(&watch).await;
+                    if found != choices.snapshots {
+                        kept.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone_from(&found);
+                        choices.snapshots = found;
+                        tell(FeedEvent::Snapshot(choices)).await;
+                    }
+                }
+                Err(reason) => {
+                    tell(FeedEvent::State(FeedState::Stale { reason })).await;
+                }
+            }
+            // What was told holds for as long as somebody follows it.
+            sender.closed().await;
+        });
+        Ok(feed)
     }
 
     fn losses(&self, machine: MachineKey, ending: Ending) -> HostFuture<Vec<String>> {
@@ -269,8 +316,13 @@ impl MachinesHost for Host {
         command: Command,
         progress: Progress,
         cancel: Cancel,
-    ) -> HostFuture<Option<String>> {
+    ) -> HostFuture<Outcome> {
         let watch = Arc::clone(&self.watch);
+        if let Command::Create(new) = command.clone().plain().0
+            && let Some(provider) = &new.provider
+        {
+            note_provider(provider);
+        }
         // Nothing is lost when nobody hears how a check went.
         let needs_us = !matches!(command, Command::Check { .. });
         let work = (self.works).begin(act::title(&watch, &command), needs_us);
@@ -286,6 +338,14 @@ impl MachinesHost for Host {
     fn open_session(&self, session: SessionKey) -> HostFuture<Option<String>> {
         let option = format!("--session={}", session.session);
         self.show_machine(session.machine, &["open", &option])
+    }
+
+    fn can_open(&self) -> bool {
+        matches!(self.door, Door::Terminal(_)) || has_tmux()
+    }
+
+    fn open_machine(&self, machine: MachineKey) -> HostFuture<Option<String>> {
+        self.show_machine(machine, &["open"])
     }
 
     fn open_shell(&self, machine: MachineKey) -> HostFuture<Option<String>> {
@@ -335,7 +395,76 @@ impl MachinesHost for Host {
     }
 }
 
-fn choices(settings: &Settings) -> Choices {
+/// The name of a repository, by its address.
+fn project(address: &str) -> Option<String> {
+    let address = address.trim_end_matches('/').trim_end_matches(".git");
+    let name = address.rsplit(['/', ':']).next()?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// A provider that makes machines, and whether that works now.
+#[derive(Clone, Debug)]
+struct Maker {
+    id: String,
+    name: String,
+    ready: bool,
+}
+
+fn makers(providers: &[Known]) -> Vec<Maker> {
+    let makers = providers.iter().filter(|one| !one.info.existing);
+    let makers = makers.map(|one| Maker {
+        id: one.info.provider_id.clone(),
+        name: one.info.display_name.clone(),
+        ready: one.info.problem.is_none(),
+    });
+    makers.collect()
+}
+
+/// What the settings say about new machines of each kind at each provider.
+fn configured(settings: &Settings, makers: &[Maker]) -> Vec<Configured> {
+    let profiles = settings.profiles().map(|(name, _)| Some(name));
+    let only = makers.iter().filter(|one| one.ready).count() == 1;
+    let mut configured = Vec::new();
+    for profile in profiles.chain([None]) {
+        let Ok(usual) = settings.unplaced(profile) else {
+            continue;
+        };
+        for maker in makers {
+            // Without a name the only one is taken, with the size that is set for no provider.
+            let named = usual.provider.is_some() || !(only && maker.ready);
+            let Ok(placed) = settings.placed(profile, &maker.id, false, named) else {
+                continue;
+            };
+            configured.push(Configured {
+                profile: profile.map(str::to_owned),
+                provider: maker.id.clone(),
+                size: placed.size,
+                hours: placed.hours.unwrap_or(DEFAULT_HOURS),
+                named,
+            });
+        }
+    }
+    configured
+}
+
+/// Where the provider is kept that was chosen last for a new machine.
+fn last_file() -> std::path::PathBuf {
+    record::directory().join("last-provider")
+}
+
+fn last_provider() -> Option<String> {
+    let provider = std::fs::read_to_string(last_file()).ok()?;
+    Some(provider.trim().to_owned()).filter(|provider| !provider.is_empty())
+}
+
+/// Remember it for the next machine. It is only a suggestion, so nothing fails without it.
+fn note_provider(provider: &str) {
+    if last_provider().as_deref() != Some(provider) {
+        let _ = write_private(&last_file(), provider);
+    }
+}
+
+fn choices(settings: &Settings, makers: &[Maker]) -> Choices {
     let mut harnesses = BTreeSet::new();
     let usual = settings.unplaced(None).ok();
     harnesses.extend(usual.and_then(|usual| usual.agent.harness().map(str::to_owned)));
@@ -344,16 +473,28 @@ fn choices(settings: &Settings) -> Choices {
         label: "Bcode's own agent".to_owned(),
         about: None,
     };
+    let profile = settings.profile(None).ok().flatten();
+    let placed = settings.unplaced(profile.as_deref()).ok();
     Choices {
+        usual_provider: placed.and_then(|placed| placed.provider),
+        last_provider: None,
+        configured: configured(settings, makers),
+        project: None,
         profiles: settings
             .profiles()
             .map(|(name, _)| {
-                let layers = settings.profile_layers(Some(name));
+                let provider = settings.unplaced(Some(name)).ok();
+                let provider = provider.and_then(|placed| placed.provider).map(|id| {
+                    let known = makers.iter().find(|one| one.id == id);
+                    format!("for {}", known.map_or(&*id, |one| &*one.name))
+                });
+                let about = provider.into_iter();
+                let about: Vec<_> = (about.chain(settings.profile_layers(Some(name)))).collect();
                 let choice = Choice::plain(name);
-                if layers.is_empty() {
+                if about.is_empty() {
                     choice
                 } else {
-                    choice.about(layers.join(", "))
+                    choice.about(about.join(", "))
                 }
             })
             .collect(),
@@ -539,4 +680,82 @@ async fn losses(watch: &Watch, key: &MachineKey, ending: Ending) -> Result<Vec<S
         lines.push("the work it saved to go on elsewhere".to_owned());
     }
     Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn maker(id: &str, ready: bool) -> Maker {
+        Maker {
+            id: id.to_owned(),
+            name: id.to_uppercase(),
+            ready,
+        }
+    }
+
+    fn chosen(text: &str, makers: &[Maker]) -> Choices {
+        let table = text.parse::<toml::Table>().expect("toml");
+        choices(&Settings::parse(table.into()).expect("settings"), makers)
+    }
+
+    #[test]
+    fn a_size_without_a_provider_is_for_the_only_one() {
+        let text = "size = \"small\"";
+        let size = |makers: &[Maker]| {
+            let one = chosen(text, makers).configured.swap_remove(0);
+            (one.named, one.size, one.hours)
+        };
+        let alone = [maker("one", true), maker("two", false)];
+        assert_eq!(size(&alone), (false, Some("small".to_owned()), 2.0));
+        // Of several nobody knows whose size it is.
+        let both = [maker("one", true), maker("two", true)];
+        assert_eq!(size(&both), (true, None, 2.0));
+    }
+
+    #[test]
+    fn a_kind_of_machine_tells_its_provider_and_what_is_set_there() {
+        let text = "
+            hours = 3.0
+            [profiles.heavy]
+            provider = \"one\"
+            size = \"large\"
+            layers = [\"docker\"]
+            [layers.docker]
+            run = \"true\"
+        ";
+        let choices = chosen(text, &[maker("one", true), maker("two", true)]);
+        let about = choices.profiles[0].about.as_deref();
+        assert_eq!(about, Some("for ONE, docker"));
+        let size = |provider: &str| {
+            let heavy = Some("heavy".to_owned());
+            let mut all = choices.configured.iter();
+            let one = all.find(|one| one.profile == heavy && one.provider == provider);
+            let one = one.expect("known");
+            assert!(one.named && (one.hours - 3.0).abs() < 0.01);
+            one.size.clone()
+        };
+        assert_eq!(size("one").as_deref(), Some("large"));
+        assert_eq!(size("two"), None);
+    }
+
+    #[test]
+    fn the_provider_that_was_chosen_last_is_remembered() {
+        note_provider("one");
+        note_provider("two");
+        assert_eq!(last_provider().as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn a_project_is_called_like_its_repository() {
+        for address in [
+            "https://github.com/example/shop",
+            "https://github.com/example/shop.git/",
+            "git@github.com:example/shop.git",
+            "host:shop.git",
+        ] {
+            assert_eq!(project(address).as_deref(), Some("shop"), "{address}");
+        }
+        assert_eq!(project(""), None);
+    }
 }

@@ -17,7 +17,7 @@ expression: screen(&mut panel)
 │  ◌ docs             │    i          Interrupt the agent                                      ┃ │hine                 │
 │    cargo doc · 3h le│    t          Give a new task…                                         ┃ │sion                 │
 │  ✓ duo              │    s          Open a shell                                             ┃ │cart.                │
-│    2 agents · 3h lef│    c          Create a machine…                                        │ │                     │
+│    2 agents · 3h lef│    c          Start work on a new machine…                             │ │                     │
 │    ✓ Review the API │    e          Extend the time left…                                    │ │I will sum first and │
 │    fix/done         │    x          Stop                                                     │ │e invoice does.      │
 │    ● Add a search fi│    S          Start…                                                   │ │                     │

@@ -23,6 +23,7 @@ use super::{
 };
 use crate::{
     app::{Focus, MachinesUi, Tab, Tone},
+    form::{Control, Field},
     keymap::Action,
     live::Phase,
     operation::Operation,
@@ -585,11 +586,23 @@ fn aim(ui: &MachinesUi) -> Option<Line> {
 
 /// The keys that matter most now.
 fn hints(ui: &MachinesUi, size: Size) -> Vec<KeyHint<'_>> {
-    use crate::modal::Modal;
+    use crate::modal::{Modal, Purpose};
     let wanted: &[(Action, &'static str)] = match (&ui.modal, ui.focus) {
         (Some(Modal::Help(_) | Modal::Notes(_) | Modal::Told(_)), _) => {
             &[(Action::Cancel, "close")]
         }
+        (Some(Modal::Form(form, _)), _) if form.purpose == Purpose::Work => &[
+            (
+                Action::Submit,
+                if form.focused().is_some_and(Field::is_closed) {
+                    "unfold"
+                } else {
+                    "start"
+                },
+            ),
+            (Action::NextField, "next field"),
+            (Action::Cancel, "leave"),
+        ],
         (Some(Modal::Form(..)), _) => &[
             (Action::Submit, "confirm"),
             (Action::NextField, "next field"),
@@ -645,6 +658,15 @@ fn hints(ui: &MachinesUi, size: Size) -> Vec<KeyHint<'_>> {
             && let Some(key) = ui.keys.get(action)
         {
             hints.push(KeyHint::new(key, label));
+        }
+    }
+    if let Some(Modal::Form(form, _)) = &ui.modal {
+        match form.focused().map(|field| &field.control) {
+            Some(Control::Text { rows: 2.., .. }) => {
+                hints.push(KeyHint::new("shift+⏎", "new line"));
+            }
+            Some(Control::Places { .. }) => hints.push(KeyHint::new("↑↓", "choose")),
+            _ => {}
         }
     }
     hints

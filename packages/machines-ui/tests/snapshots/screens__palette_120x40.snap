@@ -23,7 +23,7 @@ expression: screen(&mut panel)
 │    ● Add a search fi│   Interrupt the agent                                                i ┃ │                     │
 │    Edit src/search.r│   Give a new task…                                                   t ┃ │                     │
 │ working 1           │   Open a shell                                                       s │ │                     │
-│  ● search           │   Create a machine…                                                  c │ │                     │
+│  ● search           │   Start work on a new machine…                                       c │ │                     │
 │    Edit src/search.r│   Extend the time left…                                              e │ │                     │
 │ at rest 3           │   Stop                                                               x │ │                     │
 │  ◐ fresh            │   Send settings and sign-ins again                                   u │ │unding.              │

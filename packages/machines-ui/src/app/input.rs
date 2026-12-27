@@ -15,7 +15,7 @@ use bmux_tui_components::{
 
 use super::{Focus, MachinesUi, Pane, Response, Tab, Tone, care::suit_deeds};
 use crate::{
-    form::{Control, TEXT, text_state, typed},
+    form::{Control, Field, TEXT, text_state, typed},
     keymap::{Action, Resolution, Scope},
     modal::{Deed, Modal, NotesView, Offer, Told},
     rows::{Row, Target},
@@ -208,6 +208,7 @@ impl MachinesUi {
         let action = self.form_action(stroke);
         let seen = self.is_seen(now);
         if action == Some(Action::Cancel) {
+            self.leave_work();
             self.modal = None;
             return Response::REDRAW;
         }
@@ -277,6 +278,14 @@ impl MachinesUi {
                 let held = self.by_enter && !seen;
                 match (action, stroke.key) {
                     (Some(Action::Submit), _) if held => return Response::HANDLED,
+                    (Some(Action::Submit), _) if form.focused().is_some_and(Field::is_closed) => {
+                        if let Some(field) = form.focused() {
+                            field.toggle();
+                        }
+                        // The key may be held, and would start at once.
+                        self.by_enter = true;
+                        self.opened = None;
+                    }
                     (Some(Action::Submit), _) => {
                         self.submit(now);
                         self.by_enter = matches!(self.modal, Some(Modal::Confirm(_)));
@@ -286,7 +295,14 @@ impl MachinesUi {
                     (_, KeyCode::Up | KeyCode::Down) if !text => {
                         let forward = stroke.key == KeyCode::Down;
                         match form.focused() {
-                            Some(field) if matches!(field.control, Control::Many { .. }) => {
+                            // At the ends of a list of places the choice stays: whoever goes on to
+                            // the next field did not mean the last machine.
+                            Some(field)
+                                if matches!(
+                                    field.control,
+                                    Control::Many { .. } | Control::Places { .. }
+                                ) =>
+                            {
                                 field.step(forward);
                             }
                             _ => form.move_focus(forward),
@@ -407,6 +423,9 @@ impl MachinesUi {
             (Some(Modal::Form(form, _)), _) => {
                 if let Some(Control::Text { input, .. }) = form.focused().map(|one| &one.control) {
                     paste(input);
+                }
+                if let Some(Modal::Form(form, _)) = &mut self.modal {
+                    suit_deeds(form);
                 }
             }
             (Some(_), _) => return Response::HANDLED,
@@ -805,14 +824,23 @@ impl MachinesUi {
                         if let Control::Many { cursor, .. } = &field.control {
                             cursor.borrow_mut().set_selected(Some(*option));
                         }
+                        field.choose(*option);
                         field.toggle();
                     }
                     suit_deeds(form);
                 }
             }
-            Click::Submit => self.submit(now),
+            Click::Submit => {
+                self.submit(now);
+                if let Some(Modal::Form(form, _)) = &mut self.modal {
+                    suit_deeds(form);
+                }
+            }
             Click::Agree => return self.agree_by_click(now),
-            Click::Close => self.modal = None,
+            Click::Close => {
+                self.leave_work();
+                self.modal = None;
+            }
         }
         Response::REDRAW
     }

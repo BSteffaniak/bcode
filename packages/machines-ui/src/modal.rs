@@ -44,7 +44,8 @@ pub struct NotesView {
 /// What a form is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Purpose {
-    Create,
+    /// Start work somewhere.
+    Work,
     Task(Vec<MachineKey>),
     Extend(Vec<MachineKey>),
     Start(Vec<MachineKey>),

@@ -37,7 +37,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const DEFAULT_HOURS: f64 = 2.0;
+pub(crate) const DEFAULT_HOURS: f64 = 2.0;
 const POLL: Duration = Duration::from_secs(3);
 /// How often in a row a provider may fail to tell a machine's state while it starts.
 const MOST_FAILURES: u32 = 10;
@@ -1978,7 +1978,7 @@ async fn add(providers: &Providers<'_>, settings: &Settings, arguments: Add) -> 
 }
 
 /// The address of the Git remote of the checkout this runs in, without any sign-in it holds.
-async fn origin() -> Option<String> {
+pub(crate) async fn origin() -> Option<String> {
     let output = tokio::process::Command::new("git")
         .args(["remote", "get-url", "origin"])
         .stderr(std::process::Stdio::null())

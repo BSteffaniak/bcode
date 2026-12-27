@@ -73,6 +73,15 @@ impl Cancel {
     }
 }
 
+/// What came of something that was carried out.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Outcome {
+    /// What there is to say about it.
+    pub text: Option<String>,
+    /// The session that works on the task that was given.
+    pub session: Option<String>,
+}
+
 /// How far the last snapshot of a feed can be trusted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FeedState {
@@ -162,8 +171,13 @@ pub trait MachinesHost: Send + Sync {
     /// asked too that are left alone so that they can fall asleep.
     fn refresh(&self, everything: bool);
 
-    /// What can be chosen for new machines and tasks.
-    fn choices(&self) -> HostFuture<Choices>;
+    /// What can be chosen for new machines and tasks. What the settings say comes first, and again
+    /// with what takes longer to find out.
+    ///
+    /// # Errors
+    ///
+    /// * When it cannot be followed at all.
+    fn subscribe_choices(&self) -> Result<Feed<Choices>, HostError>;
 
     /// What a machine would lose by this, one line each. Nothing when nothing is lost.
     fn losses(&self, machine: MachineKey, ending: Ending) -> HostFuture<Vec<String>>;
@@ -183,7 +197,7 @@ pub trait MachinesHost: Send + Sync {
     /// before the old one is ended.
     fn replace_credential(&self, kind: String) -> HostFuture<Option<String>>;
 
-    /// Do something. Returns what there is to say about the result. When something is lost by it that
+    /// Do something. Returns what came of it. When something is lost by it that
     /// the panel did not know of, nobody agreed to that, and it must fail. It also fails once it is
     /// cancelled, unless it was done before.
     fn carry_out(
@@ -191,7 +205,15 @@ pub trait MachinesHost: Send + Sync {
         command: Command,
         progress: Progress,
         cancel: Cancel,
-    ) -> HostFuture<Option<String>>;
+    ) -> HostFuture<Outcome>;
+
+    /// Whether sessions can be shown beside the panel or in its place now.
+    fn can_open(&self) -> bool {
+        true
+    }
+
+    /// Show Bcode on the machine until the user comes back.
+    fn open_machine(&self, machine: MachineKey) -> HostFuture<Option<String>>;
 
     /// Show the whole session until the user comes back.
     fn open_session(&self, session: SessionKey) -> HostFuture<Option<String>>;

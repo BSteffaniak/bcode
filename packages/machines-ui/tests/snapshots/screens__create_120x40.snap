@@ -7,38 +7,38 @@ expression: screen(&mut panel)
 ┌ 10 machines by state ──────────────────────────────────────────┐┌ cart ──────────────────────────────────────────────┐
 │ needs somebody 6                                               ││ ? needs you  Fix the cart total                    │
 │  ? cart                                           needs you 4m ││ claude-code · opus · fix/cart · ~/shop             │
-│    shell: cargo publ╭ Create a machine ────────────────────────────────────────────────────────╮s in 3h 20m          │
-│  ? tests            │  Name *                                                                  │                     │
-│    Which database sh│  ┌────────────────────────────────────────────────────────────────────┐  │────────────────────╮│
-│  ✗ login            │  │ What you call it                                                   │  │                    ││
-│    the model is over│  └────────────────────────────────────────────────────────────────────┘  │ckage shop-cart     ││
-│  ! far              │  Profile                                                                 │                    ││
-│    connection timed │   rust   web                                                             │────────────────────╯│
-│  ◌ docs             │  Disk                                                                    │hine                 │
-│    cargo doc · 3h le│  ‹ as configured ›  1 of 11                                              │sion                 │
-│  ✓ duo              │  Hours                                                                   │cart.                │
-│    2 agents · 3h lef│  ┌────────────────────────────────────────────────────────────────────┐  │                     │
-│    ✓ Review the API │  │ Until it stops by itself. Empty: as configured, else 2             │  │I will sum first and │
-│    fix/done         │  └────────────────────────────────────────────────────────────────────┘  │e invoice does.      │
-│    ● Add a search fi│  Task                                                                    │                     │
-│    Edit src/search.r│  ┌────────────────────────────────────────────────────────────────────┐  │                     │
-│ working 1           │  │ May be left empty                                                  │  │                     │
-│  ● search           │  └────────────────────────────────────────────────────────────────────┘  │                     │
-│    Edit src/search.r│  Harness                                                                 │                     │
-│ at rest 3           │   as configured   claude-code   codex                                    │                     │
-│  ◐ fresh            │  Model                                                                   │unding.              │
-│    its disk arrives │  ┌────────────────────────────────────────────────────────────────────┐  │                     │
-│  ○ tower            │  │ Empty: as configured                                               │  │                     │
-│    ready for a task │  └────────────────────────────────────────────────────────────────────┘  │                     │
-│  ■ archive          │  Directory                                                               │                     │
-│    off, its disk is │  ┌────────────────────────────────────────────────────────────────────┐  │                     │
-│                     │  │ On the machine. Empty: as configured, else the home directory      │  │                     │
-│                     │  └────────────────────────────────────────────────────────────────────┘  │                     │
-│                     │                                                                          │                     │
-│                     │   Create   Leave                                                         │                     │
+│    shell: cargo publish --dry-run --package shop-cart · 3h lef…││ boat.dev · rust · 4 cpu · stops in 3h 20m          │
+│  ? tests                                          needs you 4m ││ load 41%  memory 37%  disk 35%                     │
+│    Which database should the tests use? · 3h left · fix/tests  ││ ╭─────────────────────────────────────────────────╮│
+│  ✗ login            ╭ Start work at boat.dev ──────────────────────────────────────────────────╮                    ││
+│    the model is over│  price not known · ends by itself after 2h                               │ckage shop-cart     ││
+│  ! far              │  What is to be done?                                                     │                    ││
+│    connection timed │  ┌────────────────────────────────────────────────────────────────────┐  │────────────────────╯│
+│  ◌ docs             │  │ Empty: makes a machine, and Bcode opens there                      │  │hine                 │
+│    cargo doc · 3h le│  └────────────────────────────────────────────────────────────────────┘  │sion                 │
+│  ✓ duo              │  Where                                                                   │cart.                │
+│    2 agents · 3h lef│  A new machine                                                           │                     │
+│    ✓ Review the API │  › boat.dev                                                    38h left  │I will sum first and │
+│    fix/done         │    GitHub Actions                                   run `gh auth login`  │e invoice does.      │
+│    ● Add a search fi│  A machine that you have                                                 │                     │
+│    Edit src/search.r│    login · boat.dev, idle                                       3h left  │                     │
+│ working 1           │    tower · Your computers, idle                                          │                     │
+│  ● search           │    cart · boat.dev, an agent works there                        3h left  │                     │
+│    Edit src/search.r│    docs · boat.dev, an agent works there                        3h left  │                     │
+│ at rest 3           │    duo · boat.dev, an agent works there                         3h left  │                     │
+│  ◐ fresh            │    search · boat.dev, an agent works there                      3h left  │unding.              │
+│    its disk arrives │    tests · boat.dev, an agent works there                       3h left  │                     │
+│  ○ tower            │  ▸ More                                                                  │                     │
+│    ready for a task │  profile rust, hours 2; name, disk, harness, model, directory as         │                     │
+│  ■ archive          │  configured                                                              │                     │
+│    off, its disk is │                                                                          │                     │
+│                     │   Start   Leave                                                          │                     │
 │                     ╰──────────────────────────────────────────────────────────────────────────╯                     │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
 │                                                                ││ ┌─────────────────────────────────────────────────┐│
 │                                                                ││ │ Write to the agent (m)                          ││
 │                                                                ││ └─────────────────────────────────────────────────┘│
 └────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘
-⏎ confirm · tab next field · esc leave
+⏎ start · tab next field · esc leave · shift+⏎ new line

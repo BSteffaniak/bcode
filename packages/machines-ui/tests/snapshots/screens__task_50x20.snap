@@ -3,22 +3,22 @@ source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
 ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1        ● live
- ╭ New task for cart ───────────────────────────╮…
- │  Task *                                      │┃
- │  ┌────────────────────────────────────────┐  │┃
- │  │                                        │  │┃
- │  └────────────────────────────────────────┘  │┃
- │  Harness                                     │┃
- │   as configured   claude-code   codex        │┃
- │  Model                                       │┃
- │  ┌────────────────────────────────────────┐  │┃
- │  │ Empty: as configured                   │  │┃
- │  └────────────────────────────────────────┘  │┃
- │  Directory                                   ││
- │  ┌────────────────────────────────────────┐  ││
- │  │ On the machine. Empty: as configured,  │  ││
- │  └────────────────────────────────────────┘  ││
+ ╭ Start work on cart ──────────────────────────╮…
+ │  price not known · ends in 3h                │┃
+ │  What is to be done?                       ┃ │┃
+ │  ┌────────────────────────────────────────┐┃ │┃
+ │  │ Empty: Bcode opens there               │┃ │┃
+ │  └────────────────────────────────────────┘┃ │┃
+ │  Where                                     ┃ │┃
+ │  A new machine                             ┃ │┃
+ │    boat.dev                        38h left┃ │┃
+ │    GitHub Actions       run `gh auth login`│ │┃
+ │  A machine that you have                   │ │┃
+ │    login · boat.dev, idle           3h left│ ││
+ │    tower · Your computers, idle            │ ││
+ │  › cart · boat.dev, an agent works there   │ ││
+ │      3h left                               │ ││
  │                                              ││
- │   Give the task   Leave                      ││
+ │   Start   Leave                              ││
  ╰──────────────────────────────────────────────╯│
-⏎ confirm · tab next field · esc leave
+⏎ start · tab next field · esc leave · shift+⏎ ne…

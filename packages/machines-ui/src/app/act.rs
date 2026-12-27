@@ -1,10 +1,15 @@
 //! Doing things: which are possible, asking for what they need, and following them.
-use std::{cell::Cell, collections::BTreeSet, sync::Arc, time::Instant};
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use super::{Asked, Completion, Focus, MachinesUi, Pane, Response, Tab, Tone};
 use crate::{
     form::typed,
-    host::{Cancel, HostFuture},
+    host::{Cancel, HostFuture, Outcome},
     keymap::{Action, Scope},
     modal::{Confirm, Deed, Modal, Offer, Own, PAUSE, Palette, Told},
     operation::Operation,
@@ -16,6 +21,9 @@ use bcode_machines_ui_models::{
     Ability, Answer, AskKind, Command, Ending, Life, MachineKey, MachineStatus, ProviderState,
     ProviderStatus, QuestionAnswer, SessionKey,
 };
+
+/// How long something that was made is waited for in the list.
+const LISTED: Duration = Duration::from_secs(60);
 
 impl MachinesUi {
     /// Why an action cannot be done now.
@@ -111,6 +119,9 @@ impl MachinesUi {
 
     /// Why no machine can be made now, if none can.
     fn no_creation(&self) -> Option<String> {
+        if let Some(why) = self.no_choices() {
+            return Some(why);
+        }
         let making = |one: &&ProviderStatus| one.abilities.refusal(Ability::Create).is_none();
         if (self.fleet.providers.iter().filter(making))
             .any(|provider| provider.state == ProviderState::Ready)
@@ -373,7 +384,7 @@ impl MachinesUi {
 
     /// Leave, once the user knows what is still being done.
     fn quit(&mut self, now: Instant) -> Response {
-        if !self.operations.iter().any(Operation::runs) {
+        if !self.operations.iter().any(Operation::is_under_way) {
             return Response::EXIT;
         }
         let mut confirm = Confirm::new(
@@ -430,11 +441,19 @@ impl MachinesUi {
     pub(crate) fn give(&mut self, given: Command, now: Instant) {
         let (command, _) = given.clone().plain();
         // A new attempt takes the place of one that failed.
-        self.operations.retain(|before| {
-            before.runs()
-                || before.machine() != command.machine()
-                || std::mem::discriminant(&before.command) != std::mem::discriminant(&command)
-        });
+        let is_followed = |before: &Operation| {
+            !before.runs()
+                && before.machine() == command.machine()
+                && std::mem::discriminant(&before.command) == std::mem::discriminant(&command)
+        };
+        let (failed, others): (Vec<_>, _) =
+            (self.operations.drain(..)).partition(|before| is_followed(before));
+        self.operations = others;
+        let again = self.work.as_ref().and_then(|work| work.operation);
+        for before in failed.iter().filter(|before| Some(before.id) != again) {
+            // This one is for something else.
+            self.keep_task(before);
+        }
         let id = self.next_operation;
         self.next_operation += 1;
         let (cancel, cancelled) = Cancel::channel();
@@ -463,6 +482,8 @@ impl MachinesUi {
             started: now,
             failure: None,
             cancel: Some(cancel),
+            enters: false,
+            outcome: None,
         });
         self.arrange();
     }
@@ -483,7 +504,7 @@ impl MachinesUi {
         let Some(at) = self.operations.iter().position(|one| one.id == id) else {
             return;
         };
-        if self.operations[at].runs() {
+        if self.operations[at].is_under_way() {
             let Some(cancel) = self.operations[at].cancel.take() else {
                 return;
             };
@@ -492,7 +513,10 @@ impl MachinesUi {
             let text = format!("Cancelling at {}…", self.operations[at].name);
             self.say(text, Tone::Note, now);
         } else {
-            self.operations.remove(at);
+            let operation = self.operations.remove(at);
+            if operation.failure.is_some() {
+                self.keep_task(&operation);
+            }
             self.arrange();
         }
     }
@@ -508,14 +532,9 @@ impl MachinesUi {
         }));
     }
 
-    pub(super) fn look_up_choices(&self) {
-        let choices = self.host.choices();
-        let sender = self.completions.0.clone();
-        let host = Arc::clone(&self.host);
-        self.host.spawn(Box::pin(async move {
-            let _ = sender.send(Completion::Choices(choices.await));
-            host.request_redraw();
-        }));
+    /// Follow what can be chosen from now on. What is known stays until something comes.
+    pub(super) fn look_up_choices(&mut self) {
+        self.choices_feed.subscribe(self.host.subscribe_choices());
     }
 
     pub(super) fn complete(&mut self, completion: Completion, now: Instant) {
@@ -531,9 +550,6 @@ impl MachinesUi {
             Completion::Returned(Ok(None)) => {}
             Completion::Returned(Ok(Some(text))) => self.say(text, Tone::Done, now),
             Completion::Returned(Err(error)) => self.say(error.message, Tone::Failed, now),
-            Completion::Choices(choices) => {
-                self.choices = Some(choices.map_err(|error| error.message));
-            }
             Completion::Notes(key, result) => {
                 if let Some(Modal::Notes(view)) = &mut self.modal
                     && view.machine == key
@@ -564,12 +580,59 @@ impl MachinesUi {
         }
     }
 
-    fn finish(&mut self, id: u64, result: Result<Option<String>, crate::HostError>, now: Instant) {
+    /// Whether the list shows what this made, so that the user can be led there: its machine, and
+    /// its session where the panel shows that itself.
+    fn is_listed(&self, operation: &Operation, outcome: &Outcome) -> bool {
+        let shows = |made: &MachineStatus| {
+            (outcome.session.as_ref())
+                .is_none_or(|session| self.host.can_open() || made.agent(session).is_some())
+        };
+        let mut machines = self.fleet.machines.iter();
+        machines.any(|made| operation.is_about(made) && shows(made))
+    }
+
+    /// Go on with what was only waiting to be listed, or stop waiting for that.
+    pub(super) fn finish_listed(&mut self, now: Instant) {
+        let ready: Vec<_> = (self.operations.iter())
+            .filter_map(|one| {
+                let (outcome, since) = one.outcome.as_ref()?;
+                let listed = self.is_listed(one, outcome);
+                let over = now.saturating_duration_since(*since) >= LISTED;
+                (listed || over).then(|| (one.id, outcome.clone(), listed))
+            })
+            .collect();
+        for (id, outcome, listed) in ready {
+            if listed {
+                self.finish(id, Ok(outcome), now);
+                continue;
+            }
+            let Some(at) = self.operations.iter().position(|one| one.id == id) else {
+                continue;
+            };
+            let name = self.operations.remove(at).name;
+            let look = self.keys.get(&Action::Refresh);
+            let look = look.map_or_else(String::new, |key| format!(". {key} looks again"));
+            let text = format!("{name}: it is ready, but the list does not show it yet{look}");
+            self.say(text, Tone::Note, now);
+            self.arrange();
+        }
+    }
+
+    fn finish(&mut self, id: u64, result: Result<Outcome, crate::HostError>, now: Instant) {
         let Some(at) = self.operations.iter().position(|one| one.id == id) else {
             return;
         };
         match result {
-            Ok(text) => {
+            Ok(outcome)
+                if self.operations[at].enters
+                    && !self.is_listed(&self.operations[at], &outcome) =>
+            {
+                // It goes on once that is listed.
+                self.operations[at].step = Some("it is ready".to_owned());
+                self.operations[at].outcome = Some((outcome, now));
+            }
+            Ok(outcome) => {
+                let waits = self.looks_at(&self.operations[at]);
                 let operation = self.operations.remove(at);
                 if let Command::Create(new) = &operation.command
                     && self.selected == Some(Target::New(id))
@@ -584,7 +647,14 @@ impl MachinesUi {
                 ) {
                     self.look_up_choices();
                 }
-                let done = text.unwrap_or_else(|| operation.command.done().to_owned());
+                if operation.enters {
+                    self.enter(&operation, &outcome, waits, now);
+                    self.host.refresh(false);
+                    return self.arrange();
+                }
+                let done = outcome
+                    .text
+                    .unwrap_or_else(|| operation.command.done().to_owned());
                 let next = match &operation.command {
                     Command::Answer { session, .. } => self.next_request(session),
                     _ => "",
@@ -596,6 +666,7 @@ impl MachinesUi {
             Err(_) if self.operations[at].ends() => {
                 let operation = self.operations.remove(at);
                 self.take_back(&operation.command);
+                self.keep_task(&operation);
                 let rest = if matches!(operation.command, Command::Create(_)) {
                     ". What was made so far is still there"
                 } else {
@@ -819,10 +890,27 @@ impl MachinesUi {
         if commands.iter().any(marked) {
             self.marked.clear();
         }
+        let alone = commands.len() == 1;
         for command in commands {
+            let plain = command.clone().plain().0;
             // It has a row of its own.
-            let is_new = matches!(command.clone().plain().0, Command::Create(_));
+            let is_new = matches!(plain, Command::Create(_));
             self.give(command, now);
+            if let Some(given) = self.operations.last_mut().filter(|_| alone) {
+                given.enters = is_new || matches!(plain, Command::Task { .. });
+                let enters = given.enters;
+                if enters && let Some(begun) = self.work.take() {
+                    // The one that failed is done again by this.
+                    self.operations
+                        .retain(|one| Some(one.id) != begun.operation);
+                }
+                if let Command::Task { machine, .. } = plain {
+                    // Its details show how far that is.
+                    self.selected = Some(Target::Machine(machine));
+                    self.reveal.set(true);
+                    self.arrange();
+                }
+            }
             if is_new {
                 self.selected = Some(Target::New(self.next_operation - 1));
                 self.focus = Focus::List;

@@ -4,7 +4,7 @@ use bmux_tui::{
     component::{
         Component, ComponentRevision, Constraints, Element, EventCx, LayoutCx, LayoutId, LayoutNode,
     },
-    composition::{Column, Flex, HitArea, Keyed, SizeBox},
+    composition::{Column, Flex, HitArea, Keyed, Row, SizeBox},
     event::{Event, EventOutcome},
     geometry::{Insets, Point, Rect, Size},
     paint::PaintCx,
@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     app::MachinesUi,
-    form::{Control, Field, TEXT},
+    form::{Control, Field, Spot, TEXT},
     keymap::{Action, Scope},
     modal::{Confirm, Deed, Losses, Modal, NotesView, Offer, Told},
     styles::{Styles, glyph},
@@ -48,6 +48,21 @@ pub enum Options<'a> {
         id: String,
     },
     Many(Vec<(String, Line)>),
+    Places(Vec<SpotView>),
+    /// What opens it, by its identifier.
+    Fold(String, String),
+}
+
+/// One place that work can go to.
+#[derive(Debug)]
+pub struct SpotView {
+    /// What stands above it, as the first of its kind.
+    group: Option<Line>,
+    id: String,
+    mark: Line,
+    label: Line,
+    /// What is left there, or why it cannot be chosen.
+    room: Line,
 }
 
 /// What the open dialog shows.
@@ -284,15 +299,79 @@ fn field_id(index: usize) -> String {
     format!("machines.dialog.field.{index}")
 }
 
+fn option_id(field: usize, option: usize) -> String {
+    format!("machines.dialog.option.{field}.{option}")
+}
+
+fn spot_view(styles: &Styles, spot: &Spot, id: String, first: bool, chosen: bool) -> SpotView {
+    let line = |text: &str, style| Line::from_spans(vec![Span::styled(text.to_owned(), style)]);
+    let ink = match (&spot.refusal, chosen) {
+        (Some(_), _) => styles.muted(),
+        (None, true) => styles.accent().add_modifier(Modifier::BOLD),
+        (None, false) => styles.text(),
+    };
+    let room = spot.refusal.as_ref().or(spot.room.as_ref());
+    SpotView {
+        group: first.then(|| line(spot.group, styles.muted())),
+        id,
+        mark: line(if chosen { "› " } else { "  " }, ink),
+        label: line(&spot.label, ink),
+        room: line(room.map_or("", |room| room), styles.muted()),
+    }
+}
+
+/// A place in one line, or with what is left there below it where that does not fit beside it.
+fn spot_element(spot: &SpotView) -> Element<'_> {
+    Element::new(ByWidth(move |width| {
+        let cells = |line: &Line| u64::try_from(line.width()).unwrap_or(u64::MAX);
+        let (mark, label, room) = (&spot.mark, &spot.label, &spot.room);
+        if room.width() == 0 {
+            return beside(mark.clone(), vec![label.clone()]);
+        }
+        let needed = [cells(mark), cells(label), cells(room), 2];
+        if needed.into_iter().fold(0, u64::saturating_add) <= width {
+            return Element::new(
+                Row::new()
+                    .child(SizeBox::from_element(one_line(mark.clone())).width(cells(mark)))
+                    .flex(Flex::from_element(1, one_line(label.clone())))
+                    .child(SizeBox::from_element(one_line(room.clone())).width(cells(room))),
+            );
+        }
+        let indented = Line::from_spans(vec![Span::raw("    ")]);
+        Element::new(
+            Column::new()
+                .child_element(beside(mark.clone(), vec![label.clone()]))
+                .child_element(beside(indented, vec![room.clone()])),
+        )
+    }))
+}
+
 fn options<'a>(
     styles: &Styles,
     field: &'a Field,
     index: usize,
     clicks: &mut Vec<(String, Click)>,
 ) -> Options<'a> {
-    let id = |option: usize| format!("machines.dialog.option.{index}.{option}");
+    let id = |option: usize| option_id(index, option);
     match &field.control {
         Control::Text { .. } => Options::None,
+        Control::Fold(open) => {
+            if !field.hidden {
+                clicks.push((id(0), Click::Toggle(index, 0)));
+            }
+            let mark = if open.get() { "▾" } else { "▸" };
+            Options::Fold(id(0), format!("{mark} {}", field.label))
+        }
+        Control::Places { spots, chosen } => {
+            let mut views = Vec::new();
+            for (at, spot) in spots.iter().enumerate() {
+                clicks.push((id(at), Click::Toggle(index, at)));
+                let first = at == 0 || spots[at - 1].group != spot.group;
+                let is_chosen = chosen.get() == Some(at);
+                views.push(spot_view(styles, spot, id(at), first, is_chosen));
+            }
+            Options::Places(views)
+        }
         Control::Pick { options, state } => {
             let tabs: Vec<_> = options
                 .iter()
@@ -537,15 +616,30 @@ fn body<'a>(ui: &'a MachinesUi, view: &'a DialogView<'a>, modal: &'a Modal) -> E
             ))
         }
         (Content::Form(options), Modal::Form(form, scroll)) => {
+            let place = form.fields.iter();
+            let mut place = place.filter(|field| matches!(field.control, Control::Places { .. }));
+            if let Some(place) = place.next() {
+                // Below the title, which names it, and wherever the fields are scrolled to.
+                column = column.child_element(paragraph(&place.help, styles.muted()));
+            }
             let mut fields = Column::new();
             for (index, (field, options)) in form.fields.iter().zip(options).enumerate() {
+                if field.hidden {
+                    continue;
+                }
                 fields = fields.child(HitArea::from_element(
                     field_id(index),
                     field_view(ui, field, options, form.focus == index),
                 ));
             }
-            let focused =
-                (form.focus < form.fields.len()).then(|| LayoutId::new(field_id(form.focus)));
+            let focused = form.focused().map(|field| match &field.control {
+                // The whole list may be higher than the dialog.
+                Control::Places { chosen, .. } if chosen.get().is_some_and(|at| at > 0) => {
+                    option_id(form.focus, chosen.get().unwrap_or(0))
+                }
+                _ => field_id(form.focus),
+            });
+            let focused = focused.map(LayoutId::new);
             column.flex(Flex::new(
                 1,
                 ScrollArea::new("machines.dialog.fields", scroll, bar, Element::new(fields))
@@ -560,6 +654,26 @@ fn body<'a>(ui: &'a MachinesUi, view: &'a DialogView<'a>, modal: &'a Modal) -> E
             .child_element(buttons(ui, &view.buttons));
     }
     Element::new(column)
+}
+
+/// The places below each other. What the chosen one means is above all fields.
+fn places<'a>(
+    styles: &Styles,
+    field: &'a Field,
+    label: Line,
+    spots: &'a [SpotView],
+) -> Element<'a> {
+    let mut column = Column::new().child_element(one_line(label));
+    if let Some(error) = &field.error {
+        column = column.child_element(paragraph(&format!("✗ {error}"), styles.error()));
+    }
+    for spot in spots {
+        if let Some(group) = &spot.group {
+            column = column.child_element(one_line(group.clone()));
+        }
+        column = column.child(HitArea::from_element(spot.id.clone(), spot_element(spot)));
+    }
+    Element::new(Keyed::new(format!("field.{}", field.id), column))
 }
 
 fn field_view<'a>(
@@ -605,6 +719,21 @@ fn field_view<'a>(
             styles.strong()
         },
     )]);
+    if let Options::Fold(id, label) = options {
+        let ink = if focused {
+            styles.accent().add_modifier(Modifier::BOLD)
+        } else {
+            styles.strong()
+        };
+        let label = Line::from_spans(vec![Span::styled(label.clone(), ink)]);
+        let column = Column::new()
+            .child_element(one_line(label))
+            .child_element(paragraph(&field.help, styles.muted()));
+        return Element::new(HitArea::new(id.clone(), column));
+    }
+    if let Options::Places(spots) = options {
+        return places(styles, field, label, spots);
+    }
     let content: Element<'a> = match (options, &field.control) {
         (
             Options::Pick {
