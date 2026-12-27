@@ -605,7 +605,17 @@ fn evaluate_mutating_fallback(
     request: &EvaluateToolCallRequest,
 ) -> PolicyEvaluation {
     if tool_enabled(config, request) == Some(true) {
-        if let Some(action) = config.permission.tools.get(&request.tool_name) {
+        // Without a rule for its own name, a tool is denied where one of its aliases is.
+        let rules = &config.permission.tools;
+        let rule = rules.get_key_value(&request.tool_name).or_else(|| {
+            let mut aliases = request.aliases.iter();
+            aliases.find_map(|alias| {
+                rules
+                    .get_key_value(alias)
+                    .filter(|(_, action)| **action == Action::Deny)
+            })
+        });
+        if let Some((name, action)) = rule {
             let decision = match action {
                 Action::Allow => AgentDecision::Allow,
                 Action::Ask => AgentDecision::Ask,
@@ -614,10 +624,10 @@ fn evaluate_mutating_fallback(
             return evaluation(
                 decision,
                 format!(
-                    "{} agent tool rule for {}: {action:?}",
-                    request.agent_id, request.tool_name
+                    "{} agent tool rule for {name}: {action:?}",
+                    request.agent_id
                 ),
-                Some(request.tool_name.clone()),
+                Some(name.clone()),
                 None,
             );
         }
@@ -5314,6 +5324,50 @@ mod tests {
 
         assert_eq!(result.response.decision, AgentDecision::Allow);
         assert_eq!(result.matched_rule.as_deref(), Some("src/**"));
+    }
+
+    #[test]
+    fn a_tool_rule_for_an_alias_only_denies() {
+        use AgentDecision::{Ask, Deny};
+        for (rules, expected) in [
+            (vec![("filesystem.edit", Action::Deny)], Deny),
+            (vec![("edit", Action::Deny)], Deny),
+            (vec![("filesystem.edit", Action::Allow)], Ask),
+            (
+                vec![("filesystem.edit", Action::Deny), ("Edit", Action::Ask)],
+                Ask,
+            ),
+        ] {
+            let config = AgentConfig {
+                accent: None,
+                tools: BTreeMap::from([("filesystem.edit".to_owned(), true)]),
+                permission: PermissionConfig {
+                    tools: rules
+                        .iter()
+                        .map(|(name, action)| ((*name).to_owned(), *action))
+                        .collect(),
+                    ..PermissionConfig::default()
+                },
+            };
+            let request = EvaluateToolCallRequest {
+                client_profile: None,
+                claimed: false,
+                session_id: bcode_session_models::SessionId::new(),
+                agent_id: BUILD_AGENT.to_owned(),
+                tool_name: "Edit".to_owned(),
+                operation: ToolPolicyOperation::Write {
+                    paths: vec!["src/lib.rs".to_owned()],
+                    category: "edit".to_owned(),
+                },
+                aliases: vec!["filesystem.edit".to_owned(), "edit".to_owned()],
+                requires_permission: true,
+                policy_profile: None,
+                cwd: Some("/tmp/project".to_owned()),
+                effective_config_toml: None,
+            };
+            let result = evaluate_tool_call(&config, &request, Path::new("/tmp/project"));
+            assert_eq!(result.response.decision, expected, "{rules:?}");
+        }
     }
 
     #[test]

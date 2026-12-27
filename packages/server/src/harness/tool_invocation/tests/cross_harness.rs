@@ -1146,6 +1146,9 @@ async fn native_tools_are_off_where_the_user_turned_the_tool_of_bcode_off() {
         }
     }
 
+    let no_edits = "[agent.build.permission.tools]\n\"filesystem.edit\" = \"deny\"\n";
+    assert_eq!(denied("", no_edits).await, ["Edit"]);
+
     // `none` chooses among the tools of Bcode. Commands and reads of the native agent stay.
     let none = "[tools]\ndefault = \"none\"\n";
     assert_eq!(denied("", none).await, changes);

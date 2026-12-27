@@ -204,7 +204,9 @@ These rules apply only to the generic mutating and read-only operations; they do
 filesystem, shell, or web operation rules or disabled tools. Declarative and runtime-state
 overlays retain their usual precedence. Unlisted mutating tools still ask by default, and
 unlisted read-only tools are still allowed; a read-only tool listed as `ask` or `deny` asks or is
-refused:
+refused. A file change that no `write` or `edit` rule matches counts as a mutating tool here. For
+mutating tools without an entry of their own, a `deny` for an alias counts, so
+`"filesystem.edit" = "deny"` also stops the edit tools of native agents:
 
 ```toml
 [agent.build.permission.tools]
