@@ -553,6 +553,13 @@ Rules that allow command runners or arbitrary execution remain powerful even whe
 
 `[agent.<id>.tools]` maps exact model-callable tool IDs to booleans. Disabling a tool short-circuits the category rules with a hard `deny`. Enabling a tool only lets it run if the category rules also permit it. Removed shorthand IDs such as `bash`, `command`, `read`, `write`, or `edit` are rejected; use exact IDs like `shell.run`, `filesystem.read`, `filesystem.write`, and `filesystem.edit`.
 
+A tool can also be named by an alias that its plugin declares or by its permission category, for example `edit` in the runtime state file. The most specific name decides:
+
+1. The tool's own ID, if your configuration names it.
+2. An alias that turns the tool off. When several aliases of a tool are configured, `false` wins over `true`.
+3. The [built-in default](#built-in-defaults) for the tool's own ID. An alias that says `true` does not turn on a tool that this turns off; use the tool's ID.
+4. An alias that says `true`, for a tool without a default.
+
 An agent whose own `tools` map enables no tool that changes files (`filesystem.write`, `filesystem.edit`, `filesystem.multi_edit` and `vim_edit.apply` are `false` or missing) is also denied the shell equivalents `tee`, `touch`, `cp`, `mv`, `rm`, `mkdir` and `sed -i` in `shell.run`, even where `"*" = "allow"`. The built-in `plan` agent is one.
 
 * A command rule that names the command wins, so `"mkdir *" = "allow"` or `"tee /tmp/*" = "allow"` permits what it matches. For `sed`, the rule has to name `-i` or `--in-place`, as in `"sed -i *"`.

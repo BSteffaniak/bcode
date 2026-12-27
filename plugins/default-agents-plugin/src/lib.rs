@@ -626,7 +626,7 @@ fn call_policy(request: &EvaluateToolCallRequest) -> Result<CallPolicy, Unjudged
     let Policy {
         agents: config,
         tools: tools_config,
-        ..
+        source,
     } = policy;
     let mut agent = agent_config(&config, &request.agent_id);
     let unjudged = |problem: String, agent: &AgentConfig| Unjudged {
@@ -642,6 +642,12 @@ fn call_policy(request: &EvaluateToolCallRequest) -> Result<CallPolicy, Unjudged
             &agent,
         ));
     };
+    let rules_of = if config.agent.contains_key(&request.agent_id) {
+        request.agent_id.as_str()
+    } else {
+        BUILD_AGENT
+    };
+    source.turn_off_by_alias(&mut agent, rules_of, request);
     let own_tools = agent.tools.clone();
     apply_tool_selection_for_evaluation(&mut agent, &tools_config, &request.tool_name);
     if let Some(profile) = &request.client_profile {
@@ -1128,6 +1134,33 @@ struct PolicySource {
     diagnostics: Vec<String>,
     /// What of the configuration cannot be read, and why.
     problems: Vec<Problem>,
+    /// The tools that the configuration turns on or off, without the built-in defaults, by agent.
+    configured_tools: BTreeMap<String, BTreeMap<String, bool>>,
+}
+
+impl PolicySource {
+    /// Turn the requested tool off when the configuration does so by an alias and does not name
+    /// the tool itself. The built-in defaults name each tool, and would win over the alias.
+    ///
+    /// `rules_of` is the agent whose rules `agent` has.
+    fn turn_off_by_alias(
+        &self,
+        agent: &mut AgentConfig,
+        rules_of: &str,
+        request: &EvaluateToolCallRequest,
+    ) {
+        let Some(configured) = self.configured_tools.get(rules_of) else {
+            return;
+        };
+        if !configured.contains_key(&request.tool_name)
+            && request
+                .aliases
+                .iter()
+                .any(|alias| configured.get(alias) == Some(&false))
+        {
+            agent.tools.insert(request.tool_name.clone(), false);
+        }
+    }
 }
 
 /// Compose agent policy from the built-in defaults, a declarative `[agent]` layer, and
@@ -1152,6 +1185,7 @@ fn compose_agent_policy(
     if let Some(state) = &state {
         bcode_config::merge_config_values(&mut configured, state.clone());
     }
+    let configured_tools = configured_tools(&configured);
     let merged = Value::try_from(base_config.clone())
         .map_err(|error| first_line(&error))
         .and_then(|mut merged| {
@@ -1190,6 +1224,7 @@ fn compose_agent_policy(
             using_default,
             diagnostics,
             problems,
+            configured_tools,
         },
     )
 }
@@ -1320,6 +1355,26 @@ fn parsed_at(keys: &[String], value: &Value) -> Result<AgentPermissionConfig, to
             Value::Table(Table::from_iter([(key.clone(), inner)]))
         })
         .try_into()
+}
+
+/// The tools that each agent of the configuration names.
+fn configured_tools(configured: &Value) -> BTreeMap<String, BTreeMap<String, bool>> {
+    configured
+        .get("agent")
+        .and_then(Value::as_table)
+        .into_iter()
+        .flatten()
+        .map(|(id, agent)| {
+            let tools = agent
+                .get("tools")
+                .and_then(Value::as_table)
+                .into_iter()
+                .flatten()
+                .filter_map(|(tool, enabled)| Some((tool.clone(), enabled.as_bool()?)))
+                .collect();
+            (id.clone(), tools)
+        })
+        .collect()
 }
 
 fn agent_table_is_empty(value: &Value) -> bool {
@@ -2944,6 +2999,22 @@ edit = { "/work/locked" = "deny" }
         assert_eq!(decide("shell.run", command("docker prune")), Deny);
         assert_eq!(decide("filesystem.edit", edit("/work/locked")), Deny);
         assert_eq!(decide("shell.run", command("ls")), Ask);
+    }
+
+    #[test]
+    fn a_tool_that_is_off_by_its_alias_or_its_name_is_denied() {
+        use AgentDecision::{Allow, Deny};
+        // The built-in defaults turn the tool on by its name.
+        for (tools, expected) in [
+            ("edit = false", Deny),
+            ("edit = true\n\"filesystem.edit\" = false", Deny),
+            ("edit = false\n\"filesystem.edit\" = true", Allow),
+            ("edit = true", Allow),
+        ] {
+            let state = format!("[agent.build.tools]\n{tools}\n");
+            let response = answer(Some(RULES), &state, "filesystem.edit", edit("/work/a"));
+            assert_eq!(response.decision, expected, "{tools}");
+        }
     }
 
     fn unique_temp_dir() -> std::path::PathBuf {

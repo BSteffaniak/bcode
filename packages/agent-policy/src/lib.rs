@@ -1761,18 +1761,16 @@ pub fn is_external_path(path: &str, cwd: &Path) -> bool {
     Places::new(cwd).find(path).is_outside()
 }
 
+/// Whether the agent's tool map turns the tool on or off. Its own name decides before its
+/// aliases, and among these `false` wins.
 fn tool_enabled(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Option<bool> {
-    tool_aliases(request)
-        .iter()
-        .find_map(|name| config.tools.get(name).copied())
-}
-
-fn tool_aliases(request: &EvaluateToolCallRequest) -> Vec<String> {
-    std::iter::once(request.tool_name.clone())
-        .chain(request.aliases.iter().cloned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    config.tools.get(&request.tool_name).copied().or_else(|| {
+        request
+            .aliases
+            .iter()
+            .filter_map(|alias| config.tools.get(alias).copied())
+            .min()
+    })
 }
 
 /// Compile command glob rules.
