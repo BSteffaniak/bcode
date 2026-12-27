@@ -3,7 +3,7 @@
 use brush_parser::word::{WordPiece, WordPieceWithSource};
 
 /// Stands for the unknown value of an expansion in rendered text.
-const EXPANSION: char = '\0';
+pub const EXPANSION: char = '\0';
 
 /// Beginnings of brace lists that are looked at in one word. A word with more counts as a list.
 const MAX_BRACES: usize = 64;

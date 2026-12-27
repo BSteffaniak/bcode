@@ -332,15 +332,16 @@ A program with a part that the analysis cannot judge fails closed. When it also 
 
 | Not judged | Write instead |
 |---|---|
-| A function named `pwd`, `mktemp` or `seq`, or with other characters than letters, digits and `_-.:` | Another name. |
+| A function named `mktemp`, or with other characters than letters, digits and `_-.:` | Another name. |
 | `env 'BASH_FUNC_f%%=() { …; }' command` | The commands in place. |
 | `time -- command` | `time command` |
 | A shell without a script in a program that gives a heredoc or here-string to a group, a loop, a function or `exec`, as in `{ sh; } <<EOF` | `sh <<EOF` |
 | `eval`, `source`, a script or a program name that is known only at runtime | The command itself. For a script, single quotes with the values as arguments: `bash -c 'ls "$1"' name "$value"`. |
-| `sh "$file" argument`, where the program can set `$file` to `-c` or to something unknown | `sh -- "$file" argument` |
-| `env NAME=$value command`, where the program can set `$value` to several words | `env NAME="$value" command` |
-| `alias name=…` | The command itself. |
+| `sh "$file" argument`, where the program sets `$file` to `-c` or to something unknown | `sh -- "$file" argument` |
+| `env NAME=$value command`, where the program sets `$value` to several words or to something unknown | `env NAME="$value" command` |
+| `alias name=…`, or setting `BASH_ALIASES` | The command itself. |
 | `PS4`, `BASH_ENV` or `ENV` with a substitution in its value; the first two also with an unknown value, or set by `printf -v` or `read` | Fixed text. |
+| Setting a variable whose name is not known and can be one of these, as in `export "$name=$value"`, `export $(cat .env)`, `printf -v "$name"`, `read "$name"` or `declare -n` | The name. `printf -- "$format"` when the format is not known. |
 | Quotes, backslashes or backquotes in arithmetic or a subscript | Numbers, names, operators and `$(…)`. |
 | `${name@P}`, `${ command; }` | `"$name"`, `$(command)` |
 | Bash syntax in the script of `sh -c` | `bash -c` |
@@ -349,9 +350,16 @@ A program with a part that the analysis cannot judge fails closed. When it also 
 | Text such as `name[$(command)]`, also in several parts such as `"name[$part]"` and `'$(command)'`, in a program that also evaluates values as arithmetic | Two calls. |
 | Substitutions nested more than 12 deep, brackets or compound commands more than 100 deep | Variables, or several commands. |
 
-A script in double quotes may contain variables, as in `bash -c "cd $dir && ls"` or `trap "rm -rf $tmp" EXIT`, when the program sets them only to plain text, or does not set them, so that they come from the environment. Plain text here is letters, digits and `_-./:@%+,=~`, the numbers `$!`, `$$`, `$?` and `$#`, other such variables, `$(mktemp …)`, `$(pwd)`, and in a `for` loop a range such as `{1..3}` or `$(seq …)`. Variables that the shell sets itself, such as `$_`, `$REPLY`, `$MAPFILE`, `$OPTARG`, `$IFS` and `$BASH_COMMAND`, are never plain text, and `$PWD` is only when the program changes to no directory with another name.
+A script in double quotes may contain variables, as in `bash -c "cd $dir && ls"` or `trap "rm -rf $tmp" EXIT`, when their values are known to be harmless. A variable that the program never sets comes from the environment and counts as known. One that it sets is known when every assignment gives it one of these:
 
-The same search tells that the value in `env NAME=$value command` stays one word, and that `$file` in `bash "$file" argument` is no option: the program sets it only to text that does not begin with a dash, such as `for file in tests/*.sh`, or does not set it.
+* literal text of letters, digits and `_-./:@%+,=~`, but no unquoted `~`;
+* a number: `$((…))`, `$!`, `$$`, `$?` or `$#`, also beside such text;
+* `$(mktemp …)` with fixed arguments or `$TMPDIR` in them, when the program does not set `TMPDIR`; or
+* in a `for` loop, such words or a range such as `{1..3}`.
+
+Any other value is unknown, also `$other`, `$1`, `$(pwd)`, and `$PWD` after a `cd`, and so is what `read`, `printf -v`, `mapfile` and `getopts` set. Variables that the shell sets itself, such as `$_`, `$REPLY`, `$OPTARG`, `$IFS` and `$BASH_COMMAND`, are never known. When the program sets a variable whose name is not known, no variable is.
+
+By the same rule, the value in `env NAME=$value command` stays one word, unless the program sets `IFS` to anything but nothing. `$file` in `bash "$file" argument` is no option when the program does not set it, or only to text that cannot be an option, such as `tests/run.sh`, `$1/run.sh`, or `for file in tests/*.sh`.
 
 Some things stay outside of the analysis:
 

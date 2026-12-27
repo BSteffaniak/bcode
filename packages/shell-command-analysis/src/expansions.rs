@@ -29,24 +29,6 @@ const EVALUATING_BUILTINS: &[&str] = &[
 /// Commands that evaluate the subscript of the name after `-v`.
 const NAMING_BUILTINS: &[&str] = &["printf", "test", "["];
 
-/// Variables whose value a shell expands when it uses them.
-const EXPANDED_VARIABLES: &[&str] = &["PS4", "BASH_ENV", "ENV"];
-
-/// Commands that set the variables that their arguments name before a `=`.
-const DECLARING_COMMANDS: &[&str] = &[
-    "declare",
-    "typeset",
-    "local",
-    "readonly",
-    "export",
-    "env",
-    "/usr/bin/env",
-    "/bin/env",
-];
-
-/// Builtins that set the variables that their arguments name.
-const READING_BUILTINS: &[&str] = &["printf", "read", "mapfile", "readarray", "getopts"];
-
 impl Adapter<'_> {
     /// Visit the text of one word. With `quoted`, the text is inside double quotes or a
     /// here-document, where `'` and `"` do not keep the shell from expanding.
@@ -88,6 +70,10 @@ impl Adapter<'_> {
                     self.arithmetic(expression, parent_id, context, depth)?;
                 }
                 Part::Indirect => self.evaluates_values = true,
+                Part::Default(Some(name), default) => {
+                    self.assigned_default(name, default.text, default.quoted)?;
+                }
+                Part::Default(None, _) => self.assigned_by_reference(),
             }
         }
         let mut scripts = Vec::new();
@@ -137,24 +123,6 @@ impl Adapter<'_> {
         self.evaluates_values |= words.iter().any(|word| EVALUATING_BUILTINS.contains(word))
             || (words.iter().any(|word| NAMING_BUILTINS.contains(word))
                 && words.iter().any(|word| word.starts_with("-v")));
-        // The environment hands functions to Bash in this form.
-        if words.iter().any(|word| word.contains("=() {")) {
-            self.mark_unsupported("exported_function", None);
-        }
-        let sets_expanded_variable = (words.iter().any(|word| DECLARING_COMMANDS.contains(word))
-            && words.iter().any(|word| {
-                word.split_once('=').is_some_and(|(name, value)| {
-                    EXPANDED_VARIABLES.contains(&name.strip_suffix('+').unwrap_or(name))
-                        && literal::has_substitution(value)
-                })
-            }))
-            || (words.iter().any(|word| READING_BUILTINS.contains(word))
-                && words.iter().any(|word| {
-                    EXPANDED_VARIABLES.contains(&word.strip_prefix("-v").unwrap_or(word))
-                }));
-        if sets_expanded_variable {
-            self.mark_unsupported("substitution_in_expanded_variable", None);
-        }
     }
 
     /// Visit the operands of `[[ … ]]`.
@@ -228,27 +196,9 @@ impl Adapter<'_> {
         if let ast::AssignmentName::ArrayElementName(_, subscript) = &assignment.name {
             self.arithmetic(subscript, parent_id, context, depth)?;
         }
-        if matches!(
-            &assignment.name,
-            ast::AssignmentName::ArrayElementName(name, _) | ast::AssignmentName::VariableName(name)
-                if name == "BASH_ALIASES"
-        ) {
-            self.mark_unsupported("alias_definition", None);
-        }
+        self.assignment_value(assignment)?;
         match &assignment.value {
             ast::AssignmentValue::Scalar(word) => {
-                if let ast::AssignmentName::VariableName(name) = &assignment.name
-                    && EXPANDED_VARIABLES.contains(&name.as_str())
-                {
-                    let pieces = self.pieces(&word.value, false)?;
-                    // Many programs use `ENV` for something else, and only an interactive shell
-                    // expands it, so its value may be unknown.
-                    if literal::has_substitution(&literal::rendered(&pieces))
-                        || (name != "ENV" && self.outer.script(&pieces, true).is_none())
-                    {
-                        self.mark_unsupported("substitution_in_expanded_variable", None);
-                    }
-                }
                 self.expansions(&word.value, false, parent_id, context, depth)
             }
             ast::AssignmentValue::Array(elements) => {
@@ -363,7 +313,7 @@ impl Adapter<'_> {
                     .and_then(|pieces| literal::value(pieces, false));
                 let shape = || match word {
                     // As a file by its path, it is no option of the shell.
-                    Some(pieces) if self.outer.is_no_option(pieces) => super::process_path(),
+                    Some(pieces) if self.known.is_no_option(pieces) => super::process_path(),
                     Some(pieces) => argument_shape::shape(pieces),
                     None => super::process_path(),
                 };
@@ -379,7 +329,7 @@ impl Adapter<'_> {
                 nested_shell::Script::Argument(index, language) => {
                     let source = words[index]
                         .as_ref()
-                        .and_then(|pieces| self.outer.script(pieces, false));
+                        .and_then(|pieces| self.known.script(pieces, false));
                     (source, language)
                 }
                 nested_shell::Script::Unknown => (None, nested_shell::Language::Same),
@@ -396,10 +346,10 @@ impl Adapter<'_> {
         Ok(())
     }
 
-    /// Tell the words of `env NAME=$value command` apart: the value stays in its word when it is
-    /// plain text.
+    /// Note what `env NAME=value command` sets, and tell its words apart: a value stays in its
+    /// word when it is plain text.
     pub(super) fn env_assignments(
-        &self,
+        &mut self,
         command: &ast::SimpleCommand,
         executable: &ShellWord,
         arguments: &mut [ShellWord],
@@ -428,20 +378,23 @@ impl Adapter<'_> {
             })
             .collect::<Vec<_>>();
         while let Some(argument) = arguments.get_mut(place) {
+            let pieces = match words.get(place) {
+                Some(Some(word)) => self.pieces(&word.value, false)?,
+                _ => break,
+            };
             match argument {
                 ShellWord::Static { value, .. } => {
                     if matches!(value.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
                         place += 1;
                     } else if !value.starts_with('-') && !value.contains('=') {
                         break;
+                    } else {
+                        self.declared_word(&pieces);
                     }
                 }
                 ShellWord::Dynamic { shape, .. } => {
-                    let Some(Some(word)) = words.get(place) else {
-                        break;
-                    };
-                    let pieces = self.outer.quote_plain(&self.pieces(&word.value, false)?);
-                    let one = argument_shape::shape(&pieces);
+                    let one = argument_shape::shape(&self.known.quote_plain(&pieces));
+                    self.env_value(&pieces, &one);
                     // The name is there, so the word is never empty.
                     if !matches!(&one, ShellArgumentShape::One { prefix, .. } if prefix.contains('='))
                     {
@@ -477,7 +430,7 @@ impl Adapter<'_> {
                 ast::IoRedirect::HereDocument(None | Some(0), document) => {
                     input = Some(if document.requires_expansion {
                         let (body, _) = join_lines(&document.doc.value);
-                        self.outer.script(&self.pieces(&body, true)?, true)
+                        self.known.script(&self.pieces(&body, true)?, true)
                     } else {
                         Some(document.doc.value.clone())
                     });
@@ -489,7 +442,7 @@ impl Adapter<'_> {
                             argument_shape::shape(&pieces),
                             ShellArgumentShape::One { .. }
                         )
-                        .then(|| self.outer.script(&pieces, false))
+                        .then(|| self.known.script(&pieces, false))
                         .flatten(),
                     );
                 }
@@ -573,7 +526,7 @@ impl Adapter<'_> {
             dialect: self.request.dialect,
             limits: self.request.limits,
         };
-        let mut adapter = Adapter::new(&request, options, self.outer);
+        let mut adapter = Adapter::new(&request, options, self.known);
         let context = WalkContext {
             relation,
             parent_id,
@@ -595,6 +548,8 @@ impl Adapter<'_> {
             self.evaluates_values |= adapter.evaluates_values;
             self.evaluable_text.append(&adapter.evaluable_text);
             self.shell_input.append(&mut adapter.shell_input);
+            self.variables
+                .append(std::mem::take(&mut adapter.variables));
             adapter.finish()
         };
         let before = self.commands.len();

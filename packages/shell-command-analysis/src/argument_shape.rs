@@ -130,7 +130,7 @@ fn is_one_word(expr: &ParameterExpr) -> bool {
                 && parts.iter().all(|part| match part {
                     // An operand can hold `$@` or `${list[@]}`, which give several words.
                     Part::Operand(operand) => !operand.text.contains('@'),
-                    Part::Arithmetic(_) => true,
+                    Part::Arithmetic(_) | Part::Default(..) => true,
                     Part::Indirect => false,
                 })
                 && target(expr).is_some_and(|(parameter, _)| scalar(parameter))
@@ -253,6 +253,8 @@ pub enum Part<'a> {
     Arithmetic(&'a str),
     /// The value of a variable as the name of another, which can have a subscript.
     Indirect,
+    /// The value that `${name:=value}` gives a variable, whose name is not known with `${!name:=}`.
+    Default(Option<&'a str>, Operand<'a>),
 }
 
 /// Collect what the shell evaluates inside the expansions of a word, whose own text is `quoted`
@@ -292,6 +294,20 @@ fn parts_of<'a>(
         if indirect {
             out.push(Part::Indirect);
         }
+    }
+    if let ParameterExpr::AssignDefaultValues {
+        parameter:
+            Parameter::Named(name)
+            | Parameter::NamedWithIndex { name, .. }
+            | Parameter::NamedWithAllIndices { name, .. },
+        indirect,
+        default_value,
+        ..
+    } = expr
+    {
+        let text = default_value.as_deref().unwrap_or_default();
+        let name = (!indirect).then_some(name.as_str());
+        out.push(Part::Default(name, Operand { text, quoted }));
     }
     // Quotes in a pattern or a replacement quote, whatever is around the expansion.
     let (operands, quoted) = match expr {

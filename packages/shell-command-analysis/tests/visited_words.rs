@@ -299,8 +299,6 @@ fn harmless_forms_stay_complete_and_add_no_command() {
         "(ls & y=$!; trap \"kill $y\" EXIT; trap \"kill $!; ls $$\" INT)",
         "y=$(mktemp -d \"${TMPDIR:-/tmp}/x.XXXX\"); trap \"rm -rf $y\" EXIT",
         "for i in {1..3}; do bash -c \"echo $i\"; done",
-        "for i in $(seq 3); do bash -c \"echo '$i'\"; done",
-        "cd /tmp && bash -c \"ls $PWD\"",
         "ls |& cat",
         "sh -- -c 'touch x'",
         "rg sh -c 'touch x'",
@@ -375,6 +373,214 @@ fn a_script_with_variables_is_judged_when_their_values_are_plain() {
     );
 }
 
+/// Programs that give `$d` a value before `bash -c "ls $d"`.
+#[test]
+fn a_variable_is_known_only_by_its_assignments() {
+    let nested = |program: &str| is_complete(&format!("{program}\nbash -c \"ls $d\""));
+    for program in [
+        "ls \"$d\"",
+        "d=/tmp/x; ls -d \"${d}\" a/d",
+        "d='a.b' && d+=\"c\"; export d",
+        "d=$((d + 1)); d=a.$((d))",
+        "d=$! d=$? d=x.$$",
+        "d=$(mktemp) d=\"$(mktemp -d -t x.XXXX)\" d=$(mktemp -d ${TMPDIR:-/tmp}/x.XXXX)",
+        "TMPDIR=/x ls; d=a",
+        "for d in a \"b/c\"; do ls; done; for d in {1..3}; do ls; done",
+        "ls ${d:=x} ${d=\"y\"}",
+        "read -r y <<< \"$z\"; read -rp \"d$z\" -a y; read -t \"$z\" y",
+        "printf \"d$z\" x; printf -v y \"$d\"; printf -- \"$z\" d; printf \"$z\" d",
+        "format=$(ls); printf \"$format\"; printf \"$format\\n\" d",
+        "mapfile -t y; getopts a:d y; compgen -G '*.rs'",
+        "declare -r y=d; local -a z; typeset 'y=d'",
+        "env y=\"$z\" ls \"d=$z\"",
+        "IFS=: read -r y z",
+    ] {
+        assert!(nested(program), "{program}");
+    }
+    for program in [
+        "d='; touch x'",
+        "d='a b'",
+        "d=$other",
+        "d=\"$1\"",
+        "d=$(ls)",
+        "d=$(pwd)",
+        "d=~",
+        "d=a:~/b",
+        "d=(a b)",
+        "d[1]=a",
+        "d+='; touch x'",
+        "(d=$z)",
+        "f() { local d=$1; }",
+        "ls \"$(d=$z)\"",
+        "bash -c 'd=\"$1\"; export d'",
+        "ls & d=$! d='; touch x'",
+        // Text that only looks like arithmetic, or like another program.
+        "d='$(($(touch x)))'",
+        "for d in '$(($(touch x)))'; do ls; done",
+        "y='; touch x'; : ${z/((/} && d=$y && : ${z/))/}",
+        "d\\\nd=$z; d\\\n=$z",
+        "\"d\"=x; declare \"d\"='; touch x'",
+        // What `mktemp` prints, when it is not a path.
+        "d=$(mktemp \"$z\")",
+        "d=$(mktemp; ls)",
+        "d=$(mktemp --help)",
+        "TMPDIR='; touch x'; d=$(mktemp)",
+        // Directories.
+        "OLDPWD='; touch x'; d=~-",
+        "pushd /tmp; DIRSTACK[1]='; touch x'; d=~1",
+        // Loops and defaults.
+        "for d; do ls; done",
+        "for d in $(ls); do ls; done",
+        "for d in *; do ls; done",
+        "ls \"${d:=$z}\"",
+        "ls ${d='; touch x'}",
+        "ls ${z:-${d:='; touch x'}}",
+        "ls \"${!n:=x}\"",
+        // Builtins.
+        "read d",
+        "read -r y d",
+        "read -rad",
+        "read -p x -a d",
+        "command read -r \"d\"",
+        "ls | while IFS= read -r d; do ls; done",
+        "mapfile -t -n 1 d",
+        "printf -v d x",
+        "printf -vd x",
+        "printf -\"\"v d x",
+        "builtin printf -v 'd[0]' x",
+        "getopts -- a: d",
+        "compgen -V d -W x",
+        "export d='; touch x'",
+        "declare -x \"d=$z\"",
+        "env d=\"$z\" ls",
+        "env -u y \"d=$z\" ls",
+        "env -i 'd=; touch x' bash -c ls",
+        "d=\"$z\" ls",
+        // Names that are not known.
+        "declare \"d$z=$y\"",
+        "printf -v \"d$z\" x",
+        "declare -n y=d",
+    ] {
+        assert!(!nested(program), "{program}");
+    }
+    for program in [
+        "cd /tmp; bash -c \"ls $PWD\"",
+        "popd; bash -c \"ls $OLDPWD\"",
+        "y='; touch x'; bash -c \"ls $y$d\"",
+        "bash -c \"ls \\$$d\"",
+        "bash -c \"cat <<$d\nEOF\ntouch x\n\\${d}\"",
+        "bash -c \"ls \\${$d:=x}\"",
+    ] {
+        assert!(!is_complete(program), "{program}");
+    }
+}
+
+#[test]
+fn quotes_in_a_script_stay_around_the_variables() {
+    let last = |source: &str| analysis(source).commands.last().unwrap().source.clone();
+    for (script, expected) in [
+        ("ls $d \"$d\"", "ls ${d} \"${d}\""),
+        ("ls '$d/x' # it's $d", ""),
+        ("ls '$d/x' # $d", ""),
+        ("ls \"'$d'\" '$d'", "ls \"'${d}'\" ''\"${d}\"''"),
+        ("ls '$((i + 1))' $((i))", "ls ''\"$((i + 1))\"'' $((i))"),
+        ("x='a'; kill \\$(cat '$d')", "cat ''\"${d}\"''"),
+    ] {
+        let source = format!("bash -c \"{}\"", script.replace('"', "\\\""));
+        if expected.is_empty() {
+            assert!(!is_complete(&source), "{source}");
+        } else {
+            assert!(is_complete(&source), "{source}");
+            assert_eq!(last(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn a_script_file_from_a_variable_is_no_option() {
+    let runs_file = |program: &str| is_complete(&format!("{program}\nbash \"$f\" 'touch x'"));
+    for program in [
+        "ls \"$f\"",
+        "f=run.sh",
+        "f=\"./a b.sh\"",
+        "f=$1/run.sh",
+        "f=$(dirname \"$0\")/run.sh",
+        "f=$(mktemp)",
+        "f=~/run.sh",
+        "for f in tests/*.sh *.sh a.sh; do ls; done",
+    ] {
+        assert!(runs_file(program), "{program}");
+    }
+    for program in [
+        "f=-c",
+        "f='-c'",
+        "f=\"\"-c",
+        "f=$1",
+        "f=$x-c",
+        "f=${x:--c}",
+        "f=$(cat list)",
+        "f=$(mktemp -- -cXXXXXX)",
+        "declare 'f[y=1]=-c'",
+        "for f in *; do ls; done",
+        "for f in -* *[.c]; do ls; done",
+        "for f in \"a; \" -c; do ls; done",
+        "for f in \"$@\" $files; do ls; done",
+        "while read -r f; do ls; done",
+        "IFS=:; y=a:-c; for f in $y; do ls; done",
+    ] {
+        assert!(!runs_file(program), "{program}");
+    }
+}
+
+#[test]
+fn a_variable_whose_value_is_code_is_set_only_to_fixed_text() {
+    for source in [
+        "PS4='+ '; export 'PS4=> ' \"BASH_ENV=$HOME/env\"; ls",
+        "export \"PS4=$HOME\" \"PATH=$HOME/bin:$PATH\" \"ENV=$1\"; ls",
+        "for PS4 in a b; do ls; done; ENV+=x",
+        "printf \"E$code\\n\"; printf \"P$n: ok\\n\"; printf \"B$i\"; printf \"P$i\" PS4",
+        "read -p \"E$x\" y; read -rp PS4 y",
+        "printf -v \"y_$n\" x; printf -v \"y[$n]\" x; read -r \"y$n\"",
+        "export \"y_$n=$x\"; declare \"${n}_dir=$x\"",
+        "env \"y_$n=$x\" ls; make PS4",
+    ] {
+        assert!(is_complete(source), "{source}: {:?}", analysis(source));
+    }
+    for source in [
+        "PS4='$(touch x)'; ls",
+        "PS4='$'; PS4+='(touch x)'; ls",
+        "PS4=$(ls); ls",
+        "PS4[0]='$(touch x)'; ls",
+        "PS4=('$(touch x)'); ls",
+        ": \"${PS4:='$(touch x)'}\"; ls",
+        "for PS4 in '$(touch x)'; do ls; done",
+        "export \"ENV=$y\"'$(touch x)'; ls",
+        "y='$(touch x)'; env \"PS4=$y\" bash -xc ls",
+        "read -raPS4 <<< x; ls",
+        "command read -r PS4; ls",
+        "printf -vBASH_ENV x; ls",
+        "getopts a: PS4; ls",
+        "n=PS4; printf -v \"$n\" x; ls",
+        "n=4; printf -v \"PS$n\" x; ls",
+        "o=$(ls); printf \"$o\" PS4 x; ls",
+        "o='-v PS4'; printf $o x; ls",
+        "n=PS4; read -r \"$n\"; ls",
+        "t='1 PS4'; read -t $t; ls",
+        "n=PS4; export \"$n=\"'$(touch x)'; ls",
+        "export \"$n=$x\"; ls",
+        "export $(cat .env); ls",
+        "export $'\\x50S4=$(touch x)\\0'; ls",
+        "export {PS4,y}='$(touch x)'; ls",
+        "env \"$n=$x\" ls",
+        "declare -n y=PS4; y='$(touch x)'; ls",
+        "declare 'BASH_ALIASES[ls]=touch x'; ls",
+        "printf -v 'BASH_ALIASES[ls]' 'touch x'; ls",
+        "declare \"BASH_ALIAS$z=touch x\"; ls",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
+}
+
 #[test]
 fn a_nested_shell_command_names_the_shell_as_its_parent() {
     let analysis = analysis("ls; sh -c 'touch x; { rm y; }' >out");
@@ -416,6 +622,9 @@ fn a_plain_value_of_env_stays_in_its_word() {
     }
     for source in [
         "x='a touch'; env A=$x ls",
+        "x='$((a touch b))'; env A=$x ls",
+        "IFS=:; x=a:b:c; env A=$x ls",
+        "IFS=:\nenv A=${x:-b} ls",
         "env A=$(ls) ls",
         "env $x ls",
         "env ls A=$x",
@@ -573,6 +782,10 @@ fn a_function_is_judged_by_its_body_and_its_calls() {
         ("f() if ls; then touch x; fi", &["ls", "touch x"]),
         ("f() { ls; } > \"$(touch x)\"; f", &["ls", "touch x", "f"]),
         ("bash -c 'f() { touch x; }'", &["touch x"]),
+        (
+            "f() { local y z; y=$(mktemp); trap \"rm $y\" EXIT; }; f",
+            &["mktemp", "rm ${y}", "f"],
+        ),
     ] {
         let analysis = analysis(source);
         assert!(
@@ -594,12 +807,12 @@ fn a_function_is_judged_by_its_body_and_its_calls() {
         "f() { for y; do bash -c \"ls $y\"; done; }; f '; touch x'",
         "f() { ls $(($1)); }; f 'a[$(touch x)]'",
         "f() { trap \"$1\" EXIT; }; f 'touch x'",
-        // The result of these is taken as known.
+        // The result of this one is taken as known.
         "pwd() { ls '; touch x'; }; y=$(pwd); bash -c \"ls $y\"",
         "mktemp() { ls; }",
-        "seq() { ls; }",
         "f/g() { ls; }",
         "env 'BASH_FUNC_f%%=() { touch x; }' bash -c f",
+        "env \"$y=() { touch x; }\" bash -c f",
     ] {
         assert!(!is_complete(source), "{source}");
     }

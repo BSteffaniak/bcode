@@ -288,7 +288,7 @@ const fn can_be_several(shape: &ShellArgumentShape) -> bool {
 }
 
 /// Whether an unknown word can be an option such as `-c`.
-fn can_be_option(shape: &ShellArgumentShape) -> bool {
+pub fn can_be_option(shape: &ShellArgumentShape) -> bool {
     match shape {
         ShellArgumentShape::One { prefix, suffix } => {
             (prefix.is_empty() || prefix.starts_with(['-', '+']))

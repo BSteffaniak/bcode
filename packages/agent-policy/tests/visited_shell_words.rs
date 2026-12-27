@@ -157,6 +157,18 @@ fn a_denied_command_is_found_in_every_form() {
         "printf -v PS4 '$(git push)'; set -x; ls",
         "x='a git push'; env NAME=$x make",
         "x=-c; bash \"$x\" 'git push'",
+        "d='$(($(git push)))'; bash -c \"echo $d\"",
+        "for d in '$(($(git push)))'; do bash -c \"echo $d\"; done",
+        "x='$((a git push b))'; env N=$x ls",
+        "y='; git push'; : ${x/((/} && d=$y && : ${x/))/} && bash -c \"ls $d\"",
+        "OLDPWD='; git push'; d=~-; bash -c \"ls $d\"",
+        "pushd /tmp; DIRSTACK[1]='; git push'; d=~1; bash -c \"ls $d\"",
+        "d\\\nd='; git push'; bash -c \"ls $dd\"",
+        "n=dd; o=-v; printf $o \"${n:1}\" '; git push'; bash -c \"ls $d\"",
+        "n=PS4; printf -v \"$n\" '$(git push)'; set -x; ls",
+        "read -raPS4 <<< '$(git push)'; set -x; ls",
+        "IFS=:; x=a:git:push; env N=$x",
+        "declare 'BASH_ALIASES[ls]=git push'; ls",
     ] {
         assert_eq!(decision(&config, source), AgentDecision::Deny, "{source}");
     }
@@ -189,6 +201,8 @@ fn ordinary_shell_forms_are_allowed_where_everything_else_is() {
         "tmp=$(mktemp -d \"${TMPDIR:-/tmp}/x.XXXX\"); trap \"rm -rf $tmp\" EXIT",
         "for i in {1..3}; do bash -c \"echo $i\"; done",
         "env NAME=$x make all",
+        "i=0; i=$((i+1)); bash -c \"curl localhost/$i\"",
+        "printf \"E$code\\n\"; printf \"P$n: ok\\n\"; printf \"B$i\"; read -p \"E$x\" y",
         "bash \"$file\" argument",
         "for file in tests/*.sh; do bash \"$file\" --fast; done",
     ] {
@@ -205,7 +219,17 @@ fn ordinary_shell_forms_are_allowed_where_everything_else_is() {
 fn a_refusal_names_the_construct_and_an_accepted_form() {
     let config = open();
     for (source, construct, accepted) in [
-        ("pwd() { ls; }; pwd", "shell function", "another name"),
+        ("mktemp() { ls; }; ls", "shell function", "another name"),
+        (
+            "export \"$n=$x\"; ls",
+            "name is not known",
+            "write the name out",
+        ),
+        (
+            "printf -v \"$n\" x",
+            "name is not known",
+            "write the name out",
+        ),
         ("time -- ls", "`--` after `time`", "leave"),
         (
             "env 'BASH_FUNC_f%%=() { ls; }' bash -c f",

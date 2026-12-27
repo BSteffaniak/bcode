@@ -9,7 +9,7 @@ mod expansions;
 mod literal;
 mod nested_shell;
 mod nesting;
-mod template;
+mod variables;
 mod word_pieces;
 
 use bcode_shell_command_analysis_models::{
@@ -25,6 +25,7 @@ use brush_parser::word::{WordPiece, WordPieceWithSource};
 use brush_parser::{Parser, ParserOptions, SourceSpan};
 use std::collections::BTreeSet;
 use std::io::Cursor;
+use variables::Variables;
 
 /// Analyze one complete shell program.
 ///
@@ -43,7 +44,8 @@ use std::io::Cursor;
 /// * A variable in arithmetic is evaluated in turn, and a value such as `name[$(command)]` runs a
 ///   command. The result is incomplete when the program itself contains such text.
 /// * A variable in the script of `sh -c "…$name…"` becomes part of the script. It is accepted when
-///   the program sets it only to plain text or not at all, so that it comes from the environment.
+///   the program sets it only to plain text, numbers and `$(mktemp …)`, or not at all, so that it
+///   comes from the environment.
 /// * For the same variables, `env NAME=$name command` is one word before the command, and
 ///   `sh "$name" argument` runs a file when the value does not begin with a dash.
 ///
@@ -88,8 +90,11 @@ pub fn analyze(
 
     let options = parser_options(false);
     let program = parse(request.dialect, &request.source, &options)?;
-    let outer = template::Program::new(&request.source);
-    let mut adapter = Adapter::new(request, options, &outer);
+    // The first walk collects what the program puts into its variables, for the second one.
+    let trusted = Variables::trusted();
+    let mut collector = Adapter::new(request, options.clone(), &trusted);
+    collector.program(&program)?;
+    let mut adapter = Adapter::new(request, options, &collector.variables);
     adapter.program(&program)?;
     if adapter.evaluates_values && adapter.evaluable_text.runs_commands() {
         adapter.mark_unsupported("substitution_in_subscript_text", None);
@@ -197,8 +202,10 @@ impl Default for WalkContext {
 struct Adapter<'a> {
     request: &'a bcode_shell_command_analysis_models::ShellAnalysisRequest,
     options: ParserOptions,
-    /// The whole program, also in the adapter of a nested script.
-    outer: &'a template::Program,
+    /// What the whole program puts into its variables, also in the adapter of a nested script.
+    known: &'a Variables,
+    /// The variables that this walk found to be set.
+    variables: Variables,
     /// Whether something evaluates the values of variables or arguments as arithmetic.
     evaluates_values: bool,
     /// The text that would run a command when it is evaluated as arithmetic.
@@ -216,7 +223,7 @@ impl<'a> Adapter<'a> {
     fn new(
         request: &'a bcode_shell_command_analysis_models::ShellAnalysisRequest,
         options: ParserOptions,
-        outer: &'a template::Program,
+        known: &'a Variables,
     ) -> Self {
         let mut char_to_byte = request
             .source
@@ -227,7 +234,8 @@ impl<'a> Adapter<'a> {
         Self {
             request,
             options,
-            outer,
+            known,
+            variables: Variables::default(),
             evaluates_values: false,
             evaluable_text: literal::EvaluableText::default(),
             shell_input: ShellInput::default(),
@@ -441,6 +449,7 @@ impl<'a> Adapter<'a> {
                 self.compound_list(&command.list, context, depth)?;
             }
             ast::CompoundCommand::ForClause(command) => {
+                self.loop_values(command)?;
                 for value in command.values.iter().flatten() {
                     self.expansions(&value.value, false, None, context, depth)?;
                 }
@@ -563,7 +572,7 @@ impl<'a> Adapter<'a> {
             && name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte));
-        if !is_plain || template::KNOWN_COMMANDS.contains(&name) {
+        if !is_plain || name == variables::KNOWN_COMMAND {
             self.mark_unsupported("function_definition", function.location().as_ref());
         }
     }
@@ -642,6 +651,7 @@ impl<'a> Adapter<'a> {
         let source = self.source_slice(span)?.trim().to_owned();
         let executable_word = self.word(executable)?;
         self.env_assignments(command, &executable_word, &mut arguments)?;
+        self.assigning_builtin(command, executable)?;
         self.note_command(command, executable, &executable_word, &arguments);
         let command_context = ShellCommandContext {
             pipeline,

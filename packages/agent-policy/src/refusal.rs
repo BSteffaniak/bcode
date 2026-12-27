@@ -163,8 +163,8 @@ fn incomplete(analysis: &ShellAnalysis, reason: &ShellIncompleteReason) -> Strin
 fn explain(construct: &str) -> Option<&'static str> {
     Some(match construct {
         "function_definition" => {
-            "it defines a shell function with an unusual name, or that of `pwd`, `mktemp` or \
-             `seq`; give it another name, of letters, digits and `_`"
+            "it defines a shell function with an unusual name, or that of `mktemp`; \
+             give it another name, of letters, digits and `_`"
         }
         "exported_function" => {
             "it hands a shell function to another program in a variable; write the commands in \
@@ -211,6 +211,11 @@ fn explain(construct: &str) -> Option<&'static str> {
         "substitution_in_expanded_variable" => {
             "it sets a variable whose value the shell expands, such as `PS4` or `BASH_ENV`, to text \
              that has a substitution or is not known; assign fixed text without one"
+        }
+        "unknown_variable_name" => {
+            "it sets a variable whose name is not known and can be one that the shell runs as code, \
+             such as `PS4` or `BASH_ENV`; write the name out, and put `--` before the format of \
+             `printf`"
         }
         "substitution_in_subscript_text" => {
             "it has text such as `name[$(command)]` and evaluates values as arithmetic, which \
