@@ -351,6 +351,20 @@ struct Evaluation {
     read_only: bool,
 }
 
+/// Where the session works. No rule can judge a call without it.
+///
+/// # Errors
+/// When the session cannot be read: whether the agent refuses instead of asking.
+fn working_directory(
+    summary: Result<bcode_session_models::SessionSummary, bcode_session::SessionError>,
+    config: &bcode_config::BcodeConfig,
+    agent_id: &str,
+) -> Result<String, bool> {
+    summary
+        .map(|summary| summary.working_directory.to_string_lossy().into_owned())
+        .map_err(|_| config.refuses_instead_of_asking(agent_id))
+}
+
 /// Evaluate `operation` of a native tool under the session's agent, and tell the session when a
 /// part of its rules cannot be read.
 ///
@@ -368,12 +382,8 @@ async fn evaluate(
         return Err(config.refuses_instead_of_asking("build"));
     };
     let agent_id = selection.agent_id.unwrap_or_else(|| "build".to_owned());
-    let cwd = state
-        .sessions
-        .session_summary(session_id)
-        .await
-        .ok()
-        .map(|summary| summary.working_directory.to_string_lossy().into_owned());
+    let summary = state.sessions.session_summary(session_id).await;
+    let cwd = working_directory(summary, &config, &agent_id)?;
     let request = bcode_agent_profile::EvaluateToolCallRequest {
         client_profile: None,
         session_id,
@@ -387,7 +397,7 @@ async fn evaluate(
         operation,
         claimed: false,
         policy_profile: None,
-        cwd,
+        cwd: Some(cwd),
         effective_config_toml: bcode_config::encode_effective_config(&config)
             .ok()
             .map(Box::new),
@@ -474,6 +484,18 @@ async fn agent_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_is_not_judged_without_the_directory_of_its_session() {
+        let unread = || Err(bcode_session::SessionError::NotFound(SessionId::new()));
+        for refuses in [false, true] {
+            let rules = format!("[agent.build.permission]\nrefuse_instead_of_asking = {refuses}\n");
+            let config = toml::from_str(&rules).expect("rules");
+            assert_eq!(working_directory(unread(), &config, "build"), Err(refuses));
+        }
+        // The native settings must not answer such a call.
+        assert_eq!(call_decision(None), (HarnessNativeVerdictKind::Ask, None));
+    }
 
     #[test]
     fn bypass_approves_everything_including_agent_denials() {
