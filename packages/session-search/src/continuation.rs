@@ -9,6 +9,7 @@ use crate::{
     ProviderSearchOutcome, SearchContentKind, SearchCursor, SearchErrorCode, SearchOmissionReason,
     SearchProgress, SessionSearchHit, SessionSearchLocator, SessionSearchPlanPolicy,
     SessionSearchProviderFailure, SessionSearchProviderStage, SessionSearchRequest,
+    projection::content_can_pass,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -288,6 +289,8 @@ impl SearchRun {
     }
 
     /// Content that a provider holds or the user asked for, and that no step has read.
+    ///
+    /// Content without any record that can pass the filters holds no match, so it is not missing.
     fn unread_content(&self) -> BTreeSet<SearchContentKind> {
         let searched = self.searched_content();
         self.providers
@@ -296,7 +299,9 @@ impl SearchRun {
             .chain(&self.deep_content)
             .chain(&self.request.filters.content_kinds)
             .copied()
-            .filter(|kind| !searched.contains(kind))
+            .filter(|kind| {
+                !searched.contains(kind) && content_can_pass(*kind, &self.request.filters)
+            })
             .collect()
     }
 
@@ -350,7 +355,10 @@ impl SearchRun {
             let absent = SearchContentKind::ALL
                 .into_iter()
                 .filter(|kind| {
-                    !searched.contains(kind) && !deep.contains(kind) && !remaining.contains(kind)
+                    !searched.contains(kind)
+                        && !deep.contains(kind)
+                        && !remaining.contains(kind)
+                        && content_can_pass(*kind, &self.request.filters)
                 })
                 .collect::<BTreeSet<_>>();
             if !absent.is_empty() {
@@ -745,6 +753,44 @@ mod tests {
 
         let run = SearchRun::new(request(), deep());
         assert_eq!(run.summary().headline, "Nothing was searched.");
+    }
+
+    #[test]
+    fn content_that_cannot_pass_the_filters_is_not_missing() {
+        // Only the output of a shell command has a status.
+        let mut filtered = request();
+        filtered.filters.content_kinds = BTreeSet::from([
+            SearchContentKind::ShellCommand,
+            SearchContentKind::ShellOutput,
+        ]);
+        let answer = || {
+            response(vec![FederatedProviderReport {
+                searched_content: vec![SearchContentKind::ShellOutput],
+                ..report("scan", None)
+            }])
+        };
+        let mut run = SearchRun::new(filtered.clone(), deep());
+        run.record(answer(), Vec::new());
+        assert!(!run.is_complete());
+
+        filtered.filters.tool_statuses = BTreeSet::from(["failed".to_owned()]);
+        let mut run = SearchRun::new(filtered.clone(), deep());
+        run.record(answer(), Vec::new());
+        assert!(run.is_complete());
+        let summary = run.summary();
+        assert!(summary.headline.starts_with("No match. All"));
+        let details = summary.details.join("\n");
+        assert!(!details.contains("Not searched"), "{details}");
+
+        // Without a content filter, such content is not called absent from the index either.
+        filtered.filters.content_kinds.clear();
+        let mut run = SearchRun::new(filtered, deep());
+        run.record(answer(), Vec::new());
+        let details = run.summary().details.join("\n");
+        assert!(
+            details.contains("Not in the search index: tool errors."),
+            "{details}"
+        );
     }
 
     #[test]

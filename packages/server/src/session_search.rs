@@ -2982,7 +2982,8 @@ fn provider_step_deadline(call_deadline: Duration) -> u64 {
 }
 
 /// Command and tool output that a local provider holds and that this search does not read, because
-/// the request neither names it nor asks for a deep search.
+/// the request neither names it nor asks for a deep search. Content without any record that can pass
+/// the filters is not among it, because a deep search finds nothing there either.
 fn content_left_to_deep_search(
     request: &SessionSearchRequest,
     discovery: &ListSessionSearchProvidersResponse,
@@ -2995,7 +2996,10 @@ fn content_left_to_deep_search(
         .providers
         .iter()
         .flat_map(|provider| provider.capabilities.content_kinds.iter().copied())
-        .filter(|kind| kind.is_large_output())
+        .filter(|kind| {
+            kind.is_large_output()
+                && bcode_session_search::projection::content_can_pass(*kind, &request.filters)
+        })
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -4027,6 +4031,39 @@ pub(crate) mod tests {
                 .content_kinds
                 .contains(&SearchContentKind::ToolOutput)
         );
+    }
+
+    #[test]
+    fn a_deep_search_is_advised_only_for_content_that_can_pass_the_filters() {
+        let mut provider = bcode_session_search::SessionSearchProviderInfo {
+            plugin_id: "provider".to_owned(),
+            capabilities: provider_capabilities("provider"),
+            status: provider_status("provider"),
+        };
+        provider.capabilities.content_kinds.extend([
+            SearchContentKind::ShellOutput,
+            SearchContentKind::ToolOutput,
+        ]);
+        let discovery = bcode_session_search::ListSessionSearchProvidersResponse {
+            providers: vec![provider],
+            failures: Vec::new(),
+        };
+        let left = |request: &SessionSearchRequest| {
+            content_left_to_deep_search(request, &discovery, &SessionSearchPlanPolicy::default())
+        };
+        let mut request = request();
+        assert_eq!(
+            left(&request).into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                SearchContentKind::ShellOutput,
+                SearchContentKind::ToolOutput
+            ])
+        );
+        request.filters.tool_statuses = BTreeSet::from(["failed".to_owned()]);
+        assert_eq!(left(&request), [SearchContentKind::ShellOutput]);
+        request.filters.tool_statuses.clear();
+        request.filters.roles = BTreeSet::from([bcode_session_search::SearchMessageRole::User]);
+        assert_eq!(left(&request), []);
     }
 
     #[test]
