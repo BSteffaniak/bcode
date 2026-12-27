@@ -714,7 +714,8 @@ bcode machine prepare base --profile web
 ```
 
 This creates `base`, or starts it again, adds the layers it does not have, and stops it; one that
-keeps nothing once it is off, such as a GitHub runner, is deleted after packing. It is signed
+keeps nothing once it is off, such as a GitHub runner, is deleted after packing. One that sleeps when
+it is left alone needs neither a start nor a stop. The machine is signed
 in as any machine while the layers run, and signed out afterwards. Sign-ins that a layer or you made
 there by other means stay; do not make any.
 
