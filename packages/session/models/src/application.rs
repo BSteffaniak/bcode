@@ -214,8 +214,8 @@ pub trait SessionApplication: Sync {
     /// The runtime must serialize this with model turns and ordinary compaction.
     /// Dropping the completion observer does not cancel admitted work.
     /// # Errors
-    /// Rejects unsupported implementations, stale marker identity, unavailable authority,
-    /// invalid budgets, or failed queue admission.
+    /// Rejects unsupported implementations, unavailable authority, invalid budgets, or failed
+    /// queue admission. A stale marker identity fails the returned operation instead.
     fn begin_session_summary_rebuild(
         &self,
         _request: crate::SessionSummaryRebuildRequest,
@@ -298,6 +298,9 @@ pub trait SessionApplication: Sync {
     ) -> impl Future<Output = Result<Vec<SessionId>, SessionApplicationFailure>> + Send;
 
     /// Collect an explicit bounded usage page into the disposable reporting owner.
+    ///
+    /// The returned page can leave out entries collected before; read usage with
+    /// [`Self::session_usage`].
     /// # Errors
     /// Rejects invalid queries, projection changes, or collection conflicts.
     fn collect_usage(

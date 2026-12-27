@@ -371,6 +371,9 @@ pub use origin::{
 #[serde(rename_all = "snake_case")]
 pub enum SessionDiscoveryScope {
     /// Include sessions and imports in this directory.
+    ///
+    /// [`SessionApplication::session_catalog_page`] leaves out imports that are not native sessions
+    /// yet, and reports the page as degraded.
     WorkingDirectory(PathBuf),
     /// Native Bcode sessions across configured readable locations.
     AllWorkingDirectories,
@@ -4553,8 +4556,8 @@ pub struct ToolArtifact {
     /// Optional display title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Plugin-owned artifact metadata. Hosts read only
-    /// [`bcode_tool_models::TOOL_ARTIFACT_OUTPUT_LINES_KEY`].
+    /// Plugin-owned artifact metadata. Hosts interpret some top-level keys, such as
+    /// [`bcode_tool_models::TOOL_ARTIFACT_OUTPUT_LINES_KEY`] and `duration_ms`.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub metadata: serde_json::Value,
     /// Artifact byte/sidecar references.
@@ -4764,8 +4767,11 @@ pub struct SessionTokenUsage {
     /// Detailed independently priced normalized usage buckets.
     #[serde(default)]
     pub pricing_usage_details: Vec<SessionPricingUsageDetail>,
-    /// Historical estimate evidence retained for format compatibility. New runtime usage
-    /// observations leave this unset; authoritative usage facts are priced in derived state.
+    /// Derived cost, cost reported by a native harness, or historical estimate evidence.
+    ///
+    /// Historical evidence is retained for format compatibility. New runtime
+    /// [`SessionEventKind::ModelUsage`] events leave this unset; authoritative usage facts are
+    /// priced in derived state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<SessionCostEstimate>,
     /// Reasoning tokens reported separately by a provider, when available.
