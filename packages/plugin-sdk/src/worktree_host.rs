@@ -2,7 +2,7 @@
 //!
 //! Only the host knows which sessions use a worktree. A tool therefore asks it during its
 //! invocation instead of removing the worktree itself. The contract is declared in
-//! `bpdl/worktree-host.bpdl`; a call crosses the invocation bridge as its request frame's JSON.
+//! `bpdl/worktree-host.bpdl`.
 
 /// The contract generated from `bpdl/worktree-host.bpdl`.
 #[allow(

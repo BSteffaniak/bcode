@@ -1,8 +1,8 @@
 /// Admission a running tool invocation asks its host for before it acts on
 /// the world. The host grants admission only: it never executes a process,
 /// opens a connection or accepts shell text on the invocation's behalf. Each
-/// call travels over the invocation's service bridge, which binds the
-/// caller; the request carries only the normalized facts to authorize.
+/// call is bound to its invocation by the host; the request carries only the
+/// normalized facts to authorize.
 plugin bcode.tool_admission version 1;
 
 capability PROCESS_ADMISSION = bcode.tool_admission.process;

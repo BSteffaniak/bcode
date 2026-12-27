@@ -7,9 +7,8 @@ plugin bcode.provider_auth version 1;
 capability PROVIDER_AUTH = bcode.provider_auth.custody;
 
 /// Credential persistence and security inspection for the caller's own
-/// providers. Calls travel over the invocation's service bridge, which binds
-/// the caller. The operations share one interface, so every one is a
-/// `command`.
+/// providers. The host binds the caller: a call does not name it. The
+/// operations share one interface, so every one is a `command`.
 @capability(PROVIDER_AUTH)
 @interface-version(1)
 interface provider-auth {

@@ -50,7 +50,7 @@ pub mod bpdl {
 pub use bpdl::tool as contract;
 
 /// The admission contracts generated from `bpdl/admission.bpdl`: what a running invocation
-/// asks its host to authorize over its service bridge.
+/// asks its host to authorize.
 #[allow(
     clippy::all,
     clippy::pedantic,

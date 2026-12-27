@@ -20,8 +20,7 @@
 //! count as the session having seen a job, so its exit is still reported.
 //!
 //! The contracts are declared in `bpdl/background-job.bpdl`; calls cross as their generated
-//! clients' checked frames (the host-served registration as its request frame's JSON over the
-//! invocation bridge).
+//! clients' checked frames.
 
 /// The background-job contracts generated from `bpdl/background-job.bpdl`.
 #[allow(

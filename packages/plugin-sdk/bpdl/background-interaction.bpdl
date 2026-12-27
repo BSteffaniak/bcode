@@ -9,8 +9,7 @@ plugin bcode.background_interaction version 1;
 
 capability BACKGROUND_INTERACTION_HOST = bcode.background_interaction.host;
 
-/// The nested host service, served over the tool-invocation bridge, where it crosses as
-/// JSON.
+/// The host service an invocation opens interactions with.
 @capability(BACKGROUND_INTERACTION_HOST)
 @interface-version(1)
 interface background-interaction-host {

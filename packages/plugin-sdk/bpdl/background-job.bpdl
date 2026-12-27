@@ -13,8 +13,7 @@ capability BACKGROUND_JOB_HOST = bcode.background_job.host;
 capability BACKGROUND_JOB = bcode.background_job.follow;
 capability BACKGROUND_JOB_VIEW = bcode.background_job.view;
 
-/// The nested host service an invocation calls to register a job it started. The
-/// host serves it over the tool-invocation bridge, where it crosses as JSON.
+/// The host service an invocation calls to register a job it started.
 @capability(BACKGROUND_JOB_HOST)
 @interface-version(1)
 interface background-job-host {

@@ -256,7 +256,8 @@ impl CodexHarnessPlugin {
     /// Run `work` off the host's executor with the settings, credentials and cancellation of
     /// the invocation `cx` serves.
     ///
-    /// The work gets the configured key of `key_of`'s provider: it is read from the host here, before the work takes a thread and the plugin's state.
+    /// The work gets the configured key of `key_of`'s provider: it is read from the host here,
+    /// before the work takes a thread and the plugin's state.
     ///
     /// Work outlives an abandoned wait: a native mutation in progress is always recorded.
     async fn run<T: Send + 'static>(

@@ -7,8 +7,7 @@
 //! outcome to the session once. The plugin's durable interaction controller stays the only
 //! authority on what an answer means and how it is reported.
 //!
-//! The contract is declared in `bpdl/background-interaction.bpdl`; requests and responses cross
-//! the invocation bridge as their generated frames' JSON.
+//! The contract is declared in `bpdl/background-interaction.bpdl`.
 
 /// The contract generated from `bpdl/background-interaction.bpdl`.
 #[allow(
