@@ -205,7 +205,10 @@ pub enum ScriptPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "mode")]
 pub enum NetworkPolicy {
-    /// No network requests.
+    /// No requests to any host.
+    ///
+    /// A script that runs in a browser can still send data out, for example over WebRTC. Use
+    /// [`ScriptPolicy::Off`] for a page that must not.
     #[default]
     Deny,
     /// Requests to the listed hosts; an empty list permits every host.
