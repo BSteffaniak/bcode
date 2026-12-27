@@ -50,8 +50,8 @@ other repository's machines. Such a line stays in the file `repositories` until 
 
 GitHub allows an account a few thousand requests an hour. Listing the machines takes one for each
 repository, and one more for every hundred machines that were started there in the last 30 hours. Every
-listed machine that is being prepared or runs takes one or a few more. A command for a machine that was
-created on this computer asks about that one alone.
+listed machine that is being prepared takes one more each time, and one that runs takes a few, once. A
+command for a machine that was created on this computer asks about that one alone.
 
 The key, the chosen repositories and dumbpipe are in `~/.local/share/github-machines` (in
 `$XDG_DATA_HOME/github-machines` when that is set), which `bmux machine` shares.
