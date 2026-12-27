@@ -467,8 +467,7 @@ impl SessionSurface {
         let changed = self.inner.transcript.advance(Instant::now());
         let changed = changed || self.inner.transcript.visuals_pending();
         self.transcript_changed(changed);
-        let now = self.inner.question_now();
-        self.inner.question.elapse(now) || changed
+        self.inner.elapse_question() || changed
     }
 
     fn transcript_changed(&mut self, changed: bool) {
@@ -548,6 +547,7 @@ impl SessionSurface {
     /// # Errors
     /// Rejects oversized or malformed bridge input.
     pub fn input(&mut self, json: &str) -> Result<bool, &'static str> {
+        self.inner.elapse_question();
         let current = self.inner.input_context();
         self.input_seen(json, &current)
     }
@@ -570,6 +570,8 @@ impl SessionSurface {
     /// Rejects malformed contexts.
     pub fn delete_selection(&mut self, context: &str) -> Result<(), &'static str> {
         let owner = InputContext::parse(context)?.owner;
+        self.inner.elapse_question();
+        self.inner.question.note_input(self.inner.question_now());
         if owner != self.inner.input_context().owner {
             return Ok(());
         }
@@ -615,6 +617,9 @@ impl SessionSurface {
             .map_err(|_| "invalid browser input")?;
         let mut submit = false;
         let mut transcript = false;
+        // A question that can be answered from now on was still the composer's turn in the frame
+        // that was seen, so the event goes to the composer.
+        self.inner.elapse_question();
         let current = self.inner.input_context();
         let same_turn = seen.turn == current.turn;
         // A key pressed before a permission dialog showed its next step means nothing to that step.
@@ -1800,7 +1805,7 @@ impl SurfaceState {
     fn input_context(&self) -> InputContext {
         let question = || {
             self.question
-                .committed_id()
+                .owner_id()
                 .map_or(InputOwner::Composer, |id| InputOwner::Question {
                     interaction_id: id.to_owned(),
                 })
@@ -2567,6 +2572,12 @@ impl SurfaceState {
 
     fn question_now(&self) -> Instant {
         self.question_clock.unwrap_or_else(Instant::now)
+    }
+
+    /// Let answers in once the question was read. Returns whether that changed where keys go.
+    fn elapse_question(&mut self) -> bool {
+        let now = self.question_now();
+        self.question.elapse(now)
     }
 
     /// Let input reach the question only once the user could read it, whatever `event` is meant

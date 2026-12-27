@@ -167,8 +167,11 @@ impl QuestionSurface {
         Some(&self.accepted.as_ref()?.0.interaction_id)
     }
 
-    /// The interaction the last committed frame gave the input to.
-    pub fn committed_id(&self) -> Option<&str> {
+    /// The question on the screen that keys go to. There is none until it was read.
+    pub fn owner_id(&self) -> Option<&str> {
+        if !self.key_guard.is_open() {
+            return None;
+        }
         Some(&self.committed.as_ref()?.interaction_id)
     }
 
@@ -314,7 +317,7 @@ impl QuestionSurface {
 
     /// Remove what is selected in the custom answer.
     pub fn delete_selection(&mut self) -> Option<serde_json::Value> {
-        if !self.takes_input() {
+        if !self.takes_input() || !self.key_guard.is_open() {
             return None;
         }
         let (_, snapshot) = self.accepted.as_ref()?;

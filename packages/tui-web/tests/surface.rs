@@ -1814,7 +1814,7 @@ fn input_made_for_the_composer_never_answers_a_dialog_that_took_its_place() {
     surface
         .accept_snapshot(&envelope(2, &snapshot, None))
         .unwrap();
-    let _ = present(&mut surface);
+    let read = present_until_read(&mut surface, web_time::Instant::now());
     let first = surface.input_context().unwrap();
     assert_ne!(first, composer);
     // What was typed before the dialog was shown still belongs to the message.
@@ -1830,7 +1830,8 @@ fn input_made_for_the_composer_never_answers_a_dialog_that_took_its_place() {
     let _ = present(&mut surface);
     assert!(!surface.input_from(ENTER, &first).unwrap());
     assert_eq!(surface.take_intents().unwrap(), "[]");
-    // The dialog that was shown takes its own.
+    // The dialog that was read takes its own.
+    present_until_read(&mut surface, read);
     let second = surface.input_context().unwrap();
     surface.input_from(ENTER, &second).unwrap();
     assert_eq!(intents(&mut surface)[0]["type"], "control");
@@ -2027,17 +2028,41 @@ fn copy_in_a_question_takes_the_selection_of_its_answer() {
     let shift_left = r#"{"type":"key","key":"ArrowLeft","code":"ArrowLeft","shift":true}"#;
     surface.input(&typed("draft")).unwrap();
     surface.input(shift_left).unwrap();
+    let composer = surface.input_context().unwrap();
     snapshot.interactions.push(interaction);
     surface
         .accept_snapshot(&envelope(2, &snapshot, None))
         .unwrap();
+    let shown = web_time::Instant::now();
+    surface.set_question_clock(shown);
     let _ = present(&mut surface);
+    // Until the question was read, the selection is still the one of the draft.
+    let unread = surface.input_context().unwrap();
+    assert_eq!(unread, composer);
+    let selected = |surface: &SessionSurface| -> serde_json::Value {
+        serde_json::from_str(&surface.selection().expect("a selection")).unwrap()
+    };
+    assert_eq!(
+        selected(&surface),
+        serde_json::json!({"text":"t","editable":true})
+    );
+    surface.delete_selection(&unread).unwrap();
+    assert_eq!(surface.draft(), "draf");
+    // The cut started the time over.
+    surface.input(shift_left).unwrap();
+    surface.set_question_clock(shown + READ_TIME);
+    assert!(surface.advance(), "keys go to the question from now on");
+    assert_ne!(surface.input_context().unwrap(), composer);
+    // A cut in the draft that arrives only now takes nothing from the answer.
+    surface.delete_selection(&unread).unwrap();
+    assert_eq!(surface.take_intents().unwrap(), "[]");
     assert_eq!(surface.selection(), None, "not the one of the draft");
     key(&mut surface, "End", false);
     surface.input(shift_left).unwrap();
-    let selected: serde_json::Value =
-        serde_json::from_str(&surface.selection().expect("a selection")).unwrap();
-    assert_eq!(selected, serde_json::json!({"text":"r","editable":true}));
+    assert_eq!(
+        selected(&surface),
+        serde_json::json!({"text":"r","editable":true})
+    );
 
     let context = surface.input_context().unwrap();
     surface.delete_selection(&context).unwrap();
@@ -2049,7 +2074,7 @@ fn copy_in_a_question_takes_the_selection_of_its_answer() {
         action["input"].to_string().contains("\"answe\""),
         "{action}"
     );
-    assert_eq!(surface.draft(), "draft");
+    assert_eq!(surface.draft(), "draf");
 }
 
 #[test]
@@ -2353,6 +2378,17 @@ fn a_message_that_can_never_be_prepared_is_a_draft_again() {
     surface.accept_preparation("{}").expect_err("prepared");
 }
 
+/// Show the next frame at `shown`, and leave it on the screen until a question in it was read.
+/// Returns the time by then.
+fn present_until_read(surface: &mut SessionSurface, shown: web_time::Instant) -> web_time::Instant {
+    surface.set_question_clock(shown);
+    let _ = present(surface);
+    let read = shown + READ_TIME;
+    surface.set_question_clock(read);
+    let _ = surface.advance();
+    read
+}
+
 /// A question that takes a typed answer.
 fn typed_question(id: &str) -> bcode_session_view_models::InteractionViewSummary {
     let request = bcode_question_plugin::parse_question_request(
@@ -2376,7 +2412,7 @@ fn an_answer_full_of_quotes_reaches_the_platform_and_a_longer_one_locks_nothing(
     surface
         .accept_snapshot(&envelope(1, &snapshot, None))
         .unwrap();
-    let _ = present(&mut surface);
+    present_until_read(&mut surface, web_time::Instant::now());
     let paste = |length| serde_json::json!({"type":"paste","text":"\"".repeat(length)}).to_string();
     surface.input(&paste(40_000)).unwrap();
     assert_eq!(intents(&mut surface)[0]["type"], "unavailable");
@@ -2416,7 +2452,7 @@ fn a_held_key_answers_no_dialog_whatever_it_is_bound_to() {
     surface
         .accept_snapshot(&envelope(1, &snapshot, Some(&policy)))
         .unwrap();
-    let _ = present(&mut surface);
+    present_until_read(&mut surface, web_time::Instant::now());
     for key in ["s", "x", "o"] {
         assert_eq!(
             press(&mut surface, key, true),
@@ -2504,6 +2540,9 @@ fn a_blank_draft_and_a_held_key_submit_nothing() {
         .accept_snapshot(&envelope(2, &snapshot, None))
         .unwrap();
     let _ = present(&mut surface);
+    surface.input(held).unwrap();
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+    present_until_read(&mut surface, web_time::Instant::now());
     surface.input(held).unwrap();
     assert_eq!(surface.take_intents().unwrap(), "[]");
     surface.input(ENTER).unwrap();
