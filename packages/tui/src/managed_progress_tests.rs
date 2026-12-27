@@ -151,6 +151,7 @@ impl Session {
                 },
                 live: Vec::new(),
                 approval_inputs: Vec::new(),
+                native_calls: Vec::new(),
             },
             host_decisions: Vec::new(),
         })

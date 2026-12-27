@@ -160,6 +160,7 @@ async fn managed_session_with_native_usage(root: &Path) -> SessionId {
     let page = HarnessObservationPage {
         live: Vec::new(),
         approval_inputs: Vec::new(),
+        native_calls: Vec::new(),
         retention: None,
         hydration_requests: Vec::new(),
         inventory_page: None,

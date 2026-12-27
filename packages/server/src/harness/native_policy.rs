@@ -10,6 +10,11 @@
 //! in permission bypass the agent's policy is not consulted at all and every native approval is
 //! approved, exactly as bypass skips agent policy for Bcode's own tools (see [`host_decision`]).
 //!
+//! A native agent asks only for what its own permission settings do not allow. A harness that
+//! can hold a native tool call back reports each one before those settings apply, and
+//! [`judge_calls`] stops what the agent's rules deny. It allows nothing: what no rule denies is
+//! left to the native settings.
+//!
 //! Decisions are made before the page that raised the approval is committed and are committed
 //! with it, so an approval the host answers is never offered to the user, and the answer (with
 //! its reason) is exactly what the record says. `native_approvals` keeps each decision until
@@ -17,8 +22,8 @@
 
 use bcode_agent_profile::{AgentDecision, ToolPolicyOperation};
 use bcode_harness_models::{
-    HarnessApprovalInput, HarnessInteraction, HarnessInteractionKind, HarnessObservation,
-    HarnessObservationKind,
+    HarnessApprovalInput, HarnessInteraction, HarnessInteractionKind, HarnessNativeCall,
+    HarnessNativeVerdict, HarnessNativeVerdictKind, HarnessObservation, HarnessObservationKind,
 };
 use bcode_plugin::{NativeToolOperation, NativeToolPolicyDeclaration};
 use bcode_session_models::SessionId;
@@ -205,6 +210,93 @@ fn bounded_reason(reason: &str) -> String {
     format!("{}...", &reason[..end])
 }
 
+/// What the session's rules say about native tool calls that wait. Bypass, and tools that no
+/// declaration covers, leave a call to the native agent's own settings, as does whatever the rules
+/// do not deny. A call that the rules cannot judge for certain is asked for.
+pub async fn judge_calls(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    plugin_id: &str,
+    calls: &[HarnessNativeCall],
+) -> Vec<HarnessNativeVerdict> {
+    let bypass = crate::permission_mode::current(state, session_id)
+        == bcode_session_models::TurnPermissionMode::Bypass;
+    let mut verdicts = Vec::new();
+    for call in calls {
+        let declaration = declared_tool(state, plugin_id, &call.tool_name).filter(|_| !bypass);
+        let (decision, reason) = if let Some(declaration) = declaration {
+            let operation = serde_json::from_str(&call.input_json)
+                .ok()
+                .and_then(|input| policy_operation(declaration, &input));
+            let evaluation = match operation {
+                Some(operation) => evaluate(state, session_id, &call.tool_name, operation)
+                    .await
+                    .ok(),
+                None => None,
+            };
+            call_decision(evaluation.map(|evaluation| evaluation.response))
+        } else {
+            (HarnessNativeVerdictKind::Pass, None)
+        };
+        verdicts.push(HarnessNativeVerdict {
+            call_id: call.call_id.clone(),
+            decision,
+            reason,
+        });
+    }
+    verdicts
+}
+
+/// Have the native agent ask for every one of `calls`, because no rule could be read.
+#[must_use]
+pub fn ask_for_calls(calls: &[HarnessNativeCall]) -> Vec<HarnessNativeVerdict> {
+    calls
+        .iter()
+        .map(|call| HarnessNativeVerdict {
+            call_id: call.call_id.clone(),
+            decision: HarnessNativeVerdictKind::Ask,
+            reason: None,
+        })
+        .collect()
+}
+
+/// The verdict for a call that the policy answered with `response`; `None` when it could not
+/// judge the call. Only a definite denial denies. One that holds through uncertainty is asked for,
+/// and the native request is then decided like any other.
+fn call_decision(
+    response: Option<bcode_agent_profile::EvaluateToolCallResponse>,
+) -> (HarnessNativeVerdictKind, Option<String>) {
+    let Some(response) = response else {
+        return (HarnessNativeVerdictKind::Ask, None);
+    };
+    match response.decision {
+        AgentDecision::Deny if response.uncertain => (HarnessNativeVerdictKind::Ask, None),
+        // The denial stands in for a question, which the native settings may answer.
+        AgentDecision::Deny if response.would_ask => (HarnessNativeVerdictKind::Pass, None),
+        AgentDecision::Deny => {
+            let reason = policy_reason(response);
+            (
+                HarnessNativeVerdictKind::Deny,
+                Some(bounded_reason(reason.as_deref().unwrap_or(DEFAULT_DENIAL))),
+            )
+        }
+        AgentDecision::Allow | AgentDecision::Ask => (HarnessNativeVerdictKind::Pass, None),
+    }
+}
+
+/// How `plugin_id` maps its native tool `tool_name` onto the tool policy.
+fn declared_tool<'a>(
+    state: &'a crate::ServerState,
+    plugin_id: &str,
+    tool_name: &str,
+) -> Option<&'a NativeToolPolicyDeclaration> {
+    let manifest = state.plugins.registry().manifests().get(plugin_id)?;
+    manifest
+        .native_tools
+        .iter()
+        .find(|declaration| declaration.tool_name == tool_name)
+}
+
 /// The operation `approval` asks for, or why no rule can judge it.
 fn declared_operation(
     state: &crate::ServerState,
@@ -215,20 +307,9 @@ fn declared_operation(
     let Some(tool_name) = approval.tool_name.as_deref() else {
         return Err("the native agent did not say which tool it wants to use".to_owned());
     };
-    let declaration = state
-        .plugins
-        .registry()
-        .manifests()
-        .get(plugin_id)
-        .and_then(|manifest| {
-            manifest
-                .native_tools
-                .iter()
-                .find(|declaration| declaration.tool_name == tool_name)
-        })
-        .ok_or_else(|| {
-            format!("no permission rule covers the native tool `{tool_name}`, so it always asks")
-        })?;
+    let declaration = declared_tool(state, plugin_id, tool_name).ok_or_else(|| {
+        format!("no permission rule covers the native tool `{tool_name}`, so it always asks")
+    })?;
     input
         .and_then(|input| policy_operation(declaration, input))
         .ok_or_else(|| {
@@ -236,33 +317,27 @@ fn declared_operation(
         })
 }
 
-async fn agent_decision(
+/// The answer of a session's agent policy.
+struct Evaluation {
+    response: bcode_agent_profile::EvaluateToolCallResponse,
+    /// The agent declares itself read-only; only looked up for an uncertain answer.
+    read_only: bool,
+}
+
+/// Evaluate `operation` of a native tool under the session's agent.
+///
+/// # Errors
+/// When the policy could not be evaluated: whether the agent refuses instead of asking.
+async fn evaluate(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
-    plugin_id: &str,
-    approval: &HarnessInteraction,
-    input: Option<&serde_json::Value>,
-) -> Option<AgentAnswer> {
-    let tool_name = approval.tool_name.as_deref().unwrap_or("native_tool");
-    let operation = declared_operation(state, plugin_id, approval, input);
-    let unjudged = operation.as_ref().err().cloned();
-    // A call that no rule can judge is only asked about to learn whether anybody answers; what
-    // the policy decides about it is not used.
-    let operation = operation.unwrap_or(ToolPolicyOperation::Mutating);
+    tool_name: &str,
+    operation: ToolPolicyOperation,
+) -> Result<Evaluation, bool> {
     let config = state.session_config(session_id).await;
-    let refused = |why: &str| AgentAnswer {
-        approved: false,
-        // None of the refusals made here depends on how the call is written.
-        reason: Some(bcode_agent_profile::refusal_without_asking(
-            why,
-            bcode_agent_profile::UnaskedCall::Unavailable,
-        )),
-    };
     let Ok(selection) = state.sessions.current_runtime_selection(session_id).await else {
         // Which agent asks is unknown, so the setting of the default agent decides.
-        return config
-            .refuses_instead_of_asking("build")
-            .then(|| refused(crate::POLICY_UNAVAILABLE));
+        return Err(config.refuses_instead_of_asking("build"));
     };
     let agent_id = selection.agent_id.unwrap_or_else(|| "build".to_owned());
     let cwd = state
@@ -286,7 +361,6 @@ async fn agent_decision(
             .ok()
             .map(Box::new),
     };
-    let never_asks = config.refuses_instead_of_asking(&agent_id);
     let response = crate::call_agent_profile::<
         bcode_agent_profile::contract::client::EvaluateToolCallEndpoint,
     >(
@@ -294,31 +368,70 @@ async fn agent_decision(
         bcode_agent_profile::wire::evaluate_tool_call_request(request),
     )
     .await
-    .map(bcode_agent_profile::EvaluateToolCallResponse::from);
-    let Ok(response) = response else {
-        return never_asks.then(|| refused(crate::POLICY_UNAVAILABLE));
-    };
-    if let Some(why) = unjudged {
-        return response.never_asks.then(|| refused(&why));
-    }
-    // A denial that holds only because the policy cannot tell exactly what the command does is
-    // the person's call, so permission bypass allows it.
+    .map(bcode_agent_profile::EvaluateToolCallResponse::from)
+    .map_err(|_| config.refuses_instead_of_asking(&agent_id))?;
     let read_only = response.uncertain
         && crate::agent_declares_read_only(state, Some(&config), &agent_id).await;
-    let approved = match response.interactive_decision(read_only) {
-        AgentDecision::Allow => true,
-        AgentDecision::Deny => false,
-        AgentDecision::Ask => return None,
-    };
-    let reason = response.reason.or_else(|| {
+    Ok(Evaluation {
+        response,
+        read_only,
+    })
+}
+
+/// Why the policy answered as it did, in its own words or by the rule that matched.
+fn policy_reason(response: bcode_agent_profile::EvaluateToolCallResponse) -> Option<String> {
+    response.reason.or_else(|| {
         response.shell.map(|shell| {
             format!(
                 "`{}` is not allowed by the agent rule `{}`",
                 shell.subject, shell.matched_rule
             )
         })
-    });
-    Some(AgentAnswer { approved, reason })
+    })
+}
+
+async fn agent_decision(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    plugin_id: &str,
+    approval: &HarnessInteraction,
+    input: Option<&serde_json::Value>,
+) -> Option<AgentAnswer> {
+    let tool_name = approval.tool_name.as_deref().unwrap_or("native_tool");
+    let operation = declared_operation(state, plugin_id, approval, input);
+    let unjudged = operation.as_ref().err().cloned();
+    // A call that no rule can judge is only asked about to learn whether anybody answers; what
+    // the policy decides about it is not used.
+    let operation = operation.unwrap_or(ToolPolicyOperation::Mutating);
+    let refused = |why: &str| AgentAnswer {
+        approved: false,
+        // None of the refusals made here depends on how the call is written.
+        reason: Some(bcode_agent_profile::refusal_without_asking(
+            why,
+            bcode_agent_profile::UnaskedCall::Unavailable,
+        )),
+    };
+    let Evaluation {
+        response,
+        read_only,
+    } = match evaluate(state, session_id, tool_name, operation).await {
+        Ok(evaluation) => evaluation,
+        Err(never_asks) => return never_asks.then(|| refused(crate::POLICY_UNAVAILABLE)),
+    };
+    if let Some(why) = unjudged {
+        return response.never_asks.then(|| refused(&why));
+    }
+    // A denial that holds only because the policy cannot tell exactly what the command does is
+    // the person's call, so permission bypass allows it.
+    let approved = match response.interactive_decision(read_only) {
+        AgentDecision::Allow => true,
+        AgentDecision::Deny => false,
+        AgentDecision::Ask => return None,
+    };
+    Some(AgentAnswer {
+        approved,
+        reason: policy_reason(response),
+    })
 }
 
 #[cfg(test)]

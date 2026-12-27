@@ -211,6 +211,18 @@ A native conversation uses the same Bcode agents as any conversation:
   cover, is left for the user, or refused with the reason when
   [nobody attends the agent](permissions.md#agents-that-nobody-attends). Permission bypass approves every native approval without
   consulting the agent's policy, overriding its denials, exactly as for Bcode's own tools.
+* A native agent does not ask for what its own permission settings allow. Claude Code therefore
+  reports every native tool call to Bcode before its settings apply (a `PreToolUse` hook that the
+  plugin registers), and the call waits for the daemon's verdict. What the conversation's agent
+  denies is refused with the reason, also when an allow rule, `acceptEdits`, `bypassPermissions` or a
+  hook of the user's Claude Code settings would run it. A call that the rules cannot judge for
+  certain becomes an ordinary native approval. Everything else is left to Claude Code's settings:
+  Bcode's rules only take away here, so a rule that says `ask` does not ask again for what those
+  settings allow. Permission bypass, tools without a `[[native_tools]]` declaration, bridged Bcode
+  tools and Claude Code's own plan file in plan mode are left to them too. A waiting call is carried
+  beside an observation page (`native_calls`) and its verdict by the next request
+  (`native_verdicts`); neither is recorded. When no verdict comes, Claude Code refuses the call.
+  Codex and Antigravity still report only what they ask to approve.
 * The daemon keeps a decision until its answer is recorded. A delivery that fails is logged without
   contents and tried again with the same response identity, with a pause that grows from 250
   milliseconds to 30 seconds. Meanwhile the user may answer the request too. When the session steps

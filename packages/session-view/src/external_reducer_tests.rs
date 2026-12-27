@@ -192,6 +192,7 @@ impl Fixture {
                     status: idle(),
                     live: Vec::new(),
                     approval_inputs: Vec::new(),
+                    native_calls: Vec::new(),
                 },
                 host_decisions: Vec::new(),
             },

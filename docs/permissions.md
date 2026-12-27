@@ -145,6 +145,17 @@ agents that it holds for.
   message it gets. In a run without further messages it never sees it. Claude Code gets the reason
   with the refusal.
 
+### Deny rules and the settings of native agents
+
+A native agent has permission settings of its own, and does not ask for what they allow. What your
+rules `deny` holds all the same in Claude Code sessions: Claude Code reports each call to Bcode before
+its own settings apply, and is refused what the agent of the session denies. That includes `plan`,
+whose rules deny edits and every command that they do not list. Rules that say `ask` or `allow` add
+nothing there: what Claude Code's settings allow runs without a question.
+
+Codex and Antigravity report only what they ask to approve, so rules do not reach what their own
+settings allow. See [managed external sessions](managed-external-sessions.md#agents-in-native-conversations).
+
 ### Requests of native agents
 
 `bcode permission list`, `approve` and `deny` include the approvals that native agents of managed

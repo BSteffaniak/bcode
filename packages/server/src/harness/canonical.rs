@@ -992,6 +992,24 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
             }
         });
     }
+    async fn judge_native_calls(
+        &self,
+        owner: &HarnessOwner,
+        calls: &[bcode_harness_models::HarnessNativeCall],
+    ) -> Vec<bcode_harness_models::HarnessNativeVerdict> {
+        let selected = async {
+            let state = self.state()?;
+            Self::local_owner(&state, owner)?;
+            let plugin_id = self.selected(owner).await?.instance.plugin_id;
+            Ok::<_, ManagedHarnessError>((state, plugin_id))
+        };
+        match selected.await {
+            Ok((state, plugin_id)) => {
+                super::native_policy::judge_calls(&state, owner.session_id, &plugin_id, calls).await
+            }
+            Err(_) => super::native_policy::ask_for_calls(calls),
+        }
+    }
     async fn publish_live(&self, owner: &HarnessOwner, page: &HarnessObservationPage) {
         let Ok(state) = self.state() else {
             return;

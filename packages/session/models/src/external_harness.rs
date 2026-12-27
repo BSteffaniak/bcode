@@ -1132,6 +1132,9 @@ impl ExternalHarnessOperation {
         if !page.approval_inputs.is_empty() {
             return Err("transient approval inputs must be stripped before commit".into());
         }
+        if !page.native_calls.is_empty() {
+            return Err("transient native calls must be stripped before commit".into());
+        }
         HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: "canonical-page".into(),
@@ -1368,6 +1371,7 @@ mod native_parity_tests {
             },
             live: Vec::new(),
             approval_inputs: Vec::new(),
+            native_calls: Vec::new(),
         }
     }
 

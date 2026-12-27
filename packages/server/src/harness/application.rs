@@ -227,7 +227,11 @@ impl<'a, S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessAppli
         drop(ownership);
         drop(canonical);
         drop(observer);
-        Ok(page.observations.len() + page.hydration_requests.len() + page.live.len())
+        // Native calls wait for the next request, which carries their verdicts.
+        Ok(page.observations.len()
+            + page.hydration_requests.len()
+            + page.live.len()
+            + page.native_calls.len())
     }
 
     /// Resolve the full durable managed owner, whether pre-open, prepared or confirmed.

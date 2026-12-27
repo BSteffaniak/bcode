@@ -90,7 +90,11 @@ struct State {
 impl State {
     fn settlement(&self) -> Settlement {
         let snapshot = self.lifecycle.snapshot();
-        if !self.callbacks.is_empty() && snapshot != Settlement::Uncertain {
+        let waits = self
+            .callbacks
+            .values()
+            .any(|request| !matches!(request, CallbackRequest::HookCallback { .. }));
+        if waits && snapshot != Settlement::Uncertain {
             Settlement::RequiresAction
         } else {
             snapshot
@@ -641,7 +645,7 @@ impl ClaudeClient {
     pub fn can_submit_next_turn(&self) -> bool {
         let state = self.shared.lock();
         state.fault.is_none()
-            && state.callbacks.values().all(is_mcp_catalog)
+            && state.callbacks.values().all(waits_for_host)
             && state.lifecycle.can_submit()
     }
     /// Release process-local attribution only after host-acknowledged terminal and
@@ -710,6 +714,20 @@ impl ClaudeClient {
     /// Returns a configuration error for repeated initialization, transport/protocol error otherwise.
     pub async fn initialize(&self) -> Result<Value, Error> {
         self.request(ControlRequest::Initialize { hooks: None })
+            .await?
+            .wait()
+            .await
+    }
+    /// Like [`Self::initialize`], with the hooks to register. Their callbacks arrive as
+    /// [`CallbackRequest::HookCallback`]. They wait for the host, not for a person: an unanswered
+    /// one neither asks for attention nor keeps the session from taking a message.
+    /// # Errors
+    /// Same errors as [`Self::initialize`].
+    pub async fn initialize_with_hooks(
+        &self,
+        hooks: BTreeMap<String, Vec<crate::HookMatcher>>,
+    ) -> Result<Value, Error> {
+        self.request(ControlRequest::Initialize { hooks: Some(hooks) })
             .await?
             .wait()
             .await
@@ -977,7 +995,7 @@ impl ClaudeClient {
             if let Some(fault) = state.fault {
                 return Err(fault.error());
             }
-            if !state.lifecycle.can_submit() || !state.callbacks.values().all(is_mcp_catalog) {
+            if !state.lifecycle.can_submit() || !state.callbacks.values().all(waits_for_host) {
                 return Err(Error::Busy);
             }
             if state
@@ -1025,7 +1043,11 @@ impl ClaudeClient {
                 .get(request_id)
                 .ok_or(Error::StaleCallback)?;
             let body = if matches!(response, CallbackResponse::Error) {
-                json!({"subtype":"error","request_id":request_id,"error":"host rejected callback"})
+                rejection(
+                    request_id,
+                    matches!(request, CallbackRequest::HookCallback { .. }),
+                    "host rejected callback",
+                )
             } else {
                 json!({"subtype":"success","request_id":request_id,"response":response.payload(request)?})
             };
@@ -1239,6 +1261,11 @@ fn is_mcp_catalog(request: &CallbackRequest) -> bool {
         if message["jsonrpc"] == "2.0" && message["method"] == "tools/list")
 }
 
+/// Whether the host answers `request` by itself, soon and without a person.
+fn waits_for_host(request: &CallbackRequest) -> bool {
+    is_mcp_catalog(request) || matches!(request, CallbackRequest::HookCallback { .. })
+}
+
 fn sdk_catalog_changed(id: &str, server: &str) -> Value {
     json!({"type":"control_request", "request_id":id,
         "request":{"subtype":"mcp_message", "server_name":server,
@@ -1352,7 +1379,9 @@ fn handle_control_request(
     // A request the adapter cannot serve is refused, so the native agent never waits on it.
     let Some(request) = request.filter(|_| state.callbacks.len() < shared.limits.active_callbacks)
     else {
-        let _ = shared.enqueue(&control_error(id), None);
+        let hook =
+            value.pointer("/request/subtype").and_then(Value::as_str) == Some("hook_callback");
+        let _ = shared.enqueue(&control_error(id, hook), None);
         return send_event(events, skipped_frame(refusal, value.get("request")), 64);
     };
     record_sdk_metadata(&request, shared);
@@ -1367,7 +1396,7 @@ fn handle_control_request(
         let _written = shared.enqueue(&response, None)?;
         return Ok(());
     }
-    if !is_mcp_catalog(&request) {
+    if !waits_for_host(&request) {
         state.lifecycle.attention();
     }
     state.callbacks.insert(id.to_owned(), request.clone());
@@ -1398,11 +1427,22 @@ fn remember_skipped_tools(state: &mut State, value: &Value) {
     }
 }
 
-/// A refusal of native control request `id`.
-fn control_error(id: &str) -> Value {
-    json!({"type":"control_response","response":{"subtype":"error","request_id":id,
-        "error":"unsupported by this host"}})
+/// A refusal of native control request `id`, which is the callback of a `hook` or not.
+fn control_error(id: &str, hook: bool) -> Value {
+    json!({"type":"control_response","response":rejection(id, hook, "unsupported by this host")})
 }
+
+/// The body that rejects native control request `id`. Claude Code runs the tool of a hook that is
+/// answered with an error, so a hook gets a denial instead.
+fn rejection(id: &str, hook: bool, error: &str) -> Value {
+    if hook && let CallbackResponse::Hook { output } = CallbackResponse::deny_tool(HOOK_REJECTED) {
+        json!({"subtype":"success","request_id":id,"response":output})
+    } else {
+        json!({"subtype":"error","request_id":id,"error":error})
+    }
+}
+/// Said to the native agent when nobody could judge its tool call.
+const HOOK_REJECTED: &str = "Bcode could not check its permission rules for this call; try again";
 
 #[cfg(test)]
 fn route(value: Value, shared: &Shared, events: &EventSender) -> Result<(), Error> {
@@ -2217,6 +2257,68 @@ mod next_turn_tests {
         assert!(!agent.takes_a_message(), "it waits for an answer");
         agent.client.shared.lock().callbacks.remove("approval");
         assert!(agent.takes_a_message());
+    }
+
+    #[test]
+    fn a_waiting_hook_asks_nobody_for_attention() {
+        let agent = Agent::new(VerifiedSessionState);
+        agent.give(MESSAGE);
+        agent.says(turn_with_a_background_command());
+        let before = agent.client.settlement();
+        assert_ne!(before, Settlement::RequiresAction);
+        agent.says([json!({"type":"control_request","request_id":"hook",
+            "request":{"subtype":"hook_callback","callback_id":"rules","input":{}}})]);
+        assert!(agent.client.shared.lock().callbacks.contains_key("hook"));
+        assert_eq!(agent.client.settlement(), before);
+        assert!(agent.takes_a_message());
+    }
+}
+
+/// Claude Code runs the tool of a hook that gets an error, so no hook ever gets one.
+#[cfg(test)]
+mod hook_rejection_tests {
+    use super::*;
+
+    fn hook(id: &str) -> Value {
+        json!({"type":"control_request","request_id":id,
+            "request":{"subtype":"hook_callback","callback_id":"rules","input":{}}})
+    }
+
+    fn denies(written: &mut mpsc::Receiver<Write>, id: &str) {
+        let frame: Value = serde_json::from_slice(&written.try_recv().unwrap().frame).unwrap();
+        let response = &frame["response"];
+        assert_eq!(response["subtype"], "success");
+        assert_eq!(response["request_id"], id);
+        assert_eq!(
+            response["response"]["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hook_that_cannot_be_served_denies_its_tool() {
+        let (client, mut written) = sdk_handshake_tests::handshake_transport();
+        let (events, _received) = event_channel(1 << 20);
+        let unreadable = json!({"type":"control_request","request_id":"unreadable",
+            "request":{"subtype":"hook_callback","input":{}}});
+        route(unreadable, &client.shared, &events).unwrap();
+        denies(&mut written, "unreadable");
+
+        for index in 0..client.shared.limits.active_callbacks {
+            route(hook(&index.to_string()), &client.shared, &events).unwrap();
+        }
+        assert!(written.try_recv().is_err(), "these wait for the host");
+        route(hook("excess"), &client.shared, &events).unwrap();
+        denies(&mut written, "excess");
+
+        let host = client.clone();
+        let rejected =
+            tokio::spawn(async move { host.respond("0", CallbackResponse::Error).await });
+        while written.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        denies(&mut written, "0");
+        rejected.abort();
     }
 }
 

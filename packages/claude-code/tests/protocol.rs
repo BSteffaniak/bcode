@@ -23,10 +23,20 @@ fn outbound_controls_match_pinned_protocol() {
     assert_eq!(
         serde_json::to_value(HookMatcher {
             matcher: Some("Read".into()),
-            callback_ids: vec!["hook_1".into()]
+            callback_ids: vec!["hook_1".into()],
+            timeout: None,
         })
         .expect("encode"),
         json!({"matcher":"Read","hookCallbackIds":["hook_1"]})
+    );
+    assert_eq!(
+        serde_json::to_value(HookMatcher {
+            matcher: None,
+            callback_ids: vec!["hook_1".into()],
+            timeout: Some(600),
+        })
+        .expect("encode"),
+        json!({"matcher":null,"hookCallbackIds":["hook_1"],"timeout":600})
     );
 }
 

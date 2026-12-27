@@ -1014,6 +1014,7 @@ fn page(owner: &ExternalHarnessOwner) -> HarnessObservationPage {
     HarnessObservationPage {
         live: Vec::new(),
         approval_inputs: Vec::new(),
+        native_calls: Vec::new(),
         retention: None,
         hydration_requests: Vec::new(),
         inventory_page: None,

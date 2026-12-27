@@ -207,6 +207,7 @@ impl Host {
                 after: self.after.clone(),
                 limit: 32,
                 wait_millis: 0,
+                native_verdicts: Vec::new(),
             };
             let HarnessServiceResponseKind::Observations { response: page } = self
                 .stream
@@ -220,6 +221,7 @@ impl Host {
             }
             let page = HarnessObservationPage {
                 approval_inputs: Vec::new(),
+                native_calls: Vec::new(),
                 ..page
             };
             self.sessions

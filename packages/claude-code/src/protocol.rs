@@ -67,6 +67,9 @@ pub struct HookMatcher {
     pub matcher: Option<String>,
     #[serde(rename = "hookCallbackIds")]
     pub callback_ids: Vec<String>,
+    /// Seconds that the native agent waits for an answer; `None` leaves its own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
 }
 /// Bounded native callbacks. `AskUserQuestion` is a `CanUseTool` request, not a Bcode tool.
 #[derive(Clone, Debug, Deserialize)]
@@ -89,6 +92,9 @@ pub enum CallbackRequest {
 }
 /// Callback responses are matched against the original callback variant, except `Error`, which
 /// rejects the callback with an error and is accepted for every request kind.
+///
+/// Claude Code runs the tool of a hook that is answered with an error, so `Error` denies the tool
+/// there.
 #[derive(Clone, Debug)]
 pub enum CallbackResponse {
     Allow {
@@ -109,6 +115,17 @@ pub enum CallbackResponse {
     Error,
 }
 impl CallbackResponse {
+    /// The answer to a `PreToolUse` hook that denies the tool, whatever native settings allow.
+    #[must_use]
+    pub fn deny_tool(reason: &str) -> Self {
+        Self::Hook {
+            output: serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }}),
+        }
+    }
     pub(crate) fn payload(self, request: &CallbackRequest) -> Result<Value, Error> {
         use serde_json::json;
         match (self, request) {

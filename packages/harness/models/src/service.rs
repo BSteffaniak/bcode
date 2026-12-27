@@ -283,10 +283,11 @@ impl HarnessRequest {
 
 impl HarnessObservationPage {
     /// Validate optional retention, hydration requests, non-atomic inventory progress, live
-    /// updates, whole approval inputs and the page's encoded size.
+    /// updates, whole approval inputs, native calls and the page's encoded size.
     /// # Errors
     /// Rejects excessive/duplicate requests, malformed metadata or live updates, approval inputs
-    /// that are excessive or belong to no approval of the page, mismatched
+    /// that are excessive or belong to no approval of the page, excessive or repeated native
+    /// calls, mismatched
     /// digest, observations that cannot be digested when `retention` is present, or an
     /// oversized page.
     pub fn validate_retention(&self) -> Result<(), HarnessContractError> {
@@ -313,7 +314,29 @@ impl HarnessObservationPage {
         }
         crate::validate_live_updates(&self.live)?;
         self.validate_approval_inputs()?;
+        self.validate_native_calls()?;
         wire(self, MAX_HARNESS_WIRE_BYTES)
+    }
+
+    /// Native calls are bounded together and have identities of their own.
+    fn validate_native_calls(&self) -> Result<(), HarnessContractError> {
+        if self.native_calls.len() > crate::MAX_HARNESS_NATIVE_CALLS {
+            return Err(HarnessContractError::BoundsExceeded);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut bytes = 0_usize;
+        for call in &self.native_calls {
+            id(&call.call_id)?;
+            id(&call.tool_name)?;
+            bytes = bytes.saturating_add(call.input_json.len());
+            if !seen.insert(&call.call_id) {
+                return Err(HarnessContractError::InvalidShape);
+            }
+        }
+        if bytes > crate::MAX_HARNESS_NATIVE_CALL_BYTES {
+            return Err(HarnessContractError::BoundsExceeded);
+        }
+        Ok(())
     }
 
     /// Whole approval inputs are bounded together, and each belongs to one approval of this page.
@@ -676,6 +699,13 @@ fn validate_observe(
     validate_target_instance(&value.target, instance)?;
     if let Some(retention) = &value.retention {
         retention.validate_for(value.target.session_id(), value.target.generation())?;
+    }
+    if value.native_verdicts.len() > crate::MAX_HARNESS_NATIVE_CALLS {
+        return Err(HarnessContractError::BoundsExceeded);
+    }
+    for verdict in &value.native_verdicts {
+        id(&verdict.call_id)?;
+        verdict.reason.as_deref().map_or(Ok(()), crate::reason)?;
     }
     Ok(())
 }

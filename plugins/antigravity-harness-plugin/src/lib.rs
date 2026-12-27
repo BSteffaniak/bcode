@@ -1460,6 +1460,7 @@ impl PluginState {
             return Ok(HarnessServiceResponseKind::Observations {
                 response: HarnessObservationPage {
                     approval_inputs: Vec::new(),
+                    native_calls: Vec::new(),
                     live,
                     retention: None,
                     hydration_requests,
@@ -1479,6 +1480,7 @@ impl PluginState {
         ));
         let page = HarnessObservationPage {
             approval_inputs: Vec::new(),
+            native_calls: Vec::new(),
             live,
             retention,
             hydration_requests,

@@ -186,6 +186,7 @@ impl super::ManagedHarnessTransport for AttachmentPollTransport {
                 response: HarnessObservationPage {
                     live: Vec::new(),
                     approval_inputs: Vec::new(),
+                    native_calls: Vec::new(),
                     retention: None,
                     hydration_requests: Vec::new(),
                     inventory_page: None,
@@ -502,6 +503,7 @@ fn confirmation_question_page(
     HarnessObservationPage {
         live: Vec::new(),
         approval_inputs: Vec::new(),
+        native_calls: Vec::new(),
         retention: None,
         hydration_requests: vec![],
         inventory_page: None,
@@ -633,6 +635,7 @@ async fn assert_settlement_cursor(
     let next = HarnessObservationPage {
         live: Vec::new(),
         approval_inputs: Vec::new(),
+        native_calls: Vec::new(),
         retention: None,
         hydration_requests: vec![],
         inventory_page: None,
@@ -727,6 +730,7 @@ impl CursorResetTransport {
                 HarnessObservationPage {
                     live: Vec::new(),
                     approval_inputs: Vec::new(),
+                    native_calls: Vec::new(),
                     retention: Some(retention),
                     hydration_requests: Vec::new(),
                     inventory_page: None,
@@ -742,6 +746,7 @@ impl CursorResetTransport {
                 HarnessObservationPage {
                     live: Vec::new(),
                     approval_inputs: Vec::new(),
+                    native_calls: Vec::new(),
                     retention: None,
                     hydration_requests: Vec::new(),
                     inventory_page: None,
@@ -757,6 +762,7 @@ impl CursorResetTransport {
                 HarnessObservationPage {
                     live: Vec::new(),
                     approval_inputs: Vec::new(),
+                    native_calls: Vec::new(),
                     retention: None,
                     hydration_requests: Vec::new(),
                     inventory_page: None,
@@ -950,6 +956,7 @@ fn retained_page(
     HarnessObservationPage {
         live: Vec::new(),
         approval_inputs: Vec::new(),
+        native_calls: Vec::new(),
         retention: Some(HarnessRetentionPage {
             connection_id: "connection".into(),
             page_id: format!("page-{number}"),

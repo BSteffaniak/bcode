@@ -4177,6 +4177,7 @@ impl SessionDb {
         let mut page = HarnessObservationPage {
             live: Vec::new(),
             approval_inputs: Vec::new(),
+            native_calls: Vec::new(),
             retention: None,
             hydration_requests: Vec::new(),
             inventory_page: None,
@@ -4587,6 +4588,7 @@ impl SessionDb {
         let mut page = HarnessObservationPage {
             live: Vec::new(),
             approval_inputs: Vec::new(),
+            native_calls: Vec::new(),
             retention: None,
             hydration_requests: Vec::new(),
             inventory_page: None,

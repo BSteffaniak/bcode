@@ -280,6 +280,7 @@ fn live_sidecar_is_bounded_and_excluded_from_the_retention_digest() {
         completeness: HarnessCompleteness::Partial,
         status: status(),
         approval_inputs: Vec::new(),
+        native_calls: Vec::new(),
         live: vec![HarnessLiveUpdate {
             stream: HarnessLiveStream::Text,
             segment_id: "segment".into(),
@@ -308,6 +309,29 @@ fn live_sidecar_is_bounded_and_excluded_from_the_retention_digest() {
         Err(HarnessContractError::InvalidShape)
     );
     page.approval_inputs.clear();
+    // A verdict names its call, so no two calls share an identity.
+    let call = HarnessNativeCall {
+        call_id: "call".into(),
+        tool_name: "Bash".into(),
+        input_json: "{}".into(),
+    };
+    page.native_calls = vec![call.clone()];
+    assert!(page.validate_retention().is_ok());
+    page.native_calls.push(call);
+    assert_eq!(
+        page.validate_retention(),
+        Err(HarnessContractError::InvalidShape)
+    );
+    page.native_calls = vec![HarnessNativeCall {
+        call_id: "call".into(),
+        tool_name: "Bash".into(),
+        input_json: "x".repeat(MAX_HARNESS_NATIVE_CALL_BYTES + 1),
+    }];
+    assert_eq!(
+        page.validate_retention(),
+        Err(HarnessContractError::BoundsExceeded)
+    );
+    page.native_calls.clear();
     let mut encoded = serde_json::to_value(&page).unwrap();
     encoded.as_object_mut().unwrap().remove("live");
     let decoded: HarnessObservationPage = serde_json::from_value(encoded).unwrap();

@@ -333,6 +333,7 @@ impl ManagedHarnessStore for Store {
             std::task::Poll::Ready(Ok(HarnessObservationPage {
                 live: Vec::new(),
                 approval_inputs: Vec::new(),
+                native_calls: Vec::new(),
                 retention: None,
                 hydration_requests: vec![],
                 inventory_page: None,
@@ -989,4 +990,63 @@ async fn offline_history_and_invalid_bounds_never_contact_native() {
         ManagedHarnessError::Invalid
     );
     assert_eq!(native.0.load(Ordering::SeqCst), 0);
+}
+
+/// A plugin whose native agent holds one tool call back until a request carries its verdict.
+#[derive(Clone, Default)]
+struct HeldCall(Arc<Mutex<Vec<Vec<HarnessNativeVerdict>>>>);
+impl ManagedHarnessTransport for HeldCall {
+    async fn invoke(
+        &self,
+        request: &HarnessRequest,
+    ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
+        std::future::ready(()).await;
+        let HarnessRequestKind::Observe { request: observe } = &request.kind else {
+            return Err(ManagedHarnessError::Invalid);
+        };
+        let judged = {
+            let mut received = self.0.lock().unwrap();
+            received.push(observe.native_verdicts.clone());
+            received.iter().any(|verdicts| !verdicts.is_empty())
+        };
+        let mut page = Store::new()
+            .history(SessionId::new(), None, 1)
+            .await
+            .unwrap();
+        if !judged {
+            page.native_calls.push(HarnessNativeCall {
+                call_id: "call".into(),
+                tool_name: "Bash".into(),
+                input_json: "{}".into(),
+            });
+        }
+        Ok(HarnessServiceResponse {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: request.request_id.clone(),
+            operation: HarnessOperation::Observe,
+            kind: HarnessServiceResponseKind::Observations { response: page },
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_next_request_carries_the_verdict_for_a_held_native_call() {
+    let store = Store::new();
+    let owner = store.owner.clone();
+    let native = HeldCall::default();
+    let runtime = ManagedHarnessRuntime::new(store, native.clone());
+    for (poll, waits) in [("first", true), ("second", false), ("third", false)] {
+        let page = runtime
+            .observe(&owner, poll.into(), None, 1, 0)
+            .await
+            .unwrap();
+        assert_eq!(!page.native_calls.is_empty(), waits, "{poll}");
+    }
+    let received = native.0.lock().unwrap().clone();
+    // A store without rules has the native agent ask, and never lets the call pass unjudged.
+    assert_eq!(received[0], []);
+    assert_eq!(received[1].len(), 1);
+    assert_eq!(received[1][0].call_id, "call");
+    assert_eq!(received[1][0].decision, HarnessNativeVerdictKind::Ask);
+    assert_eq!(received[2], []);
 }

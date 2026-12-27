@@ -9,8 +9,8 @@ use bcode_config::{HarnessToolExposureOverride, ManagedToolExposureMode};
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessAuthBinding, HarnessAuthCustody, HarnessCapabilities,
     HarnessCapability, HarnessCompleteness, HarnessInstance, HarnessInteraction,
-    HarnessInteractionKind, HarnessObservation, HarnessObservationKind, HarnessRequest,
-    HarnessRequestKind, HarnessSupportLevel,
+    HarnessInteractionKind, HarnessNativeCall, HarnessNativeVerdictKind, HarnessObservation,
+    HarnessObservationKind, HarnessRequest, HarnessRequestKind, HarnessSupportLevel,
 };
 use bcode_session_models::external_harness::{HostApprovalAuthority, HostApprovalDecision};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -902,5 +902,89 @@ async fn an_approval_is_refused_when_the_agent_of_the_session_cannot_be_read() {
     assert_eq!(unattended.len(), 1);
     let reason = unasked_reason(&unattended[0]);
     assert!(reason.contains(crate::POLICY_UNAVAILABLE), "{reason}");
+    drop(state);
+}
+
+/// What the host says about calls of Claude Code that wait before its own settings apply.
+async fn judged(
+    state: &Arc<ServerState>,
+    session: SessionId,
+    calls: &[(&str, serde_json::Value)],
+) -> Vec<(HarnessNativeVerdictKind, Option<String>)> {
+    let calls: Vec<HarnessNativeCall> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (tool, input))| HarnessNativeCall {
+            call_id: format!("call-{index}"),
+            tool_name: (*tool).to_owned(),
+            input_json: input.to_string(),
+        })
+        .collect();
+    let verdicts =
+        crate::harness::native_policy::judge_calls(state, session, CLAUDE_PLUGIN_ID, &calls).await;
+    assert!(
+        verdicts
+            .iter()
+            .map(|verdict| &verdict.call_id)
+            .eq(calls.iter().map(|call| &call.call_id))
+    );
+    verdicts
+        .into_iter()
+        .map(|verdict| (verdict.decision, verdict.reason))
+        .collect()
+}
+
+#[tokio::test]
+async fn native_calls_that_ask_nobody_still_meet_the_deny_rules() {
+    use HarnessNativeVerdictKind::{Ask, Deny, Pass};
+    let (_root, state, session) = approvals_fixture().await;
+    let rules =
+        format!("{BUILD_RULES}write = {{ \"**\" = \"allow\", \"**/secret\" = \"deny\" }}\n");
+    let bash = |command: &str| ("Bash", serde_json::json!({ "command": command }));
+    let calls = [
+        bash("ls"),
+        bash("rm x"),
+        bash("ls && rm x"),
+        bash("curl https://x.test"),
+        bash("rm $(cat list"),
+        ("Bash", serde_json::json!({})),
+        ("Write", serde_json::json!({ "file_path": "secret" })),
+        ("Task", serde_json::json!({})),
+    ];
+    configure_rules(&state, session, &rules).await;
+    let verdicts = judged(&state, session, &calls).await;
+    let decisions: Vec<_> = verdicts.iter().map(|(decision, _)| *decision).collect();
+    // What a rule asks about or allows is left to Claude Code; what no rule can judge is asked.
+    assert_eq!(decisions, [Pass, Deny, Deny, Pass, Ask, Ask, Deny, Pass]);
+    for (decision, reason) in &verdicts {
+        assert_eq!(reason.is_some(), *decision == Deny, "{verdicts:?}");
+    }
+    assert!(
+        verdicts[1]
+            .1
+            .as_deref()
+            .is_some_and(|reason| reason.contains("rm"))
+    );
+
+    // Refusing instead of asking makes no question of a rule a denial of the native settings.
+    let unattended = format!("{rules}refuse_instead_of_asking = true\n");
+    configure_rules(&state, session, &unattended).await;
+    let unattended = judged(&state, session, &calls[..4]).await;
+    assert_eq!(
+        unattended
+            .iter()
+            .map(|(decision, _)| *decision)
+            .collect::<Vec<_>>(),
+        [Pass, Deny, Deny, Pass]
+    );
+
+    crate::permission_mode::set(
+        &state,
+        session,
+        bcode_session_models::TurnPermissionMode::Bypass,
+    )
+    .await;
+    let bypassed = judged(&state, session, &calls).await;
+    assert!(bypassed.iter().all(|(decision, _)| *decision == Pass));
     drop(state);
 }

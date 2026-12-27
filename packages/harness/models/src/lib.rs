@@ -55,16 +55,17 @@ pub use bpdl::harness::{
     HarnessDeliveryState, HarnessExecutionEvent, HarnessExecutionStatus, HarnessFailure,
     HarnessHydrationReply, HarnessHydrationRequest, HarnessHydrationResolution, HarnessInspection,
     HarnessInstance, HarnessInteraction, HarnessInteractionKind, HarnessInventoryConsistency,
-    HarnessInventoryPage, HarnessLiveStream, HarnessLiveUpdate, HarnessNativeLoginState,
-    HarnessNativeReference, HarnessNativeReferenceKind, HarnessNotificationState,
-    HarnessObservation, HarnessObservationKind, HarnessObservationPage, HarnessObserveRequest,
-    HarnessOpenRequest, HarnessOperation, HarnessPermissionMode, HarnessPlacement,
-    HarnessPreparedSession, HarnessReceipt, HarnessReconcileRequest, HarnessReconciliation,
-    HarnessRequest, HarnessRequestKind, HarnessResponse, HarnessResponseValue,
-    HarnessRetentionContext, HarnessRetentionPage, HarnessServiceResponse,
-    HarnessServiceResponseKind, HarnessSessionBinding, HarnessSessionSetting, HarnessSessionTarget,
-    HarnessSubmission, HarnessSupportLevel, HarnessTerminalDisposition, HarnessTrackingCoverage,
-    HarnessWorkKind, HarnessWorkState, ManagedToolAdvertisement,
+    HarnessInventoryPage, HarnessLiveStream, HarnessLiveUpdate, HarnessNativeCall,
+    HarnessNativeLoginState, HarnessNativeReference, HarnessNativeReferenceKind,
+    HarnessNativeVerdict, HarnessNativeVerdictKind, HarnessNotificationState, HarnessObservation,
+    HarnessObservationKind, HarnessObservationPage, HarnessObserveRequest, HarnessOpenRequest,
+    HarnessOperation, HarnessPermissionMode, HarnessPlacement, HarnessPreparedSession,
+    HarnessReceipt, HarnessReconcileRequest, HarnessReconciliation, HarnessRequest,
+    HarnessRequestKind, HarnessResponse, HarnessResponseValue, HarnessRetentionContext,
+    HarnessRetentionPage, HarnessServiceResponse, HarnessServiceResponseKind,
+    HarnessSessionBinding, HarnessSessionSetting, HarnessSessionTarget, HarnessSubmission,
+    HarnessSupportLevel, HarnessTerminalDisposition, HarnessTrackingCoverage, HarnessWorkKind,
+    HarnessWorkState, ManagedToolAdvertisement,
 };
 /// Interface identity, operations and endpoints of `harness-candidates/v1`.
 pub use bpdl::harness_candidates as candidates_contract;
@@ -142,6 +143,10 @@ pub const MAX_HARNESS_TOOL_INPUT_BYTES: usize = 16 * 1024;
 pub const MAX_HARNESS_PREVIEW_BYTES: usize = 8 * 1024;
 /// Largest total size of the whole approval inputs ([`HarnessApprovalInput`]) in one page.
 pub const MAX_HARNESS_APPROVAL_INPUT_BYTES: usize = 256 * 1024;
+/// Maximum native tool calls ([`HarnessNativeCall`]) in one page.
+pub const MAX_HARNESS_NATIVE_CALLS: usize = MAX_HARNESS_ITEMS;
+/// Largest total size of the encoded native tool calls in one page.
+pub const MAX_HARNESS_NATIVE_CALL_BYTES: usize = 128 * 1024;
 /// Maximum transient live updates carried beside one observation page.
 pub const MAX_HARNESS_LIVE_UPDATES: usize = 128;
 /// Code of the diagnostic with which a harness says that a turn failed because its usage limit is

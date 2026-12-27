@@ -109,6 +109,7 @@ fn native_result_does_not_imply_settlement_and_page_is_bounded() {
             after: None,
             limit: 1,
             wait_millis: 0,
+            native_verdicts: Vec::new(),
         },
     });
     let mut response = HarnessServiceResponse {
@@ -119,6 +120,7 @@ fn native_result_does_not_imply_settlement_and_page_is_bounded() {
             response: HarnessObservationPage {
                 live: Vec::new(),
                 approval_inputs: Vec::new(),
+                native_calls: Vec::new(),
                 retention: None,
                 hydration_requests: Vec::new(),
                 inventory_page: None,
@@ -148,6 +150,7 @@ fn stale_observation_and_duplicate_identity_are_rejected() {
             after: None,
             limit: 2,
             wait_millis: 0,
+            native_verdicts: Vec::new(),
         },
     });
     let mut response = HarnessServiceResponse {
@@ -158,6 +161,7 @@ fn stale_observation_and_duplicate_identity_are_rejected() {
             response: HarnessObservationPage {
                 live: Vec::new(),
                 approval_inputs: Vec::new(),
+                native_calls: Vec::new(),
                 retention: None,
                 hydration_requests: Vec::new(),
                 inventory_page: None,
@@ -313,7 +317,8 @@ fn instance_and_native_binding_cannot_be_substituted() {
                 target: HarnessSessionTarget::Confirmed { session: foreign },
                 after: None,
                 limit: 1,
-                wait_millis: 0
+                wait_millis: 0,
+                native_verdicts: Vec::new(),
             }
         })
         .validate(),
@@ -481,6 +486,7 @@ fn page_transferring_nothing_may_omit_retention_after_an_acknowledged_predecesso
             after: Some("one".into()),
             limit: 4,
             wait_millis: 0,
+            native_verdicts: Vec::new(),
         },
     });
     let page = |observations: Vec<HarnessObservation>, retention| HarnessServiceResponse {
@@ -491,6 +497,7 @@ fn page_transferring_nothing_may_omit_retention_after_an_acknowledged_predecesso
             response: HarnessObservationPage {
                 live: Vec::new(),
                 approval_inputs: Vec::new(),
+                native_calls: Vec::new(),
                 retention,
                 hydration_requests: Vec::new(),
                 inventory_page: None,

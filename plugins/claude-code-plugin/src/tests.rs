@@ -189,6 +189,7 @@ fn observation_ack_boundary_retires_1100_attempts_without_losing_pending_work() 
         gap_page: None,
         acknowledged: None,
         retired_attempts: Vec::new(),
+        native_calls: native_calls::NativeCalls::default(),
     };
     let mut after = None;
     for serial in 0..1100 {
@@ -231,6 +232,7 @@ fn observation_ack_boundary_retires_1100_attempts_without_losing_pending_work() 
             after: after.clone(),
             limit: 32,
             wait_millis: 0,
+            native_verdicts: Vec::new(),
         };
         let HarnessServiceResponseKind::Observations { response: page } = stream
             .observation_page(&prepared, &request, &Settlement::Settled)
@@ -493,6 +495,7 @@ fn eof_observe_request(prepared_target: HarnessSessionTarget) -> HarnessObserveR
         after: None,
         limit: 8,
         wait_millis: 0,
+        native_verdicts: Vec::new(),
     }
 }
 
@@ -517,6 +520,7 @@ fn eof_stream_fixture() -> (HarnessPreparedSession, HarnessSessionTarget, Stream
         gap_page: None,
         acknowledged: None,
         retired_attempts: Vec::new(),
+        native_calls: native_calls::NativeCalls::default(),
     };
     (prepared, prepared_target, stream)
 }
@@ -1018,6 +1022,7 @@ fn bounded_queue_never_silently_evicts_unacknowledged_history() {
         gap_page: None,
         acknowledged: None,
         retired_attempts: Vec::new(),
+        native_calls: native_calls::NativeCalls::default(),
     };
     for _ in 0..MAX_RETAINED_OBSERVATIONS {
         let observations = stream
@@ -1562,6 +1567,7 @@ async fn a_waiting_observe_ends_when_its_call_is_cancelled_or_nothing_is_retaine
                 after: None,
                 limit: 1,
                 wait_millis: 60_000,
+                native_verdicts: Vec::new(),
                 retention: None,
             },
         },
@@ -1591,4 +1597,124 @@ fn documented_examples_are_valid_configuration() {
         let config: config::Config = serde_json::from_value(config).unwrap();
         assert!(config.instances.contains_key("claude"));
     }
+}
+
+/// A stand-in for Claude Code that reports one tool call and keeps the answer.
+const REPORTING_CLAUDE: &str = r#"#!/bin/sh
+case "$1" in
+  --version) echo '2.1.308 (Claude Code)'; exit 0 ;;
+  auth) printf '{"loggedIn":true,"authMethod":"claude.ai","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR"; exit 0 ;;
+esac
+while IFS= read -r frame; do
+  request_id=${frame#*\"request_id\":\"}
+  request_id=${request_id%%\"*}
+  case "$frame" in
+    *'"subtype":"initialize"'*)
+      case "$frame" in *'"PreToolUse"'*'"bcode-deny-rules"'*) ;; *) exit 5 ;; esac
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[],"models":[]}}}\n' "$request_id" ;;
+    *'"type":"user"'*)
+      printf '%s\n' '{"type":"control_request","request_id":"call","request":{"subtype":"hook_callback","callback_id":"bcode-deny-rules","tool_use_id":"toolu","input":{"hook_event_name":"PreToolUse","permission_mode":"default","tool_name":"Bash","tool_input":{"command":"rm x"}}}}' ;;
+    *'"type":"control_response"'*)
+      printf '%s\n' "$frame" > "$CLAUDE_CONFIG_DIR/answer.new"
+      mv "$CLAUDE_CONFIG_DIR/answer.new" "$CLAUDE_CONFIG_DIR/answer" ;;
+  esac
+done
+"#;
+
+#[tokio::test]
+async fn claude_code_gets_the_hosts_denial_of_a_call_it_reports() {
+    use bcode_harness_models::{HarnessNativeVerdict, HarnessNativeVerdictKind};
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let executable = directory.path().join("native");
+    std::fs::write(&executable, REPORTING_CLAUDE).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config_directory = directory.path().join("config");
+    std::fs::create_dir(&config_directory).unwrap();
+    let selected: InstanceConfig = serde_json::from_value(json!({
+        "executable": executable, "config_directory": config_directory,
+        "exact_version": "2.1.308", "verified_native_auth": true,
+    }))
+    .unwrap();
+    let mut instance = harness_instance();
+    instance.executable = executable.to_str().unwrap().into();
+    instance.config_namespace = config_directory.to_str().unwrap().into();
+    instance.auth.credential_namespace = instance.config_namespace.clone();
+    let credential = InvocationCredential::none();
+    let state = tokio::sync::Mutex::new(PluginState::default());
+    let session_id = "00000000-0000-4000-8000-00000000000a";
+    let opened = state
+        .lock()
+        .await
+        .open(
+            &instance,
+            &HarnessOpenRequest {
+                context: None,
+                open_id: "open".into(),
+                session_id: session_id.into(),
+                generation: 1,
+                working_directory: directory.path().to_str().unwrap().into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            },
+            &selected,
+            &credential,
+        )
+        .await
+        .unwrap();
+    let HarnessServiceResponseKind::Prepared { response: prepared } = opened else {
+        panic!("a new session is prepared: {opened:?}");
+    };
+    let target = HarnessSessionTarget::Prepared { session: prepared };
+    state
+        .lock()
+        .await
+        .submit(
+            &instance,
+            &target,
+            &HarnessSubmission {
+                submission_id: "message".into(),
+                attempt_id: "00000000-0000-4000-8000-000000000001".into(),
+                session_id: session_id.into(),
+                generation: 1,
+                text: "remove x".into(),
+                placement: HarnessPlacement::NextTurn,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut verdicts = Vec::new();
+    let answer = config_directory.join("answer");
+    let answered = async {
+        while !answer.exists() {
+            let mut observe = eof_observe_request(target.clone());
+            observe.native_verdicts = std::mem::take(&mut verdicts);
+            let page = state.lock().await.observe(&instance, &observe).unwrap();
+            let HarnessServiceResponseKind::Observations { response: page } = page else {
+                panic!("an observation page: {page:?}");
+            };
+            page.validate_retention().unwrap();
+            verdicts.extend(page.native_calls.iter().map(|call| {
+                assert_eq!(call.tool_name, "Bash");
+                assert_eq!(call.input_json, r#"{"command":"rm x"}"#);
+                HarnessNativeVerdict {
+                    call_id: call.call_id.clone(),
+                    decision: HarnessNativeVerdictKind::Deny,
+                    reason: Some("no removals".into()),
+                }
+            }));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), answered)
+        .await
+        .expect("the answer arrives");
+    let answer: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&answer).unwrap()).unwrap();
+    assert_eq!(answer["response"]["request_id"], "call");
+    let output = &answer["response"]["response"]["hookSpecificOutput"];
+    assert_eq!(output["permissionDecision"], "deny");
+    assert_eq!(output["permissionDecisionReason"], "no removals");
 }

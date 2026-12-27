@@ -391,6 +391,7 @@ fn empty_page(retained: Option<&str>) -> HarnessObservationPage {
         },
         live: Vec::new(),
         approval_inputs: Vec::new(),
+        native_calls: Vec::new(),
     }
 }
 

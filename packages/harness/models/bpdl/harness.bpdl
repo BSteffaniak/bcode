@@ -360,6 +360,29 @@ interface harness {
         input_json: string,
     }
 
+    /// A native tool call that waits for the host's deny rules, before the native agent's own
+    /// permission settings decide about it.
+    @strict
+    record harness-native-call {
+        call_id: string,
+        tool_name: string,
+        /// The input fields that the plugin's `native_tools` read, as compact JSON.
+        input_json: string,
+    }
+
+    /// `pass` leaves a call to the native agent's own settings, `ask` has it ask for permission
+    /// whatever they allow, and `deny` refuses it.
+    enum harness-native-verdict-kind { pass, ask, deny }
+
+    /// What the host's rules say about one waiting native call.
+    @strict
+    record harness-native-verdict {
+        call_id: string,
+        decision: harness-native-verdict-kind,
+        /// Why a call is denied, for the native agent.
+        reason: string?,
+    }
+
     /// Kind of native entity a hydration request names.
     enum harness-native-reference-kind { turn, item, process, agent }
 
@@ -492,6 +515,9 @@ interface harness {
         limit: u16,
         /// Bounded long poll; readers must drain native pipes independently.
         wait_millis: u32,
+        /// Verdicts for calls that the last page carried. One for a call that no longer waits
+        /// changes nothing.
+        @default native_verdicts: list<harness-native-verdict>,
     }
 
     /// Retained control mutation identity. Interrupt acknowledgement is not settlement.
@@ -618,6 +644,9 @@ interface harness {
         /// Transient whole inputs of approvals in this page whose `input_preview` is shortened,
         /// for the host's permission rules. Never persisted nor covered by the digest.
         @default approval_inputs: list<harness-approval-input>,
+        /// Transient native tool calls that wait for a verdict; repeated until they have one.
+        /// Never persisted nor covered by the digest.
+        @default native_calls: list<harness-native-call>,
     }
 
     /// No-effect proof is explicit and separate from unknown delivery.

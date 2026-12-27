@@ -2,8 +2,9 @@
 
 use super::ManagedHarnessError;
 use bcode_harness_models::{
-    HarnessCapabilities, HarnessInstance, HarnessInteraction, HarnessObservationPage,
-    HarnessReceipt, HarnessRequest, HarnessServiceResponse, HarnessSessionBinding,
+    HarnessCapabilities, HarnessInstance, HarnessInteraction, HarnessNativeCall,
+    HarnessNativeVerdict, HarnessObservationPage, HarnessReceipt, HarnessRequest,
+    HarnessServiceResponse, HarnessSessionBinding,
 };
 use bcode_session_models::SessionId;
 use std::future::Future;
@@ -282,6 +283,17 @@ pub trait ManagedHarnessStore: Send + Sync {
         let _ = (after, approvals);
         let committed = self.observations(owner, page);
         async move { committed.await.map(|()| CommittedPage::default()) }
+    }
+
+    /// Judge native tool calls that wait for the host's deny rules. Nothing about them is
+    /// recorded. The default, for stores without rules, has the native agent ask for each.
+    fn judge_native_calls(
+        &self,
+        owner: &HarnessOwner,
+        calls: &[HarnessNativeCall],
+    ) -> impl Future<Output = Vec<HarnessNativeVerdict>> + Send {
+        let _ = owner;
+        std::future::ready(super::native_policy::ask_for_calls(calls))
     }
 
     /// Publish a committed page's transient live sidecar as session live events.

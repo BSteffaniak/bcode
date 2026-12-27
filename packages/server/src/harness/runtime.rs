@@ -52,6 +52,11 @@ pub struct ManagedHarnessRuntime<S, T = HarnessPluginTransport> {
     replaced_pages: std::sync::Mutex<
         std::collections::BTreeMap<SessionId, bcode_harness_models::HarnessRetentionPage>,
     >,
+    /// Verdicts per session for native calls of its last page, which the next request carries.
+    /// The plugin offers a call again until it has its verdict, so a lost one is only made anew.
+    native_verdicts: std::sync::Mutex<
+        std::collections::BTreeMap<SessionId, Vec<bcode_harness_models::HarnessNativeVerdict>>,
+    >,
 }
 
 /// Whether the native agent took the answer that `response` is the reply to.
@@ -70,6 +75,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             approvals: std::sync::Arc::default(),
             committed_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             replaced_pages: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            native_verdicts: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -654,6 +660,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                     after,
                     limit,
                     wait_millis,
+                    native_verdicts: self.take_native_verdicts(owner.session_id),
                 },
             },
         )?;
@@ -677,6 +684,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         // the retention digest, so strip it before canonical commit. It is reattached only to
         // the in-memory result, where daemon ingestion publishes it as session live events.
         let live = std::mem::take(&mut page.live);
+        let native_calls = std::mem::take(&mut page.native_calls);
         let mut host_decisions = Vec::new();
         let mut approval_inputs = Vec::new();
         if self.unchanged_idle_page(
@@ -712,6 +720,8 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             }
         }
         page.live = live;
+        self.judge_native_calls(owner, &native_calls).await;
+        page.native_calls = native_calls;
         let native = super::activity::NativePage {
             observations: &page.observations,
             approval_inputs: &approval_inputs,
@@ -739,6 +749,34 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                 .observed(owner.session_id, capabilities, page, status);
         if let Some(until) = turn_awaited_until {
             self.store.activity_changes_at(owner, until);
+        }
+    }
+
+    /// The verdicts for the native calls that the session's last page carried.
+    fn take_native_verdicts(
+        &self,
+        session: SessionId,
+    ) -> Vec<bcode_harness_models::HarnessNativeVerdict> {
+        self.native_verdicts
+            .lock()
+            .ok()
+            .and_then(|mut verdicts| verdicts.remove(&session))
+            .unwrap_or_default()
+    }
+
+    /// Judge the native calls that wait, for the next request. Like live text they are transient
+    /// and no part of the history.
+    async fn judge_native_calls(
+        &self,
+        owner: &HarnessOwner,
+        calls: &[bcode_harness_models::HarnessNativeCall],
+    ) {
+        if calls.is_empty() {
+            return;
+        }
+        let judged = self.store.judge_native_calls(owner, calls).await;
+        if let Ok(mut verdicts) = self.native_verdicts.lock() {
+            verdicts.insert(owner.session_id, judged);
         }
     }
 

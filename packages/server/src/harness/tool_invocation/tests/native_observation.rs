@@ -207,6 +207,7 @@ pub(super) fn approval_page(session: &str, generation: u64) -> HarnessObservatio
     HarnessObservationPage {
         live: Vec::new(),
         approval_inputs: Vec::new(),
+        native_calls: Vec::new(),
         retention: None,
         hydration_requests: vec![],
         inventory_page: None,

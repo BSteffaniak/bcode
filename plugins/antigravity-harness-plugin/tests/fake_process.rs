@@ -682,6 +682,7 @@ where
                     after: after.clone(),
                     limit: 16,
                     wait_millis: 50,
+                    native_verdicts: Vec::new(),
                     retention: None,
                 },
             },

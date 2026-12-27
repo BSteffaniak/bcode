@@ -13,6 +13,7 @@ mod execution;
 mod live;
 mod machine_credentials;
 mod model_selection;
+mod native_calls;
 mod normalize;
 mod observation_wake;
 mod parent_bridge;
@@ -83,6 +84,7 @@ struct StreamState {
     acknowledged: Option<String>,
     retention: retention::PageRetention,
     retired_attempts: Vec<HarnessAttemptIdentity>,
+    native_calls: native_calls::NativeCalls,
 }
 impl StreamState {
     fn tool_diagnostic(&mut self, _identity: &str, diagnostic: diagnostics::Diagnostic) -> bool {
@@ -132,6 +134,7 @@ impl StreamState {
 }
 impl StreamState {
     fn disconnected(&mut self) {
+        self.native_calls.clear();
         self.report_gap();
         let evidence = self.normalizer.connection_lost();
         let _ = self.push(evidence);
@@ -148,6 +151,7 @@ impl StreamState {
         if !retained_target_matches(&self.normalizer.target, prepared, &observe.target) {
             return Err(HarnessFailure::StaleGeneration);
         }
+        self.native_calls.decide(&observe.native_verdicts);
         let acknowledged = self.retention.apply(observe.retention.as_ref())?;
         for observation in &acknowledged {
             if self.observations.front().map(|item| &item.observation_id)
@@ -205,6 +209,7 @@ impl StreamState {
         self.gap
             || self.retention.pending()
             || !self.observations.is_empty()
+            || self.native_calls.unoffered()
             || !self.normalizer.hydration_requests().is_empty()
     }
 
@@ -261,6 +266,7 @@ impl StreamState {
                 // Transient: offered once, never retained and not covered by the digest.
                 live: self.normalizer.take_live(),
                 approval_inputs: self.normalizer.approval_inputs(&observations),
+                native_calls: self.native_calls.offer(),
                 retention,
                 hydration_requests,
                 inventory_page: self.normalizer.inventory_page(),
@@ -1270,7 +1276,9 @@ impl PluginState {
             .lock()
             .map_err(|_| HarnessFailure::Unavailable)?;
         let page =
-            stream.observation_page(&process.prepared, observe, &process.client.settlement())?;
+            stream.observation_page(&process.prepared, observe, &process.client.settlement());
+        answer_native_calls(&process.client, &mut stream);
+        let page = page?;
         let retired = std::mem::take(&mut stream.retired_attempts);
         drop(stream);
         for attempt in retired {
@@ -1524,7 +1532,9 @@ impl PluginState {
         let Ok(mut stream) = process.stream.lock() else {
             return ObservationReadiness::Run;
         };
-        if stream.advance(&process.prepared, observe).is_err()
+        let advanced = stream.advance(&process.prepared, observe);
+        answer_native_calls(&process.client, &mut stream);
+        if advanced.is_err()
             || stream.durable_ready()
             || stream.normalizer.live_near_capacity()
             || stream.normalizer.live_should_flush_immediately()
@@ -1882,7 +1892,7 @@ async fn prepare_stream(
 ) -> Result<PreparedStream, HarnessFailure> {
     let client = session.client();
     let initialize = client
-        .initialize()
+        .initialize_with_hooks(native_calls::hooks())
         .await
         .map_err(|_| HarnessFailure::Uncertain)?;
     let model_evidence = if let Some(model) = model {
@@ -1971,6 +1981,7 @@ async fn prepare_stream(
         )),
         acknowledged: None,
         retired_attempts: Vec::new(),
+        native_calls: native_calls::NativeCalls::new(&selected.config_directory),
         normalizer,
         observations: VecDeque::new(),
         gap: false,
@@ -2038,6 +2049,7 @@ mod host_tools_diagnostic_tests {
             acknowledged: None,
             retention: retention::PageRetention::new("diagnostic-test".into()),
             retired_attempts: Vec::new(),
+            native_calls: native_calls::NativeCalls::default(),
         };
         for _ in 0..2 {
             assert!(stream.tool_diagnostic("same-bridge", diagnostics::Diagnostic::QueueRevoked));
@@ -2078,6 +2090,53 @@ mod host_tools_diagnostic_tests {
             "unknown"
         );
     }
+}
+
+/// Send the host's verdicts to Claude Code. An answer that does not get there leaves the call
+/// waiting, and Claude Code refuses it in the end.
+fn answer_native_calls(client: &ClaudeClient, stream: &mut StreamState) {
+    for (call_id, answer) in stream.native_calls.take_answers() {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let _ = client.respond(&call_id, answer).await;
+        });
+    }
+}
+
+/// Take in what `event` says about native tool calls that wait for the host's rules. Returns
+/// whether that is all it says.
+async fn handle_native_call(
+    client: &ClaudeClient,
+    reader_state: &Mutex<StreamState>,
+    event: &Event,
+) -> bool {
+    // A lost lock leaves the callback to the caller, which rejects it.
+    let answer = match event {
+        Event::Callback {
+            request_id,
+            request,
+        } => {
+            let Ok(mut stream) = reader_state.lock() else {
+                return false;
+            };
+            match stream.native_calls.admit(request_id, request) {
+                native_calls::Admission::Other => return false,
+                native_calls::Admission::Waits => {
+                    stream.wake.notify();
+                    return true;
+                }
+                native_calls::Admission::Answer(answer) => (request_id, answer),
+            }
+        }
+        Event::CallbackCancelled { request_id } => {
+            return reader_state
+                .lock()
+                .is_ok_and(|mut stream| stream.native_calls.withdraw(request_id));
+        }
+        _ => return false,
+    };
+    let _ = client.respond(answer.0, answer.1).await;
+    true
 }
 
 async fn handle_tool_callback(
@@ -2169,6 +2228,9 @@ async fn drain_session(
             Ok(event) => event,
             Err(error) => break Some(error),
         };
+        if handle_native_call(&session.client(), &reader_state, &event).await {
+            continue;
+        }
         if let Event::Message(bcode_claude_code::NativeMessage::System(value)) = &event
             && value["subtype"] == "init"
             && let Ok(mut stream) = reader_state.lock()

@@ -172,7 +172,8 @@ fn prepared_observe_and_control_reject_foreign_instance_and_zero_generation() {
                     target: target.clone(),
                     after: None,
                     limit: 1,
-                    wait_millis: 0
+                    wait_millis: 0,
+                    native_verdicts: Vec::new(),
                 }
             })
             .validate()
@@ -219,7 +220,8 @@ fn prepared_observe_and_control_reject_foreign_instance_and_zero_generation() {
                 target: target.clone(),
                 after: None,
                 limit: 1,
-                wait_millis: 0
+                wait_millis: 0,
+                native_verdicts: Vec::new(),
             }
         })
         .validate()
@@ -298,6 +300,7 @@ fn confirmation_is_fenced_to_exact_prepared_selection_and_native_evidence() {
             after: None,
             limit: 1,
             wait_millis: 0,
+            native_verdicts: Vec::new(),
         },
     });
     let observation = HarnessObservation {
@@ -317,6 +320,7 @@ fn confirmation_is_fenced_to_exact_prepared_selection_and_native_evidence() {
             response: HarnessObservationPage {
                 live: Vec::new(),
                 approval_inputs: Vec::new(),
+                native_calls: Vec::new(),
                 retention: None,
                 hydration_requests: Vec::new(),
                 inventory_page: None,
