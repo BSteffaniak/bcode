@@ -7,6 +7,8 @@
 //! runners. `work` runs the agents, which hold no right to change anything on GitHub, and keeps their
 //! changes as patches. `verify`, for a job that has such a check, checks the whole repository with
 //! those changes. `finish` commits the patches and opens the pull request.
+//!
+//! Reviews of pull requests and answers to mentions have stages of their own, in `reply`.
 
 mod agent;
 mod check;
@@ -17,6 +19,8 @@ mod init;
 mod job;
 mod only_tests;
 mod plan;
+#[allow(dead_code)] // The jobs that need the rest of it follow.
+mod reply;
 mod seal;
 mod work;
 

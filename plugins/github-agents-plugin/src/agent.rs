@@ -1,4 +1,5 @@
-//! One agent: Claude Code without a terminal, which can read and edit files and nothing else.
+//! One agent: Claude Code without a terminal, which can read and, where it may, edit files and
+//! nothing else.
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
@@ -34,6 +35,8 @@ pub struct Agents {
     pub model: Option<String>,
     /// How long one may take.
     pub time: Duration,
+    /// Whether it may change files, or only read them.
+    pub writes: bool,
 }
 
 impl Agents {
@@ -53,7 +56,14 @@ impl Agents {
         let mut command = Command::new(&self.program);
         command
             .args(["--print", "--output-format", "json"])
-            .args(["--tools", "Read,Grep,Glob,Edit,Write"])
+            .args([
+                "--tools",
+                if self.writes {
+                    "Read,Grep,Glob,Edit,Write"
+                } else {
+                    "Read,Grep,Glob"
+                },
+            ])
             .args(["--permission-mode", "acceptEdits"])
             // Settings, hooks and servers of the checkout are not for this.
             .args([

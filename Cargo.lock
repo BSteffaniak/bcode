@@ -2893,6 +2893,7 @@ dependencies = [
  "bcode_claude_code",
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
+ "chrono",
  "clap",
  "globset",
  "proc-macro2",

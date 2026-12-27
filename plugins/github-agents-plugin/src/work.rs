@@ -492,7 +492,7 @@ fn changes(checkout: &Path) -> String {
 }
 
 /// Asks somebody who did not make the changes to look through them.
-fn review_request(prompt: &str, changes: &str, message: &str) -> String {
+pub fn review_request(prompt: &str, changes: &str, message: &str) -> String {
     format!(
         "{prompt}\n\nAnother agent did this already, and its changes are in the files. You did not \
          make them, so do not defend them. Do not do the task again either: look through these \
@@ -526,7 +526,7 @@ fn is_tidy(checkout: &Path, command: &str) -> bool {
 }
 
 /// What an agent wrote between these tags.
-fn within<'text>(message: &'text str, tag: &str) -> Option<&'text str> {
+pub fn within<'text>(message: &'text str, tag: &str) -> Option<&'text str> {
     let (_, rest) = message.rsplit_once(&format!("<{tag}>"))?;
     rest.split_once(&format!("</{tag}>")).map(|(text, _)| text)
 }
@@ -555,7 +555,8 @@ fn elsewhere(message: &str) -> Vec<String> {
         .collect()
 }
 
-fn has_secret(text: &str) -> bool {
+/// Whether the text has a sign-in of the agents in it.
+pub fn has_secret(text: &str) -> bool {
     SIGN_INS
         .iter()
         .filter_map(|name| std::env::var(name).ok())

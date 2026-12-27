@@ -194,6 +194,7 @@ fn execute(command: Operation) -> Result<(), String> {
                     .filter(|model| !model.is_empty())
                     .or_else(|| job.model.clone()),
                 time: Duration::from_secs(job.minutes * 60),
+                writes: true,
             };
             Work {
                 root: &root,

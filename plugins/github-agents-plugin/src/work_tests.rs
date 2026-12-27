@@ -67,6 +67,7 @@ esac
             program,
             model: None,
             time: Duration::from_secs(600),
+            writes: true,
         },
         root,
     }

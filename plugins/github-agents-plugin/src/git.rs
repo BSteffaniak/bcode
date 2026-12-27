@@ -22,8 +22,20 @@ pub fn run(
     arguments: &[&str],
     input: Option<&str>,
 ) -> Result<String, String> {
+    run_with(directory, program, arguments, input, &[])
+}
+
+/// The same with these variables in the program's environment besides.
+pub fn run_with(
+    directory: &Path,
+    program: &str,
+    arguments: &[&str],
+    input: Option<&str>,
+    variables: &[(&str, &str)],
+) -> Result<String, String> {
     let mut child = Command::new(program)
         .args(arguments)
+        .envs(variables.iter().copied())
         .current_dir(directory)
         .stdin(if input.is_some() {
             Stdio::piped()
