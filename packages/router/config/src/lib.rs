@@ -188,7 +188,7 @@ pub fn telemetry_database_path(config: &BrouterConfig) -> Option<PathBuf> {
 
 /// Applies provider presets, environment auto-detection, and default policies.
 ///
-/// What is configured explicitly stays as it is.
+/// What is configured explicitly stays as it is, but an empty list counts as unset.
 pub fn apply_default_config(config: &mut BrouterConfig) {
     apply_provider_presets(config);
     apply_env_provider_autodetection(config);
