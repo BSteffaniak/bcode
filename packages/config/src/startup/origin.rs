@@ -75,6 +75,32 @@ pub fn selection_origin(
 }
 
 impl SelectionOrigin {
+    /// Whether new sessions use the choice in `startup.toml`, and otherwise what they use instead:
+    /// `in_effect`, the selection in words.
+    #[must_use]
+    pub fn effect(&self, in_effect: &str) -> String {
+        let instead =
+            |what: &str| format!("It is not in effect: {what} wins and selects {in_effect}.");
+        match self {
+            Self::Remembered => "New sessions use it.".to_owned(),
+            Self::Configuration => instead("your configuration"),
+            Self::Environment {
+                variable: Some(variable),
+            } => instead(&format!("the environment variable {variable}")),
+            Self::Environment { variable: None } => {
+                instead("the environment or a command-line option")
+            }
+            Self::Unusable { path } => format!(
+                "It is not in effect. {}",
+                super::unusable(path, "it is damaged or from another version of Bcode")
+            ),
+            Self::Preference | Self::Nothing => {
+                "It is not in effect: your startup preference decides. Change it with /model-defaults."
+                    .to_owned()
+            }
+        }
+    }
+
     /// One sentence about the selection in effect for the settings screen and `bcode auth status`.
     #[must_use]
     pub fn describe(&self, config: &BcodeConfig) -> String {
@@ -135,6 +161,7 @@ pub fn explain(
 }
 
 /// Provider, model and account in effect, for a sentence.
+#[must_use]
 pub fn selected(config: &BcodeConfig) -> String {
     let selection = config.resolved_model_selection();
     let mut text = selection

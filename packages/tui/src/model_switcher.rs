@@ -316,6 +316,14 @@ impl ModelSwitcher {
                     .then(|| choices().find(|(_, _, _, current)| *current))
                     .flatten()
             })
+            .or_else(|| {
+                // Without a current model, a named account comes before the other sources.
+                choices().find(|(_, _, entry, _)| {
+                    entry.readiness.selectable()
+                        && matches!(&entry.access, Access::Account { account_reference }
+                            if self.current.account_reference.as_ref() == Some(account_reference))
+                })
+            })
             .or_else(|| choices().find(|(_, _, entry, _)| entry.readiness.selectable()))
             .or_else(|| choices().next())
             .map(|(index, ..)| index);

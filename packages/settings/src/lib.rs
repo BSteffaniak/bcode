@@ -1245,6 +1245,8 @@ pub enum SetupSectionId {
     Models,
     /// Permission preset/rule review.
     Permissions,
+    /// Color theme of the terminal.
+    Theme,
     /// Session import review.
     Imports,
     /// Plugin review/customization.
@@ -1264,6 +1266,7 @@ impl SetupSectionId {
             Self::Providers => "providers",
             Self::Models => "models",
             Self::Permissions => "permissions",
+            Self::Theme => "theme",
             Self::Imports => "imports",
             Self::Plugins => "plugins",
             Self::Launch => "launch",
@@ -1272,7 +1275,7 @@ impl SetupSectionId {
 
     /// Return all setup sections in the default map order.
     #[must_use]
-    pub const fn all() -> [Self; 9] {
+    pub const fn all() -> [Self; 10] {
         [
             Self::Welcome,
             Self::Detection,
@@ -1280,6 +1283,7 @@ impl SetupSectionId {
             Self::Providers,
             Self::Models,
             Self::Permissions,
+            Self::Theme,
             Self::Imports,
             Self::Plugins,
             Self::Launch,
@@ -1518,6 +1522,7 @@ impl SetupConfigSummary {
         } else {
             input.optional_sections.insert(SetupSectionId::Imports);
         }
+        input.optional_sections.insert(SetupSectionId::Theme);
         if !self.enabled_plugins.is_empty() || !self.disabled_plugins.is_empty() {
             input.configured_sections.insert(SetupSectionId::Plugins);
         } else {

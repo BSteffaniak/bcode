@@ -112,6 +112,8 @@ pub(crate) mod setup_board;
 mod setup_connection_form;
 mod setup_device_login;
 mod setup_settings_form;
+mod setup_steps;
+pub use setup_steps::{SetupResult, failure_reason};
 mod sidebar_state;
 pub(crate) mod skill_flow;
 pub(crate) mod skill_picker;
@@ -260,49 +262,75 @@ pub enum TuiError {
     Canceled,
 }
 
-/// Run the first-run onboarding setup-map interface.
-///
-/// # Errors
-///
-/// Returns I/O, settings, or config errors.
-pub async fn run_onboarding() -> Result<(), TuiError> {
-    Box::pin(run_onboarding_with_discovery_policy(true))
-        .await
-        .map(|_| ())
-}
-
-/// Run setup with a caller-supplied automatic credential discovery allowance.
-///
-/// Config and environment opt-outs still take precedence over this allowance.
-/// Returns whether the user explicitly requested session launch.
-///
-/// # Errors
-/// Returns I/O, settings, or configuration errors.
-pub async fn run_onboarding_with_discovery_policy(allow_discovery: bool) -> Result<bool, TuiError> {
-    Box::pin(run_setup_screen(allow_discovery))
-        .await
-        .map(|outcome| outcome == bcode_settings::SetupContinuation::Launch)
-}
-
-/// Present setup and return the requested domain action after restoring the terminal.
-///
-/// # Errors
-/// Returns configuration, settings, or terminal errors.
-pub async fn run_setup_screen(
-    allow_discovery: bool,
-) -> Result<bcode_settings::SetupContinuation, TuiError> {
-    let mut shell = TerminalShell::enter()?;
-    let result = shell.run_setup(allow_discovery).await;
-    shell.finish()?;
-    result
-}
-
 async fn run_setup_in_shell(
     terminal_shell: &mut TerminalShell,
     allow_discovery: bool,
-    connect_provider: Option<&str>,
-) -> Result<bcode_settings::SetupContinuation, TuiError> {
+    mut connect_provider: Option<&str>,
+    launch: Option<TuiLaunchOptions>,
+) -> Result<SetupResult, TuiError> {
+    use bcode_settings::{SetupContinuation, SetupSectionId};
     let store = bcode_settings::SettingsStore::default();
+    record_setup_detection(&store, allow_discovery)?;
+    let mut result = SetupResult {
+        permission_mode: launch.unwrap_or_default().permission_mode,
+        ..SetupResult::default()
+    };
+    let mut focus = None;
+    let mut message = None;
+    loop {
+        let config = setup_steps::load_config()?;
+        let summary = bcode_settings::SetupConfigSummary::from_config(&config);
+        let mut shell = onboarding::OnboardingShell::load(&store, &summary)?;
+        if launch.is_none() {
+            shell.offer_no_start();
+        }
+        shell.show_selection(&config);
+        if let Some(focus) = focus {
+            shell.focus_section(focus);
+        }
+        if let Some(message) = message.take() {
+            shell.set_status_message(message);
+        }
+        let program = Box::pin(run_onboarding_runtime(
+            &mut terminal_shell.terminal()?,
+            store.clone(),
+            shell,
+            &config.tui,
+            result,
+            connect_provider.take(),
+        ))
+        .await;
+        if program.is_err() {
+            terminal_shell.block_handoff();
+        }
+        match program? {
+            onboarding_program::SetupExit::Close => return Ok(result),
+            onboarding_program::SetupExit::Launch(summary) => {
+                if Box::pin(setup_steps::confirm_launch(
+                    terminal_shell,
+                    &summary,
+                    result,
+                ))
+                .await?
+                {
+                    result.continuation = SetupContinuation::Launch;
+                    return Ok(result);
+                }
+                focus = Some(SetupSectionId::Launch);
+            }
+            onboarding_program::SetupExit::Step(section) => {
+                message = Box::pin(setup_steps::run(terminal_shell, section, &mut result)).await?;
+                focus = Some(section);
+            }
+        }
+    }
+}
+
+/// Keep what was detected for the readiness report and the recommendations.
+fn record_setup_detection(
+    store: &bcode_settings::SettingsStore,
+    allow_discovery: bool,
+) -> Result<(), TuiError> {
     let config = bcode_config::load_config()?;
     let discovery_enabled = config
         .onboarding
@@ -328,9 +356,7 @@ async fn run_setup_in_shell(
         current_time_ms(),
     )?;
     let summary = bcode_settings::SetupConfigSummary::from_config(&config);
-    let mut shell = onboarding::OnboardingShell::load(&store, &summary)?;
-    shell.set_credential_discovery_enabled(discovery_enabled);
-    shell.show_selection(&config);
+    let shell = onboarding::OnboardingShell::load(store, &summary)?;
     let recommendations = if discovery_enabled {
         store.setup_recommendations()?
     } else {
@@ -338,14 +364,7 @@ async fn run_setup_in_shell(
     };
     let readiness = bcode_settings::setup_readiness_report(shell.sections(), &recommendations);
     store.save_readiness_report(&readiness, current_time_ms())?;
-    Box::pin(run_onboarding_runtime(
-        &mut terminal_shell.terminal()?,
-        store,
-        shell,
-        &config.tui,
-        connect_provider,
-    ))
-    .await
+    Ok(())
 }
 
 async fn run_onboarding_runtime<W: io::Write>(
@@ -353,11 +372,11 @@ async fn run_onboarding_runtime<W: io::Write>(
     store: bcode_settings::SettingsStore,
     shell: onboarding::OnboardingShell,
     tui_config: &bcode_config::TuiConfig,
+    result: SetupResult,
     connect_provider: Option<&str>,
-) -> Result<bcode_settings::SetupContinuation, TuiError> {
-    let area = terminal.area();
+) -> Result<onboarding_program::SetupExit, TuiError> {
     let theme = theme::resolve_configured_theme(tui_config, std::path::Path::new("."));
-    let mut program = onboarding_program::OnboardingProgram::new(store, shell, &theme, area)?;
+    let mut program = onboarding_program::OnboardingProgram::new(store, shell, &theme, result)?;
     if let Some(provider) = connect_provider {
         program.connect_provider(provider);
     }
@@ -378,7 +397,7 @@ async fn run_onboarding_runtime<W: io::Write>(
     let result = Box::pin(runtime.run()).await;
     input.shutdown().await;
     match result {
-        Ok(output) => Ok(output.program.continuation()),
+        Ok(output) => Ok(output.program.into_exit()),
         Err(bmux_tui_runtime::RuntimeError::Program {
             error,
             cleanup_error,

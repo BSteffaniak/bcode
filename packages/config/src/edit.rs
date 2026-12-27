@@ -63,6 +63,17 @@ impl ConfigEdit {
         Ok(self.path)
     }
 
+    /// The edit that writes the original text back after this one was applied, unless the file
+    /// changes in between. `None` when there was no file.
+    #[must_use]
+    pub fn undo(&self) -> Option<Self> {
+        self.original.as_ref().map(|original| Self {
+            path: self.path.clone(),
+            original: Some(self.updated.clone()),
+            updated: original.clone(),
+        })
+    }
+
     fn check_unchanged(&self, path: &Path) -> Result<(), ConfigError> {
         if read_optional(path)? == self.original {
             Ok(())
@@ -568,6 +579,30 @@ pub fn plan_field_edit(
     plan_validated_field_edit(path, keys, value)
 }
 
+/// Plan the selection of a configured model profile at `keys`, as [`plan_field_edit`] does.
+///
+/// A native tool that the same file remembers would win over the profile, so it is forgotten.
+///
+/// # Errors
+/// Returns the errors of [`plan_field_edit`].
+pub fn plan_model_profile_selection(
+    path: PathBuf,
+    keys: &[String],
+    profile: toml::Value,
+) -> Result<ConfigEdit, ConfigError> {
+    let edit = plan_field_edit(path, keys, Some(profile))?;
+    let mut document = ConfigDocument {
+        document: edit
+            .updated
+            .parse()
+            .map_err(|error| unparsable(&edit.path, &edit.updated, &error))?,
+        path: edit.path,
+        original: edit.original,
+    };
+    document.remove(&["execution", "default_selection"])?;
+    document.into_schema_checked_edit()
+}
+
 /// Plan an explicit execution default without changing provider or authentication settings.
 ///
 /// This does not establish catalog membership, readiness, or permission to execute. The caller
@@ -652,6 +687,12 @@ impl PolicyConfigEdit {
         self.edit.path()
     }
 
+    /// See [`ConfigEdit::undo`].
+    #[must_use]
+    pub fn undo(&self) -> Option<ConfigEdit> {
+        self.edit.undo()
+    }
+
     /// Explicitly commit after review, rejecting changed policy or destination contents.
     ///
     /// # Errors
@@ -682,6 +723,27 @@ pub fn plan_execution_preference_with_policy(
         reference: reference.clone(),
         allowed_roots: allowed_roots.to_vec(),
     })
+}
+
+/// Plan remembering a default in the configuration that this process uses now.
+///
+/// # Errors
+/// Returns the errors of [`plan_execution_preference_with_policy`], and an error when the
+/// configuration cannot be loaded or does not come from one verified file.
+pub fn plan_current_execution_preference(
+    preference: Option<&crate::ExecutionPreference>,
+) -> Result<PolicyConfigEdit, ConfigError> {
+    let (config, launch) = crate::recovery::load_current_config_with_recovery_context()?;
+    let unverified = |_| invalid("The configuration does not come from one verified file");
+    let sources = launch
+        .recovery_sources
+        .as_ref()
+        .ok_or_else(|| invalid("The configuration does not come from one verified file"))?;
+    let roots =
+        crate::recovery::default_allowed_recovery_roots(&sources.cwd).map_err(unverified)?;
+    let reference =
+        crate::recovery::capture_with_sources(&config, sources, &roots).map_err(unverified)?;
+    plan_execution_preference_with_policy(&config, &reference, &roots, preference)
 }
 
 /// Plan reviewed plugin setup in the same policy-fenced destination as execution preferences.
@@ -1075,6 +1137,29 @@ mod tests {
         let mut document = ConfigDocument::read(path).unwrap();
         change(&mut document);
         document.render()
+    }
+
+    #[test]
+    fn an_undone_edit_leaves_the_exact_text_unless_the_file_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bcode.toml");
+        let text = "[execution.default_selection] # mine\nmodel_id = 'tool' # why\n\
+                    route = { kind = 'model_provider', provider_plugin_id = 'example' }\n";
+        for later in [None, Some("# edited\n")] {
+            std::fs::write(&path, text).unwrap();
+            let edit = plan_execution_preference(path.clone(), None).unwrap();
+            let undo = edit.undo().unwrap();
+            edit.apply().unwrap();
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("tool"));
+            if let Some(later) = later {
+                std::fs::write(&path, later).unwrap();
+            }
+            assert_eq!(undo.apply().is_err(), later.is_some());
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                later.unwrap_or(text)
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -196,6 +196,9 @@ pub enum CliError {
     SessionRepairUsage(String),
     #[error("invalid arguments: {0}")]
     InvalidArguments(String),
+    /// A session start was requested and its outcome is not known, so that a session may exist.
+    #[error("{0}")]
+    UncertainStart(String),
     /// The agent of a harness session did not get a message, or perhaps did not. Says why, and
     /// what to do.
     #[error("{0}")]
@@ -313,6 +316,7 @@ impl CliError {
             | Self::InteractionResolutionNotApplied
             | Self::SessionCompressionIncomplete
             | Self::SessionFilesNotImported(_)
+            | Self::UncertainStart(_)
             | Self::MessageNotTaken(_) => 1,
             #[cfg(feature = "web-renderer")]
             Self::HyperChadRender(_) => 1,
@@ -2184,7 +2188,11 @@ async fn handle_onboard_command_impl(
     if options.reset {
         store.reset_database()?;
     }
-    credential_setup::discover_for_onboarding(discovery_enabled)?;
+    // Inside a shell the setup screen owns the terminal, and nothing may be printed over it.
+    let prints = terminal_shell.is_none();
+    if prints {
+        credential_setup::discover_for_onboarding(discovery_enabled)?;
+    }
     let now_ms = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2247,8 +2255,6 @@ async fn handle_onboard_command_impl(
         terminal_shell,
         discovery_enabled,
         options,
-        &store,
-        now_ms,
     ))
     .await
 }
@@ -2257,16 +2263,12 @@ async fn finish_onboard_screen(
     terminal_shell: Option<&mut bcode_tui::TerminalShell>,
     discovery_enabled: bool,
     options: &OnboardOptions,
-    store: &bcode_settings::SettingsStore,
-    now_ms: u64,
 ) -> Result<(), CliError> {
     if let Some(terminal_shell) = terminal_shell {
         Box::pin(handle_onboard_launch_in_shell(
             terminal_shell,
             discovery_enabled,
             options,
-            store,
-            now_ms,
         ))
         .await?;
     } else {
@@ -2275,14 +2277,12 @@ async fn finish_onboard_screen(
             &mut terminal_shell,
             discovery_enabled,
             options,
-            store,
-            now_ms,
         ))
         .await;
-        if result.is_err() {
-            terminal_shell.show_error_without_retry("Setup or launch could not complete. Inspect session status before starting another session. Existing configuration was preserved.").await?;
+        if let Err(error) = result {
+            startup::show_failure(&mut terminal_shell, error, false).await?;
         }
-        terminal_shell.finish()?;
+        startup::leave_setup(terminal_shell)?;
     }
     Ok(())
 }
@@ -2291,19 +2291,21 @@ async fn handle_onboard_launch_in_shell(
     shell: &mut bcode_tui::TerminalShell,
     discovery_enabled: bool,
     options: &OnboardOptions,
-    store: &bcode_settings::SettingsStore,
-    now_ms: u64,
 ) -> Result<(), CliError> {
-    let launch = shell
-        .run_setup_connecting(discovery_enabled, options.provider.as_deref())
+    let result = shell
+        .run_setup_connecting(
+            discovery_enabled,
+            options.provider.as_deref(),
+            Some(options.launch),
+        )
         .await?;
-    if launch == bcode_settings::SetupContinuation::Launch
+    if result.continuation == bcode_settings::SetupContinuation::Launch
         && options.launch_mode == OnboardLaunchMode::LaunchWhenReady
     {
-        Box::pin(start_validated_onboarding_session_in_shell(
+        Box::pin(startup::launch_setup(
             shell,
-            store,
-            now_ms,
+            result,
+            !discovery_enabled,
             options.launch,
         ))
         .await?;
@@ -2326,23 +2328,15 @@ async fn start_validated_onboarding_session_in_shell(
                 ensure_server_running()
                     .await
                     .map_err(|error| startup_tui_error(&error))?;
-                let config = bcode_config::load_config().map_err(|_| {
-                    bcode_tui::TuiError::Io(std::io::Error::other(
-                        "Configuration could not be loaded",
-                    ))
-                })?;
+                let config = bcode_config::load_config()?;
                 let validation = BcodeClient::default_endpoint()
                     .validate_model_config(config.resolved_model_selection().provider_plugin_id)
-                    .await
-                    .map_err(|_| {
-                        bcode_tui::TuiError::Io(std::io::Error::other(
-                            "The selected model configuration could not be validated",
-                        ))
-                    })?;
+                    .await?;
                 if !validation.valid {
-                    return Err(bcode_tui::TuiError::Io(std::io::Error::other(
-                        "The selected model configuration requires attention",
-                    )));
+                    return Err(bcode_tui::TuiError::Io(std::io::Error::other(format!(
+                        "The selected model configuration requires attention: {}",
+                        validation.message.as_deref().unwrap_or("no reason given")
+                    ))));
                 }
                 Ok(())
             }),
@@ -15756,7 +15750,7 @@ async fn run_new_session_tui_in_shell(
             }
             created.session.ok_or_else(|| bcode_tui::TuiError::Io(std::io::Error::other("Worktree initialization returned no session")))
         } else {
-            client.create_session(None).await.map_err(|_| bcode_tui::TuiError::Io(std::io::Error::other("Session initialization did not complete; inspect session status before retrying")))
+            client.create_session(None).await.map_err(|error| bcode_tui::TuiError::Io(std::io::Error::other(format!("Session initialization did not complete; inspect session status before retrying: {error}"))))
         }
     })).await?;
     if shell.stop_requested() {

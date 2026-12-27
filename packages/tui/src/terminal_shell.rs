@@ -30,8 +30,10 @@ pub enum TerminalRecoveryAction {
 /// Screens borrow its writer sequentially and await input shutdown before returning.
 /// Dropping the shell restores the terminal, including on errors.
 ///
-/// After [`Self::run_setup`], [`Self::run_chat`] or [`Self::run_plugin_surface`] returns an
-/// error, or a screen fails, the shell opens no further screen; call [`Self::finish`].
+/// After [`Self::run_chat`] or [`Self::run_plugin_surface`] returns an error, or a screen
+/// fails, the shell opens no further screen ([`Self::can_continue`]); call [`Self::finish`].
+// Each flag is an independent fact about this lifetime.
+#[allow(clippy::struct_excessive_bools)]
 pub struct TerminalShell {
     // Declared before the terminal guard: loaded plugin frontends are released before the
     // terminal is restored.
@@ -42,6 +44,7 @@ pub struct TerminalShell {
     // No fresh terminal may replace uncertain output authority.
     screen_error: Option<TuiError>,
     handoff_blocked: bool,
+    chat_opened: bool,
     selected_frontend: Option<Box<crate::plugin_tui::SelectedFrontendStartup>>,
     explicit_frontend_selected: bool,
 }
@@ -106,6 +109,7 @@ impl TerminalShell {
             stop_requested: false,
             screen_error: None,
             handoff_blocked: false,
+            chat_opened: false,
             selected_frontend: None,
             explicit_frontend_selected: false,
         })
@@ -141,6 +145,18 @@ impl TerminalShell {
         self.handoff_blocked = true;
     }
 
+    /// Whether another screen can open, also to show why the last operation failed.
+    #[must_use]
+    pub const fn can_continue(&self) -> bool {
+        self.guard.is_some() && !self.handoff_blocked && self.screen_error.is_none()
+    }
+
+    /// Whether a conversation was opened during this journey.
+    #[must_use]
+    pub const fn chat_opened(&self) -> bool {
+        self.chat_opened
+    }
+
     /// Whether the most recent initialization wait saw an exit request or a screen failure.
     ///
     /// Callers retain/reconcile its actual result before honoring this request.
@@ -149,15 +165,21 @@ impl TerminalShell {
         self.stop_requested
     }
 
-    /// Run advanced setup without creating a session or restoring the terminal.
+    /// Run the setup without creating a session or restoring the terminal.
+    ///
+    /// `launch` holds the options of the conversation that the setup may start. With `None`, as
+    /// inside a conversation, the setup offers neither that start nor its permission mode.
     ///
     /// # Errors
-    /// Returns setup, configuration, or terminal errors.
+    /// Returns setup, configuration, or terminal errors. [`Self::can_continue`] tells whether
+    /// the caller can still show them here.
     pub async fn run_setup(
         &mut self,
         allow_discovery: bool,
-    ) -> Result<bcode_settings::SetupContinuation, TuiError> {
-        self.run_setup_connecting(allow_discovery, None).await
+        launch: Option<TuiLaunchOptions>,
+    ) -> Result<crate::SetupResult, TuiError> {
+        self.run_setup_connecting(allow_discovery, None, launch)
+            .await
     }
 
     /// [`Self::run_setup`], opened at connecting the provider with the ID or display name
@@ -169,9 +191,15 @@ impl TerminalShell {
         &mut self,
         allow_discovery: bool,
         provider: Option<&str>,
-    ) -> Result<bcode_settings::SetupContinuation, TuiError> {
-        let result = crate::run_setup_in_shell(self, allow_discovery, provider).await;
-        complete_runtime_screen(&mut self.handoff_blocked, result)
+        launch: Option<TuiLaunchOptions>,
+    ) -> Result<crate::SetupResult, TuiError> {
+        Box::pin(crate::run_setup_in_shell(
+            self,
+            allow_discovery,
+            provider,
+            launch,
+        ))
+        .await
     }
 
     /// Run chat in this terminal lifetime.
@@ -243,6 +271,7 @@ impl TerminalShell {
         options: TuiLaunchOptions,
         draft: Option<String>,
     ) -> Result<Option<crate::ExecutionPickerRequest>, TuiError> {
+        self.chat_opened = true;
         // An explicit selection is one launch's executable authority; a later chat
         // screen in this shell (for example after switching sessions) must not
         // silently substitute bundled frontends for it.
@@ -365,6 +394,7 @@ impl TerminalShell {
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: TuiLaunchOptions,
     ) -> Result<(), TuiError> {
+        self.chat_opened = true;
         let expected_config = bcode_config::encode_effective_config(&bcode_config::load_config()?)?;
         let mut expected_binding = None;
         let mut client = client;

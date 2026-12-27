@@ -3,8 +3,7 @@
 mod origin;
 pub mod preset_import;
 
-pub(crate) use origin::selected;
-pub use origin::{SelectionOrigin, declaration, explain, selection_origin};
+pub use origin::{SelectionOrigin, declaration, explain, selected, selection_origin};
 
 use crate::{BcodeConfig, ConfigEnvironment, ProcessConfigEnvironment};
 use serde::{Deserialize, Serialize};

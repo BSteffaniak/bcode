@@ -65,6 +65,8 @@ struct QuickProgram {
     outcome: QuickOnboardingOutcome,
     form: Option<ConnectionForm>,
     backend_selection: bool,
+    /// Heading of a plain list, which has neither enrollment nor advanced setup.
+    title: Option<String>,
     require_visible_confirmation: bool,
     confirmation_visible: bool,
     theme: PresentedTheme,
@@ -87,6 +89,7 @@ impl QuickProgram {
             outcome: QuickOnboardingOutcome::Close,
             form: None,
             backend_selection: false,
+            title: None,
             require_visible_confirmation: false,
             confirmation_visible: false,
             theme: *theme,
@@ -109,7 +112,7 @@ impl QuickProgram {
     fn handle_stroke(&mut self, stroke: bmux_keyboard::KeyStroke) -> Lifecycle {
         match self.keymap.action("quick_onboarding", stroke) {
             Some("tui.control.cancel") => return Lifecycle::Exit,
-            Some("tui.quick.advanced") => {
+            Some("tui.quick.advanced") if self.title.is_none() => {
                 self.outcome = QuickOnboardingOutcome::Advanced;
                 return Lifecycle::Exit;
             }
@@ -217,8 +220,13 @@ impl QuickProgram {
             }
             footer.extend(wrapped_rows(
                 &format!(
-                    "{}: Use this and start",
-                    self.keymap.hint("quick_onboarding", "tui.control.submit")
+                    "{}: {}",
+                    self.keymap.hint("quick_onboarding", "tui.control.submit"),
+                    if self.title.is_some() {
+                        "Choose"
+                    } else {
+                        "Use this and start"
+                    }
                 ),
                 width,
                 self.theme.focused,
@@ -233,7 +241,9 @@ impl QuickProgram {
                 self.theme.focused,
             ));
         }
-        if self.backend_selection || self.input.choices.is_empty() {
+        if self.title.is_some() {
+            // A plain list offers its choices and the way back, nothing else.
+        } else if self.backend_selection || self.input.choices.is_empty() {
             footer.extend(wrapped_rows(
                 &format!(
                     "{}: Advanced",
@@ -264,13 +274,40 @@ impl QuickProgram {
         };
         footer.extend(wrapped_rows(
             &format!(
-                "{navigation}{}: Close",
-                self.keymap.hint("quick_onboarding", "tui.control.cancel")
+                "{navigation}{}: {}",
+                self.keymap.hint("quick_onboarding", "tui.control.cancel"),
+                if self.title.is_some() {
+                    "Back"
+                } else {
+                    "Close"
+                }
             ),
             width,
             self.theme.muted,
         ));
         footer
+    }
+
+    /// The title, with the position when there is more than one choice.
+    fn heading(&self) -> String {
+        let title = if let Some(title) = &self.title {
+            title
+        } else if self.backend_selection {
+            "Execution backend"
+        } else if self.input.choices.is_empty() {
+            "Connect an account"
+        } else {
+            "Account and model"
+        };
+        if self.input.choices.len() > 1 {
+            format!(
+                "{title} • {} of {}",
+                self.selected + 1,
+                self.input.choices.len()
+            )
+        } else {
+            title.to_owned()
+        }
     }
 
     fn render(&mut self, frame: &mut PaintCx<'_, '_>) {
@@ -283,23 +320,7 @@ impl QuickProgram {
             return;
         }
         let width = self.area.width;
-        let title = if self.backend_selection {
-            "Execution backend"
-        } else if self.input.choices.is_empty() {
-            "Connect an account"
-        } else {
-            "Account and model"
-        };
-        let heading = if self.input.choices.len() > 1 {
-            format!(
-                "{title} • {} of {}",
-                self.selected + 1,
-                self.input.choices.len()
-            )
-        } else {
-            title.to_owned()
-        };
-        let mut header = wrapped_rows(&heading, width, self.theme.focused);
+        let mut header = wrapped_rows(&self.heading(), width, self.theme.focused);
         if let Some(recovery) = self
             .input
             .recovery
@@ -335,11 +356,18 @@ impl QuickProgram {
                 frame,
                 0,
                 &wrapped_rows(
-                    &format!(
-                        "Resize to review • {}: Advanced • {}: Close",
-                        self.keymap.hint("quick_onboarding", "tui.quick.advanced"),
-                        self.keymap.hint("quick_onboarding", "tui.control.cancel")
-                    ),
+                    &if self.title.is_some() {
+                        format!(
+                            "Resize to review • {}: Back",
+                            self.keymap.hint("quick_onboarding", "tui.control.cancel")
+                        )
+                    } else {
+                        format!(
+                            "Resize to review • {}: Advanced • {}: Close",
+                            self.keymap.hint("quick_onboarding", "tui.quick.advanced"),
+                            self.keymap.hint("quick_onboarding", "tui.control.cancel")
+                        )
+                    },
                     width,
                     self.theme.text,
                 ),
@@ -380,14 +408,14 @@ impl QuickProgram {
 
 // No prefix is reserved: the focused/selected style identifies choices, and the
 // entire measured width is available to their labels, even on narrow terminals.
-fn choice_list(items: &[SelectableListItem]) -> SelectableList<'_> {
+pub fn choice_list(items: &[SelectableListItem]) -> SelectableList<'_> {
     SelectableList::new(items).policy(SelectableListPolicy {
         highlight: SelectableListHighlightPolicy::new("", false),
         ..SelectableListPolicy::default()
     })
 }
 
-fn wrapped_rows(text: &str, width: u16, style: Style) -> Vec<Line> {
+pub fn wrapped_rows(text: &str, width: u16, style: Style) -> Vec<Line> {
     if width == 0 {
         return Vec::new();
     }
@@ -408,7 +436,7 @@ fn wrapped_rows(text: &str, width: u16, style: Style) -> Vec<Line> {
         .collect()
 }
 
-fn paint_rows(frame: &mut PaintCx<'_, '_>, start: u16, rows: &[Line]) {
+pub fn paint_rows(frame: &mut PaintCx<'_, '_>, start: u16, rows: &[Line]) {
     for (offset, row) in rows
         .iter()
         .take(usize::from(frame.area().height.saturating_sub(start)))
@@ -427,6 +455,23 @@ fn paint_rows(frame: &mut PaintCx<'_, '_>, start: u16, rows: &[Line]) {
     }
 }
 
+/// The first of `shown` rows out of `total` that keeps the `focus` visible.
+pub fn scroll_start(total: usize, focus: &std::ops::Range<usize>, shown: usize) -> usize {
+    focus
+        .end
+        .saturating_sub(shown)
+        .min(focus.start)
+        .min(total.saturating_sub(shown))
+}
+
+/// Paint `body` from the top and `footer` at the bottom, which keeps its rows in a small window.
+pub fn paint_page(frame: &mut PaintCx<'_, '_>, body: &[Line], footer: &[Line]) {
+    let height = usize::from(frame.area().height);
+    let start = height.saturating_sub(footer.len());
+    paint_rows(frame, 0, &body[..body.len().min(start)]);
+    paint_rows(frame, u16::try_from(start).unwrap_or(u16::MAX), footer);
+}
+
 impl Program for QuickProgram {
     type Message = QuickMessage;
     type Error = TuiError;
@@ -441,7 +486,9 @@ impl Program for QuickProgram {
         match event {
             RuntimeEvent::Message(QuickMessage::InputFailed(error)) => return Err(error.into()),
             RuntimeEvent::Terminal(Event::Key(key))
-                if self.keymap.action("quick_onboarding", key) == Some("tui.quick.advanced") =>
+                if self.title.is_none()
+                    && self.keymap.action("quick_onboarding", key)
+                        == Some("tui.quick.advanced") =>
             {
                 self.outcome = QuickOnboardingOutcome::Advanced;
                 lifecycle = Lifecycle::Exit;
@@ -508,7 +555,7 @@ pub async fn run_quick_onboarding_in_shell(
     shell: &mut crate::TerminalShell,
     input: QuickOnboardingInput,
 ) -> Result<QuickOnboardingOutcome, TuiError> {
-    Box::pin(run_picker_in_shell(shell, input, false, true)).await
+    Box::pin(run_picker_in_shell(shell, input, None, false, true)).await
 }
 
 /// Select an execution backend without offering provider enrollment.
@@ -520,7 +567,7 @@ pub async fn run_backend_selection_in_shell(
     shell: &mut crate::TerminalShell,
     input: QuickOnboardingInput,
 ) -> Result<QuickOnboardingOutcome, TuiError> {
-    Box::pin(run_picker_in_shell(shell, input, true, false)).await
+    Box::pin(run_picker_in_shell(shell, input, None, true, false)).await
 }
 
 /// Review an execution preference only after its full bounded review screen is visible.
@@ -530,18 +577,38 @@ pub async fn run_execution_confirmation_in_shell(
     shell: &mut crate::TerminalShell,
     input: QuickOnboardingInput,
 ) -> Result<QuickOnboardingOutcome, TuiError> {
-    Box::pin(run_picker_in_shell(shell, input, true, true)).await
+    Box::pin(run_picker_in_shell(shell, input, None, true, true)).await
+}
+
+/// Choose one entry of a titled list, or go back with `None`.
+/// The chosen entry was visible when it was confirmed.
+/// # Errors
+/// Returns configuration or terminal errors without closing the caller's shell; after a failed
+/// screen it opens no further one.
+pub async fn run_choice_in_shell(
+    shell: &mut crate::TerminalShell,
+    title: &str,
+    input: QuickOnboardingInput,
+) -> Result<Option<usize>, TuiError> {
+    let title = Some(title.to_owned());
+    let outcome = Box::pin(run_picker_in_shell(shell, input, title, true, true)).await?;
+    Ok(match outcome {
+        QuickOnboardingOutcome::Selected(index) => Some(index),
+        _ => None,
+    })
 }
 
 async fn run_picker_in_shell(
     shell: &mut crate::TerminalShell,
     input: QuickOnboardingInput,
+    title: Option<String>,
     backend_selection: bool,
     require_visible_confirmation: bool,
 ) -> Result<QuickOnboardingOutcome, TuiError> {
-    let config = bcode_config::load_config()?;
+    let config = crate::setup_steps::load_config()?;
     let theme = crate::theme::resolve_configured_theme(&config.tui, std::path::Path::new("."));
     let mut program = QuickProgram::new(input, &theme);
+    program.title = title;
     program.backend_selection = backend_selection;
     program.require_visible_confirmation = require_visible_confirmation;
     program.keymap = crate::keymap::BmuxKeyMap::from_config(&config.tui);

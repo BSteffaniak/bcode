@@ -428,6 +428,14 @@ impl SetupSettingsForm {
             }
             return;
         }
+        self.review_field();
+    }
+
+    /// Prepare the edit of one field, or of the chosen profile, for confirmation.
+    fn review_field(&mut self) {
+        let path = self.inputs[0].buffer().text();
+        let key = self.inputs[1].buffer().text();
+        let value = self.inputs[2].buffer().text();
         let parsed = if value.trim().is_empty() {
             None
         } else {
@@ -439,9 +447,20 @@ impl SetupSettingsForm {
             parsed.get("value").cloned()
         };
         let keys = key.split('/').map(str::to_owned).collect::<Vec<_>>();
-        match bcode_config::edit::plan_field_edit(path.into(), &keys, parsed) {
+        let edit = match parsed {
+            Some(profile) if self.model_profiles.is_some() => {
+                bcode_config::edit::plan_model_profile_selection(path.into(), &keys, profile)
+            }
+            parsed => bcode_config::edit::plan_field_edit(path.into(), &keys, parsed),
+        };
+        match edit {
             Ok(edit) => {
-                "Review the destination, field and value above. Confirm this exact edit; Cancel cancels.".clone_into(&mut self.status);
+                if self.model_profiles.is_some() {
+                    "Review the profile. Confirm saves it and forgets a remembered native tool; Cancel cancels."
+                } else {
+                    "Review the destination, field and value above. Confirm this exact edit; Cancel cancels."
+                }
+                .clone_into(&mut self.status);
                 self.pending = Some(edit);
             }
             Err(_) => "Unsupported field or invalid configuration. Use connection controls for secrets and theme controls for appearance.".clone_into(&mut self.status),
@@ -682,6 +701,37 @@ auth_profile = "local-account"
         let saved: bcode_config::BcodeConfig =
             toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(saved.model.profile.as_deref(), Some("custom account"));
+    }
+
+    #[test]
+    fn a_confirmed_profile_replaces_a_remembered_native_tool() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bcode.toml");
+        std::fs::write(
+            &path,
+            r#"# mine
+[model.profiles.work]
+provider_plugin_id = "example.provider"
+model_id = "example-model" # keep
+
+[execution.default_selection]
+model_id = "tool-model"
+route = { kind = "managed_harness", plugin_id = "example.tool", instance_id = "example" }
+"#,
+        )
+        .unwrap();
+        let load = || -> bcode_config::BcodeConfig {
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+        };
+        assert!(load().execution.default_selection.is_some());
+        let mut form = SetupSettingsForm::models(&path, &load());
+        form.submit();
+        assert!(load().execution.default_selection.is_some());
+        form.submit();
+        assert_eq!(load().execution.default_selection, None);
+        assert_eq!(load().model.profile.as_deref(), Some("work"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine") && text.contains("# keep"), "{text}");
     }
 
     #[test]

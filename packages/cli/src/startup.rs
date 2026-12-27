@@ -28,12 +28,77 @@ pub async fn advanced(
         let mut shell = bcode_tui::TerminalShell::enter()?;
         let result = advanced_in_shell(&mut shell, no_discovery, launch).await;
         if let Err(error) = result {
-            let message = launch_recovery_message(Some(&error));
-            let _ = shell.show_error_without_retry(&message).await?;
+            show_failure(&mut shell, error, false).await?;
         }
-        shell.finish()?;
+        leave_setup(shell)?;
     }
     Ok(())
+}
+
+/// Give the terminal back, and tell how to open the setup again unless it led to a
+/// conversation.
+pub fn leave_setup(shell: bcode_tui::TerminalShell) -> Result<(), CliError> {
+    let chat_opened = shell.chat_opened();
+    shell.finish()?;
+    if !chat_opened {
+        println!(
+            "No conversation was started. Run `bcode` to go on, or `bcode onboard` to open the setup."
+        );
+    }
+    Ok(())
+}
+
+/// Show why the journey failed. An error that cannot be shown here any more is returned, so
+/// that it is not lost.
+pub async fn show_failure(
+    shell: &mut bcode_tui::TerminalShell,
+    error: CliError,
+    retry: bool,
+) -> Result<bcode_tui::TerminalRecoveryAction, CliError> {
+    if !shell.can_continue() {
+        return Err(error);
+    }
+    let message = launch_recovery_message(Some(&error));
+    Ok(if retry {
+        shell.show_error(&message).await?
+    } else {
+        shell.show_error_without_retry(&message).await?
+    })
+}
+
+/// Start the conversation that the setup asked for.
+///
+/// The setup checked its choices already. A remembered native tool starts by its own route,
+/// which checks the tool.
+pub async fn launch_setup(
+    shell: &mut bcode_tui::TerminalShell,
+    result: bcode_tui::SetupResult,
+    no_discovery: bool,
+    launch: bcode_tui::TuiLaunchOptions,
+) -> Result<(), CliError> {
+    let launch = result.launch_options(launch);
+    let store = bcode_settings::SettingsStore::default();
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    if bcode_config::load_config()?
+        .execution
+        .default_selection
+        .is_some()
+    {
+        store.complete_onboarding(now_ms)?;
+        let host = load_cli_plugin_host()?;
+        Box::pin(select_backend(&host, shell, no_discovery, launch)).await?;
+        return Ok(());
+    }
+    Box::pin(super::start_validated_onboarding_session_in_shell(
+        shell, &store, now_ms, launch,
+    ))
+    .await
 }
 
 async fn advanced_in_shell(
@@ -102,7 +167,7 @@ pub async fn route(
         host.deactivate_all()?;
         match backend {
             Ok(true) => {
-                shell.finish()?;
+                leave_setup(shell)?;
                 return Ok(true);
             }
             Ok(false) => {}
@@ -150,7 +215,11 @@ pub async fn route(
             },
         )
         .await;
-        shell.finish()?;
+        if result.is_ok() {
+            leave_setup(shell)?;
+        } else {
+            shell.finish()?;
+        }
     }
     result?;
     Ok(true)
@@ -229,7 +298,24 @@ async fn configured_backend_catalog(
     }
 }
 
+/// [`select_backend`] for a start of Bcode, which shows a failure.
 async fn route_backend_selection(
+    host: &bcode_plugin::PluginHost,
+    shell: &mut bcode_tui::TerminalShell,
+    no_discovery: bool,
+    launch: bcode_tui::TuiLaunchOptions,
+) -> Result<bool, CliError> {
+    let result = Box::pin(select_backend(host, shell, no_discovery, launch)).await;
+    if let Err(error) = &result {
+        // Start may have committed: show one safe recovery screen, never reopen
+        // the picker or fall through into model onboarding after managed failure.
+        let _ = shell.show_error_without_retry(&format!("Execution startup did not complete: {}\n\nInspect Sessions before starting another session. No provider fallback or billing change was selected.", shown_reason(error).unwrap_or_else(|| "the reason is not known.".to_owned()))).await;
+    }
+    result
+}
+
+/// Start with the remembered route, or let the user choose one. The caller shows a failure.
+async fn select_backend(
     host: &bcode_plugin::PluginHost,
     shell: &mut bcode_tui::TerminalShell,
     no_discovery: bool,
@@ -291,7 +377,7 @@ async fn route_backend_selection(
         provider_plugin_id: provider,
         model_id: None,
     };
-    let result = Box::pin(async {
+    Box::pin(async {
         if let Some(selection) = remembered.clone() {
             // Only the selected backend can gate a remembered launch. Optional
             // sources must not delay it or cause fallback to a different account.
@@ -335,13 +421,7 @@ async fn route_backend_selection(
             bcode_tui::SwitcherExit::Close => Ok(true),
         }
     })
-    .await;
-    if result.is_err() {
-        // Start may have committed: show one safe recovery screen, never reopen
-        // the picker or fall through into model onboarding after managed failure.
-        let _ = shell.show_error_without_retry("Execution startup did not complete. Inspect Sessions before starting another session. No provider fallback or billing change was selected.").await;
-    }
-    result
+    .await
 }
 
 /// Discovery of only the backend that `selection` names, and of its model also when the backend
@@ -592,14 +672,14 @@ async fn launch_selected_managed(
         let bcode_harness_models::HarnessModelsResponseKind::Selected { target, .. } =
             response.response.kind
         else {
-            return Err(CliError::InvalidArguments(
+            return Err(CliError::UncertainStart(
                 "Selected startup was not acknowledged; inspect Sessions without retrying".into(),
             ));
         };
         target
             .validate_owner(&session_id.to_string(), 1)
             .map_err(|_| {
-                CliError::InvalidArguments("Selected startup returned a foreign session".into())
+                CliError::UncertainStart("Selected startup returned a foreign session".into())
             })?;
         shell
             .run_selected_managed_chat(
@@ -671,7 +751,6 @@ async fn confirm_execution_preference(
         }
         None => return Err(CliError::InvalidArguments("Exact route required".into())),
     };
-    let (config, launch) = bcode_config::recovery::load_current_config_with_recovery_context()?;
     let preference = bcode_config::ExecutionPreference {
         model_id: selection.model_id.clone(),
         route: selection
@@ -680,18 +759,7 @@ async fn confirm_execution_preference(
             .ok_or_else(|| CliError::InvalidArguments("Exact route required".into()))?,
         account_reference: selection.account_reference.clone(),
     };
-    let edit = launch.recovery_sources.as_ref().and_then(|sources| {
-        let roots = bcode_config::recovery::default_allowed_recovery_roots(&sources.cwd).ok()?;
-        let reference =
-            bcode_config::recovery::capture_with_sources(&config, sources, &roots).ok()?;
-        bcode_config::edit::plan_execution_preference_with_policy(
-            &config,
-            &reference,
-            &roots,
-            Some(&preference),
-        )
-        .ok()
-    });
+    let edit = bcode_config::edit::plan_current_execution_preference(Some(&preference)).ok();
     let destination = edit.as_ref().map(|edit| edit.path().to_path_buf());
     let mut choices = vec![bcode_tui::QuickConnectionChoice {
         label: "Use it for this conversation".into(),
@@ -733,7 +801,49 @@ struct JourneyLaunch {
 
 async fn run_startup_journey(
     shell: &mut bcode_tui::TerminalShell,
-    mut input: bcode_tui::QuickOnboardingInput,
+    input: bcode_tui::QuickOnboardingInput,
+    state_valid: bool,
+    route: StartupRoute,
+    choices: &[(
+        bcode_config::startup::StartupSelection,
+        StartupAuthCandidate,
+    )],
+    journey: JourneyLaunch,
+) -> Result<(), CliError> {
+    loop {
+        let outcome = Box::pin(bcode_tui::run_quick_onboarding_in_shell(
+            shell,
+            input.clone(),
+        ))
+        .await?;
+        let result = Box::pin(follow_outcome(
+            shell,
+            outcome,
+            state_valid,
+            route,
+            choices,
+            journey,
+        ))
+        .await;
+        let Err(error) = result else {
+            return Ok(());
+        };
+        let retry = refused_before_any_effect(&error);
+        if show_failure(shell, error, retry).await? != bcode_tui::TerminalRecoveryAction::Retry {
+            return Ok(());
+        }
+    }
+}
+
+/// Only a refusal before any effect is offered again. After any other failure a session may
+/// exist, and reopening the picker would be an indirect retry, so that the journey ends.
+const fn refused_before_any_effect(error: &CliError) -> bool {
+    matches!(error, CliError::InvalidArguments(_) | CliError::Config(_))
+}
+
+async fn follow_outcome(
+    shell: &mut bcode_tui::TerminalShell,
+    outcome: bcode_tui::QuickOnboardingOutcome,
     state_valid: bool,
     route: StartupRoute,
     choices: &[(
@@ -747,20 +857,11 @@ async fn run_startup_journey(
         no_discovery,
         launch,
     } = journey;
-    let Ok(outcome) = Box::pin(bcode_tui::run_quick_onboarding_in_shell(
-        shell,
-        input.clone(),
-    ))
-    .await
-    else {
-        // Enrollment may have committed before presentation failed.
-        return recover_startup_journey(shell, &mut input, None).await;
-    };
-    let result = match outcome {
+    match outcome {
         bcode_tui::QuickOnboardingOutcome::Advanced => {
             advanced_in_shell(shell, no_discovery, launch).await
         }
-        bcode_tui::QuickOnboardingOutcome::Close => return Ok(()),
+        bcode_tui::QuickOnboardingOutcome::Close => Ok(()),
         bcode_tui::QuickOnboardingOutcome::Selected(index) => {
             Box::pin(launch_selected(
                 shell,
@@ -787,25 +888,16 @@ async fn run_startup_journey(
             ))
             .await
         }
-    };
-    if let Err(error) = result {
-        return recover_startup_journey(shell, &mut input, Some(&error)).await;
     }
-    Ok(())
 }
 
-async fn recover_startup_journey(
-    shell: &mut bcode_tui::TerminalShell,
-    input: &mut bcode_tui::QuickOnboardingInput,
-    error: Option<&CliError>,
-) -> Result<(), CliError> {
-    // Do not expose potentially secret-bearing provider errors or retry a mutation.
-    recover_launch_input(input);
-    let message = launch_recovery_message(error);
-    let _ = shell.show_error_without_retry(&message).await?;
-    // Back leaves this journey too: Advanced can create sessions, so reopening the
-    // picker here would offer an indirect retry before ambiguous effects are inspected.
-    Ok(())
+/// The reason of a failure, without anything that looks like a credential. A plugin's message
+/// is not shown, because its contract does not say that it is free of secrets.
+fn shown_reason(error: &CliError) -> Option<String> {
+    match error {
+        CliError::Tui(bcode_tui::TuiError::PluginService { .. }) => None,
+        error => Some(bcode_tui::failure_reason(error)),
+    }
 }
 
 fn launch_recovery_message(error: Option<&CliError>) -> String {
@@ -839,17 +931,14 @@ fn launch_recovery_message(error: Option<&CliError>) -> String {
             _ => None,
         },
         _ => None,
-    };
+    }
+    .map(str::to_owned)
+    .or_else(|| error.and_then(shown_reason));
     let guidance = "Setup or launch could not complete. If session creation was interrupted, a session may already exist; inspect Sessions before starting another. Back or Close leaves onboarding without retrying. Existing configuration was not replaced.";
     label.map_or_else(
         || guidance.to_owned(),
         |label| format!("{label}\n\n{guidance}"),
     )
-}
-
-fn recover_launch_input(input: &mut bcode_tui::QuickOnboardingInput) {
-    input.choices.clear();
-    input.recovery = Some(launch_recovery_message(None));
 }
 
 async fn launch_selected(
@@ -965,7 +1054,7 @@ async fn launch_connected(
         host.deactivate_all()?;
         let outcome = Box::pin(bcode_tui::run_quick_onboarding_in_shell(
             shell,
-            enrolled_input(&provider.contribution.display_name, &selections),
+            enrolled_input(&provider.contribution.display_name, &profile, &selections),
         ))
         .await?;
         match outcome {
@@ -998,6 +1087,7 @@ async fn launch_connected(
 
 fn enrolled_input(
     provider_name: &str,
+    account: &str,
     selections: &[bcode_config::startup::StartupSelection],
 ) -> bcode_tui::QuickOnboardingInput {
     bcode_tui::QuickOnboardingInput {
@@ -1005,7 +1095,7 @@ fn enrolled_input(
             label: format!("{provider_name} — {}{}", selection.model_id, if index == 0 { " (recommended)" } else { "" }),
             detail: "Use the enrolled account with this model. API usage may incur provider charges; credentials have not been checked remotely.".to_owned(),
         }).collect(),
-        recovery: None,
+        recovery: Some(format!("The account {account} is connected. Choose a model to start with it.")),
     }
 }
 
@@ -1867,33 +1957,34 @@ mod tests {
             assert!(message.contains("without retrying"));
         }
         let generic = super::launch_recovery_message(None);
-        for error in [
-            super::CliError::Tui(bcode_tui::TuiError::PluginService {
-                code: "daemon_start_future_secret-code".to_owned(),
-                message: "daemon_start_timeout secret-bearing-message".to_owned(),
-            }),
-            super::CliError::InvalidArguments(
-                "daemon_start_timeout secret-bearing-message".to_owned(),
-            ),
+        let error = super::CliError::Tui(bcode_tui::TuiError::PluginService {
+            code: "daemon_start_future_secret-code".to_owned(),
+            message: "daemon_start_timeout secret-bearing-message".to_owned(),
+        });
+        assert_eq!(super::launch_recovery_message(Some(&error)), generic);
+    }
+
+    #[test]
+    fn an_uncertain_start_is_not_offered_again() {
+        let refused = super::CliError::InvalidArguments("Choose an account".to_owned());
+        assert!(super::refused_before_any_effect(&refused));
+        for uncertain in [
+            super::CliError::UncertainStart("not acknowledged".to_owned()),
+            super::CliError::Tui(bcode_tui::TuiError::Io(std::io::Error::other("timed out"))),
         ] {
-            assert_eq!(super::launch_recovery_message(Some(&error)), generic);
+            assert!(!super::refused_before_any_effect(&uncertain));
         }
     }
 
     #[test]
-    fn failed_launch_recovery_removes_stale_choices_and_warns_about_side_effects() {
-        let mut input = bcode_tui::QuickOnboardingInput {
-            choices: vec![bcode_tui::QuickConnectionChoice {
-                label: "Previously offered account".to_owned(),
-                detail: "Local readiness only".to_owned(),
-            }],
-            recovery: None,
-        };
-        super::recover_launch_input(&mut input);
-        assert_eq!(input.choices, [] as [bcode_tui::QuickConnectionChoice; 0]);
-        let recovery = input.recovery.unwrap();
-        assert!(recovery.contains("a session may already exist"));
-        assert!(recovery.contains("inspect Sessions"));
+    fn a_failed_launch_shows_its_reason_without_its_credential() {
+        let error = super::CliError::InvalidArguments(
+            "The account work is not signed in: token=abc123".to_owned(),
+        );
+        let message = super::launch_recovery_message(Some(&error));
+        assert!(message.contains("The account work is not signed in: [hidden]"));
+        assert!(message.contains("a session may already exist"));
+        assert!(message.contains("inspect Sessions"));
     }
 
     #[test]
@@ -2374,7 +2465,7 @@ mod tests {
         let mut alternate = recommended.clone();
         alternate.model_id = "alternate-fixture".to_owned();
         let selections = vec![recommended, alternate.clone()];
-        let input = super::enrolled_input("Fixture", &selections);
+        let input = super::enrolled_input("Fixture", "work", &selections);
         assert_eq!(input.choices.len(), 2);
         assert!(input.choices[0].label.ends_with(" (recommended)"));
         assert!(input.choices[1].label.contains("alternate-fixture"));

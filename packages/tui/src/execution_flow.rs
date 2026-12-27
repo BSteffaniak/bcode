@@ -110,15 +110,17 @@ pub fn managed_started_session(
 }
 
 /// Run the setup choices: native installations, other agents' credentials, or provider setup.
+///
 /// Does nothing when `no_discovery` is set. Signing in to a native tool starts a session to
-/// carry the login.
+/// carry the login. A `launch` lets the setup end with the start of a conversation.
 /// # Errors
 /// Returns setup, configuration, authentication or terminal errors.
 pub async fn run_native_setup_in_shell(
     shell: &mut TerminalShell,
     no_discovery: bool,
+    launch: Option<crate::TuiLaunchOptions>,
 ) -> Result<crate::native_setup::NativeSetupOutcome, TuiError> {
-    crate::native_setup::run(shell, no_discovery).await
+    crate::native_setup::run(shell, no_discovery, launch).await
 }
 
 impl TerminalShell {
@@ -171,7 +173,8 @@ impl TerminalShell {
             match exit {
                 crate::SwitcherExit::Close => return Ok(request.session_id),
                 crate::SwitcherExit::Setup => {
-                    run_native_setup_in_shell(self, false).await?;
+                    // The conversation goes on, so that the setup offers no other start.
+                    run_native_setup_in_shell(self, false, None).await?;
                 }
                 crate::SwitcherExit::Chose(choice) => {
                     let label = switching_label(&choice);

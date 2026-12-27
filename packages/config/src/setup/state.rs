@@ -59,30 +59,7 @@ impl SavedInState {
     /// Whether new sessions use the choice, and otherwise what they use instead.
     #[must_use]
     pub fn effect(&self) -> String {
-        let instead = |what: &str| {
-            format!(
-                "It is not in effect: {what} wins and selects {}.",
-                self.in_effect
-            )
-        };
-        match &self.origin {
-            SelectionOrigin::Remembered => "New sessions use it.".to_owned(),
-            SelectionOrigin::Configuration => instead("your configuration"),
-            SelectionOrigin::Environment {
-                variable: Some(variable),
-            } => instead(&format!("the environment variable {variable}")),
-            SelectionOrigin::Environment { variable: None } => {
-                instead("the environment or a command-line option")
-            }
-            SelectionOrigin::Unusable { path } => format!(
-                "It is not in effect. {}",
-                startup::unusable(path, "it is damaged or from another version of Bcode")
-            ),
-            SelectionOrigin::Preference | SelectionOrigin::Nothing => {
-                "It is not in effect: your startup preference decides. Change it with /model-defaults."
-                    .to_owned()
-            }
-        }
+        self.origin.effect(&self.in_effect)
     }
 }
 

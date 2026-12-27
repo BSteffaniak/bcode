@@ -18,6 +18,16 @@ const SEE_LINES: &str = "Run `bcode auth status` to see the lines to add.";
 const SEE_LINES_OF_UNUSED: &str =
     "Run `bcode login PROVIDER` or `bcode provider configure bedrock` to see the lines to add.";
 
+/// The steps that the setup offers, in order. Every one of them does something in place.
+pub const SETUP_STEPS: [SetupSectionId; 6] = [
+    SetupSectionId::Providers,
+    SetupSectionId::Models,
+    SetupSectionId::Permissions,
+    SetupSectionId::Theme,
+    SetupSectionId::Imports,
+    SetupSectionId::Launch,
+];
+
 /// First-run onboarding shell state for the setup-map vertical slice.
 #[derive(Debug, Clone)]
 pub struct OnboardingShell {
@@ -219,7 +229,10 @@ impl OnboardingShell {
         persisted_sections: &[bcode_settings::OnboardingSection],
         input: &SetupReconciliationInput,
     ) -> Self {
-        let snapshot = SetupMapSnapshot::from_reconciliation(persisted_sections, input);
+        let mut snapshot = SetupMapSnapshot::from_reconciliation(persisted_sections, input);
+        snapshot
+            .sections
+            .retain(|section| SETUP_STEPS.contains(&section.section_id));
         let focused_index = snapshot
             .sections
             .iter()
@@ -253,6 +266,29 @@ impl OnboardingShell {
         self.credential_discovery_enabled = enabled;
     }
 
+    /// Leave out the start of a conversation and what belongs to it, for a setup that runs inside
+    /// a conversation.
+    pub fn offer_no_start(&mut self) {
+        let focused = self.focused_section();
+        self.sections.retain(|section| {
+            !matches!(
+                section.section_id,
+                SetupSectionId::Permissions | SetupSectionId::Launch
+            )
+        });
+        self.focused_index = 0;
+        self.focus_section(focused);
+        self.mark_current_focus();
+    }
+
+    /// Whether the setup has the step.
+    #[must_use]
+    pub fn offers(&self, section_id: SetupSectionId) -> bool {
+        self.sections
+            .iter()
+            .any(|section| section.section_id == section_id)
+    }
+
     /// Show which model and account `config` selects, and where that choice comes from.
     pub fn show_selection(&mut self, config: &bcode_config::BcodeConfig) {
         self.notes =
@@ -263,6 +299,12 @@ impl OnboardingShell {
         if self.notes.len() > 1 {
             self.notes.insert(0, SEE_LINES.to_owned());
         }
+    }
+
+    /// What selects the model, or what the last apply saved outside the configuration.
+    #[must_use]
+    pub fn notes(&self) -> &[String] {
+        &self.notes
     }
 
     /// Return reconciled setup sections.
@@ -685,6 +727,17 @@ impl OnboardingShell {
         }
     }
 
+    /// Focus a step.
+    pub fn focus_section(&mut self, section_id: SetupSectionId) {
+        if let Some(index) = self
+            .sections
+            .iter()
+            .position(|section| section.section_id == section_id)
+        {
+            self.focus_section_index(index);
+        }
+    }
+
     /// Return board component state.
     #[must_use]
     pub const fn board_state(&self) -> &SetupBoardState {
@@ -889,12 +942,13 @@ pub const fn setup_section_title(section_id: SetupSectionId) -> &'static str {
         SetupSectionId::Welcome => "Welcome",
         SetupSectionId::Detection => "Detection",
         SetupSectionId::SecureVault => "Secure Vault",
-        SetupSectionId::Providers => "Providers",
-        SetupSectionId::Models => "Models",
+        SetupSectionId::Providers => "Account",
+        SetupSectionId::Models => "Model",
         SetupSectionId::Permissions => "Permissions",
-        SetupSectionId::Imports => "Imports",
+        SetupSectionId::Theme => "Theme",
+        SetupSectionId::Imports => "Import sessions",
         SetupSectionId::Plugins => "Plugins",
-        SetupSectionId::Launch => "Launch",
+        SetupSectionId::Launch => "Start",
     }
 }
 
@@ -903,7 +957,10 @@ const fn setup_section_layer(section_id: SetupSectionId) -> u16 {
         SetupSectionId::Welcome => 0,
         SetupSectionId::Detection | SetupSectionId::SecureVault | SetupSectionId::Providers => 1,
         SetupSectionId::Models => 2,
-        SetupSectionId::Permissions | SetupSectionId::Imports | SetupSectionId::Plugins => 3,
+        SetupSectionId::Permissions
+        | SetupSectionId::Theme
+        | SetupSectionId::Imports
+        | SetupSectionId::Plugins => 3,
         SetupSectionId::Launch => 4,
     }
 }
@@ -941,23 +998,18 @@ pub const fn setup_section_story(section_id: SetupSectionId) -> &'static str {
             "Secure Vault keeps provider secrets out of plaintext config and guides them into sshenv-backed encrypted storage."
         }
         SetupSectionId::Providers => {
-            "Connect the AI providers and subscriptions you want Bcode to use."
+            "Sign in to a provider or add its key. Bcode keeps credentials in its encrypted vault."
         }
-        SetupSectionId::Models => {
-            "Choose a model profile that balances speed, cost, and capability for your workflow."
-        }
+        SetupSectionId::Models => "Choose the model that new conversations start with.",
         SetupSectionId::Permissions => {
-            "Review what Bcode may do with tools and which operations require your approval."
+            "Choose when Bcode asks before it runs commands or changes files."
         }
-        SetupSectionId::Imports => {
-            "Session import is optional. Review supported sources without repairing or replaying history."
-        }
+        SetupSectionId::Theme => "Choose the colors of the terminal.",
+        SetupSectionId::Imports => "Optional: copy sessions of other coding agents into Bcode.",
         SetupSectionId::Plugins => {
             "Review enabled plugins and disable capabilities you do not need."
         }
-        SetupSectionId::Launch => {
-            "Review your configuration and resolve required setup before starting a session."
-        }
+        SetupSectionId::Launch => "Check the setup and start the first conversation.",
     }
 }
 
@@ -970,12 +1022,13 @@ pub const fn setup_section_actions(section_id: SetupSectionId) -> &'static [&'st
         SetupSectionId::SecureVault => {
             &["Import credentials securely", "Explain sshenv/device seal"]
         }
-        SetupSectionId::Providers => &["Add provider", "Choose default provider"],
-        SetupSectionId::Models => &["Pick default model", "Review model profile"],
-        SetupSectionId::Permissions => &["Choose permission preset", "Review tool boundaries"],
-        SetupSectionId::Imports => &["Review import sources", "Skip import for now"],
+        SetupSectionId::Providers => &["Sign in", "Add a key"],
+        SetupSectionId::Models => &["Choose a model"],
+        SetupSectionId::Permissions => &["Choose a permission mode"],
+        SetupSectionId::Theme => &["Choose a theme"],
+        SetupSectionId::Imports => &["Search and import", "Skip"],
         SetupSectionId::Plugins => &["Review bundled plugins", "Disable unwanted plugins"],
-        SetupSectionId::Launch => &["Review setup plan", "Launch Bcode"],
+        SetupSectionId::Launch => &["Check and start"],
     }
 }
 
@@ -1076,7 +1129,7 @@ mod tests {
     #[test]
     fn shell_navigates_and_renders_step_items() {
         let persisted = vec![OnboardingSection {
-            section_id: SetupSectionId::Welcome.as_str().to_owned(),
+            section_id: SetupSectionId::Providers.as_str().to_owned(),
             status: SetupSectionStatus::Visited.as_str().to_owned(),
             visited: true,
             visited_at_ms: Some(1),
@@ -1085,22 +1138,22 @@ mod tests {
             dismissed: false,
         }];
         let input = SetupReconciliationInput {
-            current_section: Some(SetupSectionId::Welcome),
+            current_section: Some(SetupSectionId::Providers),
             ..SetupReconciliationInput::default()
         };
         let mut shell = OnboardingShell::from_reconciliation(&persisted, &input);
 
-        assert_eq!(shell.focused_section(), SetupSectionId::Welcome);
+        assert_eq!(shell.focused_section(), SetupSectionId::Providers);
         assert!(
             shell
                 .render_text_map()
-                .starts_with("welcome:current:visited")
+                .starts_with("providers:current:visited")
         );
         shell.focus_next();
-        assert_eq!(shell.focused_section(), SetupSectionId::Detection);
+        assert_eq!(shell.focused_section(), SetupSectionId::Models);
         shell.focus_previous();
-        assert_eq!(shell.focused_section(), SetupSectionId::Welcome);
-        assert_eq!(shell.step_items().len(), SetupSectionId::all().len());
+        assert_eq!(shell.focused_section(), SetupSectionId::Providers);
+        assert_eq!(shell.step_items().len(), SETUP_STEPS.len());
     }
 
     #[test]
@@ -1312,13 +1365,13 @@ mod tests {
             shell
                 .handle_action(OnboardingInputAction::Next, &store, 50)
                 .expect("next should succeed"),
-            OnboardingActionOutcome::FocusChanged(SetupSectionId::Detection)
+            OnboardingActionOutcome::FocusChanged(SetupSectionId::Models)
         );
         assert_eq!(
             shell
                 .handle_action(OnboardingInputAction::Select, &store, 51)
                 .expect("select should persist"),
-            OnboardingActionOutcome::Selected(SetupSectionId::Detection)
+            OnboardingActionOutcome::Selected(SetupSectionId::Models)
         );
         assert_eq!(
             shell
@@ -1394,7 +1447,7 @@ mod tests {
             render
                 .map_lines
                 .iter()
-                .any(|line| line.contains("Detection"))
+                .any(|line| line.contains("Import sessions"))
         );
         assert!(
             render
@@ -1427,8 +1480,7 @@ mod tests {
         let audit = render.secret_audit();
 
         assert!(audit.safe);
-        assert!(render.snapshot_text().contains("Welcome"));
-        assert!(setup_section_story(SetupSectionId::Welcome).contains("Optional settings"));
+        assert!(render.snapshot_text().contains("Account"));
         assert_ne!(
             render.focused_detail.actions,
             [] as [std::string::String; 0]
@@ -1446,14 +1498,14 @@ mod tests {
             shell
                 .handle_action(OnboardingInputAction::Complete, &store, 60)
                 .expect("complete should persist"),
-            OnboardingActionOutcome::Completed(SetupSectionId::Welcome)
+            OnboardingActionOutcome::Completed(SetupSectionId::Providers)
         );
         shell.focus_next();
         assert_eq!(
             shell
                 .handle_action(OnboardingInputAction::Skip, &store, 61)
                 .expect("skip should persist"),
-            OnboardingActionOutcome::Skipped(SetupSectionId::Detection)
+            OnboardingActionOutcome::Skipped(SetupSectionId::Models)
         );
         assert_eq!(
             shell
@@ -1466,11 +1518,11 @@ mod tests {
         let progress = store.onboarding_progress().expect("progress should load");
 
         assert!(sections.iter().any(|section| {
-            section.section_id == SetupSectionId::Welcome.as_str()
+            section.section_id == SetupSectionId::Providers.as_str()
                 && section.status == SetupSectionStatus::Complete.as_str()
         }));
         assert!(sections.iter().any(|section| {
-            section.section_id == SetupSectionId::Detection.as_str()
+            section.section_id == SetupSectionId::Models.as_str()
                 && section.status == SetupSectionStatus::Skipped.as_str()
         }));
         assert!(progress.is_none_or(|progress| !progress.first_run_completed));
@@ -1489,11 +1541,11 @@ mod tests {
         let report = OnboardingShell::smoke_walkthrough(&store, &summary, 43)
             .expect("smoke walkthrough should pass");
 
-        assert_eq!(report.initial_section, SetupSectionId::Welcome);
-        assert_eq!(report.next_section, SetupSectionId::Detection);
-        assert_eq!(report.previous_section, SetupSectionId::Welcome);
-        assert_eq!(report.step_count, SetupSectionId::all().len());
-        assert!(report.rendered_map.contains("welcome"));
+        assert_eq!(report.initial_section, SetupSectionId::Providers);
+        assert_eq!(report.next_section, SetupSectionId::Models);
+        assert_eq!(report.previous_section, SetupSectionId::Providers);
+        assert_eq!(report.step_count, SETUP_STEPS.len());
+        assert!(report.rendered_map.contains("providers"));
         assert!(report.persisted_focus_reloaded);
     }
 }

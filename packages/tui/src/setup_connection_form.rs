@@ -1,16 +1,17 @@
 //! Native connection/import form. Never reads stdin or owns terminal lifecycle.
 
+use super::quick_onboarding::{paint_page, scroll_start, wrapped_rows};
+use super::setup_steps::failure_reason;
 use super::theme::PresentedTheme;
 use bcode_plugin_sdk::tui::keymap::controls::{ControlAction, ControlInput};
+use bcode_provider_auth_models::AuthFlowEffect;
 use bmux_keyboard::KeyCode;
 use bmux_text_edit::TextEditBuffer;
 use bmux_tui::component::{Component, Constraints, LayoutCx};
 use bmux_tui::event::Event;
-#[cfg(test)]
-use bmux_tui::frame::Frame;
 use bmux_tui::geometry::Rect;
 use bmux_tui::paint::{LocalRect, PaintCx};
-use bmux_tui::prelude::{Line, Span, Style, TextBlock, TextWrap};
+use bmux_tui::prelude::{Line, Span, Style};
 use bmux_tui_components::text_input::TextInputComponent;
 use bmux_tui_components::text_input::{TextInputControl, TextInputPolicy, TextInputState};
 use std::collections::BTreeMap;
@@ -42,7 +43,6 @@ pub struct ConnectionForm {
     query: String,
     interactive: bool,
     device: Option<super::setup_device_login::DeviceLogin>,
-    importing: bool,
     fields: [TextInputState; 4],
     focus: usize,
     secret: zeroize::Zeroizing<String>,
@@ -54,7 +54,7 @@ pub struct ConnectionForm {
 }
 
 impl ConnectionForm {
-    pub fn new(importing: bool) -> Self {
+    pub fn new() -> Self {
         let (providers, status) = match load_connection_choices() {
             Ok(providers) if providers.is_empty() => (
                 providers,
@@ -76,7 +76,6 @@ impl ConnectionForm {
             query: String::new(),
             interactive: false,
             device: None,
-            importing,
             fields: [
                 String::new(),
                 "api_key".to_owned(),
@@ -99,7 +98,7 @@ impl ConnectionForm {
     /// Construct enrollment without declarative configuration editing.
     #[must_use]
     pub fn quick() -> Self {
-        let mut form = Self::new(false);
+        let mut form = Self::new();
         form.mode = EnrollmentMode::Quick;
         form
     }
@@ -259,21 +258,24 @@ impl ConnectionForm {
                 if confirm && self.prepare_declaration_review() {
                     return false;
                 }
-                if confirm && !self.importing && self.interactive {
+                if confirm && self.interactive {
                     self.start_device_login();
                 } else if confirm {
                     match self.save() {
                         Ok(message) => {
                             self.completed = EnrollmentStatus::Completed;
                             self.status = message;
+                            self.secret.clear();
+                            return true;
                         }
-                        Err(message) => self.status = message,
+                        // What was entered stays, so that it can be corrected or sent again.
+                        Err(message) => self.status = format!("Not connected: {message}"),
                     }
-                    self.secret.clear();
                     self.review = false;
                 } else {
                     self.review = true;
-                    "Review destination and provider. Confirm saves; Cancel cancels. No remote verification is performed.".clone_into(&mut self.status);
+                    "Confirm again to save. The provider is not asked yet."
+                        .clone_into(&mut self.status);
                 }
             }
             Event::Key(key) if !self.review && self.focus == 4 => match key.key {
@@ -306,17 +308,25 @@ impl ConnectionForm {
             device.refresh();
             handle_auth_prompt(device, event);
             if device.terminal {
-                if matches!(event, Event::Key(key) if matches!(key.key, KeyCode::Enter | KeyCode::Escape | KeyCode::Char('r' | 'b' | 'q')))
-                {
-                    if device.succeeded {
-                        return true;
-                    }
+                let Event::Key(key) = event else {
+                    return false;
+                };
+                if device.succeeded {
+                    return matches!(
+                        key.key,
+                        KeyCode::Enter | KeyCode::Escape | KeyCode::Char('r' | 'b' | 'q')
+                    );
+                }
+                if matches!(key.key, KeyCode::Enter | KeyCode::Char('r')) {
+                    // The same provider, method and account again.
+                    self.start_device_login();
+                } else if matches!(key.key, KeyCode::Escape | KeyCode::Char('b' | 'q')) {
                     self.device = None;
                     self.review = false;
                     self.picker = Some(true);
                     self.query.clear();
                     self.selected = 0;
-                    "Choose a method to retry or Cancel to choose another provider."
+                    "Choose a method, or go back to choose another provider."
                         .clone_into(&mut self.status);
                 }
             } else if matches!(event, Event::Key(key) if matches!(key.key, KeyCode::Escape)) {
@@ -396,8 +406,8 @@ impl ConnectionForm {
     }
 
     fn context_declaration(&self) -> Result<Option<bcode_config::edit::ConfigEdit>, String> {
-        let config =
-            bcode_config::load_config().map_err(|_| "Cannot load configuration".to_owned())?;
+        let config = bcode_config::load_config()
+            .map_err(|error| format!("Cannot load configuration: {}", failure_reason(&error)))?;
         let Some(context) = &config.active_context else {
             return Ok(None);
         };
@@ -476,6 +486,8 @@ impl ConnectionForm {
                         self.picker = Some(false);
                         self.query.clear();
                         self.selected = 0;
+                        "Choose a provider to connect. Cancel returns."
+                            .clone_into(&mut self.status);
                     } else {
                         return true;
                     }
@@ -525,6 +537,7 @@ impl ConnectionForm {
                 self.fields[2] = TextInputState::new(TextEditBuffer::from_text(name));
             }
             self.picker = Some(true);
+            "Choose a method, or go back to choose another provider.".clone_into(&mut self.status);
         } else {
             let Some(provider) = self
                 .providers
@@ -542,7 +555,7 @@ impl ConnectionForm {
                 TextInputState::new(TextEditBuffer::from_text(method.method_id().to_owned()));
             self.focus = 4;
             self.review = self.interactive;
-            "Confirm connection using the selected method and default secure destination. Next field reviews advanced fields.".clone_into(&mut self.status);
+            self.status.clear();
             self.picker = None;
         }
         self.query.clear();
@@ -550,14 +563,19 @@ impl ConnectionForm {
     }
 
     fn save(&self) -> Result<String, String> {
-        let config =
-            bcode_config::load_config().map_err(|_| "Cannot load configuration".to_owned())?;
+        let config = bcode_config::load_config()
+            .map_err(|error| format!("Cannot load configuration: {}", failure_reason(&error)))?;
         let selection = bcode_config::plugin_selection_with_default_plugin_ids(
             &config,
             std::iter::empty::<&str>(),
         );
         let mut host = crate::load_local_plugin_host(&selection, &crate::static_bundled_plugins())
-            .map_err(|_| "Cannot load enabled authentication providers".to_owned())?;
+            .map_err(|error| {
+                format!(
+                    "Cannot load enabled authentication providers: {}",
+                    failure_reason(&error)
+                )
+            })?;
         let result = self.save_with_host(&config, &host);
         let cleanup = host
             .deactivate_all()
@@ -595,24 +613,11 @@ impl ConnectionForm {
                 "This method requires multiple credential fields; no credentials saved.".to_owned(),
             );
         }
-        let imported;
-        let secret = if self.importing {
-            let index = self.secret.parse::<usize>().map_err(|_| {
-                "Enter a provider-declared source index in the source field".to_owned()
-            })?;
-            let home =
-                std::env::home_dir().ok_or_else(|| "Home directory unavailable".to_owned())?;
-            imported = bcode_provider_auth::discovery::read_selected(&home, &fields[0], index)
-                .map_err(|_| "Source is unavailable or incompatible".to_owned())?
-                .ok_or_else(|| "Credential source is empty".to_owned())?;
-            imported.as_str()
-        } else {
-            self.secret.as_str()
-        };
+        let secret = self.secret.as_str();
         fields[0]
             .validation
             .validate_secret(secret)
-            .map_err(|_| "Credential does not meet provider requirements".to_owned())?;
+            .map_err(|error| secret_requirement(&error))?;
         let profile = self.fields[2].buffer().text();
         let vault = self.fields[3].buffer().text();
         let runtime = bcode_config::try_load_runtime_auth_subscriptions().map_err(|_| {
@@ -634,7 +639,12 @@ impl ConnectionForm {
             bcode_provider_auth::enrollment::PoolEnrollment::Automatic,
             compatibility.as_ref(),
         )
-        .map_err(|_| "Profile ownership or destination is inconsistent".to_owned())?;
+        .map_err(|error| {
+            format!(
+                "Profile ownership or destination is inconsistent: {}",
+                failure_reason(&error)
+            )
+        })?;
         let prepared = &plan.prepared;
         let lifecycle = bcode_provider_auth::lifecycle::AuthVaultLifecycle::new(
             &prepared.resolved,
@@ -643,8 +653,14 @@ impl ConnectionForm {
             method,
         )
         .map_err(|_| "Profile method or ownership is inconsistent".to_owned())?;
-        lifecycle.import_new(BTreeMap::from([(fields[0].credential_id.clone(), secret.to_owned())]))
-            .map_err(|_| "Could not save without overwriting existing credentials. Choose a new profile or inspect the vault.".to_owned())?;
+        lifecycle
+            .import_new(BTreeMap::from([(
+                fields[0].credential_id.clone(),
+                secret.to_owned(),
+            )]))
+            .map_err(|error| {
+                format!("Could not save the credential: {}", failure_reason(&error))
+            })?;
         let completion = bcode_provider_auth::enrollment::complete(&plan).map_err(|_| "Credential saved, but authentication metadata publication failed. Inspect authentication state before retrying; do not repeat sign-in merely to repair metadata.".to_owned())?;
         Ok(format!(
             "Account connected. {}",
@@ -653,182 +669,161 @@ impl ConnectionForm {
     }
 
     fn render_picker(&self, frame: &mut PaintCx<'_, '_>, theme: &PresentedTheme) {
-        let area = Rect::new(0, 0, frame.area().width, frame.area().height);
-        write(
-            frame,
-            area,
-            1,
+        let (width, height) = (frame.area().width, usize::from(frame.area().height));
+        let mut body = wrapped_rows(
             if self.picker == Some(true) {
                 "How would you like to connect?"
             } else {
                 "Choose a provider"
             },
+            width,
             theme.focused,
         );
-        write(
-            frame,
-            area,
-            3,
-            &format!("Search: {}", self.query),
-            theme.text,
-        );
-        let choices = self.choices();
-        let selected = self.selected.min(choices.len().saturating_sub(1));
-        let height = usize::from(area.height.saturating_sub(8));
-        let start = selected.saturating_sub(height.saturating_sub(1));
-        for (row, (_, label)) in choices.iter().enumerate().skip(start).take(height) {
-            write(
-                frame,
-                area,
-                5 + u16::try_from(row - start).unwrap_or(0),
-                &format!("{} {label}", if row == selected { ">" } else { " " }),
-                if row == selected {
-                    theme.focused
-                } else {
-                    theme.text
-                },
-            );
+        if !self.query.is_empty() {
+            body.extend(wrapped_rows(
+                &format!("Search: {}", self.query),
+                width,
+                theme.text,
+            ));
         }
-        if choices.is_empty() {
-            write(
-                frame,
-                area,
-                5,
-                "No matching enabled providers or methods.",
-                theme.muted,
-            );
-        }
-        write(
-            frame,
-            area,
-            area.height.saturating_sub(3),
-            &self.status,
-            theme.muted,
-        );
-        write(
-            frame,
-            area,
-            area.height.saturating_sub(2),
+        let mut footer = wrapped_rows(&self.status, width, theme.text);
+        footer.extend(wrapped_rows(
             &format!(
-                "Type to search • {} select • {} continue • {} back",
+                "Type to search • {}/{} move • {} choose • {} back",
+                self.keymap.hint("setup_connection", "tui.control.up"),
                 self.keymap.hint("setup_connection", "tui.control.down"),
                 self.keymap.hint("setup_connection", "tui.control.submit"),
                 self.keymap.hint("setup_connection", "tui.control.cancel")
             ),
+            width,
             theme.muted,
-        );
+        ));
+        let choices = self.choices();
+        let selected = self.selected.min(choices.len().saturating_sub(1));
+        let mut rows = Vec::new();
+        let mut focus = 0..0;
+        for (index, (_, label)) in choices.iter().enumerate() {
+            let focused = index == selected;
+            let start = rows.len();
+            rows.extend(wrapped_rows(
+                &format!("{} {label}", if focused { ">" } else { " " }),
+                width,
+                if focused { theme.focused } else { theme.text },
+            ));
+            if focused {
+                focus = start..rows.len();
+            }
+        }
+        if choices.is_empty() {
+            rows = wrapped_rows(
+                "No matching enabled providers or methods.",
+                width,
+                theme.muted,
+            );
+        }
+        let shown = height
+            .saturating_sub(body.len() + footer.len())
+            .min(rows.len());
+        let start = scroll_start(rows.len(), &focus, shown);
+        body.extend(rows.into_iter().skip(start).take(shown));
+        paint_page(frame, &body, &footer);
     }
 
     fn render_guided(&self, frame: &mut PaintCx<'_, '_>, theme: &PresentedTheme) {
-        let area = Rect::new(0, 0, frame.area().width, frame.area().height);
+        let width = frame.area().width;
         let provider = self
             .providers
             .iter()
             .find(|provider| provider.provider_id == self.fields[0].buffer().text());
         let name = provider.map_or("Connection", |provider| provider.display_name.as_str());
-        write(frame, area, 1, name, theme.focused);
-        write(
-            frame,
-            area,
-            3,
-            if self.interactive {
-                "Ready to start browser authorization"
-            } else {
-                "Enter your credential (paste supported)"
-            },
-            theme.text,
-        );
-        if !self.interactive {
-            write(
-                frame,
-                area,
-                5,
+        let mut body = wrapped_rows(name, width, theme.focused);
+        if self.interactive {
+            body.extend(wrapped_rows("Ready to sign in.", width, theme.text));
+        } else {
+            body.extend(wrapped_rows(
                 if self.secret.is_empty() {
-                    "Credential: (empty)"
+                    "Enter or paste your key: (empty)"
                 } else {
-                    "Credential: ********"
+                    "Enter or paste your key: ********"
                 },
+                width,
                 theme.text,
-            );
+            ));
         }
-        write(
-            frame,
-            area,
-            7,
-            &format!("Secure profile: {}", self.fields[2].buffer().text()),
-            theme.muted,
-        );
-        write(
-            frame,
-            area,
-            8,
-            &format!("Vault: {}", self.fields[3].buffer().text()),
-            theme.muted,
-        );
-        write(
-            frame,
-            area,
-            area.height.saturating_sub(3),
+        let mut footer = wrapped_rows(&self.status, width, theme.warning);
+        footer.extend(wrapped_rows(
             &format!(
                 "{} confirm • {} Advanced • {} back",
                 self.keymap.hint("setup_connection", "tui.control.submit"),
                 self.keymap.hint("setup_connection", "tui.setup.advanced"),
                 self.keymap.hint("setup_connection", "tui.control.cancel")
             ),
+            width,
             theme.focused,
-        );
-        write(
-            frame,
-            area,
-            area.height.saturating_sub(2),
-            &self.status,
-            theme.text,
-        );
+        ));
+        // Details of the destination; a small window leaves them out.
+        for (label, field) in [("Account name", 2), ("Vault", 3)] {
+            body.extend(wrapped_rows(
+                &format!("{label}: {}", self.fields[field].buffer().text()),
+                width,
+                theme.muted,
+            ));
+        }
+        paint_page(frame, &body, &footer);
     }
 
     fn render_device(&mut self, frame: &mut PaintCx<'_, '_>, theme: &PresentedTheme) {
         if let Some(device) = &mut self.device {
             device.refresh();
-            let area = Rect::new(0, 0, frame.area().width, frame.area().height);
-            if render_auth_prompt(device, frame, area, theme, &self.keymap) {
-                return;
-            }
-            if let Some(bcode_provider_auth_models::AuthFlowEffect::PasteInput {
-                message, ..
-            }) = &device.paste
+            let width = frame.area().width;
+            let hint = |scope, action| self.keymap.hint(scope, action);
+            let mut lines = device.lines.join("\n");
+            let mut footer = String::new();
+            if let Some(AuthFlowEffect::Prompt {
+                message, choices, ..
+            }) = &device.prompt
             {
-                let mut lines = device.lines.clone();
-                lines.push(String::new());
-                lines.push(message.clone());
-                render_login_text(frame, area, &lines, theme.text);
-                write(
-                    frame,
-                    area,
-                    area.height.saturating_sub(3),
-                    &paste_status_line(device.paste_value.chars().count()),
-                    theme.muted,
+                // The contract asks here for a selection or confirmation, never for a secret.
+                lines = std::iter::once(message)
+                    .chain(choices)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                footer = format!(
+                    "Answer: {}\n{} submit • ",
+                    device.answer,
+                    hint("setup_auth", "tui.control.submit")
                 );
-            } else {
-                render_login_text(frame, area, &device.lines, theme.text);
+            } else if let Some(AuthFlowEffect::PasteInput { message, .. }) = &device.paste {
+                lines.push('\n');
+                lines.push_str(message);
+                footer = format!(
+                    "{}\n",
+                    paste_status_line(device.paste_value.chars().count())
+                );
             }
-            write(
+            let keys = if device.terminal && device.succeeded {
+                format!(
+                    "{} continue",
+                    hint("setup_auth_terminal", "tui.control.submit")
+                )
+            } else if device.terminal {
+                format!(
+                    "{} try again • {} back",
+                    hint("setup_auth_terminal", "tui.setup.retry"),
+                    hint("setup_auth_terminal", "tui.control.cancel")
+                )
+            } else {
+                format!(
+                    "{} cancel sign-in",
+                    hint("setup_auth", "tui.control.cancel")
+                )
+            };
+            footer.push_str(&keys);
+            paint_page(
                 frame,
-                area,
-                area.height.saturating_sub(2),
-                &if device.terminal {
-                    format!(
-                        "{} retry · {} back",
-                        self.keymap.hint("setup_auth_terminal", "tui.setup.retry"),
-                        self.keymap
-                            .hint("setup_auth_terminal", "tui.control.cancel")
-                    )
-                } else {
-                    format!(
-                        "{} cancel sign-in",
-                        self.keymap.hint("setup_auth", "tui.control.cancel")
-                    )
-                },
-                theme.focused,
+                &wrapped_rows(&lines, width, theme.text),
+                &wrapped_rows(&footer, width, theme.focused),
             );
         }
     }
@@ -865,11 +860,7 @@ impl ConnectionForm {
             frame,
             area,
             0,
-            if self.importing {
-                "Import credential — enter the provider-declared source index in the secret field"
-            } else {
-                "Connect provider — credentials remain masked"
-            },
+            "Connect provider — credentials remain masked",
             theme.focused,
         );
         for (index, input) in self.fields.iter_mut().enumerate() {
@@ -923,52 +914,20 @@ impl ConnectionForm {
     }
 }
 
-fn render_auth_prompt(
-    device: &super::setup_device_login::DeviceLogin,
-    frame: &mut PaintCx<'_, '_>,
-    area: Rect,
-    theme: &PresentedTheme,
-    keymap: &super::keymap::BmuxKeyMap,
-) -> bool {
-    if let Some(bcode_provider_auth_models::AuthFlowEffect::Prompt {
-        message, choices, ..
-    }) = &device.prompt
-    {
-        write(frame, area, 1, message, theme.focused);
-        for (index, choice) in choices
-            .iter()
-            .enumerate()
-            .take(usize::from(area.height.saturating_sub(7)))
-        {
-            write(
-                frame,
-                area,
-                3 + u16::try_from(index).unwrap_or(0),
-                choice,
-                theme.text,
-            );
+/// What a provider requires of a key, without the key.
+fn secret_requirement(error: &bcode_provider_auth_models::AuthSecretValidationError) -> String {
+    use bcode_provider_auth_models::AuthSecretValidationError;
+    match error {
+        AuthSecretValidationError::TooShort { min } => {
+            format!("The key is too short; it has at least {min} characters.")
         }
-        write(
-            frame,
-            area,
-            area.height.saturating_sub(3),
-            &format!("Answer: {}", device.answer),
-            theme.text,
-        );
-        write(
-            frame,
-            area,
-            area.height.saturating_sub(2),
-            &format!(
-                "{} submits • {} cancels sign-in",
-                keymap.hint("setup_auth", "tui.control.submit"),
-                keymap.hint("setup_auth", "tui.control.cancel")
-            ),
-            theme.muted,
-        );
-        return true;
+        AuthSecretValidationError::TooLong { max } => {
+            format!("The key is too long; it has at most {max} characters.")
+        }
+        AuthSecretValidationError::MissingRequiredPrefix => {
+            "The key does not start as keys of this provider do.".to_owned()
+        }
     }
-    false
 }
 
 /// Hidden paste status; the pasted value itself is never painted.
@@ -1038,25 +997,6 @@ fn load_connection_choices()
     Ok(providers)
 }
 
-fn render_login_text(frame: &mut PaintCx<'_, '_>, area: Rect, lines: &[String], style: Style) {
-    let content = Rect::new(
-        area.x.saturating_add(1),
-        area.y.saturating_add(2),
-        area.width.saturating_sub(2),
-        area.height.saturating_sub(5),
-    );
-    let text = TextBlock::new(lines.join("\n"))
-        .style(style)
-        .wrap(TextWrap::Word);
-    let layout = text.layout(Constraints::tight(content.size()), &mut LayoutCx::new());
-    frame.with_child(
-        i32::from(content.x),
-        i64::from(content.y),
-        LocalRect::new(0, 0, content.width, content.height),
-        |cx| text.paint(&layout, cx),
-    );
-}
-
 fn write(frame: &mut PaintCx<'_, '_>, area: Rect, row: u16, text: &str, style: Style) {
     if row < area.height {
         frame.write_line_with_fallback_style(
@@ -1077,31 +1017,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn authentication_error_wraps_inside_pane_without_covering_controls() {
-        let area = Rect::new(4, 3, 34, 14);
-        let mut buffer = bmux_tui::buffer::Buffer::empty(Rect::new(0, 0, 50, 20));
-        let text = "The authentication provider rejected or could not complete the request. Return to method selection to retry.";
-        render_login_text(
-            &mut PaintCx::new(&mut Frame::new(&mut buffer)),
-            area,
-            &[text.to_owned()],
-            Style::new(),
-        );
-        let rows = (area.y + 2..area.bottom() - 3)
-            .map(|y| buffer.row_symbols(y).expect("row"))
-            .collect::<Vec<_>>();
-        assert!(rows.iter().filter(|row| !row.trim().is_empty()).count() > 1);
-        assert!(rows.join(" ").contains("retry."));
-        assert_eq!(
-            buffer
-                .row_symbols(area.bottom() - 2)
-                .expect("footer")
-                .trim(),
-            ""
-        );
-    }
-
-    #[test]
     fn connected_login_returns_to_setup_instead_of_retrying() {
         let mut device = super::super::setup_device_login::DeviceLogin::failed_for_test();
         device.refresh();
@@ -1117,7 +1032,6 @@ mod tests {
             query: String::new(),
             interactive: true,
             device: Some(device),
-            importing: false,
             fields: std::array::from_fn(|_| {
                 TextInputState::new(TextEditBuffer::from_text(String::new()))
             }),
@@ -1149,7 +1063,7 @@ mod tests {
                 external_sources: Vec::new(),
             };
         let form = |named: &str| {
-            let mut form = ConnectionForm::new(false);
+            let mut form = ConnectionForm::new();
             form.providers = vec![provider("first", "First"), provider("exa", "Exa Search")];
             form.choose_provider(named);
             form
@@ -1178,7 +1092,6 @@ mod tests {
             query: String::new(),
             interactive: false,
             device: None,
-            importing: false,
             fields: std::array::from_fn(|_| {
                 TextInputState::new(TextEditBuffer::from_text(String::new()))
             }),
@@ -1199,12 +1112,12 @@ mod tests {
     }
 
     #[test]
-    fn failed_login_can_return_to_method_selection_without_closing_tui() {
-        for key in [
-            KeyCode::Enter,
-            KeyCode::Escape,
-            KeyCode::Char('r'),
-            KeyCode::Char('b'),
+    fn failed_login_can_be_tried_again_or_return_to_the_methods() {
+        for (key, again) in [
+            (KeyCode::Enter, true),
+            (KeyCode::Char('r'), true),
+            (KeyCode::Escape, false),
+            (KeyCode::Char('b'), false),
         ] {
             let mut form = ConnectionForm {
                 keymap: super::super::keymap::BmuxKeyMap::from_config(
@@ -1217,7 +1130,6 @@ mod tests {
                 query: String::new(),
                 interactive: true,
                 device: Some(super::super::setup_device_login::DeviceLogin::failed_for_test()),
-                importing: false,
                 fields: std::array::from_fn(|_| {
                     TextInputState::new(TextEditBuffer::from_text(String::new()))
                 }),
@@ -1230,8 +1142,9 @@ mod tests {
                 status: String::new(),
             };
             assert!(!form.handle_event(&Event::Key(bmux_keyboard::KeyStroke::simple(key))));
-            assert!(form.device.is_none());
-            assert_eq!(form.picker, Some(true));
+            // Trying again keeps the method; going back offers the methods.
+            assert_eq!(form.device.is_some(), again);
+            assert_eq!(form.picker, (!again).then_some(true));
         }
     }
 }

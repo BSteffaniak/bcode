@@ -1,5 +1,6 @@
 //! Background device authentication. Only normalized effects cross into presentation.
 
+use crate::setup_steps::failure_reason;
 use bcode_provider_auth_models::{
     AuthFlowEffect, AuthFlowOperation, AuthFlowRequest, AuthFlowResponse, AuthFlowStatus,
     AuthMethodContribution, auth_contract,
@@ -131,7 +132,7 @@ impl DeviceLogin {
             );
             let update = match result {
                 Ok(()) => LoginUpdate::Succeeded,
-                Err(message) => LoginUpdate::Progress(vec![message.to_owned()], true),
+                Err(message) => LoginUpdate::Progress(vec![message], true),
             };
             let _ = channel.updates.send(update);
         });
@@ -276,6 +277,11 @@ impl Drop for DeviceLogin {
     }
 }
 
+fn load_config() -> Result<bcode_config::BcodeConfig, String> {
+    bcode_config::load_config()
+        .map_err(|error| format!("Cannot load configuration: {}", failure_reason(&error)))
+}
+
 fn run(
     provider_id: &str,
     method_id: &str,
@@ -283,16 +289,21 @@ fn run(
     vault: &str,
     cancel: &AtomicBool,
     send: &LoginChannel,
-) -> Result<(), &'static str> {
-    let config = bcode_config::load_config().map_err(|_| "Cannot load configuration.")?;
+) -> Result<(), String> {
+    let config = load_config()?;
     let selection =
         bcode_config::plugin_selection_with_default_plugin_ids(&config, std::iter::empty::<&str>());
     let mut host = crate::load_local_plugin_host(&selection, &crate::static_bundled_plugins())
-        .map_err(|_| "Cannot load authentication providers.")?;
+        .map_err(|error| {
+            format!(
+                "Cannot load authentication providers: {}",
+                failure_reason(&error)
+            )
+        })?;
     let result = flow(&host, provider_id, method_id, profile, vault, cancel, send);
     let cleanup = host
         .deactivate_all()
-        .map_err(|_| "Authentication provider cleanup failed.");
+        .map_err(|_| "Authentication provider cleanup failed.".to_owned());
     result.and(cleanup)
 }
 
@@ -304,8 +315,8 @@ fn flow(
     vault: &str,
     cancel: &AtomicBool,
     send: &LoginChannel,
-) -> Result<(), &'static str> {
-    let config = bcode_config::load_config().map_err(|_| "Cannot load configuration.")?;
+) -> Result<(), String> {
+    let config = load_config()?;
     let provider = host
         .auth_provider_registry()
         .get(provider_id)
@@ -317,7 +328,7 @@ fn flow(
         .find(|method| method.method_id() == method_id)
         .ok_or("Unknown authentication method.")?;
     let AuthMethodContribution::Interactive { .. } = method else {
-        return Err("Select a device/browser authentication method.");
+        return Err("Select a device/browser authentication method.".to_owned());
     };
     let runtime = bcode_config::try_load_runtime_auth_subscriptions().map_err(|_| {
         "Authentication metadata is unreadable or unsupported. Inspect authentication state before signing in; existing credentials were not changed."
@@ -337,7 +348,12 @@ fn flow(
         bcode_provider_auth::enrollment::PoolEnrollment::Automatic,
         compatibility.as_ref(),
     )
-    .map_err(|_| "Authentication profile is inconsistent.")?;
+    .map_err(|error| {
+        format!(
+            "Authentication profile is inconsistent: {}",
+            failure_reason(&error)
+        )
+    })?;
     let prepared = &plan.prepared;
     let mut request = begin_request(provider_id, method_id, &prepared.resolved.profile_name);
     let mut browser = super::auth_browser::AuthBrowser::new(
@@ -358,6 +374,7 @@ fn flow(
         }
         let response =
             exchange_flow_request(host, &provider.plugin_id, &mut request, cancel, send)?;
+        let failure = failure_message(&response);
         let progress = domain_flow.accept(response)?;
         match progress.status {
             AuthFlowStatus::Succeeded => {
@@ -368,7 +385,14 @@ fn flow(
                     method,
                 )
                 .map_err(|_| "Profile ownership mismatch.")?;
-                lifecycle.replace_owned(domain_flow.take_credentials()).map_err(|_| "Sign-in succeeded but secure storage failed. Inspect authentication state before retrying.")?;
+                lifecycle
+                    .replace_owned(domain_flow.take_credentials())
+                    .map_err(|error| {
+                        format!(
+                            "Sign-in succeeded but secure storage failed: {}",
+                            failure_reason(&error)
+                        )
+                    })?;
                 let completion = bcode_provider_auth::enrollment::complete(&plan)
                     .map_err(|_| "Credentials saved but authentication metadata publication failed. Inspect authentication state before retrying; do not repeat sign-in merely to repair metadata.")?;
                 let _ = send.updates.send(LoginUpdate::Progress(
@@ -377,10 +401,8 @@ fn flow(
                 ));
                 return Ok(());
             }
-            AuthFlowStatus::Failed => {
-                return Err("Sign-in failed or expired. Close this panel and retry.");
-            }
-            AuthFlowStatus::Cancelled => return Err("Sign-in cancelled."),
+            AuthFlowStatus::Failed => return Err(failure),
+            AuthFlowStatus::Cancelled => return Err("Sign-in cancelled.".to_owned()),
             AuthFlowStatus::Pending => {}
         }
         answer_prompts(&progress.effects, &mut domain_flow, send, cancel)?;
@@ -392,6 +414,22 @@ fn flow(
             domain_flow.answer(paste, value.to_string())?;
         }
         request = domain_flow.request()?.clone();
+    }
+}
+
+/// The provider's own words about a failed sign-in; its diagnostics are declared non-secret.
+fn failure_message(response: &AuthFlowResponse) -> String {
+    let reasons = response
+        .diagnostics
+        .iter()
+        .flat_map(|diagnostic| {
+            std::iter::once(diagnostic.message.as_str()).chain(diagnostic.remediation.as_deref())
+        })
+        .collect::<Vec<_>>();
+    if reasons.is_empty() {
+        "Sign-in failed or expired. The provider gave no reason.".to_owned()
+    } else {
+        failure_reason(&reasons.join("\n"))
     }
 }
 
@@ -544,7 +582,7 @@ const fn login_request_failure(error: &bcode_plugin::PluginServiceCallError) -> 
             "Authentication plugin could not be invoked. Return to connection setup and check that the provider is enabled."
         }
         bcode_plugin::PluginServiceCallError::Service { .. } => {
-            "The authentication provider rejected or could not complete the request. Return to method selection to retry or choose another sign-in method."
+            "The authentication provider rejected or could not complete the request. Try again or go back to choose another sign-in method."
         }
         bcode_plugin::PluginServiceCallError::RequestEncode(_)
         | bcode_plugin::PluginServiceCallError::ResponseDecode(_) => {

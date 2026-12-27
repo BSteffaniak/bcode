@@ -640,6 +640,32 @@ fn compare_never_activates_a_hidden_connect_offer() {
 }
 
 #[test]
+fn a_named_account_is_offered_first_until_a_model_was_chosen() {
+    let listing = |account: &str| {
+        super::discovery::account_update(bcode_model::ProviderAccountModels {
+            account_reference: account.into(),
+            provider_plugin_id: "bcode.openai-compatible".into(),
+            display_name: format!("Provider {account}"),
+            models: bcode_model::ModelList {
+                models: vec![model("same-model", "Same model", provider_route(), false).model],
+                catalog: bcode_model::ModelCatalogHints::default(),
+            },
+        })
+    };
+    let current = CurrentChoice {
+        account_reference: Some("second".into()),
+        ..CurrentChoice::default()
+    };
+    let mut switcher = ModelSwitcher::new(current, ModelChoices::default(), keymap());
+    switcher.apply(listing("first"));
+    switcher.apply(listing("second"));
+    assert!(matches!(
+        &switcher.active_entry().unwrap().access,
+        Access::Account { account_reference } if account_reference == "second"
+    ));
+}
+
+#[test]
 fn accounts_sharing_an_adapter_keep_distinct_sources_and_recent_keys() {
     let listing = |account: &str| {
         super::discovery::account_update(bcode_model::ProviderAccountModels {

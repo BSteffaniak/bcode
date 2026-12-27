@@ -224,7 +224,7 @@ pub async fn run_model_switcher_in_shell(
     current: CurrentChoice,
     current_effort: Option<String>,
 ) -> Result<SwitcherExit, TuiError> {
-    let config = bcode_config::load_config()?;
+    let config = crate::setup_steps::load_config()?;
     let theme = crate::theme::resolve_configured_theme(&config.tui, std::path::Path::new("."));
     crate::render::set_chrome_theme(&theme);
     let choices =

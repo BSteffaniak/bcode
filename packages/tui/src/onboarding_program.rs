@@ -5,11 +5,23 @@ use std::io::Write;
 use bmux_keyboard::KeyCode;
 use bmux_tui::damage::Damage;
 use bmux_tui::event::Event;
-use bmux_tui::geometry::Rect;
 use bmux_tui::terminal::Terminal;
 use bmux_tui_runtime::{Invalidation, Lifecycle, PresentReport, Program, RuntimeEvent, Update};
 
+use super::setup_steps::{LaunchSummary, SetupResult, failure_reason, launch_summary};
 use super::{TuiError, current_time_ms, onboarding, onboarding_render};
+use bcode_settings::SetupSectionId;
+
+/// Why the setup screen gave up the terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupExit {
+    /// The user left the setup.
+    Close,
+    /// Run the step that has its own screen, then come back.
+    Step(SetupSectionId),
+    /// The setup was checked; confirm it and start.
+    Launch(LaunchSummary),
+}
 
 /// Runtime-owned onboarding messages.
 pub enum OnboardingMessage {
@@ -17,7 +29,7 @@ pub enum OnboardingMessage {
     AuthProgress,
     LaunchValidated {
         generation: u64,
-        result: Result<(), String>,
+        result: Result<LaunchSummary, String>,
     },
     ModelsDiscovered {
         generation: u64,
@@ -32,10 +44,12 @@ pub struct OnboardingProgram {
     store: bcode_settings::SettingsStore,
     shell: onboarding::OnboardingShell,
     health: bcode_settings::SettingsDbHealth,
-    readiness: Option<bcode_settings::SetupReadinessReport>,
     theme: super::theme::PresentedTheme,
-    area: Rect,
-    continuation: bcode_settings::SetupContinuation,
+    /// Where the steps were painted last, for the pointer.
+    steps: onboarding_render::StepArea,
+    choices: SetupResult,
+    values: onboarding_render::StepValues,
+    exit: SetupExit,
     launch_generation: u64,
     model_discovery_requested: bool,
     launch_pending: bool,
@@ -44,26 +58,25 @@ pub struct OnboardingProgram {
 }
 
 impl OnboardingProgram {
-    /// Create onboarding state for the current terminal area.
+    /// Create onboarding state with the choices made so far.
     pub fn new(
         store: bcode_settings::SettingsStore,
         shell: onboarding::OnboardingShell,
         theme: &super::theme::PresentedTheme,
-        area: Rect,
+        choices: SetupResult,
     ) -> Result<Self, TuiError> {
         let health = store.health();
-        let readiness = store.readiness_report()?;
-        let config = bcode_config::load_config()
-            .map_err(|error| TuiError::Io(std::io::Error::other(error.to_string())))?;
+        let config = super::setup_steps::load_config()?;
         Ok(Self {
             keymap: super::keymap::BmuxKeyMap::from_config(&config.tui),
             store,
             shell,
             health,
-            readiness,
             theme: *theme,
-            area,
-            continuation: bcode_settings::SetupContinuation::Close,
+            steps: onboarding_render::StepArea::default(),
+            values: onboarding_render::step_values(&config, choices),
+            choices,
+            exit: SetupExit::Close,
             launch_generation: 0,
             launch_pending: false,
             model_discovery_requested: false,
@@ -72,23 +85,39 @@ impl OnboardingProgram {
         })
     }
 
-    /// Requested application continuation after terminal teardown.
+    /// Why the screen ended.
     #[must_use]
-    pub const fn continuation(&self) -> bcode_settings::SetupContinuation {
-        self.continuation
+    pub fn into_exit(self) -> SetupExit {
+        self.exit
     }
 
     /// Open the connection form at `provider`.
     pub fn connect_provider(&mut self, provider: &str) {
-        let mut form = super::setup_connection_form::ConnectionForm::new(false);
+        let mut form = super::setup_connection_form::ConnectionForm::new();
         form.choose_provider(provider);
         self.connection_form = Some(form);
     }
 
-    fn refresh_persisted_state(&mut self) -> Result<(), TuiError> {
-        self.health = self.store.health();
-        self.readiness = self.store.readiness_report()?;
-        Ok(())
+    /// Show what the configuration says now, after a form changed it.
+    fn refresh_values(&mut self) {
+        match super::setup_steps::load_config() {
+            Ok(config) => {
+                self.values = onboarding_render::step_values(&config, self.choices);
+                self.shell.show_selection(&config);
+            }
+            Err(error) => self.shell.set_status_message(failure_reason(&error)),
+        }
+    }
+
+    /// Return to the steps after the connection form, and go on with the model.
+    fn finish_connection(&mut self, connected: Option<String>) {
+        self.connection_form = None;
+        self.refresh_values();
+        if let Some(profile) = connected {
+            self.shell
+                .set_status_message(format!("Account {profile} is connected. Choose a model."));
+            self.shell.focus_section(SetupSectionId::Models);
+        }
     }
 
     fn auth_progress_command() -> bmux_tui_runtime::Command<OnboardingMessage> {
@@ -186,7 +215,8 @@ impl OnboardingProgram {
             && let Some(form) = &mut self.connection_form
         {
             if form.handle_event_with_keymap(terminal_event, &self.keymap) {
-                self.connection_form = None;
+                let connected = form.completion().map(|(_, profile)| profile);
+                self.finish_connection(connected);
             }
             return Some(Update {
                 invalidation: Invalidation::Redraw,
@@ -202,6 +232,7 @@ impl OnboardingProgram {
                 super::setup_settings_form::SettingsFormOutcome::Close
             ) {
                 self.settings_form = None;
+                self.refresh_values();
             }
             return Some(Update {
                 invalidation: Invalidation::Redraw,
@@ -211,42 +242,42 @@ impl OnboardingProgram {
         None
     }
 
-    fn selected_section_key(&mut self, code: KeyCode) -> Option<KeyCode> {
-        Some(
-            if code == KeyCode::Enter && !self.shell.has_pending_confirmation() {
-                use bcode_settings::SetupSectionId;
-                match self.shell.focused_section() {
-                    SetupSectionId::Providers => KeyCode::Char('p'),
-                    SetupSectionId::SecureVault => KeyCode::Char('a'),
-                    SetupSectionId::Models => KeyCode::Char('m'),
-                    SetupSectionId::Launch => KeyCode::Char('l'),
-                    SetupSectionId::Welcome => KeyCode::Down,
-                    SetupSectionId::Detection
-                    | SetupSectionId::Permissions
-                    | SetupSectionId::Imports
-                    | SetupSectionId::Plugins => {
-                        let message = match self.shell.focused_section() {
-                            SetupSectionId::Detection => {
-                                "Use Review authentication for credential imports or Connect provider for a provider."
-                            }
-                            SetupSectionId::Permissions => {
-                                "Permission editing is not implemented in this setup screen yet. Your existing policy is unchanged."
-                            }
-                            SetupSectionId::Imports => {
-                                "Session import is not implemented in this setup screen yet. It is optional; use Skip setup to continue."
-                            }
-                            _ => {
-                                "Plugin editing is available in Review plugins: choose plugins/enabled or plugins/disabled."
-                            }
-                        };
-                        self.shell.set_status_message(message.to_owned());
-                        return None;
-                    }
-                }
-            } else {
-                code
-            },
-        )
+    /// The key of the focused step for Enter; any other key stands for itself.
+    fn selected_section_key(&self, code: KeyCode) -> KeyCode {
+        if code != KeyCode::Enter {
+            return code;
+        }
+        match self.shell.focused_section() {
+            SetupSectionId::Providers => KeyCode::Char('p'),
+            SetupSectionId::Models => KeyCode::Char('m'),
+            SetupSectionId::Permissions => KeyCode::Char('r'),
+            SetupSectionId::Theme => KeyCode::Char('t'),
+            SetupSectionId::Imports => KeyCode::Char('i'),
+            _ => KeyCode::Char('l'),
+        }
+    }
+
+    /// Offer the model profiles of the configuration, which win over any other choice, or
+    /// else every model.
+    fn choose_model(&mut self) -> Result<Lifecycle, TuiError> {
+        if let Ok(config) = bcode_config::load_config()
+            && !config.model.profiles.is_empty()
+        {
+            self.shell.focus_section(SetupSectionId::Models);
+            self.settings_form = Some(super::setup_settings_form::SetupSettingsForm::models(
+                &bcode_config::default_config_dir().join("bcode.toml"),
+                &config,
+            ));
+            return Ok(Lifecycle::Continue);
+        }
+        self.run_step(SetupSectionId::Models)
+    }
+
+    fn run_step(&mut self, section: SetupSectionId) -> Result<Lifecycle, TuiError> {
+        self.shell.focus_section(section);
+        self.shell.persist_focus(&self.store, current_time_ms())?;
+        self.exit = SetupExit::Step(section);
+        Ok(Lifecycle::Exit)
     }
 
     fn handle_key(&mut self, code: KeyCode) -> Result<Lifecycle, TuiError> {
@@ -256,90 +287,59 @@ impl OnboardingProgram {
             }
             self.launch_pending = false;
             self.launch_generation = self.launch_generation.wrapping_add(1);
+            self.shell
+                .set_status_message("The check was stopped. Nothing was started.".to_owned());
             return Ok(Lifecycle::Continue);
         }
         if self.start_model_discovery(code) {
             return Ok(Lifecycle::Continue);
         }
-        let Some(code) = self.selected_section_key(code) else {
-            return Ok(Lifecycle::Continue);
-        };
-        match code {
-            KeyCode::Char('A' | 'N' | 'o' | 'r' | 'g' | 'x')
-                if !self.shell.has_pending_confirmation() =>
-            {
-                self.open_settings(code);
-                Ok(Lifecycle::Continue)
+        match self.selected_section_key(code) {
+            code @ KeyCode::Char('A' | 'N' | 'o' | 'x') => self.open_settings(code),
+            KeyCode::Char('p') => {
+                self.shell.focus_section(SetupSectionId::Providers);
+                self.connection_form = Some(super::setup_connection_form::ConnectionForm::new());
             }
-            KeyCode::Char('p' | 'a' | 'm') if !self.shell.has_pending_confirmation() => {
-                if code == KeyCode::Char('m') {
-                    match bcode_config::load_config() {
-                        Ok(config) => {
-                            self.settings_form = Some(super::setup_settings_form::SetupSettingsForm::models(
-                                &bcode_config::default_config_dir().join("bcode.toml"),
-                                &config,
-                            ));
-                        }
-                        Err(_) => self.shell.set_status_message("Configuration could not be loaded. Review Settings before selecting a model.".to_owned()),
-                    }
-                } else {
-                    self.connection_form = Some(super::setup_connection_form::ConnectionForm::new(
-                        code == KeyCode::Char('a'),
-                    ));
-                }
-                Ok(Lifecycle::Continue)
+            KeyCode::Char('m') => return self.choose_model(),
+            KeyCode::Char('r') if !self.shell.offers(SetupSectionId::Permissions) => {}
+            KeyCode::Char('l') if !self.shell.offers(SetupSectionId::Launch) => {}
+            KeyCode::Char('r') => return self.run_step(SetupSectionId::Permissions),
+            KeyCode::Char('t') => return self.run_step(SetupSectionId::Theme),
+            KeyCode::Char('i') => return self.run_step(SetupSectionId::Imports),
+            KeyCode::Char('l') => {
+                self.shell.focus_section(SetupSectionId::Launch);
+                return Ok(self.finish_launch_selection(inspect_launch_selection()));
             }
-            KeyCode::Escape | KeyCode::Char('q') => {
-                let was_confirming = self.shell.has_pending_confirmation();
-                self.shell.handle_action(
-                    onboarding::OnboardingInputAction::CancelConfirmation,
-                    &self.store,
-                    current_time_ms(),
-                )?;
-                Ok(if was_confirming {
-                    Lifecycle::Continue
-                } else {
-                    Lifecycle::Abort
-                })
-            }
-            KeyCode::Right | KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Char('s') if self.shell.focused_section() != SetupSectionId::Launch => {
+                self.shell
+                    .skip_focused_section(&self.store, current_time_ms())?;
                 self.shell.focus_next();
-                Ok(Lifecycle::Continue)
             }
-            KeyCode::Left | KeyCode::Up | KeyCode::Char('k') => {
-                self.shell.focus_previous();
-                Ok(Lifecycle::Continue)
-            }
-            _ => {
-                let Some(action) = onboarding_action_for_key(code) else {
-                    return Ok(Lifecycle::Continue);
-                };
-                let outcome = self
-                    .shell
-                    .handle_action(action, &self.store, current_time_ms())?;
-                if outcome == onboarding::OnboardingActionOutcome::LaunchReady {
-                    return Ok(self.finish_launch_selection(inspect_launch_selection()));
-                }
-                Ok(Lifecycle::Continue)
-            }
+            KeyCode::Escape | KeyCode::Char('q') => return Ok(Lifecycle::Exit),
+            KeyCode::Right | KeyCode::Down | KeyCode::Char('j') => self.shell.focus_next(),
+            KeyCode::Left | KeyCode::Up | KeyCode::Char('k') => self.shell.focus_previous(),
+            _ => {}
         }
+        Ok(Lifecycle::Continue)
     }
+
     fn complete_launch_validation(
         &mut self,
         generation: u64,
-        result: Result<(), String>,
+        result: Result<LaunchSummary, String>,
     ) -> Update<OnboardingMessage> {
         if !self.launch_pending || generation != self.launch_generation {
             return Update::none();
         }
         self.launch_pending = false;
         let lifecycle = match result {
-            Ok(()) => {
-                self.continuation = bcode_settings::SetupContinuation::Launch;
+            Ok(summary) => {
+                self.exit = SetupExit::Launch(summary);
                 Lifecycle::Exit
             }
-            Err(message) => {
-                self.shell.set_status_message(message);
+            Err(reason) => {
+                self.shell
+                    .set_status_message(format!("Not ready: {reason} Choose Start to try again."));
                 Lifecycle::Continue
             }
         };
@@ -350,24 +350,15 @@ impl OnboardingProgram {
         }
     }
 
-    fn finish_launch_selection(
-        &mut self,
-        selection: Result<bcode_config::ResolvedModelSelection, String>,
-    ) -> Lifecycle {
-        let result = selection.and_then(|selection| {
-            selection
-                .validate_selection()
-                .map_err(|error| error.to_string())
-        });
-        if let Err(message) = result {
+    fn finish_launch_selection(&mut self, selection: Result<LaunchSelection, String>) -> Lifecycle {
+        if let Err(message) = selection {
             self.shell.set_status_message(message);
-            self.continuation = bcode_settings::SetupContinuation::Close;
             return Lifecycle::Continue;
         }
         self.launch_pending = true;
         self.launch_generation = self.launch_generation.wrapping_add(1);
         self.shell.set_status_message(
-            "Validating provider configuration… Cancel stops this launch attempt.".to_owned(),
+            "Checking the provider and the model… Cancel stops this.".to_owned(),
         );
         Lifecycle::Continue
     }
@@ -424,72 +415,108 @@ fn launch_validation_command(generation: u64) -> bmux_tui_runtime::Command<Onboa
     })
 }
 
-async fn validate_launch_provider() -> Result<(), String> {
-    let (selection, client) = tokio::task::spawn_blocking(|| {
-        let selection = inspect_launch_selection()?;
-        let client = bcode_client::BcodeClient::default_endpoint();
-        Ok::<_, String>((selection, client))
-    })
-    .await
-    .map_err(|_| "Could not prepare provider validation. Retry from setup.".to_owned())??;
-    let validation = client
-        .validate_provider_config(
-            selection
-                .provider_plugin_id
-                .clone()
-                .ok_or_else(|| "Select a provider.".to_owned())?,
-        )
-        .await
-        .map_err(|_| {
-            "Provider validation could not run. Review Connections and retry; setup remains open."
-                .to_owned()
-        })?;
-    if !validation.valid {
-        return Err(
-            "Provider configuration is not ready. Review Connections and Models before launching."
-                .to_owned(),
-        );
-    }
-    let available = client
-        .model_available_for_setup(
-            selection
-                .provider_plugin_id
-                .clone()
-                .ok_or_else(|| "Select a provider.".to_owned())?,
-            selection
-                .model_id
-                .as_deref()
-                .ok_or_else(|| "Select a model.".to_owned())?,
-        )
-        .await
-        .map_err(|_| {
-            "Could not load the model catalog. Check the connection and retry from setup."
-                .to_owned()
-        })?;
-    if !available {
-        return Err("The selected model could not be verified in the available catalog. Review Models before launching.".to_owned());
-    }
-    let current = tokio::task::spawn_blocking(inspect_launch_selection)
-        .await
-        .map_err(|_| "Could not recheck launch selection. Retry from setup.".to_owned())??;
-    if current != selection {
-        return Err("Model or account selection changed during validation. Review the selection and launch again.".to_owned());
-    }
-    Ok(())
+/// What a start would use now.
+#[derive(Debug, Clone, PartialEq)]
+struct LaunchSelection {
+    config: bcode_config::BcodeConfig,
+    selection: bcode_config::ResolvedModelSelection,
 }
 
-fn inspect_launch_selection() -> Result<bcode_config::ResolvedModelSelection, String> {
-    let config = bcode_config::load_config().map_err(|_| {
-        "Configuration could not be loaded. Review Settings before launching.".to_owned()
-    })?;
-    let selection = config.resolved_model_selection();
-    selection
+async fn validate_launch_provider() -> Result<LaunchSummary, String> {
+    let inspect = || async {
+        tokio::task::spawn_blocking(inspect_launch_selection)
+            .await
+            .map_err(|error| failure_reason(&error))?
+    };
+    let launch = inspect().await?;
+    if !launch.is_native() {
+        check_provider(&launch.selection).await?;
+    }
+    if inspect().await? != launch {
+        return Err("The model or account changed during the check.".to_owned());
+    }
+    tokio::task::spawn_blocking(move || launch_summary(&launch.config, &launch.selection))
+        .await
+        .map_err(|error| failure_reason(&error))?
+        .map_err(|error| failure_reason(&error))
+}
+
+/// Ask the provider whether its configuration is complete and whether it lists the model.
+async fn check_provider(selection: &bcode_config::ResolvedModelSelection) -> Result<(), String> {
+    let (Some(provider), Some(model)) = (
+        selection.provider_plugin_id.clone(),
+        selection.model_id.as_deref(),
+    ) else {
+        return Err("Choose a provider and a model.".to_owned());
+    };
+    let client = tokio::task::spawn_blocking(bcode_client::BcodeClient::default_endpoint)
+        .await
+        .map_err(|error| failure_reason(&error))?;
+    let validation = client
+        .validate_provider_config(provider.clone())
+        .await
+        .map_err(|error| failure_reason(&error))?;
+    if !validation.valid {
+        return Err(validation.message.as_ref().map_or_else(
+            || "The provider refuses this configuration without a reason.".to_owned(),
+            |message| failure_reason(message),
+        ));
+    }
+    if client
+        .model_available_for_setup(provider, model)
+        .await
+        .map_err(|error| failure_reason(&error))?
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "The provider does not list the model {model}. Choose another one."
+        ))
+    }
+}
+
+impl LaunchSelection {
+    /// Whether a native tool runs the model, which checks its own account when it starts.
+    const fn is_native(&self) -> bool {
+        matches!(
+            &self.config.execution.default_selection,
+            Some(bcode_config::ExecutionPreference {
+                route: bcode_model::execution::ExecutionRoute::ManagedHarness { .. },
+                ..
+            })
+        )
+    }
+}
+
+fn inspect_launch_selection() -> Result<LaunchSelection, String> {
+    let config = bcode_config::load_config().map_err(|error| failure_reason(&error))?;
+    let mut selection = config.resolved_model_selection();
+    if let Some(preference) = &config.execution.default_selection
+        && let bcode_model::execution::ExecutionRoute::ModelProvider { provider_plugin_id } =
+            &preference.route
+    {
+        selection.provider_plugin_id = Some(provider_plugin_id.clone());
+        selection.model_id = Some(preference.model_id.clone());
+    }
+    let launch = LaunchSelection { config, selection };
+    if launch.is_native() {
+        return Ok(launch);
+    }
+    if launch.selection.provider_plugin_id.is_none() || launch.selection.model_id.is_none() {
+        return Err("Connect an account and choose a model before the start.".to_owned());
+    }
+    launch
+        .selection
         .validate_selection()
         .map_err(|error| error.to_string())?;
-    bcode_provider_auth::inspect_auth_selection(&bcode_provider_auth::ProviderRequestContextResolution {
-        config: &config, selection: selection.clone(),
-    }).map_err(|_| "The selected account or pool could not be verified. Review Connections and authentication metadata before launching.".to_owned())?;
-    Ok(selection)
+    bcode_provider_auth::inspect_auth_selection(
+        &bcode_provider_auth::ProviderRequestContextResolution {
+            config: &launch.config,
+            selection: launch.selection.clone(),
+        },
+    )
+    .map_err(|error| format!("The account cannot be used: {}", failure_reason(&error)))?;
+    Ok(launch)
 }
 
 impl Program for OnboardingProgram {
@@ -515,6 +542,13 @@ impl Program for OnboardingProgram {
             event,
             RuntimeEvent::Message(OnboardingMessage::AuthProgress)
         ) {
+            let connected = self
+                .connection_form
+                .as_mut()
+                .and_then(super::setup_connection_form::ConnectionForm::completion);
+            if let Some((_, profile)) = connected {
+                self.finish_connection(Some(profile));
+            }
             return Ok(Update {
                 invalidation: Invalidation::Redraw,
                 commands: if self.connection_form.is_some() {
@@ -536,8 +570,9 @@ impl Program for OnboardingProgram {
         }
         let mut lifecycle = Lifecycle::Continue;
         let invalidation = match event {
-            RuntimeEvent::Terminal(Event::Resize(size)) => {
-                self.area = Rect::new(0, 0, size.width, size.height);
+            RuntimeEvent::Terminal(Event::Resize(_)) => {
+                // The next frame measures the steps again.
+                self.steps = onboarding_render::StepArea::default();
                 Invalidation::Redraw
             }
             RuntimeEvent::Terminal(Event::Key(key)) => {
@@ -555,15 +590,12 @@ impl Program for OnboardingProgram {
                 Invalidation::Redraw
             }
             RuntimeEvent::Terminal(Event::Mouse(mouse)) => {
-                let area = onboarding_render::onboarding_board_area(self.area);
-                if area.contains(mouse.position)
-                    && matches!(
-                        mouse.kind,
-                        bmux_tui::event::MouseEventKind::Up(bmux_tui::event::MouseButton::Left)
-                    )
+                if matches!(
+                    mouse.kind,
+                    bmux_tui::event::MouseEventKind::Up(bmux_tui::event::MouseButton::Left)
+                ) && let Some(index) = self.steps.step_at(mouse.position)
                 {
-                    self.shell
-                        .focus_section_index(usize::from(mouse.position.y - area.y));
+                    self.shell.focus_section_index(index);
                 }
                 Invalidation::Redraw
             }
@@ -580,7 +612,7 @@ impl Program for OnboardingProgram {
                 return Err(error.into());
             }
         };
-        self.refresh_persisted_state()?;
+        self.health = self.store.health();
         Ok(Update {
             commands: self.pending_commands(previous_launch_generation, had_connection),
             invalidation,
@@ -593,15 +625,11 @@ impl Program for OnboardingProgram {
 fn onboarding_native_action(id: &str) -> Option<KeyCode> {
     let character = match id {
         "tui.onboarding.provider" => 'p',
-        "tui.onboarding.auth" => 'a',
         "tui.onboarding.model" => 'm',
         "tui.onboarding.permissions" => 'r',
+        "tui.onboarding.theme" => 't',
         "tui.onboarding.import" => 'i',
-        "tui.onboarding.plugins" => 'g',
         "tui.onboarding.apply" => 'x',
-        "tui.onboarding.confirm" => 'y',
-        "tui.onboarding.reject" => 'n',
-        "tui.onboarding.complete" => 'c',
         "tui.onboarding.skip" => 's',
         "tui.onboarding.launch" => 'l',
         "tui.onboarding.accounts" => 'A',
@@ -611,25 +639,6 @@ fn onboarding_native_action(id: &str) -> Option<KeyCode> {
         _ => return None,
     };
     Some(KeyCode::Char(character))
-}
-
-const fn onboarding_action_for_key(code: KeyCode) -> Option<onboarding::OnboardingInputAction> {
-    match code {
-        KeyCode::Enter => Some(onboarding::OnboardingInputAction::Select),
-        KeyCode::Char('p') => Some(onboarding::OnboardingInputAction::ToggleProvider),
-        KeyCode::Char('a') => Some(onboarding::OnboardingInputAction::ToggleAuthProfile),
-        KeyCode::Char('m') => Some(onboarding::OnboardingInputAction::SelectModelProfile),
-        KeyCode::Char('r') => Some(onboarding::OnboardingInputAction::CyclePermissionPreset),
-        KeyCode::Char('i') => Some(onboarding::OnboardingInputAction::ReviewSessionImport),
-        KeyCode::Char('g') => Some(onboarding::OnboardingInputAction::ReviewPlugins),
-        KeyCode::Char('x') => Some(onboarding::OnboardingInputAction::ApplyPlan),
-        KeyCode::Char('y') => Some(onboarding::OnboardingInputAction::Confirm),
-        KeyCode::Char('n') => Some(onboarding::OnboardingInputAction::CancelConfirmation),
-        KeyCode::Char('c') => Some(onboarding::OnboardingInputAction::Complete),
-        KeyCode::Char('s') => Some(onboarding::OnboardingInputAction::Skip),
-        KeyCode::Char('l') => Some(onboarding::OnboardingInputAction::Launch),
-        _ => None,
-    }
 }
 
 /// Onboarding frame callback, independent of each invocation's borrow lifetimes.
@@ -662,11 +671,11 @@ fn present_onboarding_frame<W: Write>(
             form.render_with_keymap(frame, &program.theme, &program.keymap);
             return;
         }
-        onboarding_render::render_onboarding_with_keymap(
+        program.steps = onboarding_render::render_onboarding(
             &program.shell,
+            &program.values,
             frame,
             &program.health,
-            program.readiness.clone(),
             &program.theme,
             &program.keymap,
         );
@@ -679,52 +688,56 @@ fn present_onboarding_frame<W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::onboarding_action_for_key;
-    use bmux_keyboard::KeyCode;
-    use bmux_tui_runtime::Program as _;
+    use super::*;
+    use bmux_tui::geometry::{Rect, Size};
 
-    fn assert_send<T: Send>(_: &T) {}
+    fn program(directory: &std::path::Path) -> OnboardingProgram {
+        let theme =
+            crate::theme::resolve_configured_theme(&bcode_config::TuiConfig::default(), directory);
+        OnboardingProgram::new(
+            bcode_settings::SettingsStore::from_settings_db_path(directory.join("settings.db")),
+            onboarding::OnboardingShell::from_reconciliation(
+                &[],
+                &bcode_settings::SetupConfigSummary::default().reconciliation_input(),
+            ),
+            &theme,
+            SetupResult::default(),
+        )
+        .unwrap()
+    }
+
+    fn selection() -> LaunchSelection {
+        LaunchSelection {
+            config: bcode_config::BcodeConfig::default(),
+            selection: bcode_config::ResolvedModelSelection::default(),
+        }
+    }
+
+    fn summary() -> LaunchSummary {
+        LaunchSummary {
+            provider: "Example".to_owned(),
+            account: "work".to_owned(),
+            model: "example-model".to_owned(),
+        }
+    }
 
     #[tokio::test]
     async fn borrowed_presenter_preserves_onboarding_frame_and_restores_before_reuse() {
+        fn assert_send<T: Send>(_: &T) {}
         let temp = tempfile::tempdir().unwrap();
-        let theme = crate::theme::resolve_configured_theme(
-            &bcode_config::TuiConfig::default(),
-            temp.path(),
-        );
-        let make_program = || {
-            super::OnboardingProgram::new(
-                bcode_settings::SettingsStore::from_settings_db_path(
-                    temp.path().join("settings.db"),
-                ),
-                crate::onboarding::OnboardingShell::from_reconciliation(
-                    &[],
-                    &bcode_settings::SetupConfigSummary::default().reconciliation_input(),
-                ),
-                &theme,
-                bmux_tui::geometry::Rect::new(0, 0, 40, 8),
-            )
-            .unwrap()
-        };
         let mut expected = Vec::new();
-        let mut expected_terminal = bmux_tui::terminal::Terminal::new(
-            &mut expected,
-            bmux_tui::geometry::Rect::new(0, 0, 40, 8),
-        );
+        let mut expected_terminal = Terminal::new(&mut expected, Rect::new(0, 0, 40, 8));
         let expected_report =
-            super::present_onboarding_frame(&mut make_program(), &mut expected_terminal).unwrap();
+            present_onboarding_frame(&mut program(temp.path()), &mut expected_terminal).unwrap();
         expected_terminal.restore_pointer().unwrap();
 
         let mut actual = Vec::new();
-        let mut terminal = bmux_tui::terminal::Terminal::new(
-            &mut actual,
-            bmux_tui::geometry::Rect::new(0, 0, 1, 1),
-        );
+        let mut terminal = Terminal::new(&mut actual, Rect::new(0, 0, 1, 1));
         {
             use bmux_tui_runtime::Presenter as _;
-            let mut presenter = super::onboarding_presenter(&mut terminal);
-            presenter.resize(bmux_tui::geometry::Size::new(40, 8));
-            let report = presenter.present(&mut make_program()).unwrap();
+            let mut presenter = onboarding_presenter(&mut terminal);
+            presenter.resize(Size::new(40, 8));
+            let report = presenter.present(&mut program(temp.path())).unwrap();
             assert_eq!(report.changed_cells, expected_report.changed_cells);
             assert_eq!(report.full_repaint, expected_report.full_repaint);
             let restoration = presenter.restore();
@@ -737,229 +750,111 @@ mod tests {
     #[test]
     fn a_provider_named_at_the_start_opens_its_connection_form() {
         let temp = tempfile::tempdir().unwrap();
-        let theme = crate::theme::resolve_configured_theme(
-            &bcode_config::TuiConfig::default(),
-            temp.path(),
-        );
-        let mut program = super::OnboardingProgram::new(
-            bcode_settings::SettingsStore::from_settings_db_path(temp.path().join("settings.db")),
-            crate::onboarding::OnboardingShell::from_reconciliation(
-                &[],
-                &bcode_settings::SetupConfigSummary::default().reconciliation_input(),
-            ),
-            &theme,
-            bmux_tui::geometry::Rect::new(0, 0, 80, 24),
-        )
-        .unwrap();
+        let mut program = program(temp.path());
         assert!(program.connection_form.is_none());
         program.connect_provider("example");
         assert!(program.connection_form.is_some());
     }
 
     #[test]
-    fn incomplete_launch_stays_inside_setup_and_can_be_retried() {
+    fn every_step_opens_its_own_operation() {
         let temp = tempfile::tempdir().unwrap();
-        let store =
-            bcode_settings::SettingsStore::from_settings_db_path(temp.path().join("settings.db"));
-        let shell = crate::onboarding::OnboardingShell::from_reconciliation(
-            &[],
-            &bcode_settings::SetupConfigSummary::default().reconciliation_input(),
-        );
-        let theme = crate::theme::resolve_configured_theme(
-            &bcode_config::TuiConfig::default(),
-            temp.path(),
-        );
-        let mut program = super::OnboardingProgram::new(
-            store,
-            shell,
-            &theme,
-            bmux_tui::geometry::Rect::new(0, 0, 80, 24),
-        )
-        .unwrap();
-        let mut selection = bcode_config::ResolvedModelSelection::default();
-        for provider in [None, Some("example.provider".to_owned())] {
-            selection.provider_plugin_id = provider;
-            assert_eq!(
-                program.finish_launch_selection(Ok(selection.clone())),
-                bmux_tui_runtime::Lifecycle::Continue
-            );
-            assert_eq!(
-                program.continuation(),
-                bcode_settings::SetupContinuation::Close
-            );
+        for (section, key) in [
+            (SetupSectionId::Models, 'm'),
+            (SetupSectionId::Permissions, 'r'),
+            (SetupSectionId::Theme, 't'),
+            (SetupSectionId::Imports, 'i'),
+        ] {
+            for key in [KeyCode::Enter, KeyCode::Char(key)] {
+                let mut program = program(temp.path());
+                if key == KeyCode::Enter {
+                    program.shell.focus_section(section);
+                }
+                assert_eq!(program.handle_key(key).unwrap(), Lifecycle::Exit);
+                assert_eq!(program.into_exit(), SetupExit::Step(section));
+            }
         }
-        assert_eq!(
-            program.finish_launch_selection(Err("Configuration unavailable".to_owned())),
-            bmux_tui_runtime::Lifecycle::Continue
-        );
-        selection.model_id = Some("example-model".to_owned());
-        assert_eq!(
-            program.finish_launch_selection(Ok(selection)),
-            bmux_tui_runtime::Lifecycle::Continue
-        );
-        assert!(program.launch_pending);
-        let stale = program
-            .update(bmux_tui_runtime::RuntimeEvent::Message(
-                super::OnboardingMessage::LaunchValidated {
-                    generation: program.launch_generation.wrapping_sub(1),
-                    result: Ok(()),
-                },
-            ))
-            .unwrap();
-        assert_eq!(stale.lifecycle, bmux_tui_runtime::Lifecycle::Continue);
-        let done = program
-            .update(bmux_tui_runtime::RuntimeEvent::Message(
-                super::OnboardingMessage::LaunchValidated {
-                    generation: program.launch_generation,
-                    result: Ok(()),
-                },
-            ))
-            .unwrap();
-        assert_eq!(done.lifecycle, bmux_tui_runtime::Lifecycle::Exit);
-        assert_eq!(
-            program.continuation(),
-            bcode_settings::SetupContinuation::Launch
-        );
-    }
-
-    #[test]
-    fn failed_and_cancelled_launch_attempts_cannot_be_completed_by_late_success() {
-        let temp = tempfile::tempdir().unwrap();
-        let store =
-            bcode_settings::SettingsStore::from_settings_db_path(temp.path().join("settings.db"));
-        let shell = crate::onboarding::OnboardingShell::from_reconciliation(
-            &[],
-            &bcode_settings::SetupConfigSummary::default().reconciliation_input(),
-        );
-        let theme = crate::theme::resolve_configured_theme(
-            &bcode_config::TuiConfig::default(),
-            temp.path(),
-        );
-        let mut program = super::OnboardingProgram::new(
-            store,
-            shell,
-            &theme,
-            bmux_tui::geometry::Rect::new(0, 0, 80, 24),
-        )
-        .unwrap();
-        let selection = bcode_config::ResolvedModelSelection {
-            provider_plugin_id: Some("example.provider".to_owned()),
-            model_id: Some("example-model".to_owned()),
-            ..Default::default()
-        };
-        program.finish_launch_selection(Ok(selection.clone()));
-        let failed_generation = program.launch_generation;
-        let failure = program
-            .complete_launch_validation(failed_generation, Err("Provider unavailable".to_owned()));
-        assert_eq!(failure.lifecycle, bmux_tui_runtime::Lifecycle::Continue);
-        assert!(!program.launch_pending);
-        assert_eq!(
-            program
-                .complete_launch_validation(failed_generation, Ok(()))
-                .lifecycle,
-            bmux_tui_runtime::Lifecycle::Continue
-        );
-        program.finish_launch_selection(Ok(selection));
-        let cancelled_generation = program.launch_generation;
+        for key in [KeyCode::Enter, KeyCode::Char('p')] {
+            let mut program = program(temp.path());
+            program.shell.focus_section(SetupSectionId::Providers);
+            assert_eq!(program.handle_key(key).unwrap(), Lifecycle::Continue);
+            assert!(program.connection_form.is_some());
+        }
+        let mut program = program(temp.path());
         assert_eq!(
             program.handle_key(KeyCode::Escape).unwrap(),
-            bmux_tui_runtime::Lifecycle::Continue
+            Lifecycle::Exit
         );
+        assert_eq!(program.into_exit(), SetupExit::Close);
+    }
+
+    #[test]
+    fn a_setup_inside_a_conversation_offers_no_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut program = program(temp.path());
+        program.shell.focus_section(SetupSectionId::Launch);
+        program.shell.offer_no_start();
+        assert_eq!(program.shell.focused_section(), SetupSectionId::Providers);
+        for key in ['r', 'l'] {
+            assert_eq!(
+                program.handle_key(KeyCode::Char(key)).unwrap(),
+                Lifecycle::Continue
+            );
+            assert!(!program.launch_pending);
+        }
+        let screen = onboarding_render::rendered(&program.shell, 80, 24);
+        assert!(screen.contains("Import sessions"), "{screen}");
+        assert!(!screen.contains("Permissions"), "{screen}");
+        assert!(!screen.contains("Start"), "{screen}");
+    }
+
+    #[test]
+    fn a_failed_check_shows_its_reason_and_can_be_retried() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut program = program(temp.path());
+        assert_eq!(
+            program.finish_launch_selection(Err("No model was chosen".to_owned())),
+            Lifecycle::Continue
+        );
+        assert_eq!(program.shell.status_message(), Some("No model was chosen"));
         assert!(!program.launch_pending);
-        assert_eq!(
-            program
-                .complete_launch_validation(cancelled_generation, Ok(()))
-                .lifecycle,
-            bmux_tui_runtime::Lifecycle::Continue
-        );
-        assert_eq!(
-            program.continuation(),
-            bcode_settings::SetupContinuation::Close
-        );
+
+        program.finish_launch_selection(Ok(selection()));
+        let failed = program.launch_generation;
+        let update =
+            program.complete_launch_validation(failed, Err("The key has expired.".to_owned()));
+        assert_eq!(update.lifecycle, Lifecycle::Continue);
+        let shown = program.shell.status_message().unwrap();
+        assert!(shown.contains("The key has expired."), "{shown}");
+        assert!(shown.contains("try again"), "{shown}");
+        // A late answer of the failed check starts nothing.
+        let late = program.complete_launch_validation(failed, Ok(summary()));
+        assert_eq!(late.lifecycle, Lifecycle::Continue);
+
+        program.finish_launch_selection(Ok(selection()));
+        let update = program.complete_launch_validation(program.launch_generation, Ok(summary()));
+        assert_eq!(update.lifecycle, Lifecycle::Exit);
+        assert_eq!(program.into_exit(), SetupExit::Launch(summary()));
     }
 
     #[test]
-    fn editing_actions_never_request_terminal_exit() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let store =
-            bcode_settings::SettingsStore::from_settings_db_path(temp.path().join("settings.db"));
-        let summary = bcode_settings::SetupConfigSummary::default();
-        let shell = crate::onboarding::OnboardingShell::from_reconciliation(
-            &[],
-            &summary.reconciliation_input(),
-        );
-        let theme = crate::theme::resolve_configured_theme(
-            &bcode_config::TuiConfig::default(),
-            temp.path(),
-        );
-        let mut program = super::OnboardingProgram::new(
-            store,
-            shell,
-            &theme,
-            bmux_tui::geometry::Rect::new(0, 0, 80, 24),
-        )
-        .expect("program");
-        for (section, importing) in [
-            (bcode_settings::SetupSectionId::Providers, false),
-            (bcode_settings::SetupSectionId::SecureVault, true),
-        ] {
-            let index = program
-                .shell
-                .sections()
-                .iter()
-                .position(|item| item.section_id == section)
-                .expect("section");
-            program.shell.focus_section_index(index);
-            assert_eq!(
-                program.handle_key(KeyCode::Enter).expect("select"),
-                bmux_tui_runtime::Lifecycle::Continue
-            );
-            assert!(
-                program.connection_form.is_some(),
-                "Enter must open connection/import editor ({importing})"
-            );
-            program.connection_form = None;
-        }
-        let index = program
-            .shell
-            .sections()
-            .iter()
-            .position(|item| item.section_id == bcode_settings::SetupSectionId::Models)
-            .expect("models");
-        program.shell.focus_section_index(index);
+    fn a_cancelled_check_starts_nothing_and_says_so() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut program = program(temp.path());
+        program.finish_launch_selection(Ok(selection()));
+        let cancelled = program.launch_generation;
         assert_eq!(
-            program.handle_key(KeyCode::Enter).expect("select models"),
-            bmux_tui_runtime::Lifecycle::Continue
+            program.handle_key(KeyCode::Escape).unwrap(),
+            Lifecycle::Continue
         );
-        // Config can be unreadable while another test is reconciling its own
-        // setup. Both the editor and the actionable error keep onboarding open.
         assert!(
-            program.settings_form.is_some()
-                || program.shell.status_message()
-                    == Some(
-                        "Configuration could not be loaded. Review Settings before selecting a model."
-                    )
+            program
+                .shell
+                .status_message()
+                .is_some_and(|message| message.contains("stopped"))
         );
-        program.settings_form = None;
-        for key in ['p', 'a', 'm', 'r', 'g', 'x'] {
-            assert_eq!(
-                program.handle_key(KeyCode::Char(key)).expect("input"),
-                bmux_tui_runtime::Lifecycle::Continue
-            );
-            assert_eq!(
-                program.continuation(),
-                bcode_settings::SetupContinuation::Close
-            );
-            program.connection_form = None;
-            program.settings_form = None;
-        }
-    }
-
-    #[test]
-    fn onboarding_runtime_maps_product_actions_without_terminal_types() {
-        assert!(onboarding_action_for_key(KeyCode::Enter).is_some());
-        assert!(onboarding_action_for_key(KeyCode::Char('p')).is_some());
-        assert!(onboarding_action_for_key(KeyCode::Char('l')).is_some());
-        assert_eq!(onboarding_action_for_key(KeyCode::F(1)), None);
+        let late = program.complete_launch_validation(cancelled, Ok(summary()));
+        assert_eq!(late.lifecycle, Lifecycle::Continue);
+        assert_eq!(program.into_exit(), SetupExit::Close);
     }
 }

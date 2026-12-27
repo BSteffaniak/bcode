@@ -18,6 +18,8 @@ pub enum NativeSetupOutcome {
     Unchanged,
     /// Configuration may have changed; re-read execution choices.
     Refresh,
+    /// The provider setup is complete and the user asked for the first conversation.
+    Launch(crate::SetupResult),
     /// The user approved another agent's credentials; the caller chooses a model for them.
     ExternalApproved(bcode_provider_auth_models::external::ExternalAuthCandidate),
 }
@@ -105,23 +107,106 @@ async fn candidates() -> Result<(Vec<HarnessInstallationCandidate>, BTreeSet<Str
     Ok((candidates, incomplete))
 }
 
-/// One explicit setup journey; closing never falls through to a provider connection.
+/// One explicit setup journey; closing never falls through to a provider connection. Only with
+/// the options of a `launch` can the outcome be one.
 pub async fn run(
     shell: &mut crate::TerminalShell,
     no_discovery: bool,
+    launch: Option<crate::TuiLaunchOptions>,
 ) -> Result<NativeSetupOutcome, CliError> {
     if no_discovery {
-        return Ok(NativeSetupOutcome::Unchanged);
+        return provider_setup(shell, no_discovery, launch, NativeSetupOutcome::Unchanged).await;
     }
-    let Some((observed, incomplete)) =
-        Box::pin(shell.wait("Inspecting native installations", async {
-            candidates().await
-        }))
-        .await?
-    else {
-        return Ok(NativeSetupOutcome::Refresh);
+    Box::pin(run_until_chosen(shell, true, launch)).await
+}
+
+/// The tools and credentials alone, for a caller that is the provider setup itself.
+pub async fn run_tools(shell: &mut crate::TerminalShell) -> Result<NativeSetupOutcome, CliError> {
+    Box::pin(run_until_chosen(shell, false, None)).await
+}
+
+/// Offer the choices again after a failure, whose reason the user has read.
+async fn run_until_chosen(
+    shell: &mut crate::TerminalShell,
+    offer_providers: bool,
+    launch: Option<crate::TuiLaunchOptions>,
+) -> Result<NativeSetupOutcome, CliError> {
+    loop {
+        let error = match Box::pin(choose(shell, offer_providers, launch)).await {
+            Err(error) if shell.can_continue() => error,
+            result => return result,
+        };
+        let action = shell
+            .show_error(&format!(
+                "This did not succeed.\n\n{}\n\nRetry and back both return to the choices.",
+                crate::failure_reason(&error)
+            ))
+            .await?;
+        if action == crate::TerminalRecoveryAction::Close {
+            return Ok(NativeSetupOutcome::Unchanged);
+        }
+    }
+}
+
+/// Set up a provider; `closed` is the outcome when the user leaves without a start.
+async fn provider_setup(
+    shell: &mut crate::TerminalShell,
+    no_discovery: bool,
+    launch: Option<crate::TuiLaunchOptions>,
+    closed: NativeSetupOutcome,
+) -> Result<NativeSetupOutcome, CliError> {
+    let result = shell.run_setup(!no_discovery, launch).await?;
+    Ok(
+        if result.continuation == bcode_settings::SetupContinuation::Launch {
+            NativeSetupOutcome::Launch(result)
+        } else {
+            closed
+        },
+    )
+}
+
+/// What the choices are about, and what could not be looked at.
+fn introduction(incomplete: &BTreeSet<String>, failure: Option<&CliError>) -> String {
+    let found = match failure {
+        Some(error) => format!(
+            "The installed coding agents could not be inspected: {}.",
+            crate::failure_reason(error)
+        ),
+        None if incomplete.is_empty() => "Found these coding agents on this machine.".to_owned(),
+        None => "Found these coding agents; some locations could not be checked.".to_owned(),
+    };
+    format!(
+        "{found} Each tool keeps its own sign-in; nothing is installed or changed until you confirm."
+    )
+}
+
+async fn choose(
+    shell: &mut crate::TerminalShell,
+    offer_providers: bool,
+    launch: Option<crate::TuiLaunchOptions>,
+) -> Result<NativeSetupOutcome, CliError> {
+    let inspected = Box::pin(shell.wait("Inspecting native installations", async {
+        Ok(candidates().await)
+    }))
+    .await?;
+    let (observed, incomplete, failure) = match inspected {
+        None => return Ok(NativeSetupOutcome::Refresh),
+        Some(Ok((observed, incomplete))) => (observed, incomplete, None),
+        // Providers do not need the tools, so that they stay on offer.
+        Some(Err(error)) => (Vec::new(), BTreeSet::new(), Some(error)),
     };
     let external = external_candidates().await;
+    if observed.is_empty() && external.is_empty() && failure.is_none() {
+        if offer_providers {
+            return provider_setup(shell, false, launch, NativeSetupOutcome::Unchanged).await;
+        }
+        shell
+            .show_error_without_retry(
+                "No other coding agent was found on this machine. Go back and connect a provider account.",
+            )
+            .await?;
+        return Ok(NativeSetupOutcome::Unchanged);
+    }
     let entries = ordered_entries(
         &observed
             .iter()
@@ -134,7 +219,72 @@ pub async fn run(
             .map(|candidate| agent_name(&candidate.application).to_owned())
             .collect::<Vec<_>>(),
     );
-    let mut choices: Vec<_> = entries
+    let mut choices = agent_choices(&entries, &observed, &external);
+    let provider_index = choices.len();
+    let introduction = introduction(&incomplete, failure.as_ref());
+    let outcome = if offer_providers {
+        choices.push(crate::QuickConnectionChoice {
+            label: "Provider connections and advanced settings".into(),
+            detail: "Optional alternative; native execution and existing agent credentials do not require a provider API key".into(),
+        });
+        crate::run_backend_selection_in_shell(
+            shell,
+            crate::QuickOnboardingInput {
+                choices,
+                recovery: Some(introduction),
+            },
+        )
+        .await?
+    } else {
+        crate::quick_onboarding::run_choice_in_shell(
+            shell,
+            "Coding agents",
+            crate::QuickOnboardingInput {
+                choices,
+                recovery: Some(introduction),
+            },
+        )
+        .await?
+        .map_or(
+            crate::QuickOnboardingOutcome::Close,
+            crate::QuickOnboardingOutcome::Selected,
+        )
+    };
+    match outcome {
+        crate::QuickOnboardingOutcome::Selected(index) if index < provider_index => {
+            match entries[index] {
+                SetupEntry::Native(native) => {
+                    let refresh = Box::pin(configure(shell, observed[native].clone())).await?;
+                    Ok(if refresh {
+                        NativeSetupOutcome::Refresh
+                    } else {
+                        NativeSetupOutcome::Unchanged
+                    })
+                }
+                SetupEntry::External(external_index) => {
+                    let candidate = &external[external_index];
+                    Ok(if Box::pin(approve_external(shell, candidate)).await? {
+                        NativeSetupOutcome::ExternalApproved(candidate.clone())
+                    } else {
+                        NativeSetupOutcome::Unchanged
+                    })
+                }
+            }
+        }
+        crate::QuickOnboardingOutcome::Selected(_) | crate::QuickOnboardingOutcome::Advanced => {
+            provider_setup(shell, false, launch, NativeSetupOutcome::Refresh).await
+        }
+        _ => Ok(NativeSetupOutcome::Unchanged),
+    }
+}
+
+/// The installed agents and the credentials of other agents, as entries of the picker.
+fn agent_choices(
+    entries: &[SetupEntry],
+    observed: &[HarnessInstallationCandidate],
+    external: &[bcode_provider_auth_models::external::ExternalAuthCandidate],
+) -> Vec<crate::QuickConnectionChoice> {
+    entries
         .iter()
         .map(|entry| match *entry {
             SetupEntry::Native(index) => {
@@ -166,47 +316,7 @@ pub async fn run(
                 }
             }
         })
-        .collect();
-    let provider_index = choices.len();
-    choices.push(crate::QuickConnectionChoice {
-        label: "Provider connections and advanced settings".into(),
-        detail: "Optional alternative; native execution and existing agent credentials do not require a provider API key".into(),
-    });
-    let outcome = crate::run_backend_selection_in_shell(shell, crate::QuickOnboardingInput {
-        choices,
-        recovery: Some(format!("{} Each tool keeps its own sign-in; nothing is installed or changed until you confirm.", if incomplete.is_empty() { "Found these coding agents on this machine." } else { "Found these coding agents; some locations could not be checked." })),
-    }).await?;
-    match outcome {
-        crate::QuickOnboardingOutcome::Selected(index) if index < provider_index => {
-            match entries[index] {
-                SetupEntry::Native(native) => {
-                    let refresh = Box::pin(configure(shell, observed[native].clone())).await?;
-                    Ok(if refresh {
-                        NativeSetupOutcome::Refresh
-                    } else {
-                        NativeSetupOutcome::Unchanged
-                    })
-                }
-                SetupEntry::External(external_index) => {
-                    let candidate = &external[external_index];
-                    Ok(if Box::pin(approve_external(shell, candidate)).await? {
-                        NativeSetupOutcome::ExternalApproved(candidate.clone())
-                    } else {
-                        NativeSetupOutcome::Unchanged
-                    })
-                }
-            }
-        }
-        crate::QuickOnboardingOutcome::Selected(index) if index == provider_index => {
-            shell.run_setup(!no_discovery).await?;
-            Ok(NativeSetupOutcome::Refresh)
-        }
-        crate::QuickOnboardingOutcome::Advanced => {
-            shell.run_setup(!no_discovery).await?;
-            Ok(NativeSetupOutcome::Refresh)
-        }
-        _ => Ok(NativeSetupOutcome::Unchanged),
-    }
+        .collect()
 }
 
 /// One Setup picker entry, by index into its source list.

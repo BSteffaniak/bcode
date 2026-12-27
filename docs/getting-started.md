@@ -71,19 +71,30 @@ On Windows with the MSVC toolchain:
 .\target\x86_64-pc-windows-msvc\release\bcode.exe
 ```
 
-The first interactive launch offers a quick connection choice. When a supported provider key is detected, Bcode shows its source, a recommended coding model, and billing guidance; one confirmation remembers the choice and opens the composer. You can instead sign in with a supported subscription, enter an API key, or open Advanced setup.
+The first interactive launch offers a quick connection choice. When a supported provider key is detected, Bcode shows its source, a recommended coding model, and billing guidance; one confirmation remembers the choice and opens the composer. You can instead sign in with a supported subscription, enter an API key, or open the advanced setup.
 
 Bcode remembers nonsecret connection and model references in `<resolved state root>/startup.toml`, not in `bcode.toml`. Environment-backed connections require the selected variable to remain available on future launches; Bcode does not copy that key into the state file. Entered credentials and subscription tokens use the authentication backend. Explicit configuration, model profiles, and request overrides remain authoritative over remembered defaults. The remembered choice is state, not configuration, so it also works when configuration is read-only; see [Read-only configuration](#read-only-configuration). A session keeps the choice it started with: re-running onboarding changes new sessions, and daemon restart recovery replays the session's recorded choice without reading `startup.toml` again.
 
 Healthy returning launches skip setup. Missing selected credentials, disabled providers, and locally known unsupported models produce targeted connection guidance rather than silently choosing another account. Detection and local catalog checks are not proof of remote authentication or credit. Providers without a bundled offline recommendation require explicit model selection in Advanced setup.
 
-Advanced setup remains available through `bcode --onboard` or `bcode onboard`. Permissions, optional session imports, and plugin customization are not prerequisites for the first prompt. Automation and noninteractive invocations do not open the quick chooser.
+The setup remains available through `bcode --onboard` or `bcode onboard`. Each of its steps does its work in place, and all of them except the account and the model are optional:
+
+| Step | What it does |
+| --- | --- |
+| Account | Signs in with a provider, or stores an API key in the authentication backend. |
+| Model | Chooses from the models that this machine can use, and remembers the choice for later starts. With `[model.profiles]` in the configuration it selects one of those. |
+| Permissions | Sets the permission mode of the conversation that the setup starts. Without a choice it is the mode of the launch, for example of `bcode --yolo`. |
+| Theme | Saves the theme for every start. |
+| Import sessions | Searches for sessions of other agents and imports the ones you select. |
+| Start | Checks the account and the model, shows both with the provider, and opens the first conversation. |
+
+A step that fails shows the reason and can be tried again or skipped. Closing the setup keeps what was saved. Opened from `/model` inside a conversation, the setup leaves out Permissions and Start, because that conversation goes on. Automation and noninteractive invocations do not open the setup.
 
 Running `bcode` after setup opens the TUI. The client starts a matching local daemon automatically when needed; normal use does not require a separate server command.
 
 ## Read-only configuration
 
-`bcode login openai`, `bcode login xai`, `bcode provider configure bedrock` and the setup plan ("Apply setup plan?") write the account and the model into `bcode.toml`. When that file is read-only, for example because Nix or Home Manager generates it, it stays as it is and Bcode uses its state directory:
+The setup saves accounts and a provider's model in the state directory, never in `bcode.toml`. `bcode login openai`, `bcode login xai` and `bcode provider configure bedrock` write the account and the model into `bcode.toml`. When that file is read-only, for example because Nix or Home Manager generates it, it stays as it is and Bcode uses its state directory:
 
 * The account goes to the runtime account registry, `<resolved state root>/auth/subscriptions.json`. It holds no secrets; credentials stay in the vault or in the AWS credential chain.
 * The model and account to start with go to `<resolved state root>/startup.toml`, the same choice that the first launch remembers. A new choice replaces the one before.
