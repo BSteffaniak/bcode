@@ -494,7 +494,8 @@ pub struct AuthSecretField {
     pub discovery_sources: Vec<AuthCredentialSource>,
     /// Exact environment names allowed for request-local use without an imported profile.
     /// Unlike discovery hints these grant invocation authority only for the owning plugin;
-    /// the host never searches arbitrary process variables or persists their values.
+    /// the host never searches arbitrary process variables, and persists a value only when the
+    /// user explicitly imports it.
     /// This optional field is additive within registration schema v1: older declarations
     /// default to no ambient invocation authority.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
