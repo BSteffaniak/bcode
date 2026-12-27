@@ -178,6 +178,11 @@ async fn run(state: Arc<ServerState>, operation_id: String, request: WorktreeCre
     .await;
     let mut response = match created {
         Ok(Ok(response)) => response,
+        Ok(Err(error @ bcode_worktree::WorktreeError::CreationBusy)) => {
+            let failure = crate::worktree_operations::normalize_error(&error);
+            fail(&state, &operation_id, &failure.code, &failure.message, None).await;
+            return;
+        }
         Ok(Err(_)) => {
             fail(
                 &state,

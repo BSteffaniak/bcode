@@ -11,10 +11,11 @@ use bcode_worktree_models::{
     WorktreeListResponse, WorktreeRemoveResponse,
 };
 use sha2::{Digest as _, Sha256};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use worktree_setup_config::{discover_configs, load_config, resolve_profiles};
 use worktree_setup_git::{
@@ -32,6 +33,9 @@ pub enum WorktreeError {
     /// Worktree request was invalid.
     #[error("invalid worktree request: {0}")]
     InvalidRequest(String),
+    /// Another creation in the same repository did not end in time.
+    #[error("another worktree is still being created in this repository")]
+    CreationBusy,
     /// Worktree removal was refused.
     #[error("worktree removal refused: {0}")]
     RemoveRefused(#[from] RemoveRefusal),
@@ -200,7 +204,8 @@ pub fn validate_registered_worktree(
 ///
 /// Returns an error when `cwd` or `request.path` is relative, the request is invalid, repository
 /// inspection fails, no unique name is free, the starting commit or source checkout cannot be
-/// resolved, or git worktree creation fails. What fails after that is a warning.
+/// resolved, another creation in the repository does not end within some minutes, or git worktree
+/// creation fails. What fails after that is a warning.
 pub fn create_worktree(
     config: &BcodeConfig,
     request: &WorktreeCreateRequest,
@@ -317,6 +322,37 @@ fn create_worktree_with_direnv(
     })
 }
 
+/// How long a creation waits for another one in the same repository. A checkout can take minutes, and
+/// a hook may never end.
+const CREATION_WAIT: Duration = Duration::from_mins(3);
+
+/// Wait up to `limit` until no other creation runs in the repository with this Git directory. The
+/// next one can begin when the returned file is dropped. `None` when locking is not possible there.
+fn creation_lock(git_directory: &Path, limit: Duration) -> Result<Option<File>, WorktreeError> {
+    let path = git_directory.join("bcode-worktree-create.lock");
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        // Another user may have made it. Reading is enough for the lock.
+        .or_else(|_| File::open(&path));
+    let Ok(file) = file else {
+        return Ok(None);
+    };
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::Error(_)) => return Ok(None),
+            Err(TryLockError::WouldBlock) if started.elapsed() >= limit => {
+                return Err(WorktreeError::CreationBusy);
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
 /// Have Git create the worktree. Returns whether its `post-checkout` hook failed. Git reports that
 /// like a failed creation, but removes the worktree again after every failure before the hook.
 ///
@@ -328,12 +364,7 @@ fn add_worktree(
     path: &Path,
     options: &WorktreeCreateOptions,
 ) -> Result<bool, WorktreeError> {
-    let lock = File::create(repo.commondir().join("bcode-worktree-create.lock"))?;
-    if let Err(error) = lock.lock()
-        && error.kind() != ErrorKind::Unsupported
-    {
-        return Err(error.into());
-    }
+    let _lock = creation_lock(repo.commondir(), CREATION_WAIT)?;
     let was_there = validate_registered_worktree(cwd, path).is_ok();
     match setup_create_worktree(repo, path, options) {
         Ok(()) => Ok(false),
@@ -1886,6 +1917,37 @@ mod tests {
         let second = create_worktree(&config, &request, &repo.root).expect("worktree");
 
         assert!(!second.setup_failed, "{:?}", second.warnings);
+    }
+
+    #[test]
+    fn a_creation_waits_for_another_only_for_a_limited_time() {
+        use std::time::Duration;
+        let directory = TempDir::new().expect("directory");
+        let short = Duration::from_millis(20);
+        let lock = |limit| super::creation_lock(directory.path(), limit);
+        let first = lock(short).expect("free").expect("locked");
+        let error = lock(short).expect_err("taken");
+        assert_eq!(
+            error.to_string(),
+            "another worktree is still being created in this repository"
+        );
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| lock(Duration::from_secs(30)));
+            std::thread::sleep(short);
+            drop(first);
+            assert!(next.join().unwrap().expect("free again").is_some());
+        });
+
+        // One that may only be read is enough, and without any there is no lock.
+        let file = directory.path().join("bcode-worktree-create.lock");
+        let mut permissions = file.metadata().expect("lock file").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).expect("read-only");
+        let read_only = lock(short).expect("free").expect("locked");
+        lock(short).expect_err("taken");
+        drop(read_only);
+        let nowhere = super::creation_lock(&directory.path().join("missing"), short);
+        assert!(nowhere.expect("no lock").is_none());
     }
 
     #[test]

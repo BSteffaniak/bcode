@@ -39,6 +39,10 @@ pub fn normalize_error(
         bcode_worktree::WorktreeError::InvalidRequest(_) => {
             ("worktree_invalid_request", "worktree request is invalid")
         }
+        bcode_worktree::WorktreeError::CreationBusy => (
+            "worktree_creation_busy",
+            "another worktree is still being created in this repository",
+        ),
         // A refusal is one of a fixed set of texts, which name no path.
         bcode_worktree::WorktreeError::RemoveRefused(refusal) => {
             return bcode_worktree_models::application::WorktreeApplicationFailure {

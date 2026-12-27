@@ -1188,6 +1188,7 @@ fn worktree_failure(error: &bcode_worktree::WorktreeError) -> Failure {
     let detail = match error {
         E::InvalidRequest(message) => format!("invalid worktree request: {message}"),
         E::Git(_) => "git could not create the worktree; the parent's workspace must be inside a Git repository whose worktree root is writable".to_owned(),
+        E::CreationBusy => error.to_string(),
         E::RemoveRefused(_) | E::Io(_) => "the worktree could not be created".to_owned(),
     };
     Failure::new(WORKTREE_FAILED, detail)
