@@ -50,7 +50,7 @@ pub struct EvalSuite {
     /// * `paired_schedule_seed`: unsigned integer that selects seeded, interleaved execution.
     /// * `require_paired_quality`: boolean that makes the paired quality report gate the run. The
     ///   report compares agent variants with the one whose id is `single`; without that baseline, or
-    ///   with a variant of another executor, the run always fails.
+    ///   with a variant of another executor, the run never passes.
     /// * `pricing` or `report.pricing`: table from model to `input_per_million`,
     ///   `output_per_million`, and optional `cached_input_per_million` prices for reports. Entries
     ///   with a missing or invalid rate are ignored.
@@ -200,8 +200,9 @@ pub enum EvalTimeoutMode {
     /// Model, tool, and stage progress includes descendants. Polling, heartbeats,
     /// and merely observing a running state do not reset the interval.
     ///
-    /// Only agent variants support this mode. Command repetitions fail when it is selected,
-    /// and workflow variants treat `timeout_ms` as a wall-clock limit.
+    /// Only agent variants support this mode. When it is selected, commands do not run and their
+    /// repetitions come to [`EvalOutcome::NotMeasured`], and workflow variants treat `timeout_ms`
+    /// as a wall-clock limit.
     Idle,
 }
 
@@ -851,7 +852,7 @@ pub struct EvalRunResult {
     pub outcome: Option<EvalOutcome>,
 }
 
-/// Comparison between two or more runs.
+/// Comparison of the variants of one or more runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalComparisonReport {
     /// Compared run ids.
