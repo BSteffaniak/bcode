@@ -112,7 +112,7 @@ pub struct MetricsDashboardSurface {
     dashboard: MetricsDashboardData,
     tab_state: TabBarState,
     row_state: TableState,
-    recommendation_state: TableState,
+    facet_state: TableState,
     action_state: ActionRowState,
     status: String,
     query: MetricsDashboardQuery,
@@ -123,7 +123,7 @@ pub struct MetricsDashboardSurface {
     content_area: Rect,
     action_area: Rect,
     main_table_area: Rect,
-    recommendation_area: Rect,
+    facet_area: Rect,
 }
 
 /// Parse generic dashboard query options, accepting legacy `session_id` as a label filter.
@@ -178,7 +178,7 @@ impl MetricsDashboardSurface {
             dashboard: query_result.dashboard,
             tab_state: TabBarState::new(Some(0)),
             row_state: TableState::new(Some(0)),
-            recommendation_state: TableState::new(Some(0)),
+            facet_state: TableState::new(Some(0)),
             action_state: ActionRowState::new(),
             status,
             query,
@@ -189,7 +189,7 @@ impl MetricsDashboardSurface {
             content_area: Rect::new(0, 0, 0, 0),
             action_area: Rect::new(0, 0, 0, 0),
             main_table_area: Rect::new(0, 0, 0, 0),
-            recommendation_area: Rect::new(0, 0, 0, 0),
+            facet_area: Rect::new(0, 0, 0, 0),
         }
     }
 
@@ -202,7 +202,7 @@ impl MetricsDashboardSurface {
         self.filtered_events = query_result.filtered_events;
         self.status = status;
         self.row_state = TableState::new(Some(0));
-        self.recommendation_state = TableState::new(Some(0));
+        self.facet_state = TableState::new(Some(0));
     }
 
     fn selected_domain(&self) -> MetricDomain {
@@ -352,33 +352,9 @@ impl MetricsDashboardSurface {
 
     fn render_facets(&mut self, area: Rect, frame: &mut PaintCx<'_, '_>) {
         render_panel_title(area, frame, "Label facets");
-        let rows = self
-            .facets
-            .iter()
-            .flat_map(|facet| {
-                facet.values.iter().take(3).map(|value| {
-                    table_row(vec![
-                        facet.key.clone(),
-                        value.value.clone(),
-                        value.count.to_string(),
-                    ])
-                })
-            })
-            .take(12)
-            .collect::<Vec<_>>();
-        let columns = vec![
-            TableColumn::new("Label").fixed(20),
-            TableColumn::new("Value").fixed(38),
-            TableColumn::new("Count").fixed(8),
-        ];
-        self.recommendation_area = inset_top(area, 1);
-        render_metric_table(
-            frame,
-            self.recommendation_area,
-            &columns,
-            &rows,
-            &self.recommendation_state,
-        );
+        let (columns, rows) = facet_table(&self.facets);
+        self.facet_area = inset_top(area, 1);
+        render_metric_table(frame, self.facet_area, &columns, &rows, &self.facet_state);
     }
 
     fn render_main_table(
@@ -492,17 +468,12 @@ impl MetricsDashboardSurface {
         ) {
             return true;
         }
-        let recommendation_rows = summary
-            .recommendations
-            .iter()
-            .map(|recommendation| table_row(vec![recommendation.title.clone()]))
-            .collect::<Vec<_>>();
-        let recommendation_columns = vec![TableColumn::new("Finding").fixed(40)];
+        let (facet_columns, facet_rows) = facet_table(&self.facets);
         handle_metric_table_event(
-            self.recommendation_area,
-            &recommendation_columns,
-            &recommendation_rows,
-            &mut self.recommendation_state,
+            self.facet_area,
+            &facet_columns,
+            &facet_rows,
+            &mut self.facet_state,
             event,
         )
     }
@@ -1041,6 +1012,31 @@ fn table_row(cells: Vec<String>) -> TableRow {
     TableRow::rich(cells.into_iter().map(Line::from).collect::<Vec<_>>())
 }
 
+/// The columns and rows of the label facets, as painted and as hit by the mouse.
+fn facet_table(
+    facets: &[bcode_metrics::dashboard::MetricFacet],
+) -> ([TableColumn<'static>; 3], Vec<TableRow>) {
+    let rows = facets
+        .iter()
+        .flat_map(|facet| {
+            facet.values.iter().take(3).map(|value| {
+                table_row(vec![
+                    facet.key.clone(),
+                    value.value.clone(),
+                    value.count.to_string(),
+                ])
+            })
+        })
+        .take(12)
+        .collect();
+    let columns = [
+        TableColumn::new("Label").fixed(20),
+        TableColumn::new("Value").fixed(38),
+        TableColumn::new("Count").fixed(8),
+    ];
+    (columns, rows)
+}
+
 fn metric_table<'a>(columns: &'a [TableColumn<'a>], rows: &'a [TableRow]) -> Table<'a> {
     Table::new(columns, rows).styles(metric_table_styles())
 }
@@ -1490,11 +1486,57 @@ mod tests {
             surface.content_area,
             surface.action_area,
             surface.main_table_area,
-            surface.recommendation_area,
+            surface.facet_area,
         ] {
             assert!(interaction_area.right() <= area.right());
             assert!(interaction_area.bottom() <= area.bottom());
         }
+    }
+
+    #[test]
+    fn a_click_on_a_label_facet_selects_that_facet() {
+        let log = tempfile::tempdir().expect("log directory");
+        let metrics = MetricsRegistry::with_event_log(log.path().join("events.jsonl"));
+        for tool in ["shell", "read", "search"] {
+            let labels = [("tool".to_owned(), tool.to_owned())].into();
+            metrics.record_histogram_with_labels("tool.exec.duration_ms", 20, labels);
+        }
+        let _ = metrics.flush_persistence();
+        let mut surface = MetricsDashboardSurface::load(
+            log.path().join("events.jsonl"),
+            MetricsDashboardQuery::default(),
+        );
+        let area = Rect::new(0, 0, 160, 40);
+        let mut buffer = Buffer::empty(area);
+        surface.render(area, &mut PaintCx::new(&mut Frame::new(&mut buffer)));
+
+        // The row of the third facet, below the header of its table.
+        let facets = surface.facet_area;
+        let row = (facets.y..facets.bottom())
+            .find(|row| {
+                (facets.x..facets.right())
+                    .filter_map(|x| buffer.get(bmux_tui::geometry::Point::new(x, *row)))
+                    .map(|cell| cell.symbol.as_str())
+                    .collect::<String>()
+                    .contains("shell")
+            })
+            .expect("the facet is painted");
+        let expected = surface.facets[0]
+            .values
+            .iter()
+            .position(|value| value.value == "shell");
+        let click = |kind| {
+            Event::Mouse(bmux_tui::event::MouseEvent {
+                kind,
+                position: bmux_tui::geometry::Point::new(facets.x + 2, row),
+                modifiers: bmux_tui::event::MouseModifiers::default(),
+            })
+        };
+        let button = bmux_tui::event::MouseButton::Left;
+        let changed = surface.handle_tables(&click(MouseEventKind::Down(button)));
+        assert!(surface.handle_tables(&click(MouseEventKind::Up(button))) || changed);
+        assert_eq!(surface.facet_state.selected(), expected);
+        assert_eq!(surface.row_state.selected(), Some(0));
     }
 
     #[test]
