@@ -37,7 +37,7 @@ fn primary() -> HarnessInstance {
     serde_json::from_value(settings()["instances"]["primary"]["instance"].clone()).unwrap()
 }
 
-pub(super) fn context(config: Value) -> NativeServiceContext {
+pub fn context(config: Value) -> NativeServiceContext {
     NativeServiceContext {
         plugin_id: crate::PLUGIN_ID.into(),
         request: ServiceRequest {
