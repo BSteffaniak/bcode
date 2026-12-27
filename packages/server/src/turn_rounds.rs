@@ -108,6 +108,13 @@ pub struct Asked {
 }
 
 impl TurnRound {
+    /// An earlier daemon stored the cancellation of the turn, so it is not stored again.
+    pub fn cancellation_is_stored(&self) {
+        let mut stored = lock(&self.stored);
+        stored.cancelling = true;
+        stored.cancelled = true;
+    }
+
     /// Begin the round of `calls`, after which the model loop goes on from `resume`. Nothing is stored until one of them waits.
     pub async fn begin(
         &self,
@@ -746,7 +753,8 @@ pub fn goes_on(state: &ServerState, session_id: SessionId, turn_id: &str) -> boo
 /// settles its calls. The caller holds the admission lock.
 ///
 /// The cancellation is stored first, and once: a daemon that stops in between must not go on with
-/// the turn. When it cannot be stored, the turn is stopped here all the same.
+/// the turn. When it cannot be stored, the turn is stopped here all the same, and the next request
+/// tries to store it again.
 ///
 /// Returns the cancelled turn.
 pub async fn cancel_waiting(
@@ -759,7 +767,7 @@ pub async fn cancel_waiting(
         .recovering_turns
         .waiting(session_id)
         .filter(|(waiting, _)| turn_id.is_none_or(|turn_id| turn_id == waiting))?;
-    if !cancel(state, session_id, &turn.round, requested_by).await && !turn.is_cancelled() {
+    if !cancel(state, session_id, &turn.round, requested_by).await {
         // A turn that goes on after a provider retry has no open round.
         let stored = append_model_turn_cancel_requested_event(
             state,

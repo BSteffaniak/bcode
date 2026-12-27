@@ -735,6 +735,8 @@ pub mod storage_faults {
         Prepare,
         /// The turn that cannot go on is ended.
         End,
+        /// The cancellation of a turn is stored.
+        Cancel,
     }
 
     static FAULTS: Mutex<BTreeMap<(Step, SessionId), usize>> = Mutex::new(BTreeMap::new());

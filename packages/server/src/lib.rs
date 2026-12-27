@@ -36943,6 +36943,15 @@ async fn append_model_turn_cancel_requested_event(
     turn_id: String,
     client_id: Option<ClientId>,
 ) -> bool {
+    #[cfg(test)]
+    if restart_answers::storage_faults::take(
+        restart_answers::storage_faults::Step::Cancel,
+        session_id,
+    )
+    .is_err()
+    {
+        return false;
+    }
     match state
         .sessions
         .append_model_turn_cancel_requested(

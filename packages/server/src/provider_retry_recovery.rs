@@ -261,6 +261,7 @@ pub async fn preserve_abandoned(
     let cancel_state = Arc::new(TurnCancelState::default());
     // The earlier daemon may have stopped between storing the cancellation and passing it on.
     if turn_rounds::is_cancelled(state, session_id, turn_id, std::slice::from_ref(work)).await? {
+        cancel_state.round.cancellation_is_stored();
         cancel_state.cancel().await;
     }
     // Work whose original execution context is unavailable is preserved.
@@ -980,6 +981,10 @@ mod tests {
             panic!("dispatched again");
         };
         assert!(cancel_state.is_cancelled());
+        // It is known as stored, so another request does not store it again.
+        let again = Box::pin(cancel_running_turn(&state, id, false, None)).await;
+        assert!(again.expect("cancel the turn offered again").turn);
+        assert_eq!(stored_cancellations(&state, id).await, 1);
         actor.abort();
         drop(state);
     }
@@ -1013,6 +1018,41 @@ mod tests {
         };
         assert!(cancel_state.is_cancelled(), "the turn that will run");
         assert!(receiver.try_recv().is_err(), "it was handed over once");
+        actor.abort();
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_that_was_not_stored_is_stored_by_the_next_request() {
+        use crate::restart_answers::storage_faults::{Step, arm, left};
+        let (state, id, mut work) = dispatch_fixture().await;
+        work.status = RuntimeWorkStatus::Running;
+        let (mut receiver, mut cancels) = runtime_without_actor(&state, id).await;
+        assert!(
+            preserve_abandoned(&state, id, &work)
+                .await
+                .expect("dispatch")
+        );
+        let actor = tokio::spawn(async move {
+            while let Some(command) = cancels.recv().await {
+                acknowledge_cancel_command(command, false);
+            }
+        });
+        arm(Step::Cancel, id, 1);
+        for stored in [0, 1, 1] {
+            let stopped = Box::pin(cancel_running_turn(&state, id, false, None)).await;
+            assert!(stopped.expect("cancel").turn);
+            assert_eq!(left(Step::Cancel, id), 0);
+            assert_eq!(stored_cancellations(&state, id).await, stored);
+        }
+        let FollowupCommand::ExecuteTurn {
+            cancel_state: Some(cancel_state),
+            ..
+        } = receiver.try_recv().expect("dispatched turn")
+        else {
+            panic!("dispatched turn");
+        };
+        assert!(cancel_state.is_cancelled());
         actor.abort();
         drop(state);
     }
