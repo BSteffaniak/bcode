@@ -5,6 +5,7 @@
 //! A dropped future or lost reply therefore leaves reconciliation evidence, not replay authority.
 
 mod activity;
+pub(crate) use activity::Silence;
 mod admission;
 mod application;
 mod assistance;

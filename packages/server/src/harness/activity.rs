@@ -18,13 +18,18 @@
 //! nothing says so when it does not. The session counts as busy for [`TURN_FOLLOWS_WITHIN`]
 //! after it, so that it is not released just before that turn.
 //!
+//! The end of a turn can also get lost: the native side stopped without telling, or tells it in a
+//! way that this build does not know. The tracker therefore knows since when nothing came of a turn
+//! ([`NativeActivity::silence`]), and the host asks the native side to stop when something waits for
+//! that end. One that agrees and stays silent has no turn ([`NativeActivity::presume_rest`]).
+//!
 //! It grants no authority and dispatches nothing.
 
 use bcode_harness_models::{
     HarnessActivity, HarnessApprovalInput, HarnessAttemptIdentity, HarnessCapabilities,
     HarnessCompleteness, HarnessConnectivity, HarnessExecutionEvent, HarnessExecutionStatus,
     HarnessInteraction, HarnessInteractionKind, HarnessObservation, HarnessObservationKind,
-    HarnessSupportLevel,
+    HarnessSupportLevel, HarnessUsageLimit,
 };
 use bcode_session_models::external_harness::HostApprovalDecision;
 use bcode_session_models::{SessionActivityState, SessionId};
@@ -39,6 +44,17 @@ const MAX_BACKGROUND_WORK: usize = 256;
 /// native side is idle. Claude Code marks it as running within the same moment; the rest is for a
 /// slow computer.
 const TURN_FOLLOWS_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long the end of a turn is awaited in silence when the native side said that it is idle or
+/// that a usage limit stopped it.
+const QUIET_AT_REST: Duration = Duration::from_mins(1);
+
+/// How long a turn may say nothing while no tool of it runs and it waits for no answer. A model
+/// that thinks need not show that, so this is longer than one can think.
+const QUIET_AT_WORK: Duration = Duration::from_mins(30);
+
+/// Within what time a turn shows that it ended once the native side agreed to stop it.
+const STOPS_WITHIN: Duration = Duration::from_secs(10);
 
 /// Unanswered requests per session that keep their whole input. Every request is tracked, because
 /// the user can only answer what is listed; later ones keep the shortened preview.
@@ -81,6 +97,8 @@ pub struct NativePage<'a> {
     pub decisions: &'a [HostApprovalDecision],
     /// Evidence that belongs to the page was lost.
     pub gap: bool,
+    /// The native side also writes or calls something that is not whole yet.
+    pub live: bool,
 }
 
 /// Who a native request without a known answer waits for.
@@ -122,8 +140,9 @@ enum NativeTurn {
     Unknown,
     /// A turn runs, for a submission or because the native agent began one by itself.
     Running,
-    /// The native side said that it is idle, and nothing began since.
-    Idle,
+    /// The native side said that it is idle, and nothing began since. Or it is only `presumed` to
+    /// be, because it was [`Silence::Over`].
+    Idle { presumed: bool },
 }
 
 /// A submission of the host without an end of its own.
@@ -133,6 +152,29 @@ struct Submission {
     turn: Option<String>,
     /// It may have no end that can be observed.
     doubtful: bool,
+}
+
+/// Since when nothing came of the turn that the native side should be in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Quiet {
+    since: Instant,
+    /// When the native side agreed to stop, if it did since.
+    stopped: Option<Instant>,
+    /// The last that the native side told is that a usage limit stopped it.
+    limited: bool,
+}
+
+/// What the silence of a native side says about the end that its turn did not show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silence {
+    /// Nothing: no turn is known to run, or it may still be at work.
+    Normal,
+    /// The native process is gone, so that no end will come.
+    Gone,
+    /// Its end may be lost, so the native side has to be asked.
+    Unclear,
+    /// It agreed to stop and showed nothing of a turn since.
+    Over,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -150,15 +192,69 @@ struct SessionActivity {
     /// The native process is gone: nothing runs, and nothing can take input until the
     /// conversation is resumed.
     disconnected: bool,
+    /// The native agent refused input as busy although no turn of it is known.
+    refuses: bool,
+    /// Foreground tools without a result. One of them can run for as long as it likes, silently.
+    tools: BTreeSet<String>,
+    /// Kept only while the session has a turn.
+    quiet: Option<Quiet>,
 }
 
 impl SessionActivity {
     const fn idle(&self) -> bool {
-        matches!(self.turn, NativeTurn::Idle)
+        matches!(self.turn, NativeTurn::Idle { .. })
     }
 
     fn foreground(&self) -> bool {
-        self.turn == NativeTurn::Running || !self.submissions.is_empty()
+        self.turn == NativeTurn::Running || !self.submissions.is_empty() || self.refuses
+    }
+
+    fn silence(&self, now: Instant) -> Silence {
+        if self.disconnected {
+            return Silence::Gone;
+        }
+        let Some(quiet) = self.quiet else {
+            return Silence::Normal;
+        };
+        if let Some(stopped) = quiet.stopped {
+            return if now >= stopped + STOPS_WITHIN {
+                Silence::Over
+            } else {
+                Silence::Normal
+            };
+        }
+        // An answer that got lost cannot be given again.
+        let waits = (self.requests.values()).any(|request| request.state != RequestState::Lost);
+        let runs = self.turn == NativeTurn::Running;
+        let patience = if quiet.limited || self.idle() || (self.refuses && !runs) {
+            QUIET_AT_REST
+        } else {
+            QUIET_AT_WORK
+        };
+        if waits || !self.tools.is_empty() || now < quiet.since + patience {
+            Silence::Normal
+        } else {
+            Silence::Unclear
+        }
+    }
+
+    /// The native side showed something of a turn, or was given something to do.
+    const fn heard(&mut self, now: Instant) {
+        self.quiet = Some(Quiet {
+            since: now,
+            stopped: None,
+            limited: false,
+        });
+        if self.idle() {
+            self.turn = NativeTurn::Idle { presumed: false };
+        }
+    }
+
+    /// Forget what is only known of a turn when there is none.
+    fn tidy(&mut self) {
+        if !self.foreground() {
+            self.quiet = None;
+        }
     }
 
     fn busy(&self, now: Instant) -> bool {
@@ -179,7 +275,8 @@ impl SessionActivity {
 
     /// The native side says that no turn runs and none is due.
     fn rests(&mut self) {
-        self.turn = NativeTurn::Idle;
+        self.turn = NativeTurn::Idle { presumed: false };
+        self.tools.clear();
         self.turn_follows_until = None;
         self.continuations = BackgroundWork::default();
         self.submissions
@@ -214,6 +311,7 @@ impl SessionActivity {
         // The idle marker can come just before the result.
         self.awaiting_settlement |= settlement_supported && self.foreground() && !self.idle();
         self.no_turn();
+        self.tools.clear();
         self.submissions
             .retain(|id, submission| !ended(id, submission.turn.as_deref()));
     }
@@ -264,6 +362,19 @@ impl SessionActivity {
         if observation.completeness == HarnessCompleteness::Gap {
             self.evidence_lost();
         }
+        if tells_of_a_turn(observation) {
+            self.refuses = false;
+        }
+        if HarnessUsageLimit::from_observation(&observation.kind).is_some() {
+            if self.quiet.is_none() {
+                self.heard(now);
+            }
+            if let Some(quiet) = &mut self.quiet {
+                quiet.limited = true;
+            }
+        } else if shows_a_turn(&observation.kind) {
+            self.heard(now);
+        }
         match &observation.kind {
             HarnessObservationKind::Interaction { interaction } => {
                 // A request that is observed again keeps what is known about its answer.
@@ -277,6 +388,12 @@ impl SessionActivity {
             }
             HarnessObservationKind::InteractionWithdrawn { request_id } => {
                 self.requests.remove(request_id);
+            }
+            HarnessObservationKind::Tool { native_tool_id, .. } => {
+                self.tools.insert(native_tool_id.clone());
+            }
+            HarnessObservationKind::ToolResult { native_tool_id, .. } => {
+                self.tools.remove(native_tool_id);
             }
             HarnessObservationKind::SubmissionAccepted {
                 submission_id,
@@ -366,6 +483,20 @@ const fn tells_of_a_turn(observation: &HarnessObservation) -> bool {
     }
 }
 
+/// Whether `kind` shows that a turn goes on or ended. Background work goes on without one, and what
+/// it tells must not hide that a turn does not.
+const fn shows_a_turn(kind: &HarnessObservationKind) -> bool {
+    !matches!(
+        kind,
+        HarnessObservationKind::Execution {
+            event: HarnessExecutionEvent::BackgroundWork { .. }
+                | HarnessExecutionEvent::Coverage { .. }
+        } | HarnessObservationKind::Subagent { .. }
+            | HarnessObservationKind::Diagnostic { .. }
+            | HarnessObservationKind::Vendor { .. }
+    )
+}
+
 /// Live native work per managed session, advanced only after canonical commits.
 #[derive(Debug, Default)]
 pub struct NativeActivity {
@@ -406,6 +537,7 @@ impl NativeActivity {
         // bounded by the sessions whose transport is not released yet.
         let entry = sessions.entry(session).or_default();
         apply(entry);
+        entry.tidy();
         if *entry == SessionActivity::default() {
             sessions.remove(&session);
         }
@@ -421,6 +553,7 @@ impl NativeActivity {
         self.update(session, |activity| {
             before = activity.clone();
             activity.begins();
+            activity.heard(Instant::now());
             activity
                 .submissions
                 .insert(submission_id.to_owned(), Submission::default());
@@ -454,6 +587,9 @@ impl NativeActivity {
         self.update(session, |activity| {
             let was_disconnected = activity.disconnected;
             let was_awaited_until = activity.turn_follows_until;
+            if page.live {
+                activity.heard(now);
+            }
             for observation in page.observations {
                 activity.observe(observation, settlement_supported, now);
             }
@@ -510,6 +646,8 @@ impl NativeActivity {
     pub fn answered(&self, session: SessionId, request_id: &str) {
         self.update(session, |activity| {
             activity.requests.remove(request_id);
+            activity.refuses = false;
+            activity.heard(Instant::now());
             self.new_turn_evidence(session);
         });
     }
@@ -653,6 +791,76 @@ impl NativeActivity {
                 .get(&session)
                 .is_some_and(|activity| activity.foreground() || activity.disconnected)
         })
+    }
+
+    /// What it means that the turn of `session` shows no end.
+    pub fn silence(&self, session: SessionId) -> Silence {
+        self.sessions.lock().map_or(Silence::Normal, |sessions| {
+            sessions
+                .get(&session)
+                .map_or(Silence::Normal, |activity| activity.silence(Instant::now()))
+        })
+    }
+
+    /// When [`Self::silence`] becomes [`Silence::Over`], if nothing comes until then.
+    pub fn silence_due(&self, session: SessionId) -> Option<Duration> {
+        let sessions = self.sessions.lock().ok()?;
+        let stopped = sessions.get(&session)?.quiet?.stopped?;
+        drop(sessions);
+        Some((stopped + STOPS_WITHIN).saturating_duration_since(Instant::now()))
+    }
+
+    /// The native side of `session` agreed to stop its turn.
+    pub fn stopped(&self, session: SessionId) {
+        self.update(session, |activity| {
+            if activity.foreground() {
+                let now = Instant::now();
+                if activity.quiet.is_none() {
+                    activity.heard(now);
+                }
+                if let Some(quiet) = &mut activity.quiet {
+                    quiet.stopped = Some(now);
+                }
+            }
+        });
+    }
+
+    /// The turn of `session` ended although nothing showed it. Whether that is so.
+    /// Background work goes on.
+    pub fn presume_rest(&self, session: SessionId) -> bool {
+        let mut ended = false;
+        self.update(session, |activity| {
+            // Something may have come meanwhile.
+            ended = activity.silence(Instant::now()) == Silence::Over;
+            if ended {
+                activity.submissions.clear();
+                activity.refuses = false;
+                activity.rests();
+                activity.turn = NativeTurn::Idle { presumed: true };
+                self.new_turn_evidence(session);
+            }
+        });
+        ended
+    }
+
+    /// Whether `session` is only presumed to be at rest, see [`Self::presume_rest`].
+    pub fn presumed(&self, session: SessionId) -> bool {
+        self.sessions.lock().is_ok_and(|sessions| {
+            sessions
+                .get(&session)
+                .is_some_and(|activity| activity.turn == NativeTurn::Idle { presumed: true })
+        })
+    }
+
+    /// The native agent of `session` refused input because it is busy. Where no turn of it is known,
+    /// that is all there is to go by until it shows one.
+    pub fn refused_as_busy(&self, session: SessionId) {
+        self.update(session, |activity| {
+            if !activity.foreground() {
+                activity.refuses = true;
+                activity.heard(Instant::now());
+            }
+        });
     }
 
     /// Whether `session` has live native work by its committed evidence. A poisoned tracker
@@ -1335,6 +1543,7 @@ mod tests {
                     reason: None,
                 }],
                 gap: false,
+                live: false,
             },
             &status(HarnessConnectivity::Connected),
         );
@@ -1422,6 +1631,7 @@ mod tests {
                     }],
                     decisions: &[],
                     gap: false,
+                    live: false,
                 },
                 &status(HarnessConnectivity::Connected),
             );
@@ -1544,6 +1754,152 @@ mod tests {
             page(&[]),
             &status(HarnessConnectivity::Connected),
         );
+        assert!(!activity.holds_input(session));
+    }
+
+    /// A session whose message was sent at `now`.
+    fn at_work(now: Instant) -> SessionActivity {
+        let mut activity = SessionActivity::default();
+        activity
+            .submissions
+            .insert("message".into(), Submission::default());
+        activity.heard(now);
+        activity
+    }
+
+    #[test]
+    fn a_turn_without_an_end_is_doubted_the_sooner_the_more_speaks_for_its_end() {
+        let start = Instant::now();
+        let text = || {
+            observation(HarnessObservationKind::Text {
+                text: "Working".into(),
+                segment_id: None,
+            })
+        };
+        let limit = || observation(HarnessUsageLimit::default().observation());
+        let doubted_after = |observations: &[HarnessObservation], quiet: Duration| {
+            let mut activity = at_work(start);
+            observe_at(&mut activity, observations, false, start);
+            let before = quiet.saturating_sub(Duration::from_secs(1));
+            assert_eq!(activity.silence(start + before), Silence::Normal);
+            assert_eq!(activity.silence(start + quiet), Silence::Unclear);
+        };
+        doubted_after(&[text()], QUIET_AT_WORK);
+        doubted_after(&[native(HarnessActivity::Running)], QUIET_AT_WORK);
+        doubted_after(&[text(), native(HarnessActivity::Idle)], QUIET_AT_REST);
+        doubted_after(&[text(), limit()], QUIET_AT_REST);
+        // It went on after the limit.
+        doubted_after(&[limit(), text()], QUIET_AT_WORK);
+        // Background work goes on without a turn.
+        let mut activity = at_work(start);
+        observe_at(&mut activity, &[limit()], false, start);
+        let later = start + QUIET_AT_REST;
+        observe_at(
+            &mut activity,
+            &[background(HarnessWorkState::Running)],
+            false,
+            later,
+        );
+        assert_eq!(activity.silence(later), Silence::Unclear);
+    }
+
+    #[test]
+    fn a_turn_that_runs_a_tool_or_waits_for_an_answer_is_never_doubted() {
+        let start = Instant::now();
+        let day = start + Duration::from_hours(24);
+        let tool = observation(HarnessObservationKind::Tool {
+            native_tool_id: "tool".into(),
+            name: "Bash".into(),
+            status: "observed".into(),
+            input_json: None,
+        });
+        let tool_result = observation(HarnessObservationKind::ToolResult {
+            native_tool_id: "tool".into(),
+            output: String::new(),
+            is_error: false,
+            truncated: false,
+        });
+        let mut activity = at_work(start);
+        observe_at(&mut activity, &[tool], false, start);
+        assert_eq!(activity.silence(day), Silence::Normal);
+        observe_at(&mut activity, &[tool_result], false, start);
+        assert_eq!(activity.silence(day), Silence::Unclear);
+
+        let asked = asks("request", HarnessInteractionKind::Question);
+        observe_at(&mut activity, &[asked], false, start);
+        assert_eq!(activity.silence(day), Silence::Normal);
+        // Nobody can answer it any more.
+        let request = activity.requests.get_mut("request").expect("asked");
+        request.state = RequestState::Lost;
+        assert_eq!(activity.silence(day), Silence::Unclear);
+    }
+
+    #[test]
+    fn an_agent_that_agreed_to_stop_and_shows_no_turn_is_at_rest_but_its_background_work_goes_on() {
+        let activity = NativeActivity::default();
+        let session = SessionId::new();
+        let caps = capabilities(HarnessSupportLevel::Constrained);
+        let connected = status(HarnessConnectivity::Connected);
+        // Nothing to stop.
+        activity.stopped(session);
+        assert_eq!(activity.silence_due(session), None);
+
+        activity.submitting(session, "message").sent(false);
+        let running = [background(HarnessWorkState::Running)];
+        activity.observed(session, &caps, page(&running), &connected);
+        activity.stopped(session);
+        assert!(!activity.presume_rest(session), "its end can still come");
+        assert!(activity.silence_due(session).is_some());
+        // As if it was asked a while ago.
+        let ago = Instant::now()
+            .checked_sub(STOPS_WITHIN)
+            .expect("the computer runs for longer");
+        let asked_long_ago = || {
+            activity.update(session, |activity| {
+                activity.quiet = Some(Quiet {
+                    since: ago,
+                    stopped: Some(ago),
+                    limited: false,
+                });
+            });
+        };
+        asked_long_ago();
+        let evidence = activity.turn_evidence(session);
+        assert!(activity.presume_rest(session));
+        assert!(!activity.holds_input(session));
+        assert!(activity.busy(session), "the background work goes on");
+        assert!(activity.presumed(session));
+        assert_ne!(activity.turn_evidence(session), evidence);
+
+        // Something of the turn came, so that it is not over.
+        activity.submitting(session, "next").sent(false);
+        assert!(!activity.presumed(session));
+        asked_long_ago();
+        activity.observed(session, &caps, page(&[result()]), &connected);
+        assert!(!activity.presume_rest(session));
+        assert!(activity.holds_input(session));
+    }
+
+    #[test]
+    fn an_agent_that_refuses_as_busy_holds_input_until_it_shows_something_of_a_turn() {
+        let caps = capabilities(HarnessSupportLevel::Constrained);
+        let connected = status(HarnessConnectivity::Connected);
+        for shown in [
+            native(HarnessActivity::Idle),
+            native(HarnessActivity::Unknown),
+            result(),
+        ] {
+            let activity = NativeActivity::default();
+            let session = SessionId::new();
+            activity.refused_as_busy(session);
+            assert!(activity.holds_input(session));
+            activity.observed(session, &caps, page(&[shown]), &connected);
+            assert!(!activity.holds_input(session));
+        }
+        let activity = NativeActivity::default();
+        let session = SessionId::new();
+        activity.refused_as_busy(session);
+        activity.answered(session, "request");
         assert!(!activity.holds_input(session));
     }
 }

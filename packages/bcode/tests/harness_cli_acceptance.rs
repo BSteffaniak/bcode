@@ -1634,7 +1634,8 @@ impl Cli {
     }
 
     fn await_mark(&self, name: &str) {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        // An agent that says nothing is asked after a minute, and has some time to answer.
+        let deadline = Instant::now() + Duration::from_secs(150);
         while !self.native.join(name).exists() {
             assert!(Instant::now() < deadline, "{name} never happened");
             std::thread::sleep(Duration::from_millis(50));
@@ -2016,6 +2017,47 @@ fn a_queued_message_outlasts_a_turn_that_the_agent_began_by_itself() {
     cli.await_effect("worked-on-turn-1");
     cli.await_effect("turn-2");
     assert!(!cli.native.join("turn-2.duplicate").exists());
+    cli.stop();
+}
+
+/// Turns that a usage limit ended, by what tells of it (see `end_at_limit` of the fixture).
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn an_agent_takes_the_next_message_however_its_turn_ended() {
+    let cli = Cli::registered("multi_turn");
+    let sent_after = |how: &str| {
+        let [first, next] = ["first", "next"].map(|which| format!("turn-{which}-{how}"));
+        let [first, next] = [first, next].map(|turn| turn.replace(' ', "-"));
+        std::fs::write(cli.native.join(format!("ends-{first}")), how).unwrap();
+        let session = cli.start_unattended(&first);
+        cli.await_effect(&first);
+        // Until whoever started it left, and the daemon knows of the end.
+        std::thread::sleep(Duration::from_secs(6));
+        let sent = cli.run(&cli.config, &["send", &session, &next, "--json"]);
+        assert!(sent.ok, "{how}: {} {}", sent.output, cli.daemon_warnings());
+        cli.await_effect(&next);
+        assert!(
+            !cli.native.join(format!("{next}.duplicate")).exists(),
+            "{how}"
+        );
+        sent.value["queued"].as_bool()
+    };
+    std::thread::scope(|scope| {
+        let ends = [
+            ("result idle", Some(false)),
+            ("late idle", Some(false)),
+            ("late idle task", Some(false)),
+            ("result idle exit task", Some(false)),
+            ("exit", Some(false)),
+            // Nothing tells of the end, so the agent is asked first.
+            ("limit", Some(true)),
+            ("limit task", Some(true)),
+        ];
+        let sent_after = &sent_after;
+        for (how, queued) in ends {
+            scope.spawn(move || assert_eq!(sent_after(how), queued, "{how}"));
+        }
+    });
     cli.stop();
 }
 

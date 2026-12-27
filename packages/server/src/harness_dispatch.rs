@@ -3,6 +3,7 @@
 //! All entry points retain authenticated caller context.
 //! Canonical mutation storage/admission is injected together; absence is a hard failure,
 //! never an in-memory substitute or a direct native-service fallback.
+use crate::harness::Silence;
 use crate::harness::{
     HarnessOwner, HarnessPluginTransport, ManagedHarnessError, ManagedHarnessRuntime,
     ManagedHarnessStore,
@@ -264,6 +265,18 @@ pub trait ManagedSessionBackend: Send + Sync {
     fn release_idle_transport(&self, session_id: SessionId, generation: u64) -> Task<'_, bool> {
         let _ = (session_id, generation);
         Box::pin(async { Ok(false) })
+    }
+    /// Something may wait for the end of a native turn that will never be observed: ask the native
+    /// agent of `session_id` to stop, and let go of one that cannot be asked, so that the
+    /// conversation resumes. Whether anything changed.
+    fn end_silent_turn(&self, session_id: SessionId) -> Task<'_, bool> {
+        let _ = session_id;
+        Box::pin(async { Ok(false) })
+    }
+    /// How soon [`Self::end_silent_turn`] can tell more of `session_id`, when it asked its agent.
+    fn silence_due(&self, session_id: SessionId) -> Option<Duration> {
+        let _ = session_id;
+        None
     }
     /// Deliver an already-CAS-published exact resume under renewed caller admission.
     ///
@@ -914,23 +927,20 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             if owner.generation != generation || self.runtime.native_session_busy(session_id) {
                 return Ok(false);
             }
-            let state = self
-                .state
-                .upgrade()
-                .ok_or(ManagedHarnessError::Unavailable)?;
-            let selected = crate::harness::CanonicalHarnessStore::new(&state)
-                .selected(&owner)
-                .await?;
-            if !matches!(
-                selected.target,
-                Some(bcode_harness_models::HarnessSessionTarget::Confirmed { .. })
-            ) {
+            if !self.release_resumable(&owner).await? {
                 return Ok(false);
             }
-            self.close_and_release(&state, &owner).await?;
             tracing::info!(target: "bcode_server::harness", session_id = %session_id, generation, "released idle native transport with no attached client");
             Ok(true)
         })
+    }
+
+    fn end_silent_turn(&self, session_id: SessionId) -> Task<'_, bool> {
+        Box::pin(self.end_silent(session_id))
+    }
+
+    fn silence_due(&self, session_id: SessionId) -> Option<Duration> {
+        self.runtime.silence_due(session_id)
     }
 
     fn resume_recovery<'a>(
@@ -979,6 +989,16 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             };
             // Admission and the first drain run on the caller's request so failures surface.
             self.poll_observations(caller, query, 0).await?;
+            let session_id = SessionId::from(query.session_id);
+            // Whoever attaches wants an agent. Of one that ended, only the conversation is left.
+            if self.runtime.silence(session_id) == Silence::Gone {
+                let owner = self.owners.lock().await.get(&session_id).cloned();
+                if let Some(owner) = owner.filter(|owner| owner.generation == query.generation)
+                    && self.release_resumable(&owner).await?
+                {
+                    return Err(ManagedHarnessError::StaleOwner);
+                }
+            }
             self.watches
                 .start(self.state.clone(), *client, query.clone());
             // A watch that already runs may hold its page for long: answer what waits now.
@@ -1493,6 +1513,96 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         Ok(())
     }
 
+    /// Let go of `owner`'s native process if its conversation can be resumed. Whether it was.
+    async fn release_resumable(&self, owner: &HarnessOwner) -> Result<bool, ManagedHarnessError> {
+        if !crate::harness::recovery_published() {
+            return Ok(false);
+        }
+        let state = self
+            .state
+            .upgrade()
+            .ok_or(ManagedHarnessError::Unavailable)?;
+        let selected = crate::harness::CanonicalHarnessStore::new(&state)
+            .selected(owner)
+            .await?;
+        if !matches!(
+            selected.target,
+            Some(bcode_harness_models::HarnessSessionTarget::Confirmed { .. })
+        ) {
+            return Ok(false);
+        }
+        self.close_and_release(&state, owner).await?;
+        Ok(true)
+    }
+
+    /// Whether something waits until the agent of `session_id` takes a message.
+    async fn is_waited_for(&self, session_id: SessionId) -> Result<bool, ManagedHarnessError> {
+        let state = self
+            .state
+            .upgrade()
+            .ok_or(ManagedHarnessError::Unavailable)?;
+        // The session goes on after its limit with a message.
+        if state.usage_limits.waiting(session_id).is_some() {
+            return Ok(true);
+        }
+        if self
+            .empty_queues
+            .lock()
+            .is_ok_and(|empty| empty.contains(&session_id))
+        {
+            return Ok(false);
+        }
+        let held = state
+            .sessions
+            .native_input_queue(session_id, bcode_session::NativeInputQueueChange::List)
+            .await
+            .map_err(|_| ManagedHarnessError::Storage)?;
+        drop(state);
+        Ok(!held.is_empty())
+    }
+
+    /// See [`ManagedSessionBackend::end_silent_turn`].
+    async fn end_silent(&self, session_id: SessionId) -> Result<bool, ManagedHarnessError> {
+        let silence = self.runtime.silence(session_id);
+        match silence {
+            Silence::Normal => return Ok(false),
+            Silence::Over => return Ok(self.runtime.presume_rest(session_id)),
+            Silence::Gone | Silence::Unclear => {}
+        }
+        if !self.is_waited_for(session_id).await? {
+            return Ok(false);
+        }
+        let Some(owner) = self.owners.lock().await.get(&session_id).cloned() else {
+            return Ok(false);
+        };
+        if silence == Silence::Unclear {
+            tracing::warn!(target: "bcode_server::harness", session_id = %session_id, "a native turn shows no end although input waits; asking the native agent to stop it");
+            let mutation_id = format!("silent-turn:{}", uuid::Uuid::new_v4());
+            let asked = crate::harness::with_owner_configuration(
+                owner.clone(),
+                self.runtime.cancel(&owner, mutation_id),
+            )
+            .await;
+            if asked.is_ok_and(|answer| {
+                matches!(
+                    answer.kind,
+                    bcode_harness_models::HarnessServiceResponseKind::Acknowledged { .. }
+                )
+            }) {
+                return Ok(true);
+            }
+            // It may just have ended or shown something.
+            if self.runtime.silence(session_id) == Silence::Normal {
+                return Ok(true);
+            }
+        }
+        let released = self.release_resumable(&owner).await?;
+        if released {
+            tracing::warn!(target: "bcode_server::harness", session_id = %session_id, generation = owner.generation, "let go of a native agent that takes no input, so that its conversation resumes");
+        }
+        Ok(released)
+    }
+
     /// Refuse a generation whose transport this daemon released: it is stale, and the
     /// conversation continues only through recovery under a new generation.
     fn refuse_released(
@@ -1569,6 +1679,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             if let Ok(mut empty) = self.empty_queues.lock() {
                 empty.remove(&owner.session_id);
             }
+            // What it waits for may never come.
+            end_silent_turn_in_background(self.state.clone(), owner.session_id);
         }
         Ok(Some(HarnessServiceResponse {
             schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
@@ -1873,10 +1985,21 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         };
         drop(state);
         let request = call.harness.clone();
+        let presumed = self.runtime.presumed_at_rest(session_id);
         let outcome = self.execute(caller, call).await;
         let settled = self
             .settle_released(session_id, &next, &request, &outcome)
             .await?;
+        if settled == Released::Refused && presumed {
+            // It neither has a turn nor takes a message.
+            let owner = self.owners.lock().await.get(&session_id).cloned();
+            if let Some(owner) = owner
+                && self.release_resumable(&owner).await?
+            {
+                tracing::warn!(target: "bcode_server::harness", session_id = %session_id, generation = owner.generation, "let go of a native agent that is at rest and takes no input");
+                return Ok(true);
+            }
+        }
         if settled == Released::Refused
             && let Ok(mut refused) = self.refused_at.lock()
         {
@@ -2417,6 +2540,21 @@ fn deliver_in_background(state: std::sync::Weak<crate::ServerState>, session_id:
             .and_then(|state| state.managed_sessions.get().cloned());
         if let Some(backend) = backend {
             let _ = backend.apply_agent_policy(session_id).await;
+        }
+    });
+}
+
+/// Input began to wait for the native turn of `session_id`: see at once whether that can still end.
+fn end_silent_turn_in_background(
+    state: std::sync::Weak<crate::ServerState>,
+    session_id: SessionId,
+) {
+    tokio::spawn(async move {
+        let backend = state
+            .upgrade()
+            .and_then(|state| state.managed_sessions.get().cloned());
+        if let Some(backend) = backend {
+            let _ = backend.end_silent_turn(session_id).await;
         }
     });
 }

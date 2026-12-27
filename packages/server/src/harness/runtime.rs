@@ -180,6 +180,27 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity.turn_evidence(session)
     }
 
+    /// What it means that the turn of `session` shows no end.
+    pub fn silence(&self, session: SessionId) -> super::activity::Silence {
+        self.activity.silence(session)
+    }
+
+    /// In what time the agent of `session` has to show a turn, when it agreed to stop.
+    pub fn silence_due(&self, session: SessionId) -> Option<std::time::Duration> {
+        self.activity.silence_due(session)
+    }
+
+    /// Take the turn of `session` for ended when its agent agreed to stop and showed nothing of a
+    /// turn since. Whether that is so.
+    pub fn presume_rest(&self, session: SessionId) -> bool {
+        self.activity.presume_rest(session)
+    }
+
+    /// Whether `session` is at rest only by [`Self::presume_rest`].
+    pub fn presumed_at_rest(&self, session: SessionId) -> bool {
+        self.activity.presumed(session)
+    }
+
     /// Verify an admitted full owner while retaining a real canonical lease for the check.
     /// Every operation reacquires and holds that lease through native I/O and commit.
     /// # Errors
@@ -332,12 +353,17 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             // An agent that is busy, or of which nothing is known, is not at rest as before.
             (
                 HarnessRequestKind::Submit { .. },
+                HarnessServiceResponseKind::Failure {
+                    response: HarnessFailure::Conflict,
+                },
+            ) => {
+                drop(submitting);
+                self.activity.refused_as_busy(owner.session_id);
+            }
+            (
+                HarnessRequestKind::Submit { .. },
                 HarnessServiceResponseKind::Failure { response: failure },
-            ) if !matches!(
-                failure,
-                HarnessFailure::Conflict | HarnessFailure::Uncertain
-            ) =>
-            {
+            ) if !matches!(failure, HarnessFailure::Uncertain) => {
                 if let Some(submitting) = submitting {
                     submitting.refused();
                 }
@@ -765,6 +791,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             approval_inputs: &approval_inputs,
             decisions: &host_decisions,
             gap: page.completeness == bcode_harness_models::HarnessCompleteness::Gap,
+            live: !page.live.is_empty(),
         };
         self.advance_activity(owner, &session.capabilities, native, &page.status);
         if !page.live.is_empty() {
@@ -913,7 +940,14 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         if !interruption_supported {
             return Err(ManagedHarnessError::Unsupported);
         }
-        self.mutate_guarded(owner, &request, assistance).await
+        let answered = self.mutate_guarded(owner, &request, assistance).await?;
+        if matches!(
+            answered.kind,
+            HarnessServiceResponseKind::Acknowledged { .. }
+        ) {
+            self.activity.stopped(owner.session_id);
+        }
+        Ok(answered)
     }
 
     /// Durably request one mid-session setting change for subsequent native turns.

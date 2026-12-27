@@ -151,6 +151,26 @@ re-sent, and a definite refusal never blocks later input. A client may list held
 one before it is sent; withdrawal and release are serialized, so an input is either withdrawn or
 sent, never both.
 
+### Turns that show no end
+
+An agent can stop without telling, or tell it in a way that Bcode does not know. No input waits for
+such an end for good. The daemon knows since when nothing came of a turn: background work and what it
+tells do not count. When input is held, or the session waits for a usage limit, and
+
+* the native side said that it is idle, or that a usage limit stopped it, and then nothing for a
+  minute, or
+* a turn has shown nothing for 30 minutes, with no foreground tool running and no request open,
+
+the daemon asks the native agent to stop, as `bcode cancel` does. If it agrees and shows nothing of a
+turn within ten seconds, there is none: the input goes out, and background work was not disturbed. The
+record of the turn that got lost stays unresolved, since no end is made up for it. An agent that does
+not agree, or agrees and refuses the input all the same, is let go, which ends its background work too,
+and the conversation resumes in a new native process, which gets the input. Without anything that
+waits, a silent agent is left alone.
+
+An agent whose process ended while the daemon runs is resumed as soon as a client attaches or input
+waits for it. A harness only has to support `interrupt` for the first and resuming for the second.
+
 ## Agents without a terminal
 
 `bcode session start` starts a session with its first message and returns once the agent has it.
@@ -182,9 +202,11 @@ bcode tui ID                           # look at it, answer it, go on by hand
   left to do. A question or a permission that needs somebody waits in the session meanwhile.
 * **It may start by itself.** When a background command ends, Claude Code can begin a turn that no
   message asked for. A message sent during that turn is queued, as during any other, and
-  `bcode cancel` ends the turn. Only in the moment before Bcode sees such a turn can a message be
-  refused, and the error says so. One that was queued is never dropped for that: it goes on
-  waiting until the agent takes it.
+  `bcode cancel` ends the turn. In the moment before Bcode sees such a turn the agent can refuse a
+  message; `bcode send` then gives it again, and it is queued. One that was queued is never dropped
+  for that: it goes on waiting until the agent takes it.
+* **A turn can end without a word**, as when a usage limit stops it. The next message is taken all the
+  same, at the latest after Bcode [asked the agent](#turns-that-show-no-end).
 * **Permissions are the usual ones.** Nothing is approved that would not be in a terminal. What the
   agent of the session (`build`, unless changed) may do without asking is set in
   [`[agent.ID.permission]`](permissions.md#config-shape), and applies to native agents as described

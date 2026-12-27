@@ -50,6 +50,15 @@ def effect(root, label):
         raise ValueError()
 
 
+def session_effect(root, session, label):
+    """An effect that each session may have once."""
+    try:
+        (root / (label + "." + str(session))).touch(exist_ok=False)
+    except FileExistsError:
+        effect(root, label)
+    (root / (label + ".effect")).write_text("observed\n", encoding="utf-8")
+
+
 def without_agent_block(frame):
     # Bcode may announce its agent at the start of a message; the fixture reads past it.
     message = frame.get("message", {})
@@ -146,6 +155,38 @@ def wake_by_itself(root, session, content):
     emit({"type":"system", "subtype":"session_state_changed",
           "session_id":session, "state":"idle"})
     effect(root, "woke-" + content)
+
+
+def end_at_limit(session, submission_uuid, content, how):
+    """A turn that a usage limit ends. `how` says what tells of it: a `limit` event, the turn's
+    `result` before the message about the limit (`late`) or after it, the `idle` marker, the `exit`
+    of the process, or nothing. With `task` a background command goes on."""
+    if "limit" in how:
+        info = {"status":"rejected", "rateLimitType":"five_hour", "isUsingOverage":False,
+                "resetsAt":int(time.time()) + 7200}
+        emit({"type":"rate_limit_event", "rate_limit_info":info,
+              "session_id":session, "uuid":str(uuid.uuid4())})
+    if "task" in how:
+        emit({"type":"system", "subtype":"task_started", "task_id":"fixture-task-" + content,
+              "task_type":"local_bash", "description":"Build", "session_id":session})
+    text = "You've hit your session limit"
+    reply = {"type":"assistant", "session_id":session, "uuid":str(uuid.uuid4()),
+             "error":"rate_limit", "user_message_uuid":submission_uuid,
+             "message":{"role":"assistant", "model":"<synthetic>",
+                        "content":[{"type":"text","text":text}]}}
+    result = {"type":"result", "subtype":"success", "session_id":session, "is_error":True,
+              "api_error_status":429, "result":text, "uuid":str(uuid.uuid4()),
+              "user_message_uuid":submission_uuid, "queued_turn_count":0}
+    if "late" in how:
+        emit(result)
+    emit(reply)
+    if "result" in how:
+        emit(result)
+    if "idle" in how:
+        emit({"type":"system", "subtype":"session_state_changed",
+              "session_id":session, "state":"idle"})
+    if "exit" in how:
+        raise SystemExit(90)
 
 
 def work_on_by_itself(root, session, content):
@@ -396,6 +437,11 @@ def main():
                 emit({"type":"system", "subtype":"session_state_changed",
                       "session_id":session, "state":"idle"})
                 continue
+            ending = root / ("ends-" + content)
+            if ending.exists():
+                end_at_limit(session, submission_uuid, content,
+                             ending.read_text(encoding="ascii").split())
+                continue
             wakes = (root / "wakes-by-itself").exists()
             if wakes:
                 emit({"type":"system", "subtype":"task_started",
@@ -563,11 +609,11 @@ def main():
                       {"subtype":"error", "request_id":frame["request_id"],
                        "error":"Model '" + value + "' not found", "error_code":"not_found"}})
                 continue
-            effect(root, request["subtype"].replace("_", "-") + "-" + value)
+            session_effect(root, session, request["subtype"].replace("_", "-") + "-" + value)
             emit({"type":"control_response", "response":{"subtype":"success",
                   "request_id":frame["request_id"], "response":{}}})
         elif frame.get("request", {}).get("subtype") == "interrupt":
-            effect(root, "interrupt")
+            session_effect(root, session, "interrupt")
             if asking is not None:
                 # Like the real CLI, which takes back what nobody can answer any more.
                 emit({"type":"control_cancel_request", "request_id":asking})

@@ -280,16 +280,25 @@ async fn deliver_due(
         // A failure is logged by the backend, which keeps the answer.
         let _ = backend.apply_agent_policy(session_id).await;
     }
-    backend
+    let answer = backend
         .answer_due(session_id)
+        .map(|due| due.max(super::native_approvals::MIN_RETRY));
+    let silence = backend
+        .silence_due(session_id)
+        .map(|due| due.max(MIN_FAILURE_BACKOFF));
+    answer
+        .into_iter()
+        .chain(silence)
+        .min()
         .map_or(WATCH_WAIT_MILLIS, |due| {
-            u32::try_from(due.max(super::native_approvals::MIN_RETRY).as_millis())
+            u32::try_from(due.as_millis())
                 .map_or(WATCH_WAIT_MILLIS, |due| due.min(WATCH_WAIT_MILLIS))
         })
 }
 
 /// After a page: deliver what the host decided about the approvals in it, and for an admitted
-/// client send input queued while the native agent was busy. Whether either happened.
+/// client send input queued while the native agent was busy, also when the end of its turn got lost.
+/// Whether any of it happened.
 async fn act_after_page(
     backend: &dyn crate::harness_dispatch::ManagedSessionBackend,
     caller: Option<&crate::harness_dispatch::ManagedCaller>,
@@ -299,6 +308,7 @@ async fn act_after_page(
         .apply_agent_policy(session_id)
         .await
         .unwrap_or(false);
+    let ended = backend.end_silent_turn(session_id).await.unwrap_or(false);
     let input = match caller {
         Some(caller) => backend
             .release_queued_input(caller, session_id)
@@ -306,7 +316,7 @@ async fn act_after_page(
             .unwrap_or(false),
         None => false,
     };
-    policy || input
+    policy || ended || input
 }
 
 /// Who admits the next page of a session.
