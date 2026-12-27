@@ -960,7 +960,8 @@ fn load_config() -> (AgentPermissionConfig, PolicySource) {
 ///
 /// Built-in defaults (including the plugin-owned manifest `build_tools`) sit beneath
 /// declarative config, which sits beneath the runtime permissions state. Layers merge key
-/// by key, so configuring an agent keeps the defaults it does not override.
+/// by key, so configuring an agent keeps the defaults it does not override. Commands that the
+/// runtime state denies stay denied under every [command policy layer](keep_runtime_denials).
 fn compose_agent_policy(
     declarative: &Value,
     state: Option<&Value>,
@@ -1001,7 +1002,7 @@ fn compose_agent_policy(
         bcode_config::merge_config_values(&mut merged, agent_only_config_value(state));
     }
 
-    let config = match merged.try_into() {
+    let mut config: AgentPermissionConfig = match merged.try_into() {
         Ok(config) => config,
         Err(error) => {
             eprintln!(
@@ -1017,6 +1018,10 @@ fn compose_agent_policy(
             );
         }
     };
+
+    if let Some(state) = state {
+        keep_runtime_denials(&mut config, state);
+    }
 
     let label = match (declarative_empty, state_empty) {
         (false, false) => {
@@ -1036,6 +1041,43 @@ fn compose_agent_policy(
             diagnostics,
         },
     )
+}
+
+/// Repeat the command rules that the runtime `state` denies in a last command policy layer.
+///
+/// Runtime rules are merged into the base layer, which later layers override, but a command that
+/// the user denied for good is not to run because a layer allows everything. Only denials are
+/// repeated: a remembered `allow` or `ask` in the last layer could lift the denial of another.
+fn keep_runtime_denials(config: &mut AgentPermissionConfig, state: &Value) {
+    for (agent_id, agent) in &mut config.agent {
+        let Some(policy) = agent.permission.command_policy.as_mut() else {
+            continue;
+        };
+        let Some(runtime) = state
+            .get("agent")
+            .and_then(|agents| agents.get(agent_id)?.get("permission"))
+        else {
+            continue;
+        };
+        let denied = |category: &str, rules: &BTreeMap<String, bcode_agent_policy::Action>| {
+            let runtime = runtime.get(category).and_then(Value::as_table);
+            rules
+                .iter()
+                .filter(|(pattern, action)| {
+                    **action == bcode_agent_policy::Action::Deny
+                        && runtime.is_some_and(|runtime| runtime.contains_key(pattern.as_str()))
+                })
+                .map(|(pattern, action)| (pattern.clone(), *action))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let layer = bcode_agent_policy::CommandPolicyLayer {
+            command: denied("command", &agent.permission.command),
+            command_patterns: denied("command_patterns", &agent.permission.command_patterns),
+        };
+        if !layer.command.is_empty() || !layer.command_patterns.is_empty() {
+            policy.layers.push(layer);
+        }
+    }
 }
 
 fn agent_table_is_empty(value: &Value) -> bool {
@@ -2323,6 +2365,68 @@ tools = { "filesystem.read" = true }
             plan.tools.get("question").copied().unwrap_or_default(),
             "manifest defaults must survive the effective-config path"
         );
+    }
+
+    #[test]
+    fn a_command_denied_for_good_stays_denied_under_every_layer() {
+        let decide = |state: &str, command: &str| {
+            let declarative: Value = toml::from_str(
+                r#"
+[agent.build.permission]
+command = { "curl *" = "deny" }
+command_policy = { version = 1, layers = [
+  { command = { "*" = "allow" } },
+  { command = { "git push *" = "deny" } },
+] }
+"#,
+            )
+            .expect("declarative config");
+            let state: Value = toml::from_str(state).expect("runtime state");
+            let (config, _) = compose_agent_policy(&declarative, Some(&state));
+            let request = EvaluateToolCallRequest {
+                client_profile: None,
+                claimed: false,
+                session_id: SessionId::new(),
+                agent_id: BUILD_AGENT.to_owned(),
+                tool_name: "shell.run".to_owned(),
+                operation: bcode_agent_profile::ToolPolicyOperation::Command {
+                    command: Some(command.to_owned()),
+                    analysis: bcode_shell_command_analysis::analyze(
+                        &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(command),
+                    )
+                    .ok(),
+                    analysis_error: None,
+                },
+                aliases: Vec::new(),
+                requires_permission: true,
+                policy_profile: None,
+                cwd: Some("/tmp/project".to_owned()),
+                effective_config_toml: None,
+            };
+            let agent = agent_config(&config, BUILD_AGENT);
+            bcode_agent_policy::evaluate_tool_call(&agent, &request, Path::new("/tmp/project"))
+                .response
+                .decision
+        };
+        let state = r#"
+[agent.build.permission]
+command = { "rm *" = "deny", "git push origin *" = "allow" }
+command_patterns = { "docker <options>* prune" = "deny" }
+"#;
+        for (command, expected) in [
+            ("rm x", AgentDecision::Deny),
+            ("ls && rm x", AgentDecision::Deny),
+            ("docker prune", AgentDecision::Deny),
+            ("ls", AgentDecision::Allow),
+            // A declarative denial of the base keeps giving way to the layer that allows all.
+            ("curl https://x.test", AgentDecision::Allow),
+            // A remembered approval lifts no layer's denial.
+            ("git push origin main", AgentDecision::Deny),
+        ] {
+            assert_eq!(decide(state, command), expected, "{command}");
+        }
+        let taken_back = "[agent.build.permission]\ncommand = { \"rm *\" = \"allow\" }\n";
+        assert_eq!(decide(taken_back, "rm x"), AgentDecision::Allow);
     }
 
     fn unique_temp_dir() -> std::path::PathBuf {

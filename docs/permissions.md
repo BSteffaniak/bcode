@@ -573,7 +573,7 @@ The TUI permission prompt offers an "always allow" / "always deny" action that w
 
 The state file lives at `$BCODE_PERMISSIONS_STATE` if set, otherwise `$BCODE_STATE_DIR/permissions.toml`, otherwise `$XDG_STATE_HOME/bcode/permissions.toml`, otherwise `$HOME/.local/state/bcode/permissions.toml`. It uses the same `[agent.<id>.permission.<category>]` schema as `bcode.toml`, so rules can be promoted to declarative config by copying entries verbatim.
 
-At load time, the state file is merged **on top of** `bcode.toml` per `(agent, category, pattern)`. State entries win over same-pattern declarative entries. Patterns present only in declarative config survive untouched.
+At load time, the state file is merged **on top of** `bcode.toml` per `(agent, category, pattern)`. State entries win over same-pattern declarative entries, and commands that the state denies stay denied under every [command layer](#precedence). Patterns present only in declarative config survive untouched.
 
 The rule is scoped to the currently selected agent, with category inferred from the tool:
 
@@ -606,5 +606,10 @@ The effective policy for an agent comes from these sources, merged in order (lat
 2. `$XDG_CONFIG_HOME/bcode/bcode.toml` (or `$HOME/.config/bcode/bcode.toml`) — declarative user config.
 3. `<repository>/bcode.toml`, then `<repository>/.bcode/bcode.toml` — per-project declarative overrides.
 4. Runtime permissions state file (see [Runtime rule persistence](#runtime-rule-persistence)) — highest priority.
+
+With [ordered command layers](#opt-in-ordered-command-policy), a `command` or `command_patterns` rule of
+source 4 that says `deny` also stands in a layer after all others, so no layer lifts it. Its `allow` and
+`ask` rules stay in the base layer, where a later layer can still override them: they cannot lift what a
+layer denies.
 
 A source never removes rules for other patterns that an earlier source set. To undo such a rule, set the same pattern to another action.
