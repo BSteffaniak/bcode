@@ -501,23 +501,21 @@ impl BcodeClient {
         .await
     }
 
-    /// The sessions of the daemon that wait for a usage limit, or only `session_id`.
+    /// The sessions of the daemon that a usage limit stopped, or only `session_id`.
     /// # Errors
     /// Returns authorization or transport failures.
     pub async fn managed_limit_waits(
         &self,
         session_id: Option<SessionId>,
-    ) -> Result<Vec<bcode_plugin_sdk::managed_session::ManagedLimitWait>, ClientError> {
-        Ok(self
-            .managed_session_endpoint::<endpoint::LimitWaitsEndpoint>(
-                &endpoint::LimitWaitsRequest {
-                    request: bcode_plugin_sdk::managed_session::ManagedLimitWaitsRequest {
-                        session_id: session_id.map(Into::into),
-                    },
+    ) -> Result<bcode_plugin_sdk::managed_session::ManagedLimitWaits, ClientError> {
+        self.managed_session_endpoint::<endpoint::LimitWaitsEndpoint>(
+            &endpoint::LimitWaitsRequest {
+                request: bcode_plugin_sdk::managed_session::ManagedLimitWaitsRequest {
+                    session_id: session_id.map(Into::into),
                 },
-            )
-            .await?
-            .waits)
+            },
+        )
+        .await
     }
 
     /// Go on with a session that waits for a usage limit, or cancel its wait. Returns whether it

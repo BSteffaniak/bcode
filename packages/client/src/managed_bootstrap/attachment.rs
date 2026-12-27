@@ -381,6 +381,7 @@ impl ManagedSessionCommandHandle {
             .inner
             .managed_limit_waits(Some(self.session_id))
             .await?
+            .waits
             .pop())
     }
 

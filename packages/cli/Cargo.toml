@@ -70,6 +70,7 @@ clap = { workspace = true, features = [
     "string",
     "usage",
 ] }
+futures = { workspace = true }
 libc = { workspace = true }
 rand = { workspace = true }
 rpassword = { workspace = true }

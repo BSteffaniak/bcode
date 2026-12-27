@@ -3818,10 +3818,11 @@ enum SessionCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Go on now with a session that waits until a usage limit is reset.
-    GoOn {
-        session_id: SessionId,
-    },
+    /// Let agents go on now that a usage limit stopped, such as after a new sign-in.
+    ///
+    /// Works before and after the reset of the limit. An agent that ended normally, or whose wait
+    /// was cancelled, is left alone.
+    GoOn(unattended::GoOnOptions),
     /// Give a harness agent the message on standard input and stay attached while it works.
     #[command(hide = true)]
     Attend {
@@ -6580,7 +6581,7 @@ fn dispatch_non_ranking_session_command(
         }),
         SessionCommand::Start(options) => Box::pin(unattended::start(options)),
         SessionCommand::Limits { json } => Box::pin(unattended::limits(json)),
-        SessionCommand::GoOn { session_id } => Box::pin(unattended::go_on(session_id)),
+        SessionCommand::GoOn(options) => Box::pin(unattended::go_on(options)),
         SessionCommand::Attend {
             session_id,
             submission_id,

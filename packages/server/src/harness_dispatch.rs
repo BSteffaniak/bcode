@@ -3388,19 +3388,11 @@ fn dispatch_limit_waits(
     if !matches!(caller, ManagedCaller::Client(_)) {
         return Err(failure(ManagedHarnessError::Unsupported));
     }
-    let waits = query.session_id.map_or_else(
-        || state.usage_limits.all_waiting(),
-        |session| {
-            state
-                .usage_limits
-                .waiting(session.into())
-                .into_iter()
-                .collect()
-        },
-    );
-    Ok(managed::ManagedLimitWaits {
-        waits: waits
+    let listed = |waits: Vec<crate::usage_limits::LimitWait>| {
+        let wanted = query.session_id.map(SessionId::from);
+        waits
             .into_iter()
+            .filter(|wait| wanted.is_none_or(|session| session == wait.session_id))
             .map(|wait| managed::ManagedLimitWait {
                 session_id: wait.session_id.into(),
                 resets_at_ms: wait.resets_at_ms,
@@ -3408,7 +3400,11 @@ fn dispatch_limit_waits(
                 window: wait.window,
                 gave_up: wait.gave_up,
             })
-            .collect(),
+            .collect()
+    };
+    Ok(managed::ManagedLimitWaits {
+        waits: listed(state.usage_limits.all_waiting()),
+        stopped: listed(state.usage_limits.all_stopped()),
     })
 }
 

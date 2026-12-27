@@ -2063,6 +2063,50 @@ fn an_agent_takes_the_next_message_however_its_turn_ended() {
 
 #[test]
 #[cfg(feature = "static-bundled-harness-plugin")]
+fn one_command_lets_every_agent_go_on_that_a_limit_stopped_and_no_other() {
+    let cli = Cli::registered("multi_turn");
+    let limit = cli.native.join("usage-limit");
+    let go_on = |words: &[&str]| {
+        let mut all = vec!["session", "go-on", "--json"];
+        all.extend(words);
+        let told = cli.run(&cli.config, &all);
+        assert!(told.ok, "{} {}", told.output, cli.daemon_warnings());
+        let sessions = told.value["sessions"].as_array().unwrap().clone();
+        sessions
+            .iter()
+            .map(|one| {
+                assert_eq!(one["problem"], Value::Null, "{}", told.output);
+                one["session_id"].as_str().unwrap().to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let ended = cli.start_unattended("turn-1");
+    cli.await_effect("turn-1");
+    cli.await_activity(&ended, at_rest);
+    assert_eq!(go_on(&["--all"]), [""; 0]);
+
+    std::fs::write(&limit, "7200").unwrap();
+    let stopped = cli.start_unattended("turn-2");
+    cli.await_effect("turn-2");
+    cli.await_activity(&stopped, |states| states == ["limit_wait"]);
+    std::fs::remove_file(&limit).unwrap();
+    assert_eq!(go_on(&["--all", "--text", "turn-3"]), [stopped.clone()]);
+    cli.await_effect("turn-3");
+    cli.await_activity(&stopped, at_rest);
+    assert_eq!(go_on(&["--all"]), [""; 0]);
+    let refused = cli.run(&cli.config, &["session", "go-on", &ended]);
+    assert!(!refused.ok);
+    assert!(
+        refused.output.contains("no usage limit stopped session")
+            && !refused.output.contains("invalid arguments"),
+        "{}",
+        refused.output
+    );
+    cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
 fn a_message_that_a_busy_agent_never_got_is_refused_and_not_uncertain() {
     let cli = Cli::registered("multi_turn");
     std::fs::write(cli.native.join("asks-before-first-message"), "").unwrap();

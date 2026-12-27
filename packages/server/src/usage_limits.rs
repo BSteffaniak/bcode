@@ -23,6 +23,10 @@
 //! daemon says how ([`SessionContinuer`]). A server without one shows the wait and leaves it to
 //! the user.
 //!
+//! A wait that ends without the session going on, since that is switched off, leaves a session that
+//! the limit stopped ([`UsageLimits::all_stopped`]). It holds nothing back, and is kept until its
+//! agent gets a message, so that all such sessions can be told to go on at once.
+//!
 //! Only sessions without a parent wait. A child's turn that ended is its parent's to look after.
 
 use bcode_harness_models::{
@@ -136,6 +140,8 @@ enum Phase {
     Trying,
     /// Somebody cancelled the wait. Until the reset, queued input would only fail.
     Cancelled,
+    /// The limit is over, but the session did not go on.
+    Stopped,
 }
 
 /// What a wait did before input came for its session.
@@ -245,7 +251,7 @@ impl Record {
         let rests = match self.phase {
             Phase::Waiting => self.continue_at_ms.is_none() && !self.gave_up,
             Phase::Cancelled => true,
-            Phase::Claimed | Phase::Trying => false,
+            Phase::Claimed | Phase::Trying | Phase::Stopped => false,
         };
         rests && end <= now
     }
@@ -641,7 +647,7 @@ impl UsageLimits {
             Phase::Waiting => {}
             // It already does.
             Phase::Claimed => return true,
-            Phase::Trying | Phase::Cancelled => return false,
+            Phase::Trying | Phase::Cancelled | Phase::Stopped => return false,
         }
         entry.record.continue_at_ms = Some(now);
         entry.record.gave_up = false;
@@ -698,7 +704,7 @@ impl UsageLimits {
                     .get(&session)
                     .is_some_and(|foreign| !foreign.is_over && seen(&foreign.record).is_some())
             },
-            |entry| entry.record.phase != Phase::Trying,
+            |entry| !matches!(entry.record.phase, Phase::Trying | Phase::Stopped),
         )
     }
 
@@ -733,6 +739,21 @@ impl UsageLimits {
             .collect()
     }
 
+    /// Every session that a limit stopped and that waits no longer, but did not go on either. One
+    /// whose wait somebody cancelled is none of them.
+    #[must_use]
+    pub fn all_stopped(&self) -> Vec<LimitWait> {
+        let inner = self.lock();
+        let foreign = (inner.foreign.iter())
+            .filter(|(session, foreign)| !foreign.is_over && !inner.entries.contains_key(session))
+            .map(|(_, foreign)| &foreign.record);
+        (inner.entries.values().map(|entry| &entry.record))
+            .chain(foreign)
+            .filter(|record| record.phase == Phase::Stopped)
+            .map(limit_wait)
+            .collect()
+    }
+
     /// How many sessions this daemon still has to go on with.
     #[must_use]
     pub fn pending(&self) -> usize {
@@ -742,7 +763,7 @@ impl UsageLimits {
             .filter(|entry| match entry.record.phase {
                 Phase::Waiting => entry.record.continue_at_ms.is_some(),
                 Phase::Claimed => true,
-                Phase::Trying | Phase::Cancelled => false,
+                Phase::Trying | Phase::Cancelled | Phase::Stopped => false,
             })
             .count()
     }
@@ -807,7 +828,12 @@ impl UsageLimits {
         self.lock()
             .entries
             .values()
-            .filter(|entry| matches!(entry.record.phase, Phase::Waiting | Phase::Cancelled))
+            .filter(|entry| {
+                matches!(
+                    entry.record.phase,
+                    Phase::Waiting | Phase::Cancelled | Phase::Stopped
+                )
+            })
             .map(|entry| (entry.record.session_id, entry.record.seen()))
             .collect()
     }
@@ -851,7 +877,14 @@ impl UsageLimits {
             .map(|(session, _)| *session)
             .collect::<Vec<_>>();
         for session in over {
-            inner.remove(session);
+            if let Some(entry) = inner.entries.get_mut(&session)
+                && entry.record.phase == Phase::Waiting
+            {
+                entry.record.phase = Phase::Stopped;
+                entry.save();
+            } else {
+                inner.remove(session);
+            }
         }
         inner
             .foreign
@@ -965,13 +998,17 @@ fn read(path: &Path) -> Option<Record> {
 
 /// What others see of a wait. One whose message is under way still waits.
 fn seen(record: &Record) -> Option<LimitWait> {
-    matches!(record.phase, Phase::Waiting | Phase::Claimed).then(|| LimitWait {
+    matches!(record.phase, Phase::Waiting | Phase::Claimed).then(|| limit_wait(record))
+}
+
+fn limit_wait(record: &Record) -> LimitWait {
+    LimitWait {
         session_id: record.session_id,
         resets_at_ms: record.resets_at_ms,
         continues_at_ms: record.continue_at_ms,
         window: record.window.clone(),
         gave_up: record.gave_up,
-    })
+    }
 }
 
 /// Sessions with the same key share their limits.
@@ -1070,10 +1107,12 @@ async fn compare_history(limits: &UsageLimits, sessions: &bcode_session::Session
     for (session, seen) in limits.unproven() {
         match seen.position {
             Some(position) => {
-                if moved_on(sessions, session, position)
-                    .await
-                    .is_ok_and(|moved| moved)
-                {
+                let moved = moved_on(sessions, session, position).await;
+                // Also one that was deleted while no daemon looked after its wait.
+                if matches!(
+                    moved,
+                    Ok(true) | Err(bcode_session::SessionError::NotFound(_))
+                ) {
                     tracing::info!(%session, "session went on elsewhere; its wait for a usage limit ends");
                     limits.forget_seen(session, seen);
                 }

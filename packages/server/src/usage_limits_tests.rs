@@ -603,3 +603,58 @@ fn what_was_found_out_about_one_wait_does_not_end_the_next() {
     limits.forget_seen(session, now);
     assert_eq!(limits.waiting(session), None);
 }
+
+#[test]
+fn a_session_that_does_not_go_on_by_itself_stays_known_until_its_agent_gets_a_message() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = UsageLimits::default();
+    limits.configure(Some(root.path().into()), false, true);
+    let stopped = |limits: &UsageLimits| -> Vec<SessionId> {
+        let stopped = limits.all_stopped();
+        stopped.iter().map(|wait| wait.session_id).collect()
+    };
+    let (stays, cancelled, went_on) = (SessionId::new(), SessionId::new(), SessionId::new());
+    let reset = T0 + HOUR;
+    for session in [stays, cancelled, went_on] {
+        hit(&limits, session, Some(reset), T0);
+    }
+    assert!(limits.cancel(cancelled));
+    writes(&limits, went_on, T0 + MINUTE);
+    limits.observed(
+        went_on,
+        &sign_in("a"),
+        &page(went_on, vec![ended()]),
+        None,
+        T0 + 2 * MINUTE,
+    );
+    assert_eq!(stopped(&limits), [], "it waits");
+    assert_eq!(due(&limits, reset), []);
+    assert_eq!(stopped(&limits), [stays]);
+    // It neither waits nor holds anything back.
+    assert_eq!(limits.waiting(stays), None);
+    assert!(!limits.holds_input(stays));
+    assert!(!limits.go_on_now(stays, reset));
+    assert!(!limits.cancel(stays));
+    assert_eq!(limits.pending(), 0);
+
+    // The next daemon knows it too, also one that lets sessions go on by themselves.
+    drop(limits);
+    let next = waiting_limits(root.path());
+    next.adopt(reset + 100 * HOUR);
+    assert_eq!(due(&next, reset + 100 * HOUR), []);
+    assert_eq!(stopped(&next), [stays]);
+    // A message that it did not get changes nothing.
+    let before = writes(&next, stays, reset + 100 * HOUR).unwrap();
+    assert_eq!(stopped(&next), []);
+    next.turn_refused(stays, before, reset + 100 * HOUR);
+    assert_eq!(stopped(&next), [stays]);
+    writes(&next, stays, reset + 100 * HOUR);
+    next.observed(
+        stays,
+        &sign_in("a"),
+        &page(stays, vec![ended()]),
+        None,
+        reset + 101 * HOUR,
+    );
+    assert_eq!(stopped(&next), []);
+}

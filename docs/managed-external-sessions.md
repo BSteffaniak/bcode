@@ -224,6 +224,7 @@ session waits, with the activity `limit_wait`, and goes on by itself after the r
 ```sh
 bcode session limits       # what waits, and until when; --json for programs
 bcode session go-on ID     # do not wait any longer
+bcode session go-on --all  # the same for all of them, such as after a new sign-in
 bcode cancel ID            # do not go on; so do Esc and /stop in the terminal
 ```
 
@@ -249,6 +250,12 @@ bcode cancel ID            # do not go on; so do Esc and /stop in the terminal
 * **Other daemons**, as of a newer build beside an older one, show the same waits, and cancelling
   there works too. When a session got a message through another daemon, its history tells: the wait
   is dropped and the agent is not asked.
+* **All at once.** `go-on --all` tells every agent that a limit stopped to go on, whether its session
+  waits, gave up, or does not go on by itself. It tells which agents have the message, and why others
+  do not. `--text TEXT` or `--stdin` replaces what they are told. An agent that ended normally, whose
+  wait you cancelled or that got a message since is left alone. `bcode machine go-on` does this on
+  [machines](../plugins/machines-plugin/README.md#usage-limits). Agents that were stopped before Bcode
+  recorded limits are not known to it; send them a message.
 * **Child sessions do not wait.** The turn's outcome goes to the parent, which decides what to do.
 
 To leave going on to you, set this. It counts from the next start of the daemon:

@@ -2054,6 +2054,7 @@ dependencies = [
  "bmux_terminal",
  "chrono",
  "clap",
+ "futures 0.3.34",
  "libc",
  "rand 0.9.5",
  "rpassword",

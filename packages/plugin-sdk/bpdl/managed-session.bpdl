@@ -130,10 +130,13 @@ interface managed-session {
         session_id: uuid?,
     }
 
-    /// Sessions that wait for a usage limit.
+    /// Sessions that a usage limit stopped.
     @strict
     record managed-limit-waits {
+        /// Those that wait for its reset.
         waits: list<managed-limit-wait>,
+        /// Those that wait no longer, but did not go on either.
+        stopped: list<managed-limit-wait>,
     }
 
     /// What to do with a session that waits for a usage limit.

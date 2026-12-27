@@ -730,7 +730,7 @@ pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, Cl
 
 /// The sessions that wait until a usage limit is reset.
 pub async fn limits(json: bool) -> Result<(), CliError> {
-    let waits = BcodeClient::default_endpoint()
+    let managed::ManagedLimitWaits { waits, stopped } = BcodeClient::default_endpoint()
         .managed_limit_waits(None)
         .await?;
     if json {
@@ -750,11 +750,17 @@ pub async fn limits(json: bool) -> Result<(), CliError> {
         println!("{}", serde_json::json!({ "sessions": sessions }));
         return Ok(());
     }
-    if waits.is_empty() {
+    if waits.is_empty() && stopped.is_empty() {
         println!("No session waits for a usage limit.");
     }
     for wait in waits {
         println!("{}  {}", wait.session_id, limit_wait_words(&wait));
+    }
+    for wait in stopped {
+        println!(
+            "{}  was stopped by a limit that is over; `bcode session go-on` lets it go on",
+            wait.session_id
+        );
     }
     Ok(())
 }
@@ -788,19 +794,114 @@ fn limit_wait_words(wait: &managed::ManagedLimitWait) -> String {
     )
 }
 
-/// Go on with a session that waits for a usage limit, without waiting for the reset.
-pub async fn go_on(session_id: SessionId) -> Result<(), CliError> {
-    let waited = BcodeClient::default_endpoint()
-        .end_managed_limit_wait(session_id, managed::ManagedLimitAction::GoOn)
-        .await?;
-    if !waited {
-        return Err(failed(format!(
-            "session {session_id} does not wait to go on by itself after a usage limit. Send it a \
-             message instead"
+/// Which agents to let go on after a usage limit, and what to tell them.
+#[derive(Debug, clap::Args)]
+pub struct GoOnOptions {
+    #[arg(required_unless_present = "all")]
+    session_id: Option<SessionId>,
+    /// Every session that a usage limit stopped, and no other.
+    #[arg(long, conflicts_with = "session_id")]
+    all: bool,
+    /// Tell the agents this, instead of that the limit is over.
+    #[arg(long, value_name = "TEXT", conflicts_with = "stdin")]
+    text: Option<String>,
+    /// Read what to tell them from standard input.
+    #[arg(long)]
+    stdin: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+/// How many agents are told at once to go on.
+const GO_ON_AT_ONCE: usize = 8;
+
+/// Go on with sessions that a usage limit stopped, whether it was reset or not.
+pub async fn go_on(options: GoOnOptions) -> Result<(), CliError> {
+    use futures::StreamExt as _;
+    let text = if options.stdin {
+        let mut given = String::new();
+        tokio::io::stdin().read_to_string(&mut given).await?;
+        Some(given)
+    } else {
+        options.text
+    };
+    if text.as_ref().is_some_and(|text| text.trim().is_empty()) {
+        return Err(failed("there is no text to send"));
+    }
+    let text = text.as_deref().unwrap_or(bcode_server::GO_ON);
+    let limited = limited_sessions(options.session_id).await?;
+    if let (Some(session_id), true) = (options.session_id, limited.is_empty()) {
+        return Err(not_taken(format!(
+            "no usage limit stopped session {session_id}. Send it a message instead, with \
+             `bcode send {session_id} TEXT`"
         )));
     }
-    println!("The session goes on now.");
+    let mut told = futures::stream::iter(limited)
+        .map(|session_id| async move { (session_id, tell_to_go_on(session_id, text).await) })
+        .buffered(GO_ON_AT_ONCE);
+    let (mut sessions, mut failures) = (Vec::new(), 0);
+    while let Some((session_id, told)) = told.next().await {
+        let queued = matches!(told, Ok(GoesOn::Queued));
+        let problem = told.as_ref().err().map(ToString::to_string);
+        failures += usize::from(problem.is_some());
+        if !options.json {
+            let words = match &told {
+                Ok(GoesOn::Has) => "goes on",
+                Ok(GoesOn::Queued) => "goes on as soon as its agent can take a message",
+                Ok(GoesOn::ByItself) => "went on meanwhile",
+                Err(_) => problem.as_deref().unwrap_or_default(),
+            };
+            println!("{session_id}  {words}");
+        }
+        sessions.push(serde_json::json!({
+            "session_id": session_id, "queued": queued, "problem": problem,
+        }));
+    }
+    if options.json {
+        println!("{}", serde_json::json!({ "sessions": sessions }));
+    } else if sessions.is_empty() {
+        println!("No agent is stopped by a usage limit.");
+    }
+    if failures > 0 {
+        return Err(not_taken(format!(
+            "{failures} of {} agents did not get the message to go on",
+            sessions.len()
+        )));
+    }
     Ok(())
+}
+
+/// What became of an agent that was told to go on.
+enum GoesOn {
+    Has,
+    Queued,
+    ByItself,
+}
+
+/// The sessions that a usage limit stopped, or only `session_id`.
+async fn limited_sessions(session_id: Option<SessionId>) -> Result<Vec<SessionId>, CliError> {
+    let found = BcodeClient::default_endpoint()
+        .managed_limit_waits(session_id)
+        .await?;
+    Ok((found.waits.iter().chain(&found.stopped))
+        .map(|wait| wait.session_id.into())
+        .collect())
+}
+
+async fn tell_to_go_on(session_id: SessionId, text: &str) -> Result<GoesOn, CliError> {
+    // It may have gone on since, while others were told.
+    if limited_sessions(Some(session_id)).await?.is_empty() {
+        return Ok(GoesOn::ByItself);
+    }
+    let directory = BcodeClient::default_endpoint_without_runtime_context()
+        .session_summary(session_id)
+        .await?
+        .working_directory;
+    match hand_over(session_id, &directory, text, None).await {
+        Ok(true) => Ok(GoesOn::Queued),
+        Ok(false) => Ok(GoesOn::Has),
+        Err(failure) => Err(failure.error),
+    }
 }
 
 /// Lets sessions of the daemon go on after a usage limit, through [`attend`].
