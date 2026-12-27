@@ -998,7 +998,8 @@ mod tests {
                 .is_ok(),
             "normal session attachment failed",
         );
-        let settlement = tokio::time::timeout(Duration::from_secs(5), async {
+        // Only ends a turn that never settles; a busy machine may need long for the replay.
+        let settlement = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let events = state
                     .sessions

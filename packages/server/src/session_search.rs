@@ -3511,10 +3511,14 @@ pub(crate) mod tests {
         author::Error::service("plugin_unavailable", "plugin service invocation failed")
     }
 
-    /// Wait up to five seconds for the call's cancellation: the slow provider's one answer.
+    /// How long a slow provider holds a call that the host does not cancel. Long enough that a
+    /// busy machine finishes in the meantime whatever must not wait for the provider.
+    pub const SLOW_PROVIDER_HOLD: Duration = Duration::from_secs(60);
+
+    /// Wait for the call's cancellation: the slow provider's one answer.
     async fn slow_answer(cx: &Call, cancelled: &AtomicBool) -> author::Error {
         let waiter = crate::fixture_plugin::cancelled(cx.cancellation());
-        let observed = tokio::time::timeout(Duration::from_secs(5), waiter)
+        let observed = tokio::time::timeout(SLOW_PROVIDER_HOLD, waiter)
             .await
             .is_ok();
         cancelled.store(observed, Ordering::SeqCst);

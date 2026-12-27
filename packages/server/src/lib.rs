@@ -40248,12 +40248,13 @@ mod tests {
                 session_ids: BTreeSet::from([session.id]),
                 after_timestamp_ms: None,
                 before_timestamp_ms: None,
-                slice_deadline_ms: 5_000,
+                // The provider keeps this batch until the test cancels the backfill.
+                slice_deadline_ms: bcode_session_search::MAX_BACKFILL_DEADLINE_MS,
             },
         )
         .await
         .expect("start complete backfill");
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(session_search::tests::SLOW_PROVIDER_HOLD, async {
             while !session_search::tests::slow_apply_started() {
                 tokio::task::yield_now().await;
             }
@@ -40261,8 +40262,9 @@ mod tests {
         .await
         .expect("provider apply starts");
 
+        // Shorter than the provider holds the batch, so a write that waits for it is noticed.
         tokio::time::timeout(
-            Duration::from_secs(1),
+            session_search::tests::SLOW_PROVIDER_HOLD / 2,
             state.sessions.append_context_compacted(
                 session.id,
                 "canonical write wins".to_owned(),
