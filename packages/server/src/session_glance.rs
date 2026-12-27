@@ -112,7 +112,8 @@ pub async fn glance(state: &ServerState, session_id: SessionId) -> Result<Sessio
     }
     // An external agent that waits for its reset. Its history only tells that the limit ended a turn.
     if let Some(wait) = state.usage_limits.waiting(session_id) {
-        work.outcome = Some(limited(work.outcome.take(), &wait));
+        let now = crate::current_unix_millis();
+        work.outcome = Some(limited(work.outcome.take(), &wait, now));
     }
     let (model, usage, preview) = projection.map_or((None, None, None), |projection| {
         let model = projection.model_id.map(|model_id| SessionGlanceModel {
@@ -175,6 +176,7 @@ pub async fn glance_batch(
 pub fn limited(
     outcome: Option<SessionGlanceOutcome>,
     wait: &crate::usage_limits::LimitWait,
+    now: u64,
 ) -> SessionGlanceOutcome {
     let reason = match outcome {
         Some(
@@ -185,7 +187,10 @@ pub fn limited(
     };
     SessionGlanceOutcome::UsageLimit {
         reason,
-        until_ms: wait.resets_at_ms,
+        // After a reset that did not help, only the next try is still to come.
+        until_ms: (wait.resets_at_ms)
+            .filter(|reset| *reset > now)
+            .or(wait.continues_at_ms),
         goes_on: wait.continues_at_ms.is_some(),
     }
 }

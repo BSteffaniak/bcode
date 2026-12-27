@@ -1053,6 +1053,8 @@ async fn a_glance_tells_whether_an_external_agent_goes_on_after_its_limit() {
         let glance = batch.entries[0].glance.as_ref().unwrap();
         glance.work.outcome.clone()
     };
+    let now = crate::current_unix_millis();
+    let reset = now + 3_600_000;
     let limit = harness::HarnessObservation {
         observation_id: "limit".into(),
         session_id: id.to_string(),
@@ -1060,7 +1062,7 @@ async fn a_glance_tells_whether_an_external_agent_goes_on_after_its_limit() {
         native_correlations: Vec::new(),
         completeness: harness::HarnessCompleteness::Complete,
         kind: harness::HarnessUsageLimit {
-            resets_at_ms: Some(5_000_000),
+            resets_at_ms: Some(reset),
             window: None,
         }
         .observation(),
@@ -1075,10 +1077,10 @@ async fn a_glance_tells_whether_an_external_agent_goes_on_after_its_limit() {
     for goes_on in [true, false] {
         state.usage_limits.configure(None, goes_on, true);
         let page = std::slice::from_ref(&limit);
-        (state.usage_limits).observed(id, &sign_in, page, None, 1_000_000);
+        (state.usage_limits).observed(id, &sign_in, page, None, now);
         let waits = SessionGlanceOutcome::UsageLimit {
             reason: None,
-            until_ms: Some(5_000_000),
+            until_ms: Some(reset),
             goes_on,
         };
         assert_eq!(outcome().await, Some(waits));
@@ -1091,13 +1093,20 @@ async fn a_glance_tells_whether_an_external_agent_goes_on_after_its_limit() {
             goes_on: false,
         };
         assert_eq!(
-            crate::session_glance::limited(Some(before), &wait),
+            crate::session_glance::limited(Some(before), &wait, now),
             SessionGlanceOutcome::UsageLimit {
                 reason,
-                until_ms: Some(5_000_000),
+                until_ms: Some(reset),
                 goes_on,
             }
         );
+        // Once the reset is over, the next try is what is still to come.
+        let SessionGlanceOutcome::UsageLimit { until_ms, .. } =
+            crate::session_glance::limited(None, &wait, reset)
+        else {
+            panic!("it waits")
+        };
+        assert_eq!(until_ms, wait.continues_at_ms);
         assert!(state.usage_limits.cancel(id));
         assert_eq!(outcome().await, None);
         state.usage_limits.forget(id);
