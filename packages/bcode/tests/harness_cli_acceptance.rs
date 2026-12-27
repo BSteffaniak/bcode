@@ -370,6 +370,63 @@ exact_version = "1.5.15"
         cli
     }
 
+    /// A fixture whose only harness is Codex, played by that plugin's own offline app-server.
+    #[cfg(all(
+        feature = "static-bundled-harness-plugin",
+        feature = "static-bundled-codex-harness-plugin"
+    ))]
+    fn codex() -> Self {
+        let mut cli = Self::new("multi_turn");
+        let executable = cli.root.path().join("offline-codex");
+        let source =
+            include_str!("../../../plugins/codex-harness-plugin/tests/fixtures/app_server.py");
+        let (_, body) = source.split_once('\n').unwrap();
+        fixture_executable::link_warm_executable(
+            &format!("#!{}\n{body}", fixture_python::python().display()),
+            &["--version"],
+            &executable,
+        );
+        // Signed in, for the agent and for whoever only asks for the models.
+        for directory in [cli.root.path(), &cli.native] {
+            std::fs::write(directory.join("chatgpt-account"), "").unwrap();
+        }
+        cli.instance = json!({"instance_id":"offline-codex","plugin_id":"bcode.codex-harness",
+            "executable":executable,"config_namespace":cli.native,
+            "auth":{"provider_id":"bcode.codex","profile":"native",
+                "credential_namespace":cli.native,"custody":"native_managed"}});
+        // JSON string literals are valid TOML basic strings for these paths.
+        let (executable, namespace) = (
+            cli.instance["executable"].to_string(),
+            cli.instance["config_namespace"].to_string(),
+        );
+        std::fs::write(
+            &cli.config,
+            format!(
+                r#"[plugins]
+default = "none"
+enabled = ["bcode.codex-harness", "bcode.harness"]
+
+[plugins.config."bcode.harness".instances.offline-codex]
+enabled = true
+
+[plugins.config."bcode.harness".instances.offline-codex.instance]
+instance_id = "offline-codex"
+plugin_id = "bcode.codex-harness"
+executable = {executable}
+config_namespace = {namespace}
+auth = {{ provider_id = "bcode.codex", profile = "native", credential_namespace = {namespace}, custody = "native_managed" }}
+
+[plugins.config."bcode.codex-harness".instances.offline-codex]
+executable = {executable}
+codex_home = {namespace}
+exact_version = "codex-cli 0.0.0-pinned-fixture"
+"#
+            ),
+        )
+        .unwrap();
+        cli
+    }
+
     /// Save the installation in Bcode's local registration state with `version`.
     #[cfg(feature = "static-bundled-harness-plugin")]
     fn register(&self, version: &str) {
@@ -2120,6 +2177,58 @@ fn one_command_lets_every_agent_go_on_that_a_limit_stopped_and_no_other() {
         "{}",
         refused.output
     );
+    cli.stop();
+}
+
+/// The user's own message is queued, so the session has something to do, but no turn runs.
+#[test]
+#[cfg(all(
+    feature = "static-bundled-harness-plugin",
+    feature = "static-bundled-codex-harness-plugin"
+))]
+fn a_codex_session_that_waits_with_a_message_queued_is_cancelled_and_its_next_turn_too() {
+    let cli = Cli::codex();
+    let started = cli.run(
+        &cli.config,
+        &[
+            "session",
+            "start",
+            "--harness=offline-codex",
+            "--model=gpt-fixture",
+            "--cwd",
+            cli.root.path().to_str().unwrap(),
+            "--json",
+            "held-usage-limit",
+        ],
+    );
+    assert!(started.ok, "{} {}", started.output, cli.daemon_warnings());
+    let session = started.value["session_id"].as_str().unwrap();
+    let sent = cli.run(&cli.config, &["send", session, "own"]);
+    assert!(sent.output.contains("Queued"), "{}", sent.output);
+    std::fs::write(cli.root.path().join("end-turn"), "").unwrap();
+    cli.await_activity(session, |states| states.contains(&"limit_wait"));
+    let asked = |method: &str| {
+        let calls = std::fs::read_to_string(cli.root.path().join("methods.jsonl")).unwrap();
+        (calls.lines())
+            .map(|call| serde_json::from_str::<Value>(call).unwrap())
+            .filter(|call| call["method"] == method)
+            .count()
+    };
+    // The first ends the wait. At the second only the message is left.
+    for _ in 0..2 {
+        let cancelled = cli.run(&cli.config, &["cancel", session]);
+        assert!(cancelled.ok, "{}", cancelled.output);
+    }
+    assert_eq!((asked("turn/start"), asked("turn/interrupt")), (1, 0));
+
+    // The queued message goes first, and then a turn that waits for an approval.
+    let sent = cli.run(&cli.config, &["send", session, "approval"]);
+    assert!(sent.ok, "{} {}", sent.output, cli.daemon_warnings());
+    cli.await_activity(session, |states| states.contains(&"permission_wait"));
+    let cancelled = cli.run(&cli.config, &["cancel", session]);
+    assert!(cancelled.ok, "{}", cancelled.output);
+    cli.await_activity(session, at_rest);
+    assert_eq!((asked("turn/start"), asked("turn/interrupt")), (3, 1));
     cli.stop();
 }
 

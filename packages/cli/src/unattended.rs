@@ -728,7 +728,8 @@ pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, Cl
     let ended = commands
         .end_limit_wait(managed::ManagedLimitAction::Cancel)
         .await?;
-    if !is_working(&commands).await? {
+    // What is only queued stays so, and nothing runs that could be stopped.
+    if !runs(&own_states(&commands).await?) && (ended.waited || !is_working(&commands).await?) {
         return Ok(ended.waited);
     }
     let generation = commands.binding().await?.target.generation();
@@ -1336,6 +1337,29 @@ fn not_submitted(session_id: SessionId, error: bcode_client::ClientError) -> Not
 
 /// Whether the agent works, waits for somebody, or has messages to get yet.
 async fn is_working(commands: &ManagedSessionCommandHandle) -> Result<bool, CliError> {
+    let states = own_states(commands).await?;
+    if runs(&states) || states.contains(&SessionActivityState::Queued) {
+        return Ok(true);
+    }
+    Ok(!commands.queued_input().await?.queued.is_empty())
+}
+
+/// Whether a session of these `states` works or waits for somebody.
+fn runs(states: &[SessionActivityState]) -> bool {
+    states.iter().any(|state| {
+        matches!(
+            state,
+            SessionActivityState::Running
+                | SessionActivityState::PermissionWait
+                | SessionActivityState::InputWait
+        )
+    })
+}
+
+/// What the session does itself, without its children.
+async fn own_states(
+    commands: &ManagedSessionCommandHandle,
+) -> Result<Vec<SessionActivityState>, CliError> {
     let page = commands
         .host_client()
         .session_activity(
@@ -1347,18 +1371,7 @@ async fn is_working(commands: &ManagedSessionCommandHandle) -> Result<bool, CliE
             },
         )
         .await?;
-    if page.own.states.iter().any(|state| {
-        matches!(
-            state,
-            SessionActivityState::Running
-                | SessionActivityState::Queued
-                | SessionActivityState::PermissionWait
-                | SessionActivityState::InputWait
-        )
-    }) {
-        return Ok(true);
-    }
-    Ok(!commands.queued_input().await?.queued.is_empty())
+    Ok(page.own.states)
 }
 
 /// Stay attached until the agent is done. A lost connection is made again. A daemon that is gone
