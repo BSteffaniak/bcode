@@ -1347,17 +1347,32 @@ fn preparing(
     lifetime_seconds: u64,
 ) -> Result<Vec<Ability>, String> {
     let first = match known {
-        Some(machine) if machine.state == MachineState::Running => Ability::Extend,
-        Some(_) => Ability::Start,
-        None => Ability::Create,
+        Some(machine) if is_ready(owner, machine) => None,
+        Some(machine) if machine.state == MachineState::Running => Some(Ability::Extend),
+        Some(_) => Some(Ability::Start),
+        None => Some(Ability::Create),
     };
-    owner.able(first, Some(lifetime_seconds))?;
+    let mut does = Vec::from_iter(first);
+    for ability in &does {
+        owner.able(*ability, Some(lifetime_seconds))?;
+    }
     // One that keeps nothing is deleted in the end.
     if owner.info.disposable {
-        return Ok(vec![first]);
+        return Ok(does);
     }
-    owner.able(Ability::Stop, None)?;
-    Ok(vec![first, Ability::Stop])
+    match owner.able(Ability::Stop, None) {
+        Ok(()) => does.push(Ability::Stop),
+        // It falls asleep once it is left alone.
+        Err(_) if owner.lets_sleep() => {}
+        Err(reason) => return Err(reason),
+    }
+    Ok(does)
+}
+
+/// Whether a machine can be used without a new time limit: where machines sleep, using one is enough
+/// to wake it and to keep it awake.
+fn is_ready(owner: &Provider<'_>, machine: &Machine) -> bool {
+    owner.lets_sleep() && owner.usable(machine.clone()).is_ok()
 }
 
 /// The machine to prepare, once it runs for so long.
@@ -1369,6 +1384,7 @@ async fn turned_on(
     lifetime_seconds: u64,
 ) -> Result<Machine, String> {
     let machine = match known {
+        Some(machine) if is_ready(owner, &machine) => machine,
         Some(machine) if machine.state == MachineState::Running => {
             owner.extend(&machine.id, lifetime_seconds).await?
         }
@@ -1524,9 +1540,12 @@ async fn finish(
         packed?;
         return provider.delete(&machine.id).await;
     }
-    // Without its pack it can still be copied.
-    provider.stop(&machine.id).await?;
-    stopped(provider, provider.get(&machine.id).await?).await?;
+    // Without its pack it can still be copied. One that cannot be turned off falls asleep.
+    drop(provider.channels.take(&machine.id));
+    if provider.offered().can(Ability::Stop) {
+        provider.stop(&machine.id).await?;
+        stopped(provider, provider.get(&machine.id).await?).await?;
+    }
     packed.map_err(|error| format!("{} is ready to copy, but not packed: {error}", machine.name))
 }
 
@@ -1796,7 +1815,7 @@ async fn make<'a, 'b>(
         Some(snapshot) => provider.create_from_snapshot(snapshot, request).await?,
         None => provider.create(request).await?,
     };
-    let machine = wait(provider, machine).await?;
+    let machine = made(provider, machine).await?;
     if let Some(packs) = packs {
         unpack(&packs, provider, &machine).await;
     }
@@ -1805,6 +1824,27 @@ async fn make<'a, 'b>(
         keep_work(client, settings, provider, &machine).await;
     }
     Ok((provider, machine))
+}
+
+/// Wait for a new machine, and tell when it does not end by itself.
+async fn made(provider: &Provider<'_>, machine: Machine) -> Result<Machine, String> {
+    let machine = wait(provider, machine).await?;
+    if let Some(detail) = &machine.detail {
+        eprintln!("{}: {detail}", machine.name);
+    }
+    if let Some(limit) = endless(provider, &machine) {
+        eprintln!("{}: {limit}", machine.name);
+    }
+    Ok(machine)
+}
+
+/// What the provider says about how long its machines last, for one that does not end by itself.
+fn endless(provider: &Provider<'_>, machine: &Machine) -> Option<String> {
+    if machine.stops_at.is_some() {
+        return None;
+    }
+    let told = provider.offered().told(Ability::Create)?;
+    told.limit.as_deref().map(printable)
 }
 
 /// The task that was given as text or in a file, if any.

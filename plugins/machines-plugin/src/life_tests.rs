@@ -273,6 +273,42 @@ async fn a_machine_is_only_prepared_where_it_can_be_turned_off_afterwards() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_sleeps_is_prepared_without_being_turned_on_or_off() {
+    let mut fleet = able(["runs", "naps", "off"]);
+    fleet.fake.machines[1].state = MachineState::Stopped;
+    fleet.fake.machines[2].state = MachineState::Stopped;
+    fleet.fake.asleep = vec!["naps"];
+    for ability in [Ability::Extend, Ability::Stop, Ability::Start] {
+        fleet.fake.told(ability).missing = Some("it goes by itself".to_owned());
+    }
+    fleet.fake.told(Ability::Create).limit = Some("it has no end".to_owned());
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let mut needs = Vec::new();
+    for machine in provider.machines().await.expect("list").machines {
+        needs.push(preparing(provider, Some(&machine), 3600));
+        assert_eq!(
+            endless(provider, &machine).as_deref(),
+            Some("it has no end")
+        );
+        finish(provider, &machine, None, &[])
+            .await
+            .expect("left alone");
+    }
+    assert_eq!(needs[..2], [Ok(vec![]), Ok(vec![])]);
+    let refused = needs[2].as_ref().expect_err("off");
+    assert!(refused.contains("it goes by itself"), "{refused}");
+    let made = preparing(provider, None, 3600);
+    assert_eq!(made, Ok(vec![Ability::Create]));
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+
+    let mut ends = machine("web", "web");
+    ends.stops_at = Some(1);
+    assert_eq!(endless(provider, &ends), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_log_that_may_be_of_several_machines_asks_which() {
     let each = [("one", able([]).fake), ("two", able([]).fake)];
     let fakes = Fakes::new(each);

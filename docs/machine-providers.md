@@ -76,6 +76,10 @@ offers less. Names of abilities that a client does not know are ignored.
 * A machine that sleeps is `stopped` in `machine-provider/v1`, and `asleep` of `machine-sleep/v1` names it. No
   operation that reads may wake it. Clients reach it only for a command that names it.
 * `get` fails with `machine_not_found` for one that is gone. Deleting what is gone succeeds.
+* A provider that cannot end a machine at a time leaves `stops_at` out, and says so in the `limit` of
+  `create`, with what ends the costs instead. `bcode machine create` shows that text for such a machine.
+* Put no secret in the arguments that `reach` returns: every user of the computer can see them while the
+  command runs. Have the program read it from a file or from its environment.
 * Leave secrets to the service's own program: `sign-in` names a local program that has the user's terminal,
   or reads a token from its standard input.
 
