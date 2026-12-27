@@ -66,9 +66,20 @@ pub fn commit(
     picked: bool,
 ) -> Result<(usize, String), String> {
     let base = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
-    let changed: Vec<_> = (0..reports.len())
-        .filter(|index| reports[*index].state == State::Changed)
-        .collect();
+    // Every commit names the parts that are left, so first see which changes apply.
+    let mut changed = Vec::new();
+    for (index, report) in reports.iter_mut().enumerate() {
+        if report.state != State::Changed {
+            continue;
+        }
+        match run(root, "git", &["apply", "--index", "-"], Some(&report.patch)) {
+            Ok(_) => changed.push((index, git(root, &["write-tree"])?)),
+            Err(error) => {
+                report.state = State::Failed;
+                report.note = error;
+            }
+        }
+    }
     let left: String = reports
         .iter()
         .filter(|report| report.unfinished || matches!(report.state, State::Left | State::Failed))
@@ -81,15 +92,11 @@ pub fn commit(
     } else {
         format!("{JOB} {name}\n{BASE} {base}\n{left}")
     };
-    let mut commits = 0;
-    for index in changed {
-        let report = &mut reports[index];
-        let applied = run(root, "git", &["apply", "--index", "-"], Some(&report.patch));
-        if let Err(error) = applied {
-            report.state = State::Failed;
-            report.note = error;
-            continue;
-        }
+    let commits = changed.len();
+    for (index, tree) in changed {
+        let report = &reports[index];
+        // The working tree has all changes already.
+        git(root, &["read-tree", tree.trim()])?;
         let message = format!(
             "{}\n\n{}\n\n{record}",
             report.part.fill(&job.commit),
@@ -109,7 +116,6 @@ pub fn commit(
             ],
             Some(&message),
         )?;
-        commits += 1;
     }
     Ok((commits, record))
 }

@@ -153,6 +153,32 @@ fn only_what_the_job_allows_gets_into_the_commits() {
 }
 
 #[test]
+fn changes_that_do_not_apply_are_left_for_the_next_run() {
+    let fake = fake();
+    let mut reports = work(&fake, &["good", "same", "stray"], 3);
+    let patch = reports[0].patch.clone();
+    for report in &mut reports[1..] {
+        report.state = State::Changed;
+        report.patch = patch.replace("good/", &format!("{}/", report.part.name));
+    }
+    // The last one, so that the commits before it have to know.
+    reports[2].patch = reports[2].patch.replace("fn a()", "fn other()");
+    let root = fake.root.path();
+    let (commits, record) =
+        finish::commit(root, "docs", &job(), &mut reports, false).expect("commits");
+    assert_eq!((commits, reports[2].state), (2, State::Failed));
+    assert!(record.contains("Agent-Left: stray\n"), "{record}");
+    for (commit, file) in [("HEAD^", "good/src/lib.rs"), ("HEAD", "same/src/lib.rs")] {
+        let message = git(root, &["log", "-1", "--format=%B", commit]).expect("message");
+        assert!(message.contains("\nAgent-Left: stray\n"), "{message}");
+        let files = git(root, &["show", "--name-only", "--format=", commit]).expect("files");
+        assert_eq!(files.trim(), file);
+    }
+    let own = git(root, &["status", "--porcelain"]).expect("status");
+    assert_eq!(own, "");
+}
+
+#[test]
 fn a_limit_leaves_the_rest_for_later() {
     let fake = fake();
     let reports = work(&fake, &["limit", "good"], 1);
