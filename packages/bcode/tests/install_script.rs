@@ -1,4 +1,4 @@
-//! `scripts/install.sh` against a local server with small releases.
+//! `scripts/install.sh` and `bcode update` against a local server with small releases.
 #![cfg(unix)]
 #![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
@@ -348,4 +348,47 @@ fn a_command_from_elsewhere_is_kept() {
     symlink("../lib/bcode/bcode", &command).unwrap();
     world.succeeds(&[]);
     assert_eq!(world.installed().as_deref(), Some("v1.0.0"));
+}
+
+#[cfg(feature = "app")]
+#[test]
+fn bcode_update_replaces_its_own_installation_only() {
+    let world = World::new(&["v1.0.0"]);
+    // Nothing of the configuration is needed to repair an installation.
+    let config = world.path("config/bcode");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("bcode.toml"), "not toml [").unwrap();
+    let update = |program: &Path, arguments: &[&str]| {
+        world
+            .command(program)
+            .env("XDG_CONFIG_HOME", world.path("config"))
+            .arg("update")
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+
+    let output = update(Path::new(env!("CARGO_BIN_EXE_bcode")), &[]);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("not from Bcode's install script"), "{error}");
+
+    // The program of this build in the place of an installed version.
+    let root = world.path("elsewhere");
+    let program = root.join("versions/v0.1.0/bcode");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_bcode"), &program).unwrap();
+    symlink("versions/v0.1.0/bcode", root.join("bcode")).unwrap();
+    let command = root.join("bcode");
+
+    let output = update(&command, &["--check"]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("installed is v0.1.0"), "{text}");
+    let output = update(&command, &[]);
+    assert!(output.status.success(), "{output:?}");
+    let version = world.command(&command).output().unwrap();
+    assert_eq!(version.stdout, b"bcode v1.0.0\n");
+    // The version before is still there, for what runs and for going back.
+    assert!(program.exists());
+    assert!(!world.path(".local/bin/bcode").exists());
 }

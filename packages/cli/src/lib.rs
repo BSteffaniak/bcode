@@ -22,6 +22,7 @@ pub mod retired_catalogs;
 mod session_migration_adapter;
 mod theme_check;
 mod theme_explain;
+mod update;
 pub use xray::xray_export_process_entry;
 
 #[cfg(feature = "web-renderer")]
@@ -216,6 +217,9 @@ pub enum CliError {
     /// A plugin returned a nonzero process-compatible status.
     #[error("plugin CLI exited with status {0}")]
     PluginCliExit(u8),
+    /// The running program cannot be updated by itself, or the installer did not start.
+    #[error("{0}")]
+    Update(String),
     #[error("theme command failed: {0}")]
     Theme(String),
     #[error("theme filesystem error: {0}")]
@@ -295,6 +299,7 @@ impl CliError {
             | Self::PluginCliComposition(_)
             | Self::PluginCli(_)
             | Self::PluginCliExit(_)
+            | Self::Update(_)
             | Self::Theme(_)
             | Self::ThemeIo(_)
             | Self::SurfaceRepoPath(_)
@@ -904,6 +909,26 @@ pub fn try_run_artifact_id_probe() -> Result<bool, CliError> {
     Ok(true)
 }
 
+/// Run `bcode update` before the configuration, state or plugins are read, so that an update also
+/// repairs a version that fails on them.
+///
+/// The installer replaces this process. Returns without effect for every other command.
+///
+/// # Errors
+/// Returns an error if this program is not from the install script or the installer cannot start.
+pub fn try_run_update() -> Result<(), CliError> {
+    if !std::env::args_os().any(|argument| argument == "update") {
+        return Ok(());
+    }
+    match Cli::try_parse_from(std::env::args_os()) {
+        Ok(cli) if !cli.new && !cli.onboard && !cli.error_output.json_errors => match cli.command {
+            Some(Commands::Update(arguments)) => update::run(&arguments),
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
 fn is_artifact_id_probe(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
     let Ok(cli) = Cli::try_parse_from(arguments) else {
         return false;
@@ -1001,6 +1026,7 @@ async fn handle_cli(cli: Cli) -> Result<(), CliError> {
         Commands::Atlas(args) => run_atlas(args).await?,
         Commands::SessionBridge { stdio: _ } => run_session_bridge().await?,
         Commands::ArtifactId => write_artifact_id()?,
+        Commands::Update(arguments) => update::run(&arguments)?,
         Commands::Server { command } => handle_server_command(command).await?,
         Commands::Harness { command } => harness::execute(command).await?,
         Commands::Session { command } => handle_session_command(Box::new(command)).await?,
@@ -2425,6 +2451,7 @@ async fn handle_session_io_command(
         | Commands::Onboard { .. }
         | Commands::Settings { .. }
         | Commands::ArtifactId
+        | Commands::Update(_)
         | Commands::Server { .. }
         | Commands::Harness { .. }
         | Commands::Session { .. }
@@ -3176,6 +3203,11 @@ enum Commands {
     /// Print the exact identity embedded in this produced artifact.
     #[command(hide = true)]
     ArtifactId,
+    /// Install the newest release, or go back to the one before.
+    ///
+    /// Works for an installation made by Bcode's install script. What runs already keeps its
+    /// version and its sessions.
+    Update(update::UpdateArgs),
     Server {
         #[command(subcommand)]
         command: ServerCommand,

@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/BSteffaniak/bcode/master/scripts/install.sh | sh
 #
-# Each version has a directory of its own, and one link says
+# `bcode update` runs this same script. Each version has a directory of its own, and one link says
 # which is used, so all files of a version change together:
 #
 #   <root>/versions/<version>/   the files of a release
@@ -203,7 +203,7 @@ go_back() {
 }
 
 main() {
-    channel='' version='' action=install
+    channel='' version='' action=install link=yes
     while [ $# -gt 0 ]; do
         case $1 in
         --channel | --version)
@@ -213,6 +213,8 @@ main() {
             ;;
         --check) action=check ;;
         --rollback) action=rollback ;;
+        # For `bcode update`: the command in PATH stays as it is.
+        --no-link) link=no ;;
         -h | --help)
             usage
             exit 0
@@ -243,7 +245,7 @@ main() {
     still_running="What runs already keeps its version, with its sessions. Start bcode again to use this one."
 
     find_target
-    [ "$action" != install ] || check_command
+    [ "$link" = no ] || [ "$action" != install ] || check_command
     command -v curl >/dev/null || fail "this needs curl"
     case $target in
     *.zip) command -v unzip >/dev/null || fail "this needs unzip" ;;
@@ -308,7 +310,7 @@ main() {
     fi
     printf '%s\n' "$channel" >"$new/channel"
     mv -f "$new/channel" "$root/channel"
-    link_command
+    [ "$link" = no ] || link_command
 }
 
 main "$@"
