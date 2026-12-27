@@ -1836,10 +1836,48 @@ async fn wait(
     }
 }
 
+/// Interrupt what `child` runs and clear its queue. A turn that an earlier daemon left waiting is
+/// ended as well: a later recovery would go on with it.
+///
+/// Returns whether a turn was interrupted. Boxed, because an actor that cancels its turn interrupts
+/// children, for which this may start an actor.
+pub fn interrupt_child(
+    state: &ServerState,
+    child: SessionId,
+) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+    Box::pin(interrupt_child_inner(state, child))
+}
+
+async fn interrupt_child_inner(state: &ServerState, child: SessionId) -> bool {
+    let waiting = match crate::session_operations::waiting_turn(state, child).await {
+        Ok(turn_id) => state.shared().zip(turn_id),
+        Err(error) => {
+            tracing::warn!(%child, %error, "the waiting turn of a child was not found");
+            None
+        }
+    };
+    let Some((state, turn_id)) = waiting else {
+        return interrupt_running_child(state, child).await;
+    };
+    // Its queue is cleared first, by an actor that may not exist yet: queued input runs as soon as
+    // the turn has ended.
+    crate::session_runtime_handle(&state, child).await;
+    let interrupted = interrupt_running_child(&state, child).await;
+    let cancelled =
+        crate::session_operations::cancel_turn_for(&state, child, false, None, Some(turn_id));
+    match Box::pin(cancelled).await {
+        Ok(cancelled) => cancelled || interrupted,
+        Err(error) => {
+            tracing::warn!(%child, %error, "the waiting turn of a child was not interrupted");
+            interrupted
+        }
+    }
+}
+
 /// Interrupt `child`'s active turn and clear its queue through its runtime actor.
 ///
 /// Returns whether a live runtime accepted the request.
-async fn interrupt_child(state: &ServerState, child: SessionId) -> bool {
+async fn interrupt_running_child(state: &ServerState, child: SessionId) -> bool {
     let handle = state.session_runtimes.lock().await.get(&child).cloned();
     let Some(handle) = handle else {
         return false;
@@ -2554,12 +2592,16 @@ pub async fn cancel_turn_dependents(state: &ServerState, parent: SessionId, turn
         else {
             break;
         };
-        candidates.extend(
-            page.descendants
-                .iter()
-                .filter(|child| is_active(&child.states))
-                .map(|child| child.session_id),
-        );
+        for child in &page.descendants {
+            // The stored round also shows a child that this daemon has not recovered yet.
+            if is_active(&child.states)
+                || crate::turn_rounds::kept_turn(state, child.session_id)
+                    .await
+                    .is_some()
+            {
+                candidates.insert(child.session_id);
+            }
+        }
         if page.next_after.is_none() {
             break;
         }

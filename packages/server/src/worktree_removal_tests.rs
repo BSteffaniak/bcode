@@ -380,6 +380,56 @@ async fn a_session_that_waits_for_an_answer_blocks() {
     assert!(path.exists());
 }
 
+/// The turn of an earlier daemon that waits to go on is not known to this daemon before the session is
+/// opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_with_an_open_tool_round_blocks() {
+    use bcode_session_models::{
+        OPEN_TURN_ROUND_VERSION, OpenTurnRound, TurnRoundCall, TurnRoundResume, TurnRoundState,
+    };
+    let fixture = Fixture::new().await;
+    let path = fixture.worktree("interrupted");
+    let session = fixture.session("interrupted", &path).await;
+    let round = OpenTurnRound {
+        version: OPEN_TURN_ROUND_VERSION,
+        activation_sequence: 0,
+        attempts: 0,
+        calls: vec![TurnRoundCall {
+            tool_call_id: "call".into(),
+            request_sequence: 1,
+            checked: None,
+            provider: None,
+            superseded_request: None,
+        }],
+        resume: TurnRoundResume {
+            schema: "host".into(),
+            version: 1,
+            json: "{}".into(),
+        },
+    };
+    let changed = |round| SessionEventKind::TurnRoundChanged {
+        turn_id: "turn".into(),
+        round,
+    };
+    let sessions = &fixture.state.sessions;
+    let open = changed(TurnRoundState::Open {
+        round: Box::new(round),
+    });
+    sessions.append_event(session, open).await.unwrap();
+    for way in WAYS {
+        let message = fixture.remove(way, &path).await.expect_err("waits");
+        assert!(
+            message.contains("waits for an answer"),
+            "{way:?}: {message}"
+        );
+    }
+    let closed = changed(TurnRoundState::Closed);
+    sessions.append_event(session, closed).await.unwrap();
+    let way = Way::CommandLine { force: true };
+    fixture.remove(way, &path).await.expect("nothing waits");
+    assert!(!path.exists());
+}
+
 /// The checks of the work itself apply to every way in and say what is at risk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uncommitted_work_needs_force_and_comes_before_the_question_about_sessions() {

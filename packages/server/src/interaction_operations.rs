@@ -1506,6 +1506,26 @@ pub async fn register_pending_permission(
     Ok(())
 }
 
+/// Show a recorded request again whose call this daemon waits for, after another one stopped.
+pub async fn offer_permission_again(state: &ServerState, pending: &PendingPermission) {
+    let session_id = pending.summary.session_id;
+    let mut routed = pending.clone();
+    routed.summary.interaction_route = state
+        .session_current_turn(session_id)
+        .await
+        .and_then(|turn| turn.interaction_route)
+        .or_else(|| pending.summary.interaction_route.clone());
+    state
+        .pending_permissions
+        .lock_for(session_id)
+        .await
+        .insert(pending.summary.permission_id.clone(), routed.clone());
+    notify_interaction_destination(state, &routed.summary);
+    if routed.summary.interaction_route.is_some() {
+        crate::child_outcome_notifications::waiting_on_user(state, session_id);
+    }
+}
+
 /// Notify clients to refresh the destination through the normal bounded snapshot boundary.
 /// This is only an invalidation; canonical permission state remains in the source session.
 fn notify_interaction_destination(

@@ -232,15 +232,22 @@ captures and resumes it.
 * `open { round }`: the round waits, or its calls run. `round` (`OpenTurnRound`) holds:
   * `version`: `1` (`OPEN_TURN_ROUND_VERSION`). A reader refuses another version.
   * `activation_sequence`: the event that activated the turn's submission.
-  * `calls`: every call of the batch in the order of the model: its id, the sequence of its
-    canonical request, and `checked`, a digest of what was judged (tool, owner, arguments and the
-    facts its owner gave). `checked` is absent for a call that could not be prepared.
+  * `attempts`: how many daemons began to go on with the round without reaching the user since.
+    Absent means none.
+  * `calls`: every call of the batch in the order of the model:
+    * `tool_call_id`, and `request_sequence`, the sequence of its canonical request.
+    * `checked`: a digest of what was judged (tool, owner, arguments and the facts its owner gave).
+      Absent for a call that could not be prepared.
+    * `provider`: the client application that provides the tool. Absent for a plugin's tool.
+    * `superseded_request`: the permission request that no longer counts, however it was resolved,
+      because the call is judged differently since. `checked` is then what the next request is about.
   * `resume`: where the model loop goes on once every call has a result: a schema name, a version
     and private JSON that only the server reads (counters and retry accounting). It is not
     shown in log lines, debug output or command line listings.
 * `closed`: every call has its result, and the next model request follows.
 
-The latest such event is the current state, found through the event-type index. An open round
+The latest such event is the current state, found through the event-type index. A daemon that goes on
+with a round stores `open` again to change `attempts`, `checked` or `superseded_request`. An open round
 whose turn has a terminal event is over. Nothing else is stored: arguments, requests for
 permission, decisions, start markers, questions, answers and results stay in the canonical events
 that already hold them.
@@ -280,20 +287,47 @@ execution context its submission recorded. For each call the canonical events de
 | No start marker | It is prepared and judged again, then runs if it is allowed. |
 
 A start marker is recorded before a tool is entered, so a call without one never started. That makes
-every step repeatable: a daemon that stops during recovery leaves the evidence for the next one.
+every step repeatable: a daemon that stops during recovery leaves the evidence for the next one. The
+"could not be verified" result of a call that delegated work names the session it started, which may
+still be running.
 
-Judging again uses the rules that are in force now, and the stricter of then and now wins:
+Judging again uses the rules that are in force now. An earlier judgement counts only where it is
+stored: a request for permission and its decision, or a result. A call that was denied while another
+one waited has neither yet, so the rules in force now decide about it alone.
 
 * A call the user was asked about is never allowed without the user's decision. A recorded decision
   counts and is not asked for again.
 * A call the rules deny now is not run, also when it had been approved. The user is told.
 * When `checked` differs, because the tool, its owner's facts or the arguments changed, the earlier
-  request is withdrawn and the user is asked again. The new request says why.
+  request is withdrawn and the user is asked again. The new request says why. The new digest and the
+  superseded request are stored first, so that neither the earlier answer nor the withdrawal counts
+  for the new judgement.
 * A permission bypass of the interrupted turn ends with its daemon, as for provider retries.
-* When the configuration the turn began with has changed, its permission rules included, or its
-  model or account is not available, the turn does not go on. Its waiting requests are withdrawn,
-  its calls get a "not executed" result, the round is closed, and the user is told. Only a stored
-  question stays, as in a session without an open round.
+
+The round stays open, nothing runs, and the user is told why, when what is missing may come back:
+
+* The model, account or configuration is not available right now. The turn is offered again whenever
+  the session is recovered, such as when it is opened.
+* The client application that provides the tool of a waiting call is not connected. The user is told
+  after 30 seconds. The turn goes on when the application claims the session.
+
+The user can cancel such a turn. These notices are not part of the model's context.
+
+The round is given up when it cannot go on. Its waiting requests are withdrawn, its calls get a "not
+executed" result, the round is closed, and the user is told why. A stored question stays, as in a
+session without an open round. That happens when:
+
+* The configuration the turn began with has changed, its permission rules included.
+* The session's directory has changed, and a call that has not started was requested for another one.
+* Three daemons began to go on with it and stopped before they reached the user. `attempts` is stored
+  before the turn begins, and set back once a request or question is shown.
+
+A turn that ends while its round is open, because it is cancelled or cannot be set up, settles the
+calls and closes the round before its terminal event.
+
+Cancelling a turn with an open round stores `model_turn_cancel_requested` before the turn learns of it.
+Its waiting calls are declined only then, and the client gets its confirmation after that. A daemon
+that finds the event runs no call of the round.
 
 ### Answers after a daemon restart
 

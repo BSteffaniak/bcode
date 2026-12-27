@@ -340,6 +340,18 @@ pub fn recovery_fixture_with(
             .settings
             .insert((*key).to_owned(), (*value).to_owned());
     }
+    recovery_fixture_from(directory, config)
+}
+
+/// A client that was launched with `config`, and what its submissions record.
+pub fn recovery_fixture_from(
+    directory: &Path,
+    mut config: bcode_config::BcodeConfig,
+) -> (
+    bcode_config::BcodeConfig,
+    ClientRuntimeContext,
+    bcode_session_models::SubmissionExecutionDescriptor,
+) {
     config.model.provider_plugin_id = Some("bcode.fake-provider".into());
     config.model.model_id = Some("fake-echo".into());
     // fake-echo has no cache protocol; this fixture exercises queue recovery.

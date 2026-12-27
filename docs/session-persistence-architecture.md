@@ -403,8 +403,8 @@ input then runs. The check holds the turn admission lock and leaves a turn alone
 in this daemon.
 
 A turn that waits for a permission or for the answer to a blocking question is not ended. Its request
-is shown again, and the answer decides how the turn goes on (see "Answers after a daemon restart" in
-[`interactive-tools-architecture.md`](interactive-tools-architecture.md)).
+is shown again, and the answer decides how the turn goes on (see "Open tool rounds" and "Answers after
+a daemon restart" in [`interactive-tools-architecture.md`](interactive-tools-architecture.md)).
 
 ### Explicitly ending an interrupted interactive turn
 

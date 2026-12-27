@@ -610,6 +610,7 @@ pub async fn handle_request(
                                 .send(Event::ClientToolClaimLost { session_id })
                                 .await;
                         }
+                        crate::turn_rounds::provider_arrived(state, session_id);
                         Response::Ok(ResponsePayload::ClientToolSessionClaimed { session_id })
                     }
                     Err(message) => {

@@ -120,7 +120,8 @@ owner publishes, and other builds follow what it publishes (`bcode_session_feed`
   artifact, protocol, storage epoch, instance, process), whether it owns the session now, whether
   a model turn or runtime work is running, a generation, and the feed and event schema versions.
   It is rewritten atomically when work starts or stops and when the owner takes or gives up the
-  session. A feed that is opened again takes the running work from the session itself. It lives
+  session. A feed that is opened again takes the running work from the session itself. A turn that
+  waits since a restart counts as running, although it does not hold the session. The marker lives
   beside the lease directory, not in it, because lease maintenance prunes the records there.
 * `sessions/feed/<id>/events.jsonl`, the **session feed**: one record per committed event,
   appended after the commit, each with a SHA-256 checksum of the event's JSON, so a torn or

@@ -4,6 +4,7 @@
 //! session.
 
 use crate::ServerState;
+use crate::turn_rounds::KeptRounds;
 use bcode_session::SessionManager;
 use bcode_session_feed::{ActivityMarker, FeedOwner, FeedUnreadable, FeedWriter};
 use bcode_session_models::{SessionEvent, SessionId, WorkId};
@@ -29,7 +30,12 @@ const MARK_AFTER: Duration = Duration::from_millis(50);
 pub fn start(state: &Arc<ServerState>, sessions_root: PathBuf) {
     let mut mutations = state.sessions.subscribe_mutations();
     let mut shutdown = state.subscribe_shutdown();
-    let mut feeds = Feeds::new(state.sessions.clone(), sessions_root, feed_owner(state));
+    let mut feeds = Feeds::new(
+        state.sessions.clone(),
+        Arc::clone(&state.kept_rounds),
+        sessions_root,
+        feed_owner(state),
+    );
     tokio::spawn(async move {
         let mut retry = tokio::time::interval(RETRY_AFTER);
         retry.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -67,6 +73,8 @@ fn feed_owner(state: &ServerState) -> FeedOwner {
 
 struct Feeds {
     sessions: SessionManager,
+    /// Turns that wait since a restart. Their work is unfinished, but does not hold the session.
+    kept_rounds: KeptRounds,
     sessions_root: PathBuf,
     owner: FeedOwner,
     /// Open feeds, with when each was last published to.
@@ -83,9 +91,15 @@ struct Feeds {
 }
 
 impl Feeds {
-    const fn new(sessions: SessionManager, sessions_root: PathBuf, owner: FeedOwner) -> Self {
+    const fn new(
+        sessions: SessionManager,
+        kept_rounds: KeptRounds,
+        sessions_root: PathBuf,
+        owner: FeedOwner,
+    ) -> Self {
         Self {
             sessions,
+            kept_rounds,
             sessions_root,
             owner,
             open: BTreeMap::new(),
@@ -230,8 +244,14 @@ impl Feeds {
     /// # Errors
     /// Returns an error when it cannot be read: a marker written then could be wrong.
     async fn running_work(&self, session_id: SessionId) -> std::io::Result<Vec<WorkId>> {
-        // Running work holds the session, so one that is not held is not loaded to look.
-        if !self.sessions.session_is_owned(session_id).await {
+        // Running work holds the session, so one that is not held is not loaded to look, unless
+        // its turn waits since a restart.
+        let waits = self
+            .kept_rounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&session_id);
+        if !waits && !self.sessions.session_is_owned(session_id).await {
             return Ok(Vec::new());
         }
         let work = self
@@ -329,7 +349,12 @@ mod tests {
             daemon_instance_id: Some(name.to_owned()),
             pid: std::process::id(),
         };
-        let feeds = Feeds::new(sessions.clone(), root.to_path_buf(), owner);
+        let feeds = Feeds::new(
+            sessions.clone(),
+            KeptRounds::default(),
+            root.to_path_buf(),
+            owner,
+        );
         (sessions, feeds)
     }
 
@@ -455,6 +480,30 @@ mod tests {
         daemon.1.closed.insert(session);
         daemon.1.release();
         assert!(!marker(root.path(), session).owning);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_waits_since_a_restart_stays_busy_when_its_feed_is_opened_again() {
+        let root = tempfile::tempdir().expect("root");
+        let mut daemon = daemon(root.path(), "a");
+        let (session, held) = busy_session(&mut daemon).await;
+        let kept = Arc::clone(&daemon.1.kept_rounds);
+        kept.lock()
+            .expect("kept rounds")
+            .insert(session, "running".to_owned());
+        let event = daemon
+            .0
+            .append_event(session, renamed())
+            .await
+            .expect("commit");
+        drop(held);
+        released(&daemon.0, session).await;
+        daemon.1.open.clear();
+        daemon.1.publish(&event).await;
+        assert!(marker(root.path(), session).busy);
+        kept.lock().expect("kept rounds").clear();
+        commit(&mut daemon, session, finished("running"), false).await;
+        assert!(!marker(root.path(), session).busy);
     }
 
     #[tokio::test]

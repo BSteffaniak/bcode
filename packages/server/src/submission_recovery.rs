@@ -413,8 +413,26 @@ pub async fn end_interrupted_turn(
     session_id: SessionId,
     turn_id: &str,
 ) -> Result<bool, super::ServerError> {
-    let ended = end_orphaned_turn(state, session_id, turn_id, Ending::Explicit).await?;
+    let ended = {
+        // A recovery that goes on with the turn must not store its open round after its end.
+        let lock = super::restart_answers::recovery_lock(state, session_id).await;
+        let _serialized = lock.lock().await;
+        // A turn that a recovery went on with takes its cancellation itself.
+        if super::turn_rounds::goes_on(state, session_id, turn_id) {
+            return Ok(false);
+        }
+        // Nothing can be ended while other work is scheduled, so nothing is stored either.
+        if !super::session_operations::has_scheduled_work(state, session_id).await {
+            super::turn_rounds::cancel_kept(state, session_id, turn_id).await?;
+        }
+        end_orphaned_turn(state, session_id, turn_id, Ending::Explicit).await?
+    };
     if ended {
+        // No actor ran the turn that could have done this. It comes before later input runs.
+        Box::pin(super::native_delegation::cancel_turn_dependents(
+            state, session_id, turn_id,
+        ))
+        .await;
         // Wake the actor so the next FIFO item can run.
         let _handle = live_submission_runtime(state, session_id).await;
     }

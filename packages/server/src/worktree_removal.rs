@@ -408,6 +408,8 @@ async fn current_use(
         || !crate::background_interactions::open_background_interactions(state, session.id, None)
             .await
             .is_empty()
+        // Its turn waits since an earlier daemon stopped, for a call that belongs to its directory.
+        || crate::turn_rounds::kept_turn(state, session.id).await.is_some()
     {
         return Ok(Some(SessionUse::Waiting));
     }

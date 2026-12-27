@@ -190,6 +190,9 @@ mod trace_operations;
 mod turn_context;
 #[cfg(all(test, unix))]
 mod turn_context_tests;
+mod turn_rounds;
+#[cfg(test)]
+mod turn_rounds_tests;
 mod user_instructions;
 mod worktree_creation;
 mod worktree_locks;
@@ -571,6 +574,10 @@ pub struct ServerState {
     /// Serializes abandoned-work recovery per session: an attach and a takeover may both
     /// start it.
     runtime_recovery_locks: Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>,
+    kept_rounds: turn_rounds::KeptRounds,
+    /// The turn this daemon went on with from an open round, by session. Its cancellation state lives as
+    /// long as the turn waits in the runtime or runs.
+    resumed_rounds: StdMutex<BTreeMap<SessionId, (String, std::sync::Weak<TurnCancelState>)>>,
     runtime_work: RuntimeWorkManager,
     model_checks: Mutex<BTreeMap<String, model_check::ActiveCheck>>,
     session_observations: session_observation::SessionObservationRegistry,
@@ -1150,6 +1157,8 @@ pub struct TurnCancelState {
     /// The turn's permission bypass no longer applies: the session stepped out of bypass, or
     /// the turn was admitted in bypass before the daemon restarted.
     bypass_revoked: std::sync::atomic::AtomicBool,
+    /// The turn's current tool round, for a restart while one of its calls waits.
+    round: Box<turn_rounds::TurnRound>,
 }
 
 impl TurnCancelState {
@@ -2176,6 +2185,8 @@ impl ServerState {
             model_selection_gates: Mutex::default(),
             turn_admission_locks: Mutex::default(),
             runtime_recovery_locks: Mutex::default(),
+            kept_rounds: turn_rounds::KeptRounds::default(),
+            resumed_rounds: StdMutex::default(),
             runtime_work: RuntimeWorkManager::with_metrics_observed(
                 init.metrics.clone(),
                 activity_changes.clone(),
@@ -5878,6 +5889,9 @@ async fn recover_abandoned_session_runtime_work_inner(
     // Work being finished stays among the owned ids until its terminal event is saved, and
     // the second read drops work whose terminal event was saved meanwhile.
     let active_runtime_ids = state.runtime_work.owned_ids_for_session(session_id).await;
+    if turn_rounds::recover(state, session_id, &saved).await? {
+        return Ok(());
+    }
     restart_answers::settle_answered_questions(state, session_id).await?;
     recover_abandoned_tool_runs(state, session_id, &active_runtime_ids).await?;
     let still_active = state
@@ -14503,11 +14517,15 @@ async fn verified_submission_context(
     })
 }
 
+/// The command that runs a stored submission, or why its execution context cannot be had, if known.
+type RecoveredSubmission =
+    Result<FollowupCommand, Option<bcode_session_models::SubmissionContextIssue>>;
+
 async fn recover_submission_recipe(
     state: &ServerState,
     session_id: SessionId,
     record: &bcode_session_models::SubmissionRecord,
-) -> Result<Option<FollowupCommand>, bcode_session::SessionError> {
+) -> Result<RecoveredSubmission, bcode_session::SessionError> {
     match Box::pin(verified_submission_context(state, session_id, record)).await {
         Ok(context) => {
             let ownership = state
@@ -14517,7 +14535,7 @@ async fn recover_submission_recipe(
                     bcode_session::SessionOwnershipKind::QueuedCommand,
                 )
                 .await?;
-            Ok(Some(FollowupCommand::ExecuteSubmission {
+            Ok(Ok(FollowupCommand::ExecuteSubmission {
                 submission_id: record.receipt.submission_id.clone(),
                 runtime_context: Some(context),
                 ownership,
@@ -14540,7 +14558,7 @@ async fn recover_submission_recipe(
                     )
                     .await?;
             }
-            Ok(None)
+            Ok(Err(Some(issue)))
         }
     }
 }
@@ -14560,12 +14578,16 @@ fn recover_pending_submission_hint_with_authority<'a>(
     if record.status != bcode_session_models::SubmissionStatus::Pending {
         return Box::pin(async { Ok(None) });
     }
-    recover_submission_execution_hint_with_authority(
-        state,
-        session_id,
-        record,
-        execution_authorized,
-    )
+    Box::pin(async move {
+        let recovered = recover_submission_execution_hint_with_authority(
+            state,
+            session_id,
+            record,
+            execution_authorized,
+        )
+        .await?;
+        Ok(recovered.ok())
+    })
 }
 
 fn recover_submission_execution_hint_with_authority<'a>(
@@ -14574,11 +14596,7 @@ fn recover_submission_execution_hint_with_authority<'a>(
     record: &'a bcode_session_models::SubmissionRecord,
     execution_authorized: bool,
 ) -> Pin<
-    Box<
-        dyn Future<Output = Result<Option<FollowupCommand>, bcode_session::SessionError>>
-            + Send
-            + 'a,
-    >,
+    Box<dyn Future<Output = Result<RecoveredSubmission, bcode_session::SessionError>> + Send + 'a>,
 > {
     Box::pin(recover_pending_submission_hint_with_authority_inner(
         state,
@@ -14593,17 +14611,17 @@ async fn recover_pending_submission_hint_with_authority_inner(
     session_id: SessionId,
     record: &bcode_session_models::SubmissionRecord,
     execution_authorized: bool,
-) -> Result<Option<FollowupCommand>, bcode_session::SessionError> {
+) -> Result<RecoveredSubmission, bcode_session::SessionError> {
     // Execution-owned recovery must supply its ownership-fenced cancellation/completion association.
     if record.submission.admission.execution.correlation.is_some() && !execution_authorized {
-        return Ok(None);
+        return Ok(Err(None));
     }
     if !matches!(
         record.status,
         bcode_session_models::SubmissionStatus::Pending
             | bcode_session_models::SubmissionStatus::Activated { .. }
     ) {
-        return Ok(None);
+        return Ok(Err(None));
     }
     if record
         .effective_execution_descriptor()
@@ -14620,7 +14638,7 @@ async fn recover_pending_submission_hint_with_authority_inner(
                     bcode_session::SessionOwnershipKind::QueuedCommand,
                 )
                 .await?;
-            return Ok(Some(FollowupCommand::ExecuteSubmission {
+            return Ok(Ok(FollowupCommand::ExecuteSubmission {
                 submission_id: record.receipt.submission_id.clone(),
                 runtime_context: Some(runtime_context),
                 ownership,
@@ -14633,7 +14651,7 @@ async fn recover_pending_submission_hint_with_authority_inner(
         bcode_session_models::SubmissionStatus::Activated { .. }
     ) {
         append_system_event(state, session_id, format!("Retry recovery deferred: original execution context is {issue:?}; restore the original model/provider configuration before resuming.")).await;
-        return Ok(None);
+        return Ok(Err(Some(issue)));
     }
     if record
         .context_observation
@@ -14645,7 +14663,7 @@ async fn recover_pending_submission_hint_with_authority_inner(
             .observe_submission_context(session_id, record.receipt.submission_id.clone(), issue)
             .await?;
     }
-    Ok(None)
+    Ok(Err(Some(issue)))
 }
 
 /// End the interrupted queue head when it had only been waiting for work to report.
@@ -15367,21 +15385,23 @@ async fn process_cancel_turn_command_inner(
             acknowledge_cancel_command(command, false);
             return;
         }
-        if let Some(turn) = current_turn.as_ref() {
-            turn.cancel_state.close();
-        }
         current_turn.clone()
     };
-    if let Some(turn) = &current_turn
-        && let Err(error) = Box::pin(cancel_pending_turn_submissions(
+    let mut recorded = false;
+    if let Some(turn) = &current_turn {
+        // Before the turn learns of it: its waiting calls are declined from then on.
+        recorded = Box::pin(turn_rounds::cancel(
             state,
             session_id,
-            &turn.turn_id,
-            false,
+            &turn.cancel_state.round,
+            command.requested_by,
         ))
-        .await
-    {
-        tracing::warn!(%session_id, %error, "could not cancel pending steering");
+        .await;
+        turn.cancel_state.close();
+        let steering = cancel_pending_turn_submissions(state, session_id, &turn.turn_id, false);
+        if let Err(error) = Box::pin(steering).await {
+            tracing::warn!(%session_id, %error, "could not cancel pending steering");
+        }
     }
     interaction_operations::cancel_pending_permissions_for_session(state, session_id).await;
     if command.clear_queue {
@@ -15433,7 +15453,8 @@ async fn process_cancel_turn_command_inner(
     let cancelled = current_turn.is_some();
     let requested_by = acknowledge_cancel_command(command, cancelled);
     if let Some(current_turn) = current_turn {
-        finish_session_turn_cancellation(state, session_id, current_turn, requested_by).await;
+        finish_session_turn_cancellation(state, session_id, current_turn, requested_by, recorded)
+            .await;
     }
 }
 
@@ -17510,12 +17531,20 @@ async fn finish_session_turn_cancellation(
     session_id: SessionId,
     current_turn: RuntimeCurrentTurn,
     requested_by: Option<ClientId>,
+    recorded: bool,
 ) {
     current_turn.cancel_state.wait_for_commit_boundary().await;
     let turn_id = current_turn.turn_id;
     if current_turn.kind == RuntimeOperationKind::ModelTurn {
-        append_model_turn_cancel_requested_event(state, session_id, turn_id.clone(), requested_by)
+        if !recorded {
+            append_model_turn_cancel_requested_event(
+                state,
+                session_id,
+                turn_id.clone(),
+                requested_by,
+            )
             .await;
+        }
         cancel_registered_runtime_work(
             state,
             session_id,
@@ -18766,6 +18795,14 @@ async fn run_model_turn_lifecycle(
         recovering,
     ))
     .await;
+    Box::pin(turn_rounds::end(
+        state,
+        session_id,
+        &turn_id,
+        &cancel_state,
+        &completion,
+    ))
+    .await;
     Box::pin(settle_turn_lifecycle(
         state,
         session_id,
@@ -19565,7 +19602,29 @@ async fn run_model_turn_inner(
     let mut next_output_position = 0_u64;
     let mut recovery = ModelTurnRecoveryState::default();
     let mut hold = open_work::TurnHold::default();
-    if recovering {
+    let resumed_round = recovering
+        && match Box::pin(turn_rounds::resume_open(
+            state,
+            session_id,
+            &turn_id,
+            (
+                &mut recovery,
+                &mut rounds,
+                &mut next_assistant_segment_order,
+                &mut next_output_position,
+            ),
+            &cancel_state,
+            command_context,
+            &execution,
+            turn_config.tools.execution.runtime_options(),
+            static_context.tool_catalog.clone(),
+        ))
+        .await
+        {
+            Ok(resumed) => resumed,
+            Err(completion) => return completion,
+        };
+    if recovering && !resumed_round {
         match provider_retry_recovery::restore(
             state,
             session_id,
@@ -20080,6 +20139,22 @@ async fn run_model_turn_inner(
                         message,
                     );
                 }
+                let state_after_tools = turn_rounds::encode_resume(
+                    trigger_event.sequence,
+                    (
+                        &recovery,
+                        &rounds,
+                        next_assistant_segment_order,
+                        next_output_position,
+                    ),
+                );
+                Box::pin(cancel_state.round.begin(
+                    trigger_event,
+                    &turn_id,
+                    &outcome.pending_tool_calls,
+                    state_after_tools,
+                ))
+                .await;
                 let tool_batch_started_at = Instant::now();
                 let tool_batch_completed = execute_model_tool_batch(
                     state,
@@ -20098,32 +20173,16 @@ async fn run_model_turn_inner(
                     elapsed_ms(tool_batch_started_at),
                     model_turn_metric_labels(session_id, &turn_id),
                 );
-                match tool_batch_completed {
-                    tool_host_retry::ToolBatchOutcome::Completed => {}
-                    tool_host_retry::ToolBatchOutcome::Cancelled => {
-                        return ModelTurnCompletion::with_message(
-                            ModelTurnOutcome::Cancelled,
-                            "model turn cancelled",
-                        );
-                    }
-                    tool_host_retry::ToolBatchOutcome::PreparationFailed => {
-                        return ModelTurnCompletion::with_message(
-                            ModelTurnOutcome::Error,
-                            "tool host preparation failed before dispatch; no tools were executed",
-                        );
-                    }
-                    tool_host_retry::ToolBatchOutcome::PersistenceFailed => {
-                        return ModelTurnCompletion::with_message(
-                            ModelTurnOutcome::Error,
-                            "tool result persistence failed after possible effects; tools will not be replayed",
-                        );
-                    }
-                    tool_host_retry::ToolBatchOutcome::EffectsUncertain => {
-                        return ModelTurnCompletion::with_message(
-                            ModelTurnOutcome::Error,
-                            "tool batch outcomes could not be durably confirmed; tools will not be replayed",
-                        );
-                    }
+                if let Err(completion) = Box::pin(finish_tool_round(
+                    state,
+                    session_id,
+                    &turn_id,
+                    tool_batch_completed,
+                    &cancel_state,
+                ))
+                .await
+                {
+                    return completion;
                 }
             }
             Some(bcode_model::StopReason::MaxTokens)
@@ -20409,6 +20468,44 @@ fn validate_structured_result_semantics(
         }
     }
     Ok(())
+}
+
+/// Close the tool round of a turn after its batch, or end the turn when the batch did not
+/// complete.
+async fn finish_tool_round(
+    state: &ServerState,
+    session_id: SessionId,
+    turn_id: &str,
+    outcome: tool_host_retry::ToolBatchOutcome,
+    cancel_state: &TurnCancelState,
+) -> Result<(), ModelTurnCompletion> {
+    use tool_host_retry::ToolBatchOutcome;
+    let (outcome, message) = match outcome {
+        ToolBatchOutcome::Completed => {
+            return turn_rounds::close(state, session_id, turn_id, &cancel_state.round)
+                .await
+                .map_err(|error| {
+                    ModelTurnCompletion::with_message(
+                        ModelTurnOutcome::Error,
+                        format!("the end of the tool round was not saved: {error}"),
+                    )
+                });
+        }
+        ToolBatchOutcome::Cancelled => (ModelTurnOutcome::Cancelled, "model turn cancelled"),
+        ToolBatchOutcome::PreparationFailed => (
+            ModelTurnOutcome::Error,
+            "tool host preparation failed before dispatch; no tools were executed",
+        ),
+        ToolBatchOutcome::PersistenceFailed => (
+            ModelTurnOutcome::Error,
+            "tool result persistence failed after possible effects; tools will not be replayed",
+        ),
+        ToolBatchOutcome::EffectsUncertain => (
+            ModelTurnOutcome::Error,
+            "tool batch outcomes could not be durably confirmed; tools will not be replayed",
+        ),
+    };
+    Err(ModelTurnCompletion::with_message(outcome, message))
 }
 
 fn bounded_structured_validation_message(message: &str) -> String {
@@ -31547,7 +31644,9 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
                 );
             }
         };
-        if self.bypasses() {
+        // What the user was asked before a restart is never allowed without their decision.
+        let was_asked = self.cancel_state.round.was_asked(&request.call.id);
+        if self.bypasses() && !was_asked {
             if let Ok(mut calls) = self.cancel_state.bypassed_calls.lock() {
                 calls.insert(request.call.id.clone());
             }
@@ -31666,7 +31765,7 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             remember_options: agent_decision.remember_options,
             facts: Some(policy_metadata.clone()),
         };
-        let agent_asks = agent_decision.decision == AgentDecision::Ask || always_ask;
+        let agent_asks = agent_decision.decision == AgentDecision::Ask || always_ask || was_asked;
         if !agent_asks && !skill_requests_permission {
             return ToolAuthorizationDecision::Allow;
         }
@@ -31726,7 +31825,8 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
                 }
             }
         }
-        if !skill_requests_permission
+        if !was_asked
+            && !skill_requests_permission
             && self.pre_approves(&request.call.name, policy_asked_definitely)
         {
             append_trace_event(
@@ -31787,6 +31887,7 @@ impl ToolAuthorizationCoordinator for ServerAuthorizationCoordinator<'_> {
         _scope: &'a TurnScope,
     ) -> RuntimeFuture<'a, Vec<ToolAuthorizationDecision>> {
         Box::pin(async move {
+            self.cancel_state.round.check(requests);
             if self.bypasses() {
                 let decisions = futures::future::join_all(
                     requests
@@ -32153,6 +32254,7 @@ async fn record_model_tool_calls(
     calls: &[bcode_model::ToolCall],
     output_positions: &BTreeMap<String, (String, bcode_session_models::TurnOutputPosition)>,
     working_directory: &std::path::Path,
+    round: &turn_rounds::TurnRound,
 ) {
     for call in calls {
         let tool = catalog.find_tool(&call.name);
@@ -32164,7 +32266,7 @@ async fn record_model_tool_calls(
             ToolSource::Plugin { plugin_id } => Some(plugin_id),
             _ => None,
         });
-        append_tool_request_event(
+        let requested = append_tool_request_event(
             state,
             session_id,
             output_positions.get(&call.id).cloned(),
@@ -32178,6 +32280,9 @@ async fn record_model_tool_calls(
             working_directory,
         )
         .await;
+        if let Some(sequence) = requested {
+            round.requested(&call.id, sequence);
+        }
     }
 }
 
@@ -32203,15 +32308,18 @@ fn dispatch_prepared_model_tool_batch<'a>(
     let allow_user_questions = execution.allow_user_questions;
     let pre_approved_tools = execution.pre_approved_tools.clone();
     Box::pin(async move {
-        record_model_tool_calls(
-            state,
-            session_id,
-            &catalog,
-            &calls,
-            output_positions,
-            &working_directory,
-        )
-        .await;
+        if !cancel_state.round.is_resuming() {
+            record_model_tool_calls(
+                state,
+                session_id,
+                &catalog,
+                &calls,
+                output_positions,
+                &working_directory,
+                &cancel_state.round,
+            )
+            .await;
+        }
         let sink_capacity = calls.len().saturating_mul(256).max(1_024);
         let (sink, sink_receiver) = SessionInvocationSink::new(sink_capacity);
         let sink_drain = drain_session_invocation_sink(state, session_id, sink_receiver);
@@ -32863,6 +32971,7 @@ impl InvocationExchangeBroker for ServerExchangeBroker<'_> {
             }
             let bridged_calls = &self.state.bridged_calls;
             bridged_calls.asks(self.session_id, &self.call.id, &request.exchange_id);
+            turn_rounds::save(self.state, self.session_id, &self.cancel_state.round).await;
             // Canonical source evidence commits before producer admission is considered.
             let exchange_sequence = match append_tool_exchange_requested_event(
                 self.state,
@@ -34856,8 +34965,48 @@ async fn request_tool_permission_from(
     if cancel_state.is_cancelled() {
         return Err(PermissionDenial::Cancelled);
     }
-    let permission_id = interaction_operations::next_permission_id(state).await;
-    let policy_reason = permission_reason(&policy_context);
+    let mut policy_context = policy_context;
+    let earlier = match turn_rounds::earlier_request(
+        state,
+        session_id,
+        &cancel_state.round,
+        &call.id,
+    )
+    .await
+    {
+        Ok(turn_rounds::Earlier::None) => None,
+        Ok(turn_rounds::Earlier::Same(asked)) => Some(asked),
+        Ok(turn_rounds::Earlier::Changed(why)) => {
+            policy_context.reason = Some(
+                policy_context
+                    .reason
+                    .map_or_else(|| why.to_owned(), |reason| format!("{why} {reason}")),
+            );
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "an earlier permission request was not withdrawn");
+            return Err(PermissionDenial::NotPresented);
+        }
+    };
+    match earlier.as_ref().and_then(|asked| asked.decision) {
+        Some(true) => return Ok(()),
+        Some(false) => return Err(PermissionDenial::Declined),
+        None => {}
+    }
+    turn_rounds::save(state, session_id, &cancel_state.round).await;
+    let permission_id = if let Some(asked) = &earlier {
+        // The same request, shown again. Its batch ended with the daemon that asked.
+        policy_context.batch = None;
+        policy_context.source = asked.policy_source.clone();
+        asked.permission_id.clone()
+    } else {
+        interaction_operations::next_permission_id(state).await
+    };
+    let policy_reason = earlier.as_ref().map_or_else(
+        || permission_reason(&policy_context),
+        |asked| asked.policy_reason.clone(),
+    );
     let arguments_json = serde_json::to_string(&call.arguments).unwrap_or_default();
     let agent_id = state
         .session_current_turn(session_id)
@@ -34898,15 +35047,20 @@ async fn request_tool_permission_from(
         policy_reason,
         owner: None,
     };
-    if let Err(decision) =
+    let registered = if earlier.is_some() {
+        interaction_operations::offer_permission_again(state, &pending).await;
+        Ok(())
+    } else {
         interaction_operations::register_pending_permission(state, &pending, event).await
-    {
+    };
+    if let Err(decision) = registered {
         return if decision {
             Ok(())
         } else {
             Err(PermissionDenial::NotPresented)
         };
     }
+    turn_rounds::reached_user(state, session_id, &cancel_state.round).await;
     state.metrics.add_counter_with_labels(
         "tool.permission.request_total",
         1,
@@ -35535,6 +35689,7 @@ fn system_message_is_model_context(text: &str) -> bool {
         && !text.starts_with("model turn cancelled")
         && !text.starts_with("model provider polling ended")
         && !text.starts_with("auto compaction failed")
+        && !text.starts_with(turn_rounds::WAIT_NOTICE)
 }
 
 fn working_directory_changed_message(
@@ -35988,13 +36143,14 @@ async fn append_tool_invocation_terminal_event(
     clear_unfinalized_active_artifacts(state, session_id, invocation_id);
 }
 
+/// Returns the sequence of the recorded request.
 async fn append_tool_request_event(
     state: &ServerState,
     session_id: SessionId,
     output_location: Option<(String, bcode_session_models::TurnOutputPosition)>,
     input: AppendToolCallRequestedInput,
     working_directory: &std::path::Path,
-) {
+) -> Option<u64> {
     let runtime_work_id = WorkId::new(format!("tool_{}", input.tool_call_id));
     let runtime_label = input.tool_name.clone();
     let runtime_tool_call_id = input.tool_call_id.clone();
@@ -36013,10 +36169,16 @@ async fn append_tool_request_event(
             .append_tool_call_requested(session_id, input)
             .await
     };
-    match appended {
-        Ok(event) => publish_session_event(state, &event).await,
-        Err(error) => tracing::warn!("failed to append tool request: {error}"),
-    }
+    let sequence = match appended {
+        Ok(event) => {
+            publish_session_event(state, &event).await;
+            Some(event.sequence)
+        }
+        Err(error) => {
+            tracing::warn!("failed to append tool request: {error}");
+            None
+        }
+    };
     register_runtime_work(
         state,
         session_id,
@@ -36039,6 +36201,7 @@ async fn append_tool_request_event(
         ),
     )
     .await;
+    sequence
 }
 
 async fn append_runtime_work_cancel_requested_event(
@@ -36339,6 +36502,15 @@ async fn cancel_registered_runtime_work(
     work_id: WorkId,
     client_id: Option<ClientId>,
 ) -> bool {
+    if let Some(turn) = state.runtime_work.turn_of(session_id, &work_id).await {
+        Box::pin(turn_rounds::cancel(
+            state,
+            session_id,
+            &turn.round,
+            client_id,
+        ))
+        .await;
+    }
     let cancelled_work_ids = state
         .runtime_work
         .cancel_with_children(session_id, &work_id)
@@ -36582,7 +36754,7 @@ async fn append_model_turn_cancel_requested_event(
     session_id: SessionId,
     turn_id: String,
     client_id: Option<ClientId>,
-) {
+) -> bool {
     match state
         .sessions
         .append_model_turn_cancel_requested(
@@ -36593,8 +36765,14 @@ async fn append_model_turn_cancel_requested_event(
         )
         .await
     {
-        Ok(event) => publish_session_event(state, &event).await,
-        Err(error) => tracing::warn!("failed to append model turn cancel request: {error}"),
+        Ok(event) => {
+            publish_session_event(state, &event).await;
+            true
+        }
+        Err(error) => {
+            tracing::warn!("failed to append model turn cancel request: {error}");
+            false
+        }
     }
 }
 
@@ -42948,6 +43126,7 @@ library = "test"
                 admitted_account: None,
             },
             None,
+            false,
         );
         measure("finish_session_turn_cancellation", &finish);
         drop(finish);

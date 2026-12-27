@@ -1551,6 +1551,52 @@ async fn starting_turn(
         })
 }
 
+/// Whether the session's runtime runs something or has it queued.
+pub async fn has_scheduled_work(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+) -> bool {
+    let runtime = state
+        .session_runtimes
+        .lock()
+        .await
+        .get(&session_id)
+        .cloned();
+    let Some(runtime) = runtime else {
+        return false;
+    };
+    runtime
+        .queued_followups
+        .load(std::sync::atomic::Ordering::Acquire)
+        > 0
+        || runtime.phase.lock().await.has_active_work()
+        || runtime.current_turn.lock().await.is_some()
+}
+
+/// Whether `turn_id` runs in this daemon by now. A turn that was just handed to the runtime is given
+/// a moment to begin.
+async fn becomes_live(
+    state: &Arc<ServerState>,
+    session_id: bcode_session_models::SessionId,
+    turn_id: &str,
+) -> bool {
+    for _ in 0..50 {
+        let current = state.session_current_turn(session_id).await;
+        if current.is_some_and(|turn| turn.turn_id == turn_id)
+            || starting_turn(state, session_id, turn_id).await
+        {
+            return true;
+        }
+        if !super::turn_rounds::goes_on(state, session_id, turn_id)
+            && !has_scheduled_work(state, session_id).await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
 /// Whether the session's runtime runs a turn or is about to.
 async fn runs_a_turn(state: &ServerState, session_id: bcode_session_models::SessionId) -> bool {
     let runtime = state
@@ -1565,6 +1611,43 @@ async fn runs_a_turn(state: &ServerState, session_id: bcode_session_models::Sess
     runtime.phase.lock().await.has_active_work() || runtime.current_turn.lock().await.is_some()
 }
 
+/// The turn of an earlier daemon that waits for the user or to go on, for a cancellation that names
+/// none. `None` when the session runs a turn or no such turn waits.
+///
+/// # Errors
+/// When several recovered questions wait, so that the turn has to be named.
+pub async fn waiting_turn(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+) -> Result<Option<String>, super::ServerError> {
+    let owners = state.recovered_interaction_owners.lock().await;
+    let (first, ambiguous) = {
+        let mut matching = owners
+            .range((session_id, String::new())..)
+            .take_while(|((session, _), _)| *session == session_id);
+        let first = matching.next().map(|(_, owner)| owner.turn_id().to_owned());
+        (first, matching.next().is_some())
+    };
+    drop(owners);
+    if ambiguous {
+        return Err(super::ServerError::OperationUnauthorized(
+            "multiple recovered interactions require targeted cancellation".into(),
+        ));
+    }
+    if first.is_some() {
+        return Ok(first);
+    }
+    // A request restored for another turn must not draw the cancellation away from the turn that
+    // runs.
+    if runs_a_turn(state, session_id).await {
+        return Ok(None);
+    }
+    if let Some(turn_id) = super::turn_rounds::kept_turn(state, session_id).await {
+        return Ok(Some(turn_id));
+    }
+    Ok(super::restart_answers::turn_waiting_for_permission(state, session_id).await)
+}
+
 /// Request canonical turn cancellation through the queued command path.
 ///
 /// A target that has not started yet is taken out of the queue; other queued input stays.
@@ -1575,30 +1658,27 @@ pub async fn cancel_turn(
     client_id: bcode_session_models::ClientId,
     expected_turn_id: Option<String>,
 ) -> Result<bool, super::ServerError> {
-    let expected_turn_id = if expected_turn_id.is_none() {
-        let owners = state.recovered_interaction_owners.lock().await;
-        let (first, ambiguous) = {
-            let mut matching = owners
-                .range((session_id, String::new())..)
-                .take_while(|((session, _), _)| *session == session_id);
-            let first = matching.next().map(|(_, owner)| owner.turn_id().to_owned());
-            (first, matching.next().is_some())
-        };
-        drop(owners);
-        if ambiguous {
-            return Err(super::ServerError::OperationUnauthorized(
-                "multiple recovered interactions require targeted cancellation".into(),
-            ));
-        }
-        match first {
-            Some(turn_id) => Some(turn_id),
-            // A request restored for another turn must not draw the cancellation away from
-            // the turn that runs.
-            None if runs_a_turn(state, session_id).await => None,
-            None => super::restart_answers::turn_waiting_for_permission(state, session_id).await,
-        }
-    } else {
-        expected_turn_id
+    cancel_turn_for(
+        state,
+        session_id,
+        clear_queue,
+        Some(client_id),
+        expected_turn_id,
+    )
+    .await
+}
+
+/// [`cancel_turn`], also when no client asks for it.
+pub async fn cancel_turn_for(
+    state: &Arc<ServerState>,
+    session_id: bcode_session_models::SessionId,
+    clear_queue: bool,
+    requested_by: Option<bcode_session_models::ClientId>,
+    expected_turn_id: Option<String>,
+) -> Result<bool, super::ServerError> {
+    let expected_turn_id = match expected_turn_id {
+        Some(turn_id) => Some(turn_id),
+        None => waiting_turn(state, session_id).await?,
     };
     // A verified live target is actor-owned. Do not run interrupted-work recovery
     // queries before routing its cancellation; those queries cannot settle live work.
@@ -1652,10 +1732,18 @@ pub async fn cancel_turn(
                 {
                     return Ok(true);
                 }
+                // A recovery may just have handed the turn to the runtime.
+                if super::turn_rounds::goes_on(state, session_id, turn_id)
+                    && !becomes_live(state, session_id, turn_id).await
+                    && super::turn_rounds::cancel_resumed(state, session_id, turn_id, requested_by)
+                        .await
+                {
+                    return Ok(true);
+                }
             }
             // Recovery refuses a turn that holds execution ownership. One that began
             // starting after the check above is live: its actor takes the cancellation.
-            Err(_) if starting_turn(state, session_id, turn_id).await => {}
+            Err(_) if becomes_live(state, session_id, turn_id).await => {}
             Err(error) => return Err(error),
         }
     }
@@ -1663,7 +1751,7 @@ pub async fn cancel_turn(
         state,
         session_id,
         clear_queue,
-        Some(client_id),
+        requested_by,
         expected_turn_id,
     )
     .await

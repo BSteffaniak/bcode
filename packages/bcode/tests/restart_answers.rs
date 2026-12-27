@@ -351,62 +351,45 @@ async fn open(client: &BcodeClient, session: SessionId) {
 }
 
 #[test]
-fn an_approval_after_a_restart_lets_the_model_ask_again() {
-    isolated(
-        "an_approval_after_a_restart_lets_the_model_ask_again",
-        async {
-            let first = start_daemon().await;
-            let session = session(&first.client).await;
-            let turn = submit(
-                &first.client,
-                session,
-                &format!("tool-call-expect-error not executed :: {RUN}\ntool-call {RUN}"),
-            )
-            .await;
-            let asked = permission(&first.client, "shell.run").await;
-            drop(first);
+fn an_approval_after_a_restart_runs_the_call_once() {
+    isolated("an_approval_after_a_restart_runs_the_call_once", async {
+        let first = start_daemon().await;
+        let session = session(&first.client).await;
+        let turn = submit(&first.client, session, &format!("tool-call {RUN}")).await;
+        let asked = permission(&first.client, "shell.run").await;
+        drop(first);
 
-            let second = start_daemon().await;
-            let client = &second.client;
-            open(client, session).await;
-            let restored = permission(client, "shell.run").await;
-            assert_eq!(restored.permission_id, asked.permission_id);
-            let reason = restored.policy_reason.unwrap();
-            assert!(reason.contains("Approving does not run it"), "{reason}");
-            let queued = submit(client, session, "after").await;
+        // A daemon that is killed while the request waits again changes nothing.
+        let second = start_daemon().await;
+        open(&second.client, session).await;
+        let restored = permission(&second.client, "shell.run").await;
+        assert_eq!(restored.permission_id, asked.permission_id);
+        drop(second);
 
-            assert!(
-                client
-                    .resolve_permission(asked.permission_id.clone(), true)
-                    .await
-                    .unwrap()
-            );
-            assert!(
-                !client
-                    .resolve_permission(asked.permission_id.clone(), false)
-                    .await
-                    .unwrap()
-            );
-            let retried = permission(client, "shell.run").await;
-            assert_ne!(retried.permission_id, asked.permission_id);
-            assert_eq!(runs(), 0);
-            assert!(
-                client
-                    .resolve_permission(retried.permission_id, true)
-                    .await
-                    .unwrap()
-            );
-            for turn in [&turn, &queued] {
-                completes(client, session, turn).await;
-            }
-            assert_eq!(runs(), 1);
-            let results = results(client, session, &turn).await;
-            assert_eq!(results.len(), 2, "{results:?}");
-            assert_eq!(results[0].len(), 1, "{results:?}");
-            assert!(results[0][0].contains("daemon restarted"), "{results:?}");
-            assert_eq!(results[1].len(), 1, "{results:?}");
-        },
-    );
+        let third = start_daemon().await;
+        let client = &third.client;
+        open(client, session).await;
+        let restored = permission(client, "shell.run").await;
+        assert_eq!(restored.permission_id, asked.permission_id);
+        assert_eq!(restored.arguments_json, asked.arguments_json);
+        assert_eq!(runs(), 0);
+        let queued = submit(client, session, "after").await;
+        for (approved, counts) in [(true, true), (false, false)] {
+            let answered = client
+                .resolve_permission(asked.permission_id.clone(), approved)
+                .await
+                .unwrap();
+            assert_eq!(answered, counts);
+        }
+        for turn in [&turn, &queued] {
+            completes(client, session, turn).await;
+        }
+        assert_eq!(runs(), 1);
+        let results = results(client, session, &turn).await;
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].len(), 1, "{results:?}");
+        assert!(!results[0][0].contains("not executed"), "{results:?}");
+    });
 }
 
 #[test]
@@ -448,7 +431,7 @@ fn a_denial_after_a_clean_stop_lets_the_session_go_on() {
             let results = results(client, session, &turn).await;
             assert_eq!(results.len(), 1, "{results:?}");
             assert_eq!(results[0].len(), 1, "{results:?}");
-            assert!(results[0][0].contains("not executed"), "{results:?}");
+            assert!(results[0][0].contains("permission denied"), "{results:?}");
         },
     );
 }

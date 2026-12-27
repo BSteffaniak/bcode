@@ -362,6 +362,24 @@ impl RuntimeWorkManager {
         replaced
     }
 
+    /// The turn that is cancelled along with active work of this exact ID.
+    pub async fn turn_of(
+        &self,
+        session_id: SessionId,
+        work_id: &WorkId,
+    ) -> Option<Arc<TurnCancelState>> {
+        let cancellation = self
+            .active
+            .lock_for(session_id)
+            .await
+            .get(&(session_id, work_id.clone()))
+            .map(|work| work.spec.cancellation.clone());
+        match cancellation {
+            Some(CancellationHandle::SessionTurn(turn)) => Some(turn),
+            _ => None,
+        }
+    }
+
     /// Cancel active work by exact ID and return every work item newly signalled.
     pub async fn cancel_with_children(
         &self,

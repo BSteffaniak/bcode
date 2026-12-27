@@ -198,13 +198,18 @@ pub async fn preserve_abandoned(
             .await;
         return Ok(true);
     }
+    let cancel_state = Arc::new(TurnCancelState::default());
+    if work.status == RuntimeWorkStatus::Cancelling {
+        cancel_state.cancel().await;
+    }
     // Work whose original execution context is unavailable is preserved.
     let dispatched = dispatch(
         state,
         session_id,
-        work.status,
         turn_id,
         checkpoint.activation_sequence,
+        cancel_state,
+        std::future::ready(Ok(())),
     )
     .await?;
     Ok(dispatched != Dispatched::NoSubmission)
@@ -218,23 +223,25 @@ pub enum Dispatched {
     /// The runtime does something else. The turn is offered again when the session is next
     /// recovered.
     Busy,
-    /// The turn cannot run with the execution context its submission recorded.
-    Refused,
+    /// The turn cannot run with the execution context its submission recorded, for the reason that
+    /// is known.
+    Refused(Option<bcode_session_models::SubmissionContextIssue>),
     /// The turn has no submission, so nothing recorded how to run it.
     NoSubmission,
 }
 
 /// Hand the turn an earlier daemon left behind to the session's runtime, with the execution context
-/// its submission recorded. `status` is that of its recorded runtime work.
+/// its submission recorded. `before` completes once the runtime is reserved, before the turn begins.
 ///
 /// # Errors
-/// Storage failures and an activation that is missing or belongs to another turn.
+/// Storage failures, those of `before`, and an activation that is missing or belongs to another turn.
 pub async fn dispatch(
     state: &Arc<ServerState>,
     session_id: SessionId,
-    status: RuntimeWorkStatus,
     turn_id: &str,
     activation_sequence: u64,
+    cancel_state: Arc<TurnCancelState>,
+    before: impl Future<Output = Result<(), bcode_session::SessionError>> + Send,
 ) -> Result<Dispatched, ServerError> {
     let activation = state
         .sessions
@@ -270,29 +277,30 @@ pub async fn dispatch(
         .submission(session_id, submission_id.clone())
         .await?
     else {
-        return Ok(Dispatched::Refused);
+        return Ok(Dispatched::Refused(None));
     };
     if !matches!(
         record.status,
         bcode_session_models::SubmissionStatus::Activated { .. }
     ) {
-        return Ok(Dispatched::Refused);
+        return Ok(Dispatched::Refused(None));
     }
     // Reuse exact execution descriptor verification, never the replacement daemon's defaults.
     // Checkpoint recovery may restore an activated submission, but ordinary queue recovery
     // must never reinterpret activation as permission to retry a turn.
-    let Some(FollowupCommand::ExecuteSubmission {
-        runtime_context,
-        ownership,
-        ..
-    }) = recover_submission_execution_hint_with_authority(state, session_id, &record, true).await?
-    else {
-        return Ok(Dispatched::Refused);
-    };
-    let cancel_state = Arc::new(TurnCancelState::default());
-    if status == RuntimeWorkStatus::Cancelling {
-        cancel_state.cancel().await;
-    }
+    let (runtime_context, ownership) =
+        match recover_submission_execution_hint_with_authority(state, session_id, &record, true)
+            .await?
+        {
+            Ok(FollowupCommand::ExecuteSubmission {
+                runtime_context,
+                ownership,
+                ..
+            }) => (runtime_context, ownership),
+            Ok(_) => return Ok(Dispatched::Refused(None)),
+            Err(issue) => return Ok(Dispatched::Refused(issue)),
+        };
+    let mut before = Some(before);
     let mut command = FollowupCommand::ExecuteTurn {
         client_id: *client_id,
         runtime_context,
@@ -316,6 +324,9 @@ pub async fn dispatch(
         if let Some(reservation) = reservation
             && !handle.phase.lock().await.has_active_work()
         {
+            if let Some(before) = before.take() {
+                before.await?;
+            }
             command = match handle.followup_commands.try_send(command) {
                 Ok(()) => {
                     reservation.sent();
@@ -429,6 +440,33 @@ pub fn apply(
     *segment_order = checkpoint.segment_order;
     *output_position = checkpoint.output_position;
     Ok(())
+}
+
+/// The model loop's state for the request that follows the current tool round.
+pub fn after_tools(
+    activation_sequence: u64,
+    (recovery, rounds, segment_order, output_position): (
+        &ModelTurnRecoveryState,
+        &ModelTurnRoundState,
+        u32,
+        u64,
+    ),
+) -> RetryCheckpoint {
+    RetryCheckpoint {
+        version: 1,
+        activation_sequence,
+        resume_at_ms: 0,
+        consecutive_attempts: recovery.consecutive_retry_attempts,
+        attempts: recovery.retry_attempts.clone(),
+        provider_round: rounds.provider_round.saturating_add(1),
+        completed_tool_rounds: rounds.completed_tool_rounds,
+        segment_order,
+        output_position,
+        recovery_flags: recovery_flags(recovery),
+        compaction: None,
+        compaction_plan: None,
+        overflow_trigger: None,
+    }
 }
 
 fn recovery_flags(recovery: &ModelTurnRecoveryState) -> RetryRecoveryFlags {
