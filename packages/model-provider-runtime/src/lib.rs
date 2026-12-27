@@ -2021,8 +2021,8 @@ impl ProviderRuntime {
     /// # Errors
     ///
     /// Returns an error if called on the runtime worker or one of its blocking workers,
-    /// if shutdown has been requested, or if the background runtime stops before the operation
-    /// returns its result.
+    /// if shutdown has been requested, if the operation panics, or if the background runtime stops
+    /// before the operation returns its result.
     pub fn block_on<F>(&self, future: F) -> Result<F::Output, ProviderRuntimeError>
     where
         F: Future + Send + 'static,

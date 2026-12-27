@@ -2,9 +2,10 @@
 //!
 //! Provider dialects can require an object root, cannot express dynamic maps in closed objects,
 //! and (in strict mode) require every property. [`StructuredOutputWireEncoding`] maps a canonical
-//! schema onto a wire schema that every such dialect can express, and decodes provider values back
-//! into the canonical representation. [`StructuredOutputCapture`] holds streamed wire text until
-//! the turn ends so that a normally finished turn delivers only canonical output to the host.
+//! schema onto a wire schema that such dialects can express after normalization, and decodes
+//! provider values back into the canonical representation. [`StructuredOutputCapture`] holds
+//! streamed wire text until the turn ends so that a normally finished turn delivers only canonical
+//! output to the host.
 use bcode_model::{ProviderError, ProviderErrorCategory, ProviderTurnEvent, StopReason};
 use serde_json::Value;
 
