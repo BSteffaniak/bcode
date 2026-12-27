@@ -6,15 +6,15 @@
 //!   `[page.sources]` denies them; others follow it: allowed ones are fetched, denied ones
 //!   never, and the rest are asked about (interactive mode) or skipped (print mode). Plain-HTTP
 //!   ones are skipped unless [`Transport`] admits them. What a fetched stylesheet references on
-//!   its own origin is fetched with it, without asking, unless denied. These checks apply to
-//!   the referenced URL: a redirect from it to another `https` URL is followed. Fetched
+//!   its own origin is fetched with it, without asking, unless denied. A redirect to another
+//!   `https` URL is followed unless `[page.sources]` denies that URL. Fetched
 //!   subresources are inlined into the document, so the engine needs no network for them.
 //! * Files next to an opened file (relative references) are read from its directory, never
 //!   outside it.
 //! * Runtime requests (`fetch()`, `XMLHttpRequest`) of a page opened from a URL reach its own
-//!   origin when `[page] open_origin_fetch` allows it; nothing else is requested at runtime,
-//!   though a redirect from that origin to another `https` URL is followed. No cookies are
-//!   kept.
+//!   origin when `[page] open_origin_fetch` allows it and `[page.sources]` does not deny it;
+//!   nothing else is requested at runtime, though a redirect from that origin to another
+//!   `https` URL that is not denied is followed. No cookies are kept.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _};
@@ -352,11 +352,12 @@ pub fn local_file(directory: &Path, relative: &str) -> Option<PathBuf> {
 }
 
 /// The engine's resolver for a document: files next to an opened file, and runtime requests
-/// to a web page's own origin when `origin_fetch` allows them.
+/// to a web page's own origin when `origin_fetch` allows them and `rules` do not deny them.
 #[must_use]
 pub fn resolver(
     origin: &Origin,
     origin_fetch: bool,
+    rules: &SourceRules,
     fetcher: Arc<dyn Fetcher + Send + Sync>,
 ) -> Arc<dyn bmux_html::AssetResolver> {
     match origin.clone() {
@@ -370,20 +371,23 @@ pub fn resolver(
                 .ok()?;
             Some(bytes)
         }),
-        Origin::Web(page) if origin_fetch => Arc::new(move |request: &bmux_html::AssetRequest| {
-            let url = Url::parse(&request.url).ok()?;
-            if url.origin() != page.origin() {
-                return None;
-            }
-            let mut transport = Transport::from_environment();
-            if url.scheme() == "http" {
-                transport.http_origin = Some(url.origin());
-            }
-            fetcher
-                .fetch(&url, &transport, MAX_LOCAL_ASSET_BYTES, DOCUMENT_TIMEOUT)
-                .ok()
-                .map(|fetched| fetched.bytes)
-        }),
+        Origin::Web(page) if origin_fetch => {
+            let sourced = Transport::from_environment().with_sources(rules);
+            Arc::new(move |request: &bmux_html::AssetRequest| {
+                let url = Url::parse(&request.url).ok()?;
+                if url.origin() != page.origin() {
+                    return None;
+                }
+                let mut transport = sourced.clone();
+                if url.scheme() == "http" {
+                    transport.http_origin = Some(url.origin());
+                }
+                fetcher
+                    .fetch(&url, &transport, MAX_LOCAL_ASSET_BYTES, DOCUMENT_TIMEOUT)
+                    .ok()
+                    .map(|fetched| fetched.bytes)
+            })
+        }
         Origin::Web(_) | Origin::Detached => Arc::new(bmux_html::NoAssets),
     }
 }
@@ -503,10 +507,11 @@ mod tests {
         fn fetch(
             &self,
             url: &Url,
-            _transport: &Transport,
+            transport: &Transport,
             max_bytes: u64,
             _timeout: Duration,
         ) -> Result<bcode_page::resources::Fetched, String> {
+            transport.admits(url)?;
             if self.0 as u64 > max_bytes {
                 return Err(format!("it is larger than {max_bytes} bytes"));
             }
@@ -543,6 +548,25 @@ mod tests {
         assert_eq!((small.fetched, small.issues.len()), (0, 1));
         let large = load(2);
         assert_eq!((large.fetched, large.issues.len()), (1, 0));
+    }
+
+    #[test]
+    fn runtime_requests_keep_to_the_denied_sources() {
+        let rules = SourceRules {
+            deny: vec!["https://site.example/private.json".to_owned()],
+            ..SourceRules::default()
+        };
+        let page = Origin::Web(Url::parse("https://site.example/").unwrap());
+        let resolver = resolver(&page, true, &rules, Arc::new(Script(1)));
+        let request = |url: &str| {
+            resolver.resolve(&bmux_html::AssetRequest {
+                url: url.to_owned(),
+                relative_path: None,
+                network: true,
+            })
+        };
+        assert!(request("https://site.example/data.json").is_some());
+        assert!(request("https://site.example/private.json").is_none());
     }
 
     #[test]

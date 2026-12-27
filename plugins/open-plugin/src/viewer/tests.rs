@@ -239,6 +239,38 @@ fn the_browser_opens_the_current_page() {
 }
 
 #[test]
+fn a_page_from_stdin_reaches_the_browser_in_a_private_file_that_goes_with_the_viewer() {
+    static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "a browser opener reports failures"
+    )]
+    fn record(target: &str) -> io::Result<()> {
+        OPENED.lock().unwrap().push(target.to_owned());
+        Ok(())
+    }
+    let mut viewer = viewer().with_browser(record);
+    let page = Fetched {
+        target: Target::Stdin,
+        html: "<p>piped</p>".to_owned(),
+        origin: crate::load::Origin::Detached,
+    };
+    viewer.finish(page, Plan::default(), false, HistoryMove::Initial);
+    viewer.handle(&key(KeyCode::Char('o')));
+    let path = std::path::PathBuf::from(OPENED.lock().unwrap()[0].clone());
+    assert!(std::fs::read_to_string(&path).unwrap().contains("piped"));
+    assert!(!path.ends_with(format!("bcode-open-{}.html", std::process::id())));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    drop(viewer);
+    assert!(!path.exists());
+}
+
+#[test]
 fn mouse_presses_releases_and_drags_reach_the_page() {
     use bmux_tui::event::{MouseButton, MouseEvent};
     use bmux_tui::geometry::Point;

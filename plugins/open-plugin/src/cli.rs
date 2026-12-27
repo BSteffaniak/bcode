@@ -65,21 +65,25 @@ struct OpenConfig {
     rules: SourceRules,
 }
 
-fn open_config() -> OpenConfig {
-    bcode_config::load_config().map_or_else(
-        |_| OpenConfig {
-            settings: EngineSettings::default(),
-            rules: SourceRules::default(),
+/// The settings of `config`. Without them nothing is opened: they may turn scripts off and
+/// deny sources.
+fn open_config(
+    config: Result<bcode_config::BcodeConfig, bcode_config::ConfigError>,
+) -> io::Result<OpenConfig> {
+    let config = config.map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("nothing was opened, because the configuration cannot be read: {error}"),
+        )
+    })?;
+    Ok(OpenConfig {
+        settings: EngineSettings::of(&config.page),
+        rules: SourceRules {
+            allow: config.page.sources.allow,
+            ask: config.page.sources.ask,
+            deny: config.page.sources.deny,
         },
-        |config| OpenConfig {
-            settings: EngineSettings::of(&config.page),
-            rules: SourceRules {
-                allow: config.page.sources.allow.clone(),
-                ask: config.page.sources.ask.clone(),
-                deny: config.page.sources.deny.clone(),
-            },
-        },
-    )
+    })
 }
 
 fn resolve_target(argument: Option<String>, stdin_is_terminal: bool) -> io::Result<Target> {
@@ -95,7 +99,7 @@ fn resolve_target(argument: Option<String>, stdin_is_terminal: bool) -> io::Resu
 
 fn run(cli: OpenCli) -> io::Result<()> {
     let target = resolve_target(cli.target, io::stdin().is_terminal())?;
-    let config = open_config();
+    let config = open_config(bcode_config::load_config())?;
     let fetcher: Arc<dyn Fetcher + Send + Sync> = Arc::new(bcode_page::fetch::HttpFetcher::new());
     let stdout_is_terminal = io::stdout().is_terminal();
     let styled = effective_color(cli.color, std::env::var_os("NO_COLOR").is_some())
@@ -123,9 +127,14 @@ fn run(cli: OpenCli) -> io::Result<()> {
     });
     let lines = match crate::render::builtin_engine() {
         Some(engine) => {
-            let document =
-                crate::render::load_document(&engine, &loaded, &config.settings, fetcher)
-                    .map_err(io::Error::other)?;
+            let document = crate::render::load_document(
+                &engine,
+                &loaded,
+                &config.settings,
+                &config.rules,
+                fetcher,
+            )
+            .map_err(io::Error::other)?;
             crate::render::print_lines(&document, width, styled)
         }
         None => crate::render::fallback_lines(&loaded.html),
@@ -169,6 +178,27 @@ mod tests {
     fn parse<const N: usize>(args: [&str; N]) -> OpenCli {
         let matches = OpenCli::command().try_get_matches_from(args).unwrap();
         OpenCli::from_arg_matches(&matches).unwrap()
+    }
+
+    #[test]
+    fn a_configuration_that_cannot_be_read_opens_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bcode.toml");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            open_config(bcode_config::load_config_from_paths(std::slice::from_ref(
+                &path,
+            )))
+        };
+        let settings = "[page]\njs = \"off\"\n[page.sources]\ndeny = [\"cdn.example\"]\n";
+        let read = load(settings).unwrap();
+        assert!(!read.settings.scripts);
+        assert_eq!(read.rules.deny, ["cdn.example"]);
+        let error = load(&format!("{settings}broken =\n")).err().unwrap();
+        assert!(
+            error.to_string().contains("configuration cannot be read"),
+            "{error}"
+        );
     }
 
     #[test]

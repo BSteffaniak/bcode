@@ -87,6 +87,16 @@ fn open_in_browser(target: &str) -> io::Result<()> {
     open::that_detached(target)
 }
 
+/// Write a page to a new temporary file that only the user can read.
+fn export(html: &str) -> io::Result<tempfile::TempPath> {
+    let mut file = tempfile::Builder::new()
+        .prefix("bcode-open-")
+        .suffix(".html")
+        .tempfile()?;
+    io::Write::write_all(&mut file, html.as_bytes())?;
+    Ok(file.into_temp_path())
+}
+
 /// The viewer state machine.
 pub struct Viewer {
     engine: bmux_html::HtmlEngine,
@@ -103,6 +113,9 @@ pub struct Viewer {
     status: String,
     epoch: Instant,
     browser: BrowserOpener,
+    /// The page from stdin as a file for the browser. Only the user can read it, and it is
+    /// removed with the viewer.
+    exported: Option<tempfile::TempPath>,
     /// A pointer press on the page is held: its drags and release go to the page.
     pressed: bool,
 }
@@ -165,13 +178,14 @@ impl Viewer {
             status: String::new(),
             epoch: Instant::now(),
             browser: open_in_browser,
+            exported: None,
             pressed: false,
         }
     }
 
     /// Open pages in the browser with `browser` (tests record instead).
     #[must_use]
-    pub const fn with_browser(mut self, browser: BrowserOpener) -> Self {
+    pub fn with_browser(mut self, browser: BrowserOpener) -> Self {
         self.browser = browser;
         self
     }
@@ -272,6 +286,7 @@ impl Viewer {
             &self.engine,
             &loaded,
             &self.settings,
+            &self.rules,
             Arc::clone(&self.fetcher),
         ) {
             Ok(document) => document,
@@ -547,13 +562,11 @@ impl Viewer {
             Target::File(path) => {
                 (self.browser)(&path.display().to_string()).map(|()| path.display().to_string())
             }
-            Target::Stdin => {
-                let path =
-                    std::env::temp_dir().join(format!("bcode-open-{}.html", std::process::id()));
-                std::fs::write(&path, &page.loaded.html)
-                    .and_then(|()| (self.browser)(&path.display().to_string()))
-                    .map(|()| path.display().to_string())
-            }
+            Target::Stdin => export(&page.loaded.html).and_then(|exported| {
+                let path = exported.display().to_string();
+                self.exported = Some(exported);
+                (self.browser)(&path).map(|()| path)
+            }),
         };
         self.status = match opened {
             Ok(target) => format!("opened {target} in the browser"),
