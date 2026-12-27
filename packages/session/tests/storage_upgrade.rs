@@ -204,7 +204,7 @@ async fn an_extension_projection_backfills_then_catches_up_after_an_older_build_
         .await
         .unwrap();
     apply_schema_steps(db.database(), STEPS).await.unwrap();
-    let backfilled = catch_up_extension_projections(db.database(), &projections, 2)
+    let backfilled = catch_up_extension_projections(db.database(), session, &projections, 2)
         .await
         .unwrap();
     let first_tail = tail(&db).await;
@@ -223,7 +223,7 @@ async fn an_extension_projection_backfills_then_catches_up_after_an_older_build_
         .unwrap();
     db.validate_write_readiness().await.unwrap();
     let before = projection.projected.load(Ordering::SeqCst);
-    let caught_up = catch_up_extension_projections(db.database(), &projections, 2)
+    let caught_up = catch_up_extension_projections(db.database(), session, &projections, 2)
         .await
         .unwrap();
     let second_tail = tail(&db).await;
@@ -235,7 +235,7 @@ async fn an_extension_projection_backfills_then_catches_up_after_an_older_build_
     );
     assert_eq!(logged(&db).await, (0..=second_tail).collect::<Vec<_>>());
     assert_eq!(
-        catch_up_extension_projections(db.database(), &projections, 2)
+        catch_up_extension_projections(db.database(), session, &projections, 2)
             .await
             .unwrap(),
         0
@@ -284,7 +284,7 @@ async fn an_extension_checkpoint_ahead_of_history_is_damage() {
         .await
         .unwrap();
     apply_schema_steps(db.database(), STEPS).await.unwrap();
-    catch_up_extension_projections(db.database(), &projections, 8)
+    catch_up_extension_projections(db.database(), session, &projections, 8)
         .await
         .unwrap();
     db.database()
@@ -295,7 +295,7 @@ async fn an_extension_checkpoint_ahead_of_history_is_damage() {
         .await
         .unwrap();
     assert!(matches!(
-        catch_up_extension_projections(db.database(), &projections, 8).await,
+        catch_up_extension_projections(db.database(), session, &projections, 8).await,
         Err(SessionDbError::ProjectionStale { .. })
     ));
 }
@@ -312,7 +312,7 @@ async fn an_extension_checkpoint_of_another_version_is_incompatible() {
         .await
         .unwrap();
     apply_schema_steps(db.database(), STEPS).await.unwrap();
-    catch_up_extension_projections(db.database(), &projections, 8)
+    catch_up_extension_projections(db.database(), session, &projections, 8)
         .await
         .unwrap();
     db.database()
@@ -323,7 +323,7 @@ async fn an_extension_checkpoint_of_another_version_is_incompatible() {
         .await
         .unwrap();
     assert!(matches!(
-        catch_up_extension_projections(db.database(), &projections, 8).await,
+        catch_up_extension_projections(db.database(), session, &projections, 8).await,
         Err(SessionDbError::ProjectionIncompatible { .. })
     ));
 }

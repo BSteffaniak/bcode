@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bcode_session_models::SessionEvent;
+use bcode_session_models::{SessionEvent, SessionId};
 use switchy::database::schema::{Column, CreateIndexStatement, CreateTableStatement, alter_table};
 use switchy::database::{Database, DatabaseValue, Row, query::FilterableQuery as _};
 
@@ -96,6 +96,7 @@ pub const SCHEMA_STEPS: &[SchemaStep] = &[
     crate::db_active_skills::SCHEMA_STEP,
     crate::db_work_submissions::SCHEMA_STEPS[0],
     crate::db_work_submissions::SCHEMA_STEPS[1],
+    crate::db_model_choice::SCHEMA_STEP,
 ];
 
 /// A projection added after writer epoch 31, maintained by the builds that know it.
@@ -114,6 +115,19 @@ pub trait ExtensionProjection: Send + Sync {
     /// damage: the projection was maintained when the feature was recorded.
     fn feature(&self) -> Option<&'static str> {
         None
+    }
+    /// Store what the whole history up to the tail projects, from bounded reads instead of a replay,
+    /// in the transaction that sets the first checkpoint. `false` when the projection cannot: its
+    /// events are then projected one by one.
+    ///
+    /// # Errors
+    /// Events that cannot be read or database failures.
+    fn seed<'a>(
+        &'a self,
+        _db: &'a dyn Database,
+        _session_id: SessionId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = SessionDbResult<bool>> + Send + 'a>> {
+        Box::pin(std::future::ready(Ok(false)))
     }
     /// Apply one canonical event, in the transaction that stores or catches up to it.
     ///
@@ -142,6 +156,7 @@ pub static EXTENSION_PROJECTIONS: &[&dyn ExtensionProjection] = &[
     &crate::db_durable_interaction_storage::DurableInteractions,
     &crate::db_active_skills::ActiveSkills,
     &crate::db_work_submissions::WorkSubmissions,
+    &crate::db_model_choice::ModelChoice,
 ];
 
 /// Apply the schema steps the session lacks, in one transaction.
@@ -429,6 +444,7 @@ async fn catch_up_start(
 /// A checkpoint ahead of the tail or of another version, undecodable events, database failures.
 pub async fn catch_up_extension_projections(
     db: &dyn Database,
+    session_id: SessionId,
     projections: &[&dyn ExtensionProjection],
     page_events: usize,
 ) -> SessionDbResult<u64> {
@@ -445,6 +461,9 @@ pub async fn catch_up_extension_projections(
             if checkpoint(db, projection.id()).await?.is_none() {
                 set_checkpoint(db, *projection, Some(tail)).await?;
             }
+            continue;
+        }
+        if next == 0 && seed_projection(db, session_id, *projection, tail).await? {
             continue;
         }
         while next <= tail {
@@ -473,6 +492,30 @@ pub async fn catch_up_extension_projections(
         }
     }
     Ok(projected)
+}
+
+/// Let a projection without any projected event seed itself up to `tail`, in one transaction.
+async fn seed_projection(
+    db: &dyn Database,
+    session_id: SessionId,
+    projection: &dyn ExtensionProjection,
+    tail: u64,
+) -> SessionDbResult<bool> {
+    let tx = db.begin_transaction().await?;
+    let result = async {
+        let seeded = projection.seed(&*tx, session_id).await?;
+        if seeded {
+            set_checkpoint(&*tx, projection, Some(tail)).await?;
+        }
+        Ok(seeded)
+    }
+    .await;
+    if matches!(result, Ok(true)) {
+        tx.commit().await?;
+    } else {
+        let _ = tx.rollback().await;
+    }
+    result
 }
 
 /// Advance every projection's checkpoint to `sequence` in one statement.

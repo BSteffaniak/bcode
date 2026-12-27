@@ -1177,13 +1177,29 @@ Reads stay bounded and non-mutating, and never report an incomplete set:
   alone: the session still opens, attaches and reads. Tool calls are denied, and changing the model
   is refused, rather than judged as if no skill were active.
 
+### The model to return to after a skill
+
+The model changes of a session record whether the user, the configuration or a skill made them. The
+`model_choice` extension projection (version 1, schema step `model_choice.table`, table
+`model_choice`) keeps, in one row, the sequence of the last `model_changed` event that no skill made.
+Reading that choice is one row and one event, however many changes skills made since. When a skill
+that is in force started is the `activated_event_seq` of the `active_skills` projection.
+
+The projection records no storage feature. In a session that an older build wrote it is seeded on
+the next write open: the event-type index finds the event, and the checkpoint is set to the tail
+without a replay of the log. A checkpoint behind the tail is caught up like the others. Until then,
+a read looks at the model changes after the checkpoint, newest first, through the event-type index,
+and stops at the first that no skill made. A checkpoint ahead of the tail is an error, never a
+session without a choice.
+
 ### Automatic upgrade on open
 
 First load keeps its exclusive upgrade path and runs, in order, under maintenance ownership:
 
 1. migration of pre-feature-era storage into epoch `31` (with backup, as for every released edge);
 2. the missing schema steps of every feature this build maintains;
-3. backfill of new extension projections and catch-up of lagging ones.
+3. backfill of new extension projections, or their seed from indexed reads where one projection can
+   do that, and catch-up of lagging ones.
 
 Steps 2 and 3 are additive and run in one transaction without a backup. None of them records a
 feature or changes the contract row, so upgrading never narrows which builds can use the session.

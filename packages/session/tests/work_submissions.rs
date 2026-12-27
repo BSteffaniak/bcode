@@ -367,6 +367,7 @@ async fn a_session_that_never_held_queued_work_is_not_read_to_learn_so() {
     assert_eq!(db.pending_submissions(None, 8).await.unwrap().len(), 1);
     let projected = bcode_session::storage_upgrade::catch_up_extension_projections(
         db.database(),
+        session,
         bcode_session::storage_upgrade::EXTENSION_PROJECTIONS,
         8,
     )

@@ -932,6 +932,39 @@ impl SessionManager {
         Ok(event)
     }
 
+    /// Append `kinds` in order and in one transaction: either all of them are stored or none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when:
+    ///
+    /// * the session does not exist
+    /// * the events cannot be persisted
+    pub async fn append_events(
+        &self,
+        session_id: SessionId,
+        kinds: Vec<SessionEventKind>,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        Box::pin(self.ensure_session_loaded(session_id)).await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let kinds = kinds.into_iter().map(|kind| (kind, None)).collect();
+            let events = handle
+                .append_events(kinds, self.next_activity_timestamp_ms())
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, SessionError>((events, summary))
+        }
+        .await;
+        self.release_persistent_idle_session_resources(session_id)
+            .await;
+        let (events, summary) = outcome?;
+        for event in &events {
+            self.publish_committed_mutation(event.clone(), summary.clone());
+        }
+        Ok(events)
+    }
+
     /// Commit an import record and the imported history after it in one transaction.
     ///
     /// Subscribers are notified of each event after the commit, no faster than they follow.
@@ -954,7 +987,7 @@ impl SessionManager {
         let outcome = async {
             let handle = self.session_handle(session_id).await?;
             let events = handle
-                .append_imported_events(events, self.next_activity_timestamp_ms())
+                .append_events(events, self.next_activity_timestamp_ms())
                 .await?;
             let summary = handle.summary().await?;
             Ok::<_, SessionError>((events, summary))

@@ -66,6 +66,7 @@ pub(crate) mod db_context;
 pub(crate) mod db_contract;
 pub(crate) mod db_durable_interaction_storage;
 pub(crate) mod db_event_store;
+pub(crate) mod db_model_choice;
 mod db_path;
 pub(crate) mod db_projection;
 pub(crate) mod db_projection_row;
@@ -1890,7 +1891,7 @@ impl SessionManager {
             reasoning_by_model: BTreeMap::new(),
             reasoning_by_model_order: Vec::new(),
             current_agent: None,
-            active_skills: Some(BTreeSet::new()),
+            active_skills: Some(BTreeMap::new()),
             latest_compaction_sequence: None,
             context_epoch: 0,
             context_occupancy: None,
@@ -3731,7 +3732,46 @@ impl SessionManager {
         &self,
         session_id: SessionId,
     ) -> Result<BTreeSet<bcode_skill_models::SkillId>, SessionError> {
-        self.session_handle(session_id).await?.active_skills().await
+        Ok(self
+            .active_skill_activations(session_id)
+            .await?
+            .into_keys()
+            .collect())
+    }
+
+    /// Return the skills active in the session, each with the sequence of the event that
+    /// activated it last.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::active_skills`].
+    pub async fn active_skill_activations(
+        &self,
+        session_id: SessionId,
+    ) -> Result<BTreeMap<bcode_skill_models::SkillId, u64>, SessionError> {
+        self.session_handle(session_id)
+            .await?
+            .active_skill_activations()
+            .await
+    }
+
+    /// Return the last model change that no skill made, or `None` when there is none.
+    ///
+    /// The read is bounded: a projection keeps the event's sequence. Where an older build appended
+    /// after it, only the model changes since are looked at.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] when the session does not exist, or a storage error when
+    /// the choice cannot be read, which never means that there is none.
+    pub async fn last_model_choice(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<SessionEvent>, SessionError> {
+        self.session_handle(session_id)
+            .await?
+            .last_model_choice()
+            .await
     }
 
     /// Return whether the actor currently holds a runtime lease.

@@ -6,7 +6,7 @@
 //! event-type index, which touches only skill activations and deactivations, so a read never
 //! replays or mutates the session, and never reports an incomplete set.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use bcode_session_models::{SessionEvent, SessionEventKind, SessionId};
 use bcode_skill_models::SkillId;
@@ -140,14 +140,14 @@ async fn latest_by_skill(
     }
 }
 
-/// The skills active at the canonical tail.
+/// The skills active at the canonical tail, each with the sequence of its last activation.
 ///
 /// # Errors
 /// A checkpoint ahead of the tail, malformed rows or events, or database failures.
 pub async fn active_skills(
     db: &dyn Database,
     session_id: SessionId,
-) -> SessionDbResult<BTreeSet<SkillId>> {
+) -> SessionDbResult<BTreeMap<SkillId, u64>> {
     // The checkpoint first: another daemon may append between these reads, and history only
     // grows, so a tail read later is behind the checkpoint only when the projection is wrong.
     let checkpoint = maintained_through(db, &ActiveSkills).await?;
@@ -189,5 +189,5 @@ pub async fn active_skills(
                 .is_none_or(|deactivated_at| deactivated_at < activated_at)
         });
     }
-    Ok(activated.into_keys().collect())
+    Ok(activated)
 }

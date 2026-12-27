@@ -5332,6 +5332,12 @@ impl ModelSelectionSource {
     pub const fn is_sticky(self) -> bool {
         matches!(self, Self::UserExplicit)
     }
+
+    /// Return whether a skill made the selection, so that it ends with the skill.
+    #[must_use]
+    pub const fn is_from_skill(self) -> bool {
+        matches!(self, Self::SkillRequired | Self::SkillPreferred)
+    }
 }
 
 /// Provider and model pair that scopes a remembered reasoning selection.

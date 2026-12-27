@@ -1767,6 +1767,7 @@ impl SessionDb {
             .await?;
         crate::storage_upgrade::catch_up_extension_projections(
             &**db.db,
+            session_id,
             crate::storage_upgrade::EXTENSION_PROJECTIONS,
             crate::storage_upgrade::CATCH_UP_PAGE_EVENTS,
         )
@@ -4075,6 +4076,7 @@ impl SessionDb {
         .await?;
         crate::storage_upgrade::catch_up_extension_projections(
             &**self.db,
+            self.session_id,
             crate::storage_upgrade::EXTENSION_PROJECTIONS,
             crate::storage_upgrade::CATCH_UP_PAGE_EVENTS,
         )
@@ -4588,7 +4590,28 @@ impl SessionDb {
     pub async fn active_skills(
         &self,
     ) -> SessionDbResult<std::collections::BTreeSet<bcode_skill_models::SkillId>> {
+        Ok(self.active_skill_activations().await?.into_keys().collect())
+    }
+
+    /// Return the skills active at the canonical tail, each with the sequence of the event that
+    /// activated it last, without replaying history.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the projection is ahead of history, or rows cannot be read.
+    pub async fn active_skill_activations(
+        &self,
+    ) -> SessionDbResult<BTreeMap<bcode_skill_models::SkillId, u64>> {
         crate::db_active_skills::active_skills(&**self.db, self.session_id).await
+    }
+
+    /// Return the last model change that no skill made, without replaying history.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the projection is ahead of history, or rows cannot be read.
+    pub async fn last_model_choice(&self) -> SessionDbResult<Option<SessionEvent>> {
+        crate::db_model_choice::last_model_choice(&**self.db, self.session_id).await
     }
 
     /// The active skills for a session's loaded state, or `None` when they cannot be read.
@@ -4596,8 +4619,8 @@ impl SessionDb {
     /// The session stays usable without them; only asking for its active skills fails.
     pub(crate) async fn loadable_active_skills(
         &self,
-    ) -> Option<std::collections::BTreeSet<bcode_skill_models::SkillId>> {
-        self.active_skills()
+    ) -> Option<BTreeMap<bcode_skill_models::SkillId, u64>> {
+        self.active_skill_activations()
             .await
             .inspect_err(|error| {
                 tracing::warn!(session_id = %self.session_id, %error, "active skills are unreadable");

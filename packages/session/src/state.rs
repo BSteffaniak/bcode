@@ -85,9 +85,9 @@ pub struct SessionState {
         BTreeMap<bcode_session_models::ModelScopeKey, RememberedReasoning>,
     pub(crate) reasoning_by_model_order: Vec<bcode_session_models::ModelScopeKey>,
     pub(crate) current_agent: Option<String>,
-    /// Skills activated and not deactivated since, as of the event before `next_sequence`.
-    /// `None` when the stored set could not be read.
-    pub(crate) active_skills: Option<BTreeSet<bcode_skill_models::SkillId>>,
+    /// Skills activated and not deactivated since, each with the sequence of its last activation, as
+    /// of the event before `next_sequence`. `None` when the stored set could not be read.
+    pub(crate) active_skills: Option<BTreeMap<bcode_skill_models::SkillId, u64>>,
     pub(crate) latest_compaction_sequence: Option<u64>,
     pub(crate) context_epoch: u64,
     pub(crate) context_occupancy: Option<bcode_session_models::RequestContextOccupancy>,
@@ -163,7 +163,7 @@ impl SessionState {
             reasoning_by_model: BTreeMap::new(),
             reasoning_by_model_order: Vec::new(),
             current_agent: None,
-            active_skills: Some(BTreeSet::new()),
+            active_skills: Some(BTreeMap::new()),
             latest_compaction_sequence: None,
             context_epoch: 0,
             context_occupancy: None,
@@ -183,7 +183,7 @@ impl SessionState {
 
     pub(crate) fn from_db_state(
         state: db::SessionDbState,
-        active_skills: Option<BTreeSet<bcode_skill_models::SkillId>>,
+        active_skills: Option<BTreeMap<bcode_skill_models::SkillId, u64>>,
         created_at_ms: u64,
         updated_at_ms: u64,
     ) -> Self {
@@ -486,7 +486,7 @@ impl SessionState {
             }
             SessionEventKind::SkillActivated { skill_id, .. } => {
                 if let Some(active) = &mut self.active_skills {
-                    active.insert(skill_id.clone());
+                    active.insert(skill_id.clone(), event.sequence);
                 }
             }
             SessionEventKind::SkillDeactivated { skill_id, .. } => {

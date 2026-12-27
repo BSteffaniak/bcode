@@ -230,7 +230,7 @@ use bcode_session_models::{
     SessionHistoryDirection, SessionHistoryPage, SessionHistoryQuery, SessionHistoryWindow,
     SessionId, SessionInputHistoryPage, SessionInspectionPage, SessionInspectionQuery, WorkId,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::RwLock;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -672,12 +672,12 @@ impl SessionHandle {
         .await?
     }
 
-    pub(crate) async fn append_imported_events(
+    pub(crate) async fn append_events(
         &self,
         events: Vec<(SessionEventKind, Option<SessionEventProvenance>)>,
         activity_timestamp_ms: u64,
     ) -> Result<Vec<SessionEvent>, SessionError> {
-        self.send(|reply| SessionCommand::AppendImportedEvents {
+        self.send(|reply| SessionCommand::AppendEvents {
             events,
             activity_timestamp_ms,
             reply,
@@ -1624,10 +1624,14 @@ impl SessionHandle {
         self.send(SessionCommand::CurrentAgentSelection).await
     }
 
-    pub async fn active_skills(
+    pub async fn active_skill_activations(
         &self,
-    ) -> Result<BTreeSet<bcode_skill_models::SkillId>, SessionError> {
+    ) -> Result<BTreeMap<bcode_skill_models::SkillId, u64>, SessionError> {
         self.send(SessionCommand::ActiveSkills).await?
+    }
+
+    pub async fn last_model_choice(&self) -> Result<Option<SessionEvent>, SessionError> {
+        self.send(SessionCommand::LastModelChoice).await?
     }
 
     pub async fn set_current_agent(&self, agent_id: String) -> Result<(), SessionError> {
@@ -1959,7 +1963,7 @@ enum SessionCommand {
         activity_timestamp_ms: u64,
         reply: oneshot::Sender<Result<Vec<SessionEvent>, SessionError>>,
     },
-    AppendImportedEvents {
+    AppendEvents {
         events: Vec<(SessionEventKind, Option<SessionEventProvenance>)>,
         activity_timestamp_ms: u64,
         reply: oneshot::Sender<Result<Vec<SessionEvent>, SessionError>>,
@@ -2212,7 +2216,8 @@ enum SessionCommand {
         fail_fast: bool,
     },
     CurrentRuntimeSelection(oneshot::Sender<crate::SessionRuntimeSelection>),
-    ActiveSkills(oneshot::Sender<Result<BTreeSet<bcode_skill_models::SkillId>, SessionError>>),
+    ActiveSkills(oneshot::Sender<Result<BTreeMap<bcode_skill_models::SkillId, u64>, SessionError>>),
+    LastModelChoice(oneshot::Sender<Result<Option<SessionEvent>, SessionError>>),
     CurrentModelSelection(oneshot::Sender<(Option<String>, Option<String>)>),
     CurrentReasoningSelection(oneshot::Sender<(Option<String>, Option<String>)>),
     RememberedReasoningForModel {
@@ -2570,14 +2575,13 @@ impl SessionActor {
                     .await,
                 );
             }
-            SessionCommand::AppendImportedEvents {
+            SessionCommand::AppendEvents {
                 events,
                 activity_timestamp_ms,
                 reply,
             } => {
-                let _ = reply.send(
-                    Box::pin(self.append_imported_events(events, activity_timestamp_ms)).await,
-                );
+                let _ =
+                    reply.send(Box::pin(self.append_events(events, activity_timestamp_ms)).await);
             }
             command => return Box::pin(self.handle_read_command(command)).await,
         }
@@ -2722,7 +2726,7 @@ impl SessionActor {
             | SessionCommand::RepriceUsage { .. }
             | SessionCommand::AppendUsage { .. }
             | SessionCommand::ResolvePermissionBatch { .. }
-            | SessionCommand::AppendImportedEvents { .. }
+            | SessionCommand::AppendEvents { .. }
             | SessionCommand::AppendEvent { .. }
             | SessionCommand::RecordChildTransition { .. }
             | SessionCommand::GuardedAppend { .. }
@@ -3682,6 +3686,10 @@ impl SessionActor {
             }),
             SessionCommand::CurrentAgentSelection(reply) => Box::pin(async move {
                 let _ = reply.send(self.state.current_agent.clone());
+                false
+            }),
+            SessionCommand::LastModelChoice(reply) => Box::pin(async move {
+                let _ = reply.send(self.last_model_choice().await);
                 false
             }),
             SessionCommand::ActiveSkills(reply) => Box::pin(async move {
@@ -4930,17 +4938,23 @@ impl SessionActor {
         Ok(events.into_iter().map(|(event, _)| event).collect())
     }
 
-    /// Commit an import record and the history after it together.
-    async fn append_imported_events(
+    /// Commit several events together. The history after an import record is an imported one.
+    async fn append_events(
         &mut self,
         events: Vec<(SessionEventKind, Option<SessionEventProvenance>)>,
         activity_timestamp_ms: u64,
     ) -> Result<Vec<SessionEvent>, SessionError> {
         self.ensure_ownership()?;
+        let imported = matches!(
+            events.first(),
+            Some((SessionEventKind::SessionImported { .. }, _))
+        );
         let Some(store) = self.store.clone() else {
             let mut appended = Vec::with_capacity(events.len());
             for (mut kind, provenance) in events {
-                rebase_imported_compaction(&mut kind, self.state.next_sequence);
+                if imported {
+                    rebase_imported_compaction(&mut kind, self.state.next_sequence);
+                }
                 appended.push(
                     self.append_event(kind, provenance, activity_timestamp_ms)
                         .await?,
@@ -4957,7 +4971,9 @@ impl SessionActor {
         let mut batch = Vec::with_capacity(events.len());
         for (mut kind, provenance) in events {
             crate::ensure_durable_session_event_kind(&kind, Some(&metrics))?;
-            rebase_imported_compaction(&mut kind, sequence);
+            if imported {
+                rebase_imported_compaction(&mut kind, sequence);
+            }
             let timestamp_ms = provenance
                 .as_ref()
                 .and_then(|provenance| provenance.source_timestamp_ms)
@@ -4966,7 +4982,7 @@ impl SessionActor {
             event.sequence = sequence;
             event.provenance = provenance;
             sequence = sequence.checked_add(1).ok_or_else(|| {
-                SessionError::EventSerialization("import sequence overflow".into())
+                SessionError::EventSerialization("event sequence overflow".into())
             })?;
             batch.push((event, Some(timestamp_ms)));
         }
@@ -6406,18 +6422,33 @@ impl SessionActor {
     /// loaded. The projection answers then, and when no set could be loaded.
     async fn active_skills(
         &mut self,
-    ) -> Result<BTreeSet<bcode_skill_models::SkillId>, SessionError> {
+    ) -> Result<BTreeMap<bcode_skill_models::SkillId, u64>, SessionError> {
         let loaded_through = self.state.next_sequence.checked_sub(1);
         let loaded = self.state.active_skills.clone();
         if let Some(db) = self.existing_session_db().await? {
             return match loaded {
                 Some(active) if db.last_event_sequence().await? == loaded_through => Ok(active),
-                _ => Ok(db.active_skills().await?),
+                _ => Ok(db.active_skill_activations().await?),
             };
         }
         loaded
             .filter(|_| self.store.is_none())
             .ok_or(SessionError::NotFound(self.state.summary.id))
+    }
+
+    /// The last model change that no skill made.
+    async fn last_model_choice(&mut self) -> Result<Option<SessionEvent>, SessionError> {
+        if let Some(db) = self.existing_session_db().await? {
+            return Ok(db.last_model_choice().await?);
+        }
+        if let Some(events) = &self.state.events {
+            return Ok(events
+                .iter()
+                .rev()
+                .find(|event| crate::db_model_choice::is_choice(&event.kind))
+                .cloned());
+        }
+        Err(SessionError::NotFound(self.state.summary.id))
     }
 
     /// The database, once its input history is known to reach the canonical tail.
