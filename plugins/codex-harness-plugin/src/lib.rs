@@ -1000,6 +1000,15 @@ impl PluginState {
         key: Option<&str>,
         selection: Option<&bcode_harness_models::HarnessModelSelection>,
     ) -> Result<HarnessServiceResponseKind, CodexError> {
+        // Without a native session (closed, or its open failed) the owner is only a record of its
+        // generation, which a later one replaces.
+        if self.owners.get(&open.session_id).is_some_and(|owner| {
+            owner.instance == *instance
+                && owner.session.is_none()
+                && owner.open.generation < open.generation
+        }) {
+            self.owners.remove(&open.session_id);
+        }
         if let Some(owner) = self.owners.get(&open.session_id) {
             if owner.instance != *instance
                 || owner.open != *open
@@ -1605,6 +1614,60 @@ mod tests {
             host: bcode_plugin_sdk::InvocationHostPort::default(),
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
         }
+    }
+
+    /// A conversation goes on in a new app-server after the old one was closed, without a restart
+    /// of the daemon.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_generation_reopens_a_closed_session() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("fake-codex");
+        std::fs::write(&executable, include_str!("../tests/fixtures/app_server.py")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let home = directory.path().join("home").to_str().unwrap().to_owned();
+        let mut instance = inspect().instance;
+        instance.executable = executable.to_str().unwrap().to_owned();
+        instance.config_namespace.clone_from(&home);
+        instance.auth.credential_namespace = home;
+        let open = |generation: u64, resume: Option<HarnessSessionBinding>| HarnessOpenRequest {
+            context: None,
+            open_id: format!("open-{generation}"),
+            session_id: "session".into(),
+            generation,
+            working_directory: directory.path().to_str().unwrap().to_owned(),
+            resume,
+            parent_assistance: None,
+            bridged_tools: Vec::new(),
+        };
+        let mut state = PluginState::default();
+        let opened = |state: &mut PluginState, open: &HarnessOpenRequest| match state
+            .handle_open(&instance, open, None, None)?
+        {
+            HarnessServiceResponseKind::Opened { response } => Ok(response),
+            other => panic!("expected Opened, got {other:?}"),
+        };
+        let first = open(1, None);
+        let binding = opened(&mut state, &first).unwrap();
+        let resumed = HarnessSessionBinding {
+            generation: 2,
+            ..binding.clone()
+        };
+        let second = open(2, Some(resumed.clone()));
+        // Not while the first app-server is in use.
+        assert_eq!(opened(&mut state, &second), Err(CodexError::Stale));
+
+        let close = HarnessControlRequest {
+            target: HarnessSessionTarget::Confirmed { session: binding },
+            mutation_id: "close".into(),
+            expected_submission_id: None,
+        };
+        state.handle_close(&instance, &close).unwrap();
+        assert_eq!(opened(&mut state, &first), Err(CodexError::Uncertain));
+        assert_eq!(opened(&mut state, &second), Ok(resumed.clone()));
+        assert_eq!(opened(&mut state, &second), Ok(resumed));
+        assert_eq!(opened(&mut state, &first), Err(CodexError::Stale));
     }
 
     fn inspect() -> HarnessRequest {
