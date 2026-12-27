@@ -1346,10 +1346,12 @@ mod ephemeral_exchange_tests {
     type PendingExchanges =
         Arc<std::sync::Mutex<Vec<bcode_session_models::PendingToolExchangeSummary>>>;
 
-    /// A daemon with a session that has no durable interaction, whatever `pending` lists.
+    /// A daemon whose sessions have no durable interaction, whatever `pending` lists. The records of
+    /// the session `unreadable` cannot be read.
     async fn serve_ephemeral_exchanges(
         listener: bcode_ipc::LocalIpcListener,
         pending: PendingExchanges,
+        unreadable: Option<SessionId>,
     ) {
         let digest = bcode_daemon_lifecycle::current_executable_identity()
             .expect("test executable identity")
@@ -1359,7 +1361,13 @@ mod ephemeral_exchange_tests {
             let (pending, digest) = (Arc::clone(&pending), digest.clone());
             tokio::spawn(async move {
                 while let Ok(envelope) = bcode_ipc::recv_envelope(&mut stream).await {
-                    let response = match bcode_ipc::decode_request(&envelope.payload).unwrap() {
+                    let request = bcode_ipc::decode_request(&envelope.payload).unwrap();
+                    let refused = matches!(
+                        &request,
+                        bcode_ipc::Request::DurableInteractionControllers { session_id, .. }
+                            if Some(*session_id) == unreadable
+                    );
+                    let response = match request {
                         bcode_ipc::Request::Hello { .. } => bcode_ipc::ResponsePayload::Hello {
                             protocol_version: bcode_ipc::ProtocolVersion::current(),
                             client_id: bcode_session_models::ClientId::new(),
@@ -1416,11 +1424,16 @@ mod ephemeral_exchange_tests {
                         }
                         other => panic!("unexpected request {other:?}"),
                     };
-                    let reply = bcode_ipc::response_envelope(
-                        envelope.request_id,
-                        &bcode_ipc::Response::Ok(response),
-                    )
-                    .unwrap();
+                    let response = if refused {
+                        bcode_ipc::Response::Err(bcode_ipc::ErrorResponse::new(
+                            "interaction_controller_conflict",
+                            "conflict",
+                        ))
+                    } else {
+                        bcode_ipc::Response::Ok(response)
+                    };
+                    let reply =
+                        bcode_ipc::response_envelope(envelope.request_id, &response).unwrap();
                     if bcode_ipc::send_envelope(&mut stream, &reply).await.is_err() {
                         break;
                     }
@@ -1445,69 +1458,112 @@ mod ephemeral_exchange_tests {
         (directory, endpoint, listener)
     }
 
-    #[tokio::test]
-    async fn a_pending_question_without_a_durable_record_is_shown_and_answered() {
-        let (parent, child) = (SessionId::new(), SessionId::new());
-        let route = bcode_session_models::ExecutionInteractionRoute {
-            version: 1,
-            destination_session_id: parent,
-        };
-        let pending: PendingExchanges = Arc::new(Mutex::new(vec![
-            bcode_session_models::PendingToolExchangeSummary {
-                interaction_route: Some(route),
-                session_id: child,
-                request: bcode_session_models::ToolExchangeRequest {
-                    invocation_id: "bridged-call".to_owned(),
-                    exchange_id: "asked".to_owned(),
-                    producer_id: "test.input".to_owned(),
-                    schema: "test.input.request".to_owned(),
-                    schema_version: 1,
-                    payload: serde_json::json!({}),
-                    response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
-                },
-                background: false,
-                native_request: None,
+    /// A question of `child` that also surfaces in `parent`.
+    fn question(
+        exchange_id: &str,
+        child: SessionId,
+        parent: SessionId,
+    ) -> bcode_session_models::PendingToolExchangeSummary {
+        bcode_session_models::PendingToolExchangeSummary {
+            interaction_route: Some(bcode_session_models::ExecutionInteractionRoute {
+                version: 1,
+                destination_session_id: parent,
+            }),
+            session_id: child,
+            request: bcode_session_models::ToolExchangeRequest {
+                invocation_id: "bridged-call".to_owned(),
+                exchange_id: exchange_id.to_owned(),
+                producer_id: "test.input".to_owned(),
+                schema: "test.input.request".to_owned(),
+                schema_version: 1,
+                payload: serde_json::json!({}),
+                response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
             },
-        ]));
-        let (_directory, endpoint, listener) = private_listener();
-        let daemon = tokio::spawn(serve_ephemeral_exchanges(listener, Arc::clone(&pending)));
-        let app = HyperChadAppState::new(BcodeClient::new(endpoint), "test-token");
-        let shown = |session_id| {
-            let app = app.clone();
-            async move {
-                let mut view = SessionView::new();
-                hydrate_pending_interactions(
-                    &app.client,
-                    session_id,
-                    &mut view,
-                    &app.interaction_controllers,
-                )
-                .await
-                .unwrap();
-                view.snapshot()
-                    .interactions
-                    .iter()
-                    .map(|interaction| interaction.interaction_id.clone())
-                    .collect::<Vec<_>>()
-            }
-        };
-        assert_eq!(shown(child).await, ["asked"]);
-        assert_eq!(shown(SessionId::new()).await, [] as [String; 0]);
+            background: false,
+            native_request: None,
+        }
+    }
 
-        // The session that delegated the work shows and answers it too.
-        assert_eq!(shown(parent).await, ["asked"]);
-        let form = InteractionForm {
-            session_id: parent.to_string(),
-            interaction_id: "asked".to_owned(),
+    /// The interactions on the page of a session.
+    async fn shown(
+        app: &HyperChadAppState,
+        session_id: SessionId,
+    ) -> Result<Vec<String>, ClientError> {
+        let mut view = SessionView::new();
+        hydrate_pending_interactions(
+            &app.client,
+            session_id,
+            &mut view,
+            &app.interaction_controllers,
+        )
+        .await?;
+        let interactions = &view.snapshot().interactions;
+        Ok(interactions
+            .iter()
+            .map(|interaction| interaction.interaction_id.clone())
+            .collect())
+    }
+
+    fn answer(session_id: SessionId, exchange_id: &str) -> InteractionForm {
+        InteractionForm {
+            session_id: session_id.to_string(),
+            interaction_id: exchange_id.to_owned(),
             kind: InteractionInputKind::Submit,
             control_id: None,
             value: Some(r#"{"way": "right"}"#.to_owned()),
             value_is_json: true,
             direction: None,
-        };
-        let answered = app.deliver_interaction(parent, &form).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_question_without_a_durable_record_is_shown_and_answered() {
+        let (parent, child) = (SessionId::new(), SessionId::new());
+        let pending: PendingExchanges =
+            Arc::new(Mutex::new(vec![question("asked", child, parent)]));
+        let (_directory, endpoint, listener) = private_listener();
+        let daemon = tokio::spawn(serve_ephemeral_exchanges(listener, pending, None));
+        let app = HyperChadAppState::new(BcodeClient::new(endpoint), "test-token");
+        assert_eq!(shown(&app, child).await.unwrap(), ["asked"]);
+        assert_eq!(
+            shown(&app, SessionId::new()).await.unwrap(),
+            [] as [String; 0]
+        );
+
+        // The session that delegated the work shows and answers it too.
+        assert_eq!(shown(&app, parent).await.unwrap(), ["asked"]);
+        let answered = app
+            .deliver_interaction(parent, &answer(parent, "asked"))
+            .await;
         assert_eq!(answered, Ok("interaction submitted"));
-        assert_eq!(shown(child).await, [] as [String; 0]);
+        assert_eq!(shown(&app, child).await.unwrap(), [] as [String; 0]);
+        daemon.abort();
+    }
+
+    #[tokio::test]
+    async fn a_child_with_unreadable_records_does_not_keep_its_parent_from_loading() {
+        let (parent, child, unreadable) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let pending: PendingExchanges = Arc::new(Mutex::new(vec![
+            question("unknown", unreadable, parent),
+            question("asked", child, parent),
+        ]));
+        let (_directory, endpoint, listener) = private_listener();
+        let daemon = tokio::spawn(serve_ephemeral_exchanges(
+            listener,
+            Arc::clone(&pending),
+            Some(unreadable),
+        ));
+        let app = HyperChadAppState::new(BcodeClient::new(endpoint), "test-token");
+        assert_eq!(shown(&app, parent).await.unwrap(), ["asked"]);
+
+        // It may be a durable question, so it is not answered like one without a record.
+        let refused = app
+            .deliver_interaction(parent, &answer(parent, "unknown"))
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(pending.lock().unwrap().len(), 2);
+        // The session's own records are still required.
+        assert!(shown(&app, unreadable).await.is_err());
         daemon.abort();
     }
 }
@@ -1965,7 +2021,7 @@ async fn discover_pending_interactions(
         .filter(|request| request.native_request.is_none() && request.is_addressed_to(session_id))
         .collect::<Vec<_>>();
     if let Some(durable) = durable {
-        exchanges = without_durable_record(&consumer, exchanges, &durable).await?;
+        exchanges = without_durable_record(&consumer, session_id, exchanges, &durable).await?;
         interaction_controllers
             .lock()
             .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?
@@ -2011,8 +2067,12 @@ async fn discover_pending_interactions(
 }
 
 /// The listed `exchanges` that have no durable record, neither among those `shown` nor elsewhere.
+///
+/// One of another session than `session_id` whose records cannot be read is left out: it may have a
+/// durable record, and must not keep this session from loading.
 async fn without_durable_record(
     consumer: &bcode_client::InteractionControllerConsumer,
+    session_id: SessionId,
     exchanges: Vec<bcode_session_models::PendingToolExchangeSummary>,
     shown: &[InteractionViewSummary],
 ) -> Result<Vec<bcode_session_models::PendingToolExchangeSummary>, ClientError> {
@@ -2021,14 +2081,22 @@ async fn without_durable_record(
         let exchange_id = pending.request.exchange_id.as_str();
         if shown
             .iter()
-            .all(|summary| summary.interaction_id != exchange_id)
-            && consumer
-                .find_durable_controller(pending.session_id, exchange_id)
-                .await
-                .map_err(durable_failure)?
-                .is_none()
+            .any(|summary| summary.interaction_id == exchange_id)
         {
-            found.push(pending);
+            continue;
+        }
+        match consumer
+            .find_durable_controller(pending.session_id, exchange_id)
+            .await
+        {
+            Ok(None) => found.push(pending),
+            Ok(Some(_)) => {}
+            Err(error) if pending.session_id != session_id => tracing::warn!(
+                "left out a question of {} in {session_id}: {}",
+                pending.session_id,
+                error.message()
+            ),
+            Err(error) => return Err(durable_failure(error)),
         }
     }
     Ok(found)
