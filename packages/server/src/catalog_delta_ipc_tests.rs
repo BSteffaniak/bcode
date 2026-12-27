@@ -34,13 +34,18 @@ async fn catalog_watch_names_changed_sessions_after_the_initial_snapshot() {
         .watch_session_catalog_with_scope(SessionDiscoveryScope::AllWorkingDirectories)
         .await
         .unwrap();
-    let snapshot = catalog.initial_snapshot().await.unwrap();
+    let mut snapshot = catalog.initial_snapshot().await.unwrap();
     assert!(
         snapshot
             .sessions
             .iter()
             .any(|session| session.id == watched.id)
     );
+    // A list read while startup work still searches the disk says so. The end of the search is
+    // then announced as a change that names no sessions, so wait for the complete list.
+    while snapshot.catalog_status == bcode_session_models::SessionCatalogStatus::Loading {
+        snapshot = catalog.next_snapshot().await.unwrap();
+    }
     // Rename the way the daemon does: the session manager's rename alone does not reach the
     // catalog. Startup work (the catalog backfill) may change the catalog too, before or after
     // the snapshot, so read changes up to the rename's revision; every one names its sessions,

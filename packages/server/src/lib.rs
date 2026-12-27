@@ -3290,6 +3290,8 @@ impl ServerState {
             }
         }));
 
+        // Before the first client is served, so that no list claims to be complete too early.
+        self.session_catalog.begin_native_scan().await;
         workers.push(self.start_catalog_backfill());
     }
 
@@ -3319,8 +3321,10 @@ impl ServerState {
             let result = tokio::select! {
                 biased;
                 _ = shutdown.recv() => return,
-                result = state.sessions.backfill_catalog() => result,
+                result = state.sessions.scan_catalog() => result,
             };
+            let ended = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+            state.session_catalog.finish_native_scan(ended).await;
             match result {
                 Ok(backfill) => {
                     for summary in backfill.sessions {

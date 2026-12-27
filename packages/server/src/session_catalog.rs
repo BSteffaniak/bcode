@@ -38,9 +38,23 @@ struct SessionCatalogInner {
     sources: BTreeMap<CatalogSourceKey, SourceCache>,
     import_plans: BTreeMap<PathBuf, Option<Vec<CatalogSourcePlan>>>,
     planning_generation: u64,
+    native_scan: NativeScan,
     retry_import_plans: BTreeMap<PathBuf, std::time::Instant>,
     /// Whether the user asked to look for importable sessions since the daemon started.
     imports_requested: bool,
+}
+
+/// The daemon's startup search for sessions on disk that `catalog.db` does not name.
+#[derive(Debug, Default)]
+enum NativeScan {
+    /// Finished, or never started because this process does not search.
+    #[default]
+    Settled,
+    Running {
+        /// A page said that it was not complete yet, so its reader waits for the end.
+        reported: bool,
+    },
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -174,10 +188,83 @@ impl SessionCatalog {
         self.revision_rx.clone()
     }
 
+    /// Say that pages of the primary location may miss sessions until [`Self::finish_native_scan`].
+    pub async fn begin_native_scan(&self) {
+        self.inner.lock().await.native_scan = NativeScan::Running { reported: false };
+    }
+
+    /// Record the end of the search, and announce it if a page was read while it ran.
+    pub async fn finish_native_scan(&self, result: Result<(), String>) {
+        let mut inner = self.inner.lock().await;
+        let ended = result.map_or_else(NativeScan::Failed, |()| NativeScan::Settled);
+        let before = std::mem::replace(&mut inner.native_scan, ended);
+        if matches!(before, NativeScan::Running { reported: true }) {
+            self.bump_revision(&mut inner);
+        }
+        drop(inner);
+    }
+
+    /// Status of a page of the primary location that is about to be read.
+    async fn native_scan_status(&self) -> SessionCatalogStatus {
+        match &mut self.inner.lock().await.native_scan {
+            NativeScan::Settled => SessionCatalogStatus::Loaded,
+            NativeScan::Running { reported } => {
+                *reported = true;
+                SessionCatalogStatus::Loading
+            }
+            NativeScan::Failed(error) => {
+                SessionCatalogStatus::Degraded(format!("sessions may be missing: {error}"))
+            }
+        }
+    }
+
     /// Return the current catalog revision without starting discovery or loading storage.
     #[must_use]
     pub fn revision(&self) -> u64 {
         *self.revision_rx.borrow()
+    }
+
+    /// Read the candidates of one location, and whether they are all there are.
+    async fn location_page(
+        &self,
+        state: &ServerState,
+        location: &NativeLocation,
+        after: Option<bcode_session_models::SessionCatalogPosition>,
+        include_boundary: bool,
+        limit: usize,
+    ) -> (
+        Vec<bcode_session::SessionDiscoveryCandidate>,
+        SessionCatalogStatus,
+    ) {
+        // Read the status first: a search that ends meanwhile has then added its sessions.
+        let (status, page) = if location.primary {
+            (
+                self.native_scan_status().await,
+                state
+                    .sessions
+                    .discovery_activity_page(after, include_boundary, limit)
+                    .await,
+            )
+        } else {
+            (
+                SessionCatalogStatus::Loaded,
+                bcode_session::SessionStore::new(&location.sessions_root)
+                    .discovery_activity_page(after, include_boundary, limit)
+                    .await,
+            )
+        };
+        let damaged = page.as_ref().map_or(true, |page| {
+            page.iter().any(|candidate| candidate.summary.is_none())
+        });
+        let status = if damaged {
+            SessionCatalogStatus::Degraded(
+                "native catalog metadata missing or unsupported; explicit maintenance required"
+                    .into(),
+            )
+        } else {
+            status
+        };
+        (page.unwrap_or_default(), status)
     }
 
     /// Read native candidates directly, without starting full catalog discovery.
@@ -220,24 +307,19 @@ impl SessionCatalog {
         let after = cursor.as_ref().and_then(|cursor| cursor.after);
         let mut candidates = Vec::new();
         let mut sources = Vec::new();
-        let mut degraded = false;
         for (index, location) in locations.iter().enumerate() {
             let include_boundary = cursor
                 .as_ref()
                 .is_some_and(|cursor| index > cursor.location_index);
-            let result = bcode_session::SessionStore::new(&location.sessions_root)
-                .discovery_activity_page(after, include_boundary, limit)
+            let (page, status) = self
+                .location_page(state, location, after, include_boundary, limit)
                 .await;
-            let damaged = result.map_or(true, |page| {
-                let damaged = page.iter().any(|candidate| candidate.summary.is_none());
-                candidates.extend(page.into_iter().map(|candidate| (index, candidate)));
-                damaged
-            });
-            degraded |= damaged;
+            candidates.extend(page.into_iter().map(|candidate| (index, candidate)));
             sources.push(SessionCatalogSourceStatus {
-                source_id: location.source_id(), display_name: location.display_name(),
+                source_id: location.source_id(),
+                display_name: location.display_name(),
                 updated_at_ms: 0,
-                status: if damaged { SessionCatalogStatus::Degraded("native catalog metadata missing or unsupported; explicit maintenance required".into()) } else { SessionCatalogStatus::Loaded },
+                status,
             });
         }
         if locations.is_empty() {
@@ -288,11 +370,7 @@ impl SessionCatalog {
         Ok(SessionCatalogPage {
             unclassified_origin_count,
             sessions,
-            catalog_status: if degraded || local_import_gap {
-                SessionCatalogStatus::Degraded("native catalog requires maintenance or local imports require the compatibility listing API".into())
-            } else {
-                SessionCatalogStatus::Loaded
-            },
+            catalog_status: page_status(&sources, local_import_gap),
             catalog_sources: sources,
             catalog_revision: revision,
             next_cursor,
@@ -838,6 +916,23 @@ impl SessionCatalog {
         }
         drop(inner);
         Some(changed.into_iter().collect())
+    }
+}
+
+/// Damage lasts, so it says more than a search that still runs.
+fn page_status(
+    sources: &[SessionCatalogSourceStatus],
+    local_import_gap: bool,
+) -> SessionCatalogStatus {
+    let any = |matches: fn(&SessionCatalogStatus) -> bool| {
+        sources.iter().any(|source| matches(&source.status))
+    };
+    if local_import_gap || any(|status| matches!(status, SessionCatalogStatus::Degraded(_))) {
+        SessionCatalogStatus::Degraded("native catalog requires maintenance or local imports require the compatibility listing API".into())
+    } else if any(|status| matches!(status, SessionCatalogStatus::Loading)) {
+        SessionCatalogStatus::Loading
+    } else {
+        SessionCatalogStatus::Loaded
     }
 }
 
@@ -1909,6 +2004,64 @@ mod tests {
                 .map(|summary| summary.id)
                 .collect::<Vec<_>>()
         );
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn global_pages_are_incomplete_until_the_startup_search_ends() {
+        use bcode_session_models::SessionCatalogStatus;
+        let root = tempfile::tempdir().unwrap();
+        let state = single_location_state(root.path());
+        let catalog = &state.session_catalog;
+        let status = || async {
+            let page = catalog
+                .page_with_scope(
+                    &state,
+                    bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories,
+                    bcode_session_models::SessionCatalogQuery::default(),
+                    None,
+                    2,
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.catalog_sources[0].status, page.catalog_status);
+            page.catalog_status
+        };
+        assert_eq!(status().await, SessionCatalogStatus::Loaded);
+
+        // Nobody waits for a search that ends unseen.
+        let before = catalog.revision();
+        catalog.begin_native_scan().await;
+        catalog.finish_native_scan(Ok(())).await;
+        assert_eq!(catalog.revision(), before);
+
+        catalog.begin_native_scan().await;
+        assert_eq!(status().await, SessionCatalogStatus::Loading);
+        assert_eq!(catalog.revision(), before);
+        catalog.finish_native_scan(Ok(())).await;
+        assert!(catalog.revision() > before, "the reader hears of the end");
+        assert_eq!(status().await, SessionCatalogStatus::Loaded);
+
+        catalog.begin_native_scan().await;
+        catalog.finish_native_scan(Err("unreadable".into())).await;
+        let page = catalog
+            .page_with_scope(
+                &state,
+                bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories,
+                bcode_session_models::SessionCatalogQuery::default(),
+                None,
+                2,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            page.catalog_status,
+            SessionCatalogStatus::Degraded(_)
+        ));
+        assert!(matches!(
+            &page.catalog_sources[0].status,
+            SessionCatalogStatus::Degraded(why) if why.contains("unreadable")
+        ));
         drop(state);
     }
 
