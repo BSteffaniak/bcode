@@ -21,6 +21,12 @@ bundled ones do.
 | `machine-snapshots/v1` | Copies of disks that are kept apart from their machines. |
 | `machine-actions/v1` | Runs the actions that it declared. |
 
+Beside these, `machine-credential/v1` in `machine-credentials.bpdl` is for the plugin that owns a service
+whose [credentials](machine-credentials.md) machines get. It describes the kind, says how one is made,
+checks one, and ends one: confirmed, only accepted, or by the user on a page. It is given a secret as the
+path of a private file, and must not show it, log it or pass it as an argument. What a machine does with
+the credential is up to `bcode machine`, which places `github` and `claude`.
+
 A plugin names those that it serves in its manifest. A plugin with only the first works: `create`,
 `start`, `stop`, `extend` and copies are then as the flags of `describe` say, and nothing else is offered.
 

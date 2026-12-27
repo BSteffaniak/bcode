@@ -86,6 +86,7 @@ provider.
 | `u`, `l`, `f` | send settings again, add layers, copy files to it or from it |
 | `R`, `B`, `D` | rename it, bring back one that does not answer, delete it |
 | `L` | what it used, and what its provider wrote down about it |
+| `T` | see, replace or revoke the [credentials of machines](../../docs/machine-credentials.md) |
 | `C`, `X` | keep a snapshot of its disk, delete a snapshot; `c` makes machines from one |
 | `space`, `*` | mark machines, so that one action is for all of them |
 | `/`, `b`, `n` | filter, group by state, provider, profile or repository, go to the next agent that needs somebody |
@@ -218,13 +219,13 @@ what `run` prints on a machine, the first megabyte is kept.
 
 ### Before something is lost
 
-`delete`, `logout` and `snapshot delete` always ask first. `stop` asks where an agent still works, may work
-or goes on by itself after a usage limit, where work was not pushed or Git could not tell, where a machine
-keeps nothing, or where its provider could not say what it can do. `recover` asks where an agent works.
-Every other command that changes something at a service, and an [action](#services), asks where the provider
-says that something is lost. `copy`, `sync`, `setup`, `add` and `prepare` ask where they replace files that
-[exist](#files) or were [changed on the machine](#what-a-machine-gets-from-you). The question tells what is
-lost on each machine:
+`delete`, `logout`, `snapshot delete`, `credentials replace`, `credentials revoke` and `--forget` always ask
+first. `stop` asks where an agent still works, may work or goes on by itself after a usage limit, where work
+was not pushed or Git could not tell, where a machine keeps nothing, or where its provider could not say what
+it can do. `recover` asks where an agent works. Every other command that changes something at a service, and
+an [action](#services), asks where the provider says that something is lost. `copy`, `sync`, `setup`, `add`
+and `prepare` ask where they replace files that [exist](#files) or were [changed on the
+machine](#what-a-machine-gets-from-you). The question tells what is lost on each machine:
 
 ```text
 $ bcode machine stop 'bm*'
@@ -406,12 +407,17 @@ bcode machine github-login
 This signs in with `gh` in your browser and saves a sign-in that machines share, apart from your
 own. It can work on your repositories and their workflows. A token piped in is saved instead, for
 example one limited to some repositories. Addresses such as `git@github.com:me/web` work there as
-well. `github-login --forget` deletes the saved sign-in; machines that have it keep it until your
-settings are sent to them again.
+well.
+
+`bcode machine credentials` shows which machines have it, `credentials replace github` gives them another
+one, and `credentials revoke github` ends it. `github-login --forget` only deletes the copy here: it stays
+valid, and machines keep it until your settings are sent to them again. See
+[Credentials of machines](../../docs/machine-credentials.md).
 
 Without it, machines get this computer's `gh` sign-in, but only when it could do no more than work on
 code. One that can delete repositories or administer an organization stays here, and `create` says
-so. A broker that names a `github` credential comes before both sign-ins. `github` decides otherwise: `"machine"` requires the separate one, `"host"` sends this
+so. Once a sign-in for machines was ended, they no longer get this computer's by themselves: sign in again with
+`github-login`, or choose `github = "host"`. A broker that names a `github` credential comes before both sign-ins. `github` decides otherwise: `"machine"` requires the separate one, `"host"` sends this
 computer's whatever it can do, `"broker"` uses the broker, and `"none"` sends nothing.
 
 ### Other credentials
@@ -722,8 +728,11 @@ it. The token lasts a year and any number of machines can use it at once.
   use the broker. `claude` in the configuration, or `--claude` for one machine, decides otherwise.
 * The machine holds the token itself, so every agent and program there can read it and use your
   plan. Deleting the machine does not end the token.
-* `claude-token --forget` deletes the saved copy only. Repeat `setup` with `--claude none` to take
-  it off a machine.
+* `bcode machine credentials` shows which machines have it. `credentials replace claude` gives them
+  another one, and `credentials revoke claude` leads you through ending it. See
+  [Credentials of machines](../../docs/machine-credentials.md).
+* `claude-token --forget` deletes the saved copy only: the token stays valid, and machines keep it.
+  Repeat `setup` with `--claude none` to take it off a machine.
 
 ## Adding a service
 

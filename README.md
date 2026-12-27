@@ -105,6 +105,7 @@ Start with the [plugin guide](docs/plugins.md) and the [dynamic plugin example](
 * [Session imports](docs/session-import-plugins.md)
 * [Managed external sessions](docs/managed-external-sessions.md)
 * [Providers of machines](docs/machine-providers.md)
+* [Credentials of machines](docs/machine-credentials.md)
 * [Reasoning presentation](docs/reasoning-presentation.md)
 * [Windows support](docs/windows-support.md)
 
