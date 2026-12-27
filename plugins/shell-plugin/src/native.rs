@@ -117,7 +117,7 @@ impl bcode_workflow_models::contract::step::v1::WorkflowStep for ShellPlugin {
             // A call that did not arrive through a host has no delivered configuration.
             let delivered = if cx.host().is_some() {
                 bcode_plugin_sdk::definition::product_invocation(cx)
-                    .map_err(|error| error.message().to_owned())?
+                    .map_err(|error| error.message)?
                     .config
             } else {
                 bcode_plugin_sdk::PluginConfigContext::default()

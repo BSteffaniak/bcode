@@ -24,7 +24,7 @@ use bcode_harness_models::{
     HarnessInstanceSelection, HarnessInstanceSetup, HarnessNativeSetup, HarnessNativeSetupRequest,
     HarnessPrepareCandidateResponseKind, HarnessPreparedInstance,
 };
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::ProductInvocationContext;
 use bmux_plugin_sdk::author::{self, Error};
 use serde::{Deserialize, Serialize};
 
@@ -152,14 +152,14 @@ fn admit(request: &impl Serialize, limit: usize) -> author::Result<()> {
 
 /// Serve `catalog`.
 pub(crate) fn serve_catalog(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
 ) -> Result<HarnessInstanceCatalog, Failure> {
     catalog(&context.config.config)
 }
 
 /// Serve `prepare`.
 pub(crate) fn serve_prepare(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     selection: HarnessInstanceSelection,
 ) -> author::Result<Result<HarnessPreparedInstance, Failure>> {
     admit(&selection, MAX_REQUEST_BYTES)?;
@@ -168,7 +168,7 @@ pub(crate) fn serve_prepare(
 
 /// Serve `prepare_setup`, whose adapter settings may use the configuration budget.
 pub(crate) fn serve_prepare_setup(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     request: HarnessNativeSetupRequest,
 ) -> author::Result<Result<HarnessNativeSetup, Failure>> {
     admit(&request, MAX_CONFIG_BYTES)?;

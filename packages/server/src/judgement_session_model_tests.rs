@@ -49,14 +49,7 @@ impl TurnFixture for FixtureProvider {
             return fake.run_turn(cx, request, events, cancellation).await;
         }
         CALLS.fetch_add(1, Ordering::SeqCst);
-        let host = bcode_plugin_sdk::definition::product_service_context(
-            cx,
-            PROVIDER,
-            "model-provider/v1",
-            "run-turn",
-            bcode_plugin_sdk::ServiceEventEmitter::default(),
-        )?
-        .host;
+        let host = bcode_plugin_sdk::definition::product_invocation(cx)?.host;
         let judged = host
             .invoke::<OptionalJudgeEndpoint>(&OptionalJudgeRequest {
                 request: self::request(OptionalRoute::Judgement, Feature::Recommendations).into(),

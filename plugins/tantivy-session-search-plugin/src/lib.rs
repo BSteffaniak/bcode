@@ -28,7 +28,6 @@ use bcode_session_search::{
     SessionSearchHit, SessionSearchLocator, SessionSearchRequest, SessionSearchResponse,
     SessionSearchStatus, TextMatchMode, classify_batch_delivery, contract,
 };
-use bmux_plugin_sdk::OperationId;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use ranking::{Interruption, SearchTime, Timed};
 use serde::{Deserialize, Serialize};
@@ -459,18 +458,11 @@ impl TantivySessionSearchPlugin {
     async fn run<T: Send + 'static>(
         &self,
         cx: &Call,
-        operation: OperationId,
         work: impl FnOnce(&TantivySearch, &ProviderConfig, &ServiceCancellation) -> author::Result<T>
         + Send
         + 'static,
     ) -> author::Result<T> {
-        let context = bcode_plugin_sdk::definition::product_service_context(
-            cx,
-            PLUGIN_ID,
-            contract::INTERFACE_ID_STR,
-            operation.as_str(),
-            ServiceEventEmitter::default(),
-        )?;
+        let context = bcode_plugin_sdk::definition::product_invocation(cx)?;
         let config = provider_config(&context)?;
         let provider = Arc::clone(&self.provider);
         self.runtime
@@ -481,9 +473,10 @@ impl TantivySessionSearchPlugin {
 }
 
 /// The settings of one call; the host's managed state root stores an index configured nowhere.
-fn provider_config(context: &NativeServiceContext) -> author::Result<ProviderConfig> {
+fn provider_config(context: &ProductInvocationContext) -> author::Result<ProviderConfig> {
     let mut config = context
-        .config_or_default::<ProviderConfig>()
+        .config
+        .typed_or_default::<ProviderConfig>()
         .map_err(|error| author::Error::service("invalid_configuration", error.to_string()))?;
     if config.storage_root.is_none() {
         config.storage_root.clone_from(&context.config.state_root);
@@ -501,10 +494,8 @@ impl SessionSearch for TantivySessionSearchPlugin {
     /// or the runtime cannot run the work, and `invalid_configuration` when the settings cannot
     /// be read or are invalid. Every other operation of this provider can fail in these ways too.
     async fn capabilities(&self, cx: &Call) -> author::Result<contract::SessionSearchCapabilities> {
-        self.run(cx, contract::OP_CAPABILITIES, |_, config, _| {
-            Ok(capabilities(config).into())
-        })
-        .await
+        self.run(cx, |_, config, _| Ok(capabilities(config).into()))
+            .await
     }
 
     /// The provider's lifecycle status and coverage. With a storage root configured, this opens
@@ -514,10 +505,8 @@ impl SessionSearch for TantivySessionSearchPlugin {
     ///
     /// Fails only in the ways common to every operation, listed on `capabilities`.
     async fn status(&self, cx: &Call) -> author::Result<contract::SessionSearchStatus> {
-        self.run(cx, contract::OP_STATUS, |provider, config, _| {
-            Ok(provider.status(config).into())
-        })
-        .await
+        self.run(cx, |provider, config, _| Ok(provider.status(config).into()))
+            .await
     }
 
     /// Search the index with a bounded portable query.
@@ -558,7 +547,7 @@ impl SessionSearch for TantivySessionSearchPlugin {
         cx: &Call,
         request: contract::SessionSearchRequest,
     ) -> author::Result<contract::SessionSearchResponse> {
-        self.run(cx, contract::OP_SEARCH, |provider, config, cancellation| {
+        self.run(cx, |provider, config, cancellation| {
             let request = SessionSearchRequest::try_from(request)
                 .map_err(|error| author::Error::service("invalid_request", error.to_string()))?;
             provider
@@ -590,15 +579,11 @@ impl SessionSearch for TantivySessionSearchPlugin {
         cx: &Call,
         request: contract::ApplySearchRecordsRequest,
     ) -> author::Result<contract::ApplySearchRecordsResponse> {
-        self.run(
-            cx,
-            contract::OP_APPLY_BATCH,
-            |provider, config, cancellation| {
-                provider
-                    .apply_batch(config, &request.into(), cancellation)
-                    .map(Into::into)
-            },
-        )
+        self.run(cx, |provider, config, cancellation| {
+            provider
+                .apply_batch(config, &request.into(), cancellation)
+                .map(Into::into)
+        })
         .await
     }
 
@@ -619,7 +604,7 @@ impl SessionSearch for TantivySessionSearchPlugin {
         cx: &Call,
         request: contract::RemoveSessionSearchRequest,
     ) -> author::Result<()> {
-        self.run(cx, contract::OP_REMOVE_SESSION, |provider, config, _| {
+        self.run(cx, |provider, config, _| {
             provider.remove_session(config, &request.into())
         })
         .await
@@ -644,7 +629,7 @@ impl SessionSearch for TantivySessionSearchPlugin {
         cx: &Call,
         request: contract::PurgeSessionSearchRequest,
     ) -> author::Result<()> {
-        self.run(cx, contract::OP_PURGE, |provider, config, _| {
+        self.run(cx, |provider, config, _| {
             provider.purge(config, &request.into())
         })
         .await
@@ -670,7 +655,7 @@ impl SessionSearch for TantivySessionSearchPlugin {
         cx: &Call,
         request: contract::RebuildSessionSearchRequest,
     ) -> author::Result<contract::RebuildSessionSearchResponse> {
-        self.run(cx, contract::OP_REBUILD, |provider, config, _| {
+        self.run(cx, |provider, config, _| {
             provider.rebuild(config, &request.into()).map(Into::into)
         })
         .await
@@ -2137,10 +2122,7 @@ bcode_plugin_sdk::declared_plugin!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcode_plugin_sdk::{
-        NativeServiceContext, PluginConfigContext, ServiceBridge, ServiceCancellation,
-        ServiceEventEmitter, ServiceRequest, TransientProgressLimits,
-    };
+    use bcode_plugin_sdk::{PluginConfigContext, ProductInvocationContext, ServiceCancellation};
     use bcode_session_search::{
         SearchCanonicalGeneration, SessionSearchFilters, SessionSearchQuery, SessionSearchRecord,
         SessionSearchSort,
@@ -2268,14 +2250,8 @@ mod tests {
         answer.as_ref().err().and_then(author::Error::service_code)
     }
 
-    fn service_context(configured_root: &Path, managed_root: &Path) -> NativeServiceContext {
-        NativeServiceContext {
-            plugin_id: PLUGIN_ID.to_owned(),
-            request: ServiceRequest {
-                interface_id: contract::INTERFACE_ID_STR.to_owned(),
-                operation: contract::OP_STATUS.as_str().to_owned(),
-                payload: Vec::new(),
-            },
+    fn service_context(configured_root: &Path, managed_root: &Path) -> ProductInvocationContext {
+        ProductInvocationContext {
             config: PluginConfigContext {
                 config: serde_json::json!({
                     "storage_root": configured_root,
@@ -2284,11 +2260,7 @@ mod tests {
                 state_root: Some(managed_root.to_path_buf()),
                 ..PluginConfigContext::default()
             },
-            events: ServiceEventEmitter::default(),
-            cancellation: ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
-            transient_progress_limits: TransientProgressLimits::default(),
+            ..Default::default()
         }
     }
 

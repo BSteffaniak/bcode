@@ -2418,13 +2418,7 @@ library = "libtest_wait_second.dylib"
             cx: &Call,
             _request: composer::contract::ComposerSearchRequest,
         ) -> author::Result<composer::contract::ComposerSnapshot> {
-            let context = bcode_plugin_sdk::definition::product_service_context(
-                cx,
-                "test.composer-wait",
-                composer::contract::INTERFACE_ID_STR,
-                composer::contract::OP_SEARCH.as_str(),
-                bcode_plugin_sdk::ServiceEventEmitter::default(),
-            )?;
+            let context = bcode_plugin_sdk::definition::product_invocation(cx)?;
             Err(nested_wait(&context.host).await)
         }
     }

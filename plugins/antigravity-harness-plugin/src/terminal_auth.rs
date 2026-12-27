@@ -10,7 +10,7 @@ use bcode_harness_models::{
     HarnessLoginMethod, HarnessLoginPlan, HarnessLoginReply, HarnessLoginRequest,
     HarnessNativeLoginState, HarnessSupportLevel, MAX_HARNESS_ID_BYTES,
 };
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::ProductInvocationContext;
 use bcode_provider_auth_models::managed::{AuthCustodyMode, AuthNamespace};
 use bmux_plugin_sdk::author;
 use std::collections::BTreeMap;
@@ -99,7 +99,7 @@ fn client_terminal_plan(
 /// Serve `prepare_login` for the generic terminal-auth interface.
 pub fn prepare_login(
     request: HarnessLoginRequest,
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
 ) -> author::Result<HarnessLoginReply> {
     if request.validate().is_err() {
         return Err(author::Error::service(
@@ -197,24 +197,14 @@ mod tests {
         instance.executable.clone_from(&executable);
         instance.config_namespace.clone_from(&home);
         instance.auth.credential_namespace.clone_from(&home);
-        let context = NativeServiceContext {
-            plugin_id: PLUGIN_ID.into(),
-            request: bcode_plugin_sdk::ServiceRequest {
-                interface_id: String::new(),
-                operation: String::new(),
-                payload: Vec::new(),
-            },
+        let context = ProductInvocationContext {
             config: bcode_plugin_sdk::PluginConfigContext {
                 config: serde_json::json!({"instances": {instance.instance_id.clone(): {
                     "executable": executable, "gemini_dir": home, "exact_version": "0.0.1"
                 }}}),
                 ..Default::default()
             },
-            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: bcode_plugin_sdk::ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+            ..Default::default()
         };
         let request = HarnessLoginRequest {
             schema_version: HARNESS_SCHEMA_VERSION,

@@ -212,12 +212,10 @@ impl Plugin for PagePlugin {
 
 /// The plugin configuration the host resolved for the invocation `cx` serves.
 fn configuration(cx: &Call) -> author::Result<PluginPageConfig> {
-    bcode_plugin_sdk::definition::product_invocation(cx)
-        .map_err(|error| author::Error::service("unavailable", error.message()))
-        .and_then(|invocation| {
-            PluginPageConfig::of(&invocation.config)
-                .map_err(|error| author::Error::service("invalid_configuration", error))
-        })
+    bcode_plugin_sdk::definition::product_invocation(cx).and_then(|invocation| {
+        PluginPageConfig::of(&invocation.config)
+            .map_err(|error| author::Error::service("invalid_configuration", error))
+    })
 }
 
 /// The page tools.

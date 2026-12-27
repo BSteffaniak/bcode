@@ -20,7 +20,7 @@ use bcode_feedback_models::{
     DETECTORS_CONFIG_KEY, MAX_NEW_PER_DAY_CONFIG_KEY, MAX_NEW_PER_SESSION_CONFIG_KEY,
     REVIEW_THRESHOLD_CONFIG_KEY, ReportPolicy, ReporterKind, clip,
 };
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::ProductInvocationContext;
 use serde_json::Value;
 
 /// The plugin's configuration table, as messages name it.
@@ -39,7 +39,7 @@ pub struct ConfiguredPolicy {
 
 /// The configured policy; absent and invalid values have their defaults.
 #[must_use]
-pub fn report_policy(context: &NativeServiceContext) -> ConfiguredPolicy {
+pub fn report_policy(context: &ProductInvocationContext) -> ConfiguredPolicy {
     let config = &context.config.config;
     let defaults = ReportPolicy::default();
     let mut problems = Vec::new();
@@ -122,7 +122,7 @@ fn value<T: std::fmt::Display>(
 /// # Errors
 /// A message naming the key when configuration turns them off.
 pub fn check_reports_enabled(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     kind: ReporterKind,
 ) -> Result<(), String> {
     let key = match kind {
@@ -140,7 +140,7 @@ pub fn check_reports_enabled(
 
 /// Whether `key` is set to `"off"`, `"disabled"`, `"false"` or `false`.
 #[must_use]
-pub fn switched_off(context: &NativeServiceContext, key: &str) -> bool {
+pub fn switched_off(context: &ProductInvocationContext, key: &str) -> bool {
     match context.config.config.get(key) {
         Some(Value::String(value)) => matches!(value.as_str(), "off" | "disabled" | "false"),
         Some(Value::Bool(enabled)) => !enabled,

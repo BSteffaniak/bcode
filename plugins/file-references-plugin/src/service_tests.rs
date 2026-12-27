@@ -4,8 +4,7 @@ use bcode_plugin_sdk::composer::{
 };
 use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
 use bcode_plugin_sdk::{
-    InvocationHost, InvocationHostPort, NestedCall, PluginConfigContext, ServiceCancellation,
-    ServiceOutcome,
+    InvocationHost, InvocationHostPort, NestedCall, ServiceCancellation, ServiceOutcome,
 };
 
 fn request() -> ComposerSearchRequest {
@@ -27,21 +26,8 @@ fn request() -> ComposerSearchRequest {
     }
 }
 
-fn context() -> NativeServiceContext {
-    NativeServiceContext {
-        plugin_id: "bcode.file-references".into(),
-        request: ServiceRequest {
-            interface_id: contract::INTERFACE_ID_STR.into(),
-            operation: contract::OP_SEARCH.as_str().into(),
-            payload: Vec::new(),
-        },
-        config: PluginConfigContext::default(),
-        events: ServiceEventEmitter::default(),
-        cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::default(),
-        host: bcode_plugin_sdk::InvocationHostPort::default(),
-        transient_progress_limits: TransientProgressLimits::default(),
-    }
+fn context() -> ProductInvocationContext {
+    ProductInvocationContext::default()
 }
 
 #[tokio::test]

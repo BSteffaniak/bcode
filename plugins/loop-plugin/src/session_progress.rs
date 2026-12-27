@@ -6,7 +6,7 @@
 use bcode_model::judgement::{
     self, Answer, Feature, OptionalRequest, OptionalResponse, Question, State,
 };
-use bcode_plugin_sdk::{InvocationHostPort, NativeServiceContext};
+use bcode_plugin_sdk::{InvocationHostPort, ProductInvocationContext};
 use bmux_plugin_sdk::author;
 use std::collections::BTreeMap;
 
@@ -188,7 +188,7 @@ fn apply_optional(input: &ProgressRequest, response: OptionalResponse) -> Progre
 /// [`MAX_INPUT_BYTES`] and [`MAX_OBSERVATIONS`], text is limited in bytes: 4096 for the
 /// objective, 1024 for a summary, 256 for the session ID and an action, 128 for a key.
 pub async fn respond(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     input: &ProgressRequest,
 ) -> author::Result<ProgressResponse> {
     if !valid(input) {
@@ -234,7 +234,6 @@ fn probabilities(response: &judgement::Response) -> Option<BTreeMap<&str, f64>> 
 mod tests {
     use super::*;
     use crate::test_host::{self, JudgeHost};
-    use bcode_plugin_sdk::loop_advisory::progress_contract;
 
     fn input(scope: ProgressScope) -> ProgressRequest {
         ProgressRequest {
@@ -536,11 +535,7 @@ mod tests {
                     })
                     .unwrap(),
                 );
-                let context = test_host::context(
-                    host.port(),
-                    progress_contract::INTERFACE_ID_STR,
-                    progress_contract::OP_OBSERVE.as_str(),
-                );
+                let context = test_host::context(host.port());
                 let response = respond(&context, &input).await.unwrap();
                 let asked = host.asked();
                 assert_eq!(asked.len(), 1);

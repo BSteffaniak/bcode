@@ -2,9 +2,8 @@
 use super::*;
 use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
 use bcode_plugin_sdk::{
-    InvocationHost, InvocationHostPort, NativeServiceContext, PluginConfigContext,
-    PluginCredentialError, PluginCredentialSelection, SensitiveCredential, ServiceBridge,
-    ServiceCancellation, ServiceRequest,
+    InvocationHost, InvocationHostPort, PluginCredentialError, PluginCredentialSelection,
+    ProductInvocationContext, SensitiveCredential, ServiceCancellation,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,24 +63,15 @@ fn configured() -> InstanceConfig {
     .expect("non-secret configuration")
 }
 
-fn context(grant: &Arc<Grant>) -> NativeServiceContext {
+fn context(grant: &Arc<Grant>) -> ProductInvocationContext {
     let cancellation = ServiceCancellation::default();
-    NativeServiceContext {
-        plugin_id: crate::PLUGIN_ID.into(),
-        request: ServiceRequest {
-            interface_id: bcode_harness_models::contract::INTERFACE_ID_STR.into(),
-            operation: "open".into(),
-            payload: Vec::new(),
-        },
-        config: PluginConfigContext::default(),
-        events: bcode_plugin_sdk::ServiceEventEmitter::default(),
+    ProductInvocationContext {
         cancellation: cancellation.clone(),
-        bridge: ServiceBridge::default(),
         host: InvocationHostPort::serving(
             Arc::clone(grant) as Arc<dyn InvocationHost>,
             cancellation,
         ),
-        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+        ..Default::default()
     }
 }
 
@@ -141,11 +131,6 @@ async fn selected_api_secret_enters_only_api_environment() {
     assert_eq!(
         options.environment.0["ANTHROPIC_API_KEY"],
         "synthetic-api-material"
-    );
-    assert!(
-        !serde_json::to_string(&context)
-            .unwrap()
-            .contains("synthetic-api-material")
     );
     assert!(!format!("{context:?}").contains("synthetic-api-material"));
     options.environment.0.clear();

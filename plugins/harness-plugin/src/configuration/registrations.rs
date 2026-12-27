@@ -5,7 +5,7 @@ use bcode_harness_models::{
     Registration, RegistrationCommit, RegistrationFailure, RegistrationResolution,
     RegistrationResolveRequest, RegistrationSnapshot,
 };
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::ProductInvocationContext;
 use bmux_plugin_sdk::author;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -85,7 +85,10 @@ fn validate(entry: &Registration) -> Result<(), RegistrationFailure> {
     }
     Ok(())
 }
-fn root(context: &NativeServiceContext, create: bool) -> Result<Option<Dir>, RegistrationFailure> {
+fn root(
+    context: &ProductInvocationContext,
+    create: bool,
+) -> Result<Option<Dir>, RegistrationFailure> {
     let Some(path) = &context.config.durable_state_root else {
         return if create { Err(invalid()) } else { Ok(None) };
     };
@@ -182,7 +185,7 @@ fn resolve(
 ///
 /// Whether a registered instance's adapter plugin is loaded is the host's decision: opening
 /// a child on an unavailable adapter is refused at admission.
-pub fn with_local_instances(context: &NativeServiceContext) -> serde_json::Value {
+pub fn with_local_instances(context: &ProductInvocationContext) -> serde_json::Value {
     let declared = &context.config.config;
     let merged = (|| {
         let snapshot = load(root(context, false)?.as_ref())?;
@@ -211,14 +214,14 @@ pub fn with_local_instances(context: &NativeServiceContext) -> serde_json::Value
 
 /// Serve `snapshot`.
 pub fn serve_snapshot(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
 ) -> Result<RegistrationSnapshot, RegistrationFailure> {
     load(root(context, false)?.as_ref())
 }
 
 /// Serve `resolve`.
 pub fn serve_resolve(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     request: RegistrationResolveRequest,
 ) -> author::Result<Result<RegistrationResolution, RegistrationFailure>> {
     super::admit(&request, super::MAX_CONFIG_BYTES)?;
@@ -228,7 +231,7 @@ pub fn serve_resolve(
 
 /// Serve `commit`.
 pub fn serve_commit(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     request: RegistrationCommit,
 ) -> author::Result<Result<RegistrationSnapshot, RegistrationFailure>> {
     super::admit(&request, super::MAX_CONFIG_BYTES)?;
@@ -237,7 +240,7 @@ pub fn serve_commit(
 
 /// Add or replace one reviewed registration if the stored state still has the reviewed revision.
 fn commit(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     request: RegistrationCommit,
 ) -> Result<RegistrationSnapshot, RegistrationFailure> {
     validate(&request.registration)?;
@@ -310,7 +313,7 @@ mod tests {
         serde_json::from_value(json!({"instance":{"instance_id":"claude", "plugin_id":"example.native", "executable":"/bin/native", "config_namespace":"/native", "auth":{"provider_id":"native", "profile":"native", "credential_namespace":"/native", "custody":"native_managed"}}, "adapter_settings":{"executable":"/bin/native","config_directory":"/native"}})).unwrap()
     }
     fn committed(
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
         request: &RegistrationCommit,
     ) -> Result<RegistrationSnapshot, RegistrationFailure> {
         serve_commit(context, request.clone()).unwrap()

@@ -16,9 +16,7 @@ use bcode_command::{
 use bcode_plugin_sdk::activation::{self, ActivationContributions};
 use bcode_plugin_sdk::categorization::contract as categories;
 use bcode_plugin_sdk::session_derivation::contract::{self as derivation, client};
-use bcode_plugin_sdk::{
-    InvocationHostPort, NestedServiceError, ServiceEventEmitter, TypedServiceEndpoint,
-};
+use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError, TypedServiceEndpoint};
 use bcode_session_models::{SESSION_DERIVATION_CONTRACT_VERSION, SessionDerivationOperationId};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,14 +65,8 @@ impl Commands for SessionDerivationPlugin {
         cx: &Call,
         request: InvokeCommandRequest,
     ) -> author::Result<InvokeCommandResponse> {
-        let context = bcode_plugin_sdk::definition::product_service_context(
-            cx,
-            PLUGIN_ID,
-            bcode_command::contract::INTERFACE_ID_STR,
-            bcode_command::contract::OP_INVOKE.as_str(),
-            ServiceEventEmitter::default(),
-        )?;
-        invoke_command(&context.host, request).await
+        let host = bcode_plugin_sdk::definition::product_invocation(cx)?.host;
+        invoke_command(&host, request).await
     }
 }
 
@@ -84,14 +76,8 @@ impl categories::v1::SessionCategorization for SessionDerivationPlugin {
         cx: &Call,
         request: categories::CategorizeRequest,
     ) -> author::Result<categories::CategorizeResponse> {
-        let context = bcode_plugin_sdk::definition::product_service_context(
-            cx,
-            PLUGIN_ID,
-            categories::INTERFACE_ID_STR,
-            categories::OP_CATEGORIZE.as_str(),
-            ServiceEventEmitter::default(),
-        )?;
-        Ok(categorization::categorize(&context.host, request).await)
+        let host = bcode_plugin_sdk::definition::product_invocation(cx)?.host;
+        Ok(categorization::categorize(&host, request).await)
     }
 
     fn rank(

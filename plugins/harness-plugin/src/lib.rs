@@ -32,14 +32,12 @@ use bcode_harness_models::{
 use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::definition::product_invocation;
 use bcode_plugin_sdk::{
-    InvocationHostPort, NativeServiceContext, ServiceEventEmitter, activation, child_outcome,
-    dispatch_notification,
+    InvocationHostPort, ProductInvocationContext, activation, child_outcome, dispatch_notification,
 };
 use bcode_tool::{
     ToolInvocationRequest, ToolInvocationResponse, ToolList, ToolPreparationRequest,
     ToolPreparationResponse,
 };
-use bmux_plugin_sdk::OperationId;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Error, Plugin};
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -85,17 +83,9 @@ impl HarnessPlugin {
     async fn run<T: Send + 'static>(
         &self,
         cx: &Call,
-        interface: &str,
-        operation: OperationId,
-        work: impl FnOnce(&NativeServiceContext) -> author::Result<T> + Send + 'static,
+        work: impl FnOnce(&ProductInvocationContext) -> author::Result<T> + Send + 'static,
     ) -> author::Result<T> {
-        let context = bcode_plugin_sdk::definition::product_service_context(
-            cx,
-            PLUGIN_ID,
-            interface,
-            operation.as_str(),
-            ServiceEventEmitter::default(),
-        )?;
+        let context = product_invocation(cx)?;
         self.runtime
             .run_blocking(move || work(&context))
             .await
@@ -153,13 +143,7 @@ fn command(operation: bcode_plugin_sdk::managed_session::CallOperation) -> Comma
 
 impl bcode_tool::contract::v2::Tool for HarnessPlugin {
     async fn list_tools(&self, cx: &Call) -> author::Result<ToolList> {
-        self.run(
-            cx,
-            bcode_tool::contract::INTERFACE_ID_STR,
-            bcode_tool::contract::OP_LIST_TOOLS,
-            |context| Ok(tools::list(context)),
-        )
-        .await
+        self.run(cx, |context| Ok(tools::list(context))).await
     }
 
     async fn prepare_tool(
@@ -167,13 +151,8 @@ impl bcode_tool::contract::v2::Tool for HarnessPlugin {
         cx: &Call,
         request: ToolPreparationRequest,
     ) -> author::Result<ToolPreparationResponse> {
-        self.run(
-            cx,
-            bcode_tool::contract::INTERFACE_ID_STR,
-            bcode_tool::contract::OP_PREPARE_TOOL,
-            move |context| tools::prepare(context, &request),
-        )
-        .await
+        self.run(cx, move |context| tools::prepare(context, &request))
+            .await
     }
 
     async fn invoke_tool(
@@ -211,13 +190,8 @@ impl configuration_contract::v1::HarnessConfiguration for HarnessPlugin {
         &self,
         cx: &Call,
     ) -> author::Result<Result<HarnessInstanceCatalog, HarnessConfigurationFailure>> {
-        self.run(
-            cx,
-            configuration_contract::INTERFACE_ID_STR,
-            configuration_contract::OP_CATALOG,
-            |context| Ok(configuration::serve_catalog(context)),
-        )
-        .await
+        self.run(cx, |context| Ok(configuration::serve_catalog(context)))
+            .await
     }
 
     async fn prepare(
@@ -225,12 +199,9 @@ impl configuration_contract::v1::HarnessConfiguration for HarnessPlugin {
         cx: &Call,
         selection: HarnessInstanceSelection,
     ) -> author::Result<Result<HarnessPreparedInstance, HarnessConfigurationFailure>> {
-        self.run(
-            cx,
-            configuration_contract::INTERFACE_ID_STR,
-            configuration_contract::OP_PREPARE,
-            move |context| configuration::serve_prepare(context, selection),
-        )
+        self.run(cx, move |context| {
+            configuration::serve_prepare(context, selection)
+        })
         .await
     }
 
@@ -239,12 +210,9 @@ impl configuration_contract::v1::HarnessConfiguration for HarnessPlugin {
         cx: &Call,
         request: HarnessNativeSetupRequest,
     ) -> author::Result<Result<HarnessNativeSetup, HarnessConfigurationFailure>> {
-        self.run(
-            cx,
-            configuration_contract::INTERFACE_ID_STR,
-            configuration_contract::OP_PREPARE_SETUP,
-            move |context| configuration::serve_prepare_setup(context, request),
-        )
+        self.run(cx, move |context| {
+            configuration::serve_prepare_setup(context, request)
+        })
         .await
     }
 }
@@ -254,12 +222,9 @@ impl registrations_contract::v1::HarnessRegistrations for HarnessPlugin {
         &self,
         cx: &Call,
     ) -> author::Result<Result<RegistrationSnapshot, RegistrationFailure>> {
-        self.run(
-            cx,
-            registrations_contract::INTERFACE_ID_STR,
-            registrations_contract::OP_SNAPSHOT,
-            |context| Ok(configuration::registrations::serve_snapshot(context)),
-        )
+        self.run(cx, |context| {
+            Ok(configuration::registrations::serve_snapshot(context))
+        })
         .await
     }
 
@@ -268,12 +233,9 @@ impl registrations_contract::v1::HarnessRegistrations for HarnessPlugin {
         cx: &Call,
         request: RegistrationResolveRequest,
     ) -> author::Result<Result<RegistrationResolution, RegistrationFailure>> {
-        self.run(
-            cx,
-            registrations_contract::INTERFACE_ID_STR,
-            registrations_contract::OP_RESOLVE,
-            move |context| configuration::registrations::serve_resolve(context, request),
-        )
+        self.run(cx, move |context| {
+            configuration::registrations::serve_resolve(context, request)
+        })
         .await
     }
 
@@ -282,12 +244,9 @@ impl registrations_contract::v1::HarnessRegistrations for HarnessPlugin {
         cx: &Call,
         request: RegistrationCommit,
     ) -> author::Result<Result<RegistrationSnapshot, RegistrationFailure>> {
-        self.run(
-            cx,
-            registrations_contract::INTERFACE_ID_STR,
-            registrations_contract::OP_COMMIT,
-            move |context| configuration::registrations::serve_commit(context, request),
-        )
+        self.run(cx, move |context| {
+            configuration::registrations::serve_commit(context, request)
+        })
         .await
     }
 }

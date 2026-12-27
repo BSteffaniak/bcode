@@ -12,23 +12,13 @@ use crate::Feedback;
 use crate::service::Serve;
 
 /// The product context of a call under the plugin configuration `config`.
-fn context(config: Value) -> NativeServiceContext {
-    NativeServiceContext {
-        plugin_id: crate::PLUGIN_ID.into(),
-        request: ServiceRequest {
-            interface_id: String::new(),
-            operation: String::new(),
-            payload: Vec::new(),
-        },
+fn context(config: Value) -> ProductInvocationContext {
+    ProductInvocationContext {
         config: bcode_plugin_sdk::PluginConfigContext {
             config,
             ..Default::default()
         },
-        events: ServiceEventEmitter::default(),
-        cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-        bridge: bcode_plugin_sdk::ServiceBridge::default(),
-        host: bcode_plugin_sdk::InvocationHostPort::default(),
-        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+        ..Default::default()
     }
 }
 

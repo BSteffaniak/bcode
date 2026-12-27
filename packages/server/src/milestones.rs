@@ -627,9 +627,9 @@ mod tests {
             assert!(
                 bcode_plugin_sdk::definition::product_invocation(cx)
                     .unwrap()
-                    .bridge
+                    .host
                     .is_available(),
-                "auxiliary inference requires the provider custody bridge"
+                "auxiliary inference requires the provider custody host"
             );
             assert_eq!(request.tools, [] as [bcode_model::ToolDefinition; 0]);
             assert!(

@@ -7,14 +7,14 @@ use bcode_client::BcodeClient;
 use bcode_command::contract::v1::Commands;
 use bcode_command::{CommandList, InvokeCommandRequest, InvokeCommandResponse};
 use bcode_model_provider_runtime::ProviderRuntimeError;
+use bcode_plugin_sdk::activation;
 use bcode_plugin_sdk::composer::contract as composer;
-use bcode_plugin_sdk::{ServiceEventEmitter, activation};
 use bcode_tool::{
     ToolEvent, ToolInvocationRequest, ToolInvocationResponse, ToolList, ToolPreparationRequest,
     ToolPreparationResponse,
 };
 use bcode_workflow_plugin_models::contract::{self, client};
-use bcode_workflow_plugin_models::{WORKFLOW_PLUGIN_ID, error};
+use bcode_workflow_plugin_models::error;
 use bcode_workflow_ui_models::bpdl::workflow_ui_model as ui;
 use bmux_plugin_sdk::ServiceCancellation;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
@@ -226,13 +226,7 @@ impl composer::v1::Composer for WorkflowPlugin {
                 "invalid composer request",
             ));
         }
-        let context = bcode_plugin_sdk::definition::product_service_context(
-            cx,
-            WORKFLOW_PLUGIN_ID,
-            composer::INTERFACE_ID_STR,
-            composer::OP_SEARCH.as_str(),
-            ServiceEventEmitter::default(),
-        )?;
+        let context = bcode_plugin_sdk::definition::product_invocation(cx)?;
         let workspace = completion::workspace(&context.host).await;
         let host = self.host();
         self.wait(async move { completion::search(host.as_deref(), workspace, &request).await })

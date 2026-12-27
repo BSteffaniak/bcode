@@ -37,7 +37,7 @@ const READ_ONLY: [&str; 2] = [SEARCH, GET];
 const AGENT_RESOLUTION_KEY: &str = "agent_resolution";
 
 /// Whether configuration stops agents resolving feedback.
-pub fn agent_resolution_disabled(context: &NativeServiceContext) -> bool {
+pub fn agent_resolution_disabled(context: &ProductInvocationContext) -> bool {
     context
         .config
         .config
@@ -47,7 +47,7 @@ pub fn agent_resolution_disabled(context: &NativeServiceContext) -> bool {
 }
 
 /// The tools offered under `context`'s configuration.
-pub fn list(context: &NativeServiceContext) -> ToolList {
+pub fn list(context: &ProductInvocationContext) -> ToolList {
     ToolList::with_runtime_stable_discovery(definitions_for(context), |definition| {
         ToolDiscoveryPolicy {
             version: 1,
@@ -59,7 +59,7 @@ pub fn list(context: &NativeServiceContext) -> ToolList {
 
 /// The policy of one call; `feedback.report`'s descriptor carries who reports.
 pub fn prepare(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     request: &ToolPreparationRequest,
 ) -> author::Result<ToolPreparationResponse> {
     prepare_tool(request, definitions_for(context), |request, definition| {
@@ -83,7 +83,7 @@ pub fn prepare(
 /// Run one tool; a refusal is an error result for the model.
 pub fn invoke(
     feedback: &Feedback,
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     request: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
     let result = run_reporting(feedback, request, context)
@@ -101,7 +101,7 @@ pub fn invoke(
 fn run_reporting(
     feedback: &Feedback,
     request: &ToolInvocationRequest,
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
 ) -> Option<Result<String, String>> {
     if !reporting::NAMES.contains(&request.name.as_str()) {
         return None;
@@ -124,7 +124,7 @@ fn run_reporting(
 
 /// The tools offered under `context`'s configuration: `feedback.report` only while agent
 /// reports are on.
-fn definitions_for(context: &NativeServiceContext) -> Vec<ToolDefinition> {
+fn definitions_for(context: &ProductInvocationContext) -> Vec<ToolDefinition> {
     let include_report =
         !crate::policy::switched_off(context, bcode_feedback_models::AGENT_REPORTS_CONFIG_KEY);
     let mut definitions = definitions();

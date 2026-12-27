@@ -8,7 +8,7 @@ use bcode_harness_models::{
     HarnessServiceResponseKind, HarnessSessionTarget, MAX_HARNESS_ID_BYTES, MAX_HARNESS_MODELS,
     MAX_HARNESS_TEXT_BYTES,
 };
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::ProductInvocationContext;
 use bmux_plugin_sdk::author;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -71,7 +71,7 @@ impl PluginState {
     pub(crate) fn serve_models(
         &mut self,
         request: &HarnessModelsRequest,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
         key: crate::Key<'_>,
     ) -> author::Result<HarnessModelsResponse> {
         let result = self.invoke_models(request, context, key).map_err(failure);
@@ -90,7 +90,7 @@ impl PluginState {
     fn invoke_models(
         &mut self,
         request: &HarnessModelsRequest,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
         key: crate::Key<'_>,
     ) -> Result<HarnessModelsResponseKind, CodexError> {
         let configuration = Config::from_context(context)?;

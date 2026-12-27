@@ -41,11 +41,11 @@ use bcode_harness_models::{
     HarnessSupportLevel, MAX_HARNESS_WIRE_BYTES, ManagedToolQueueRequest, ManagedToolQueueResponse,
 };
 use bcode_model_provider_runtime::RetainedRuntime;
-use bcode_plugin_sdk::definition::product_service_context;
+use bcode_plugin_sdk::definition::product_invocation;
 use bcode_plugin_sdk::harness::{
     RetryMemory, ToolQueueAttempt, admit_harness_request, hold_tool_queue_drain,
 };
-use bcode_plugin_sdk::{NativeServiceContext, ServiceEventEmitter, activation};
+use bcode_plugin_sdk::{ProductInvocationContext, activation};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Error, Plugin};
 use config::{Config, InstanceConfig, InvocationCredential};
 use normalize::Normalizer;
@@ -595,10 +595,7 @@ impl bcode_harness_models::candidates_contract::v1::HarnessCandidates for Claude
                 "Incompatible candidate discovery request",
             ));
         }
-        let environment = inspects_environment(
-            cx,
-            bcode_harness_models::candidates_contract::OP_DISCOVER_CANDIDATES.as_str(),
-        );
+        let environment = inspects_environment(cx);
         self.on_runtime(async move { candidates::discover_response(&request, environment).await })
             .await?
     }
@@ -614,10 +611,7 @@ impl bcode_harness_models::candidates_contract::v1::HarnessCandidates for Claude
                 "Incompatible candidate preparation request",
             ));
         }
-        let environment = inspects_environment(
-            cx,
-            bcode_harness_models::candidates_contract::OP_PREPARE_CANDIDATE.as_str(),
-        );
+        let environment = inspects_environment(cx);
         self.on_runtime(async move { candidates::prepare_response(&request, environment).await })
             .await?
     }
@@ -659,11 +653,7 @@ impl bcode_harness_models::terminal_auth_contract::v1::HarnessTerminalAuth for C
         cx: &Call,
         request: bcode_harness_models::HarnessLoginRequest,
     ) -> author::Result<bcode_harness_models::HarnessLoginReply> {
-        let context = service_context(
-            cx,
-            bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR,
-            bcode_harness_models::terminal_auth_contract::OP_PREPARE_LOGIN.as_str(),
-        )?;
+        let context = product_invocation(cx)?;
         self.installed_handoff(&context, request).await
     }
 }
@@ -672,7 +662,7 @@ impl ClaudeCodePlugin {
     /// The login plan for the version that is installed now.
     async fn installed_handoff(
         &self,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
         request: bcode_harness_models::HarnessLoginRequest,
     ) -> author::Result<bcode_harness_models::HarnessLoginReply> {
         let (mut reply, options) = prepare_handoff(context, request)?;
@@ -732,37 +722,19 @@ impl bcode_harness_models::recovery_contract::v1::HarnessRecovery for ClaudeCode
     }
 }
 
-/// The host-resolved settings, credentials and cancellation of the invocation `cx` serves.
-fn service_context(
-    cx: &Call,
-    interface_id: &str,
-    operation: &str,
-) -> author::Result<NativeServiceContext> {
-    product_service_context(
-        cx,
-        PLUGIN_ID,
-        interface_id,
-        operation,
-        ServiceEventEmitter::default(),
-    )
-}
-
-fn configuration(context: &NativeServiceContext) -> author::Result<Config> {
+fn configuration(context: &ProductInvocationContext) -> author::Result<Config> {
     context
-        .config()
+        .config
+        .typed()
         .map(Config::settled)
         .map_err(|_| Error::service("invalid_config", "Invalid Claude harness configuration"))
 }
 
 /// Whether installations are inspected with the daemon's sign-in variables, as they would run.
-fn inspects_environment(cx: &Call, operation: &str) -> bool {
-    service_context(
-        cx,
-        bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
-        operation,
-    )
-    .and_then(|context| configuration(&context))
-    .is_ok_and(|config| config.environment_sign_in)
+fn inspects_environment(cx: &Call) -> bool {
+    product_invocation(cx)
+        .and_then(|context| configuration(&context))
+        .is_ok_and(|config| config.environment_sign_in)
 }
 
 fn state_unavailable() -> Error {
@@ -814,11 +786,7 @@ impl ClaudeCodePlugin {
         request: HarnessRequest,
     ) -> author::Result<HarnessServiceResponse> {
         admit_harness_request(&request, operation, PLUGIN_ID)?;
-        let context = service_context(
-            cx,
-            bcode_harness_models::contract::INTERFACE_ID_STR,
-            operation.as_str(),
-        )?;
+        let context = product_invocation(cx)?;
         let Some(selected) = configuration(&context)?
             .instances
             .remove(&request.instance.instance_id)
@@ -864,11 +832,7 @@ impl ClaudeCodePlugin {
                 "Model contract or operation mismatch",
             ));
         }
-        let context = service_context(
-            cx,
-            bcode_harness_models::models_contract::INTERFACE_ID_STR,
-            operation,
-        )?;
+        let context = product_invocation(cx)?;
         let selected = match configuration(&context)?
             .instances
             .remove(&request.instance.instance_id)
@@ -948,11 +912,7 @@ impl ClaudeCodePlugin {
         {
             return Err(unavailable());
         }
-        let context = service_context(
-            cx,
-            bcode_harness_models::recovery_contract::INTERFACE_ID_STR,
-            operation,
-        )?;
+        let context = product_invocation(cx)?;
         let selected = configuration(&context)
             .map_err(|_| unavailable())?
             .instances
@@ -2370,7 +2330,7 @@ fn open_response(target: &HarnessSessionTarget) -> HarnessServiceResponseKind {
     }
 }
 fn prepare_handoff(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     request: bcode_harness_models::HarnessLoginRequest,
 ) -> author::Result<(
     bcode_harness_models::HarnessLoginReply,
@@ -2382,10 +2342,10 @@ fn prepare_handoff(
             "Invalid handoff identity or version",
         ));
     }
-    let config: Config = context
-        .config()
-        .map(Config::settled)
-        .map_err(|_| Error::service("invalid_config", "Invalid native handoff configuration"))?;
+    let config: Config =
+        context.config.typed().map(Config::settled).map_err(|_| {
+            Error::service("invalid_config", "Invalid native handoff configuration")
+        })?;
     let Some(selected) = config.instances.get(&request.instance.instance_id) else {
         return Err(Error::service(
             "unavailable",

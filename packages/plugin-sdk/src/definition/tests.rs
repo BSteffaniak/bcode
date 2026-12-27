@@ -245,7 +245,14 @@ fn injected_shared_host_resolves_context_and_preserves_live_ports() {
         host_services: Some(services),
         callback_execution: None,
     });
-    let resolved = product_invocation(&call).unwrap();
+    let resolved = product_service_context(
+        &call,
+        "plugin",
+        "test/v1",
+        "read",
+        ServiceEventEmitter::default(),
+    )
+    .unwrap();
     assert!(resolved.bridge.request(&nested_request()).is_ok());
     cancellation.cancel();
     assert_eq!(

@@ -36,6 +36,7 @@ use std::time::Duration;
 use bcode_feedback::{FeedbackStore, FeedbackStoreError};
 use bcode_feedback_models::contract;
 use bcode_model_provider_runtime::RetainedRuntime;
+use bcode_plugin_sdk::definition::product_invocation;
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::prompt_contribution::contract::{self as guidance, v1::PromptContribution};
 use bcode_plugin_sdk::prompt_contribution::{
@@ -99,7 +100,7 @@ impl Feedback {
 
     /// The configured report policy. What is wrong with it is logged once, and again whenever
     /// that changes.
-    fn policy(&self, context: &NativeServiceContext) -> policy::ConfiguredPolicy {
+    fn policy(&self, context: &ProductInvocationContext) -> policy::ConfiguredPolicy {
         let configured = policy::report_policy(context);
         let mut logged = self
             .logged_problems
@@ -117,7 +118,11 @@ impl Feedback {
 
     /// File a host-observed failure as a detector report, unless detectors are off. Never an
     /// error for the host: failures are logged.
-    fn observe_failure(&self, context: &NativeServiceContext, failure: &host_failure::HostFailure) {
+    fn observe_failure(
+        &self,
+        context: &ProductInvocationContext,
+        failure: &host_failure::HostFailure,
+    ) {
         if policy::switched_off(context, bcode_feedback_models::DETECTORS_CONFIG_KEY) {
             return;
         }
@@ -139,17 +144,9 @@ impl FeedbackPlugin {
     async fn run<T: Send + 'static>(
         &self,
         cx: &Call,
-        interface: &str,
-        operation: bmux_plugin_sdk::OperationId,
-        work: impl FnOnce(&Feedback, &NativeServiceContext) -> T + Send + 'static,
+        work: impl FnOnce(&Feedback, &ProductInvocationContext) -> T + Send + 'static,
     ) -> author::Result<T> {
-        let context = bcode_plugin_sdk::definition::product_service_context(
-            cx,
-            PLUGIN_ID,
-            interface,
-            operation.as_str(),
-            ServiceEventEmitter::default(),
-        )?;
+        let context = product_invocation(cx)?;
         let feedback = Arc::clone(&self.feedback);
         self.runtime
             .run_blocking(move || work(&feedback, &context))
@@ -192,10 +189,7 @@ impl Plugin for FeedbackPlugin {
 /// The `feedback.*` model tools, offered and run under the plugin configuration.
 impl bcode_tool::contract::v2::Tool for FeedbackPlugin {
     fn list_tools(&self, cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
-        std::future::ready(
-            tool_service::invocation_context(cx, PLUGIN_ID, ServiceEventEmitter::default())
-                .map(|context| tools::list(&context)),
-        )
+        std::future::ready(product_invocation(cx).map(|context| tools::list(&context)))
     }
 
     fn prepare_tool(
@@ -204,8 +198,7 @@ impl bcode_tool::contract::v2::Tool for FeedbackPlugin {
         request: ToolPreparationRequest,
     ) -> impl Future<Output = author::Result<ToolPreparationResponse>> + Send {
         std::future::ready(
-            tool_service::invocation_context(cx, PLUGIN_ID, ServiceEventEmitter::default())
-                .and_then(|context| tools::prepare(&context, &request)),
+            product_invocation(cx).and_then(|context| tools::prepare(&context, &request)),
         )
     }
 
@@ -216,12 +209,9 @@ impl bcode_tool::contract::v2::Tool for FeedbackPlugin {
         _events: TypedServiceEventSink<ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
-        self.run(
-            cx,
-            bcode_tool::contract::INTERFACE_ID_STR,
-            bcode_tool::contract::OP_INVOKE_TOOL,
-            move |feedback, context| tools::invoke(feedback, context, &request),
-        )
+        self.run(cx, move |feedback, context| {
+            tools::invoke(feedback, context, &request)
+        })
         .await
     }
 }
@@ -229,12 +219,9 @@ impl bcode_tool::contract::v2::Tool for FeedbackPlugin {
 /// Files host-observed failures as detector reports.
 impl HostFailureObserver for FeedbackPlugin {
     async fn observe(&self, cx: &Call, failure: host_failure::HostFailure) -> author::Result<()> {
-        self.run(
-            cx,
-            failures::INTERFACE_ID_STR,
-            failures::OP_OBSERVE,
-            move |feedback, context| feedback.observe_failure(context, &failure),
-        )
+        self.run(cx, move |feedback, context| {
+            feedback.observe_failure(context, &failure);
+        })
         .await
     }
 }
@@ -248,14 +235,7 @@ impl PromptContribution for FeedbackPlugin {
         request: PromptContributionRequest,
     ) -> impl Future<Output = author::Result<PromptContributionResponse>> + Send {
         std::future::ready(
-            bcode_plugin_sdk::definition::product_service_context(
-                cx,
-                PLUGIN_ID,
-                guidance::INTERFACE_ID_STR,
-                guidance::OP_CONTRIBUTE.as_str(),
-                ServiceEventEmitter::default(),
-            )
-            .map(|context| PromptContributionResponse {
+            product_invocation(cx).map(|context| PromptContributionResponse {
                 sections: guidance_sections(&context, &request),
             }),
         )
@@ -263,7 +243,7 @@ impl PromptContribution for FeedbackPlugin {
 }
 
 fn guidance_sections(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     request: &PromptContributionRequest,
 ) -> Vec<prompt_contribution::PromptSection> {
     reporting::prompt_sections(

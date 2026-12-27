@@ -25,13 +25,12 @@ use bcode_model::judgement::{OptionalRequest, OptionalResponse};
 use bcode_model_provider_runtime::{ProviderRuntimeError, RetainedRuntime};
 use bcode_plugin_sdk::InvocationHostPort;
 use bcode_plugin_sdk::activation;
+use bcode_plugin_sdk::definition::product_invocation;
 use bcode_plugin_sdk::loop_advisory::progress_contract::{self, v1::ProgressMonitoring};
 use bcode_plugin_sdk::loop_advisory::triage_contract::{self, v1::ToolResultTriage};
-use bcode_plugin_sdk::prelude::*;
 use bcode_workflow_models::contract::{
     StepKindsDescription, StepRunRequest, StepRunResponse, TemplatesDescription, step, template,
 };
-use bmux_plugin_sdk::OperationId;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::time::Duration;
 
@@ -53,21 +52,6 @@ pub mod tool_result_triage;
 pub struct LoopPlugin {
     /// Commands wait here for the workflow service, not on the host's executor.
     runtime: RetainedRuntime,
-}
-
-/// The product context of one call.
-fn call_context(
-    cx: &Call,
-    interface: &str,
-    operation: &OperationId,
-) -> author::Result<NativeServiceContext> {
-    bcode_plugin_sdk::definition::product_service_context(
-        cx,
-        commands::PLUGIN_ID,
-        interface,
-        operation.as_str(),
-        ServiceEventEmitter::default(),
-    )
 }
 
 /// Ask the host for an optional judgement; `None` when it gives no usable answer.
@@ -144,11 +128,7 @@ impl ProgressMonitoring for LoopPlugin {
         cx: &Call,
         request: progress_contract::ProgressRequest,
     ) -> author::Result<progress_contract::ProgressResponse> {
-        let context = call_context(
-            cx,
-            progress_contract::INTERFACE_ID_STR,
-            &progress_contract::OP_OBSERVE,
-        )?;
+        let context = product_invocation(cx)?;
         session_progress::respond(&context, &request).await
     }
 }
@@ -159,11 +139,7 @@ impl ToolResultTriage for LoopPlugin {
         cx: &Call,
         request: triage_contract::TriageRequest,
     ) -> author::Result<triage_contract::TriageResponse> {
-        let context = call_context(
-            cx,
-            triage_contract::INTERFACE_ID_STR,
-            &triage_contract::OP_TRIAGE,
-        )?;
+        let context = product_invocation(cx)?;
         tool_result_triage::respond(&context, &request).await
     }
 }
@@ -186,7 +162,7 @@ impl step::v1::WorkflowStep for LoopPlugin {
     }
 
     async fn run(&self, cx: &Call, request: StepRunRequest) -> author::Result<StepRunResponse> {
-        let context = call_context(cx, step::INTERFACE_ID_STR, &step::OP_RUN)?;
+        let context = product_invocation(cx)?;
         Ok(judge::run(&request, &context.host).await)
     }
 

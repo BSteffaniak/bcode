@@ -20,9 +20,7 @@ use bcode_harness_models::{
     ManagedToolAdvertisement, ManagedToolOperation, ManagedToolOutcome, ManagedToolQueueRequest,
     ManagedToolQueueResponse, ManagedToolQueueScope, ManagedToolResponse,
 };
-use bcode_plugin_sdk::{
-    NativeServiceContext, PluginConfigContext, ServiceBridge, ServiceCancellation, ServiceRequest,
-};
+use bcode_plugin_sdk::ProductInvocationContext;
 use bcode_provider_auth_models::managed::AuthReadiness;
 use serde_json::{Value, json};
 use std::net::TcpStream;
@@ -614,21 +612,8 @@ fn plugin_instance(launch: &Launch) -> HarnessInstance {
     }
 }
 
-fn service_context() -> NativeServiceContext {
-    NativeServiceContext {
-        plugin_id: "bcode.antigravity-harness".into(),
-        request: ServiceRequest {
-            interface_id: String::new(),
-            operation: String::new(),
-            payload: Vec::new(),
-        },
-        config: PluginConfigContext::default(),
-        events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-        cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::default(),
-        host: bcode_plugin_sdk::InvocationHostPort::default(),
-        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-    }
+fn service_context() -> ProductInvocationContext {
+    bcode_plugin_sdk::ProductInvocationContext::default()
 }
 
 fn invoke_harness(

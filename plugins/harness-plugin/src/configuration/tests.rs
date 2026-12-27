@@ -3,10 +3,7 @@ use bcode_harness_models::{
     HarnessAuthCustody, HarnessPrepareCandidateRequest, HarnessPrepareCandidateResponse,
     RegistrationResolveRequest,
 };
-use bcode_plugin_sdk::{
-    PluginConfigContext, ServiceBridge, ServiceCancellation, ServiceEventEmitter, ServiceRequest,
-    TransientProgressLimits,
-};
+use bcode_plugin_sdk::PluginConfigContext;
 use serde_json::{Value, json};
 
 fn settings() -> Value {
@@ -37,25 +34,15 @@ fn primary() -> HarnessInstance {
     serde_json::from_value(settings()["instances"]["primary"]["instance"].clone()).unwrap()
 }
 
-pub fn context(config: Value) -> NativeServiceContext {
-    NativeServiceContext {
-        plugin_id: crate::PLUGIN_ID.into(),
-        request: ServiceRequest {
-            interface_id: String::new(),
-            operation: String::new(),
-            payload: Vec::new(),
-        },
+pub fn context(config: Value) -> ProductInvocationContext {
+    ProductInvocationContext {
         config: PluginConfigContext {
             config,
             // The redacted display configuration is no catalog input.
             redacted_config: json!({"unrelated": "never-return-this"}),
             ..PluginConfigContext::default()
         },
-        events: ServiceEventEmitter::default(),
-        cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::default(),
-        host: bcode_plugin_sdk::InvocationHostPort::default(),
-        transient_progress_limits: TransientProgressLimits::default(),
+        ..Default::default()
     }
 }
 

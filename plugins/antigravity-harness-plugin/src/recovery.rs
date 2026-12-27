@@ -8,7 +8,7 @@ use bcode_harness_models::{
     HarnessRecoveryRequest, HarnessRecoveryRequestKind, HarnessRecoveryResponse,
     HarnessRecoveryResponseKind, HarnessSessionTarget,
 };
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::ProductInvocationContext;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +22,7 @@ impl AntigravityHarness {
         &self,
         operation: &str,
         request: HarnessRecoveryRequest,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
     ) -> Result<HarnessRecoveryResponse, AcpError> {
         if request.validate().is_err() || request.instance.plugin_id != PLUGIN_ID {
             return Err(AcpError::Protocol);
@@ -164,20 +164,7 @@ mod tests {
 
     #[test]
     fn an_oversized_recovery_request_is_refused() {
-        let context = NativeServiceContext {
-            plugin_id: PLUGIN_ID.into(),
-            request: bcode_plugin_sdk::ServiceRequest {
-                interface_id: String::new(),
-                operation: String::new(),
-                payload: Vec::new(),
-            },
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: bcode_plugin_sdk::ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        };
+        let context = ProductInvocationContext::default();
         let evidence = |working_directory: String| {
             let request = HarnessRecoveryRequest {
                 schema_version: HARNESS_RECOVERY_SCHEMA_VERSION,

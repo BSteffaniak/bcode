@@ -60,20 +60,10 @@ impl InvocationHost for JudgeHost {
     }
 }
 
-/// The context of a call of `operation` that `host` serves.
-pub fn context(host: InvocationHostPort, interface: &str, operation: &str) -> NativeServiceContext {
-    NativeServiceContext {
-        plugin_id: crate::commands::PLUGIN_ID.into(),
-        request: ServiceRequest {
-            interface_id: interface.into(),
-            operation: operation.into(),
-            payload: Vec::new(),
-        },
-        config: bcode_plugin_sdk::PluginConfigContext::default(),
-        events: ServiceEventEmitter::default(),
-        cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::default(),
+/// The context of a call that `host` serves.
+pub fn context(host: InvocationHostPort) -> ProductInvocationContext {
+    ProductInvocationContext {
         host,
-        transient_progress_limits: TransientProgressLimits::default(),
+        ..Default::default()
     }
 }

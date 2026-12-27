@@ -9,7 +9,7 @@ use bcode_harness_models::{
     HarnessRecoveryResponse, HarnessRecoveryResponseKind, HarnessRequest, HarnessRequestKind,
     HarnessSessionTarget,
 };
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::ProductInvocationContext;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ impl PluginState {
         &self,
         operation: &str,
         request: HarnessRecoveryRequest,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
     ) -> Result<HarnessRecoveryResponse, CodexError> {
         if request.validate().is_err() || request.instance.plugin_id != PLUGIN_ID {
             return Err(CodexError::Protocol);

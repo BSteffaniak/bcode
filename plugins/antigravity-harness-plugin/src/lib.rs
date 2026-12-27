@@ -30,11 +30,11 @@ use bcode_harness_models::{
     ManagedToolQueueRequest, ManagedToolQueueResponse,
 };
 use bcode_model_provider_runtime::RetainedRuntime;
-use bcode_plugin_sdk::definition::product_service_context;
+use bcode_plugin_sdk::definition::product_invocation;
 use bcode_plugin_sdk::harness::{
     RetryMemory, ToolQueueAttempt, admit_harness_request, hold_tool_queue_drain,
 };
-use bcode_plugin_sdk::{NativeServiceContext, ServiceCancellation, ServiceEventEmitter};
+use bcode_plugin_sdk::{ProductInvocationContext, ServiceCancellation};
 use bcode_provider_auth_models::managed::{
     AuthCustodyMode, AuthNamespace, AuthReadiness, ManagedAuthStatus, SensitiveAuthInteraction,
 };
@@ -195,19 +195,11 @@ impl AntigravityHarnessPlugin {
     async fn run<T: Send + 'static>(
         &self,
         cx: &Call,
-        interface_id: &str,
-        operation: &str,
-        work: impl FnOnce(&AntigravityHarness, &NativeServiceContext) -> author::Result<T>
+        work: impl FnOnce(&AntigravityHarness, &ProductInvocationContext) -> author::Result<T>
         + Send
         + 'static,
     ) -> author::Result<T> {
-        let context = product_service_context(
-            cx,
-            PLUGIN_ID,
-            interface_id,
-            operation,
-            ServiceEventEmitter::default(),
-        )?;
+        let context = product_invocation(cx)?;
         let harness = Arc::clone(&self.harness);
         self.runtime
             .run_blocking(move || work(&harness, &context))
@@ -222,13 +214,8 @@ impl AntigravityHarnessPlugin {
         request: HarnessRequest,
     ) -> author::Result<HarnessServiceResponse> {
         admit_harness_request(&request, operation, PLUGIN_ID)?;
-        self.run(
-            cx,
-            bcode_harness_models::contract::INTERFACE_ID_STR,
-            operation.as_str(),
-            move |harness, context| harness.serve(&request, context),
-        )
-        .await
+        self.run(cx, move |harness, context| harness.serve(&request, context))
+            .await
     }
 
     /// Serve one tool queue request; a drain the host lets wait is held, without a thread or the
@@ -281,12 +268,9 @@ impl AntigravityHarnessPlugin {
                 "Model contract or operation mismatch",
             ));
         }
-        self.run(
-            cx,
-            bcode_harness_models::models_contract::INTERFACE_ID_STR,
-            operation,
-            move |harness, context| harness.serve_models(&request, context),
-        )
+        self.run(cx, move |harness, context| {
+            harness.serve_models(&request, context)
+        })
         .await
     }
 
@@ -296,21 +280,16 @@ impl AntigravityHarnessPlugin {
         operation: bmux_plugin_sdk::OperationId,
         request: HarnessRecoveryRequest,
     ) -> author::Result<HarnessRecoveryResponse> {
-        self.run(
-            cx,
-            bcode_harness_models::recovery_contract::INTERFACE_ID_STR,
-            operation.clone().as_str(),
-            move |harness, context| {
-                harness
-                    .recovery_evidence(operation.as_str(), request, context)
-                    .map_err(|_| {
-                        Error::service(
-                            "recovery_unavailable",
-                            "Exact recovery evidence unavailable",
-                        )
-                    })
-            },
-        )
+        self.run(cx, move |harness, context| {
+            harness
+                .recovery_evidence(operation.as_str(), request, context)
+                .map_err(|_| {
+                    Error::service(
+                        "recovery_unavailable",
+                        "Exact recovery evidence unavailable",
+                    )
+                })
+        })
         .await
     }
 }
@@ -322,13 +301,8 @@ impl bcode_harness_models::candidates_contract::v1::HarnessCandidates for Antigr
         cx: &Call,
         request: HarnessCandidatesRequest,
     ) -> author::Result<HarnessCandidatesResponse> {
-        self.run(
-            cx,
-            bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
-            bcode_harness_models::candidates_contract::OP_DISCOVER_CANDIDATES.as_str(),
-            move |_, _| candidates::discover_response(&request),
-        )
-        .await
+        self.run(cx, move |_, _| candidates::discover_response(&request))
+            .await
     }
 
     async fn prepare_candidate(
@@ -336,13 +310,8 @@ impl bcode_harness_models::candidates_contract::v1::HarnessCandidates for Antigr
         cx: &Call,
         request: HarnessPrepareCandidateRequest,
     ) -> author::Result<HarnessPrepareCandidateResponse> {
-        self.run(
-            cx,
-            bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
-            bcode_harness_models::candidates_contract::OP_PREPARE_CANDIDATE.as_str(),
-            move |_, _| candidates::prepare_response(&request),
-        )
-        .await
+        self.run(cx, move |_, _| candidates::prepare_response(&request))
+            .await
     }
 }
 
@@ -383,12 +352,9 @@ impl bcode_harness_models::terminal_auth_contract::v1::HarnessTerminalAuth
         cx: &Call,
         request: HarnessLoginRequest,
     ) -> author::Result<HarnessLoginReply> {
-        self.run(
-            cx,
-            bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR,
-            bcode_harness_models::terminal_auth_contract::OP_PREPARE_LOGIN.as_str(),
-            move |_, context| terminal_auth::prepare_login(request, context),
-        )
+        self.run(cx, move |_, context| {
+            terminal_auth::prepare_login(request, context)
+        })
         .await
     }
 }
@@ -480,7 +446,7 @@ impl AntigravityHarness {
     pub fn serve(
         &self,
         request: &HarnessRequest,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
     ) -> author::Result<HarnessServiceResponse> {
         if let HarnessRequestKind::Observe { request: observe } = &request.kind {
             self.wait_for_observations(&request.instance, observe, &context.cancellation);
@@ -615,7 +581,7 @@ impl AntigravityHarness {
     fn handle(
         &self,
         request: &HarnessRequest,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
     ) -> Result<HarnessServiceResponseKind, AcpError> {
         let instance = &request.instance;
         let configuration = config::Config::from_context(context)?;

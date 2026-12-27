@@ -148,7 +148,7 @@ fn workspace_query(mut typed: &str) -> &str {
 /// unavailable, denied, cancelled, malformed or invalid searches. No partial
 /// invalid snapshot is published.
 pub async fn search(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     request: &ComposerSearchRequest,
 ) -> Result<ComposerSnapshot, &'static str> {
     if context.cancellation.is_cancelled() {
@@ -173,7 +173,7 @@ pub async fn search(
 }
 
 async fn discover(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     prepared: &SearchPathsRequest,
 ) -> Result<SearchPathsResponse, &'static str> {
     // Authority and cancellation stay with the invocation's host, never in the request.
@@ -336,10 +336,10 @@ fn presentation(scope: SearchPathsScope) -> bcode_plugin_sdk::composer::Composer
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_plugin_sdk::ServiceCancellation;
     use bcode_plugin_sdk::composer::{ComposerDocument, PluginComposerContributor};
     use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
     use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceOutcome};
-    use bcode_plugin_sdk::{PluginConfigContext, ServiceCancellation};
 
     fn request(text: &str) -> ComposerSearchRequest {
         let document = ComposerDocument {
@@ -493,24 +493,12 @@ mod tests {
     #[tokio::test]
     async fn nested_bound_host_search_and_unavailable_without_fallback() {
         let request = request("@s");
-        let context = NativeServiceContext {
-            plugin_id: "bcode.file-references".into(),
-            request: ServiceRequest {
-                interface_id: bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR.into(),
-                operation: bcode_plugin_sdk::composer::contract::OP_SEARCH
-                    .as_str()
-                    .into(),
-                payload: Vec::new(),
-            },
-            config: PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
+        let context = ProductInvocationContext {
             host: InvocationHostPort::serving(
                 std::sync::Arc::new(Paths),
                 ServiceCancellation::default(),
             ),
-            transient_progress_limits: TransientProgressLimits::default(),
+            ..Default::default()
         };
         let result = search(&context, &request).await.unwrap();
         assert_eq!(result.candidates[0].label, "src/lib.rs");
@@ -518,7 +506,7 @@ mod tests {
             result.candidates[0].continuation,
             bcode_plugin_sdk::composer::ComposerContinuation::Finish
         );
-        let unbound = NativeServiceContext {
+        let unbound = ProductInvocationContext {
             host: InvocationHostPort::default(),
             ..context
         };

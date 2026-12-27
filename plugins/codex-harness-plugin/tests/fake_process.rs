@@ -1692,21 +1692,8 @@ fn queue_scope(
     }
 }
 
-fn invocation() -> bcode_plugin_sdk::NativeServiceContext {
-    bcode_plugin_sdk::NativeServiceContext {
-        plugin_id: "bcode.codex-harness".into(),
-        request: bcode_plugin_sdk::ServiceRequest {
-            interface_id: String::new(),
-            operation: String::new(),
-            payload: Vec::new(),
-        },
-        config: bcode_plugin_sdk::PluginConfigContext::default(),
-        events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-        cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-        bridge: bcode_plugin_sdk::ServiceBridge::default(),
-        host: bcode_plugin_sdk::InvocationHostPort::default(),
-        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-    }
+fn invocation() -> bcode_plugin_sdk::ProductInvocationContext {
+    bcode_plugin_sdk::ProductInvocationContext::default()
 }
 
 fn invoke_harness(

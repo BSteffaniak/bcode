@@ -9,7 +9,7 @@ use bcode_feedback_models::{
     REPOS_CONFIG_KEY, ReportFeedbackRequest, ReportReceipt, ResolveFeedbackRequest,
     SetFeedbackStatusRequest,
 };
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::ProductInvocationContext;
 use bmux_plugin_sdk::author::{self, Call};
 
 use crate::{Feedback, FeedbackPlugin, now_ms, policy, tools};
@@ -22,7 +22,7 @@ pub trait Serve: Operation {
     /// The service error the client receives.
     fn serve(
         feedback: &Feedback,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
         asked: Self::Asked,
     ) -> author::Result<Self::Answer>;
 }
@@ -35,7 +35,7 @@ macro_rules! stored {
             impl Serve for client::$endpoint {
                 fn serve(
                     feedback: &Feedback,
-                    context: &NativeServiceContext,
+                    context: &ProductInvocationContext,
                     $asked: Self::Asked,
                 ) -> author::Result<Self::Answer> {
                     let $policy = &feedback.policy(context).policy;
@@ -115,7 +115,7 @@ stored! {
 impl Serve for client::StatsEndpoint {
     fn serve(
         feedback: &Feedback,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
         (): (),
     ) -> author::Result<FeedbackStats> {
         let stats = feedback
@@ -133,7 +133,7 @@ impl Serve for client::StatsEndpoint {
 impl Serve for client::ReportEndpoint {
     fn serve(
         feedback: &Feedback,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
         request: ReportFeedbackRequest,
     ) -> author::Result<ReportReceipt> {
         let policy = feedback.policy(context).policy;
@@ -150,7 +150,7 @@ impl Serve for client::ReportEndpoint {
 impl Serve for client::ResolveEndpoint {
     fn serve(
         feedback: &Feedback,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
         request: ResolveFeedbackRequest,
     ) -> author::Result<Self::Answer> {
         if tools::agent_resolution_disabled(context) {
@@ -171,7 +171,7 @@ impl Serve for client::ResolveEndpoint {
 impl Serve for client::IntakePolicyEndpoint {
     fn serve(
         _feedback: &Feedback,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
         (): (),
     ) -> author::Result<IntakePolicy> {
         Ok(IntakePolicy {
@@ -190,7 +190,7 @@ impl Serve for client::IntakePolicyEndpoint {
 impl Serve for client::AppRepositoryEndpoint {
     fn serve(
         _feedback: &Feedback,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
         request: AppRepositoryRequest,
     ) -> author::Result<AppRepository> {
         Ok(AppRepository {
@@ -232,12 +232,9 @@ impl FeedbackPlugin {
     {
         let asked = E::asked(request)
             .map_err(|error| author::Error::service("invalid_request", error.to_string()))?;
-        self.run(
-            cx,
-            contract::INTERFACE_ID_STR,
-            E::OPERATION,
-            move |feedback, context| E::serve(feedback, context, asked).map(E::Answer::to_wire),
-        )
+        self.run(cx, move |feedback, context| {
+            E::serve(feedback, context, asked).map(E::Answer::to_wire)
+        })
         .await?
     }
 }

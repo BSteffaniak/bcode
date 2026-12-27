@@ -45,7 +45,7 @@ pub mod tui_visual;
 pub mod workspace_access;
 pub mod worktree_host;
 pub use definition::nested_service::{NestedCall, NestedServiceError, ServiceOutcome};
-pub use definition::{InvocationHost, InvocationHostPort};
+pub use definition::{InvocationHost, InvocationHostPort, ProductInvocationContext};
 pub use workspace_access::WorkspaceContext;
 
 /// The shared SDK, for macro expansions in plugin crates (`declared_plugin!`).

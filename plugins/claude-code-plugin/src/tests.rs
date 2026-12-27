@@ -1263,21 +1263,8 @@ async fn a_login_plan_names_the_installed_version_after_an_upgrade() {
     plugin.release().await.unwrap();
 }
 
-fn bare_context() -> NativeServiceContext {
-    NativeServiceContext {
-        plugin_id: PLUGIN_ID.into(),
-        request: bcode_plugin_sdk::ServiceRequest {
-            interface_id: String::new(),
-            operation: String::new(),
-            payload: Vec::new(),
-        },
-        config: bcode_plugin_sdk::PluginConfigContext::default(),
-        events: ServiceEventEmitter::default(),
-        cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-        bridge: bcode_plugin_sdk::ServiceBridge::default(),
-        host: bcode_plugin_sdk::InvocationHostPort::default(),
-        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-    }
+fn bare_context() -> ProductInvocationContext {
+    ProductInvocationContext::default()
 }
 
 #[test]

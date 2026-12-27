@@ -9,7 +9,7 @@ use bcode_model::judgement::{
     self, Answer, Feature, OptionalRequest, OptionalResponse, Question, State,
 };
 use bcode_plugin_sdk::loop_advisory::progress_contract::TriggerDisposition;
-use bcode_plugin_sdk::{InvocationHostPort, NativeServiceContext};
+use bcode_plugin_sdk::{InvocationHostPort, ProductInvocationContext};
 use bmux_plugin_sdk::author;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -62,7 +62,7 @@ const fn no_advice(trigger: Option<TriggerDisposition>) -> TriageResponse {
 /// Returns `invalid_request` for an unsupported or oversized request, or a blank invocation ID
 /// or tool name. Those two are limited to 256 bytes each, the excerpt to [`MAX_EXCERPT_BYTES`].
 pub async fn respond(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     input: &TriageRequest,
 ) -> author::Result<TriageResponse> {
     if !valid_input(input) {
@@ -318,8 +318,7 @@ fn apply(request: &OptionalRequest, response: &judgement::Response) -> Option<Ad
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_host::{self, JudgeHost};
-    use bcode_plugin_sdk::loop_advisory::triage_contract;
+    use crate::test_host::{JudgeHost, context};
 
     fn input() -> TriageRequest {
         TriageRequest {
@@ -514,14 +513,6 @@ mod tests {
             .unwrap();
         assert!(unavailable.advisory.is_none());
         assert_eq!(unavailable.trigger, Some(TriggerDisposition::Triggered));
-    }
-
-    fn context(host: InvocationHostPort) -> NativeServiceContext {
-        test_host::context(
-            host,
-            triage_contract::INTERFACE_ID_STR,
-            triage_contract::OP_TRIAGE.as_str(),
-        )
     }
 
     #[tokio::test]

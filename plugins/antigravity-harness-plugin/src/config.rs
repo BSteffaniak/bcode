@@ -64,10 +64,11 @@ impl Config {
     /// # Errors
     /// * Rejects configuration that does not decode into this shape.
     pub fn from_context(
-        context: &bcode_plugin_sdk::NativeServiceContext,
+        context: &bcode_plugin_sdk::ProductInvocationContext,
     ) -> Result<Self, AcpError> {
         context
-            .config_or_default::<Self>()
+            .config
+            .typed_or_default::<Self>()
             .map_err(|_| AcpError::Configuration)
     }
 

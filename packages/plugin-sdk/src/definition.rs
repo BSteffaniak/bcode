@@ -35,8 +35,8 @@ use bmux_plugin_sdk::{PluginCommandError, TypedServiceRegistry};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    NativeServiceContext, PluginConfigContext, PluginError, ServiceCancellation,
-    ServiceEventEmitter, TransientProgressLimits,
+    NativeServiceContext, PluginConfigContext, ServiceCancellation, ServiceEventEmitter,
+    TransientProgressLimits,
 };
 
 /// Rust-native Bcode operations registered on the shared instance, not an ABI.
@@ -88,8 +88,12 @@ pub const PRODUCT_SERVICE_INTERFACE: &str = "bcode.product-plugin/v1";
 /// non-JSON events without guessing an encoding from the topic.
 pub const PRODUCT_EVENT_KIND: &str = "bcode.product-event/v1";
 
-/// Host-authorized product capabilities for one shared invocation. This value
-/// is Rust-native and cannot be reconstructed from a caller's service payload.
+/// What the host resolved for the invocation one operation serves.
+///
+/// A handler gets it from its [`Call`](bmux_plugin_sdk::author::Call) with
+/// [`product_invocation`]. The default has no settings and no host, as in a call that did not
+/// arrive through one.
+#[derive(Debug, Clone, Default)]
 pub struct ProductInvocationContext {
     /// Invocation-local configuration resolved by the host.
     ///
@@ -97,11 +101,10 @@ pub struct ProductInvocationContext {
     pub config: PluginConfigContext,
     /// Progress bounds resolved by the host.
     pub transient_progress_limits: TransientProgressLimits,
-    /// Retained host port preserving workspace grants, tools, and
-    /// generation/interaction/composer operations with normal authorization.
-    pub bridge: crate::ServiceBridge,
     /// The invocation's asynchronous host services.
     pub host: InvocationHostPort,
+    /// The invocation's live cancellation.
+    pub cancellation: ServiceCancellation,
 }
 
 /// Outcome of one dispatched product host bridge operation.
@@ -186,19 +189,44 @@ pub struct ProductInvocationSettings {
 
 /// The host-resolved product context of the service invocation `cx` serves.
 ///
-/// For a plugin declared on the shared author API: its settings and credentials and the
-/// bridge to the host's product operations, all through the invocation-bound host port.
+/// For a plugin declared on the shared author API: its settings, its cancellation and the
+/// host's typed services, all through the invocation-bound host port.
 ///
 /// # Errors
-/// Returns an error when `cx` did not arrive through the host or the host refuses it.
+/// Returns the `unavailable` service error when `cx` did not arrive through the host or the host
+/// refuses it.
 pub fn product_invocation(
     cx: &bmux_plugin_sdk::author::Call,
-) -> Result<ProductInvocationContext, PluginError> {
+) -> bmux_plugin_sdk::author::Result<ProductInvocationContext> {
+    let unavailable = |message| bmux_plugin_sdk::author::Error::service("unavailable", message);
     let services = cx
         .host()
         .cloned()
-        .ok_or_else(|| PluginError::failed("Bcode invocation host is not bound"))?;
-    resolve_invocation(services, cx.cancellation().cloned().unwrap_or_default())
+        .ok_or_else(|| unavailable("Bcode invocation host is not bound"))?;
+    let request = invocation_host::settings_request()
+        .map_err(|_| unavailable("Bcode invocation context unavailable"))?;
+    let bytes = services
+        .invoke(bmux_plugin_sdk::HostServiceRequest::new(
+            invocation_host::CAPABILITY,
+            bmux_plugin_sdk::ServiceKind::Command,
+            invocation_host::settings_contract::INTERFACE_ID_STR,
+            invocation_host::settings_contract::OP_READ.as_str(),
+            &request,
+        ))
+        .map_err(|_| unavailable("Bcode invocation context unavailable"))?;
+    if bytes.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+        return Err(unavailable("Bcode invocation context exceeds bound"));
+    }
+    let settings = invocation_host::decode_settings(&bytes)
+        .map_err(|_| unavailable("invalid Bcode invocation context"))?;
+    let cancellation =
+        ServiceCancellation::from_shared(cx.cancellation().cloned().unwrap_or_default());
+    Ok(ProductInvocationContext {
+        config: settings.config,
+        transient_progress_limits: settings.transient_progress_limits,
+        host: InvocationHostPort::new(services, cancellation.clone()),
+        cancellation,
+    })
 }
 
 /// The product service context of the operation `cx` serves.
@@ -217,8 +245,13 @@ pub fn product_service_context(
     operation: &str,
     events: ServiceEventEmitter,
 ) -> bmux_plugin_sdk::author::Result<NativeServiceContext> {
-    let invocation = product_invocation(cx)
-        .map_err(|error| bmux_plugin_sdk::author::Error::service("unavailable", error.message()))?;
+    let invocation = product_invocation(cx)?;
+    let bridge = cx.host().cloned().map_or_default(|services| {
+        crate::ServiceBridge::from_owned(
+            Arc::new(SharedProductHostBridge(services)),
+            invocation.cancellation.clone(),
+        )
+    });
     Ok(NativeServiceContext {
         plugin_id: plugin_id.to_owned(),
         request: crate::ServiceRequest {
@@ -228,46 +261,10 @@ pub fn product_service_context(
         },
         config: invocation.config,
         events,
-        cancellation: ServiceCancellation::from_shared(
-            cx.cancellation().cloned().unwrap_or_default(),
-        ),
-        bridge: invocation.bridge,
+        cancellation: invocation.cancellation,
+        bridge,
         host: invocation.host,
         transient_progress_limits: invocation.transient_progress_limits,
-    })
-}
-
-fn resolve_invocation(
-    services: bmux_plugin_sdk::definition::PluginHostServices,
-    cancellation: bmux_plugin_sdk::ServiceCancellation,
-) -> Result<ProductInvocationContext, PluginError> {
-    let request = invocation_host::settings_request()
-        .map_err(|_| PluginError::failed("Bcode invocation context unavailable"))?;
-    let bytes = services
-        .invoke(bmux_plugin_sdk::HostServiceRequest::new(
-            invocation_host::CAPABILITY,
-            bmux_plugin_sdk::ServiceKind::Command,
-            invocation_host::settings_contract::INTERFACE_ID_STR,
-            invocation_host::settings_contract::OP_READ.as_str(),
-            &request,
-        ))
-        .map_err(|_| PluginError::failed("Bcode invocation context unavailable"))?;
-    if bytes.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
-        return Err(PluginError::failed(
-            "Bcode invocation context exceeds bound",
-        ));
-    }
-    let settings = invocation_host::decode_settings(&bytes)
-        .map_err(|_| PluginError::failed("invalid Bcode invocation context"))?;
-    let cancellation = ServiceCancellation::from_shared(cancellation);
-    Ok(ProductInvocationContext {
-        config: settings.config,
-        transient_progress_limits: settings.transient_progress_limits,
-        host: InvocationHostPort::new(services.clone(), cancellation.clone()),
-        bridge: crate::ServiceBridge::from_owned(
-            Arc::new(SharedProductHostBridge(services)),
-            cancellation,
-        ),
     })
 }
 

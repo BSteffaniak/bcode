@@ -2,7 +2,7 @@
 use crate::call::{MAX_REQUEST_BYTES, OPERATIONS, validated_payload};
 use bcode_plugin_sdk::managed_session::CallOperation;
 use bcode_plugin_sdk::{
-    InvocationHostPort, NativeServiceContext, ToolPolicyOperation, ToolPolicyPreparation,
+    InvocationHostPort, ProductInvocationContext, ToolPolicyOperation, ToolPolicyPreparation,
     prepare_tool,
 };
 use bcode_tool::{
@@ -254,7 +254,7 @@ fn policy_operation(read_only: bool, external: Vec<String>) -> ToolPolicyOperati
 }
 
 fn prepare_simple(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     request: &ToolPreparationRequest,
     invocation: &crate::delegation::SimpleInvocation,
 ) -> Result<ToolPolicyPreparation, String> {
@@ -308,7 +308,7 @@ fn prepare_simple(
 }
 
 /// The tools offered under the declared instances plus the agents registered through Setup.
-pub fn list(context: &NativeServiceContext) -> ToolList {
+pub fn list(context: &ProductInvocationContext) -> ToolList {
     let config = crate::configuration::with_local_instances(context);
     ToolList::with_runtime_stable_discovery(definitions(&config), |_| {
         bcode_tool::ToolDiscoveryPolicy::new(true)
@@ -317,7 +317,7 @@ pub fn list(context: &NativeServiceContext) -> ToolList {
 
 /// Bind one tool call to its exact payload.
 pub fn prepare(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     request: &ToolPreparationRequest,
 ) -> author::Result<ToolPreparationResponse> {
     let config = crate::configuration::with_local_instances(context);

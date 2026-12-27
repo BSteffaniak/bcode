@@ -96,7 +96,7 @@ impl InvocationCredential {
     ///
     /// A refusal is kept and reported by the launch that needs the credential.
     pub async fn read(
-        context: &bcode_plugin_sdk::NativeServiceContext,
+        context: &bcode_plugin_sdk::ProductInvocationContext,
         selected: &InstanceConfig,
         instance: &HarnessInstance,
     ) -> Self {

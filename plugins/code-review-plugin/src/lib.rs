@@ -69,7 +69,6 @@ impl Plugin for CodeReviewPlugin {
 /// What the host resolved for the invocation `cx` serves.
 fn invocation(cx: &Call) -> author::Result<bcode_plugin_sdk::definition::ProductInvocationContext> {
     bcode_plugin_sdk::definition::product_invocation(cx)
-        .map_err(|error| author::Error::service("unavailable", error.message()))
 }
 
 /// The plugin settings the host resolved for the invocation `cx` serves.

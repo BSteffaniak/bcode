@@ -16,7 +16,6 @@ pub mod shared_access;
 pub mod usage;
 
 use bcode_model_provider_runtime::RetainedRuntime;
-use bcode_plugin_sdk::ServiceEventEmitter;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::time::Duration;
 
@@ -36,8 +35,6 @@ pub mod bpdl {
 /// Interface identity, operations and endpoints of `auth-broker/v1`.
 pub use bpdl::auth_broker as contract;
 pub use bpdl::auth_broker::{ServeRequest, TrustedWorkflow};
-
-const PLUGIN_ID: &str = "bcode.auth-broker";
 
 /// Long-lived broker service plugin.
 #[derive(Default)]
@@ -64,13 +61,7 @@ impl contract::v1::AuthBroker for AuthBrokerPlugin {
         config
             .validate()
             .map_err(|message| author::Error::service("invalid_request", message))?;
-        let context = bcode_plugin_sdk::definition::product_service_context(
-            cx,
-            PLUGIN_ID,
-            contract::INTERFACE_ID_STR,
-            contract::OP_SERVE.as_str(),
-            ServiceEventEmitter::default(),
-        )?;
+        let context = bcode_plugin_sdk::definition::product_invocation(cx)?;
         let unavailable =
             |_| author::Error::service("runtime_unavailable", "broker runtime unavailable");
         self.runtime

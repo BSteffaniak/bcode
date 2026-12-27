@@ -8,7 +8,7 @@ use bcode_harness_models::{
     HarnessModelsRequestKind, HarnessModelsResponse, HarnessModelsResponseKind,
     HarnessSessionTarget, MAX_HARNESS_ID_BYTES, MAX_HARNESS_MODELS, MAX_HARNESS_TEXT_BYTES,
 };
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::ProductInvocationContext;
 use bmux_plugin_sdk::author;
 use std::collections::BTreeSet;
 
@@ -61,7 +61,7 @@ impl AntigravityHarness {
     pub fn serve_models(
         &self,
         request: &HarnessModelsRequest,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
     ) -> author::Result<HarnessModelsResponse> {
         self.refuse_released()?;
         let result = self.invoke_models(request, context).map_err(failure);
@@ -80,7 +80,7 @@ impl AntigravityHarness {
     fn invoke_models(
         &self,
         request: &HarnessModelsRequest,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
     ) -> Result<HarnessModelsResponseKind, AcpError> {
         let configuration = Config::from_context(context)?;
         configuration.validate_instance(&request.instance)?;
@@ -160,24 +160,14 @@ mod tests {
                 custody: HarnessAuthCustody::NativeManaged,
             },
         };
-        let context = NativeServiceContext {
-            plugin_id: crate::PLUGIN_ID.into(),
-            request: bcode_plugin_sdk::ServiceRequest {
-                interface_id: String::new(),
-                operation: String::new(),
-                payload: Vec::new(),
-            },
+        let context = ProductInvocationContext {
             config: bcode_plugin_sdk::PluginConfigContext {
                 config: serde_json::json!({"instances": {"antigravity": {
                     "executable": executable, "gemini_dir": home, "exact_version": "1.5.15"
                 }}}),
                 ..Default::default()
             },
-            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: bcode_plugin_sdk::ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+            ..Default::default()
         };
         let request = HarnessModelsRequest {
             schema_version: HARNESS_SCHEMA_VERSION,

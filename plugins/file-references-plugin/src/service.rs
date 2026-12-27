@@ -27,20 +27,14 @@ impl Composer for FileReferencesPlugin {
         cx: &Call,
         request: contract::ComposerSearchRequest,
     ) -> author::Result<contract::ComposerSnapshot> {
-        let context = bcode_plugin_sdk::definition::product_service_context(
-            cx,
-            crate::PLUGIN_ID,
-            contract::INTERFACE_ID_STR,
-            contract::OP_SEARCH.as_str(),
-            ServiceEventEmitter::default(),
-        )?;
+        let context = bcode_plugin_sdk::definition::product_invocation(cx)?;
         search(&context, &request.into()).await.map(Into::into)
     }
 }
 
 /// Answer one search; a failed search is an error snapshot the composer shows.
 async fn search(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     request: &ComposerSearchRequest,
 ) -> author::Result<ComposerSnapshot> {
     if !request.contribution_id.is_empty() && request.contribution_id != crate::CONTRIBUTION_ID {
