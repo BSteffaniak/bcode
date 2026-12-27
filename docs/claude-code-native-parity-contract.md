@@ -149,7 +149,7 @@ pub struct HarnessConfigureRequest {
     pub mutation_id: String,
     pub setting: HarnessSessionSetting,
 }
-HarnessRequestKind::Configure(HarnessConfigureRequest)   // wire: {"operation":"configure","request":{..}}
+HarnessRequestKind::Configure { request: HarnessConfigureRequest } // wire: {"operation":"configure","request":{..}}
 HarnessOperation::Configure                              // as_str() == "configure"
 HarnessRequestKind::control_mutation_id(&self) -> Option<&str>   // interrupt/close/configure
 ```
@@ -169,9 +169,11 @@ HarnessRequestKind::control_mutation_id(&self) -> Option<&str>   // interrupt/cl
 * Routing: the daemon admits `Configure` only from interactive clients, checks the declared
   capability, and delivers it with a canonical claim like interrupt (see "Mid-session
   configuration" in `docs/managed-external-sessions.md`). `plugins/claude-code-plugin`
-  advertises both capabilities as `Supported` with constraints (between turns only;
-  init-advertised model keys only) and answers `Acknowledged` after the native control response,
-  or `Failure(InvalidRequest | Conflict | Unavailable | Uncertain)`.
+  advertises both capabilities as `Supported` with constraints: a model switches only between
+  foreground turns (`Conflict` otherwise) and only to a model key advertised at initialization; the
+  permission mode also changes during a turn, to `default`, `plan` or `acceptEdits`. It answers
+  `Acknowledged` after the native control response, or
+  `Failure(InvalidRequest | Conflict | Unavailable | Uncertain)`.
 
 ## 6. Storage schema and writer fences
 
