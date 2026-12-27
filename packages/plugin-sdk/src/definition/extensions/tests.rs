@@ -118,6 +118,22 @@ fn dynamic_frontend_requires_adapter_and_retains_selected_owner() {
     assert!(frontend.registry().is_err());
 }
 
+#[test]
+fn only_an_update_of_bcode_replaces_a_bundled_frontend() {
+    let message = |bundled| {
+        LeftOutFrontend {
+            plugin_id: "example.hello".to_owned(),
+            reason: FrontendLeftOutReason::LoadFailed {
+                message: "does not start".to_owned(),
+            },
+            bundled,
+        }
+        .to_string()
+    };
+    assert!(message(true).ends_with("does not start; update Bcode"));
+    assert!(message(false).ends_with("does not start; rebuild or update the plugin"));
+}
+
 #[cfg(feature = "tui")]
 #[test]
 fn a_frontend_is_left_out_for_the_contracts_a_host_cannot_serve() {

@@ -82,18 +82,55 @@ fn plugin_service_commands_activate_discovered_plugins() {
 #[test]
 fn plugin_check_activates_each_selected_discovered_plugin() {
     let root = hello_backend_root();
-    let mut checked = Vec::new();
-    let count = check_selected_plugins(
+    let checks = check_selected_plugins(
         &plugin_selection_for_config(&hello_config()),
         discovered_hello(&root),
-        |plugin_id| {
-            checked.push(plugin_id.to_owned());
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        checks,
+        [BackendCheck {
+            plugin_id: "example.hello".to_owned(),
+            failure: None,
+        }]
+    );
+    assert_eq!(checks[0].line(), "example.hello\tOK");
+    assert!(plugin_checks_result(&checks, &[]).is_ok());
+}
+
+#[test]
+fn plugin_check_goes_on_after_a_backend_that_does_not_load() {
+    let root = hello_backend_root();
+    let works = discovered_hello(&root).remove(0);
+    let mut broken = works.clone();
+    broken.manifest.id = "example.broken".to_owned();
+    broken.library_path = Some(root.join("missing-library"));
+    let mut config = hello_config();
+    config.plugins.enabled.insert("example.broken".to_owned());
+    let mut reported = Vec::new();
+    let checks = check_selected_plugins(
+        &plugin_selection_for_config(&config),
+        vec![broken, works],
+        |check| {
+            reported.push(check.line());
             Ok(())
         },
     )
     .unwrap();
-    assert_eq!(count, 1);
-    assert_eq!(checked, ["example.hello"]);
+    assert_eq!(reported.len(), 2);
+    assert!(
+        reported[0].starts_with("example.broken\tFAILED\t"),
+        "{reported:?}"
+    );
+    assert_eq!(reported[1], "example.hello\tOK");
+    let row = checks[0].json();
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["message"], checks[0].failure.clone().unwrap());
+    assert!(matches!(
+        plugin_checks_result(&checks, &[]),
+        Err(CliError::PluginCheckFailed(1))
+    ));
 }
 
 /// The packaged hello frontend's installed plugin root.
@@ -118,7 +155,7 @@ async fn plugin_check_lists_an_installed_frontend_that_fits() {
             "plugin_id": "example.hello", "component": "frontend", "status": "ok",
         })
     );
-    assert!(frontend_checks_result(&checks).is_ok());
+    assert!(plugin_checks_result(&[], &checks).is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -145,8 +182,8 @@ async fn plugin_check_goes_on_after_a_frontend_that_does_not_load() {
     assert_eq!(fits, "example.hello");
     assert_eq!(checks[0].json()["status"], "frontend_failed");
     assert!(matches!(
-        frontend_checks_result(&checks),
-        Err(CliError::PluginFrontendsUnusable(1))
+        plugin_checks_result(&[], &checks),
+        Err(CliError::PluginCheckFailed(1))
     ));
 }
 
@@ -160,6 +197,7 @@ fn plugin_check_reports_the_versions_of_a_left_out_frontend() {
             built_for: 6,
             required: 7,
         },
+        bundled: false,
     };
     let message = left_out.to_string();
     let check = FrontendCheck::LeftOut(left_out);
@@ -179,7 +217,7 @@ fn plugin_check_reports_the_versions_of_a_left_out_frontend() {
         check.line(),
         format!("example.hello\tFRONTEND LEFT OUT\t{message}")
     );
-    assert!(frontend_checks_result(&[check]).is_err());
+    assert!(plugin_checks_result(&[], &[check]).is_err());
 }
 
 #[test]

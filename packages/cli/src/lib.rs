@@ -183,8 +183,8 @@ pub enum CliError {
     BundledPluginInstallFailed(String),
     #[error("plugin service error {code}: {message}")]
     PluginService { code: String, message: String },
-    #[error("plugin frontends have {0} problem(s); the output of the check says what to do")]
-    PluginFrontendsUnusable(usize),
+    #[error("the plugin check found {0} problem(s); its output names them")]
+    PluginCheckFailed(usize),
     #[error("session maintenance blocked by incompatible live daemon: {0}")]
     IncompatibleDaemonStorage(String),
     #[error("session repair usage error: {0}")]
@@ -286,7 +286,7 @@ impl CliError {
             | Self::LoginProfile(_)
             | Self::BundledPluginInstallFailed(_)
             | Self::PluginService { .. }
-            | Self::PluginFrontendsUnusable(_)
+            | Self::PluginCheckFailed(_)
             | Self::IncompatibleDaemonStorage(_)
             | Self::PluginCliComposition(_)
             | Self::PluginCli(_)
@@ -5537,8 +5537,8 @@ enum PluginCommand {
         json: bool,
     },
     /// Load selected native plugins and run their activation/deactivation callbacks.
-    /// Installed frontends are checked for contracts this Bcode can serve, and one that does not
-    /// load or fit fails the command after all results are printed.
+    /// Installed frontends are checked for contracts this Bcode can serve. A plugin that does not
+    /// load or a frontend that does not fit fails the command after all results are printed.
     ///
     /// This executes plugin code; use `plugin list` for manifest-only discovery.
     Check {
@@ -12366,41 +12366,65 @@ async fn check_plugins(roots: &[std::path::PathBuf], json: bool) -> Result<(), C
     let config = bcode_config::load_config()?;
     let selection = plugin_selection_for_config(&config);
     let plugins = discover_plugins_for_cli(roots)?;
-    // Backends come first, so that no problem of a frontend hides their results.
-    let frontends = if json {
-        let mut checked = Vec::new();
-        check_selected_plugins(&selection, plugins, |plugin_id| {
-            checked.push(serde_json::json!({
-                "plugin_id": plugin_id,
-                "status": "ok",
-            }));
-            Ok(())
-        })?;
-        let frontends = check_installed_frontends(&selection, roots).await;
-        checked.extend(frontends.iter().map(FrontendCheck::json));
-        print_json(&checked)?;
-        frontends
-    } else {
-        let checked = check_selected_plugins(&selection, plugins, |plugin_id| {
+    // Backends come first, and each is printed at once: their callbacks may end the process.
+    let backends = check_selected_plugins(&selection, plugins, |backend| {
+        if !json {
             // Do not hold the stdout lock while executing plugin lifecycle callbacks.
             let mut output = std::io::stdout().lock();
-            writeln!(output, "{plugin_id}\tOK")?;
+            writeln!(output, "{}", backend.line())?;
             output.flush()?;
-            Ok(())
-        })?;
-        let frontends = check_installed_frontends(&selection, roots).await;
+        }
+        Ok(())
+    })?;
+    let frontends = check_installed_frontends(&selection, roots).await;
+    if json {
+        let rows: Vec<_> = backends
+            .iter()
+            .map(BackendCheck::json)
+            .chain(frontends.iter().map(FrontendCheck::json))
+            .collect();
+        print_json(&rows)?;
+    } else {
         let mut output = std::io::stdout().lock();
-        if checked == 0 && frontends.is_empty() {
+        if backends.is_empty() && frontends.is_empty() {
             writeln!(output, "no plugins discovered")?;
         }
         for frontend in &frontends {
             writeln!(output, "{}", frontend.line())?;
         }
         output.flush()?;
-        drop(output);
-        frontends
-    };
-    frontend_checks_result(&frontends)
+    }
+    plugin_checks_result(&backends, &frontends)
+}
+
+/// What `plugin check` found out about one plugin's backend.
+#[derive(Debug, PartialEq, Eq)]
+struct BackendCheck {
+    plugin_id: String,
+    /// Why it does not load, activate or stop.
+    failure: Option<String>,
+}
+
+impl BackendCheck {
+    fn json(&self) -> serde_json::Value {
+        self.failure.as_ref().map_or_else(
+            || serde_json::json!({ "plugin_id": self.plugin_id, "status": "ok" }),
+            |message| {
+                serde_json::json!({
+                    "plugin_id": self.plugin_id,
+                    "status": "failed",
+                    "message": message,
+                })
+            },
+        )
+    }
+
+    fn line(&self) -> String {
+        self.failure.as_ref().map_or_else(
+            || format!("{}\tOK", self.plugin_id),
+            |message| format!("{}\tFAILED\t{message}", self.plugin_id),
+        )
+    }
 }
 
 /// What `plugin check` found out about the installed frontends.
@@ -12475,16 +12499,24 @@ impl FrontendCheck {
     }
 }
 
-/// The check fails when a frontend does not fit, after everything was checked and printed.
-fn frontend_checks_result(checks: &[FrontendCheck]) -> Result<(), CliError> {
-    let problems = checks
+/// The check fails when a plugin or a frontend has a problem, after everything was checked and
+/// printed.
+fn plugin_checks_result(
+    backends: &[BackendCheck],
+    frontends: &[FrontendCheck],
+) -> Result<(), CliError> {
+    let problems = backends
         .iter()
-        .filter(|check| !matches!(check, FrontendCheck::Fits(_)))
-        .count();
+        .filter(|check| check.failure.is_some())
+        .count()
+        + frontends
+            .iter()
+            .filter(|check| !matches!(check, FrontendCheck::Fits(_)))
+            .count();
     if problems == 0 {
         Ok(())
     } else {
-        Err(CliError::PluginFrontendsUnusable(problems))
+        Err(CliError::PluginCheckFailed(problems))
     }
 }
 
@@ -12526,6 +12558,7 @@ async fn check_selected_frontends(
             Err(message) => FrontendCheck::LeftOut(LeftOutFrontend {
                 plugin_id,
                 reason: FrontendLeftOutReason::LoadFailed { message },
+                bundled: false,
             }),
         });
     }
@@ -12556,26 +12589,43 @@ async fn check_frontend(
 }
 
 /// Load, activate and deactivate each selected discovered plugin in turn, every one
-/// with activation authority from one owned shared runtime scope. Returns the count.
+/// with activation authority from one owned shared runtime scope. One that fails does not end
+/// the check of the others. `checked` gets each result as soon as it is known.
 fn check_selected_plugins(
     selection: &bcode_plugin::PluginSelection,
     discovered: Vec<bcode_plugin::RegisteredPlugin>,
-    mut checked: impl FnMut(&str) -> Result<(), CliError>,
-) -> Result<usize, CliError> {
+    mut checked: impl FnMut(&BackendCheck) -> Result<(), CliError>,
+) -> Result<Vec<BackendCheck>, CliError> {
     let plugins = bcode_plugin::filter_selected_plugins(discovered, selection);
     let mut configs = bcode_plugin_config::bind_shared_plugin_activations(
         selection,
         plugins.iter().map(|plugin| plugin.manifest.id.clone()),
         BTreeMap::new(),
     );
+    let mut checks = Vec::with_capacity(plugins.len());
     for plugin in &plugins {
         let config = configs.remove(&plugin.manifest.id).unwrap_or_default();
-        let loaded = bcode_plugin::load_registered_plugin_with_config(plugin, config)?;
-        loaded.activate()?;
-        loaded.deactivate()?;
-        checked(&loaded.manifest().id)?;
+        let check = BackendCheck {
+            plugin_id: plugin.manifest.id.clone(),
+            failure: check_plugin(plugin, config)
+                .err()
+                .map(|error| error.to_string()),
+        };
+        checked(&check)?;
+        checks.push(check);
     }
-    Ok(plugins.len())
+    Ok(checks)
+}
+
+fn check_plugin(
+    plugin: &bcode_plugin::RegisteredPlugin,
+    config: bcode_plugin::ResolvedPluginConfig,
+) -> Result<(), bcode_plugin::PluginLoadError> {
+    let loaded = bcode_plugin::load_registered_plugin_with_config(plugin, config)?;
+    let activated = loaded.activate();
+    // Also after a failed activation, which may have started something.
+    let stopped = loaded.deactivate();
+    activated.and(stopped)
 }
 
 fn load_plugin_service_host(roots: &[PathBuf]) -> Result<bcode_plugin::PluginHost, CliError> {

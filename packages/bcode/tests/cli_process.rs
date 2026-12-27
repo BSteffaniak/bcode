@@ -3576,7 +3576,6 @@ fn disabled_plugin_cannot_be_invoked_by_id_or_interface() {
 #[test]
 fn plugin_execution_rejects_unloadable_native_library_without_success_output() {
     for operation in [
-        vec!["check"],
         vec!["invoke", "test.discovery", "test.named/v1", "run"],
         vec!["call", "test.named/v1", "run"],
         vec!["publish", "test.topic"],
@@ -3606,31 +3605,62 @@ fn plugin_execution_rejects_unloadable_native_library_without_success_output() {
     }
 }
 
+/// Run `plugin check` for a fixture whose one backend fails, and return why it does.
+fn failure_of_the_checked_backend(json: bool, setup: fn(&std::path::Path)) -> String {
+    let mut args = vec!["plugin", "check", "--root", "test-plugins"];
+    if json {
+        args.push("--json");
+    }
+    let output = run_cli_with_fixture(&args, false, Stdio::piped(), setup);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: the plugin check found 1 problem(s); its output names them\n"
+    );
+    if json {
+        let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+        assert_eq!(rows[0]["plugin_id"], "test.discovery");
+        assert_eq!(rows[0]["status"], "failed");
+        rows[0]["message"].as_str().unwrap().to_owned()
+    } else {
+        stdout
+            .strip_prefix("test.discovery\tFAILED\t")
+            .unwrap_or_else(|| panic!("{stdout}"))
+            .to_owned()
+    }
+}
+
+#[test]
+fn plugin_check_reports_an_unloadable_native_library() {
+    for json in [false, true] {
+        let failure = failure_of_the_checked_backend(json, plugin_discovery_fixture);
+        assert!(
+            failure.starts_with("failed to load native library"),
+            "{failure}"
+        );
+        assert!(failure.contains(DISCOVERY_FIXTURE_LIBRARY), "{failure}");
+    }
+}
+
 #[test]
 fn plugin_check_rejects_future_abi_before_native_loading() {
     for json in [false, true] {
-        let mut args = vec!["plugin", "check", "--root", "test-plugins"];
-        if json {
-            args.push("--json");
-        }
-        let output = run_cli_with_fixture(&args, false, Stdio::piped(), |root| {
+        let failure = failure_of_the_checked_backend(json, |root| {
             plugin_discovery_fixture_with(
                 root,
                 &DISCOVERY_FIXTURE_DECLARATION.replace("abi_version = 5", "abi_version = 65535"),
             );
         });
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{stderr}");
-        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(
-            stderr.contains("uses unsupported ABI version 65535"),
-            "{stderr}"
+            failure.contains("uses unsupported ABI version 65535"),
+            "{failure}"
         );
         assert!(
-            !stderr.contains("failed to load native library"),
-            "{stderr}"
+            !failure.contains("failed to load native library"),
+            "{failure}"
         );
-        assert!(!stderr.contains("panicked"), "{stderr}");
     }
 }
 
@@ -4081,7 +4111,7 @@ fn plugin_check_reports_backends_despite_two_frontends_of_one_plugin() {
         assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
         assert!(stdout.contains("bcode.metrics"), "{stdout}{stderr}");
         assert!(
-            stderr.contains("plugin frontends have 1 problem"),
+            stderr.contains("the plugin check found 1 problem"),
             "{stderr}"
         );
         if json {

@@ -77,6 +77,8 @@ pub struct LeftOutFrontend {
     pub plugin_id: String,
     /// Why the host leaves it out.
     pub reason: FrontendLeftOutReason,
+    /// Whether it is built into the host, so that only another Bcode brings another frontend.
+    pub bundled: bool,
 }
 
 /// Why a host leaves a terminal frontend out.
@@ -134,7 +136,11 @@ impl std::fmt::Display for LeftOutFrontend {
                 write!(f, "it could not be loaded: {message}")?;
             }
         }
-        f.write_str("; rebuild or update the plugin")
+        f.write_str(if self.bundled {
+            "; update Bcode"
+        } else {
+            "; rebuild or update the plugin"
+        })
     }
 }
 
@@ -151,6 +157,9 @@ fn contract_name(interface: &str) -> &str {
 #[cfg(feature = "tui")]
 impl ProductExtensionDescriptor {
     /// Why this host cannot run the described frontend, or `None` if its contracts fit.
+    ///
+    /// The descriptor does not tell whether the frontend is built into the host, so
+    /// [`LeftOutFrontend::bundled`] is `false`.
     #[must_use]
     pub fn left_out_frontend(&self) -> Option<LeftOutFrontend> {
         use crate::tui::portable::{TUI_FRONTEND_CONTRACT, TUI_FRONTEND_VERSION, settlement};
@@ -181,6 +190,7 @@ impl ProductExtensionDescriptor {
         Some(LeftOutFrontend {
             plugin_id: self.plugin_id.clone(),
             reason,
+            bundled: false,
         })
     }
 

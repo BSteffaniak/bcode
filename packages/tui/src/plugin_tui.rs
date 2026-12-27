@@ -628,6 +628,7 @@ impl PluginTuiPresentation {
         let built_in = dynamic::DynamicFrontendAdapter::new(handle.clone());
         let mut instances = Vec::<bcode_plugin::LoadedPlugin>::new();
         let mut left_out = Vec::new();
+        let mut bundled = BTreeSet::new();
         for SelectedFrontendDeployment {
             manifest,
             deployment,
@@ -649,11 +650,16 @@ impl PluginTuiPresentation {
                 }
                 return Err(error);
             }
+            let is_bundled = matches!(deployment, bcode_plugin::FrontendDeployment::Static(_));
+            if is_bundled {
+                bundled.insert(plugin_id.clone());
+            }
             match runtime.load_frontend_component(manifest, deployment, config) {
                 Ok(instance) => instances.push(instance),
                 Err(error) => left_out.push(bcode_plugin_sdk::definition::LeftOutFrontend {
                     plugin_id,
                     reason: load_failed(&error),
+                    bundled: is_bundled,
                 }),
             }
         }
@@ -663,6 +669,7 @@ impl PluginTuiPresentation {
             visual_adapter_config,
             instances,
             left_out,
+            &bundled,
             Some(adapter),
         ))?;
         let views = built_in
@@ -761,17 +768,20 @@ impl PluginTuiPresentation {
             visual_adapter_config,
             instances,
             Vec::new(),
+            &BTreeSet::new(),
             portable,
         )
         .await
     }
 
-    /// [`Self::with_selected_frontends`], with the frontends already left out in `left_out`.
+    /// [`Self::with_selected_frontends`], with the frontends already left out in `left_out` and
+    /// the plugins whose frontend is built into this program in `bundled`.
     async fn admit_selected_frontends(
         runtime: PluginRuntimeHost,
         visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
         instances: Vec<bcode_plugin::LoadedPlugin>,
         left_out: Vec<bcode_plugin_sdk::definition::LeftOutFrontend>,
+        bundled: &BTreeSet<String>,
         portable: Option<&dyn bcode_plugin_sdk::definition::PortableFrontendAdapter>,
     ) -> Result<Self, PluginLoadError> {
         let mut presentation = Self::from_backend(
@@ -809,9 +819,11 @@ impl PluginTuiPresentation {
                     Err(error) => Some(bcode_plugin_sdk::definition::LeftOutFrontend {
                         plugin_id: id.clone(),
                         reason: load_failed(&error.message),
+                        bundled: false,
                     }),
                 };
-                if let Some(left_out) = left_out {
+                if let Some(mut left_out) = left_out {
+                    left_out.bundled = bundled.contains(&id);
                     presentation.left_out_frontends.push(left_out);
                     // Failed cleanup keeps the instance, so that teardown retries it.
                     if instance.deactivate().is_ok() {
@@ -4074,6 +4086,48 @@ library = "libcomposer_fixture.dylib"
         let message = left_out[0].to_string();
         assert!(message.contains("could not be loaded"), "{message}");
         assert!(message.contains("/nonexistent/library.so"), "{message}");
+        assert!(
+            message.ends_with("; rebuild or update the plugin"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bundled_frontend_that_does_not_activate_says_to_update_bcode() {
+        let left_out = tokio::task::spawn_blocking(|| {
+            let definition = dynamic_visual_definition(
+                bcode_plugin_sdk::definition::ProductRegistrations::default(),
+            );
+            let presentation = PluginTuiPresentation::with_selected_frontend_deployments(
+                shared_dynamic_visual_test_host().into(),
+                bcode_config::TuiVisualAdapterConfig::default(),
+                vec![SelectedFrontendDeployment {
+                    manifest: toml::from_str(DYNAMIC_TEST_MANIFEST).unwrap(),
+                    deployment: bcode_plugin::FrontendDeployment::Static(PluginDefinition::new(
+                        definition.metadata,
+                        |_| {
+                            Err(bmux_plugin_sdk::PluginCommandError::unavailable(
+                                "does not start",
+                            ))
+                        },
+                    )),
+                    config: super::fixture::config("test.dynamic-visual"),
+                }],
+                None,
+            )
+            .expect("the presentation goes on without it");
+            let left_out = presentation.left_out_frontends().to_vec();
+            drop(presentation);
+            left_out
+        })
+        .await
+        .unwrap();
+        let [left_out] = left_out.as_slice() else {
+            panic!("the frontend is left out: {left_out:?}")
+        };
+        let message = left_out.to_string();
+        assert!(message.contains("could not be loaded"), "{message}");
+        assert!(message.ends_with("; update Bcode"), "{message}");
     }
 
     #[tokio::test]
@@ -4091,6 +4145,7 @@ library = "libcomposer_fixture.dylib"
                     built_for: required - 1,
                     required,
                 },
+                bundled: true,
             }]
         );
         assert!(presentation.registry("test.composer-fallback").is_none());
@@ -5486,6 +5541,7 @@ library = "libcomposer_fixture.dylib"
                 vec![bcode_plugin_sdk::definition::LeftOutFrontend {
                     plugin_id: "bcode.metrics".to_owned(),
                     reason: load_failed(&"too old"),
+                    bundled: false,
                 }];
             presentation
         })

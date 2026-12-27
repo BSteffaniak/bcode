@@ -1086,8 +1086,8 @@ mod tests {
             .collect()
     }
 
-    /// One plugin that declares a surface without a frontend keeps the terminal interface from
-    /// loading the presentation of all others.
+    /// The terminal interface leaves out a bundled plugin that declares a surface without a
+    /// frontend, so its surfaces would be missing from every release.
     #[test]
     fn bundled_plugins_with_surfaces_load_as_frontends() {
         let runtime = tokio::runtime::Builder::new_current_thread()

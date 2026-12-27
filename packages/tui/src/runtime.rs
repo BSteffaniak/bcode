@@ -2310,7 +2310,8 @@ mod saved_appearance_tests {
         .await
         .unwrap();
         assert_eq!(notices.len(), 1, "{notices:?}");
-        assert!(notices[0].contains("rebuild or update the plugin"));
+        // The frontend is built into the program.
+        assert!(notices[0].ends_with("; update Bcode"), "{notices:?}");
     }
 
     #[tokio::test]
