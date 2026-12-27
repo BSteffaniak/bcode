@@ -1242,7 +1242,8 @@ pub trait ToolRoundObserver: Send + Sync {
     ///
     /// By default the model receives the error as an error tool result and the turn goes on. The
     /// turn ends only after all calls of the batch have settled and were observed. If several
-    /// calls end it, the turn reports the error of the first one in request order.
+    /// calls end it, the turn reports the error of the first one in request order. A cancelled turn
+    /// ends as cancelled.
     fn failure_ends_turn(&self, _call: &ToolCall, _error: &RuntimeError) -> bool {
         false
     }
@@ -2251,7 +2252,7 @@ impl AgentRuntime {
             .await?;
             drop(batch_execution);
 
-            append_tool_batch_results(
+            let failure = append_tool_batch_results(
                 &mut messages,
                 &mut all_events,
                 &calls,
@@ -2260,6 +2261,14 @@ impl AgentRuntime {
                 observer,
                 &self.tool_result_policy,
             )?;
+            if let Some(error) = failure {
+                // A handler that never waits can fail before the batch notices the cancellation.
+                return Err(if cancellation.is_cancelled() {
+                    RuntimeError::Cancelled
+                } else {
+                    error
+                });
+            }
             request.messages.clone_from(&messages);
             request.prompt.clear();
             request.append_prompt = false;
@@ -3797,6 +3806,7 @@ fn append_provider_tool_calls(
     });
 }
 
+/// Append what the model sees of a batch, and return the failure that ends the turn, if any.
 fn append_tool_batch_results<O>(
     messages: &mut Vec<ModelMessage>,
     all_events: &mut Vec<AgentRuntimeEvent>,
@@ -3805,7 +3815,7 @@ fn append_tool_batch_results<O>(
     scope: &TurnScope,
     observer: &O,
     result_policy: &ToolResultPolicy,
-) -> Result<()>
+) -> Result<Option<RuntimeError>>
 where
     O: ToolRoundObserver + ?Sized,
 {
@@ -3857,7 +3867,7 @@ where
             }],
         });
     }
-    ends_turn.map_or(Ok(()), Err)
+    Ok(ends_turn)
 }
 
 const TOOL_HOST_CONTEXT_MAX_ENTRIES: usize = 32;

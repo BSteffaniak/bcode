@@ -555,6 +555,70 @@ async fn a_denied_call_does_not_end_the_turn() {
     assert_eq!(response.text, ANSWER);
 }
 
+fn calling_first_and_second() -> ScriptedProvider {
+    ScriptedProvider::new([
+        ScriptedProviderTurn::new().events([
+            ProviderTurnEvent::TurnStarted,
+            call("call-1", "first"),
+            call("call-2", "second"),
+            ProviderTurnEvent::TurnFinished {
+                stop_reason: StopReason::ToolCall,
+            },
+        ]),
+        ScriptedProviderTurn::complete_text(ANSWER),
+    ])
+}
+
+#[tokio::test]
+async fn the_first_of_two_failures_ends_the_turn_and_the_session_forgets_it() {
+    let mut session = Agent::builder()
+        .inline_tool(definition("first"), |_| Err("one".to_owned()))
+        .inline_tool(definition("second"), |_| Err("two".to_owned()))
+        .build()
+        .session();
+    session
+        .send(
+            &mut ScriptedProvider::new([ScriptedProviderTurn::complete_text(ANSWER)]),
+            "hello",
+        )
+        .await
+        .expect("a turn without tools");
+    let before = session.session().messages().to_vec();
+    let error = session
+        .send(&mut calling_first_and_second(), "call them")
+        .await
+        .expect_err("the failures end the turn");
+    assert!(
+        matches!(
+            &error,
+            BcodeError::Runtime(RuntimeError::ToolExecution { tool_name, .. })
+                if tool_name == "first"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(session.session().messages(), before);
+}
+
+#[tokio::test]
+async fn a_cancelled_turn_with_a_failing_tool_ends_as_cancelled() {
+    let cancellation = CancellationToken::new();
+    let cancel = cancellation.clone();
+    let error = generate_text_builder()
+        .cancellation(cancellation)
+        .inline_tool(definition("first"), move |_| {
+            cancel.cancel();
+            Err("one".to_owned())
+        })
+        .inline_tool(definition("second"), |_| Err("two".to_owned()))
+        .run(&mut calling_first_and_second())
+        .await
+        .expect_err("the turn was cancelled");
+    assert!(
+        matches!(error, BcodeError::Runtime(RuntimeError::Cancelled)),
+        "{error:?}"
+    );
+}
+
 #[tokio::test]
 async fn response_cache_answers_the_second_plain_call() {
     let cache = Arc::new(InMemoryModelResponseCache::new(
