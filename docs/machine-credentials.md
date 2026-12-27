@@ -17,8 +17,10 @@ then deletes it here and on every machine that can be reached. It asks first and
 A token that you piped in also ends wherever else you use it: `gh auth token | bcode machine github-login`
 gave machines the sign-in of `gh` on this computer, and a CI may have the same token.
 
-It can be stopped. If the service has ended the credential by then, the same command only deletes what is
-left of it here and on machines.
+It can be stopped. To go on, name the fingerprint, as `bcode machine credentials` shows it, and not the kind:
+if you made another sign-in meanwhile, `revoke github` would end that one. If the service has ended the
+credential by then, this only deletes what is left of it here and on machines. If only you said that it has
+ended, it is checked once more where a copy is left.
 
 For Claude, end the token yourself on [claude.ai](https://claude.ai/settings/claude-code), or under
 Settings > Account, "Where you're logged in": Anthropic documents no way for a program to do it. Bcode

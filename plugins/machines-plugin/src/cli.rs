@@ -996,8 +996,23 @@ struct Wares {
 }
 
 impl Wares {
-    /// `chosen` tells that the provider was named for this machine.
+    /// The same as [`Self::look`], and tell the user about it.
     async fn read(
+        settings: &Settings,
+        provider: &Provider<'_>,
+        record: Record,
+        chosen: bool,
+    ) -> Result<Self, String> {
+        let wares = Self::look(settings, provider, record, chosen).await?;
+        if let Some(note) = &wares.share.note {
+            eprintln!("{}", printable_lines(note));
+        }
+        Ok(wares)
+    }
+
+    /// `chosen` tells that the provider was named for this machine. It prints nothing, because the
+    /// control panel may have the screen.
+    async fn look(
         settings: &Settings,
         provider: &Provider<'_>,
         mut record: Record,
@@ -1184,7 +1199,7 @@ pub(crate) async fn replaced_by_sync(
 ) -> Result<Vec<String>, String> {
     let machine = provider.usable(machine)?;
     let record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
-    let wares = Wares::read(settings, provider, record, false).await?;
+    let wares = Wares::look(settings, provider, record, false).await?;
     wares.replaced(provider, &machine, false).await
 }
 

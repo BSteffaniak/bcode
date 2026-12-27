@@ -465,7 +465,35 @@ async fn sign_in_of_new_ones(choice: Option<crate::config::GithubSignIn>) -> Opt
     };
     let here = async { Ok(Some((own, true))) };
     let chosen = crate::github::choose_with(&config, here).await;
-    chosen.expect("a choice").map(|github| github.token)
+    chosen.expect("a choice").github.map(|github| github.token)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn why_machines_get_no_sign_in_is_returned() {
+    let _alone = ALONE.lock().await;
+    let fleet = Fleet::new(["web"]);
+    let service = Service::new(&fleet, Slot::Github);
+    let note = async |here| {
+        let config = crate::config::MachinesConfig::default();
+        let chosen = crate::github::choose_with(&config, async { here }).await;
+        let chosen = chosen.expect("a choice");
+        assert!(chosen.github.is_none());
+        chosen.note
+    };
+    let own = crate::github::Github {
+        token: "gho_own0123456789abcdef".to_owned(),
+        login: None,
+    };
+    assert_eq!(note(Ok(None)).await, None);
+    let mighty = note(Ok(Some((own.clone(), false)))).await.expect("a note");
+    assert!(mighty.contains("administer") && !mighty.contains(&own.token));
+    let failed = note(Err("no network".to_owned())).await.expect("a note");
+    assert!(failed.contains("no network"));
+    machines(&fleet, &service).await;
+    let revoked = revoke(&service.providers(), "github", true, false).await;
+    assert_eq!(revoked, Ok(()));
+    let ended = note(Ok(Some((own, true)))).await.expect("a note");
+    assert!(ended.contains(crate::github::WAYS), "{ended}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -617,6 +645,47 @@ async fn what_only_the_user_can_end_is_not_called_ended_before() {
     assert_eq!(revoke(&providers, "github", true, false).await, Ok(()));
     let refused = |one: &Listed| one.state == State::Revoked;
     assert!(listed(&service).await.iter().any(refused));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_end_that_only_the_user_told_is_checked_once_more() {
+    let _alone = ALONE.lock().await;
+    let fleet = Fleet::new(["web"]);
+    let service = Service::new(&fleet, Slot::Github);
+    machines(&fleet, &service).await;
+    listed(&service).await;
+    let old = github(OLD).fingerprint();
+    let providers = service.providers();
+    service.ends(Ends::ByHand);
+    ledger::end(&old, How::ByUser).expect("noted");
+
+    // It works after all, so the copies that can tell stay, also when only a machine has one.
+    for only_there in [false, true] {
+        if only_there {
+            Slot::Github.forget().expect("forgotten");
+        }
+        let error = revoke(&providers, &old, true, false).await;
+        let error = error.expect_err("still valid");
+        assert!(error.contains("still works") && error.contains("https://example.com/end"));
+        assert_eq!(on(&fleet, "web"), OLD);
+        assert_eq!(listed(&service).await[0].state, State::EndedByUser);
+    }
+
+    service.thinks(OLD, CredentialStanding::Refused);
+    assert_eq!(revoke(&providers, &old, true, false).await, Ok(()));
+    assert_eq!(on(&fleet, "web"), "");
+    assert_eq!(listed(&service).await[0].state, State::Revoked);
+
+    // Where nobody can tell, the word of the user counts.
+    Slot::Github.save(&github(NEW)).expect("saved");
+    listed(&service).await;
+    ledger::end(&github(NEW).fingerprint(), How::ByUser).expect("noted");
+    service.thinks(NEW, CredentialStanding::Unknown);
+    let new = github(NEW).fingerprint();
+    assert_eq!(revoke(&providers, &new, true, false).await, Ok(()));
+    assert_eq!(saved(), None);
+    let by_user = |one: &Listed| one.state == State::EndedByUser;
+    assert!(listed(&service).await.iter().any(by_user));
 }
 
 #[tokio::test(flavor = "multi_thread")]

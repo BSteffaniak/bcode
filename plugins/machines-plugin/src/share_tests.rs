@@ -96,6 +96,7 @@ fn everything() -> Share {
             token: "gho_secret".to_owned(),
             login: Some("me".to_owned()),
         }),
+        note: None,
         credentials: vec![
             credential(
                 "npm",
