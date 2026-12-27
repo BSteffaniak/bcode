@@ -406,6 +406,16 @@ pub struct SessionCatalogPosition {
 }
 
 impl SessionCatalogPosition {
+    /// The position of a session with this summary.
+    #[must_use]
+    pub const fn of(summary: &SessionSummary) -> Self {
+        Self {
+            updated_at_ms: summary.updated_at_ms,
+            created_at_ms: summary.created_at_ms,
+            id: summary.id,
+        }
+    }
+
     /// Ordering shared by catalog queries and cross-location merges.
     #[must_use]
     pub const fn sort_key(self) -> (std::cmp::Reverse<u64>, std::cmp::Reverse<u64>, SessionId) {

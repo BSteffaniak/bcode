@@ -66,15 +66,26 @@ impl SessionStoreExecutor {
         spawn_blocking(move || store.load_catalog()).await?
     }
 
-    pub async fn backfill_catalog(
+    /// Read one activity page with the changes that this executor has not saved yet.
+    pub(crate) async fn discovery_activity_page(
         &self,
-    ) -> Result<crate::store::CatalogBackfill, SessionStoreError> {
+        after: Option<bcode_session_models::SessionCatalogPosition>,
+        include_boundary: bool,
+        limit: usize,
+    ) -> Result<Vec<crate::store::SessionDiscoveryCandidate>, SessionStoreError> {
+        let unsaved = self.catalog_updates.unsaved().await;
+        self.store
+            .activity_page_with_unsaved(after, include_boundary, limit, &unsaved)
+            .await
+    }
+
+    /// Hand every session found on disk to the catalog, without waiting until it is saved.
+    pub async fn scan_catalog(&self) -> Result<crate::store::CatalogBackfill, SessionStoreError> {
         let store = self.store.clone();
         let backfill = spawn_blocking(move || store.backfill_catalog()).await??;
         for summary in backfill.sessions.iter().cloned() {
             self.catalog_updates.schedule(summary).await;
         }
-        self.catalog_updates.flush().await;
         Ok(backfill)
     }
 

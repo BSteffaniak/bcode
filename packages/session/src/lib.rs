@@ -1579,10 +1579,25 @@ impl SessionManager {
     ///
     /// Returns an error if catalog backfill fails.
     pub async fn backfill_catalog(&self) -> Result<CatalogBackfill, SessionStoreError> {
+        let backfill = self.scan_catalog().await?;
+        if let Some(store) = &self.store {
+            store.flush_catalog_updates().await;
+        }
+        Ok(backfill)
+    }
+
+    /// Do as [`Self::backfill_catalog`] does, without waiting until the catalog DB is written.
+    ///
+    /// Afterwards [`Self::discovery_activity_page`] knows every session found.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session directories cannot be read.
+    pub async fn scan_catalog(&self) -> Result<CatalogBackfill, SessionStoreError> {
         let Some(store) = self.store.clone() else {
             return Ok(CatalogBackfill::default());
         };
-        let backfill = store.backfill_catalog().await?;
+        let backfill = store.scan_catalog().await?;
         if backfill.sessions.is_empty() {
             return Ok(backfill);
         }
@@ -2420,6 +2435,35 @@ impl SessionManager {
             .collect()
     }
 
+    /// Read persistent sessions in recent-activity order, with this manager's latest changes.
+    ///
+    /// The catalog DB is written with a delay. A session this manager created, changed or
+    /// deleted is therefore merged into the page from memory until its row is written. Sessions
+    /// that are on disk but not in the catalog DB are missing until [`Self::scan_catalog`] ran.
+    /// Nothing is written, and no per-session database is opened.
+    ///
+    /// A manager without persistent storage returns no candidates; see
+    /// [`Self::loaded_catalog_activity_page`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a `limit` outside 1 to 256, and when the catalog DB cannot be read.
+    pub async fn discovery_activity_page(
+        &self,
+        after: Option<bcode_session_models::SessionCatalogPosition>,
+        include_boundary: bool,
+        limit: usize,
+    ) -> Result<Vec<SessionDiscoveryCandidate>, SessionStoreError> {
+        match &self.store {
+            Some(store) => {
+                store
+                    .discovery_activity_page(after, include_boundary, limit)
+                    .await
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Select a bounded recent-activity window from an in-memory session manager.
     ///
     /// Returns at most 256 candidates, whatever `limit` asks.
@@ -2432,11 +2476,7 @@ impl SessionManager {
         let mut selected = BTreeMap::new();
         for handle in inner.sessions.values() {
             let summary = handle.snapshot().summary;
-            let position = bcode_session_models::SessionCatalogPosition {
-                updated_at_ms: summary.updated_at_ms,
-                created_at_ms: summary.created_at_ms,
-                id: summary.id,
-            };
+            let position = bcode_session_models::SessionCatalogPosition::of(&summary);
             if after.is_some_and(|after| position.sort_key() <= after.sort_key()) {
                 continue;
             }
@@ -5434,6 +5474,115 @@ mod tests {
         );
         manager.shutdown_catalog_updates().await;
         std::fs::remove_dir_all(root).expect("temp dir should clean up");
+    }
+
+    async fn activity_pages(manager: &SessionManager, limit: usize) -> Vec<SessionId> {
+        let mut after = None;
+        let mut ids = Vec::new();
+        loop {
+            let page = manager
+                .discovery_activity_page(after, false, limit)
+                .await
+                .expect("activity page");
+            assert!(page.len() <= limit);
+            ids.extend(page.iter().map(|candidate| {
+                assert!(candidate.summary.is_some(), "a readable manifest");
+                candidate.position.id
+            }));
+            if page.len() < limit {
+                return ids;
+            }
+            after = page.last().map(|candidate| candidate.position);
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_pages_hold_changes_that_the_catalog_database_does_not() {
+        let directory = tempfile::tempdir().expect("directory");
+        let manager = SessionManager::persistent(directory.path()).expect("manager");
+        let create = |name: &str| {
+            let created =
+                manager.create_session(Some(name.to_owned()), directory.path().to_path_buf());
+            async move {
+                // Sessions created in one millisecond would be ordered by their IDs.
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                created.await.expect("session").id
+            }
+        };
+        let mut saved = Vec::new();
+        for name in ["one", "two", "three"] {
+            saved.push(create(name).await);
+        }
+        manager.flush_catalog_updates().await;
+
+        // From here on nothing more reaches `catalog.db`.
+        let gate = manager
+            .store
+            .as_ref()
+            .expect("store")
+            .gate_catalog_persistence()
+            .await;
+        let writing = create("being written").await;
+        gate.entered().await;
+        let rows = SessionStore::new(directory.path())
+            .discovery_activity_page(None, false, 256)
+            .await
+            .expect("catalog rows");
+        assert_eq!(rows.len(), saved.len(), "the new session has no row yet");
+        let queued = create("queued").await;
+        // The saved row of this one is out of date and belongs elsewhere now.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        manager
+            .rename_session(saved[0], Some("renamed".to_owned()))
+            .await
+            .expect("rename");
+        let deletion = {
+            let manager = manager.clone();
+            let deleted = saved[2];
+            tokio::spawn(async move { manager.delete_session(deleted).await })
+        };
+        let expected = [saved[0], queued, writing, saved[1]];
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while activity_pages(&manager, 256).await != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the page holds what was not saved, without the deleted session");
+        for limit in 1..=5 {
+            assert_eq!(activity_pages(&manager, limit).await, expected, "{limit}");
+        }
+
+        drop(gate);
+        deletion.await.expect("join").expect("deletion");
+        manager.flush_catalog_updates().await;
+        assert_eq!(activity_pages(&manager, 2).await, expected);
+        manager.shutdown_catalog_updates().await;
+    }
+
+    #[tokio::test]
+    async fn activity_pages_know_scanned_sessions_before_a_catalog_database_exists() {
+        let directory = tempfile::tempdir().expect("directory");
+        let manager = SessionManager::persistent(directory.path()).expect("manager");
+        let session = manager
+            .create_session(Some("kept".to_owned()), directory.path().to_path_buf())
+            .await
+            .expect("session");
+        manager.shutdown_catalog_updates().await;
+        drop(manager);
+        std::fs::remove_file(db::global_catalog_db_path(directory.path())).expect("catalog");
+
+        let manager = SessionManager::persistent_lazy(directory.path());
+        let gate = manager
+            .store
+            .as_ref()
+            .expect("store")
+            .gate_catalog_persistence()
+            .await;
+        manager.scan_catalog().await.expect("scan");
+        assert_eq!(activity_pages(&manager, 2).await, [session.id]);
+        drop(gate);
+        manager.shutdown_catalog_updates().await;
     }
 
     #[tokio::test]

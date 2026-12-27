@@ -2,11 +2,13 @@
 
 use crate::{
     CURRENT_SESSION_FORMAT_EPOCH, SessionFormatMarker, SessionManifest, SessionState,
-    SessionTitleSource, canonical_session_id_from_dir, db,
+    SessionTitleSource, canonical_session_id_from_dir,
+    catalog_updates::UnsavedCatalog,
+    db,
     lease::{self, SessionLeaseOwnerContext},
 };
 use bcode_metrics::MetricsRegistry;
-use bcode_session_models::{SessionId, SessionSummary};
+use bcode_session_models::{SessionCatalogPosition, SessionId, SessionSummary};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -567,27 +569,94 @@ impl SessionStore {
 
     /// Read bounded native candidates in recent-activity order without replay or repair.
     ///
+    /// This is what `catalog.db` holds. It is written with a delay, so the process that owns the
+    /// sessions reads through [`SessionManager::discovery_activity_page`] instead.
+    ///
+    /// [`SessionManager::discovery_activity_page`]: crate::SessionManager::discovery_activity_page
+    ///
     /// # Errors
     /// Rejects a `limit` outside 1 to 256. Returns unsafe-path, catalog compatibility, query or
     /// close failures.
     pub async fn discovery_activity_page(
         &self,
-        after: Option<bcode_session_models::SessionCatalogPosition>,
+        after: Option<SessionCatalogPosition>,
         include_boundary: bool,
         limit: usize,
+    ) -> Result<Vec<SessionDiscoveryCandidate>, SessionStoreError> {
+        self.activity_page_with_unsaved(after, include_boundary, limit, &UnsavedCatalog::default())
+            .await
+    }
+
+    /// Read the page that `catalog.db` would give if `unsaved` were written to it.
+    ///
+    /// Rows that `unsaved` replaces are skipped, so filling a page can take more than one
+    /// query. Their number is bounded by the number of replaced rows.
+    pub(crate) async fn activity_page_with_unsaved(
+        &self,
+        after: Option<SessionCatalogPosition>,
+        include_boundary: bool,
+        limit: usize,
+        unsaved: &UnsavedCatalog,
     ) -> Result<Vec<SessionDiscoveryCandidate>, SessionStoreError> {
         if !(1..=256).contains(&limit) {
             return Err(SessionStoreError::CatalogLoad(
                 "invalid catalog page limit".into(),
             ));
         }
+        let mut positions = self
+            .saved_activity_positions(after, include_boundary, limit, unsaved)
+            .await?;
+        // A row at least as new as the unsaved change already includes it.
+        let saved = positions
+            .iter()
+            .map(|position| position.id)
+            .collect::<BTreeSet<_>>();
+        positions.extend(unsaved.updates.values().copied().filter(|position| {
+            !saved.contains(&position.id)
+                && after.is_none_or(|after| {
+                    position.sort_key() > after.sort_key()
+                        || (include_boundary && *position == after)
+                })
+        }));
+        // When more rows follow, `limit` rows were read, so nothing beyond them remains here.
+        positions.sort_by_key(|position| position.sort_key());
+        positions.truncate(limit);
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            positions
+                .into_iter()
+                .map(|position| SessionDiscoveryCandidate {
+                    position,
+                    summary: store.load_session_manifest(position.id).ok().flatten(),
+                })
+                .collect()
+        })
+        .await
+        .map_err(SessionStoreError::BlockingTask)
+    }
+
+    /// Positions of the rows in `catalog.db` that `unsaved` does not replace: at least `limit`,
+    /// or all that follow `after`.
+    async fn saved_activity_positions(
+        &self,
+        mut after: Option<SessionCatalogPosition>,
+        mut include_boundary: bool,
+        limit: usize,
+        unsaved: &UnsavedCatalog,
+    ) -> Result<Vec<SessionCatalogPosition>, SessionStoreError> {
+        let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
         let root = match self.root.canonicalize() {
             // Nobody began a session yet, which is no damage.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if missing(&error) => return Ok(Vec::new()),
             root => root?,
         };
         let path = db::global_catalog_db_path(&root);
-        if fs::symlink_metadata(&path)?.file_type().is_symlink()
+        let metadata = match fs::symlink_metadata(&path) {
+            // The first batch creates the catalog.
+            Err(error) if missing(&error) && unsaved.never_saved => return Ok(Vec::new()),
+            metadata => metadata?,
+        };
+        if metadata.file_type().is_symlink()
             || path.canonicalize()?.parent() != Some(root.as_path())
         {
             return Err(SessionStoreError::CatalogLoad("unsafe catalog path".into()));
@@ -595,32 +664,33 @@ impl SessionStore {
         let catalog = db::GlobalSessionDb::open_existing_turso_in_root(&root)
             .await
             .map_err(|error| SessionStoreError::CatalogLoad(error.to_string()))?;
-        let result = catalog
-            .list_sessions_activity_page(after, include_boundary, limit)
-            .await;
+        let mut positions = Vec::new();
+        let result = loop {
+            let rows = match catalog
+                .list_sessions_activity_page(after, include_boundary, limit)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(error) => break Err(error),
+            };
+            let exhausted = rows.len() < limit;
+            after = rows.last().map(SessionCatalogPosition::of).or(after);
+            include_boundary = false;
+            positions.extend(rows.iter().map(SessionCatalogPosition::of).filter(|row| {
+                !unsaved.deletes.contains(&row.id)
+                    && unsaved
+                        .updates
+                        .get(&row.id)
+                        .is_none_or(|update| update.updated_at_ms <= row.updated_at_ms)
+            }));
+            if exhausted || positions.len() >= limit {
+                break Ok(());
+            }
+        };
         let close = catalog.close().await;
-        let candidates =
-            result.map_err(|error| SessionStoreError::CatalogLoad(error.to_string()))?;
+        result.map_err(|error| SessionStoreError::CatalogLoad(error.to_string()))?;
         close.map_err(|error| SessionStoreError::CatalogLoad(error.to_string()))?;
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || {
-            candidates
-                .into_iter()
-                .map(|candidate| {
-                    let position = bcode_session_models::SessionCatalogPosition {
-                        updated_at_ms: candidate.updated_at_ms,
-                        created_at_ms: candidate.created_at_ms,
-                        id: candidate.id,
-                    };
-                    SessionDiscoveryCandidate {
-                        position,
-                        summary: store.load_session_manifest(candidate.id).ok().flatten(),
-                    }
-                })
-                .collect()
-        })
-        .await
-        .map_err(SessionStoreError::BlockingTask)
+        Ok(positions)
     }
 
     pub(crate) fn root(&self) -> &Path {

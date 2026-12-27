@@ -846,6 +846,13 @@ summary state and is serialized with catalog persistence so delayed work cannot 
 row. Graceful daemon shutdown requests a final bounded flush; abrupt shutdown remains safe because
 canonical session databases remain authoritative.
 
+Until its batch is committed, the owning daemon reads a changed or deleted session from the queue: a
+page of all working directories merges the queued summaries, and those of the batch being written,
+with the rows of `catalog.db`. The change is therefore visible as soon as it is announced, and the
+read neither writes nor waits for a flush. Sessions that are only on disk are queued by the search
+at daemon start. Until that ends, the page reports `Loading`, and a reader that saw this is notified
+of the end.
+
 Draft-session composer reads and writes are synchronous because their catalog rows are authoritative,
 not derived summaries. They use the same bounded database lifecycle but never enter the asynchronous
 summary queue.

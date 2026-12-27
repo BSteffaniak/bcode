@@ -2,9 +2,9 @@
 
 use crate::{SessionId, db};
 use bcode_metrics::MetricsRegistry;
-use bcode_session_models::SessionSummary;
+use bcode_session_models::{SessionCatalogPosition, SessionSummary};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -59,6 +59,8 @@ struct CatalogUpdateShared {
     state: Mutex<CatalogUpdateState>,
     notify: Notify,
     worker_started: AtomicBool,
+    /// Whether a batch was committed, after which `catalog.db` must exist.
+    committed: AtomicBool,
     #[cfg(test)]
     persist_gate: Mutex<Option<Arc<CatalogPersistGateState>>>,
     #[cfg(test)]
@@ -70,10 +72,50 @@ struct CatalogUpdateState {
     pending: BTreeMap<SessionId, SessionSummary>,
     tombstones: BTreeMap<SessionId, u64>,
     pending_deletes: BTreeMap<SessionId, u64>,
+    /// The batch the worker took and has not finished writing.
+    writing: UnsavedCatalog,
     flush_waiters: Vec<oneshot::Sender<()>>,
     started: bool,
     shutting_down: bool,
     stopped: bool,
+}
+
+/// Catalog changes that `catalog.db` may not hold yet.
+#[derive(Debug, Default, Clone)]
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) struct UnsavedCatalog {
+    /// Where each changed session belongs in activity order.
+    pub(crate) updates: BTreeMap<SessionId, SessionCatalogPosition>,
+    /// Deleted sessions whose rows may still exist.
+    pub(crate) deletes: BTreeSet<SessionId>,
+    /// Nothing was saved yet, so a missing `catalog.db` is no damage.
+    pub(crate) never_saved: bool,
+}
+
+impl UnsavedCatalog {
+    /// Apply one batch the way the catalog does: deletions first, and no row goes back in time.
+    fn apply(
+        &mut self,
+        summaries: &BTreeMap<SessionId, SessionSummary>,
+        deleted: &BTreeMap<SessionId, u64>,
+    ) {
+        for id in deleted.keys() {
+            self.updates.remove(id);
+            self.deletes.insert(*id);
+        }
+        for summary in summaries.values() {
+            let position = SessionCatalogPosition::of(summary);
+            self.deletes.remove(&summary.id);
+            self.updates
+                .entry(summary.id)
+                .and_modify(|known| {
+                    if known.updated_at_ms <= position.updated_at_ms {
+                        *known = position;
+                    }
+                })
+                .or_insert(position);
+        }
+    }
 }
 
 impl CatalogUpdateCoordinator {
@@ -87,6 +129,7 @@ impl CatalogUpdateCoordinator {
                 state: Mutex::new(CatalogUpdateState::default()),
                 notify: Notify::new(),
                 worker_started: AtomicBool::new(false),
+                committed: AtomicBool::new(false),
                 #[cfg(test)]
                 persist_gate: Mutex::new(None),
                 #[cfg(test)]
@@ -200,6 +243,19 @@ impl CatalogUpdateCoordinator {
         }
     }
 
+    /// Everything handed in that is not known to be saved, including the batch being written.
+    ///
+    /// Take this before reading `catalog.db`: a change saved in between is then seen twice, and
+    /// never missed.
+    pub(super) async fn unsaved(&self) -> UnsavedCatalog {
+        let state = self.shared.state.lock().await;
+        let mut unsaved = state.writing.clone();
+        unsaved.apply(&state.pending, &state.pending_deletes);
+        unsaved.never_saved = !self.shared.committed.load(Ordering::SeqCst);
+        drop(state);
+        unsaved
+    }
+
     pub(super) async fn flush(&self) {
         self.start();
         let (sender, receiver) = oneshot::channel();
@@ -249,6 +305,7 @@ impl CatalogUpdateShared {
                         std::mem::take(&mut state.flush_waiters),
                         state.shutting_down,
                     );
+                    state.writing.apply(&drained.0, &drained.1);
                     self.metrics
                         .set_gauge("session.catalog.pending_sessions", 0);
                     drained
@@ -270,7 +327,13 @@ impl CatalogUpdateShared {
                 }
 
                 let persist_started = Instant::now();
-                match self.persist(&summaries, &deleted).await {
+                let persisted = self.persist(&summaries, &deleted).await;
+                if !matches!(persisted, Err(CatalogFlushError::BeforeCommit(_))) {
+                    let mut state = self.state.lock().await;
+                    state.writing = UnsavedCatalog::default();
+                    self.committed.store(true, Ordering::SeqCst);
+                }
+                match persisted {
                     Ok(()) => {
                         self.metrics
                             .increment_counter("session.catalog.flush_total");
@@ -334,6 +397,7 @@ impl CatalogUpdateShared {
                             .increment_counter("session.catalog.retry_total");
                         tracing::warn!(%error, "failed to flush derived session catalog");
                         let mut state = self.state.lock().await;
+                        state.writing = UnsavedCatalog::default();
                         for (session_id, summary) in summaries {
                             if state
                                 .tombstones
