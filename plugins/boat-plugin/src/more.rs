@@ -237,7 +237,10 @@ fn saved_snapshots(output: &str) -> Result<Vec<Snapshot>, Failure> {
 }
 
 impl Boat {
-    fn answer<T: serde::de::DeserializeOwned>(&self, args: &[&str]) -> Result<T, Failure> {
+    pub(super) fn answer<T: serde::de::DeserializeOwned>(
+        &self,
+        args: &[&str],
+    ) -> Result<T, Failure> {
         serde_json::from_str(&self.run(args)?).map_err(|_| Failure::unexpected())
     }
 
@@ -519,36 +522,56 @@ impl Boat {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::boat::tests::{calls, fake};
     use bcode_machine_contract_tests::{Given, Provider, check};
     use std::collections::BTreeMap;
 
     /// Everything that is made has one identifier, and what is deleted is gone.
-    const SERVICE: &str = r#"
+    pub const SERVICE: &str = r#"
 gone() { echo '{"code":"not_found","error":"not found (404)"}'; exit 1; }
-one() { printf '{"id":"%s","name":"%s","state":"%s","labels":{"machine":"managed"}}' "$1" "$2" "$3"; }
+one() { printf '{"id":"%s","name":"%s","state":"%s","labels":{"machine":"managed","attempt":"%s"}}' "$1" "$2" "$3" "$4"; }
+new() { one bx_new contract idle "$(cat "$0.new")"; }
+attempt=
+for word; do case "$word" in attempt=*) attempt=${word#*=};; esac; done
 name=work; [ ! -e "$0.name" ] || name=$(cat "$0.name")
 case "$1" in
 info) case "$2" in
   bx_runs) echo "{\"sandbox\":$(one bx_runs "$name" idle)}";;
   bx_off) echo "{\"sandbox\":$(one bx_off off stopped)}";;
-  bx_new) [ -e "$0.new" ] || gone; echo "{\"sandbox\":$(one bx_new contract idle)}";;
+  bx_new) [ -e "$0.new" ] || gone; echo "{\"sandbox\":$(new)}";;
   *) gone;;
   esac;;
-new|fork) touch "$0.new"; echo '{"event":"created","id":"bx_new"}';;
+new|fork) printf %s "$attempt" >"$0.new"; echo '{"event":"created","id":"bx_new"}';;
 delete) rm "$0.new";;
 rename) [ "$2" != bx_runs ] || printf %s "$3" >"$0.name"; echo '{}';;
-list) echo "{\"sandboxes\":[$(one bx_runs "$name" idle),$(one bx_off off stopped)]}";;
+list)
+  if [ -n "$attempt" ]; then
+    # As the service does, whatever it finds then.
+    if [ "$(cat "$0.new" 2>/dev/null)" = "$attempt" ]; then echo "{\"sandboxes\":[$(new)]}"; else echo '{"sandboxes":[]}'; fi
+  else
+    all="$(one bx_runs "$name" idle),$(one bx_off off stopped)"
+    [ ! -e "$0.new" ] || all="$all,$(new)"
+    echo "{\"sandboxes\":[$all]}"
+  fi;;
 status) echo '{"account":{"signedIn":true,"email":"a@example.com","plan":"pro"},"api":{"healthy":true}}';;
-limits) echo '{"planIncluded":{"vmHoursRemaining":3}}';;
+limits) echo '{"activeSandboxes":1,"maxActiveSandboxes":100,"planIncluded":{"vmHoursRemaining":3},
+  "overagePrices":{"vmHourDollars":0.036},"machineTypes":[{"type":"small","available":true,"reason":null},
+  {"type":"xlarge","available":false,"reason":"needs a larger plan"}]}';;
 usage) echo '{"seconds":60,"dollars":0.1}';;
 history) echo '{"commands":[]}';;
 snapshots) echo '{"saved":[]}';;
 snapshot) if [ "$2" = rm ]; then rm "$0.saved" 2>/dev/null || gone; else touch "$0.saved"; fi; echo '{}';;
 *) echo '{}';;
 esac"#;
+
+    pub const GIVEN: Given<'_> = Given {
+        running: "bx_runs",
+        stopped: Some("bx_off"),
+        gone: "bx_gone",
+        address: None,
+    };
 
     #[tokio::test]
     async fn it_does_what_every_provider_has_to() {
@@ -560,14 +583,11 @@ esac"#;
             .with_care(&plugin)
             .with_snapshots(&plugin)
             .with_actions(&plugin)
-            .with_allowances(&plugin);
-        let given = Given {
-            running: "bx_runs",
-            stopped: Some("bx_off"),
-            gone: "bx_gone",
-            address: None,
-        };
-        check(&provider, given).await;
+            .with_allowances(&plugin)
+            .with_sizes(&plugin)
+            .with_room(&plugin)
+            .with_attempts(&plugin);
+        check(&provider, GIVEN).await;
     }
 
     const BOAT: &str = r#"

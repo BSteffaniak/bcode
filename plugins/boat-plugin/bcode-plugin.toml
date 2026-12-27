@@ -44,6 +44,24 @@ description  = "What only boat.dev machines can do"
 interface_id = "machine-actions/v1"
 name         = "boat.dev Actions"
 
+[[services]]
+class        = "service"
+description  = "What boat.dev sizes have and cost"
+interface_id = "machine-sizes/v1"
+name         = "boat.dev Sizes"
+
+[[services]]
+class        = "service"
+description  = "Whether another boat.dev machine can run"
+interface_id = "machine-room/v1"
+name         = "boat.dev Room"
+
+[[services]]
+class        = "service"
+description  = "boat.dev machines that are made at most once"
+interface_id = "machine-attempts/v1"
+name         = "boat.dev Attempts"
+
 [concurrency]
 max  = 8
 type = "limited"

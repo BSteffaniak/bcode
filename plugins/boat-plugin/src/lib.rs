@@ -7,12 +7,13 @@
 mod boat;
 
 use bcode_machine_models::{
-    AccountCheck, ActionRequest, ActionResult, KeptMachines, LogRequest, Machine, MachineAllowance,
-    MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
-    MachineExtendRequest, MachineList, MachineLog, MachineProviderInfo, MachineRequest,
-    MachineUsage, Offers, RenameRequest, SignInRequest, SignedOut, Snapshot, SnapshotCreateRequest,
-    SnapshotList, SnapshotRequest, SnapshotSaveRequest, account, actions, allowances, care,
-    contract, offers, snapshots,
+    AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
+    KeptMachines, LogRequest, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
+    MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
+    MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest, Room, RoomRequest,
+    SignInRequest, SignedOut, SizeList, SizesRequest, Snapshot, SnapshotCreateRequest,
+    SnapshotList, SnapshotRequest, SnapshotSaveRequest, account, actions, allowances, attempts,
+    care, contract, offers, room, sizes, snapshots,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::future::{Future, ready};
@@ -32,6 +33,9 @@ impl Plugin for BoatPlugin {
         d.provide::<dyn care::v1::MachineCare>();
         d.provide::<dyn snapshots::v1::MachineSnapshots>();
         d.provide::<dyn actions::v1::MachineActions>();
+        d.provide::<dyn sizes::v1::MachineSizes>();
+        d.provide::<dyn room::v1::MachineRoom>();
+        d.provide::<dyn attempts::v1::MachineAttempts>();
     }
 }
 
@@ -243,6 +247,44 @@ impl actions::v1::MachineActions for BoatPlugin {
     }
 }
 
+impl sizes::v1::MachineSizes for BoatPlugin {
+    fn sizes(
+        &self,
+        _cx: &Call,
+        _request: SizesRequest,
+    ) -> impl Future<Output = author::Result<SizeList>> + Send {
+        ready(answer(self.boat.sizes()))
+    }
+}
+
+impl room::v1::MachineRoom for BoatPlugin {
+    fn room(
+        &self,
+        _cx: &Call,
+        _request: RoomRequest,
+    ) -> impl Future<Output = author::Result<Room>> + Send {
+        ready(answer(self.boat.room()))
+    }
+}
+
+impl attempts::v1::MachineAttempts for BoatPlugin {
+    fn create_once(
+        &self,
+        _cx: &Call,
+        request: AttemptRequest,
+    ) -> impl Future<Output = author::Result<AttemptResult>> + Send {
+        ready(answer(self.boat.create_once(&request)))
+    }
+
+    fn find_attempt(
+        &self,
+        _cx: &Call,
+        request: AttemptName,
+    ) -> impl Future<Output = author::Result<AttemptResult>> + Send {
+        ready(answer(self.boat.find_attempt(&request)))
+    }
+}
+
 fn answer<T>(result: Result<T, boat::Failure>) -> author::Result<T> {
     result.map_err(|failure| author::Error::service(failure.code, failure.message))
 }
@@ -277,6 +319,18 @@ bcode_plugin_sdk::declared_plugin!(
         ),
         (
             actions::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            sizes::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            room::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            attempts::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES
         ),
     ],

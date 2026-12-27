@@ -18,3 +18,8 @@ Bcode daemon if it was started without `boat` on its `PATH`.
   the address of the desktop, and `start-as` starts a stopped machine with another size.
 * `bcode machine status` shows the hours of the usual size that the plan still pays for and how long they
   last at the present rate, counting every running sandbox of the account.
+* For the [choice of a place](../../docs/machine-placement.md) it tells the sizes that the plan has with their
+  prices, and how many sandboxes run of those that can. It does not tell what the account is charged, as `boat`
+  tells that only for one sandbox.
+* A machine that Bcode asks for as an attempt has the label `attempt=NAME`. When the answer is lost, it is found
+  by that. Five minutes after the time that the request had, it is certain that there is none.

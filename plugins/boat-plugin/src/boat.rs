@@ -1,12 +1,16 @@
 //! The `boat` command's operations.
 use bcode_machine_models::{
     Machine, MachineAllowance, MachineCommand, MachineCreateRequest, MachineProviderInfo,
-    MachineState,
+    MachineState, Refused,
 };
 use serde::Deserialize;
 use std::{
+    ffi::OsStr,
+    io::Read,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Output, Stdio},
+    thread::JoinHandle,
+    time::{Duration, SystemTime},
 };
 
 /// Marks machines, as made here or by `bmux machine`; sandboxes without it are never touched.
@@ -16,6 +20,8 @@ const UNSUPPORTED: &str = "machine_unsupported";
 
 #[path = "more.rs"]
 pub mod more;
+#[path = "placing.rs"]
+pub mod placing;
 
 /// Why an operation failed.
 #[derive(Debug)]
@@ -24,6 +30,10 @@ pub struct Failure {
     pub code: &'static str,
     /// What happened, for the user.
     pub message: String,
+    /// Why nothing was made or changed. Absent when that is not certain.
+    refused: Option<Refused>,
+    /// When to ask again, in seconds.
+    retry_after: Option<u64>,
 }
 
 impl Failure {
@@ -31,6 +41,16 @@ impl Failure {
         Self {
             code,
             message: message.into(),
+            refused: None,
+            retry_after: None,
+        }
+    }
+
+    /// For what certainly did nothing.
+    fn because(self, refused: Refused) -> Self {
+        Self {
+            refused: Some(refused),
+            ..self
         }
     }
 
@@ -224,13 +244,7 @@ impl Boat {
         let listing: Listing = serde_json::from_str(&self.run(&["list"]).ok()?).ok()?;
         (listing.sandboxes.iter())
             .filter(|sandbox| !matches!(&*sandbox.state, "stopped" | "error" | "failed"))
-            .map(|sandbox| match sandbox.size.as_deref() {
-                Some("small") => Some(0.5),
-                None | Some("default") => Some(1.0),
-                Some("large") => Some(2.0),
-                Some("xlarge") => Some(5.56),
-                Some(_) => None,
-            })
+            .map(|sandbox| placing::rate(sandbox.size.as_deref().unwrap_or("default")))
             .sum()
     }
 
@@ -276,24 +290,11 @@ impl Boat {
         snapshot: Option<&str>,
     ) -> Result<Machine, Failure> {
         let saved = snapshot.map(more::saved_name).transpose()?;
-        let lifetime = request.lifetime_seconds.to_string();
-        let label = label();
-        let mut args = Vec::new();
         if let Some(source) = &request.copy_of {
             self.get(source)?;
-            args.extend(["fork", source.as_str()]);
-        } else {
-            // With a count, the command returns without waiting for the sandbox.
-            args.extend(["new", "--count", "1", "--name", &request.name]);
         }
-        if let Some(saved) = &saved {
-            args.extend(["--from", saved]);
-        }
-        args.extend(["--no-env", "--ttl", &lifetime, "--label", &label]);
-        if let Some(size) = &request.size {
-            args.extend(["--type", size]);
-        }
-        let (output, failure) = self.attempt(&args)?;
+        let args = creating(request, saved.as_deref(), &[label()]);
+        let (output, failure) = self.attempt(&args, None)?;
         // Of one that failed, only its own word for a new sandbox counts: another identifier may
         // be that of a sandbox that was there before.
         let id = if failure.is_some() {
@@ -380,19 +381,26 @@ impl Boat {
 
     /// Run one operation and return what it prints.
     fn run(&self, args: &[&str]) -> Result<String, Failure> {
-        let (output, failure) = self.attempt(args)?;
+        let (output, failure) = self.attempt(args, None)?;
         failure.map_or(Ok(output), Err)
     }
 
-    /// As `run`, but what a failed operation printed is returned beside its failure.
-    fn attempt(&self, args: &[&str]) -> Result<(String, Option<Failure>), Failure> {
-        let output = Command::new(&self.program)
+    /// As `run`, but what a failed operation printed is returned beside its failure. After `end`, the
+    /// command is stopped, so that nothing more comes from it.
+    fn attempt<S: AsRef<OsStr>>(
+        &self,
+        args: &[S],
+        end: Option<SystemTime>,
+    ) -> Result<(String, Option<Failure>), Failure> {
+        let child = Command::new(&self.program)
             .args(args)
             .arg("--json")
             // Updates would replace the program behind a package manager's back.
             .env("BOAT_NO_UPDATE", "1")
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => Failure::new(
                     "boat_missing",
@@ -402,7 +410,11 @@ impl Boat {
                     "boat_failed",
                     format!("could not run {}: {error}", self.program.display()),
                 ),
-            })?;
+            })
+            .map_err(|failure| failure.because(Refused::Impossible))?;
+        let output = finished(child, end)
+            .map_err(|error| Failure::new("boat_failed", format!("could not wait: {error}")))?
+            .ok_or_else(|| Failure::new("boat_failed", "the boat command took too long"))?;
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         if output.status.success() {
             return Ok((text, None));
@@ -413,29 +425,131 @@ impl Boat {
             .chain(String::from_utf8_lossy(&output.stderr).lines().rev())
             .find_map(|line| serde_json::from_str::<Refusal>(line).ok());
         let failure = error.map_or_else(
-            || Failure::new("boat_failed", format!("boat {} failed", args[0])),
+            || {
+                let word = args[0].as_ref().display();
+                let failure = Failure::new("boat_failed", format!("boat {word} failed"));
+                // It did not understand its arguments.
+                if output.status.code() == Some(2) {
+                    failure.because(Refused::Impossible)
+                } else {
+                    failure
+                }
+            },
             Refusal::explained,
         );
         Ok((text, Some(failure)))
     }
 }
 
+/// What a command printed until it ended, or nothing when it had to be stopped.
+fn finished(mut child: Child, end: Option<SystemTime>) -> std::io::Result<Option<Output>> {
+    let Some(end) = end else {
+        return child.wait_with_output().map(Some);
+    };
+    // What it prints is read meanwhile, or it would wait for that.
+    let (stdout, stderr) = (reading(child.stdout.take()), reading(child.stderr.take()));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if SystemTime::now() >= end {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(Some(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    }))
+}
+
+fn reading(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut pipe) = pipe {
+            // What was read until then counts.
+            let _ = pipe.read_to_end(&mut text);
+        }
+        text
+    })
+}
+
+/// The words that make a sandbox.
+fn creating(request: &MachineCreateRequest, saved: Option<&str>, labels: &[String]) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(source) = &request.copy_of {
+        args.extend(["fork", source]);
+    } else {
+        // With a count, the command returns without waiting for the sandbox.
+        args.extend(["new", "--count", "1", "--name", &request.name]);
+    }
+    if let Some(saved) = saved {
+        args.extend(["--from", saved]);
+    }
+    let lifetime = request.lifetime_seconds.to_string();
+    args.extend(["--no-env", "--ttl", &lifetime]);
+    args.extend(labels.iter().flat_map(|label| ["--label", label]));
+    if let Some(size) = &request.size {
+        args.extend(["--type", size]);
+    }
+    args.into_iter().map(str::to_owned).collect()
+}
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Refusal {
     #[serde(default)]
     code: Option<String>,
     error: String,
+    #[serde(default)]
+    status: Option<u16>,
+    #[serde(default)]
+    retry_after_seconds: Option<u64>,
 }
 
 impl Refusal {
+    fn is_signed_out(&self) -> bool {
+        self.code.as_deref() == Some("unauthorized") || self.error.contains("boat login")
+    }
+
+    /// Why nothing was made, if that is certain: the service said no. When it broke or could not be
+    /// reached, it may have made something before.
+    fn refused(&self) -> Option<Refused> {
+        if self.is_signed_out() {
+            return Some(Refused::Impossible);
+        }
+        match (self.code.as_deref().unwrap_or_default(), self.status?) {
+            ("no_ready_machine", _) => Some(Refused::Full),
+            ("snapshot_data_expired", _) => Some(Refused::Impossible),
+            (_, 402 | 429) => Some(Refused::Limit),
+            // A conflict may be one with what is being made.
+            (_, 408 | 409) => None,
+            (_, 400..=499) => Some(Refused::Impossible),
+            _ => None,
+        }
+    }
+
     /// The failure, with what to do about it here rather than with the boat command.
     fn explained(self) -> Failure {
+        let (refused, retry_after) = (self.refused(), self.retry_after_seconds);
+        Failure {
+            refused,
+            retry_after,
+            ..self.in_words()
+        }
+    }
+
+    fn in_words(self) -> Failure {
+        if self.is_signed_out() {
+            return Failure::new("boat_failed", SIGNED_OUT);
+        }
         let words = match self.code.as_deref() {
             Some("not_found") => {
                 return Failure::new(NOT_FOUND, "that machine no longer exists");
             }
-            Some("unauthorized") => SIGNED_OUT,
-            _ if self.error.contains("boat login") => SIGNED_OUT,
             Some("sandbox_is_reachable") => "it answers, so there is nothing to bring back",
             Some("too_soon") => "it is being brought back already; wait ten minutes",
             Some("node_unreachable") => {
