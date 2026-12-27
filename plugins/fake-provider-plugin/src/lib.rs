@@ -3385,7 +3385,17 @@ impl ModelProvider for FakeProviderPlugin {
         _cx: &Call,
         request: ModelListRequest,
     ) -> impl Future<Output = author::Result<ModelList>> + Send {
-        std::future::ready(Ok(Self::model_list(&request)))
+        // Lets a test take the provider away for a while: unanswered while the file exists.
+        let unavailable = request
+            .provider_context
+            .settings
+            .get("fake_models_unavailable_file")
+            .is_some_and(|file| std::path::Path::new(file).exists());
+        std::future::ready(if unavailable {
+            Err(author::Error::failed("fake provider is unavailable"))
+        } else {
+            Ok(Self::model_list(&request))
+        })
     }
 
     fn validate_config(

@@ -760,13 +760,17 @@ pub async fn model_status(
     .await;
     // Provider status resolution builds a large future; box it so this public
     // operation (and every caller awaiting it) stays small on the stack.
-    Box::pin(super::model_status_for_selection(
+    let mut status = Box::pin(super::model_status_for_selection(
         state,
         selection,
         Some(session_id),
         &config,
     ))
-    .await
+    .await;
+    status.model_skill_id = super::skill_models::governing_skill(state, session_id)
+        .await
+        .map(|skill_id| skill_id.to_string());
+    status
 }
 
 /// Resolve the session's user-visible model inventory under the verified caller context.
@@ -2026,6 +2030,8 @@ pub async fn activate_skill(
     let Some(summary) = registry.summary(&skill_id).cloned() else {
         return Err(ActivateSkillError::Unknown(skill_id));
     };
+    // In force from here on, so its model is not taken for one that a lost skill left behind.
+    let under_way = state.skills_under_way.begin(session_id, &skill_id);
     Box::pin(super::apply_skill_model_policy(
         state, session_id, &skill_id,
     ))
@@ -2039,13 +2045,21 @@ pub async fn activate_skill(
         .append_event(
             session_id,
             bcode_session_models::SessionEventKind::SkillActivated {
-                skill_id,
+                skill_id: skill_id.clone(),
                 source: Some(summary.source),
                 mode: bcode_skill_models::SkillActivationMode::Explicit,
                 activated_at_ms: super::current_time_ms(),
             },
         )
-        .await?;
+        .await;
+    let event = match event {
+        Ok(event) => event,
+        Err(error) => {
+            super::skill_models::end_turn(state, session_id, &skill_id, under_way).await;
+            return Err(error.into());
+        }
+    };
+    drop(under_way);
     super::publish_session_event(state, &event).await;
     Ok(())
 }
@@ -2058,25 +2072,13 @@ pub async fn active_skills(
     super::active_skill_contexts(state, session_id).await
 }
 
-/// Deactivate one session skill and restore any plugin-owned model override.
+/// Deactivate one session skill and give the session back the model that applies without it.
 pub async fn deactivate_skill(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
     skill_id: bcode_skill_models::SkillId,
 ) -> Result<(), super::ServerError> {
-    super::restore_skill_model_override(state, session_id, &skill_id).await?;
-    let event = state
-        .sessions
-        .append_event(
-            session_id,
-            bcode_session_models::SessionEventKind::SkillDeactivated {
-                skill_id,
-                deactivated_at_ms: super::current_time_ms(),
-            },
-        )
-        .await?;
-    super::publish_session_event(state, &event).await;
-    Ok(())
+    super::skill_models::deactivate(state, session_id, &skill_id).await
 }
 
 /// Persist provider-neutral session reasoning selections when they change.
@@ -2522,6 +2524,7 @@ pub async fn delete(
         return Err(DeleteSessionError::Busy(session_id));
     }
     let session = state.sessions.delete_session(session_id).await?;
+    state.restored_choices.forget(session_id);
     // Provider state may hold readable reasoning of the session outside its transcript.
     state.invalidate_session_continuations(session_id).await;
     let generation = super::session_search::generation_fingerprint(&session);

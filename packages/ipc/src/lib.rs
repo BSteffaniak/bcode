@@ -4384,6 +4384,7 @@ mod tests {
         let wire = serde_json::json!({
             "provider_plugin_id": "provider", "requested_model_id": "alias",
             "effective_model_id": "concrete", "model_id": "concrete",
+            "model_skill_id": "review",
             "display_name": "Model", "context_window": 128_000,
             "context_occupancy": null, "request_context_error": null,
             "account_reference": null, "auth_profile": "work", "context_format_version": 1,

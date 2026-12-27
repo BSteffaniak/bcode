@@ -167,14 +167,13 @@ impl<'a> SessionApplicationHandle<'a> {
                 error @ session_operations::SetModelError::ActiveSkillUnavailable(_) => {
                     failure("active_skill_unavailable", &error.to_string())
                 }
-                session_operations::SetModelError::SkillRequiredModelActive { disabled: true, .. } => failure(
+                session_operations::SetModelError::SkillRequiredModelActive { skill, disabled: true } => failure(
                     "skill_required_model_active",
-                    "an active skill declares a required model; the configuration disables the skill, but it applies until you deactivate it in this session",
+                    &format!("skill {skill} declares a required model; the configuration disables the skill, but it applies until you deactivate it in this session"),
                 ),
-                session_operations::SetModelError::SkillRequiredModelActive { .. } => failure(
-                    "skill_required_model_active",
-                    "an active skill declares a required model; deactivate it before changing the session model",
-                ),
+                error @ session_operations::SetModelError::SkillRequiredModelActive { .. } => {
+                    failure("skill_required_model_active", &error.to_string())
+                }
                 session_operations::SetModelError::Session(error) => self.session_failure(&error),
             })
     }

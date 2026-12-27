@@ -174,6 +174,7 @@ mod session_search_operations;
 mod session_skills;
 mod settled_turn_observers;
 mod skill_matching;
+mod skill_models;
 mod skill_tool_policy;
 #[cfg(test)]
 mod steering_compatibility_tests;
@@ -587,8 +588,8 @@ pub struct ServerState {
     generation_contexts: Mutex<BTreeMap<String, context_generation::CapturedContext>>,
     session_model_selections: Mutex<BTreeMap<SessionId, SessionModelSelection>>,
     session_model_selection_origins: Mutex<BTreeMap<SessionId, SessionModelSelectionOrigin>>,
-    required_skill_model_overrides:
-        Mutex<BTreeMap<(SessionId, SkillId), RequiredSkillModelOverride>>,
+    skills_under_way: skill_models::SkillsUnderWay,
+    restored_choices: skill_models::RestoredChoices,
     pending_permissions: ActivityMutex<interaction_operations::PendingPermissions>,
     recovered_permissions: Mutex<BTreeMap<String, bcode_session::InvocationRecoveryCheckpoint>>,
     /// The state itself, for work that outlives the call that starts it (fence resources).
@@ -1627,12 +1628,6 @@ enum SessionModelSelectionOrigin {
     SkillRequired(SkillId),
 }
 
-#[derive(Debug, Clone, Default)]
-struct RequiredSkillModelOverride {
-    selection: SessionModelSelection,
-    origin: SessionModelSelectionOrigin,
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 struct ModelMetadataOverride {
     context_window: Option<u32>,
@@ -2198,7 +2193,8 @@ impl ServerState {
             generation_contexts: Mutex::default(),
             session_model_selections: Mutex::default(),
             session_model_selection_origins: Mutex::default(),
-            required_skill_model_overrides: Mutex::default(),
+            skills_under_way: skill_models::SkillsUnderWay::default(),
+            restored_choices: skill_models::RestoredChoices::default(),
             pending_permissions: ActivityMutex::observed(
                 interaction_operations::PendingPermissions::default(),
                 activity_changes,
@@ -5598,6 +5594,7 @@ async fn recover_abandoned_session_runtime_work_best_effort_inner(
         );
         return;
     }
+    Box::pin(skill_models::give_back_interrupted(state, session_id)).await;
     match state
         .sessions
         .pending_submissions(session_id, None, 1)
@@ -5626,21 +5623,25 @@ async fn recover_abandoned_session_runtime_work_best_effort_inner(
     }
 }
 
+/// Whether the turn of a message has started and not ended, here or in an earlier daemon.
+async fn message_turn_is_open(
+    state: &ServerState,
+    session_id: SessionId,
+) -> Result<bool, bcode_session::SessionError> {
+    let queue = state.sessions.submission_queue_status(session_id).await?;
+    Ok(queue.oldest.is_some_and(|record| {
+        matches!(
+            record.status,
+            bcode_session_models::SubmissionStatus::Activated { .. }
+        )
+    }))
+}
+
 /// Whether an earlier daemon left the queue head activated while it only waited.
 async fn interrupted_turn_only_waited(state: &ServerState, session_id: SessionId) -> bool {
-    let activated = state
-        .sessions
-        .submission_queue_status(session_id)
+    message_turn_is_open(state, session_id)
         .await
-        .is_ok_and(|queue| {
-            queue.oldest.is_some_and(|record| {
-                matches!(
-                    record.status,
-                    bcode_session_models::SubmissionStatus::Activated { .. }
-                )
-            })
-        });
-    activated
+        .unwrap_or(false)
         && open_work::was_only_waiting(state, session_id)
             .await
             .unwrap_or(false)
@@ -13297,8 +13298,14 @@ async fn admission_model_selection(
         execution,
     )
     .await;
-    let mut selection =
-        session_model_selection_with_runtime_context(state, session_id, runtime_context).await;
+    let mut selection = if skill_models::turn_governs(state, session_id).await {
+        // What is accepted now runs after the skill's turn, so not on the skill's model.
+        let (selection, origin) =
+            Box::pin(resolve_session_model_selection(state, session_id, true)).await;
+        selection_with_runtime_context(state, selection, &origin, runtime_context)
+    } else {
+        session_model_selection_with_runtime_context(state, session_id, runtime_context).await
+    };
     apply_turn_model_selection(&mut selection, execution);
     selection
 }
@@ -13334,6 +13341,48 @@ async fn admission_execution_descriptor(
         runtime_context.and_then(|context| context.config_launch.as_deref()),
     )
     .await)
+}
+
+/// What a prompt is compared with the running turn by when it steers it, and the descriptor of the
+/// turn of its own that it gets otherwise.
+///
+/// Steering joins the turn on the selection the session is on now. While a skill's turn runs on its
+/// own model, that is not the selection of the turns after it.
+///
+/// # Errors
+/// As [`admission_execution_descriptor`].
+async fn prompt_selection(
+    state: &ServerState,
+    session_id: SessionId,
+    runtime_context: Option<&ClientRuntimeContext>,
+    admission: &bcode_session_models::TurnAdmissionMetadata,
+) -> Result<
+    (
+        SessionModelSelection,
+        Option<bcode_session_models::SubmissionExecutionDescriptor>,
+    ),
+    bcode_session::SessionError,
+> {
+    let own = Box::pin(admission_model_selection(
+        state,
+        session_id,
+        runtime_context.cloned(),
+        &admission.execution,
+    ))
+    .await;
+    let descriptor = Box::pin(admission_execution_descriptor(
+        state,
+        session_id,
+        &own,
+        runtime_context,
+        admission,
+    ))
+    .await?;
+    let mut current =
+        session_model_selection_with_runtime_context(state, session_id, runtime_context.cloned())
+            .await;
+    apply_turn_model_selection(&mut current, &admission.execution);
+    Ok((current, descriptor))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13488,17 +13537,9 @@ async fn enqueue_prompt_submission_inner(
         )
         .await?;
     let runtime_context = state.client_runtime_context(client_id).await;
-    let requested_selection = Box::pin(admission_model_selection(
+    let (steering_selection, execution_descriptor) = Box::pin(prompt_selection(
         state,
         session_id,
-        runtime_context.clone(),
-        &admission.execution,
-    ))
-    .await;
-    let execution_descriptor = Box::pin(admission_execution_descriptor(
-        state,
-        session_id,
-        &requested_selection,
         runtime_context.as_ref(),
         &admission,
     ))
@@ -13522,7 +13563,7 @@ async fn enqueue_prompt_submission_inner(
                 current.as_ref(),
                 phase,
                 &admission.execution,
-                &requested_selection,
+                &steering_selection,
             )
         })
         .flatten();
@@ -15749,6 +15790,12 @@ async fn process_existing_user_event_command(
         recovering,
     ))
     .await;
+    // A skill that ended during the turn left its model to it.
+    Box::pin(skill_models::give_back_interrupted(
+        state,
+        permit.session_id(),
+    ))
+    .await;
     set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
     if let Some(sender) = completion_sender {
         let _sent = sender.send(completion);
@@ -15826,8 +15873,14 @@ async fn process_skill_invocation_command(
             return false;
         }
     };
-    let skill_model_policy_applied = !active_skills.contains(&skill_id);
-    let skill_effort = if skill_model_policy_applied {
+    // An active skill had its model applied when it was activated. When another skill has set
+    // the model since, the invoked one gets its own for this turn.
+    let starts = !active_skills.contains(&skill_id)
+        || skill_models::governing_skill(state, permit.session_id())
+            .await
+            .is_some_and(|governing| governing != skill_id);
+    let under_way = starts.then(|| state.skills_under_way.begin(permit.session_id(), &skill_id));
+    let skill_effort = if starts {
         match Box::pin(apply_skill_model_policy(
             state,
             permit.session_id(),
@@ -15880,10 +15933,13 @@ async fn process_skill_invocation_command(
         append_skill_invocation_failed_event(
             state,
             permit.session_id(),
-            skill_id,
+            skill_id.clone(),
             error.to_string(),
         )
         .await;
+        if let Some(under_way) = under_way {
+            skill_models::end_turn(state, permit.session_id(), &skill_id, under_way).await;
+        }
         set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
         return false;
     }
@@ -15947,10 +16003,8 @@ async fn process_skill_invocation_command(
             false
         }
     };
-    if skill_model_policy_applied {
-        restore_skill_model_override(state, permit.session_id(), &skill_id)
-            .await
-            .ok();
+    if let Some(under_way) = under_way {
+        skill_models::end_turn(state, permit.session_id(), &skill_id, under_way).await;
     }
     set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
     ran
@@ -16965,18 +17019,8 @@ async fn model_status_for_selection_inner(
         .reasoning_capabilities
         .clone()
         .or_else(|| model.as_ref().and_then(|model| model.reasoning.clone()));
-    let (context_occupancy, mut request_context_error) = if let Some(session_id) = session_id {
-        state
-            .sessions
-            .current_context_occupancy(session_id)
-            .await
-            .map_or_else(
-                |_| (None, Some(context_occupancy_error_message().to_owned())),
-                |occupancy| (occupancy, None),
-            )
-    } else {
-        (None, None)
-    };
+    let (context_occupancy, mut request_context_error) =
+        status_context_occupancy(state, session_id).await;
     let context_format = provider_context_management_capabilities(state, &selection)
         .await
         .and_then(|capabilities| capabilities.context_format)
@@ -17008,6 +17052,7 @@ async fn model_status_for_selection_inner(
         None
     });
     bcode_model::SessionModelStatus {
+        model_skill_id: None,
         account_reference: selection.provider_context.account_reference.clone(),
         provider_plugin_id: selection.provider_plugin_id,
         requested_model_id: selection.requested_model_id.clone(),
@@ -17041,6 +17086,27 @@ async fn model_status_for_selection_inner(
         metadata_source,
         pricing: model.as_ref().and_then(|model| model.pricing.clone()),
     }
+}
+
+/// The context occupancy of the session, or why it could not be read.
+async fn status_context_occupancy(
+    state: &ServerState,
+    session_id: Option<SessionId>,
+) -> (
+    Option<bcode_session_models::RequestContextOccupancy>,
+    Option<String>,
+) {
+    let Some(session_id) = session_id else {
+        return (None, None);
+    };
+    state
+        .sessions
+        .current_context_occupancy(session_id)
+        .await
+        .map_or_else(
+            |_| (None, Some(context_occupancy_error_message().to_owned())),
+            |occupancy| (occupancy, None),
+        )
 }
 
 fn select_model_info(
@@ -17213,113 +17279,72 @@ async fn apply_skill_model_request(
     required: bool,
 ) -> Result<(), ErrorResponse> {
     let policy = state.session_config(session_id).await.skills.model_policy;
-    let Some((provider, model_id)) =
-        resolve_skill_model_request(state, &policy, skill_id, request).await
-    else {
-        handle_unresolved_skill_model(&policy, skill_id, request, required)?;
+    let resolved = resolve_skill_model_request(state, &policy, skill_id, request).await;
+    let SkillModel::Listed(provider, model_id) = resolved else {
+        let unanswered = matches!(resolved, SkillModel::Unchecked(..));
+        let continued =
+            handle_unresolved_skill_model(&policy, skill_id, request, required, unanswered)?;
+        if let Some(message) = continued {
+            skill_models::note(state, session_id, message).await;
+        }
         return Ok(());
     };
-    let current_selection = session_model_selection(state, session_id).await;
-    if required {
-        let previous_selection = current_selection.clone();
-        let previous_origin = state
-            .session_model_selection_origins
-            .lock()
-            .await
-            .get(&session_id)
-            .cloned()
-            .unwrap_or_default();
-        state
-            .required_skill_model_overrides
-            .lock()
-            .await
-            .entry((session_id, skill_id.clone()))
-            .or_insert(RequiredSkillModelOverride {
-                selection: previous_selection,
-                origin: previous_origin,
-            });
-    }
-    let event = state
-        .sessions
-        .append_model_changed(
-            session_id,
-            provider.clone(),
-            model_id.clone(),
-            if required {
-                bcode_session_models::ModelSelectionSource::SkillRequired
-            } else {
-                bcode_session_models::ModelSelectionSource::SkillPreferred
-            },
-        )
-        .await
-        .map_err(|error| {
-            session_error_response_for_daemon(&state.daemon_status.instance_id, &error)
-        })?;
-    let mut selection = current_selection;
-    selection.provider_plugin_id = provider_to_selection(&provider);
-    selection.requested_model_id = None;
-    selection.model_id = model_to_selection(&model_id);
-    if let Some(effort) = request.thinking_effort.as_ref() {
-        selection.reasoning_effort = skill_thinking_effort_value(effort);
-    }
-    state
-        .session_model_selections
-        .lock()
-        .await
-        .insert(session_id, selection);
-    let origin = if required {
-        SessionModelSelectionOrigin::SkillRequired(skill_id.clone())
-    } else {
-        SessionModelSelectionOrigin::SkillPreferred(skill_id.clone())
-    };
-    state
-        .session_model_selection_origins
-        .lock()
-        .await
-        .insert(session_id, origin);
-    publish_session_event(state, &event).await;
-    if required {
-        tracing::warn!(
-            "skill required model applied for session {session_id}: {} via {}",
-            request.model,
-            provider
-        );
-    }
-    Ok(())
+    skill_models::apply(
+        state,
+        session_id,
+        skill_id,
+        (provider, model_id),
+        request,
+        required,
+    )
+    .await
 }
 
+/// What to tell the user when the skill goes on without its model, if anything.
 fn handle_unresolved_skill_model(
     policy: &bcode_config::SkillModelPolicyConfig,
     skill_id: &SkillId,
     request: &SkillModelRequest,
     required: bool,
-) -> Result<(), ErrorResponse> {
+    unanswered: bool,
+) -> Result<Option<String>, ErrorResponse> {
+    let verb = if required { "requires" } else { "prefers" };
+    let provider = request
+        .provider
+        .as_ref()
+        .map_or_default(|provider| format!(" of provider `{provider}`"));
+    let reason = if unanswered {
+        "which could not be checked, because its provider did not answer"
+    } else {
+        "which is not available"
+    };
+    let unavailable = format!(
+        "Skill `{skill_id}` {verb} model `{}`{provider}, {reason}.",
+        request.model
+    );
     match unresolved_model_behavior(policy, skill_id, required) {
-        bcode_config::SkillUnresolvedModelBehavior::Deny => {
-            let kind = if required { "required" } else { "preferred" };
-            Err(ErrorResponse::new(
-                "skill_model_unresolved",
-                format!(
-                    "{kind} model '{}' for skill {skill_id} could not be resolved",
-                    request.model
-                ),
-            ))
-        }
+        bcode_config::SkillUnresolvedModelBehavior::Deny => Err(ErrorResponse::new(
+            "skill_model_unresolved",
+            format!("{unavailable} The skill was not started, and the session keeps its model."),
+        )),
         bcode_config::SkillUnresolvedModelBehavior::Warn => {
-            let message = if required {
-                "continuing by configuration"
-            } else {
-                "keeping current session model"
-            };
-            tracing::warn!(
-                "{} model '{}' for skill {skill_id} could not be resolved; {message}",
-                if required { "required" } else { "preferred" },
-                request.model
-            );
-            Ok(())
+            tracing::warn!("{unavailable}");
+            Ok(Some(format!(
+                "{unavailable} It runs on the session's own model."
+            )))
         }
-        bcode_config::SkillUnresolvedModelBehavior::Ignore => Ok(()),
+        bcode_config::SkillUnresolvedModelBehavior::Ignore => Ok(None),
     }
+}
+
+/// What the providers say about the model a skill asks for. With the provider and the model.
+enum SkillModel {
+    /// A provider lists it.
+    Listed(String, String),
+    /// None lists it, but this one could not be asked.
+    Unchecked(String, String),
+    /// Every provider answered, and none lists it.
+    Unavailable,
 }
 
 async fn resolve_skill_model_request(
@@ -17327,17 +17352,24 @@ async fn resolve_skill_model_request(
     policy: &bcode_config::SkillModelPolicyConfig,
     skill_id: &SkillId,
     request: &SkillModelRequest,
-) -> Option<(String, String)> {
+) -> SkillModel {
     let provider_candidates = skill_model_provider_candidates(state, policy, skill_id, request);
+    let mut unchecked = None;
     for provider in provider_candidates {
-        if skill_model_exists(state, provider.as_deref(), &request.model).await {
-            return Some((
-                provider.unwrap_or_else(|| "<auto>".to_string()),
-                request.model.clone(),
-            ));
+        let listed = skill_model_exists(state, provider.as_deref(), &request.model).await;
+        let provider = provider.unwrap_or_else(|| "<auto>".to_string());
+        match listed {
+            Ok(true) => return SkillModel::Listed(provider, request.model.clone()),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(skill = %skill_id, %provider, %error, "a skill's model was not checked");
+                unchecked.get_or_insert(provider);
+            }
         }
     }
-    None
+    unchecked.map_or(SkillModel::Unavailable, |provider| {
+        SkillModel::Unchecked(provider, request.model.clone())
+    })
 }
 
 fn skill_model_provider_candidates(
@@ -17408,11 +17440,18 @@ fn unresolved_model_behavior(
     }
 }
 
+/// Whether the provider lists the model; one that is not installed lists none.
+///
+/// # Errors
+/// Returns why the provider could not be asked, which says nothing about the model.
 async fn skill_model_exists(
     state: &ServerState,
     provider_plugin_id: Option<&str>,
     model_id: &str,
-) -> bool {
+) -> Result<bool, String> {
+    if !has_model_provider(state, provider_plugin_id) {
+        return Ok(false);
+    }
     resolved_provider_models(
         state,
         provider_plugin_id.map(ToOwned::to_owned),
@@ -17422,108 +17461,7 @@ async fn skill_model_exists(
         },
     )
     .await
-    .is_ok_and(|models| models.models.iter().any(|model| model.model_id == model_id))
-}
-
-async fn restore_skill_model_override(
-    state: &ServerState,
-    session_id: SessionId,
-    skill_id: &SkillId,
-) -> Result<(), ServerError> {
-    restore_required_skill_model_override(state, session_id, skill_id).await?;
-    restore_preferred_skill_model_override(state, session_id, skill_id).await
-}
-
-async fn restore_required_skill_model_override(
-    state: &ServerState,
-    session_id: SessionId,
-    skill_id: &SkillId,
-) -> Result<(), ServerError> {
-    let Some(previous_override) = state
-        .required_skill_model_overrides
-        .lock()
-        .await
-        .remove(&(session_id, skill_id.clone()))
-    else {
-        return Ok(());
-    };
-    let provider = previous_override
-        .selection
-        .provider_plugin_id
-        .clone()
-        .unwrap_or_else(|| "<auto>".to_string());
-    let model = previous_override
-        .selection
-        .model_id
-        .clone()
-        .unwrap_or_else(|| "<default>".to_string());
-    let event = state
-        .sessions
-        .append_model_changed(
-            session_id,
-            provider,
-            model,
-            selection_source_for_origin(&previous_override.origin),
-        )
-        .await?;
-    state
-        .session_model_selections
-        .lock()
-        .await
-        .insert(session_id, previous_override.selection);
-    state
-        .session_model_selection_origins
-        .lock()
-        .await
-        .insert(session_id, previous_override.origin);
-    publish_session_event(state, &event).await;
-    Ok(())
-}
-
-async fn restore_preferred_skill_model_override(
-    state: &ServerState,
-    session_id: SessionId,
-    skill_id: &SkillId,
-) -> Result<(), ServerError> {
-    let origin = state
-        .session_model_selection_origins
-        .lock()
-        .await
-        .get(&session_id)
-        .cloned()
-        .unwrap_or_default();
-    if origin != SessionModelSelectionOrigin::SkillPreferred(skill_id.clone()) {
-        return Ok(());
-    }
-    let provider = state
-        .selected_provider_plugin_id
-        .clone()
-        .unwrap_or_else(|| "<auto>".to_string());
-    let model = state
-        .selected_model_id
-        .clone()
-        .unwrap_or_else(|| "<default>".to_string());
-    let event = state
-        .sessions
-        .append_model_changed(
-            session_id,
-            provider,
-            model,
-            bcode_session_models::ModelSelectionSource::ConfigDefault,
-        )
-        .await?;
-    state
-        .session_model_selections
-        .lock()
-        .await
-        .remove(&session_id);
-    state
-        .session_model_selection_origins
-        .lock()
-        .await
-        .insert(session_id, SessionModelSelectionOrigin::Default);
-    publish_session_event(state, &event).await;
-    Ok(())
+    .map(|models| models.models.iter().any(|model| model.model_id == model_id))
 }
 
 async fn finish_session_turn_cancellation(
@@ -19196,8 +19134,8 @@ async fn submission_bound_model_selection(
             });
         }
         // A descriptor-less queue item cannot be retargeted by a later picker write.
-        if state.sessions.session_model_revision(session_id).await?
-            > record.receipt.accepted_event_sequence
+        if skill_models::changed_since(state, session_id, record.receipt.accepted_event_sequence)
+            .await?
         {
             return Err(bcode_session::SessionError::EventSerialization(
                 "session model changed after acceptance; execution requires confirmation".into(),
@@ -19253,7 +19191,7 @@ async fn prepare_model_turn_setup(
     else {
         return Err(ModelTurnCompletion::with_message(
             ModelTurnOutcome::ProviderUnavailable,
-            "accepted execution context is unavailable or changed",
+            "the model or the settings that this message was accepted with have changed or are unavailable; send it again to run it on the current ones",
         ));
     };
     let turn_config = match Box::pin(provider_accounts::authorized_turn_config(
@@ -25048,11 +24986,7 @@ async fn session_model_selection_with_runtime_context(
     session_id: SessionId,
     runtime_context: Option<ClientRuntimeContext>,
 ) -> SessionModelSelection {
-    let mut selection = session_model_selection(state, session_id).await;
-    let Some(context) = runtime_context else {
-        return selection;
-    };
-    selection.native_default = false;
+    let selection = session_model_selection(state, session_id).await;
     let origin = state
         .session_model_selection_origins
         .lock()
@@ -25060,6 +24994,20 @@ async fn session_model_selection_with_runtime_context(
         .get(&session_id)
         .cloned()
         .unwrap_or_default();
+    selection_with_runtime_context(state, selection, &origin, runtime_context)
+}
+
+/// `selection`, set by `origin`, as the client with `runtime_context` runs it.
+fn selection_with_runtime_context(
+    state: &ServerState,
+    mut selection: SessionModelSelection,
+    origin: &SessionModelSelectionOrigin,
+    runtime_context: Option<ClientRuntimeContext>,
+) -> SessionModelSelection {
+    let Some(context) = runtime_context else {
+        return selection;
+    };
+    selection.native_default = false;
     if matches!(origin, SessionModelSelectionOrigin::Default)
         && (context.selected_provider_plugin_id.is_some()
             || context.selected_model_id.is_some()
@@ -25428,27 +25376,6 @@ fn default_session_runtime_selection(
     }
 }
 
-async fn cache_session_model_selection(
-    state: &ServerState,
-    session_id: SessionId,
-    selection: SessionModelSelection,
-    source: bcode_session_models::ModelSelectionSource,
-) -> SessionModelSelection {
-    let origin = origin_for_selection_source(source);
-    state
-        .session_model_selections
-        .lock()
-        .await
-        .insert(session_id, selection.clone());
-    state
-        .session_model_selection_origins
-        .lock()
-        .await
-        .entry(session_id)
-        .or_insert(origin);
-    selection
-}
-
 async fn model_selection_gate(state: &ServerState, session_id: SessionId) -> Arc<Mutex<()>> {
     Arc::clone(
         state
@@ -25475,14 +25402,42 @@ async fn session_model_selection(
     if let Some(selection) = state.session_model_selections.lock().await.get(&session_id) {
         return selection.clone();
     }
-    let runtime_selection = state
+    let (selection, origin) =
+        Box::pin(resolve_session_model_selection(state, session_id, false)).await;
+    state
+        .session_model_selections
+        .lock()
+        .await
+        .insert(session_id, selection.clone());
+    state
+        .session_model_selection_origins
+        .lock()
+        .await
+        .insert(session_id, origin);
+    selection
+}
+
+/// Resolve a session's model selection, and what set it, from its stored state.
+///
+/// With `after_turn`, as it is once the running turn of a skill has ended.
+async fn resolve_session_model_selection(
+    state: &ServerState,
+    session_id: SessionId,
+    after_turn: bool,
+) -> (SessionModelSelection, SessionModelSelectionOrigin) {
+    let stored = state
         .sessions
         .current_runtime_selection(session_id)
         .await
         .unwrap_or_else(|_| default_session_runtime_selection(state));
+    let skill_models::Resolved {
+        selection: runtime_selection,
+        origin,
+        effort,
+    } = skill_models::resolve(state, session_id, stored, after_turn).await;
     // A non-explicit persisted model is a stale resolved default. Keep it only while runtime work
     // is in flight; otherwise discard it so current configuration is re-resolved below.
-    let honor_persisted_model = runtime_selection.model_selection_source.is_sticky()
+    let honor_persisted_model = origin != SessionModelSelectionOrigin::Default
         || state.session_has_active_turn(session_id).await;
     let persisted_provider = runtime_selection
         .provider_plugin_id
@@ -25525,6 +25480,10 @@ async fn session_model_selection(
             state.selected_reasoning.summary.clone(),
         ),
     };
+    let reasoning_effort = effort
+        .as_ref()
+        .and_then(skill_thinking_effort_value)
+        .or(reasoning_effort);
     let provider_context = if let Some(account) = runtime_selection
         .account_reference
         .as_deref()
@@ -25561,13 +25520,7 @@ async fn session_model_selection(
         provider_context,
         native_default,
     };
-    cache_session_model_selection(
-        state,
-        session_id,
-        selection,
-        runtime_selection.model_selection_source,
-    )
-    .await
+    (selection, origin)
 }
 
 /// Map a server selection origin back onto persisted provenance.
@@ -25592,8 +25545,8 @@ const fn selection_source_for_origin(
 
 /// Map persisted model-selection provenance onto the server's selection-origin model.
 ///
-/// Skill-scoped origins are not reconstructed from history because skill activation is process
-/// state; a persisted skill selection resolves to a non-sticky default on resume.
+/// Which skill made a persisted skill selection is resolved by [`skill_models::resolve`]; without
+/// one in force it is a non-sticky default.
 const fn origin_for_selection_source(
     source: bcode_session_models::ModelSelectionSource,
 ) -> SessionModelSelectionOrigin {

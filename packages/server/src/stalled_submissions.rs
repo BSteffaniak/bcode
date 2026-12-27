@@ -206,8 +206,12 @@ pub async fn recover_host_follow_up(
     // Without a recipe the turn verifies that no model was chosen since acceptance, and an item
     // that carries a recipe runs only with that one.
     if record.effective_execution_descriptor().is_some()
-        || state.sessions.session_model_revision(session_id).await?
-            > record.receipt.accepted_event_sequence
+        || super::skill_models::changed_since(
+            state,
+            session_id,
+            record.receipt.accepted_event_sequence,
+        )
+        .await?
     {
         return Ok(None);
     }

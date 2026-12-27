@@ -7,7 +7,7 @@ use crate::{
     live_submission_runtime, session_operations, submission_recovery, wake_pending_submission,
 };
 use bcode_session_models::{
-    PromptSubmission, SessionEvent, SubmissionExecutionDescriptor, SubmissionId,
+    ModelTurnOutcome, PromptSubmission, SessionEvent, SubmissionExecutionDescriptor, SubmissionId,
     SubmissionPlacement, SubmissionStatus, SubmissionTarget, SubmissionWork, TurnAdmissionMetadata,
     TurnExecutionOptions, TurnId, WorkSubmissionChange, WorkSubmissionOutcome,
 };
@@ -27,10 +27,33 @@ impl Stored {
         self.directory.path().join("hold")
     }
 
+    /// A daemon with the configuration that the session's client has.
     fn daemon(&self) -> Arc<ServerState> {
-        Arc::new(daemon_state(
+        let mut state = daemon_state(
             SessionManager::persistent(self.directory.path().join("sessions")).unwrap(),
-        ))
+        );
+        state.selected_provider_context = self.runtime.provider_context.clone();
+        Arc::new(state)
+    }
+
+    /// The client's configuration, with `model` as its default.
+    fn runtime_with_default(&self, model: &str) -> crate::ClientRuntimeContext {
+        let mut runtime = self.runtime.clone();
+        let contents = runtime.effective_config_toml.as_deref().unwrap();
+        let mut config = bcode_config::decode_effective_config(contents).unwrap();
+        config.model.model_id = Some(model.to_owned());
+        let contents = bcode_config::encode_effective_config(&config).unwrap();
+        let path = self.directory.path().join("client.toml");
+        std::fs::write(&path, &contents).unwrap();
+        let launch = runtime.config_launch.as_mut().unwrap();
+        launch
+            .recovery_sources
+            .as_mut()
+            .unwrap()
+            .exclusive_config_path = Some(path);
+        runtime.effective_config_toml = Some(Box::new(contents));
+        runtime.selected_model_id = Some(model.to_owned());
+        runtime
     }
 
     /// A daemon that other daemons, though here in one process, are told apart from.
@@ -1034,6 +1057,649 @@ fn a_skills_preferred_model_does_not_replace_the_users_choice_after_a_restart() 
             )]
         );
         state.request_shutdown();
+    });
+}
+
+// The hold file keeps the turns of this model open, but not those of the cache models.
+const SKILL_MODEL: &str = "fake-echo";
+const CHOSEN_MODEL: &str = "fake-cache-prefix";
+const OTHER_MODEL: &str = "fake-cache-explicit";
+
+/// A daemon in the turn of a queued skill that requires [`SKILL_MODEL`], held open. The user chose
+/// [`CHOSEN_MODEL`] before.
+async fn running_skill_with_model() -> (Stored, Arc<ServerState>) {
+    running_skill_for_client(SKILL_MODEL).await
+}
+
+/// As [`running_skill_with_model`], with `default` as the default model that the user's client
+/// configures.
+async fn running_skill_for_client(default: &str) -> (Stored, Arc<ServerState>) {
+    let stored = stored().await;
+    std::fs::write(stored.hold(), b"").unwrap();
+    std::fs::write(
+        stored
+            .directory
+            .path()
+            .join(".bcode/skills/queued-skill/SKILL.md"),
+        format!(
+            "---\nid: queued-skill\nname: Queued Skill\ndescription: Fixture\nrequired_model: {SKILL_MODEL}\n---\nAnswer."
+        ),
+    )
+    .unwrap();
+    let state = stored.daemon();
+    let session_id = stored.session_id;
+    let runtime = stored.runtime_with_default(default);
+    state
+        .set_session_config_from_runtime_context(session_id, Some(&runtime))
+        .await;
+    choose(&state, session_id, CHOSEN_MODEL).await;
+    let agent = crate::session_agent_selection(&state, session_id).await;
+    stored
+        .accept_with(&state, "skill", Some(skill("review")), |submission| {
+            submission.admission.execution.agent_profile = Some(agent);
+        })
+        .await;
+    let _handle = live_submission_runtime(&state, session_id).await;
+    history_until(&state, session_id, "the skill's turn runs", |history| {
+        history
+            .iter()
+            .any(|event| matches!(event.kind, SessionEventKind::ModelTurnStarted { .. }))
+    })
+    .await;
+    assert_eq!(model(&state, session_id).await, SKILL_MODEL);
+    assert_eq!(
+        crate::skill_models::governing_skill(&state, session_id).await,
+        Some(SkillId::new("queued-skill"))
+    );
+    (stored, state)
+}
+
+async fn choose(state: &ServerState, session_id: SessionId, model: &str) {
+    session_operations::set_model(
+        state,
+        session_id,
+        Some("bcode.fake-provider".to_owned()),
+        model.to_owned(),
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+async fn model(state: &ServerState, session_id: SessionId) -> String {
+    crate::session_model_selection(state, session_id)
+        .await
+        .model_id
+        .unwrap()
+}
+
+/// The model of what the user sends now.
+async fn accepted_model(state: &ServerState, session_id: SessionId) -> String {
+    Box::pin(crate::admission_model_selection(
+        state,
+        session_id,
+        None,
+        &TurnExecutionOptions::default(),
+    ))
+    .await
+    .model_id
+    .unwrap()
+}
+
+#[test]
+fn a_queued_skill_gives_back_the_model_that_the_user_chose_last() {
+    for change in [false, true] {
+        daemon_life(async move {
+            let (stored, state) = running_skill_with_model().await;
+            let session_id = stored.session_id;
+            // A message sent meanwhile runs after the skill, so not on its model.
+            assert_eq!(accepted_model(&state, session_id).await, CHOSEN_MODEL);
+            let expected = if change { OTHER_MODEL } else { CHOSEN_MODEL };
+            if change {
+                choose(&state, session_id, expected).await;
+                assert_eq!(accepted_model(&state, session_id).await, expected);
+            }
+            std::fs::remove_file(stored.hold()).unwrap();
+            let history = history_until(&state, session_id, "the skill ended", |history| {
+                !outcomes(history).is_empty()
+            })
+            .await;
+            assert_eq!(
+                outcomes(&history),
+                [("skill", WorkSubmissionOutcome::Ended)],
+                "{history:#?}"
+            );
+            assert_eq!(model(&state, session_id).await, expected);
+            assert_eq!(
+                stored_choice(&state, session_id).await,
+                (expected.to_owned(), true)
+            );
+            state.request_shutdown();
+        });
+    }
+}
+
+/// The model in the session's stored state, and whether it is there as the user's choice.
+async fn stored_choice(state: &ServerState, session_id: SessionId) -> (String, bool) {
+    let stored = state
+        .sessions
+        .current_runtime_selection(session_id)
+        .await
+        .unwrap();
+    (
+        stored.model_id.unwrap(),
+        stored.model_selection_source.is_sticky(),
+    )
+}
+
+#[test]
+fn a_skill_lost_with_its_daemon_gives_the_model_back() {
+    let stored = daemon_life(async { running_skill_with_model().await.0 });
+    daemon_life(async move {
+        let state = stored.daemon();
+        let session_id = stored.session_id;
+        assert_eq!(
+            stored_choice(&state, session_id).await,
+            (SKILL_MODEL.to_owned(), false)
+        );
+        recover(&state, session_id).await;
+        assert_eq!(model(&state, session_id).await, CHOSEN_MODEL);
+        assert_eq!(
+            stored_choice(&state, session_id).await,
+            (CHOSEN_MODEL.to_owned(), true)
+        );
+        state.request_shutdown();
+    });
+}
+
+fn model_changes(history: &[SessionEvent]) -> usize {
+    history
+        .iter()
+        .filter(|event| matches!(event.kind, SessionEventKind::ModelChanged { .. }))
+        .count()
+}
+
+fn turn_outcome(history: &[SessionEvent], turn: &str) -> Option<ModelTurnOutcome> {
+    history.iter().find_map(|event| match &event.kind {
+        SessionEventKind::ModelTurnFinished {
+            turn_id, outcome, ..
+        } if turn_id == turn => Some(*outcome),
+        _ => None,
+    })
+}
+
+/// A message whose turn waits for permission on the model of the active skill `queued-skill`, left
+/// by a lost daemon. The user chose [`CHOSEN_MODEL`] before. With `ended`, the skill was ended
+/// while the turn was open.
+// The daemon is used until the end, which the lint does not see.
+#[allow(clippy::significant_drop_tightening)]
+async fn message_waiting_on_a_skills_model(ended: bool) -> (Stored, String) {
+    let stored = stored().await;
+    std::fs::write(
+        stored
+            .directory
+            .path()
+            .join(".bcode/skills/queued-skill/SKILL.md"),
+        format!(
+            "---\nid: queued-skill\nname: Queued Skill\nrequired_model: {SKILL_MODEL}\n---\nAnswer."
+        ),
+    )
+    .unwrap();
+    let state = stored.daemon();
+    let session_id = stored.session_id;
+    choose(&state, session_id, CHOSEN_MODEL).await;
+    let skill_id = SkillId::new("queued-skill");
+    session_operations::activate_skill(&state, session_id, skill_id.clone())
+        .await
+        .unwrap();
+    // Recovery finds the turn by the sequence it was accepted at.
+    let generation = state
+        .sessions
+        .current_session_generation(session_id)
+        .await
+        .unwrap();
+    let turn = format!("{session_id}-{}", generation + 1);
+    stored
+        .accept_with(&state, "asks", None, |submission| {
+            submission.target = SubmissionTarget::OwnTurn {
+                turn_id: TurnId(turn.clone()),
+            };
+        })
+        .await;
+    state
+        .sessions
+        .activate_submission(session_id, SubmissionId("asks".into()))
+        .await
+        .unwrap();
+    for kind in [
+        SessionEventKind::RuntimeWorkStarted {
+            work_id: bcode_session_models::WorkId::new(format!("model_{turn}")),
+            kind: bcode_session_models::RuntimeWorkKind::ModelTurn,
+            label: format!("model turn {turn}"),
+            parent_work_id: None,
+            started_at_ms: Some(1),
+            cancellable: true,
+            tool_call_id: None,
+            plugin_id: None,
+            service_interface: None,
+            operation: None,
+        },
+        SessionEventKind::PositionedToolCallRequested {
+            turn_id: turn.clone(),
+            output_position: bcode_session_models::TurnOutputPosition::new(0),
+            tool_call_id: "call".into(),
+            producer_plugin_id: Some("example".into()),
+            tool_name: "example.write".into(),
+            arguments_json: "{}".into(),
+            working_directory: Some(stored.directory.path().to_owned()),
+        },
+    ] {
+        append(&state, session_id, kind).await;
+    }
+    let request = SessionEventKind::PermissionRequested {
+        permission_id: "permission".into(),
+        tool_call_id: "call".into(),
+        producer_plugin_id: Some("example".into()),
+        tool_name: "example.write".into(),
+        arguments_json: "{}".into(),
+        batch: None,
+        policy_source: None,
+        policy_reason: None,
+        owner: None,
+    };
+    state
+        .sessions
+        .append_permission_requested(session_id, request)
+        .await
+        .unwrap();
+    if ended {
+        session_operations::deactivate_skill(&state, session_id, skill_id)
+            .await
+            .unwrap();
+    }
+    (stored, turn)
+}
+
+#[test]
+fn a_waiting_turn_goes_on_although_its_skill_ended() {
+    for ended_before in [false, true] {
+        let (stored, turn) = daemon_life(Box::pin(message_waiting_on_a_skills_model(ended_before)));
+        daemon_life(async move {
+            let state = stored.daemon();
+            let session_id = stored.session_id;
+            let before = model_changes(&state.sessions.session_history(session_id).await.unwrap());
+            // Attaching does this each time.
+            recover(&state, session_id).await;
+            if !ended_before {
+                session_operations::deactivate_skill(
+                    &state,
+                    session_id,
+                    SkillId::new("queued-skill"),
+                )
+                .await
+                .unwrap();
+            }
+            recover(&state, session_id).await;
+            let history = state.sessions.session_history(session_id).await.unwrap();
+            assert_eq!(model_changes(&history), before, "the turn is still open");
+            // What is sent now, and what the user sees, does not wait for that.
+            assert_eq!(model(&state, session_id).await, CHOSEN_MODEL);
+            assert_eq!(accepted_model(&state, session_id).await, CHOSEN_MODEL);
+            assert!(
+                crate::interaction_operations::resolve_permission(
+                    &state,
+                    "permission",
+                    true,
+                    false
+                )
+                .await
+            );
+            let history = history_until(&state, session_id, "the model is back", |history| {
+                turn_outcome(history, &turn).is_some() && model_changes(history) > before
+            })
+            .await;
+            assert_eq!(
+                turn_outcome(&history, &turn),
+                Some(ModelTurnOutcome::Completed),
+                "{history:#?}"
+            );
+            assert_eq!(model_changes(&history), before + 1);
+            assert_eq!(
+                stored_choice(&state, session_id).await,
+                (CHOSEN_MODEL.to_owned(), true)
+            );
+            state.request_shutdown();
+        });
+    }
+}
+
+#[test]
+fn a_cancelled_skill_turn_gives_the_model_back() {
+    daemon_life(async {
+        let (stored, state) = running_skill_with_model().await;
+        let session_id = stored.session_id;
+        let cancelled = Box::pin(session_operations::cancel_turn(
+            &state,
+            session_id,
+            false,
+            ClientId::new(),
+            None,
+        ))
+        .await;
+        assert!(cancelled.unwrap());
+        history_until(&state, session_id, "the skill ended", |history| {
+            !outcomes(history).is_empty()
+        })
+        .await;
+        assert_eq!(model(&state, session_id).await, CHOSEN_MODEL);
+        assert_eq!(
+            stored_choice(&state, session_id).await,
+            (CHOSEN_MODEL.to_owned(), true)
+        );
+        state.request_shutdown();
+    });
+}
+
+#[test]
+fn a_fork_taken_during_a_skills_turn_is_on_the_users_model() {
+    daemon_life(async {
+        let (stored, state) = running_skill_with_model().await;
+        let source = state
+            .sessions
+            .session_derivation_snapshot(stored.session_id)
+            .await
+            .unwrap();
+        let operation_id = bcode_session_models::SessionDerivationOperationId::new();
+        let request = bcode_session_models::SessionDerivationRequest {
+            version: bcode_session_models::SESSION_DERIVATION_CONTRACT_VERSION,
+            operation_id,
+            idempotency_key: operation_id.to_string(),
+            cutoff_sequence: source.latest_sequence,
+            source,
+            source_policy: bcode_session_models::SessionDerivationSourcePolicy::StablePrefix,
+            destination_working_directory: None,
+            destination_name: None,
+            initial_draft: None,
+            lineage: bcode_session_models::SessionDerivationLineage {
+                producer: "bcode.test".into(),
+                operation_kind: "bcode.test/fork".into(),
+                selected_source_sequence: None,
+            },
+        };
+        let outcome = session_operations::derive(&state, request).await.unwrap();
+        let bcode_session_models::SessionDerivationTerminalOutcome::Succeeded { session: fork } =
+            outcome
+        else {
+            panic!("the fork failed: {outcome:?}");
+        };
+        assert_eq!(model(&state, fork.id).await, CHOSEN_MODEL);
+        assert_eq!(
+            crate::skill_models::governing_skill(&state, fork.id).await,
+            None
+        );
+        assert_eq!(model(&state, stored.session_id).await, SKILL_MODEL);
+        std::fs::remove_file(stored.hold()).unwrap();
+        state.request_shutdown();
+    });
+}
+
+#[test]
+fn a_message_queued_during_a_skills_turn_runs_on_the_users_model() {
+    // Execution settings are stored only with a message on the client's configured default model.
+    // Without them the message runs too, unless the user chose another model since.
+    for (described, chosen_again) in [(true, false), (false, false), (false, true)] {
+        daemon_life(async move {
+            let default = if described { CHOSEN_MODEL } else { SKILL_MODEL };
+            let (stored, state) = running_skill_for_client(default).await;
+            let session_id = stored.session_id;
+            // The choice is set again after each of the two skills.
+            stored.accept(&state, "second", Some(skill("review"))).await;
+            let record = send(
+                &stored,
+                &state,
+                default,
+                "later",
+                SubmissionPlacement::FollowUp,
+            )
+            .await;
+            assert_eq!(
+                record
+                    .effective_execution_descriptor()
+                    .map(|descriptor| descriptor.model.as_str()),
+                described.then_some(CHOSEN_MODEL)
+            );
+            let turn = record.submission.target.turn_id().0.clone();
+            if chosen_again {
+                choose(&state, session_id, OTHER_MODEL).await;
+            }
+            std::fs::remove_file(stored.hold()).unwrap();
+            let history = history_until(&state, session_id, "the message ended", |history| {
+                turn_outcome(history, &turn).is_some()
+            })
+            .await;
+            assert_eq!(outcomes(&history).len(), 2, "the skills ended before it");
+            assert_eq!(
+                turn_outcome(&history, &turn),
+                Some(if chosen_again {
+                    ModelTurnOutcome::ProviderUnavailable
+                } else {
+                    ModelTurnOutcome::Completed
+                }),
+                "{history:#?}"
+            );
+            assert_eq!(
+                model(&state, session_id).await,
+                if chosen_again {
+                    OTHER_MODEL
+                } else {
+                    CHOSEN_MODEL
+                }
+            );
+            state.request_shutdown();
+        });
+    }
+}
+
+/// Send `text` as a client whose configured default model is `default`.
+async fn send(
+    stored: &Stored,
+    state: &Arc<ServerState>,
+    default: &str,
+    text: &str,
+    placement: SubmissionPlacement,
+) -> bcode_session_models::SubmissionRecord {
+    let client = ClientId::new();
+    state
+        .set_client_runtime_context(client, Some(stored.runtime_with_default(default)))
+        .await;
+    let id = SubmissionId(text.into());
+    Box::pin(crate::enqueue_prompt_submission(
+        state,
+        stored.session_id,
+        client,
+        id.clone(),
+        text.into(),
+        placement,
+        false,
+        TurnAdmissionMetadata::default(),
+    ))
+    .await
+    .unwrap();
+    state
+        .sessions
+        .submission(stored.session_id, id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_running_skill_turn_on_its_own_model_is_steered() {
+    daemon_life(async {
+        let (stored, state) = running_skill_for_client(CHOSEN_MODEL).await;
+        let session_id = stored.session_id;
+        let record = send(
+            &stored,
+            &state,
+            CHOSEN_MODEL,
+            "steer",
+            SubmissionPlacement::Steer,
+        )
+        .await;
+        assert_eq!(record.submission.steering_refusal, None);
+        let SubmissionTarget::Steering { turn_id } = &record.submission.target else {
+            panic!("not steering: {:?}", record.submission.target);
+        };
+        // Should the turn end first, it runs on the user's model.
+        assert_eq!(
+            record.effective_execution_descriptor().unwrap().model,
+            CHOSEN_MODEL
+        );
+        std::fs::remove_file(stored.hold()).unwrap();
+        let history = history_until(&state, session_id, "the skill ended", |history| {
+            !outcomes(history).is_empty()
+        })
+        .await;
+        assert!(
+            history.iter().any(|event| matches!(
+                &event.kind,
+                SessionEventKind::SubmissionActivated { submission_id, turn_id: joined, .. }
+                    if submission_id.0 == "steer" && joined == turn_id
+            )),
+            "{history:#?}"
+        );
+        assert_eq!(model(&state, session_id).await, CHOSEN_MODEL);
+        state.request_shutdown();
+    });
+}
+
+#[test]
+fn a_message_queued_after_its_skill_was_ended_in_an_open_turn_runs() {
+    daemon_life(async {
+        let (stored, state) = running_skill_with_model().await;
+        let session_id = stored.session_id;
+        std::fs::remove_file(stored.hold()).unwrap();
+        history_until(&state, session_id, "the skill ended", |history| {
+            !outcomes(history).is_empty()
+        })
+        .await;
+        std::fs::write(stored.hold(), b"").unwrap();
+        let skill_id = SkillId::new("queued-skill");
+        session_operations::activate_skill(&state, session_id, skill_id.clone())
+            .await
+            .unwrap();
+        let follow_up = SubmissionPlacement::FollowUp;
+        let open = send(&stored, &state, SKILL_MODEL, "open", follow_up).await;
+        let open = open.submission.target.turn_id().0.clone();
+        history_until(&state, session_id, "the turn is open", |history| {
+            history.iter().any(|event| {
+                matches!(&event.kind, SessionEventKind::ModelTurnStarted { turn_id, .. } if *turn_id == open)
+            })
+        })
+        .await;
+        session_operations::deactivate_skill(&state, session_id, skill_id)
+            .await
+            .unwrap();
+        let later = send(&stored, &state, SKILL_MODEL, "later", follow_up).await;
+        assert!(later.effective_execution_descriptor().is_none());
+        let later = later.submission.target.turn_id().0.clone();
+        std::fs::remove_file(stored.hold()).unwrap();
+        let history = history_until(&state, session_id, "the message ended", |history| {
+            turn_outcome(history, &later).is_some()
+        })
+        .await;
+        for turn in [&open, &later] {
+            assert_eq!(
+                turn_outcome(&history, turn),
+                Some(ModelTurnOutcome::Completed),
+                "{history:#?}"
+            );
+        }
+        assert_eq!(model(&state, session_id).await, CHOSEN_MODEL);
+        state.request_shutdown();
+    });
+}
+
+/// Let `to` own the session once `from` has released it.
+pub async fn take_over(
+    from: &SessionManager,
+    to: &SessionManager,
+    session: SessionId,
+) -> bcode_session::SessionOwnershipGuard {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let _ = from.release_idle_session_resources(session).await;
+            if let Ok(owned) = to
+                .acquire_session_ownership(
+                    session,
+                    bcode_session::SessionOwnershipKind::QueuedCommand,
+                )
+                .await
+            {
+                return owned;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the session is released")
+}
+
+// The daemons are used until the end, which the lint does not see.
+#[allow(clippy::significant_drop_tightening)]
+#[test]
+fn a_skill_whose_end_cannot_be_saved_does_not_keep_its_model() {
+    daemon_life(async {
+        let stored = stored().await;
+        let session_id = stored.session_id;
+        write_skill(stored.directory.path());
+        let state = stored.named_daemon("observer");
+        choose(&state, session_id, CHOSEN_MODEL).await;
+        let skill_id = SkillId::new("queued-skill");
+        let request = bcode_skill_models::SkillModelRequest {
+            provider: None,
+            model: SKILL_MODEL.to_owned(),
+            thinking_effort: None,
+        };
+        std::fs::write(
+            stored
+                .directory
+                .path()
+                .join(".bcode/skills/queued-skill/SKILL.md"),
+            format!("---\nid: queued-skill\nrequired_model: {SKILL_MODEL}\n---\nAnswer."),
+        )
+        .unwrap();
+        state.session_skills.lock().await.clear();
+        let under_way = state.skills_under_way.begin(session_id, &skill_id);
+        crate::skill_models::apply(
+            &state,
+            session_id,
+            &skill_id,
+            ("bcode.fake-provider".to_owned(), SKILL_MODEL.to_owned()),
+            &request,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(model(&state, session_id).await, SKILL_MODEL);
+        let owner = stored.named_daemon("owner");
+        let held = take_over(&state.sessions, &owner.sessions, session_id).await;
+        crate::skill_models::end_turn(&state, session_id, &skill_id, under_way).await;
+        drop(held);
+        drop(take_over(&owner.sessions, &state.sessions, session_id).await);
+        assert_eq!(
+            stored_choice(&state, session_id).await,
+            (SKILL_MODEL.to_owned(), false)
+        );
+        assert_eq!(model(&state, session_id).await, CHOSEN_MODEL);
+
+        recover(&state, session_id).await;
+        assert_eq!(
+            stored_choice(&state, session_id).await,
+            (CHOSEN_MODEL.to_owned(), true)
+        );
+        state.request_shutdown();
+        owner.request_shutdown();
     });
 }
 

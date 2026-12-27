@@ -278,6 +278,7 @@ mod tests {
 
     fn status() -> bcode_model::SessionModelStatus {
         bcode_model::SessionModelStatus {
+            model_skill_id: None,
             account_reference: None,
             provider_plugin_id: None,
             requested_model_id: None,

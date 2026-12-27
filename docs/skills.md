@@ -403,10 +403,44 @@ session where it is already active keeps its tool rules and required model until
 there, and the reason of a denial says so. The active-skills list shows such a skill, and one that
 cannot be loaded, as unavailable.
 
+## The model of a session with skills
+
+A skill can require a model (`required_model`) or prefer one (`preferred_model`). The user's own choice
+is kept apart from it: the session's history records for each model change whether the user or a skill
+made it, so the model that applies follows from the user's last choice and the skills in force, also
+after an attach and after a restart.
+
+* A skill is in force while it is active, or while its turn runs when it is only invoked.
+* A required model applies over the user's choice. A preferred model applies only when the user has not
+  chosen a model in the session and no other skill sets one.
+* When several skills in force require different models, the one that started last sets the model. When it
+  ends, the one that started before it does. Invoking an active skill whose model another skill has
+  replaced uses its own model for that turn.
+* When no skill in force needs a model, the session is on the model that the user chose last, with its
+  account, or on the configured default when there is no such choice. A message that is queued while a
+  skill's turn runs is run after it, and so on that model; one that steers the turn joins it, on the
+  model of the skill.
+* A queued message whose execution settings cannot be stored with it (it has no recovery descriptor), as
+  when the user's model is not the configured default, is refused when its turn comes if the model
+  changed after it was accepted; send it again then. Setting the user's choice again at the end of a
+  skill is no such change, but a new choice of the user is, and so is the model of a skill that is still
+  in force. After a restart such a message waits until it is resumed.
+* When a skill ends while the turn of a message is open, also one that waits for an answer or a retry
+  across a restart, the turn keeps its model, and the change back is recorded once the turn has ended.
+* When the provider of a skill that is still in force cannot be asked for its models, the skill keeps
+  the model it needs. Only a model that no provider lists counts as unavailable.
+
 While an active skill requires a model, or cannot be loaded, the session's model cannot be changed
-unless `required_override` allows it. The model to return to is held in memory: when the daemon
-restarts before the skill is deactivated, the session stays on the required model, at its price,
-until another one is selected.
+unless `required_override` allows it. A model chosen then applies at once, over the skills that are
+active already, and stays when they end. A model chosen during the turn of a skill that is only invoked
+applies from the next turn.
+
+The TUI names the skill next to the model while a skill sets it, and the transcript notes when a skill
+sets the model and when it is given back. A skill whose model is not available is not started, and
+the message names both; `required_unresolved` can let it start on the session's own model, which is
+noted. When the skill that would set the model next needs one that is no longer available, the note says
+so and names the model that applies instead. A change that cannot be saved is reported: a skill that
+could not be deactivated for that reason stays active, and one whose turn ended does not keep its model.
 
 ## Session events and TUI visibility
 

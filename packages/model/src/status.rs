@@ -20,6 +20,9 @@ pub struct SessionModelStatus {
     /// Concrete effective model id used for metadata and provider requests.
     #[serde(default)]
     pub effective_model_id: Option<String>,
+    /// The skill that sets the model while it is in force, if one does.
+    #[serde(default)]
+    pub model_skill_id: Option<String>,
     /// Legacy display model field retained for wire compatibility.
     #[serde(default)]
     pub model_id: Option<String>,

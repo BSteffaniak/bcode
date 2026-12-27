@@ -50,6 +50,8 @@ pub struct LaterDiscovery {
 #[derive(Debug, Clone)]
 pub struct ActiveSkill {
     pub id: SkillId,
+    /// The sequence of the event that activated the skill last.
+    pub activated_event_seq: u64,
     /// Whether the configuration disables the skill, which does not end it in this session.
     pub disabled: bool,
     /// The skill's current definition, or why it cannot be loaded.
@@ -131,7 +133,7 @@ pub async fn active_skills(
     state: &ServerState,
     session_id: SessionId,
 ) -> Result<Vec<ActiveSkill>, SessionError> {
-    let ids = state.sessions.active_skills(session_id).await?;
+    let ids = state.sessions.active_skill_activations(session_id).await?;
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -140,7 +142,7 @@ pub async fn active_skills(
     let skills_enabled = config.skills.enabled;
     let disabled_ids = config.skills.disabled_skill_ids();
     let missing = ids
-        .iter()
+        .keys()
         .filter(|id| !knows(known.as_ref(), id))
         .collect::<Vec<_>>();
     let later = if missing.is_empty() {
@@ -157,7 +159,7 @@ pub async fn active_skills(
     };
     Ok(ids
         .into_iter()
-        .map(|id| {
+        .map(|(id, activated_event_seq)| {
             let registry = if knows(known.as_ref(), &id) {
                 &known
             } else {
@@ -177,6 +179,7 @@ pub async fn active_skills(
             );
             ActiveSkill {
                 disabled: !skills_enabled || disabled_ids.contains(&id),
+                activated_event_seq,
                 id,
                 definition,
             }

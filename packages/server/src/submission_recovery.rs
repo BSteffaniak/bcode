@@ -670,6 +670,23 @@ async fn end_orphaned_turn(
     turn_id: &str,
     ending: Ending,
 ) -> Result<bool, super::ServerError> {
+    let ended = Box::pin(record_orphaned_end(state, session_id, turn_id, ending)).await?;
+    if ended {
+        // A skill that ended while the turn was open left its model to it.
+        Box::pin(super::skill_models::give_back_interrupted(
+            state, session_id,
+        ))
+        .await;
+    }
+    Ok(ended)
+}
+
+async fn record_orphaned_end(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    turn_id: &str,
+    ending: Ending,
+) -> Result<bool, super::ServerError> {
     use bcode_session_models::SessionEventKind;
 
     let _ownership = state

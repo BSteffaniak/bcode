@@ -9,6 +9,11 @@ use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 
 use super::*;
 
+// `Daemon::stop` and `restart` consume each daemon, which the lint does not see.
+#[allow(clippy::significant_drop_tightening)]
+#[path = "skill_models_tests.rs"]
+mod skill_models_tests;
+
 const REQUIRED_MODEL: &str = "fake-tool-artifact-references";
 /// Items an attaching client asks for.
 const WINDOW: usize = 4;
@@ -40,6 +45,11 @@ fn guarded() -> String {
     format!(
         "required_model: {REQUIRED_MODEL}\npermissions:\n  mode: strict\n  tools:\n    - filesystem.write\n"
     )
+}
+
+/// While this file exists, the provider cannot say which models it has.
+fn models_unavailable(root: &Path) -> PathBuf {
+    root.join("models-unavailable")
 }
 
 /// One daemon over the sessions stored in a state root, serving clients over IPC.
@@ -81,6 +91,10 @@ impl Daemon {
         .unwrap();
         state.startup_config.skills = skills_config(&[root.join("configured-skills")]).skills;
         state.startup_config.skills.auto_activate = auto_activate;
+        state.selected_provider_context.settings.insert(
+            "fake_models_unavailable_file".to_owned(),
+            models_unavailable(root).display().to_string(),
+        );
         // As in a daemon that a client started, so that clients may bring a configuration.
         state.startup_plugin_selection = bcode_config::plugin_selection_with_default_plugin_ids(
             &state.startup_config,
