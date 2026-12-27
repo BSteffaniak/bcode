@@ -124,6 +124,23 @@ def wake_by_itself(root, session, content):
     emit({"type":"assistant", "session_id":session, "uuid":str(uuid.uuid4()),
           "message":{"role":"assistant",
                      "content":[{"type":"text","text":"woke after " + content}]}})
+    if (root / "works-until-interrupted").exists():
+        mark(root, "at-work-by-itself")
+        while True:
+            frame = receive(60)
+            if answer_mcp_control(frame):
+                continue
+            if frame.get("request", {}).get("subtype") != "interrupt":
+                raise ValueError()
+            effect(root, "interrupt")
+            emit({"type":"control_response", "response":{"subtype":"success",
+                  "request_id":frame["request_id"], "response":{}}})
+            # Like the real CLI: an interrupted turn has a result without text.
+            emit({"type":"result", "subtype":"error_during_execution", "session_id":session,
+                  "is_error":True, "uuid":str(uuid.uuid4()), "queued_turn_count":0})
+            emit({"type":"system", "subtype":"session_state_changed",
+                  "session_id":session, "state":"idle"})
+            return
     emit({"type":"result", "subtype":"success", "session_id":session, "is_error":False,
           "result":"woke after " + content, "uuid":str(uuid.uuid4()), "queued_turn_count":0})
     emit({"type":"system", "subtype":"session_state_changed",

@@ -302,10 +302,25 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             (
                 HarnessRequestKind::Submit { .. },
                 HarnessServiceResponseKind::Receipt { response: receipt },
-            ) if receipt.state != bcode_harness_models::HarnessDeliveryState::Rejected => {
+            ) => {
+                use bcode_harness_models::HarnessDeliveryState::{Rejected, Uncertain};
+                match (submitting, receipt.state) {
+                    (Some(submitting), Rejected) => submitting.refused(),
+                    (Some(submitting), state) => submitting.sent(state == Uncertain),
+                    (None, _) => {}
+                }
+            }
+            // An agent that is busy, or of which nothing is known, is not at rest as before.
+            (
+                HarnessRequestKind::Submit { .. },
+                HarnessServiceResponseKind::Failure { response: failure },
+            ) if !matches!(
+                failure,
+                HarnessFailure::Conflict | HarnessFailure::Uncertain
+            ) =>
+            {
                 if let Some(submitting) = submitting {
-                    let uncertain = bcode_harness_models::HarnessDeliveryState::Uncertain;
-                    submitting.sent(receipt.state == uncertain);
+                    submitting.refused();
                 }
             }
             (HarnessRequestKind::Close { .. }, HarnessServiceResponseKind::Acknowledged { .. }) => {
@@ -697,21 +712,34 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             }
         }
         page.live = live;
-        self.activity.observed(
-            owner.session_id,
-            &session.capabilities,
-            super::activity::NativePage {
-                observations: &page.observations,
-                approval_inputs: &approval_inputs,
-                decisions: &host_decisions,
-                gap: page.completeness == bcode_harness_models::HarnessCompleteness::Gap,
-            },
-            &page.status,
-        );
+        let native = super::activity::NativePage {
+            observations: &page.observations,
+            approval_inputs: &approval_inputs,
+            decisions: &host_decisions,
+            gap: page.completeness == bcode_harness_models::HarnessCompleteness::Gap,
+        };
+        self.advance_activity(owner, &session.capabilities, native, &page.status);
         if !page.live.is_empty() {
             self.store.publish_live(owner, &page).await;
         }
         Ok(page)
+    }
+
+    /// Advance the live view from one committed page, and have the end of the wait for a turn
+    /// announced if the page began one.
+    fn advance_activity(
+        &self,
+        owner: &HarnessOwner,
+        capabilities: &bcode_harness_models::HarnessCapabilities,
+        page: super::activity::NativePage<'_>,
+        status: &bcode_harness_models::HarnessExecutionStatus,
+    ) {
+        let turn_awaited_until =
+            self.activity
+                .observed(owner.session_id, capabilities, page, status);
+        if let Some(until) = turn_awaited_until {
+            self.store.activity_changes_at(owner, until);
+        }
     }
 
     /// Acknowledge a page recorded with a notice in place of a refused observation under the

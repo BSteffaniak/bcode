@@ -547,3 +547,92 @@ fn stream_tool_use_start_emits_running_tool_immediately_and_skips_subagents() {
     }))));
     assert_eq!(subagent.len(), 0);
 }
+
+/// What the normalizer tells of the agent's own turns after each frame, in short.
+fn turn_reports(frames: &[&str]) -> Vec<&'static str> {
+    use bcode_harness_models::HarnessActivity;
+    let mut normalizer = normalizer();
+    let mut reports = Vec::new();
+    for frame in frames {
+        let event = match *frame {
+            "idle" | "running" | "requires_action" => Event::Message(NativeMessage::System(
+                json!({"type":"system","subtype":"session_state_changed","state":frame}),
+            )),
+            "result" => Event::Message(NativeMessage::Result(
+                json!({"type":"result","subtype":"success","result":"OK"}),
+            )),
+            "failed" => Event::Message(NativeMessage::Result(
+                json!({"type":"result","subtype":"error_during_execution","is_error":true}),
+            )),
+            "output" => stream(&json!({"type":"message_start","message":{"id":"msg"}})),
+            "sub-agent" => assistant(json!({"type":"assistant","parent_tool_use_id":"toolu_1",
+                "message":{"id":"sub","content":[{"type":"text","text":"at work"}]}})),
+            other => panic!("{other}"),
+        };
+        reports.extend(
+            normalizer
+                .event(event)
+                .into_iter()
+                .filter_map(|observation| {
+                    let HarnessObservationKind::Status { status } = observation.kind else {
+                        return None;
+                    };
+                    Some(match status.activity {
+                        HarnessActivity::Running => "running",
+                        HarnessActivity::Idle => "idle",
+                        HarnessActivity::Unknown => "went on",
+                        other => panic!("{other:?}"),
+                    })
+                }),
+        );
+    }
+    reports
+}
+
+#[test]
+fn native_turn_markers_reach_the_host_whether_or_not_settlement_is_verified() {
+    assert_eq!(
+        turn_reports(&["running", "output", "result", "idle"]),
+        ["running", "idle"]
+    );
+    // Two background commands end together: no marker between the turns that they cause.
+    assert_eq!(
+        turn_reports(&[
+            "idle", "running", "output", "result", "output", "result", "idle"
+        ]),
+        ["idle", "running", "running", "idle"]
+    );
+    // An interrupted turn has a result without text.
+    assert_eq!(
+        turn_reports(&[
+            "running",
+            "output",
+            "requires_action",
+            "running",
+            "failed",
+            "idle"
+        ]),
+        ["running", "running", "idle"]
+    );
+}
+
+#[test]
+fn a_sub_agent_at_work_is_no_turn_of_the_agent() {
+    // Recorded order: the sub-agent asks and gets its answer after the agent's turn ended, and
+    // the turn that its end causes has no marker of its own.
+    assert_eq!(
+        turn_reports(&[
+            "running",
+            "output",
+            "result",
+            "sub-agent",
+            "requires_action",
+            "running",
+            "sub-agent",
+            "output",
+            "result",
+            "idle",
+        ]),
+        ["running", "went on", "running", "idle"]
+    );
+}

@@ -1413,3 +1413,70 @@ async fn a_message_refused_as_busy_before_a_restart_keeps_its_place() {
         [held("first.retry1", "first"), held("second", "second")]
     );
 }
+
+#[tokio::test]
+async fn the_end_of_the_wait_for_a_turn_is_announced() {
+    let (_root, sessions, durable, opening, _) = Box::pin(prepared_observation_fixture()).await;
+    let state = owning_state(&sessions, &durable);
+    let owner = super::CanonicalHarnessStore::new(&state)
+        .current_owner(durable.session_id)
+        .await
+        .unwrap();
+    let work = |state, notification| HarnessObservationKind::Execution {
+        event: HarnessExecutionEvent::BackgroundWork {
+            work_id: "work".into(),
+            native_task_id: Some("native-task".into()),
+            origin: None,
+            parent_work_id: None,
+            work_kind: HarnessWorkKind::Subagent,
+            label: "Native background work".into(),
+            state,
+            notification,
+        },
+    };
+    let mut idle = retained_page(&durable, 1, Vec::new()).status;
+    idle.activity = HarnessActivity::Idle;
+    let running = work(HarnessWorkState::Running, HarnessNotificationState::Pending);
+    let ended = work(
+        HarnessWorkState::Completed,
+        HarnessNotificationState::Pending,
+    );
+    let transport = RetainingTransport {
+        pages: std::sync::Mutex::new(
+            [
+                retained_page(
+                    &durable,
+                    1,
+                    vec![running, HarnessObservationKind::Status { status: idle }],
+                ),
+                retained_page(&durable, 2, vec![ended]),
+            ]
+            .into(),
+        ),
+    };
+    let runtime =
+        super::ManagedHarnessRuntime::new(super::CanonicalHarnessStore::new(&state), transport);
+    let app = super::ManagedHarnessApplication::with_owner(
+        &state,
+        bcode_session_models::ClientId::new(),
+        &runtime,
+        owner,
+    );
+    let query = bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
+        session_id: durable.session_id.into(),
+        instance_id: opening.instance.instance_id,
+        generation: 1,
+        limit: 16,
+    };
+    for _ in 0..2 {
+        app.poll_observations(&query, 0).await.unwrap();
+    }
+    drop(app);
+    drop(runtime);
+    // Nothing else happens in this session from here on.
+    let mut changes = state.activity_changes.subscribe();
+    tokio::time::pause();
+    let announced = tokio::time::timeout(std::time::Duration::from_secs(11), changes.recv()).await;
+    drop(state);
+    assert_eq!(announced.unwrap().unwrap(), Some(durable.session_id));
+}

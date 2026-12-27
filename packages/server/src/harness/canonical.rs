@@ -982,6 +982,16 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
         }
         Err(storage_failure("observe_canonical_commit", &error))
     }
+    fn activity_changes_at(&self, owner: &HarnessOwner, when: std::time::Instant) {
+        let state = self.state.clone();
+        let session_id = owner.session_id;
+        tokio::spawn(async move {
+            tokio::time::sleep_until(when.into()).await;
+            if let Some(state) = state.upgrade() {
+                state.activity_changes.for_session(session_id).notify();
+            }
+        });
+    }
     async fn publish_live(&self, owner: &HarnessOwner, page: &HarnessObservationPage) {
         let Ok(state) = self.state() else {
             return;

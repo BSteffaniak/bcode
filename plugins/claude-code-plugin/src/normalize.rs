@@ -52,7 +52,22 @@ pub struct Normalizer {
     pub report_api_key: bool,
     /// Kind and description of running background tasks, by native task id.
     task_descriptions: BTreeMap<String, (&'static str, String)>,
+    turn: NativeTurn,
 }
+
+/// The turns of the agent itself, by its own markers and output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeTurn {
+    /// Nothing told yet.
+    Unknown,
+    /// The native side said that it is idle.
+    Resting,
+    /// A turn runs.
+    Running,
+    /// A turn ended, but the native side is not idle: another turn follows, or sub-agents work.
+    Between,
+}
+
 impl Normalizer {
     #[cfg(test)]
     pub fn new(binding: HarnessSessionBinding) -> Self {
@@ -81,6 +96,47 @@ impl Normalizer {
             skipped_reported: std::collections::BTreeSet::new(),
             report_api_key: false,
             task_descriptions: BTreeMap::new(),
+            turn: NativeTurn::Unknown,
+        }
+    }
+    /// The native activity that `event` tells of the agent's own turns, if any.
+    ///
+    /// Claude Code marks `running` and `idle`, whether or not settlement can be verified. The
+    /// markers alone leave two gaps, both seen with 2.1.358: while a sub-agent works there is no
+    /// `idle` between the agent's turns, so only its output tells that the next one began, and
+    /// after a sub-agent got an answer it asked for, `running` follows although no turn runs.
+    fn turn_activity(&mut self, event: &Event) -> Option<HarnessActivity> {
+        match event {
+            Event::Message(NativeMessage::System(value))
+                if value.get("subtype").and_then(Value::as_str)
+                    == Some("session_state_changed") =>
+            {
+                match value.get("state").and_then(Value::as_str)? {
+                    "idle" => {
+                        self.turn = NativeTurn::Resting;
+                        Some(HarnessActivity::Idle)
+                    }
+                    // Something waits no longer, which can be what kept a message out.
+                    "running" if self.turn == NativeTurn::Between => Some(HarnessActivity::Unknown),
+                    "running" => {
+                        self.turn = NativeTurn::Running;
+                        Some(HarnessActivity::Running)
+                    }
+                    _ => None,
+                }
+            }
+            Event::Message(NativeMessage::Result(_)) => {
+                self.turn = NativeTurn::Between;
+                None
+            }
+            Event::Message(NativeMessage::Assistant(value) | NativeMessage::Stream(value))
+                if matches!(self.turn, NativeTurn::Resting | NativeTurn::Between)
+                    && value.get("parent_tool_use_id").is_none_or(Value::is_null) =>
+            {
+                self.turn = NativeTurn::Running;
+                Some(HarnessActivity::Running)
+            }
+            _ => None,
         }
     }
     /// Whether transient live updates wait for the next observe page.
@@ -270,6 +326,14 @@ impl Normalizer {
         event: Event,
         mut kinds: Vec<HarnessObservationKind>,
     ) -> Vec<HarnessObservation> {
+        if let Some(activity) = self.turn_activity(&event) {
+            kinds.push(HarnessObservationKind::Status {
+                status: HarnessExecutionStatus {
+                    activity,
+                    ..status(&Settlement::Running)
+                },
+            });
+        }
         match event {
             Event::Attribution(evidence) => {
                 // Only typed native correlation plus an exact retained pair can

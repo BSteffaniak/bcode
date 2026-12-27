@@ -224,6 +224,12 @@ pub trait ManagedHarnessStore: Send + Sync {
         attempt_id: &str,
     ) -> impl Future<Output = Result<Option<HarnessReceipt>, ManagedHarnessError>> + Send;
 
+    /// What the session does may change at `when` without any evidence: the turn that was waited
+    /// for until then did not come. Implementations tell whoever watches it.
+    fn activity_changes_at(&self, owner: &HarnessOwner, when: std::time::Instant) {
+        let _ = (owner, when);
+    }
+
     /// Build exact post-commit retention evidence for the current native connection.
     /// Implementations without canonical retention support must not assert acknowledgment.
     ///

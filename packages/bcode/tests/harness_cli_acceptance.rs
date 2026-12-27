@@ -1630,8 +1630,12 @@ impl Cli {
     }
 
     fn await_effect(&self, name: &str) {
+        self.await_mark(&format!("{name}.effect"));
+    }
+
+    fn await_mark(&self, name: &str) {
         let deadline = Instant::now() + Duration::from_secs(60);
-        while !self.native.join(format!("{name}.effect")).exists() {
+        while !self.native.join(name).exists() {
             assert!(Instant::now() < deadline, "{name} never happened");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -1957,6 +1961,44 @@ fn an_agent_that_worked_by_itself_takes_the_next_message_of_every_client() {
         cli.await_effect(&message);
         assert!(!cli.native.join(format!("{message}.duplicate")).exists());
     }
+    cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_session_comes_to_rest_after_background_work_with_and_without_a_turn_of_its_own() {
+    // `noisy` ends a background task within the turn, so that no turn follows for it.
+    for oracle in ["wakes-by-itself", "noisy"] {
+        let cli = Cli::registered("multi_turn");
+        std::fs::write(cli.native.join(oracle), "").unwrap();
+        let session = cli.start_unattended("turn-1");
+        cli.await_effect("turn-1");
+        cli.await_activity(&session, at_rest);
+        cli.stop();
+    }
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_turn_that_the_agent_began_by_itself_can_be_cancelled() {
+    let cli = Cli::registered("multi_turn");
+    for oracle in ["wakes-by-itself", "works-until-interrupted"] {
+        std::fs::write(cli.native.join(oracle), "").unwrap();
+    }
+    let session = cli.start_unattended("turn-1");
+    cli.await_mark("at-work-by-itself.monotonic_ns");
+    cli.await_activity(&session, |states| states.contains(&"running"));
+    // Longer than a turn is waited for after a background task.
+    std::thread::sleep(Duration::from_secs(12));
+    let sent = cli.run(&cli.config, &["send", &session, "turn-2", "--json"]);
+    assert!(sent.ok, "{} {}", sent.output, cli.daemon_warnings());
+    assert_eq!(sent.value["queued"], true, "{}", sent.output);
+    std::fs::remove_file(cli.native.join("wakes-by-itself")).unwrap();
+    let cancelled = cli.run(&cli.config, &["cancel", &session]);
+    assert!(cancelled.ok, "{}", cancelled.output);
+    cli.await_effect("interrupt");
+    cli.await_effect("turn-2");
+    cli.await_activity(&session, at_rest);
     cli.stop();
 }
 

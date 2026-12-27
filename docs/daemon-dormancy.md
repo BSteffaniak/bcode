@@ -176,6 +176,9 @@ keeps observing on its own until the work ends:
 
 * It checks only that the session's canonical owner (instance and generation) is the one the
   watch follows, and revalidates that owner before every page.
+* What counts as work is in
+  [idle shutdown](managed-external-sessions.md#idle-shutdown). After a background task it waits a
+  moment for the turn that the agent may begin because of it.
 * It uses the owner's pinned configuration and **no credentials**. Observation needs none:
   harness plugins read credentials only to launch a native process or for an auth step. Outside
   credential admission, the plugin's credential resolver refuses every request, so a plugin that

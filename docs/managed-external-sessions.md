@@ -181,8 +181,10 @@ bcode tui ID                           # look at it, answer it, go on by hand
   is that client. It outlives the shell and an SSH connection, and ends when the agent has nothing
   left to do. A question or a permission that needs somebody waits in the session meanwhile.
 * **It may start by itself.** When a background command ends, Claude Code can begin a turn that no
-  message asked for. A message sent during that turn may be refused, and the error says so. After
-  it, the agent takes the next message as after any other turn, from whichever client sends it.
+  message asked for. A message sent during that turn is queued, as during any other, and
+  `bcode cancel` ends the turn. Only in the moment before Bcode sees such a turn can a message be
+  refused, and the error says so. One that was queued is never dropped for that: it goes on
+  waiting until the agent takes it.
 * **Permissions are the usual ones.** Nothing is approved that would not be in a terminal. What the
   agent of the session (`build`, unless changed) may do without asking is set in
   [`[agent.ID.permission]`](permissions.md#config-shape), and applies to native agents as described
@@ -835,9 +837,25 @@ status is not written to history.
 ### Idle shutdown
 
 The idle-only stop and idle timer are blocked while any managed session's committed evidence
-shows live native work: a submitted foreground turn without a terminal result, unsettled
+shows live native work: a submission without an end of its own, a running native turn, unsettled
 authoritative settlement, or nonterminal background work or continuations. Idle managed
 sessions may still stop; they remain recoverable.
+
+The end of another turn ends no submission: an agent can finish a turn that it began by itself
+while a message still waits for one.
+
+Where the native side says that it is idle (`idle` of Claude Code, whether or not its settlement is
+verified), no turn runs and none is due. Settlement is then no longer awaited, and a continuation
+that got no turn, such as one for a background command that ended within the running turn, is no
+longer live. Its canonical record stays unresolved: no end is made up for it. Background work and
+submissions go on until they end themselves. The exception is a submission whose end may never be
+seen, because it is uncertain that the agent got it, or because evidence was lost since: it counts
+as live only until the native side says that it is idle.
+
+A background task that ends while the native side is idle usually makes the agent begin a turn at
+once, but nothing says so when it does not. The session therefore counts as working for ten more
+seconds, unless the native side says before that that it runs or is idle. The daemon announces the
+end of that wait to whoever watches the session.
 
 ## Selecting a backend from an open conversation
 

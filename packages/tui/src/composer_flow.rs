@@ -211,6 +211,13 @@ impl NativeComposerTurn {
                         Kind::Status { status } if status.activity == HarnessActivity::Settled => {
                             *self = Self::Idle;
                         }
+                        // A turn that the agent began by itself can end without a result.
+                        Kind::Status { status }
+                            if status.activity == HarnessActivity::Idle
+                                && matches!(self, Self::Untargeted) =>
+                        {
+                            *self = Self::Idle;
+                        }
                         Kind::Status { status }
                             if status.activity == HarnessActivity::Running
                                 && matches!(self, Self::Idle) =>

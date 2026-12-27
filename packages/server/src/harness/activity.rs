@@ -1,11 +1,24 @@
 //! Daemon-local view of live native work, derived only from committed canonical evidence.
 //!
 //! Idle shutdown must never kill an active native turn or unsettled background work. The
-//! tracker is advanced after a submission receipt or an observation page has been committed,
-//! so it never runs ahead of canonical storage. It is conservative: unknown or overflowing
-//! evidence keeps a session busy, and only explicit native terminal or settlement evidence, an
-//! acknowledged close, or a native connection reported as ended makes it idle again. It grants
-//! no authority and dispatches nothing.
+//! tracker is advanced after an observation page has been committed, so it never ends work ahead
+//! of canonical storage; a submission counts from just before it is sent. It is conservative:
+//! unknown or overflowing evidence keeps a session busy, and only these make it idle again:
+//!
+//! * the end of every submission, turn and background task, by explicit native evidence;
+//! * settlement;
+//! * the native side's own idle marker, for what only a turn could still end: a continuation
+//!   that never got a turn, and settlement that is never verified. It ends no background task,
+//!   and canonical records keep a continuation unresolved. It ends a submission only where that
+//!   may have no end that can be observed: when it is uncertain that the native agent got it, or
+//!   when evidence was lost since;
+//! * an acknowledged close, or a native connection reported as ended.
+//!
+//! A task that ends while the native side is idle usually makes the agent begin a turn, but
+//! nothing says so when it does not. The session counts as busy for [`TURN_FOLLOWS_WITHIN`]
+//! after it, so that it is not released just before that turn.
+//!
+//! It grants no authority and dispatches nothing.
 
 use bcode_harness_models::{
     HarnessActivity, HarnessApprovalInput, HarnessAttemptIdentity, HarnessCapabilities,
@@ -17,9 +30,15 @@ use bcode_session_models::external_harness::HostApprovalDecision;
 use bcode_session_models::{SessionActivityState, SessionId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Background identities tracked per session before the session is pinned busy.
 const MAX_BACKGROUND_WORK: usize = 256;
+
+/// How long the turn that a background task causes is waited for when the task ends while the
+/// native side is idle. Claude Code marks it as running within the same moment; the rest is for a
+/// slow computer.
+const TURN_FOLLOWS_WITHIN: Duration = Duration::from_secs(10);
 
 /// Unanswered requests per session that keep their whole input. Every request is tracked, because
 /// the user can only answer what is listed; later ones keep the shortened preview.
@@ -38,14 +57,17 @@ impl BackgroundWork {
         self.saturated || !self.live.is_empty()
     }
 
-    fn observe(&mut self, work_id: &str, ended: bool) {
+    /// Whether this ends work that was live.
+    fn observe(&mut self, work_id: &str, ended: bool) -> bool {
         if ended {
-            self.live.remove(work_id);
-        } else if self.live.len() < MAX_BACKGROUND_WORK {
+            return self.live.remove(work_id);
+        }
+        if self.live.len() < MAX_BACKGROUND_WORK {
             self.live.insert(work_id.to_owned());
         } else {
             self.saturated = true;
         }
+        false
     }
 }
 
@@ -92,6 +114,18 @@ impl Request {
     }
 }
 
+/// What is known about the native side's own turns.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum NativeTurn {
+    /// No turn is known to run, but the native side did not say that it is idle.
+    #[default]
+    Unknown,
+    /// A turn runs, for a submission or because the native agent began one by itself.
+    Running,
+    /// The native side said that it is idle, and nothing began since.
+    Idle,
+}
+
 /// A submission of the host without an end of its own.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Submission {
@@ -104,10 +138,13 @@ struct Submission {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct SessionActivity {
     submissions: BTreeMap<String, Submission>,
-    /// A native turn runs, for a submission or because the native agent began one by itself.
-    turn: bool,
+    turn: NativeTurn,
     awaiting_settlement: bool,
     background: BackgroundWork,
+    /// Turns that the native agent owes its background work. While it is idle they are not live.
+    continuations: BackgroundWork,
+    /// Until when a turn may follow a task that ended while the native side was idle.
+    turn_follows_until: Option<Instant>,
     /// What the native agent asked somebody and got no answer to yet, by request.
     requests: BTreeMap<String, Request>,
     /// The native process is gone: nothing runs, and nothing can take input until the
@@ -116,12 +153,55 @@ struct SessionActivity {
 }
 
 impl SessionActivity {
-    fn foreground(&self) -> bool {
-        self.turn || !self.submissions.is_empty()
+    const fn idle(&self) -> bool {
+        matches!(self.turn, NativeTurn::Idle)
     }
 
-    fn busy(&self) -> bool {
-        self.foreground() || self.awaiting_settlement || self.background.is_live()
+    fn foreground(&self) -> bool {
+        self.turn == NativeTurn::Running || !self.submissions.is_empty()
+    }
+
+    fn busy(&self, now: Instant) -> bool {
+        self.foreground()
+            || self.awaiting_settlement
+            || self.background.is_live()
+            || (!self.idle() && self.continuations.is_live())
+            || self.turn_follows_until.is_some_and(|until| now < until)
+    }
+
+    /// The native side began something, or is about to.
+    const fn begins(&mut self) {
+        if self.idle() {
+            self.turn = NativeTurn::Unknown;
+        }
+        self.turn_follows_until = None;
+    }
+
+    /// The native side says that no turn runs and none is due.
+    fn rests(&mut self) {
+        self.turn = NativeTurn::Idle;
+        self.turn_follows_until = None;
+        self.continuations = BackgroundWork::default();
+        self.submissions
+            .retain(|_, submission| !submission.doubtful);
+        // A marker from before a submission says nothing about the turn that it gets.
+        if self.submissions.is_empty() {
+            self.awaiting_settlement = false;
+        }
+    }
+
+    /// A background task ended or owes a turn. An idle native side begins it at once or never.
+    fn turn_may_follow(&mut self, now: Instant) {
+        if self.idle() {
+            self.turn_follows_until = Some(now + TURN_FOLLOWS_WITHIN);
+        }
+    }
+
+    /// No turn runs any more. That alone does not make the native side idle.
+    const fn no_turn(&mut self) {
+        if matches!(self.turn, NativeTurn::Running) {
+            self.turn = NativeTurn::Unknown;
+        }
     }
 
     /// A native turn ended, and with it the submissions that `ended` names. The native agent can
@@ -131,8 +211,9 @@ impl SessionActivity {
         settlement_supported: bool,
         ended: impl Fn(&str, Option<&str>) -> bool,
     ) {
-        self.awaiting_settlement |= settlement_supported && self.foreground();
-        self.turn = false;
+        // The idle marker can come just before the result.
+        self.awaiting_settlement |= settlement_supported && self.foreground() && !self.idle();
+        self.no_turn();
         self.submissions
             .retain(|id, submission| !ended(id, submission.turn.as_deref()));
     }
@@ -145,16 +226,18 @@ impl SessionActivity {
     }
 
     fn settle(&mut self) {
+        self.no_turn();
         *self = Self {
             disconnected: self.disconnected,
+            turn: self.turn,
             ..Self::default()
         };
     }
 
     /// What a session list says about this work.
-    fn states(&self) -> Vec<SessionActivityState> {
+    fn states(&self, now: Instant) -> Vec<SessionActivityState> {
         let mut states = Vec::new();
-        if self.busy() {
+        if self.busy(now) {
             states.push(SessionActivityState::Running);
         }
         let waits_for = |approval| {
@@ -172,7 +255,12 @@ impl SessionActivity {
         states
     }
 
-    fn observe(&mut self, observation: &HarnessObservation, settlement_supported: bool) {
+    fn observe(
+        &mut self,
+        observation: &HarnessObservation,
+        settlement_supported: bool,
+        now: Instant,
+    ) {
         if observation.completeness == HarnessCompleteness::Gap {
             self.evidence_lost();
         }
@@ -219,23 +307,39 @@ impl SessionActivity {
             }
             HarnessObservationKind::Settlement { .. } => self.settle(),
             HarnessObservationKind::Status { status } => match status.activity {
-                HarnessActivity::Running => self.turn = true,
+                HarnessActivity::Running => {
+                    self.begins();
+                    self.turn = NativeTurn::Running;
+                }
+                HarnessActivity::Idle => self.rests(),
                 HarnessActivity::Settled => self.settle(),
-                // No turn runs, so one that may have no end that can be observed has none to wait for.
-                HarnessActivity::Idle => self
-                    .submissions
-                    .retain(|_, submission| !submission.doubtful),
                 HarnessActivity::Interrupted | HarnessActivity::Unknown => {}
             },
             HarnessObservationKind::Execution {
+                event: HarnessExecutionEvent::BackgroundWork { work_id, state, .. },
+            } => {
+                if self.background.observe(work_id, state.is_terminal()) {
+                    self.turn_may_follow(now);
+                }
+            }
+            HarnessObservationKind::Execution {
                 event:
-                    HarnessExecutionEvent::BackgroundWork { work_id, state, .. }
-                    | HarnessExecutionEvent::Continuation {
-                        continuation_id: work_id,
+                    HarnessExecutionEvent::Continuation {
+                        continuation_id,
                         state,
                         ..
                     },
-            } => self.background.observe(work_id, state.is_terminal()),
+            } => {
+                if state.is_terminal() {
+                    // Its turn is what ended.
+                    if self.continuations.observe(continuation_id, true) {
+                        self.no_turn();
+                    }
+                } else {
+                    self.continuations.observe(continuation_id, false);
+                    self.turn_may_follow(now);
+                }
+            }
             _ => {}
         }
     }
@@ -298,8 +402,8 @@ impl NativeActivity {
         let Ok(mut sessions) = self.sessions.lock() else {
             return;
         };
-        // Only busy or disconnected sessions are retained, so the map is bounded by the
-        // sessions whose transport is not released yet.
+        // A session at rest is not retained unless its native side told of it, so the map is
+        // bounded by the sessions whose transport is not released yet.
         let entry = sessions.entry(session).or_default();
         apply(entry);
         if *entry == SessionActivity::default() {
@@ -311,34 +415,47 @@ impl NativeActivity {
     /// observed before the receipt is. Dropping the guard without [`Submitting::sent`] says that
     /// the native agent does not have it.
     pub fn submitting(&self, session: SessionId, submission_id: &str) -> Submitting<'_> {
+        let mut before = SessionActivity::default();
+        let mut during = SessionActivity::default();
+        let evidence = self.turn_evidence(session);
         self.update(session, |activity| {
+            before = activity.clone();
+            activity.begins();
             activity
                 .submissions
                 .insert(submission_id.to_owned(), Submission::default());
+            during = activity.clone();
         });
         Submitting {
             activity: self,
             session,
             submission_id: submission_id.to_owned(),
+            before,
+            during,
+            evidence,
             sent: false,
         }
     }
 
-    /// Advance from one committed observation page and the native status it reports.
+    /// Advance from one committed observation page and the native status it reports. Returns when
+    /// the session comes to rest without further evidence, if the page began such a wait.
     pub fn observed(
         &self,
         session: SessionId,
         capabilities: &HarnessCapabilities,
         page: NativePage<'_>,
         status: &HarnessExecutionStatus,
-    ) {
+    ) -> Option<Instant> {
         let settlement_supported =
             capabilities.authoritative_settlement.support == HarnessSupportLevel::Supported;
+        let now = Instant::now();
         let mut new_evidence = page.observations.iter().any(tells_of_a_turn);
+        let mut turn_awaited_until = None;
         self.update(session, |activity| {
             let was_disconnected = activity.disconnected;
+            let was_awaited_until = activity.turn_follows_until;
             for observation in page.observations {
-                activity.observe(observation, settlement_supported);
+                activity.observe(observation, settlement_supported, now);
             }
             // After its observations, of which the lost ones are the later ones.
             if page.gap {
@@ -371,17 +488,22 @@ impl NativeActivity {
                 // evidence can arrive to end them.
                 HarnessConnectivity::Disconnected => {
                     activity.settle();
+                    activity.turn = NativeTurn::Unknown;
                     activity.disconnected = true;
                 }
                 HarnessConnectivity::Connected => activity.disconnected = false,
                 HarnessConnectivity::Unknown => {}
             }
             new_evidence |= activity.disconnected != was_disconnected;
+            turn_awaited_until = activity
+                .turn_follows_until
+                .filter(|until| was_awaited_until != Some(*until));
+            // Within the update, so that whoever sees the new number also sees what it stands for.
+            if new_evidence {
+                self.new_turn_evidence(session);
+            }
         });
-        // After the update, so that whoever sees the new number also sees what it stands for.
-        if new_evidence {
-            self.new_turn_evidence(session);
-        }
+        turn_awaited_until
     }
 
     /// Somebody answered `request_id`.
@@ -511,7 +633,7 @@ impl NativeActivity {
             |sessions| {
                 sessions
                     .get(&session)
-                    .map_or_default(SessionActivity::states)
+                    .map_or_default(|activity| activity.states(Instant::now()))
             },
         )
     }
@@ -538,7 +660,9 @@ impl NativeActivity {
     #[must_use]
     pub fn busy(&self, session: SessionId) -> bool {
         self.sessions.lock().map_or(true, |sessions| {
-            sessions.get(&session).is_some_and(SessionActivity::busy)
+            sessions
+                .get(&session)
+                .is_some_and(|activity| activity.busy(Instant::now()))
         })
     }
 
@@ -547,7 +671,11 @@ impl NativeActivity {
     pub fn busy_sessions(&self) -> usize {
         // A poisoned tracker cannot prove idleness.
         self.sessions.lock().map_or(1, |sessions| {
-            sessions.values().filter(|activity| activity.busy()).count()
+            let now = Instant::now();
+            sessions
+                .values()
+                .filter(|activity| activity.busy(now))
+                .count()
         })
     }
 
@@ -557,9 +685,10 @@ impl NativeActivity {
         self.sessions.lock().map_or_else(
             |_| Vec::new(),
             |sessions| {
+                let now = Instant::now();
                 sessions
                     .iter()
-                    .filter(|(_, activity)| activity.busy())
+                    .filter(|(_, activity)| activity.busy(now))
                     .map(|(session, _)| *session)
                     .collect()
             },
@@ -572,6 +701,11 @@ pub struct Submitting<'a> {
     activity: &'a NativeActivity,
     session: SessionId,
     submission_id: String,
+    /// What the session did before this submission, and with it.
+    before: SessionActivity,
+    during: SessionActivity,
+    /// The turn evidence from before this submission.
+    evidence: u64,
     sent: bool,
 }
 
@@ -587,6 +721,18 @@ impl Submitting<'_> {
                 }
             });
         }
+    }
+
+    /// The native agent definitely refused it, and not because it is at work: it does what it did
+    /// before, unless something else was observed meanwhile.
+    pub fn refused(self) {
+        self.activity.update(self.session, |activity| {
+            if self.activity.turn_evidence(self.session) == self.evidence
+                && *activity == self.during
+            {
+                activity.clone_from(&self.before);
+            }
+        });
     }
 }
 
@@ -789,6 +935,128 @@ mod tests {
         })
     }
 
+    /// A turn that the end of background work `id` calls for.
+    fn owed(id: &str, state: HarnessWorkState) -> HarnessObservation {
+        observation(HarnessObservationKind::Execution {
+            event: HarnessExecutionEvent::Continuation {
+                continuation_id: id.into(),
+                origin: None,
+                source_work_id: None,
+                native_turn_id: None,
+                state,
+                output: None,
+            },
+        })
+    }
+
+    /// Advance `activity` by `observations` that arrive at `now`.
+    fn observe_at(
+        activity: &mut SessionActivity,
+        observations: &[HarnessObservation],
+        settlement_supported: bool,
+        now: Instant,
+    ) {
+        for observation in observations {
+            activity.observe(observation, settlement_supported, now);
+        }
+    }
+
+    #[test]
+    fn an_idle_agent_owes_no_turn_but_its_background_work_goes_on() {
+        use HarnessWorkState::{Completed, Pending, Running};
+        for settlement_supported in [false, true] {
+            let now = Instant::now();
+            let mut activity = SessionActivity::default();
+            // One task ends within the turn, so no turn of its own ever follows. Another runs on.
+            activity
+                .submissions
+                .insert("message".into(), Submission::default());
+            let turn = [
+                native(HarnessActivity::Running),
+                background(Running),
+                owed("task-within-the-turn", Pending),
+                result(),
+                terminal("message"),
+            ];
+            observe_at(&mut activity, &turn, settlement_supported, now);
+            assert!(!activity.foreground());
+            assert!(activity.continuations.is_live());
+            observe_at(
+                &mut activity,
+                &[native(HarnessActivity::Idle)],
+                settlement_supported,
+                now,
+            );
+            assert!(activity.busy(now), "a background command still runs");
+            observe_at(
+                &mut activity,
+                &[background(Completed)],
+                settlement_supported,
+                now,
+            );
+            assert!(activity.busy(now), "its turn may begin in this moment");
+            assert!(!activity.foreground(), "but a message can be sent");
+            assert!(!activity.busy(now + TURN_FOLLOWS_WITHIN));
+        }
+    }
+
+    #[test]
+    fn turns_that_follow_each_other_without_an_idle_marker_are_one_piece_of_work() {
+        use HarnessWorkState::{Completed, Pending};
+        let now = Instant::now();
+        let later = now + TURN_FOLLOWS_WITHIN;
+        let mut activity = SessionActivity::default();
+        observe_at(&mut activity, &[native(HarnessActivity::Idle)], false, now);
+        // Two tasks end together, and each gets a turn. The order is that of Claude Code 2.1.358.
+        let first = [
+            owed("one", Pending),
+            native(HarnessActivity::Running),
+            owed("two", Pending),
+            owed("one", Completed),
+            result(),
+        ];
+        observe_at(&mut activity, &first, false, now);
+        assert!(!activity.foreground());
+        assert!(activity.busy(later), "the second turn is still owed");
+        let second = [owed("two", Completed), result()];
+        observe_at(&mut activity, &second, false, now);
+        observe_at(&mut activity, &[native(HarnessActivity::Idle)], false, now);
+        assert!(!activity.busy(now));
+    }
+
+    #[test]
+    fn a_turn_that_fails_without_a_result_ends_with_what_it_was_owed() {
+        let now = Instant::now();
+        let mut activity = SessionActivity::default();
+        let turn = [
+            owed("task", HarnessWorkState::Pending),
+            native(HarnessActivity::Running),
+        ];
+        observe_at(&mut activity, &turn, false, now);
+        assert!(activity.foreground());
+        observe_at(
+            &mut activity,
+            &[owed("task", HarnessWorkState::Failed)],
+            false,
+            now,
+        );
+        assert!(!activity.busy(now));
+    }
+
+    #[test]
+    fn an_idle_marker_ends_no_submission_and_awaits_no_settlement() {
+        let now = Instant::now();
+        let mut activity = SessionActivity::default();
+        activity
+            .submissions
+            .insert("message".into(), Submission::default());
+        // From before the submission, or just before its result.
+        observe_at(&mut activity, &[native(HarnessActivity::Idle)], true, now);
+        assert!(activity.foreground());
+        observe_at(&mut activity, &[terminal("message")], true, now);
+        assert!(!activity.busy(now));
+    }
+
     #[test]
     fn an_idle_agent_ends_a_submission_whose_end_may_never_be_observed() {
         let activity = NativeActivity::default();
@@ -814,6 +1082,31 @@ mod tests {
             assert!(!activity.holds_input(session));
             assert!(!activity.busy(session));
         }
+    }
+
+    #[test]
+    fn a_refused_submission_leaves_an_agent_at_rest_as_it_was() {
+        let activity = NativeActivity::default();
+        let session = SessionId::new();
+        let caps = capabilities(HarnessSupportLevel::Constrained);
+        let connected = status(HarnessConnectivity::Connected);
+        let rest = [
+            native(HarnessActivity::Idle),
+            owed("never", HarnessWorkState::Pending),
+        ];
+        let until = activity.observed(session, &caps, page(&rest), &connected);
+        assert!(until.is_some_and(|until| until > Instant::now()));
+        let state = || activity.sessions.lock().unwrap()[&session].clone();
+        let at_rest = state();
+        activity.submitting(session, "refused").refused();
+        assert_eq!(state(), at_rest);
+        // What is observed meanwhile stands, also when it leaves no trace of itself.
+        let submission = activity.submitting(session, "refused");
+        let turn = [native(HarnessActivity::Running), result()];
+        activity.observed(session, &caps, page(&turn), &connected);
+        submission.refused();
+        assert_ne!(state(), at_rest);
+        assert!(!activity.holds_input(session));
     }
 
     #[test]
