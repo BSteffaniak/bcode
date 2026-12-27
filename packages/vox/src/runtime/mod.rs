@@ -74,8 +74,9 @@ pub fn build(config: &Config) -> Result<Runtime> {
 
 /// Reserve cooperative per-user capture ownership and load the adapters on a worker.
 ///
-/// Like [`spawn_with`], but a new attempt after a failed one uses the same configuration, and
-/// diagnostics are only visible in the status.
+/// Like [`spawn_with`], but a new attempt after a failed one uses the same configuration,
+/// failures are only visible in the status, and nothing tells that a configured hint has no
+/// effect.
 ///
 /// # Errors
 /// Returns the errors of [`spawn_with`].
