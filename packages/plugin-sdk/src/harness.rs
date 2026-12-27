@@ -7,7 +7,7 @@
 
 pub use bcode_harness_models::*;
 use bmux_plugin_sdk::author;
-use std::task::Poll;
+use std::{collections::VecDeque, task::Poll};
 
 /// Refuse a request that is not a valid `operation` addressed to `plugin_id`.
 ///
@@ -32,6 +32,77 @@ pub fn admit_harness_request(
         ));
     }
     Ok(())
+}
+
+/// Bounded memory of the mutations a harness was asked for, so that a retry is not sent again.
+///
+/// A mutation is open until its outcome is known. A new one takes the place of the oldest settled
+/// one once the memory is full; an open one is never dropped.
+#[derive(Debug)]
+pub struct RetryMemory<T> {
+    /// Oldest first. Few enough that a search costs nothing.
+    entries: VecDeque<RetryEntry<T>>,
+    capacity: usize,
+}
+
+#[derive(Debug)]
+struct RetryEntry<T> {
+    id: String,
+    value: T,
+    settled: bool,
+}
+
+impl<T> RetryMemory<T> {
+    /// Remember at most `capacity` mutations.
+    #[must_use]
+    pub const fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    /// What is remembered of the mutation `id`.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<&T> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| &entry.value)
+    }
+
+    /// Remember `id` as open, before it is sent. Returns false, and remembers nothing, if every
+    /// place is held by an open mutation: then it must not be sent.
+    #[must_use]
+    pub fn begin(&mut self, id: &str, value: T) -> bool {
+        self.remember(id, value, false)
+    }
+
+    /// Remember the known outcome of `id`, begun or not. One that was not begun is not kept if
+    /// every place is held by an open mutation.
+    pub fn settle(&mut self, id: &str, value: T) {
+        self.remember(id, value, true);
+    }
+
+    fn remember(&mut self, id: &str, value: T, settled: bool) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.value = value;
+            entry.settled = settled;
+            return true;
+        }
+        if self.entries.len() >= self.capacity {
+            let Some(oldest) = self.entries.iter().position(|entry| entry.settled) else {
+                return false;
+            };
+            self.entries.remove(oldest);
+        }
+        self.entries.push_back(RetryEntry {
+            id: id.to_owned(),
+            value,
+            settled,
+        });
+        true
+    }
 }
 
 /// Tells held drains of one tool queue that the queue changed.
@@ -174,6 +245,32 @@ macro_rules! harness_provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_memory_drops_the_oldest_settled_mutation_and_never_an_open_one() {
+        let mut memory = RetryMemory::new(3);
+        // Against the order of the IDs, which says nothing about age.
+        assert!(memory.begin("9-open", 0));
+        memory.settle("8", 1);
+        assert!(memory.begin("7", 0));
+        memory.settle("7", 2);
+        memory.settle("1", 3);
+        assert_eq!(memory.get("8"), None);
+        assert_eq!(memory.get("7"), Some(&2));
+        assert!(memory.begin("0", 0));
+        assert_eq!(memory.get("7"), None);
+        assert!(memory.begin("2", 0));
+        assert_eq!(memory.get("1"), None);
+
+        // Full of open ones: nothing more is taken until one of them is settled.
+        assert!(!memory.begin("3", 0));
+        assert_eq!(memory.get("3"), None);
+        memory.settle("9-open", 4);
+        assert_eq!(memory.get("9-open"), Some(&4));
+        assert!(memory.begin("3", 0));
+        assert_eq!(memory.get("9-open"), None);
+        assert_eq!(memory.get("0"), Some(&0));
+    }
 
     #[test]
     fn admission_refuses_foreign_mismatched_and_oversized_requests() {

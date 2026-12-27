@@ -22,6 +22,7 @@ use bcode_harness_models::{
     HarnessSubmission, HarnessTerminalDisposition, MAX_HARNESS_ITEMS, MAX_HARNESS_PREVIEW_BYTES,
     MAX_HARNESS_WIRE_BYTES,
 };
+use bcode_plugin_sdk::harness::RetryMemory;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::AtomicBool;
@@ -67,9 +68,9 @@ pub struct AcpSession {
     staged: VecDeque<HarnessObservation>,
     observation_seq: u64,
     active_turn: Option<ActiveTurn>,
-    submissions: BTreeMap<String, (HarnessSubmission, HarnessReceipt)>,
+    submissions: RetryMemory<(HarnessSubmission, HarnessReceipt)>,
     pending_permissions: BTreeMap<String, PendingPermission>,
-    responses: BTreeMap<String, HarnessResponse>,
+    responses: RetryMemory<HarnessResponse>,
     reported_notices: BTreeSet<&'static str>,
     reported_disconnect: bool,
     gap_pending: bool,
@@ -337,9 +338,9 @@ impl AcpSession {
             staged: VecDeque::new(),
             observation_seq: 0,
             active_turn: None,
-            submissions: BTreeMap::new(),
+            submissions: RetryMemory::new(MAX_RETAINED_SUBMISSIONS),
             pending_permissions: BTreeMap::new(),
-            responses: BTreeMap::new(),
+            responses: RetryMemory::new(MAX_RETAINED_RESPONSES),
             reported_notices: BTreeSet::new(),
             reported_disconnect: false,
             gap_pending: false,
@@ -518,11 +519,9 @@ impl AcpSession {
             state: HarnessDeliveryState::DeliveryAttempted,
             native_request_id: Some(self.frame_id(rpc_id)),
         };
-        if self.submissions.len() >= MAX_RETAINED_SUBMISSIONS {
-            self.submissions.pop_first();
-        }
-        self.submissions.insert(
-            submission.submission_id.clone(),
+        // Sent, and no other is taken while its turn runs, so the running one is never dropped.
+        self.submissions.settle(
+            &submission.submission_id,
             (submission.clone(), receipt.clone()),
         );
         self.active_turn = Some(ActiveTurn {
@@ -652,11 +651,8 @@ impl AcpSession {
     }
 
     fn retain_response(&mut self, response: &HarnessResponse) {
-        if self.responses.len() >= MAX_RETAINED_RESPONSES {
-            self.responses.pop_first();
-        }
         self.responses
-            .insert(response.response_id.clone(), response.clone());
+            .settle(&response.response_id, response.clone());
     }
 
     /// Send ACP `session/cancel` for the currently active turn and answer every pending

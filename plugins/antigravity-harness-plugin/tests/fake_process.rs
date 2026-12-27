@@ -10,9 +10,9 @@ use bcode_antigravity_harness_plugin::transport::{
 };
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAuthBinding, HarnessAuthCustody,
-    HarnessCompleteness, HarnessConnectivity, HarnessControlRequest, HarnessExecutionEvent,
-    HarnessFailure, HarnessInstance, HarnessModelSelection, HarnessModelsRequest,
-    HarnessModelsRequestKind, HarnessModelsResponseKind, HarnessObservation,
+    HarnessCompleteness, HarnessConfigureRequest, HarnessConnectivity, HarnessControlRequest,
+    HarnessExecutionEvent, HarnessFailure, HarnessInstance, HarnessModelSelection,
+    HarnessModelsRequest, HarnessModelsRequestKind, HarnessModelsResponseKind, HarnessObservation,
     HarnessObservationKind, HarnessObserveRequest, HarnessOpenRequest, HarnessPermissionMode,
     HarnessPlacement, HarnessRequest, HarnessRequestKind, HarnessResponse, HarnessResponseValue,
     HarnessServiceResponseKind, HarnessSessionBinding, HarnessSessionSetting, HarnessSessionTarget,
@@ -1352,6 +1352,86 @@ fn bcode_instructions_precede_only_the_first_prompt_of_each_process() {
             vec![block.to_owned(), "resumed".to_owned()],
         ]
     );
+}
+
+#[test]
+fn a_late_retry_of_a_recent_message_is_not_sent_again() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launch = test_launch(tmp.path());
+    let mut session =
+        AcpSession::open_with_model(&launch, initial_binding(), false, None).expect("open");
+    // More than are remembered, and the newest has the smallest ID.
+    let messages: Vec<_> = (0..70)
+        .rev()
+        .map(|number| submission(&format!("sub-{number:02}"), "hello"))
+        .collect();
+    let requests: Vec<_> = messages
+        .iter()
+        .map(|message| completed_turn(&mut session, message).0)
+        .collect();
+    for (message, request) in messages.iter().zip(&requests).skip(messages.len() - 64) {
+        let retried = session.submit(message).expect("retry");
+        assert_eq!(retried.native_request_id.as_ref(), Some(request));
+    }
+    let prompts = std::fs::read_to_string(tmp.path().join("prompts.jsonl")).expect("prompt log");
+    assert_eq!(prompts.lines().count(), messages.len());
+}
+
+#[test]
+fn a_late_retry_of_a_recent_setting_is_recognized() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launch = test_launch(tmp.path());
+    let instance = plugin_instance(&launch);
+    let harness = test_harness();
+    let opened = invoke_harness(
+        &harness,
+        &instance,
+        "open",
+        HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: "open".into(),
+                session_id: "session".into(),
+                generation: 1,
+                working_directory: launch.working_directory.to_string_lossy().into_owned(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            },
+        },
+    );
+    let HarnessServiceResponseKind::Opened { response: binding } = opened else {
+        panic!("expected Opened, got {opened:?}");
+    };
+    let configure = |number: usize, mode| {
+        let mutation_id = format!("mode-{number:02}");
+        invoke_harness(
+            &harness,
+            &instance,
+            &mutation_id,
+            HarnessRequestKind::Configure {
+                request: HarnessConfigureRequest {
+                    target: HarnessSessionTarget::Confirmed {
+                        session: binding.clone(),
+                    },
+                    mutation_id: mutation_id.clone(),
+                    setting: HarnessSessionSetting::PermissionMode { mode },
+                },
+            },
+        )
+    };
+    let acknowledged = |kind| matches!(kind, HarnessServiceResponseKind::Acknowledged { .. });
+    for number in (0..70).rev() {
+        assert!(acknowledged(configure(number, HarnessPermissionMode::Plan)));
+    }
+    // Known by its ID, a recent one cannot ask for something else. A forgotten one would.
+    for number in 0..64 {
+        assert!(!acknowledged(configure(
+            number,
+            HarnessPermissionMode::Default
+        )));
+    }
+    harness.release();
 }
 
 #[test]

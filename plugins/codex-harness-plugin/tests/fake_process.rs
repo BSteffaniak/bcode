@@ -2353,6 +2353,83 @@ fn server_request_resolved_and_turn_interrupt_clean_up_pending_bridged_calls() {
 }
 
 #[test]
+fn a_late_retry_of_a_recent_setting_is_not_sent_again() {
+    use bcode_harness_models::{
+        HarnessConfigureRequest, HarnessFailure, HarnessInstance, HarnessOpenRequest,
+        HarnessRequest, HarnessRequestKind, HarnessServiceResponseKind, HarnessSessionSetting,
+        HarnessSessionTarget,
+    };
+    let (temp, launch) = fixture();
+    let harness = CodexHarness::default();
+    let home = launch.codex_home.to_string_lossy().into_owned();
+    let request = |kind| HarnessRequest {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: "request".into(),
+        instance: HarnessInstance {
+            instance_id: "codex-instance".into(),
+            plugin_id: "bcode.codex-harness".into(),
+            executable: launch.executable.to_string_lossy().into_owned(),
+            config_namespace: home.clone(),
+            auth: HarnessAuthBinding {
+                provider_id: "bcode.codex".into(),
+                profile: "native".into(),
+                credential_namespace: home.clone(),
+                custody: AuthCustodyMode::NativeManaged,
+            },
+        },
+        kind,
+    };
+    let open = HarnessOpenRequest {
+        context: None,
+        open_id: "open".into(),
+        session_id: "bcode-session".into(),
+        generation: 7,
+        working_directory: launch.working_directory.to_string_lossy().into_owned(),
+        resume: None,
+        parent_assistance: None,
+        bridged_tools: Vec::new(),
+    };
+    let opened = invoke_harness(
+        &harness,
+        &request(HarnessRequestKind::Open { request: open }),
+    );
+    let HarnessServiceResponseKind::Opened { response: binding } = opened.kind else {
+        panic!("expected Opened, got {:?}", opened.kind);
+    };
+    // The fixture refuses every setting, which settles each of them.
+    let configure = |number: usize| {
+        let configure = HarnessConfigureRequest {
+            target: HarnessSessionTarget::Confirmed {
+                session: binding.clone(),
+            },
+            mutation_id: format!("model-{number:02}"),
+            setting: HarnessSessionSetting::Model {
+                model_id: "model".into(),
+            },
+        };
+        let mut request = request(HarnessRequestKind::Configure { request: configure });
+        request.request_id = format!("model-{number:02}");
+        let answer = invoke_harness(&harness, &request).kind;
+        assert!(
+            matches!(
+                answer,
+                HarnessServiceResponseKind::Failure {
+                    response: HarnessFailure::Policy
+                }
+            ),
+            "{answer:?}"
+        );
+    };
+    // More than are remembered, and the newest has the smallest ID.
+    (0..70).rev().for_each(configure);
+    (0..64).for_each(configure);
+    let sent = calls(&temp)
+        .into_iter()
+        .filter(|call| call["method"] == "thread/settings/update");
+    assert_eq!(sent.count(), 70);
+}
+
+#[test]
 fn a_release_ends_the_native_process() {
     use bcode_harness_models::{
         HarnessInstance, HarnessOpenRequest, HarnessRequest, HarnessRequestKind,

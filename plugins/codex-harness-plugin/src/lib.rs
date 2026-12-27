@@ -35,7 +35,9 @@ use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::activation;
 use bcode_plugin_sdk::definition::invocation_services::ConfiguredCredentials;
 use bcode_plugin_sdk::definition::product_service_context;
-use bcode_plugin_sdk::harness::{ToolQueueAttempt, admit_harness_request, hold_tool_queue_drain};
+use bcode_plugin_sdk::harness::{
+    RetryMemory, ToolQueueAttempt, admit_harness_request, hold_tool_queue_drain,
+};
 use bcode_plugin_sdk::{NativeServiceContext, ServiceCancellation, ServiceEventEmitter};
 use bcode_provider_auth_models::managed::AuthCustodyMode;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Error, Plugin};
@@ -74,7 +76,7 @@ struct Owner {
     next: Option<String>,
     previous: Option<(Option<String>, HarnessObservationPage)>,
     interrupt: Option<(String, Result<(), CodexError>)>,
-    configures: BTreeMap<String, (HarnessConfigureRequest, Result<(), CodexError>)>,
+    configures: RetryMemory<(HarnessConfigureRequest, Result<(), CodexError>)>,
     /// Exact Close that dropped the native transport, and the supervisor's reap flag.
     released: Option<(HarnessControlRequest, Arc<AtomicBool>)>,
     /// Model selection evidence when opened through the model-selection extension.
@@ -93,7 +95,7 @@ impl Owner {
             next: None,
             previous: None,
             interrupt: None,
-            configures: BTreeMap::new(),
+            configures: RetryMemory::new(MAX_RETAINED_CONFIGURES),
             released: None,
             selection: None,
             effective_model: None,
@@ -1155,22 +1157,20 @@ impl PluginState {
                 mutation_id: configure.mutation_id.clone(),
             });
         }
-        if owner.configures.len() >= MAX_RETAINED_CONFIGURES {
-            owner.configures.pop_first();
-        }
+        let session = owner.session.as_mut().ok_or(CodexError::Uncertain)?;
         // Retain uncertainty before delivery; an identical retry never re-sends.
-        owner.configures.insert(
-            configure.mutation_id.clone(),
+        if !owner.configures.begin(
+            &configure.mutation_id,
             (configure.clone(), Err(CodexError::Uncertain)),
-        );
-        let result = owner
-            .session
-            .as_mut()
-            .ok_or(CodexError::Uncertain)?
-            .configure(&configure.setting);
-        owner
-            .configures
-            .insert(configure.mutation_id.clone(), (configure.clone(), result));
+        ) {
+            return Err(CodexError::Uncertain);
+        }
+        let result = session.configure(&configure.setting);
+        if result != Err(CodexError::Uncertain) {
+            owner
+                .configures
+                .settle(&configure.mutation_id, (configure.clone(), result));
+        }
         result?;
         Ok(HarnessServiceResponseKind::Acknowledged {
             mutation_id: configure.mutation_id.clone(),

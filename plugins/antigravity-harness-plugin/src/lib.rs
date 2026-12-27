@@ -31,7 +31,9 @@ use bcode_harness_models::{
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::definition::product_service_context;
-use bcode_plugin_sdk::harness::{ToolQueueAttempt, admit_harness_request, hold_tool_queue_drain};
+use bcode_plugin_sdk::harness::{
+    RetryMemory, ToolQueueAttempt, admit_harness_request, hold_tool_queue_drain,
+};
 use bcode_plugin_sdk::{NativeServiceContext, ServiceCancellation, ServiceEventEmitter};
 use bcode_provider_auth_models::managed::{
     AuthCustodyMode, AuthNamespace, AuthReadiness, ManagedAuthStatus, SensitiveAuthInteraction,
@@ -78,7 +80,7 @@ struct Owner {
     next: Option<String>,
     previous: Option<(Option<String>, HarnessObservationPage)>,
     interrupt: Option<(String, Result<(), AcpError>)>,
-    configures: BTreeMap<String, (HarnessConfigureRequest, Result<(), AcpError>)>,
+    configures: RetryMemory<(HarnessConfigureRequest, Result<(), AcpError>)>,
     /// Exact Close that dropped the native transport, and the supervisor's reap flag.
     released: Option<(HarnessControlRequest, Arc<AtomicBool>)>,
     /// Model selection evidence when opened through the model-selection extension.
@@ -99,7 +101,7 @@ impl Owner {
             next: None,
             previous: None,
             interrupt: None,
-            configures: BTreeMap::new(),
+            configures: RetryMemory::new(MAX_RETAINED_CONFIGURES),
             released: None,
             selection: None,
             effective_model: None,
@@ -1331,19 +1333,20 @@ impl PluginState {
             (*result)?;
             return Ok(None);
         }
-        if owner.configures.len() >= MAX_RETAINED_CONFIGURES {
-            owner.configures.pop_first();
-        }
-        let begun = owner
-            .session
-            .as_mut()
-            .ok_or(AcpError::Uncertain)?
-            .begin_configure(&configure.setting);
+        let session = owner.session.as_mut().ok_or(AcpError::Uncertain)?;
         // In flight until the acknowledgement is recorded; a retry meanwhile is uncertain.
-        let recorded = Err(begun.as_ref().err().copied().unwrap_or(AcpError::Uncertain));
-        owner
-            .configures
-            .insert(configure.mutation_id.clone(), (configure.clone(), recorded));
+        if !owner.configures.begin(
+            &configure.mutation_id,
+            (configure.clone(), Err(AcpError::Uncertain)),
+        ) {
+            return Err(AcpError::Uncertain);
+        }
+        let begun = session.begin_configure(&configure.setting);
+        if let Err(error) = &begun {
+            owner
+                .configures
+                .settle(&configure.mutation_id, (configure.clone(), Err(*error)));
+        }
         begun.map(Some)
     }
 
@@ -1355,10 +1358,15 @@ impl PluginState {
         let binding = confirmed(&configure.target)?;
         let outcome = result.as_ref().map(|_| ()).map_err(|error| *error);
         if let Some(owner) = self.owners.get_mut(&binding.session_id) {
-            if let Some(entry) = owner.configures.get_mut(&configure.mutation_id)
-                && entry.0 == *configure
+            if outcome != Err(AcpError::Uncertain)
+                && owner
+                    .configures
+                    .get(&configure.mutation_id)
+                    .is_some_and(|(retained, _)| retained == configure)
             {
-                entry.1 = outcome;
+                owner
+                    .configures
+                    .settle(&configure.mutation_id, (configure.clone(), outcome));
             }
             if let (Ok(model), Some(session)) = (result, owner.session.as_mut())
                 && session.binding() == binding
