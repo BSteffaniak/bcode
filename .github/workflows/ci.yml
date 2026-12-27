@@ -136,6 +136,7 @@ jobs:
           --test installed_bcode_consumer
           --test provider_plugin_conformance
           --test provider_setup_report
+          --test restart_answers
           --test session_import_daemon
           --test session_start
           --test workflow_daemon
