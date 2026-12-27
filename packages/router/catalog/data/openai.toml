@@ -49,3 +49,17 @@ source_label            = "OpenAI ChatGPT/Codex observed model catalog"
 source_url              = "https://platform.openai.com/docs/models"
 upstream_model          = "gpt-5.1-codex-max"
 verified_at_ms          = 1762560000000
+
+# No tools, as Chat Completions of this generation takes them only without reasoning.
+[[models]]
+capabilities            = ["chat", "code", "json", "reasoning"]
+context_window          = 1050000
+input_cost_per_million  = 2.00
+max_output_tokens       = 128000
+output_cost_per_million = 10.00
+provider_family         = "openai"
+provider_kind           = "open-ai-compatible"
+source_label            = "OpenAI model documentation"
+source_url              = "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+upstream_model          = "gpt-6.2-sol"
+verified_at_ms          = 1798329600000

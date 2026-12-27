@@ -1184,6 +1184,59 @@ async fn the_judge_does_not_prefer_a_discovered_model() {
 }
 
 #[test]
+fn a_configured_model_without_a_quality_stays_ahead_of_the_catalog() {
+    let config = |models: Value| {
+        serde_json::from_value::<BrouterConfig>(json!({
+            "providers": {
+                "openai": {"base_url": "https://api.openai.com/v1"},
+                "ollama": {"base_url": "http://localhost:11434/v1"},
+            },
+            "models": models,
+        }))
+        .expect("the configuration is valid")
+    };
+    let strong = config(json!({"strong": {
+        "provider": "openai",
+        "model": "gpt-4.1",
+        "context_window": 1_000_000,
+        "input_cost_per_million": 2.0,
+        "output_cost_per_million": 8.0,
+        "capabilities": ["chat", "code", "json", "tools"],
+    }}));
+    let long = "word ".repeat(40_000);
+    for prompt in ["Hello there", "Write a Rust function", long.as_str()] {
+        assert_eq!(picked(&strong, prompt), "gpt-4.1", "{prompt:.40}");
+    }
+    let local = config(json!({"thinker": {
+        "provider": "ollama",
+        "model": "thinker",
+        "context_window": 32_768,
+        "quality": 10,
+        "capabilities": ["chat", "code", "local", "reasoning"],
+    }}));
+    for prompt in ["Hello there", "Compare the architecture of both"] {
+        assert_eq!(picked(&local, prompt), "thinker", "{prompt}");
+    }
+}
+
+#[test]
+fn openai_without_configured_models_answers_every_kind_of_prompt() {
+    let config = serde_json::from_value::<BrouterConfig>(json!({
+        "providers": {"openai": {"base_url": "https://api.openai.com/v1"}},
+    }))
+    .expect("the configuration is valid");
+
+    for (prompt, model) in [
+        ("Hello there", "gpt-4.1"),
+        ("Write a Rust function", "gpt-4.1"),
+        ("Compare the architecture of both", "gpt-6.2-sol"),
+        ("Why is this complex?", "gpt-6.2-sol"),
+    ] {
+        assert_eq!(picked(&config, prompt), model, "{prompt}");
+    }
+}
+
+#[test]
 fn the_example_config_sends_code_to_its_strong_model() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../brouter.example.toml");
     let config = brouter_config::load_config(&path).expect("the example should load");
