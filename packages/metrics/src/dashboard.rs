@@ -2,7 +2,7 @@
 
 use crate::{
     MetricEvent, MetricKind, MetricLabels, MetricsAnalysis, MetricsReport, analyze_metrics_report,
-    descriptors_from_events, snapshot_from_events,
+    descriptors_from_events, duration_us, snapshot_from_events,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -226,6 +226,9 @@ pub struct MetricsDashboardQueryResult {
     pub filtered_events: usize,
 }
 
+/// A duration from which the dashboard warns, in microseconds.
+const SLOW_US: u64 = 10_000 * 1_000;
+
 const fn default_query_limit() -> usize {
     100
 }
@@ -401,13 +404,12 @@ fn summarize_domain(
         .iter()
         .filter(|event| event.name.ends_with("errors_total") && event.value > 0)
         .count();
-    let slowest = rows
+    let slowest_us = rows
         .iter()
-        .filter(|row| is_duration_metric(&row.metric))
-        .map(|row| row.max)
+        .filter_map(|row| duration_us(&row.metric, row.max))
         .max()
         .unwrap_or(0);
-    let mut health = if error_count > 0 || slowest >= 30_000 {
+    let mut health = if error_count > 0 || slowest_us >= 30_000 * 1_000 {
         MetricsHealth::Warning
     } else {
         MetricsHealth::Good
@@ -431,13 +433,13 @@ fn summarize_domain(
         },
         MetricCard {
             title: "Slowest".to_owned(),
-            value: if slowest == 0 {
+            value: if slowest_us == 0 {
                 "none".to_owned()
             } else {
-                format_ms(slowest)
+                format_us(slowest_us)
             },
             detail: "max sample".to_owned(),
-            health: if slowest >= 10_000 {
+            health: if slowest_us >= SLOW_US {
                 MetricsHealth::Warning
             } else {
                 MetricsHealth::Good
@@ -943,7 +945,7 @@ fn domain_recommendations(
 fn recommendations_for_rows(rows: &[MetricTableRow]) -> Vec<MetricRecommendation> {
     rows.iter()
         .filter(|row| {
-            (is_duration_metric(&row.metric) && row.max >= 10_000)
+            duration_us(&row.metric, row.max).is_some_and(|max| max >= SLOW_US)
                 || row.metric.ends_with("errors_total")
                 || (is_bytes_metric(&row.metric) && row.max >= 10 * 1024 * 1024)
         })
@@ -984,19 +986,11 @@ fn label_summary(labels: &MetricLabels) -> String {
 }
 
 fn format_dashboard_value(metric: &str, value: u64) -> String {
-    if metric.ends_with("_us") {
-        format_us(value)
-    } else if is_duration_metric(metric) {
-        format_ms(value)
-    } else if is_bytes_metric(metric) {
-        format_bytes(value)
-    } else {
-        value.to_string()
+    match duration_us(metric, value) {
+        Some(duration) => format_us(duration),
+        None if is_bytes_metric(metric) => format_bytes(value),
+        None => value.to_string(),
     }
-}
-
-fn is_duration_metric(metric: &str) -> bool {
-    metric.ends_with("duration_ms") || metric.ends_with("_ms") || metric.ends_with("_us")
 }
 
 fn is_bytes_metric(metric: &str) -> bool {
@@ -1105,6 +1099,57 @@ mod tests {
             snapshot: snapshot_from_events(&events),
             descriptors: descriptors_from_events(&events),
             events,
+        }
+    }
+
+    fn report_of(events: Vec<MetricEvent>) -> MetricsReport {
+        MetricsReport {
+            generated_at_unix_ms: 1,
+            snapshot: snapshot_from_events(&events),
+            descriptors: descriptors_from_events(&events),
+            events,
+        }
+    }
+
+    #[test]
+    fn fast_microseconds_and_sizes_are_not_slow() {
+        // 45 ms, 40 KB and 50,000 entries: each number is above every limit in milliseconds.
+        let dashboard = dashboard_from_report(&report_of(vec![
+            event("tui.transcript.sync_us", 45_000, &[]),
+            event("session.event.payload_bytes", 40_000, &[]),
+            event("tui.test.entries", 50_000, &[]),
+        ]));
+        assert_eq!(dashboard.analysis.anomalies, []);
+        assert_eq!(dashboard.health, MetricsHealth::Good);
+        for summary in &dashboard.domains {
+            assert_eq!(summary.health, MetricsHealth::Good, "{summary:?}");
+            assert_eq!(summary.recommendations, []);
+        }
+        let slowest = &dashboard.domains[0].cards[2];
+        assert_eq!(
+            (slowest.title.as_str(), slowest.value.as_str()),
+            ("Slowest", "45ms")
+        );
+    }
+
+    #[test]
+    fn slow_durations_are_reported_in_either_unit() {
+        for (metric, value) in [
+            ("tui.transcript.sync_us", 31_000_000),
+            ("tool.exec.duration_ms", 31_000),
+        ] {
+            let dashboard = dashboard_from_report(&report_of(vec![event(metric, value, &[])]));
+            let codes = dashboard
+                .analysis
+                .anomalies
+                .iter()
+                .map(|anomaly| anomaly.code.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(codes, ["slow_metric", "slow_label_group"], "{metric}");
+            let overview = &dashboard.domains[0];
+            assert_eq!(overview.health, MetricsHealth::Warning, "{metric}");
+            assert_eq!(overview.cards[2].value, "31.0s", "{metric}");
+            assert_eq!(overview.recommendations[0].title, "Slow metric group");
         }
     }
 

@@ -1375,7 +1375,12 @@ pub fn analyze_metrics_report(report: &MetricsReport) -> MetricsAnalysis {
 
     let mut anomalies = Vec::new();
     for hotspot in &hotspots {
-        if hotspot.max >= 30_000 || hotspot.p95.is_some_and(|p95| p95 >= 10_000) {
+        let slower_than = |value, limit_ms: u64| {
+            duration_us(&hotspot.name, value).is_some_and(|value| value >= limit_ms * 1_000)
+        };
+        if slower_than(hotspot.max, 30_000)
+            || hotspot.p95.is_some_and(|p95| slower_than(p95, 10_000))
+        {
             anomalies.push(MetricAnomaly {
                 severity: "warning".to_owned(),
                 code: "slow_metric".to_owned(),
@@ -1405,7 +1410,9 @@ pub fn analyze_metrics_report(report: &MetricsReport) -> MetricsAnalysis {
         }
     }
     for label_hotspot in &label_hotspots {
-        if label_hotspot.max >= 10_000 {
+        if duration_us(&label_hotspot.name, label_hotspot.max)
+            .is_some_and(|max| max >= 10_000 * 1_000)
+        {
             anomalies.push(MetricAnomaly {
                 severity: "warning".to_owned(),
                 code: "slow_label_group".to_owned(),
@@ -1422,6 +1429,15 @@ pub fn analyze_metrics_report(report: &MetricsReport) -> MetricsAnalysis {
         hotspots,
         label_hotspots,
         anomalies,
+    }
+}
+
+/// `value` of `metric` in microseconds, or `None` when the metric is not a duration.
+pub(crate) fn duration_us(metric: &str, value: u64) -> Option<u64> {
+    match infer_unit(metric).as_deref() {
+        Some("ms") => Some(value.saturating_mul(1_000)),
+        Some("us") => Some(value),
+        _ => None,
     }
 }
 
