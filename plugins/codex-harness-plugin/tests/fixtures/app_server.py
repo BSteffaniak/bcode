@@ -254,6 +254,12 @@ for line in sys.stdin:
                 completed("interrupted" if text == "result-interrupted" else "failed" if text == "result-failed" else "completed")
             marker()
             continue
+        if text.startswith("held-"):
+            # A turn that runs until the test ends it, and then does what the rest says.
+            text = text.removeprefix("held-")
+            deadline = time.monotonic() + 60
+            while not os.path.exists("end-turn") and time.monotonic() < deadline:
+                time.sleep(0.01)
         if text in ("usage-limit", "usage-limit-unknown"):
             # What Codex 0.180.0 sends when the sign-in's plan limit is reached.
             known = text == "usage-limit"
@@ -284,7 +290,7 @@ for line in sys.stdin:
             continue
         if text in ("approval", "question", "multi-question", "duplicate-question", "secret-question", "resolved-question", "foreign-resolved-question", "assistance", "dynamic", "foreign"):
             callback_method = "item/commandExecution/requestApproval"
-            callback_params = {"threadId": "native-thread", "turnId": "turn-1", "itemId": "item-1", "command": "echo fixture"}
+            callback_params = {"threadId": "native-thread", "turnId": current_turn, "itemId": "item-1", "command": "echo fixture"}
             if text == "foreign":
                 callback_params["threadId"] = "unrelated-thread"
             if text in ("question", "multi-question", "duplicate-question", "secret-question", "resolved-question", "foreign-resolved-question"):
@@ -308,6 +314,9 @@ for line in sys.stdin:
         marker("fixture text", "fixture-text")
         if text not in ("approval", "question", "multi-question", "duplicate-question", "secret-question", "resolved-question", "foreign-resolved-question", "assistance", "dynamic"):
             completed(text if text in ("failed", "interrupted") else "completed")
+    elif method == "model/list":
+        result(request, {"data": [{"id": "fixture", "model": "gpt-fixture", "displayName": "GPT Fixture"}],
+                         "nextCursor": None})
     elif method == "thread/backgroundTerminals/list":
         start = int(params.get("cursor") or "0")
         end = min(start + int(params.get("limit", 4)), len(terminal_inventory))

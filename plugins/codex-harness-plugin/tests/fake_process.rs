@@ -774,7 +774,7 @@ fn native_resolution_revokes_only_the_matching_owned_callback() {
 fn interrupt_requires_exact_retained_turn_and_observed_terminal_evidence() {
     let (temp, launch) = fixture();
     let mut session = CodexSession::open(&launch, binding(), false).unwrap();
-    assert_eq!(session.interrupt_active(7), Err(CodexError::Uncertain));
+    assert_eq!(session.interrupt_active(7), Err(CodexError::Busy));
     assert_eq!(session.interrupt(7, "turn-1"), Err(CodexError::Stale));
     session.submit(&submission("approval")).unwrap();
     let interaction = observations(&mut session, true)
@@ -814,7 +814,7 @@ fn interrupt_requires_exact_retained_turn_and_observed_terminal_evidence() {
         }),
         Err(CodexError::Stale)
     );
-    assert_eq!(session.interrupt_active(7), Err(CodexError::Uncertain));
+    assert_eq!(session.interrupt_active(7), Err(CodexError::Busy));
     let interrupts = calls(&temp)
         .into_iter()
         .filter(|call| call["method"] == "turn/interrupt")
@@ -2604,6 +2604,97 @@ fn a_late_retry_of_a_recent_setting_is_not_sent_again() {
         .into_iter()
         .filter(|call| call["method"] == "thread/settings/update");
     assert_eq!(sent.count(), 70);
+}
+
+#[test]
+fn a_stop_without_a_turn_does_not_keep_a_later_turn_from_being_stopped() {
+    use bcode_harness_models::{
+        HarnessControlRequest, HarnessFailure, HarnessInstance, HarnessOpenRequest, HarnessRequest,
+        HarnessRequestKind, HarnessServiceResponseKind, HarnessSessionTarget,
+    };
+    let (temp, launch) = fixture();
+    let harness = CodexHarness::default();
+    let home = launch.codex_home.to_string_lossy().into_owned();
+    let invoke = |id: &str, kind| {
+        let request = HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: id.into(),
+            instance: HarnessInstance {
+                instance_id: "codex-instance".into(),
+                plugin_id: "bcode.codex-harness".into(),
+                executable: launch.executable.to_string_lossy().into_owned(),
+                config_namespace: home.clone(),
+                auth: HarnessAuthBinding {
+                    provider_id: "bcode.codex".into(),
+                    profile: "native".into(),
+                    credential_namespace: home.clone(),
+                    custody: AuthCustodyMode::NativeManaged,
+                },
+            },
+            kind,
+        };
+        invoke_harness(&harness, &request).kind
+    };
+    let open = HarnessOpenRequest {
+        context: None,
+        open_id: "open".into(),
+        session_id: "bcode-session".into(),
+        generation: 7,
+        working_directory: launch.working_directory.to_string_lossy().into_owned(),
+        resume: None,
+        parent_assistance: None,
+        bridged_tools: Vec::new(),
+    };
+    let opened = invoke("open", HarnessRequestKind::Open { request: open });
+    let HarnessServiceResponseKind::Opened { response: session } = opened else {
+        panic!("expected Opened, got {opened:?}");
+    };
+    let target = HarnessSessionTarget::Confirmed { session };
+    let stop = |id: &str| {
+        let request = HarnessControlRequest {
+            target: target.clone(),
+            mutation_id: id.into(),
+            expected_submission_id: None,
+        };
+        invoke(id, HarnessRequestKind::Interrupt { request })
+    };
+    let submit = |text: &str| {
+        let submission = HarnessSubmission {
+            placement: HarnessPlacement::NextTurn,
+            ..submission(text)
+        };
+        let target = target.clone();
+        let id = submission.submission_id.clone();
+        invoke(&id, HarnessRequestKind::Submit { target, submission })
+    };
+    let conflict = HarnessServiceResponseKind::Failure {
+        response: HarnessFailure::Conflict,
+    };
+    for id in ["early", "early", "early-again"] {
+        assert_eq!(stop(id), conflict);
+    }
+    let submitted = submit("approval");
+    assert!(
+        matches!(submitted, HarnessServiceResponseKind::Receipt { .. }),
+        "{submitted:?}"
+    );
+    let stopped = stop("real");
+    assert!(
+        matches!(stopped, HarnessServiceResponseKind::Acknowledged { .. }),
+        "{stopped:?}"
+    );
+    let interrupts = calls(&temp)
+        .into_iter()
+        .filter(|call| call["method"] == "turn/interrupt");
+    assert_eq!(interrupts.count(), 1);
+}
+
+#[test]
+fn a_stop_after_a_lost_message_stays_uncertain() {
+    let (_temp, launch) = fixture();
+    let mut session = CodexSession::open(&launch, binding(), false).unwrap();
+    let _ = session.submit(&submission("lost-ack"));
+    assert_eq!(session.interrupt_active(7), Err(CodexError::Uncertain));
 }
 
 #[test]

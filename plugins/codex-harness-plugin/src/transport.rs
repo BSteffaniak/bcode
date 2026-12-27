@@ -31,7 +31,8 @@ pub enum CodexError {
     /// a closed transport or an observation gap.
     #[error("Codex acknowledgment uncertain; mutation must not be replayed")]
     Uncertain,
-    /// The native agent is still at work or waits for an answer. The same may be asked later.
+    /// The native agent is still at work or waits for an answer, or has no turn to interrupt. The
+    /// same may be asked later.
     #[error("Codex agent is busy")]
     Busy,
     /// The native app-server answered a request with an error.

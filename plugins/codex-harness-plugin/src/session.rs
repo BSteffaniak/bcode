@@ -934,11 +934,18 @@ impl CodexSession {
     /// Interrupt only the currently observed native turn; never guess a turn after reconnection.
     ///
     /// # Errors
-    /// Returns uncertain if no exact active turn is retained. Otherwise fails as
-    /// [`Self::interrupt`] does.
+    /// Without an active turn, returns busy when it is certain that none runs, since nothing was
+    /// sent and a later turn can be interrupted, and uncertain when a submission or observation
+    /// got lost. Otherwise fails as [`Self::interrupt`] does.
     pub fn interrupt_active(&mut self, generation: u64) -> Result<(), CodexError> {
-        let turn = self.active_turn.clone().ok_or(CodexError::Uncertain)?;
-        self.interrupt(generation, &turn)
+        if let Some(turn) = self.active_turn.clone() {
+            return self.interrupt(generation, &turn);
+        }
+        let (gap, closed) = self.server.health()?;
+        if self.uncertain_submission || self.observation_gap || gap || closed {
+            return Err(CodexError::Uncertain);
+        }
+        Err(CodexError::Busy)
     }
 
     /// Metadata-only reconciliation. Never hydrate full native history or resend an uncertain turn.
