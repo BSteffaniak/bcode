@@ -2004,6 +2004,417 @@ parallel_tool_calls = true
 structured_outputs = true
 prompt_cache = true
 
+# Current models of other vendors that `bedrock-runtime` serves over Converse. The effort of their
+# reasoning is not selectable: the Converse adapter knows only the thinking fields of Claude. They
+# declare no `prompt_cache`, because AWS supports only implicit caching for them over Converse. A model
+# without a price is sold per region, at rates that differ between regions.
+[models."xai.grok-4.7"]
+model_id = "xai.grok-4.7"
+display_name = "Grok 4.7"
+aliases = ["*grok-4.7*"]
+status = "stable"
+bcode_support = "supported"
+family = "grok"
+context_window = 524288
+
+[models."xai.grok-4.7".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+
+[[models."xai.grok-4.7".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 2200000
+
+[[models."xai.grok-4.7".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 550000
+
+[[models."xai.grok-4.7".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 6600000
+
+[[models."xai.grok-4.7".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 2000000
+
+[[models."xai.grok-4.7".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 500000
+
+[[models."xai.grok-4.7".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 6000000
+
+[models."xai.grok-4.7".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."xai.grok-4.6"]
+model_id = "xai.grok-4.6"
+display_name = "Grok 4.6"
+aliases = ["*grok-4.6*"]
+status = "stable"
+bcode_support = "supported"
+family = "grok"
+context_window = 500000
+
+[models."xai.grok-4.6".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+
+[[models."xai.grok-4.6".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 2200000
+
+[[models."xai.grok-4.6".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 550000
+
+[[models."xai.grok-4.6".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 6600000
+
+[[models."xai.grok-4.6".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 2000000
+
+[[models."xai.grok-4.6".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 500000
+
+[[models."xai.grok-4.6".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 6000000
+
+[models."xai.grok-4.6".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+reasoning = true
+
+[models."zai.glm-5.4"]
+model_id = "zai.glm-5.4"
+display_name = "GLM 5.4"
+aliases = ["*glm-5.4*"]
+status = "stable"
+bcode_support = "supported"
+family = "glm"
+context_window = 1000000
+max_output_tokens = 128000
+
+[models."zai.glm-5.4".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+
+[[models."zai.glm-5.4".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 1540000
+
+[[models."zai.glm-5.4".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 286000
+
+[[models."zai.glm-5.4".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 1925000
+
+[[models."zai.glm-5.4".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 4840000
+
+[[models."zai.glm-5.4".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 1400000
+
+[[models."zai.glm-5.4".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 260000
+
+[[models."zai.glm-5.4".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 1750000
+
+[[models."zai.glm-5.4".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 4400000
+
+[models."zai.glm-5.4".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."moonshotai.kimi-k3.1"]
+model_id = "moonshotai.kimi-k3.1"
+display_name = "Kimi K3.1 Pro - Highspeed"
+aliases = ["*kimi-k3.1*"]
+status = "stable"
+bcode_support = "supported"
+family = "kimi"
+context_window = 1000000
+
+[models."moonshotai.kimi-k3.1".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+
+[[models."moonshotai.kimi-k3.1".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 4400000
+
+[[models."moonshotai.kimi-k3.1".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 220000
+
+[[models."moonshotai.kimi-k3.1".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 5500000
+
+[[models."moonshotai.kimi-k3.1".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 22000000
+
+[[models."moonshotai.kimi-k3.1".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 4000000
+
+[[models."moonshotai.kimi-k3.1".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 200000
+
+[[models."moonshotai.kimi-k3.1".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 5000000
+
+[[models."moonshotai.kimi-k3.1".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 20000000
+
+[models."moonshotai.kimi-k3.1".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."amazon.ergo-1.0"]
+model_id = "amazon.ergo-1.0"
+display_name = "Amazon Ergo-1.0"
+aliases = ["*amazon.ergo-1.0*"]
+status = "stable"
+bcode_support = "supported"
+family = "ergo"
+context_window = 1000000
+max_output_tokens = 131072
+
+[models."amazon.ergo-1.0".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+
+[[models."amazon.ergo-1.0".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 1100000
+
+[[models."amazon.ergo-1.0".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 33000
+
+[[models."amazon.ergo-1.0".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 1375000
+
+[[models."amazon.ergo-1.0".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 3300000
+
+[[models."amazon.ergo-1.0".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 1000000
+
+[[models."amazon.ergo-1.0".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 30000
+
+[[models."amazon.ergo-1.0".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 1250000
+
+[[models."amazon.ergo-1.0".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 3000000
+
+[models."amazon.ergo-1.0".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."minimax.minimax-m2.5"]
+model_id = "minimax.minimax-m2.5"
+display_name = "MiniMax M2.5"
+aliases = ["*minimax-m2.5*"]
+status = "stable"
+bcode_support = "supported"
+family = "minimax"
+context_window = 196000
+max_output_tokens = 8000
+
+[models."minimax.minimax-m2.5".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+
+[models."nvidia.nemotron-super-3-120b"]
+model_id = "nvidia.nemotron-super-3-120b"
+display_name = "Nemotron 3 Super 120B"
+aliases = ["*nemotron-super-3-120b*"]
+status = "stable"
+bcode_support = "supported"
+family = "nemotron"
+context_window = 256000
+max_output_tokens = 32000
+
+[models."nvidia.nemotron-super-3-120b".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."nvidia.nemotron-nano-3-30b"]
+model_id = "nvidia.nemotron-nano-3-30b"
+display_name = "Nemotron 3 Nano 30B"
+aliases = ["*nemotron-nano-3-30b*"]
+status = "stable"
+bcode_support = "supported"
+family = "nemotron"
+context_window = 256000
+max_output_tokens = 8000
+
+[models."nvidia.nemotron-nano-3-30b".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
 [models."amazon.nova"]
 model_id = "amazon.nova"
 display_name = "Amazon Nova"
@@ -2023,17 +2434,145 @@ parallel_tool_calls = true
 structured_outputs = true
 prompt_cache = true
 
+[models."amazon.nova-2-lite"]
+model_id = "amazon.nova-2-lite"
+display_name = "Amazon Nova 2 Lite"
+aliases = ["*nova-2-lite*"]
+status = "stable"
+bcode_support = "supported"
+family = "nova"
+context_window = 1000000
+max_output_tokens = 64000
+
+[models."amazon.nova-2-lite".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+prompt_cache = true
+reasoning = true
+
+[models."amazon.nova-micro"]
+model_id = "amazon.nova-micro"
+display_name = "Amazon Nova Micro"
+aliases = ["*nova-micro*"]
+status = "stable"
+bcode_support = "supported"
+family = "nova"
+context_window = 128000
+max_output_tokens = 10000
+
+[models."amazon.nova-micro".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+prompt_cache = true
+
+# AWS lists every Llama model as Legacy until March 30, 2027, or as past its end of life.
 [models."meta.llama"]
 model_id = "meta.llama"
 display_name = "Llama"
 aliases = ["*llama3*", "*llama-3*", "*llama4*", "*llama-4*"]
-status = "stable"
+status = "deprecated"
 bcode_support = "supported"
 family = "llama"
 context_window = 128000
-max_output_tokens = 8192
+max_output_tokens = 4000
 
 [models."meta.llama".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+
+[models."meta.llama4-maverick"]
+model_id = "meta.llama4-maverick"
+display_name = "Llama 4 Maverick"
+aliases = ["*llama4-maverick*"]
+status = "deprecated"
+bcode_support = "supported"
+family = "llama"
+context_window = 1000000
+max_output_tokens = 8000
+
+[models."meta.llama4-maverick".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[models."meta.llama4-scout"]
+model_id = "meta.llama4-scout"
+display_name = "Llama 4 Scout"
+aliases = ["*llama4-scout*"]
+status = "deprecated"
+bcode_support = "supported"
+family = "llama"
+context_window = 10000000
+max_output_tokens = 8000
+
+[models."meta.llama4-scout".capabilities]
+text_input = true
+image_input = true
+text_output = true
+
+# End of life July 7, 2026, like Llama 3.2 below.
+[models."meta.llama3-1-405b"]
+model_id = "meta.llama3-1-405b"
+display_name = "Llama 3.1 405B"
+aliases = ["*llama3-1-405b*"]
+status = "unavailable"
+bcode_support = "supported"
+family = "llama"
+context_window = 128000
+max_output_tokens = 4000
+
+[models."meta.llama3-1-405b".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+
+[models."meta.llama3-2"]
+model_id = "meta.llama3-2"
+display_name = "Llama 3.2"
+aliases = ["*llama3-2-*"]
+status = "unavailable"
+bcode_support = "supported"
+family = "llama"
+context_window = 128000
+max_output_tokens = 4000
+
+[models."meta.llama3-2".capabilities]
+text_input = true
+text_output = true
+
+[models."deepseek.v3.2"]
+model_id = "deepseek.v3.2"
+display_name = "DeepSeek-V3.2"
+aliases = ["*deepseek.v3.2*"]
+status = "stable"
+bcode_support = "supported"
+family = "deepseek"
+context_window = 164000
+max_output_tokens = 8000
+
+[models."deepseek.v3.2".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+
+[models."deepseek.v3.1"]
+model_id = "deepseek.v3.1"
+display_name = "DeepSeek-V3.1"
+aliases = ["*deepseek.v3-v1*", "*deepseek.v3.1*"]
+status = "deprecated"
+bcode_support = "supported"
+family = "deepseek"
+context_window = 128000
+max_output_tokens = 8000
+
+[models."deepseek.v3.1".capabilities]
 text_input = true
 text_output = true
 tool_use = true
@@ -2043,11 +2582,11 @@ structured_outputs = true
 model_id = "deepseek.r1"
 display_name = "DeepSeek-R1"
 aliases = ["*deepseek.r1*", "*deepseek-r1*"]
-status = "stable"
+status = "deprecated"
 bcode_support = "supported"
 family = "deepseek"
 context_window = 128000
-max_output_tokens = 32768
+max_output_tokens = 8000
 
 [models."deepseek.r1".capabilities]
 text_input = true
@@ -2065,6 +2604,89 @@ context_window = 128000
 max_output_tokens = 32768
 
 [models."deepseek.v3".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+
+[models."qwen.qwen3-coder-next"]
+model_id = "qwen.qwen3-coder-next"
+display_name = "Qwen3 Coder Next"
+aliases = ["*qwen3-coder-next*"]
+status = "stable"
+bcode_support = "supported"
+family = "qwen"
+context_window = 256000
+max_output_tokens = 16000
+
+[models."qwen.qwen3-coder-next".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+
+[models."qwen.qwen3-next-80b-a3b"]
+model_id = "qwen.qwen3-next-80b-a3b"
+display_name = "Qwen3 Next 80B A3B"
+aliases = ["*qwen3-next-80b*"]
+status = "stable"
+bcode_support = "supported"
+family = "qwen"
+context_window = 256000
+max_output_tokens = 8000
+
+[models."qwen.qwen3-next-80b-a3b".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."qwen.qwen3-235b-a22b-2507"]
+model_id = "qwen.qwen3-235b-a22b-2507"
+display_name = "Qwen3 235B A22B 2507"
+aliases = ["*qwen3-235b*"]
+status = "stable"
+bcode_support = "supported"
+family = "qwen"
+context_window = 256000
+max_output_tokens = 8000
+
+[models."qwen.qwen3-235b-a22b-2507".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."qwen.qwen3-32b"]
+model_id = "qwen.qwen3-32b"
+display_name = "Qwen3 32B"
+aliases = ["*qwen3-32b*"]
+status = "stable"
+bcode_support = "supported"
+family = "qwen"
+context_window = 32000
+max_output_tokens = 8000
+
+[models."qwen.qwen3-32b".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."qwen.qwen3-coder"]
+model_id = "qwen.qwen3-coder"
+display_name = "Qwen3 Coder"
+aliases = ["*qwen3-coder-30b*", "*qwen3-coder-480b*"]
+status = "deprecated"
+bcode_support = "supported"
+family = "qwen"
+context_window = 256000
+max_output_tokens = 16000
+
+[models."qwen.qwen3-coder".capabilities]
 text_input = true
 text_output = true
 tool_use = true
@@ -6498,6 +7120,86 @@ max_output_tokens = 16000
 text_input = true
 text_output = true
 
+[models."mistral.mistral-large-3"]
+model_id = "mistral.mistral-large-3"
+display_name = "Mistral Large 3"
+aliases = ["*mistral-large-3*"]
+status = "stable"
+bcode_support = "supported"
+family = "mistral"
+context_window = 256000
+max_output_tokens = 32000
+
+[models."mistral.mistral-large-3".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+
+[models."mistral.mistral-large-2402"]
+model_id = "mistral.mistral-large-2402"
+display_name = "Mistral Large (24.02)"
+aliases = ["*mistral-large-2402*"]
+status = "stable"
+bcode_support = "supported"
+family = "mistral"
+context_window = 32000
+max_output_tokens = 4000
+
+[models."mistral.mistral-large-2402".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+
+[models."mistral.magistral-small-2509"]
+model_id = "mistral.magistral-small-2509"
+display_name = "Magistral Small 2509"
+aliases = ["*magistral-small-2509*"]
+status = "stable"
+bcode_support = "supported"
+family = "mistral"
+context_window = 128000
+max_output_tokens = 40000
+
+[models."mistral.magistral-small-2509".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."mistral.devstral-2-123b"]
+model_id = "mistral.devstral-2-123b"
+display_name = "Devstral 2 123B"
+aliases = ["*devstral-2-123b*"]
+status = "deprecated"
+bcode_support = "supported"
+family = "mistral"
+context_window = 256000
+max_output_tokens = 32000
+
+[models."mistral.devstral-2-123b".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+
+[models."mistral.mistral-7b"]
+model_id = "mistral.mistral-7b"
+display_name = "Mistral 7B Instruct"
+aliases = ["*mistral-7b*"]
+status = "deprecated"
+bcode_support = "supported"
+family = "mistral"
+context_window = 32000
+max_output_tokens = 4000
+
+[models."mistral.mistral-7b".capabilities]
+text_input = true
+text_output = true
+
 [models."mistral.mistral-large"]
 model_id = "mistral.mistral-large"
 display_name = "Mistral Large"
@@ -6518,11 +7220,11 @@ structured_outputs = true
 model_id = "mistral.mixtral"
 display_name = "Mixtral"
 aliases = ["*mixtral*"]
-status = "stable"
+status = "deprecated"
 bcode_support = "supported"
 family = "mistral"
 context_window = 32000
-max_output_tokens = 8192
+max_output_tokens = 4000
 
 [models."mistral.mixtral".capabilities]
 text_input = true
@@ -6564,7 +7266,7 @@ text_output = true
 model_id = "cohere.command-r"
 display_name = "Command R"
 aliases = ["*command-r*"]
-status = "stable"
+status = "unavailable"
 bcode_support = "supported"
 family = "command"
 context_window = 128000

@@ -4436,6 +4436,81 @@ status = "stable"
         }
     }
 
+    #[test]
+    fn bedrock_converse_models_of_other_vendors_have_their_own_limits() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        for (model_id, name, context_window, max_output_tokens) in [
+            ("us.xai.grok-4.7", "Grok 4.7", 524_288, None),
+            ("global.zai.glm-5.4", "GLM 5.4", 1_000_000, Some(128_000)),
+            (
+                "us.amazon.ergo-1.0",
+                "Amazon Ergo-1.0",
+                1_000_000,
+                Some(131_072),
+            ),
+            (
+                "us.amazon.nova-2-lite-v1:0",
+                "Amazon Nova 2 Lite",
+                1_000_000,
+                Some(64_000),
+            ),
+            (
+                "us.amazon.nova-micro-v1:0",
+                "Amazon Nova Micro",
+                128_000,
+                Some(10_000),
+            ),
+            (
+                "us.amazon.nova-pro-v1:0",
+                "Amazon Nova",
+                300_000,
+                Some(10_000),
+            ),
+            ("deepseek.v3.2", "DeepSeek-V3.2", 164_000, Some(8_000)),
+            ("qwen.qwen3-32b-v1:0", "Qwen3 32B", 32_000, Some(8_000)),
+            (
+                "mistral.mistral-large-3-675b-instruct",
+                "Mistral Large 3",
+                256_000,
+                Some(32_000),
+            ),
+        ] {
+            let model = catalog.enrich_model("bedrock", test_model_info(model_id));
+            assert_eq!(model.display_name, name, "{model_id}");
+            assert_eq!(model.context_window, Some(context_window), "{model_id}");
+            assert_eq!(model.max_output_tokens, max_output_tokens, "{model_id}");
+            assert_eq!(model.visibility, ModelVisibility::Visible, "{model_id}");
+        }
+        assert_eq!(
+            bedrock_cost(
+                &catalog,
+                "global.zai.glm-5.4",
+                None,
+                [10_000, 10_000, 10_000, 1_000]
+            ),
+            Some(38_500)
+        );
+    }
+
+    #[test]
+    fn bedrock_does_not_offer_legacy_or_retired_models_of_other_vendors() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        for model_id in [
+            "us.meta.llama3-3-70b-instruct-v1:0",
+            "us.meta.llama4-scout-17b-instruct-v1:0",
+            "us.meta.llama3-2-90b-instruct-v1:0",
+            "meta.llama3-1-405b-instruct-v1:0",
+            "us.deepseek.r1-v1:0",
+            "deepseek.v3-v1:0",
+            "mistral.mixtral-8x7b-instruct-v0:1",
+            "cohere.command-r-plus-v1:0",
+            "qwen.qwen3-coder-30b-a3b-v1:0",
+        ] {
+            let model = catalog.enrich_model("bedrock", test_model_info(model_id));
+            assert_ne!(model.visibility, ModelVisibility::Visible, "{model_id}");
+        }
+    }
+
     fn test_model_info(model_id: &str) -> bcode_model::ModelInfo {
         bcode_model::ModelInfo {
             model_id: model_id.to_string(),
