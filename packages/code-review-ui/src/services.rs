@@ -38,7 +38,7 @@ pub trait Operation: Send + 'static {
     /// Response of the request.
     type Response: Send + 'static;
 
-    /// Stable operation name (the code review service operation of the same request).
+    /// Stable operation name.
     const NAME: &'static str;
 
     /// Answer the request.

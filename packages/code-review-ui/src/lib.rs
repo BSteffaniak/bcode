@@ -9,8 +9,8 @@
 //! as bcode. Home, the new-review wizard, and the review screen are routes of one app over the
 //! renderer-neutral review document (`bcode_code_review::document`).
 //!
-//! * [`app`] holds the routes ([`home`], [`wizard`], [`surface`]) that switch without reloading
-//!   anything; [`entry`] parses and resolves what the command line asks to open; [`cli`] is the
+//! * [`app`] holds the routes ([`home`], [`wizard`], [`surface`]) that switch without restarting
+//!   the terminal; [`entry`] parses and resolves what the command line asks to open; [`cli`] is the
 //!   command line shared by `bcode review` and `bcode-review`.
 //! * [`home`] lists reviews (grouped, filtered, previewed) and suggests new ones from repository
 //!   state; [`wizard`] builds new reviews from pickers ([`picker`]).

@@ -107,7 +107,7 @@ pub struct ReviewApp {
     pending: Option<Entry>,
     scroll_motion: Option<Duration>,
     document_config: Option<DocumentConfig>,
-    /// Reviews opened so far (route changes do not reload anything; tests count them).
+    /// Reviews opened so far (tests count them).
     opened_reviews: usize,
     /// The route changed since the routes last read the keymap.
     keymap_stale: bool,

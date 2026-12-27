@@ -2,8 +2,8 @@
 //!
 //! * **Header.** Title, source pills (BMUX `badge`), `+/−` totals, viewed progress (text and a
 //!   BMUX `progress_bar`), the draft count (a warning pill while the review is unsaved, since
-//!   leaving would lose them), the layout mode as a pill, a `Guide 3/9` pill while the guide is
-//!   open but its panel has no room, and a filled publish `split_button`. Every
+//!   its drafts need the reviewer), the layout mode as a pill, a `Guide 3/9` pill while the
+//!   guide is open but its panel has no room, and a filled publish `split_button`. Every
 //!   part is measured by its own component or text width, and [`plan_header`] places them; when
 //!   the row is too narrow, parts are dropped in [`HEADER_ELISION_ORDER`] while the title would
 //!   get fewer than its width (at most [`TITLE_KEEP`]) cells, then the title is truncated.
@@ -12,9 +12,9 @@
 //!   are dropped first, never cut), and a BMUX `status_bar` message on the right that takes at
 //!   most half the row.
 //! * **Toasts.** Async results and errors as a BMUX `toast_stack` at the bottom right of the
-//!   body; each expires after a few seconds (errors stay longer). Every toast is kept in the
-//!   launch's [`NotificationLog`]; clicking one opens the notifications panel on it, with its
-//!   whole text, until it is closed.
+//!   body; all but sticky ones expire after a few seconds (errors stay longer). Every toast is
+//!   kept in the launch's [`NotificationLog`]; clicking one opens the notifications panel on it,
+//!   with its whole text, until it is closed.
 
 use super::theme::ReviewTheme;
 use crate::notifications::{NotificationLog, NotificationPanel, PanelOutcome};
@@ -157,7 +157,7 @@ impl HeaderModel {
         }
     }
 
-    /// Drafts of an unsaved review are lost unless the reviewer saves or publishes them.
+    /// Drafts of an unsaved review wait for the reviewer to save or publish them.
     const fn drafts_need_reviewer(&self) -> bool {
         self.unsaved && self.drafts > 0
     }

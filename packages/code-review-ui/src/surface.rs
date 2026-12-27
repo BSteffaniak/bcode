@@ -1813,7 +1813,7 @@ impl ReviewSurface {
     ///
     /// # Errors
     ///
-    /// * The review is not saved and holds annotations that leaving would drop.
+    /// * The review is not saved and holds comments, AI answers or suggestions.
     pub fn close_for_assistant(&mut self, host: &UiContext) -> Result<Action, String> {
         if self.offers_save() {
             let save = self

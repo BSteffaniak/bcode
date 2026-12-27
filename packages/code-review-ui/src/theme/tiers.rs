@@ -2,8 +2,8 @@
 //! from.
 //!
 //! * **Surfaces.** `canvas` is the screen and the panes' body; `surface_alt` sets rows apart
-//!   (the header and footer bars, file headers, cards such as the comment composer);
-//!   `overlay` carries modals, the palette, pickers and toasts.
+//!   (the header and footer bars, cards such as the comment composer); `overlay` carries modals,
+//!   the palette, pickers and toasts.
 //! * **Text.** `text`, `strong` (bold text), `muted` (secondary metadata) and `dim` (tertiary:
 //!   separators, hints' punctuation, unused progress).
 //! * **Accents.** `accent` marks focus and the current item; `accent_alt` is a second hue for
@@ -60,7 +60,7 @@ const TEXT_CONTRAST: f64 = 4.5;
 pub struct Tiers {
     /// The screen and the panes' body: canvas background with primary text.
     pub canvas: Style,
-    /// Rows set apart from the canvas: header and footer bars, file headers, cards.
+    /// Rows set apart from the canvas: header and footer bars, cards.
     pub surface_alt: Style,
     /// Modals, the palette, pickers and toasts.
     pub overlay: Style,

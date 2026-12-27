@@ -726,7 +726,7 @@ pub enum AgentPhase {
     Waiting,
     /// The session is working.
     Working,
-    /// The latest turn finished with an answer.
+    /// The latest turn finished with an answer, or was stopped.
     Answered,
     /// The session failed or the observation stopped.
     Failed,
