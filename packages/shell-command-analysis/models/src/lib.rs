@@ -220,16 +220,22 @@ pub enum ShellExpansionKind {
     Process,
     /// Glob or pattern expansion.
     Pattern,
-    /// Expansion syntax whose executable work cannot yet be analyzed safely.
+    /// Quoted text that cannot be decoded, such as `$'\xff'`.
+    ///
+    /// Expansions that are not analyzed are reported as
+    /// [`ShellIncompleteReason::UnsupportedConstruct`] instead.
     Unsupported,
 }
 
 /// Assignment associated with a command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellAssignment {
-    /// Assignment variable name.
+    /// Assignment variable name, with the subscript of an array element, as in `list[0]`.
     pub name: String,
     /// Assignment value, which may be dynamic.
+    ///
+    /// For `name+=value`, this is only the appended part; just the source at `span` tells the two
+    /// forms apart.
     pub value: ShellWord,
     /// Source range for the complete assignment.
     pub span: ShellSourceSpan,
@@ -298,8 +304,8 @@ pub struct ShellCommand {
     /// command inside one can have the same value as the command containing it.
     pub id: ShellCommandId,
     /// Parent command when this command is nested inside another command's word or script. Commands
-    /// from substitutions nested within a command substitution all name the command containing the
-    /// outermost one.
+    /// nested further within a command substitution or a nested shell all name the command
+    /// containing the outermost one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<ShellCommandId>,
     /// Relationship to the parent syntax node.
@@ -481,8 +487,8 @@ pub enum ShellAnalysisErrorKind {
     SourceLimitExceeded,
     /// Shell source is syntactically invalid.
     Syntax,
-    /// Parser failed without a safely usable partial result, or the analyzer rejected an unsupported
-    /// or too deeply nested expansion.
+    /// Parser failed without a safely usable partial result, or the analyzer rejected too deeply
+    /// nested source.
     Parser,
 }
 
