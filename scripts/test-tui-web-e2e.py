@@ -7,9 +7,11 @@ parent owns the isolated fake provider and verifies canonical history afterward.
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import html
 import http.client
+import http.server
 import json
 from pathlib import Path
 import os
@@ -21,6 +23,7 @@ import time
 import shutil
 import subprocess
 import tempfile
+import threading
 from urllib.parse import urlsplit
 
 REQUIRED = {
@@ -383,6 +386,30 @@ def browser_dom(command, url, evidence_dir=None, on_checkpoint=None):
                 os.close(descriptor)
 
 
+@contextlib.contextmanager
+def framing_origin():
+    """Serve, on a port of its own, a page that frames the address after its `#`."""
+    page = b"<!doctype html><iframe></iframe><script>document.querySelector('iframe').src = location.hash.slice(1)</script>"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+        def log_message(self, *_args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+
+
 def run(args):
     backend = backend_address(args.backend)
     chromium = args.chromium.resolve(strict=True)
@@ -440,7 +467,8 @@ def run(args):
             if report.get("passed") is not True:
                 raise RuntimeError(f"{report.get('error', 'browser did not pass')}; evidence_dir={directory}")
             return report
-        switching = result("session-switching.html", evidence_dir / "switching")
+        with framing_origin() as other:
+            switching = result(f"session-switching.html?other={other}", evidence_dir / "switching")
         report = result("backend-e2e.html", evidence_dir, verify_pending)
         report["switching"] = switching
     required_checkpoints = {'initial', 'editor', 'transcript', 'history-resize'}

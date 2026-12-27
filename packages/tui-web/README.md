@@ -87,7 +87,9 @@ should carry the Content Security Policy `frame-src 'none'`, as `browser/index.h
   over the network. The browser may write session storage into its profile, where the token is
   worthless once that `bcode web` stops. When no tab is left, run `bcode web` again. On a page of your own, with
   `backend` in its address, the token stays in the memory of the page: other pages may share that
-  origin. Switching works there, but a reload needs the launch address again.
+  origin. Switching works there, but a reload needs the launch address again. The same holds for a
+  page that is framed by one of another origin: it works with the launch token of its own address,
+  and is neither given the token of an open tab nor gives its own.
 
 ## Capability and evidence matrix
 
@@ -168,7 +170,7 @@ BCODE_E2E_CHROMIUM=/absolute/chromium BCODE_E2E_PYTHON=/absolute/python3 \
 ```
 
 It first drives the real page in `tests/session-switching.html`: list, search, new session, prompt,
-switching, back, reload, a second tab and sessions that do not open.
+switching, back, reload, a second tab, frames of another origin and sessions that do not open.
 
 That fixture exercises production Actix with an isolated fake provider; by itself
 it does not prove the extracted CLI's normal packaged launch. Release verification

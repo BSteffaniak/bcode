@@ -4,8 +4,20 @@
 const KEY = 'bcode-launch-token';
 
 /**
- * `shared` is false for a page on an origin that `bcode web` does not serve. Other pages can live
- * there, so the token then stays in the memory of this one.
+ * Whether every page that this one is framed by, if any, has its origin. The address of a page of
+ * another origin cannot be read.
+ */
+export function ownFrames(page = globalThis) {
+  try {
+    for (let at = page; at.parent !== at; at = at.parent) void at.parent.location.href;
+    return true;
+  } catch { return false; }
+}
+
+/**
+ * `shared` is false for a page that has a backend of another origin, or is framed by a page of
+ * one. The token then stays in the memory of this page: it is not stored, and neither asked of
+ * other tabs nor given to them.
  */
 export function launchToken({ shared, storage = () => globalThis.sessionStorage, Channel = globalThis.BroadcastChannel, waitMs = 1000 }) {
   // Tokens that the backend refused, such as those of an earlier launch on the same port.

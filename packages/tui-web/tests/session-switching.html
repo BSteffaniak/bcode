@@ -119,6 +119,25 @@ try {
   tab.close();
   evidence.push('second tab');
 
+  // A page of another origin that frames this one gets no session from the open tabs, be it the top
+  // page or one in between.
+  const foreign = `${new URLSearchParams(location.search).get('other')}/#${location.origin}/tui/index.html#session=${session}`;
+  const between = document.body.appendChild(document.createElement('iframe'));
+  between.src = foreign;
+  const popup = window.open(foreign);
+  for (const [name, outer] of [['between', between.contentWindow], ['top', popup]]) {
+    const framed = () => { try { return outer.frames[0]?.document; } catch { return undefined; } };
+    await wait(() => framed()?.querySelector('#notice-title')?.textContent === 'No access', `foreign frame, ${name}`)
+      .catch(error => { throw new Error(`${error.message}; framed=${framed()?.body?.innerText?.slice(0, 500)}`); });
+    let readable = true;
+    try { void outer.location.href; } catch { readable = false; }
+    assert(!readable, `${name}: the framing page is not of another origin`);
+  }
+  between.remove();
+  popup.close();
+  assert(connected(created)(), 'the framed pages disturbed the open tab');
+  evidence.push('frames of another origin');
+
   // Sessions that do not open say why, and lead back to the list.
   for (const [id, title] of [
     ['00000000-0000-4000-8000-00000000dead', 'Session not found'],

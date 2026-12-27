@@ -13,7 +13,7 @@ const load = async name => {
 };
 await load('browser-session');
 const { mergeRows, relativeTime } = await import(await load('session-list'));
-const { launchToken } = await import(await load('launch-token'));
+const { launchToken, ownFrames } = await import(await load('launch-token'));
 await rm(directory, { recursive: true });
 
 const row = (id, updated_at_ms) => ({ id, updated_at_ms });
@@ -71,6 +71,18 @@ test('a refused token is replaced by a newer one and never offered again', async
   assert.equal(old.values.size, 0);
   current.launch.accept('new');
   assert.equal(await old.launch.renew() && old.launch.token, 'new');
+});
+
+test('a page knows whether all of its frames are of its own origin', () => {
+  const page = (parent, foreign = false) => {
+    const view = { location: { get href() { if (foreign) throw new DOMException('cross-origin', 'SecurityError'); return 'http://127.0.0.1:1/'; } } };
+    view.parent = parent ?? view;
+    return view;
+  };
+  assert.equal(ownFrames(page()), true, 'not framed');
+  assert.equal(ownFrames(page(page())), true);
+  assert.equal(ownFrames(page(page(undefined, true))), false, 'the top page is foreign');
+  assert.equal(ownFrames(page(page(page(), true))), false, 'a page in between is foreign');
 });
 
 test('a page on another origin keeps the token to itself', async () => {

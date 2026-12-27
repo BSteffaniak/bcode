@@ -2,7 +2,7 @@ import init, * as wasm from './bcode_tui_web.js';
 import { mountInteractiveSurface } from './interactive-surface.js';
 import { mountBrowserSession, commitSemanticRegions, createBrowserPlatformPorts, backendBase, BackendError } from './browser-session.js';
 import { mountSessionList, postJson } from './session-list.js';
-import { launchToken } from './launch-token.js';
+import { launchToken, ownFrames } from './launch-token.js';
 
 const element = id => document.getElementById(id);
 const status = element('status');
@@ -46,8 +46,9 @@ const titles = new Map();
 const backendOrigin = new URLSearchParams(location.hash.slice(1)).get('backend') ?? undefined;
 // Never accept a URL-supplied allowlist that could authorize token exfiltration.
 const allowedBackendOrigins = globalThis.bcodeTuiConfig?.allowedBackendOrigins ?? [];
-// A page of somebody else's origin may share it with other pages, so there the token stays here.
-const launch = launchToken({ shared: backendOrigin === undefined });
+// A page of somebody else's origin may share it with other pages, and a page of another origin that
+// frames this one decides what the reader sees of it: there the token stays here.
+const launch = launchToken({ shared: backendOrigin === undefined && ownFrames() });
 
 // The part of the address after `#` is not sent to the server that has the assets.
 function address(session) {
