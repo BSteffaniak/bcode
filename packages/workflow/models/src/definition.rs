@@ -632,7 +632,7 @@ pub struct PluginStep {
     pub plugin: String,
     /// The operation.
     pub op: String,
-    /// The operation's contract version.
+    /// The step kind's version, as its plugin declares it.
     pub version: u32,
     /// Static configuration.
     #[serde(default, skip_serializing_if = "Value::is_null")]
