@@ -13,16 +13,17 @@ use bcode_command::{
 };
 use bcode_plugin_sdk::activation::{self, ActivationContributions};
 use bcode_plugin_sdk::milestones::{
-    self, MilestonesHostRequest, MilestonesHostResponse, policy_contract,
+    self, MilestonesHostRequest, contract::client, policy_contract,
 };
 use bcode_plugin_sdk::settled_turn::contract as observer_contract;
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
+use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError};
+use bcode_tool::ToolInvocationServiceRequest;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::collections::BTreeSet;
 
 const PLUGIN_ID: &str = "bcode.session-milestones";
 const COMMAND_ID: &str = "session-milestones.milestones";
+const UNAVAILABLE: &str = "milestone host service unavailable";
 
 /// Native milestone policy plugin, containing no provider or persistence implementation.
 #[derive(Default)]
@@ -69,12 +70,14 @@ impl bcode_command::contract::v1::Commands for SessionMilestonesPlugin {
     /// # Errors
     /// Fails for another command ID, a missing session, arguments other than nothing, `list`
     /// or `generate`, an unavailable or cancelled host operation, or an invalid host response.
-    fn invoke(
+    async fn invoke(
         &self,
         cx: &Call,
         request: InvokeCommandRequest,
-    ) -> impl Future<Output = author::Result<InvokeCommandResponse>> + Send {
-        std::future::ready(invoke_command(cx, request))
+    ) -> author::Result<InvokeCommandResponse> {
+        let invocation = bcode_plugin_sdk::definition::product_invocation(cx)
+            .map_err(|_| author::Error::service("unavailable", UNAVAILABLE))?;
+        invoke_command(&invocation.host, request).await
     }
 }
 
@@ -213,7 +216,7 @@ fn observer_response(
     let (operation, payload) = MilestonesHostRequest::EvaluateSettled {
         session_id: facts.session_id,
     }
-    .bridge_call();
+    .application_call();
     ObserverResponse::Application {
         request: ToolInvocationServiceRequest {
             invocation_id: "settled-turn".into(),
@@ -226,19 +229,23 @@ fn observer_response(
     }
 }
 
-fn command_request(
-    session_id: bcode_session_models::SessionId,
-    args: &str,
-) -> Result<MilestonesHostRequest, &'static str> {
+/// What the arguments of `/milestones` ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    List,
+    Generate,
+}
+
+fn command_request(args: &str) -> Result<Asked, &'static str> {
     match args.trim() {
-        "" | "list" => Ok(MilestonesHostRequest::Read { session_id }),
-        "generate" => Ok(MilestonesHostRequest::Generate { session_id }),
+        "" | "list" => Ok(Asked::List),
+        "generate" => Ok(Asked::Generate),
         _ => Err("usage: /milestones [list|generate]"),
     }
 }
 
-fn invoke_command(
-    cx: &Call,
+async fn invoke_command(
+    host: &InvocationHostPort,
     request: InvokeCommandRequest,
 ) -> author::Result<InvokeCommandResponse> {
     let refuse = author::Error::service;
@@ -251,38 +258,25 @@ fn invoke_command(
             "milestones require an active session",
         ));
     };
-    let args = request
-        .args
-        .get("arguments")
-        .map_or("", String::as_str)
-        .trim();
-    let host_request =
-        command_request(session_id, args).map_err(|error| refuse("invalid_arguments", error))?;
-    let (operation, payload) = host_request.bridge_call();
-    let invocation = bcode_plugin_sdk::definition::product_invocation(cx)
-        .map_err(|_| refuse("unavailable", "milestone host service unavailable"))?;
-    let response = invocation
-        .bridge
-        .request(&ServiceBridgeRequest::InvokeService(
-            ToolInvocationServiceRequest {
-                invocation_id: COMMAND_ID.into(),
-                request_id: format!("{COMMAND_ID}-{session_id}"),
-                route_id: None,
-                interface_id: milestones::contract::INTERFACE_ID_STR.into(),
-                operation,
-                payload,
-            },
-        ));
-    let response: MilestonesHostResponse = match response {
-        Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
-            payload,
-        })) => serde_json::from_value(payload)
-            .map_err(|_| refuse("invalid_response", "invalid milestone host response"))?,
-        Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Cancelled)) => {
-            return Err(refuse("cancelled", "milestone operation cancelled"));
-        }
-        _ => return Err(refuse("unavailable", "milestone host service unavailable")),
+    let args = request.args.get("arguments").map_or("", String::as_str);
+    let asked = command_request(args).map_err(|error| refuse("invalid_arguments", error))?;
+    let request = milestones::contract::MilestonesHostRequest {
+        session_id: session_id.into(),
     };
+    let answer = match asked {
+        Asked::List => {
+            host.invoke::<client::ReadEndpoint>(&client::ReadRequest { request })
+                .await
+        }
+        Asked::Generate => {
+            host.invoke::<client::GenerateEndpoint>(&client::GenerateRequest { request })
+                .await
+        }
+    };
+    let response = answer.map_err(|error| match error {
+        NestedServiceError::Cancelled => refuse("cancelled", "milestone operation cancelled"),
+        _ => refuse("unavailable", UNAVAILABLE),
+    })?;
     Ok(InvokeCommandResponse {
         success: response.success,
         message: None,
@@ -321,20 +315,10 @@ mod tests {
 
     #[test]
     fn reading_never_requests_paid_generation_implicitly() {
-        let session_id = bcode_session_models::SessionId::new();
-        assert!(matches!(
-            command_request(session_id, ""),
-            Ok(MilestonesHostRequest::Read { .. })
-        ));
-        assert!(matches!(
-            command_request(session_id, "list"),
-            Ok(MilestonesHostRequest::Read { .. })
-        ));
-        assert!(matches!(
-            command_request(session_id, "generate"),
-            Ok(MilestonesHostRequest::Generate { .. })
-        ));
-        assert!(command_request(session_id, "force").is_err());
+        assert_eq!(command_request(""), Ok(Asked::List));
+        assert_eq!(command_request(" list "), Ok(Asked::List));
+        assert_eq!(command_request("generate"), Ok(Asked::Generate));
+        assert!(command_request("force").is_err());
     }
 
     #[test]
@@ -373,7 +357,7 @@ mod observer_tests {
             panic!("eligible turn");
         };
         assert_eq!(
-            bcode_plugin_sdk::milestones::MilestonesHostRequest::from_bridge_call(
+            bcode_plugin_sdk::milestones::MilestonesHostRequest::from_application_call(
                 &request.operation,
                 request.payload
             ),

@@ -12,6 +12,7 @@ use bcode_ipc::{ErrorResponse, ManagedSessionRequest, ManagedSessionResponse};
 use bcode_plugin_sdk::managed_session::{
     self as managed, CallOperation, ManagedSessionCall, contract, contract::client,
 };
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 use bcode_session_models::{ClientId, SessionId};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
@@ -3309,7 +3310,7 @@ pub(crate) async fn service(
     })
 }
 
-/// The call operations a tool invocation may perform.
+/// The call operations a plugin's invocation may perform.
 const INVOCATION_OPERATIONS: [CallOperation; 5] = [
     CallOperation::Start,
     CallOperation::Inspect,
@@ -3318,106 +3319,83 @@ const INVOCATION_OPERATIONS: [CallOperation; 5] = [
     CallOperation::Interrupt,
 ];
 
+const NO_BACKEND: (&str, &str) = (
+    "managed_session_storage_unavailable",
+    "canonical managed-session admission/store bridge is not installed",
+);
+
+fn refused(error: ManagedHarnessError) -> ServiceOutcome {
+    let error = failure(error);
+    ServiceOutcome::failed(error.code, error.message)
+}
+
+/// Answer a `managed-session/v1` call of `caller`, an invocation the host is serving.
 pub(crate) async fn invocation(
     state: &crate::ServerState,
     caller: ManagedCaller,
-    request: bcode_tool::ToolInvocationServiceRequest,
-) -> bcode_tool::ToolInvocationServiceResolution {
-    use bcode_tool::ToolInvocationServiceResolution as R;
-    if request.interface_id != managed::INTERFACE_ID_STR {
-        return R::Unsupported;
-    }
-    let (session_id, plugin_id, invocation_id) = match &caller {
-        ManagedCaller::Invocation {
-            session_id,
-            plugin_id,
-            invocation_id,
-        } => (session_id, plugin_id, invocation_id),
-        ManagedCaller::Client(_)
-        | ManagedCaller::ParentDelegation { .. }
-        | ManagedCaller::Decision { .. }
-        | ManagedCaller::HostDecision { .. } => {
-            return R::Unsupported;
-        }
+    call: &NestedCall,
+) -> ServiceOutcome {
+    let ManagedCaller::Invocation {
+        session_id,
+        plugin_id,
+        ..
+    } = &caller
+    else {
+        return ServiceOutcome::Unsupported;
     };
-    if &request.invocation_id != invocation_id {
-        return R::Failed {
-            code: "invocation_id_mismatch".into(),
-            message: "managed operation does not belong to this invocation".into(),
-        };
-    }
     if plugin_id.is_empty()
         || !state.plugins.registry().manifests().contains_key(plugin_id)
-        || request
-            .route_id
-            .as_deref()
-            .is_some_and(|route| route != managed::INTERFACE_ID_STR)
         || crate::session_operations::require_selected_location(state, *session_id)
             .await
             .is_err()
     {
-        return R::Failed {
-            code: "managed_session_scope_mismatch".into(),
-            message: "managed session requires the current authenticated plugin/session scope"
-                .into(),
-        };
+        return ServiceOutcome::failed(
+            "managed_session_scope_mismatch",
+            "managed session requires the current authenticated plugin/session scope",
+        );
     }
-    if request.operation == contract::OP_DELEGATED_BINDING.as_str()
-        || request.operation == contract::OP_DELEGATED_HISTORY.as_str()
+    if call.names::<client::DelegatedBindingEndpoint>()
+        || call.names::<client::DelegatedHistoryEndpoint>()
     {
-        return delegated_read_invocation(state, &caller, request).await;
+        return delegated_read_invocation(state, &caller, call).await;
     }
-    let Some(operation) = CallOperation::from_operation(&request.operation)
+    let Some(operation) = CallOperation::from_operation(&call.operation)
         .filter(|operation| INVOCATION_OPERATIONS.contains(operation))
     else {
-        return R::Unsupported;
+        return ServiceOutcome::Unsupported;
     };
-    let bounded = serde_json::to_vec(&request.payload)
-        .is_ok_and(|bytes| bytes.len() <= bcode_harness_models::MAX_HARNESS_WIRE_BYTES);
-    let call = bounded
-        .then(|| serde_json::from_value::<ManagedSessionCall>(request.payload).ok())
-        .flatten()
-        .filter(|call| call.validate(operation).is_ok());
-    let Some(call) = call else {
-        return R::Failed {
-            code: "managed_session_invalid".into(),
-            message: "invalid managed session contract".into(),
-        };
+    let Ok(request) = operation.decode_frame(&call.request) else {
+        return ServiceOutcome::failed(
+            "managed_session_invalid",
+            "invalid managed session contract",
+        );
     };
     let Some(backend) = state.managed_sessions.get() else {
-        return R::Failed {
-            code: "managed_session_storage_unavailable".into(),
-            message: "canonical managed-session admission/store bridge is not installed".into(),
-        };
+        return ServiceOutcome::failed(NO_BACKEND.0, NO_BACKEND.1);
     };
-    match backend.execute(&caller, call).await {
-        Ok(response) => bounded_payload(serde_json::to_value(response).ok()),
-        Err(error) => {
-            let error = failure(error);
-            R::Failed {
-                code: error.code,
-                message: error.message,
-            }
-        }
-    }
+    // Every call operation answers the same response record.
+    backend
+        .execute(&caller, request)
+        .await
+        .map_or_else(refused, |response| {
+            bounded_answer::<client::StartEndpoint>(&response)
+        })
 }
 
-/// A bridged response payload within the wire bound.
-fn bounded_payload(
-    payload: Option<serde_json::Value>,
-) -> bcode_tool::ToolInvocationServiceResolution {
-    use bcode_tool::ToolInvocationServiceResolution as R;
-    match payload {
-        Some(payload)
-            if serde_json::to_vec(&payload)
-                .is_ok_and(|bytes| bytes.len() <= bcode_harness_models::MAX_HARNESS_WIRE_BYTES) =>
-        {
-            R::Responded { payload }
-        }
-        _ => R::Failed {
-            code: "managed_session_invalid".into(),
-            message: "invalid managed session response".into(),
-        },
+/// The answer `response`, within the wire bound.
+fn bounded_answer<E>(response: &E::Response) -> ServiceOutcome
+where
+    E: bcode_plugin_sdk::TypedServiceEndpoint<Response: serde::Serialize>,
+{
+    let bounded = serde_json::to_vec(response)
+        .is_ok_and(|bytes| bytes.len() <= bcode_harness_models::MAX_HARNESS_WIRE_BYTES);
+    if bounded {
+        ServiceOutcome::answer::<E>(response)
+    } else {
+        ServiceOutcome::failed(
+            "managed_session_invalid",
+            "invalid managed session response",
+        )
     }
 }
 
@@ -3425,45 +3403,31 @@ fn bounded_payload(
 async fn delegated_read_invocation(
     state: &crate::ServerState,
     caller: &ManagedCaller,
-    request: bcode_tool::ToolInvocationServiceRequest,
-) -> bcode_tool::ToolInvocationServiceResolution {
-    use bcode_tool::ToolInvocationServiceResolution as R;
+    call: &NestedCall,
+) -> ServiceOutcome {
     let Some(backend) = state.managed_sessions.get() else {
-        return R::Failed {
-            code: "managed_session_storage_unavailable".into(),
-            message: "canonical managed-session admission/store bridge is not installed".into(),
-        };
+        return ServiceOutcome::failed(NO_BACKEND.0, NO_BACKEND.1);
     };
-    let result = if request.operation == contract::OP_DELEGATED_BINDING.as_str() {
-        match serde_json::from_value::<managed::ManagedDelegationBindingRequest>(request.payload) {
-            Ok(query) => backend
-                .delegated_binding(caller, &query)
-                .await
-                .and_then(|value| {
-                    serde_json::to_value(value).map_err(|_| ManagedHarnessError::Invalid)
-                }),
-            Err(_) => Err(ManagedHarnessError::Invalid),
-        }
+    if let Some(client::DelegatedBindingRequest { request }) =
+        call.read::<client::DelegatedBindingEndpoint>()
+    {
+        backend
+            .delegated_binding(caller, &request)
+            .await
+            .map_or_else(refused, |binding| {
+                bounded_answer::<client::DelegatedBindingEndpoint>(&binding)
+            })
+    } else if let Some(client::DelegatedHistoryRequest { request }) =
+        call.read::<client::DelegatedHistoryEndpoint>()
+    {
+        backend
+            .delegated_history(caller, &request)
+            .await
+            .map_or_else(refused, |page| {
+                bounded_answer::<client::DelegatedHistoryEndpoint>(&page)
+            })
     } else {
-        match serde_json::from_value::<managed::ManagedDelegationHistoryRequest>(request.payload) {
-            Ok(query) => backend
-                .delegated_history(caller, &query)
-                .await
-                .and_then(|value| {
-                    serde_json::to_value(value).map_err(|_| ManagedHarnessError::Invalid)
-                }),
-            Err(_) => Err(ManagedHarnessError::Invalid),
-        }
-    };
-    match result {
-        Ok(payload) => bounded_payload(Some(payload)),
-        Err(error) => {
-            let error = failure(error);
-            R::Failed {
-                code: error.code,
-                message: error.message,
-            }
-        }
+        refused(ManagedHarnessError::Invalid)
     }
 }
 

@@ -1,7 +1,7 @@
 //! Native Bcode child-session delegation for authenticated tool invocations.
 //!
 //! A plugin tool invoked in a parent session reaches these operations through the host-owned
-//! `native-delegation/v1` route. Authority is bound to the invocation the host is
+//! `native-delegation/v1` service. Authority is bound to the invocation the host is
 //! executing, never to the payload: the caller is always the invoking session, and a child is
 //! controllable only when its canonical parent is that session and its canonical creation
 //! retains a [`SessionDelegationIntent`].
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::worktree_locks::DirectoryGuard;
 use bcode_plugin_sdk::child_outcome::ChildOutcome;
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 use bcode_session_models::delegation::{
     MAX_DELEGATION_DETAIL_BYTES, MAX_DELEGATION_FAILURE_BYTES,
     MAX_DELEGATION_INTERACTION_PREVIEW_BYTES, MAX_DELEGATION_INTERACTION_RESOURCES,
@@ -47,7 +48,6 @@ use bcode_session_models::{
     TurnAdmission, TurnAdmissionMetadata, TurnExecutionOptions, TurnOrigin, TurnPermissionMode,
     TurnPriority,
 };
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 
 use crate::{ServerState, TurnCancelState};
 
@@ -244,17 +244,17 @@ impl Failure {
         }
     }
 
-    /// The plugin-facing resolution.
+    /// The plugin-facing outcome.
     ///
     /// Messages are host-authored diagnostics (fixed text, typed codes, limits and identities
     /// the caller supplied), never provider, child or external-agent output. They are still
     /// bounded to one line of [`MAX_DELEGATION_DETAIL_BYTES`] here so a plugin may forward them
     /// as a typed detail.
-    pub fn resolution(self) -> ToolInvocationServiceResolution {
-        ToolInvocationServiceResolution::Failed {
-            code: self.code.into(),
-            message: bounded_single_line(&self.message, MAX_DELEGATION_DETAIL_BYTES),
-        }
+    pub fn outcome(self) -> ServiceOutcome {
+        ServiceOutcome::failed(
+            self.code,
+            bounded_single_line(&self.message, MAX_DELEGATION_DETAIL_BYTES),
+        )
     }
 }
 
@@ -302,128 +302,181 @@ impl<'a> Caller<'a> {
     }
 }
 
-/// Execute one native delegation request for an authenticated invocation.
+/// Answer one native delegation call of an authenticated invocation.
 pub async fn invocation(
     state: &Arc<ServerState>,
     caller: Caller<'_>,
-    request: ToolInvocationServiceRequest,
-) -> ToolInvocationServiceResolution {
-    if request.interface_id != contract::INTERFACE_ID_STR
-        || request
-            .route_id
-            .as_deref()
-            .is_some_and(|route| route != contract::INTERFACE_ID_STR)
-    {
-        return ToolInvocationServiceResolution::Unsupported;
-    }
-    if request.invocation_id != caller.invocation_id || caller.cancel_state.is_cancelled() {
-        return ToolInvocationServiceResolution::Cancelled;
+    call: &NestedCall,
+) -> ServiceOutcome {
+    if caller.cancel_state.is_cancelled() {
+        return ServiceOutcome::Cancelled;
     }
     if let Err(failure) =
         crate::session_operations::require_selected_location(state, caller.session_id).await
     {
-        return ToolInvocationServiceResolution::Failed {
-            code: failure.code,
-            message: failure.message,
-        };
+        return ServiceOutcome::failed(failure.code, failure.message);
     }
-    let operation = request.operation.as_str();
-    let payload = request.payload;
+    let operation = call.operation.as_str();
     let outcome = match operation {
         _ if operation == contract::OP_DELEGATE.as_str() => {
-            serve::<client::DelegateEndpoint, _, _>(payload, |input| delegate(state, caller, input))
+            serve::<client::DelegateEndpoint, _, _>(call, |input| delegate(state, caller, input))
                 .await
         }
         _ if operation == contract::OP_CONTINUE_CHILD.as_str() => {
-            serve::<client::ContinueChildEndpoint, _, _>(payload, |input| {
+            serve::<client::ContinueChildEndpoint, _, _>(call, |input| {
                 continue_child(state, caller, input)
             })
             .await
         }
         _ if operation == contract::OP_RESULT.as_str() => {
-            serve::<client::ResultEndpoint, _, _>(payload, |input| result(state, caller, input))
-                .await
+            serve::<client::ResultEndpoint, _, _>(call, |input| result(state, caller, input)).await
         }
         _ if operation == contract::OP_WAIT.as_str() => {
-            serve::<client::WaitEndpoint, _, _>(payload, |input| wait(state, caller, input)).await
+            serve::<client::WaitEndpoint, _, _>(call, |input| wait(state, caller, input)).await
         }
         _ if operation == contract::OP_RESPOND.as_str() => {
-            serve::<client::RespondEndpoint, _, _>(payload, |input| {
+            serve::<client::RespondEndpoint, _, _>(call, |input| {
                 crate::delegated_prompts::respond(state, caller, input)
             })
             .await
         }
         _ if operation == contract::OP_INTERRUPT.as_str() => {
-            serve::<client::InterruptEndpoint, _, _>(payload, |input| {
-                interrupt(state, caller, input)
-            })
-            .await
+            serve::<client::InterruptEndpoint, _, _>(call, |input| interrupt(state, caller, input))
+                .await
         }
         _ if operation == contract::OP_CONTEXT.as_str() => {
-            serve::<client::ContextEndpoint, _, _>(payload, |input| context(state, caller, input))
+            serve::<client::ContextEndpoint, _, _>(call, |input| context(state, caller, input))
                 .await
         }
         _ if operation == contract::OP_ENQUEUE.as_str() => {
-            serve::<client::EnqueueEndpoint, _, _>(payload, |input| {
+            serve::<client::EnqueueEndpoint, _, _>(call, |input| {
                 crate::delegation_queue::enqueue(state, caller, input)
             })
             .await
         }
         _ if operation == contract::OP_QUEUE.as_str() => {
-            serve::<client::QueueEndpoint, _, _>(payload, |input| {
+            serve::<client::QueueEndpoint, _, _>(call, |input| {
                 crate::delegation_queue::queue(state, caller, input)
             })
             .await
         }
         _ if operation == contract::OP_DEQUEUE.as_str() => {
-            serve::<client::DequeueEndpoint, _, _>(payload, |input| {
+            serve::<client::DequeueEndpoint, _, _>(call, |input| {
                 crate::delegation_queue::dequeue(state, caller, input)
             })
             .await
         }
         _ if operation == contract::OP_DISPATCH.as_str() => {
-            serve::<client::DispatchEndpoint, _, _>(payload, |input| {
+            serve::<client::DispatchEndpoint, _, _>(call, |input| {
                 crate::delegation_queue::dispatch(state, caller, input)
             })
             .await
         }
         _ if operation == contract::OP_LEDGER.as_str() => {
-            serve::<client::LedgerEndpoint, _, _>(payload, |input| {
+            serve::<client::LedgerEndpoint, _, _>(call, |input| {
                 crate::outcome_ledger::ledger(state, caller, input)
             })
             .await
         }
-        _ => return ToolInvocationServiceResolution::Unsupported,
+        _ => return ServiceOutcome::Unsupported,
     };
-    match outcome {
-        Ok(payload) => ToolInvocationServiceResolution::Responded { payload },
-        Err(failure) => failure.resolution(),
-    }
+    outcome.unwrap_or_else(Failure::outcome)
 }
 
-/// Serve one operation `E`: read the domain request its generated request frame (as JSON)
-/// carries, run `operation`, and answer `E`'s generated response (as JSON).
-async fn serve<E, F, Fut>(
-    payload: serde_json::Value,
-    operation: F,
-) -> Result<serde_json::Value, Failure>
+/// Serve one operation `E`: read the domain request `call` carries, run `operation` and answer
+/// its domain response.
+async fn serve<E, F, Fut>(call: &NestedCall, operation: F) -> Result<ServiceOutcome, Failure>
 where
     E: Operation,
-    E::Request: serde::de::DeserializeOwned,
-    E::Response: serde::Serialize,
     F: FnOnce(E::Asked) -> Fut,
-    Fut: std::future::Future<Output = Result<E::Answer, Failure>>,
+    Fut: Future<Output = Result<E::Answer, Failure>>,
 {
-    let input = serde_json::from_value::<E::Request>(payload)
+    let input = call
+        .read::<E>()
         .map(E::asked)
-        .map_err(|_| Failure::new("native_delegation_invalid_request", "invalid request"))?;
+        .ok_or_else(|| Failure::new("native_delegation_invalid_request", "invalid request"))?;
     let answer = operation(input).await?;
-    serde_json::to_value(E::response(answer)).map_err(|_| {
-        Failure::new(
-            "native_delegation_unavailable",
-            "response could not be encoded",
-        )
-    })
+    Ok(ServiceOutcome::answer::<E>(&E::response(answer)))
+}
+
+/// Delegation calls named by their operation and carrying JSON, as the tests of this crate
+/// write them.
+#[cfg(test)]
+pub mod by_name {
+    use super::{Arc, Caller, NestedCall, ServerState, ServiceOutcome, client};
+    use bmux_plugin_sdk::TypedServiceEndpoint;
+    use futures::future::BoxFuture;
+    use serde::{Serialize, de::DeserializeOwned};
+    use serde_json::Value;
+
+    /// The JSON form of a [`ServiceOutcome`].
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Answer {
+        Responded { payload: Value },
+        Failed { code: String, message: String },
+        Cancelled,
+        Unsupported,
+    }
+
+    /// Call `operation` with `request`. A request that is not the operation's is sent as a
+    /// frame that is not either.
+    pub fn invocation<'a>(
+        state: &'a Arc<ServerState>,
+        caller: Caller<'a>,
+        operation: impl Into<String>,
+        request: Value,
+    ) -> BoxFuture<'a, Answer> {
+        let operation = operation.into();
+        Box::pin(async move { dispatch(state, caller, &operation, request).await })
+    }
+
+    async fn dispatch(
+        state: &Arc<ServerState>,
+        caller: Caller<'_>,
+        operation: &str,
+        request: Value,
+    ) -> Answer {
+        macro_rules! dispatch {
+            ($($endpoint:ident)+) => {
+                $(if operation == client::$endpoint::OPERATION.as_str() {
+                    return ask::<client::$endpoint>(state, caller, request).await;
+                })+
+            };
+        }
+        dispatch!(
+            DelegateEndpoint ContinueChildEndpoint ResultEndpoint WaitEndpoint RespondEndpoint
+            InterruptEndpoint ContextEndpoint EnqueueEndpoint QueueEndpoint DequeueEndpoint
+            DispatchEndpoint LedgerEndpoint
+        );
+        panic!("unknown delegation operation {operation}")
+    }
+
+    async fn ask<E>(state: &Arc<ServerState>, caller: Caller<'_>, request: Value) -> Answer
+    where
+        E: TypedServiceEndpoint<Request: DeserializeOwned, Response: DeserializeOwned + Serialize>,
+    {
+        let frame = serde_json::json!({ "request": request });
+        let call = serde_json::from_value(frame).map_or_else(
+            |_| NestedCall {
+                interface_id: E::INTERFACE_ID.as_str().to_owned(),
+                operation: E::OPERATION.as_str().to_owned(),
+                request: Vec::new(),
+            },
+            |request| NestedCall::new::<E>(&request).unwrap(),
+        );
+        match Box::pin(super::invocation(state, caller, &call)).await {
+            ServiceOutcome::Responded { response } => {
+                let response =
+                    bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response).unwrap();
+                Answer::Responded {
+                    payload: serde_json::to_value(response).unwrap(),
+                }
+            }
+            ServiceOutcome::Failed { code, message } => Answer::Failed { code, message },
+            ServiceOutcome::Cancelled => Answer::Cancelled,
+            ServiceOutcome::Unsupported => Answer::Unsupported,
+        }
+    }
 }
 
 /// The delegation intent retained in `session_id`'s canonical creation, with its parent.
@@ -2901,8 +2954,8 @@ mod tests {
 
     #[test]
     fn failure_details_are_bounded_single_lines() {
-        let resolution = Failure::new("code", format!("line\n{}", "x".repeat(4096))).resolution();
-        let ToolInvocationServiceResolution::Failed { message, .. } = resolution else {
+        let resolution = Failure::new("code", format!("line\n{}", "x".repeat(4096))).outcome();
+        let ServiceOutcome::Failed { message, .. } = resolution else {
             panic!("expected a failure");
         };
         assert!(message.len() <= MAX_DELEGATION_DETAIL_BYTES);

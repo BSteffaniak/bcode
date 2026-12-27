@@ -1,7 +1,4 @@
 use super::*;
-use bcode_plugin_sdk::{ProductHostBridge, ServiceBridgeError, ServiceCancellation};
-use bcode_tool::ToolInvocationServiceResolution;
-use std::sync::Arc;
 
 /// File in a fixture's artifact directory that, while it exists, is the supervisors' clock
 /// (milliseconds since the Unix epoch) for that fixture's job deadlines.
@@ -28,7 +25,7 @@ fn supervisor_process() {
     }
 }
 
-/// Host side of the registration bridge: accepts (or refuses) and records job identifiers.
+/// Accepts (or refuses) and records job identifiers.
 #[derive(Debug, Default)]
 struct FakeHost {
     refuse: bool,
@@ -39,48 +36,27 @@ struct FakeHost {
     message_waiting: std::sync::atomic::AtomicBool,
 }
 
-impl ProductHostBridge for FakeHost {
-    fn request(
-        &self,
-        request: &ServiceBridgeRequest,
-    ) -> Result<ServiceBridgeResponse, ServiceBridgeError> {
-        let ServiceBridgeRequest::InvokeService(request) = request;
-        assert_eq!(request.interface_id, host_contract::INTERFACE_ID_STR);
-        if request.operation == host_contract::OP_INPUT_WAITING.as_str() {
-            let waiting = self
-                .message_waiting
-                .load(std::sync::atomic::Ordering::SeqCst);
-            return Ok(ServiceBridgeResponse::Service(
-                ToolInvocationServiceResolution::Responded {
-                    payload: json!({ "waiting": waiting }),
-                },
-            ));
-        }
-        assert_eq!(request.operation, host_contract::OP_REGISTER.as_str());
-        let host_contract::client::RegisterRequest { request: register } =
-            serde_json::from_value(request.payload.clone()).unwrap();
+impl JobHost for FakeHost {
+    fn register(&self, job_id: &str, holds_turn: bool) -> Result<(), String> {
         if self.refuse {
-            return Ok(ServiceBridgeResponse::Service(
-                ToolInvocationServiceResolution::Failed {
-                    code: "registration_refused".into(),
-                    message: "too many jobs".into(),
-                },
-            ));
+            return Err("the host refused the background job: too many jobs".to_owned());
         }
-        if register.holds_turn == Some(false) {
-            self.released.lock().unwrap().push(register.job_id.clone());
+        if !holds_turn {
+            self.released.lock().unwrap().push(job_id.to_owned());
         }
-        self.registered.lock().unwrap().push(register.job_id);
-        Ok(ServiceBridgeResponse::Service(
-            ToolInvocationServiceResolution::Responded { payload: json!({}) },
-        ))
+        self.registered.lock().unwrap().push(job_id.to_owned());
+        Ok(())
+    }
+
+    fn input_waiting(&self) -> bool {
+        self.message_waiting
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
 struct Fixture {
     dir: tempfile::TempDir,
-    host: Arc<FakeHost>,
-    bridge: ServiceBridge,
+    host: FakeHost,
     /// The job table of the current "daemon"; [`Fixture::restart`] replaces it.
     jobs: BackgroundJobs,
     supervisor: PathBuf,
@@ -134,14 +110,9 @@ impl Fixture {
     }
 
     fn with_host(host: FakeHost) -> Self {
-        let host = Arc::new(host);
         let dir = tempfile::tempdir().unwrap();
         let supervisor = supervisor_shell(dir.path());
         Self {
-            bridge: ServiceBridge::from_owned(
-                Arc::clone(&host) as Arc<dyn ProductHostBridge>,
-                ServiceCancellation::default(),
-            ),
             dir,
             host,
             jobs: BackgroundJobs::default(),
@@ -187,8 +158,7 @@ impl Fixture {
         let response = self.jobs.start(
             &Owner {
                 session_id: session,
-                invocation_id: "call-1",
-                bridge: &self.bridge,
+                host: &self.host,
                 artifact_dir: self.dir.path(),
                 holds_turn: true,
             },
@@ -228,19 +198,12 @@ impl Fixture {
         value
     }
 
-    const fn caller(&self) -> Caller<'_> {
-        Caller {
-            invocation_id: "call-1",
-            bridge: &self.bridge,
-        }
-    }
-
     fn job(&self, session: &str, arguments: serde_json::Value) -> serde_json::Value {
         let arguments: JobArguments = serde_json::from_value(arguments).unwrap();
         let response = self.jobs.job_tool(
             session,
             Some(self.artifacts()),
-            &self.caller(),
+            &self.host,
             &arguments,
             &never,
         );
@@ -346,14 +309,14 @@ fn notification_text(status: &StatusResponse) -> &str {
 #[derive(Clone)]
 struct HeldClock {
     held_at: Instant,
-    released: Arc<std::sync::atomic::AtomicBool>,
+    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HeldClock {
     fn new() -> Self {
         Self {
             held_at: Instant::now(),
-            released: Arc::default(),
+            released: std::sync::Arc::default(),
         }
     }
 
@@ -497,10 +460,9 @@ fn waits_are_bounded_and_cancellable_without_killing_the_job() {
     assert!(note.contains("Do not wait for it again"), "{note}");
     let arguments: JobArguments =
         serde_json::from_value(json!({"job_id": id, "action": "wait"})).unwrap();
-    let cancelled =
-        fixture
-            .jobs
-            .job_tool("session-a", None, &fixture.caller(), &arguments, &|| true);
+    let cancelled = fixture
+        .jobs
+        .job_tool("session-a", None, &fixture.host, &arguments, &|| true);
     assert!(started.elapsed() < Duration::from_secs(5));
     let cancelled: serde_json::Value = serde_json::from_str(&cancelled.output).unwrap();
     assert_eq!(cancelled["state"], "running");

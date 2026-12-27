@@ -141,7 +141,7 @@ impl Fixture {
         let session = SessionId::new();
         let cancel_state = TurnCancelState::default();
         let call = |operation: &str, payload: serde_json::Value| {
-            native_delegation::invocation(
+            native_delegation::by_name::invocation(
                 &state,
                 native_delegation::Caller {
                     session_id: parent,
@@ -149,14 +149,8 @@ impl Fixture {
                     invocation_id: "setup",
                     cancel_state: &cancel_state,
                 },
-                ToolInvocationServiceRequest {
-                    request_id: "setup".into(),
-                    invocation_id: "setup".into(),
-                    route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
-                    interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
-                    operation: operation.into(),
-                    payload: serde_json::json!({ "request": payload }),
-                },
+                operation.to_owned(),
+                payload,
             )
         };
         let request = NativeDelegateRequest {
@@ -179,7 +173,10 @@ impl Fixture {
         )
         .await;
         assert!(
-            matches!(delegated, ToolInvocationServiceResolution::Responded { .. }),
+            matches!(
+                delegated,
+                native_delegation::by_name::Answer::Responded { .. }
+            ),
             "{delegated:?}"
         );
         let waited = call(
@@ -192,7 +189,7 @@ impl Fixture {
         )
         .await;
         assert!(
-            matches!(waited, ToolInvocationServiceResolution::Responded { .. }),
+            matches!(waited, native_delegation::by_name::Answer::Responded { .. }),
             "{waited:?}"
         );
         Self {
@@ -202,30 +199,16 @@ impl Fixture {
         }
     }
 
-    fn register(&self, job_id: &str) -> ToolInvocationServiceResolution {
+    fn register(&self, job_id: &str) -> bool {
         self.register_holding(job_id, None)
     }
 
-    fn register_holding(
-        &self,
-        job_id: &str,
-        holds_turn: Option<bool>,
-    ) -> ToolInvocationServiceResolution {
-        register(
-            &self.state,
-            self.session,
-            PLUGIN,
-            &ToolInvocationServiceRequest {
-                invocation_id: "call".into(),
-                request_id: format!("register-{job_id}"),
-                route_id: None,
-                interface_id: host_contract::INTERFACE_ID_STR.into(),
-                operation: host_contract::OP_REGISTER.as_str().into(),
-                payload: serde_json::json!({
-                    "request": { "job_id": job_id, "holds_turn": holds_turn }
-                }),
-            },
-        )
+    fn register_holding(&self, job_id: &str, holds_turn: Option<bool>) -> bool {
+        let request = RegisterRequest {
+            job_id: job_id.into(),
+            holds_turn,
+        };
+        register(&self.state, self.session, PLUGIN, request).is_ok()
     }
 
     fn registry(&self) -> std::path::PathBuf {
@@ -289,18 +272,11 @@ async fn notifications(state: &ServerState, session_id: SessionId) -> Vec<Submis
     records
 }
 
-fn responded(resolution: &ToolInvocationServiceResolution) -> bool {
-    matches!(
-        resolution,
-        ToolInvocationServiceResolution::Responded { .. }
-    )
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_exit_is_delivered_once_to_the_session_that_owns_the_job() {
     let fixture = Box::pin(Fixture::new()).await;
     set_job("job-exit", StatusResponse::Running);
-    assert!(responded(&fixture.register("job-exit")));
+    assert!(fixture.register("job-exit"));
     assert_eq!(fixture.state.background_jobs.active_count(), 1);
     // A running job is followed, not reported.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -319,7 +295,7 @@ async fn an_exit_is_delivered_once_to_the_session_that_owns_the_job() {
     assert!(records[0].submission.text.contains("status 0"));
 
     // Reporting the same exit again (as a repeated registration would) delivers nothing new.
-    assert!(responded(&fixture.register("job-exit")));
+    assert!(fixture.register("job-exit"));
     fixture.until_unfollowed("job-exit").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
@@ -334,13 +310,13 @@ async fn an_exit_is_delivered_once_to_the_session_that_owns_the_job() {
 async fn unknown_and_already_reported_jobs_send_nothing() {
     let fixture = Box::pin(Fixture::new()).await;
     // Not known to the plugin, as after a daemon restart.
-    assert!(responded(&fixture.register("job-forgotten")));
+    assert!(fixture.register("job-forgotten"));
     // Exited, but the plugin declines because the session already learned of the exit.
     set_job(
         "job-reported",
         StatusResponse::Exited { notification: None },
     );
-    assert!(responded(&fixture.register("job-reported")));
+    assert!(fixture.register("job-reported"));
     fixture.until_unfollowed("job-forgotten").await;
     fixture.until_unfollowed("job-reported").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -355,7 +331,7 @@ async fn unknown_and_already_reported_jobs_send_nothing() {
 async fn ending_the_session_terminates_its_jobs() {
     let fixture = Box::pin(Fixture::new()).await;
     set_job("job-owned", StatusResponse::Running);
-    assert!(responded(&fixture.register("job-owned")));
+    assert!(fixture.register("job-owned"));
     // Another session's job is left alone.
     let other = SessionId::new();
     set_job("job-other", StatusResponse::Running);
@@ -412,7 +388,7 @@ fn registrations_are_unique_and_bounded() {
 async fn registrations_survive_a_restart_and_an_exit_is_delivered_once() {
     let fixture = Box::pin(Fixture::new()).await;
     set_job("job-durable", StatusResponse::Running);
-    assert!(responded(&fixture.register("job-durable")));
+    assert!(fixture.register("job-durable"));
     let registration = fixture.registration_path("job-durable");
     assert!(registration.exists());
     // Requests name the session's artifact directory, where the plugin keeps the job.
@@ -532,7 +508,7 @@ async fn jobs_of_sessions_deleted_while_down_are_terminated_at_startup() {
 async fn ending_the_session_removes_the_registrations_of_its_jobs() {
     let fixture = Box::pin(Fixture::new()).await;
     set_job("job-registered", StatusResponse::Running);
-    assert!(responded(&fixture.register("job-registered")));
+    assert!(fixture.register("job-registered"));
     assert!(fixture.registration_path("job-registered").exists());
     end_session(&fixture.state, fixture.session).await;
     assert!(!fixture.registration_path("job-registered").exists());
@@ -600,7 +576,7 @@ async fn a_turn_sleeps_until_its_job_reports_and_wakes_for_the_user() {
     let fixture = Box::pin(Fixture::new()).await;
     let (answers, finished) = answers_and_finished(&fixture).await;
     set_job("job-sleep", StatusResponse::Running);
-    assert!(responded(&fixture.register("job-sleep")));
+    assert!(fixture.register("job-sleep"));
     submit(&fixture, "echo-all start", false).await;
     until(&fixture, "the model answers", (answers + 1, finished)).await;
     // The turn stays open and asks the model nothing.
@@ -634,13 +610,11 @@ async fn a_job_left_running_does_not_hold_the_turn() {
     let fixture = Box::pin(Fixture::new()).await;
     let (answers, finished) = answers_and_finished(&fixture).await;
     set_job("job-server", StatusResponse::Running);
-    assert!(responded(&fixture.register("job-server")));
+    assert!(fixture.register("job-server"));
     submit(&fixture, "echo-all start", false).await;
     until(&fixture, "the model answers", (answers + 1, finished)).await;
     // Released while the turn sleeps on it.
-    assert!(responded(
-        &fixture.register_holding("job-server", Some(false))
-    ));
+    assert!(fixture.register_holding("job-server", Some(false)));
     until(&fixture, "the turn ends", (answers + 1, finished + 1)).await;
     assert!(
         fixture
@@ -658,7 +632,7 @@ async fn queued_input_runs_while_the_job_continues() {
     let fixture = Box::pin(Fixture::new()).await;
     let (answers, finished) = answers_and_finished(&fixture).await;
     set_job("job-queued", StatusResponse::Running);
-    assert!(responded(&fixture.register("job-queued")));
+    assert!(fixture.register("job-queued"));
     submit(&fixture, "echo-all first", false).await;
     until(&fixture, "the model answers", (answers + 1, finished)).await;
     submit(&fixture, "echo-all second", false).await;
@@ -674,7 +648,7 @@ async fn an_open_ledger_item_continues_the_turn_until_it_pauses_visibly() {
     let fixture = Box::pin(Fixture::new()).await;
     let (answers, finished) = answers_and_finished(&fixture).await;
     let cancel_state = TurnCancelState::default();
-    let recorded = native_delegation::invocation(
+    let recorded = native_delegation::by_name::invocation(
         &fixture.state,
         native_delegation::Caller {
             session_id: fixture.session,
@@ -682,19 +656,19 @@ async fn an_open_ledger_item_continues_the_turn_until_it_pauses_visibly() {
             invocation_id: "ledger",
             cancel_state: &cancel_state,
         },
-        ToolInvocationServiceRequest {
-            request_id: "ledger".into(),
-            invocation_id: "ledger".into(),
-            route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
-            interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
-            operation: native_delegation_contract::OP_LEDGER.as_str().into(),
-            payload: serde_json::json!({ "request": {
-                "changes": [{"action": "add", "id": "docs", "text": "write the docs"}],
-            }}),
-        },
+        native_delegation_contract::OP_LEDGER.as_str(),
+        serde_json::json!({
+            "changes": [{"action": "add", "id": "docs", "text": "write the docs"}],
+        }),
     )
     .await;
-    assert!(responded(&recorded), "{recorded:?}");
+    assert!(
+        matches!(
+            recorded,
+            native_delegation::by_name::Answer::Responded { .. }
+        ),
+        "{recorded:?}"
+    );
     submit(&fixture, "echo-all start", false).await;
     // The first answer and three continuations, all in one turn.
     until(&fixture, "the turn pauses", (answers + 4, finished + 1)).await;
@@ -744,7 +718,7 @@ async fn an_exit_whose_delivery_failed_is_delivered_once_by_the_same_daemon() {
     let fixture = Box::pin(Fixture::new()).await;
     // Delivery refuses an empty notification.
     set_job("job-retry", exited(" "));
-    assert!(responded(&fixture.register("job-retry")));
+    assert!(fixture.register("job-retry"));
     fixture.until_unfollowed("job-retry").await;
     let registration = fixture.registration_path("job-retry");
     assert!(registration.exists(), "a released job stays registered");
@@ -814,7 +788,7 @@ async fn a_running_daemon_takes_over_the_job_of_one_that_ended() {
 async fn a_job_that_can_never_be_reported_is_shown_in_its_session() {
     let fixture = Box::pin(Fixture::new()).await;
     set_job("job-undeliverable", exited(" "));
-    assert!(responded(&fixture.register("job-undeliverable")));
+    assert!(fixture.register("job-undeliverable"));
     // No plugin answers for this one.
     let silent = Registration {
         version: REGISTRATION_VERSION,

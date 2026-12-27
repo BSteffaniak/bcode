@@ -18,46 +18,35 @@ fn supervisor_process() {
 }
 
 use bcode_plugin_sdk::background_job::contract::v1::BackgroundJob as _;
+use bcode_plugin_sdk::background_job::host_contract::client::RegisterEndpoint;
 use bcode_plugin_sdk::background_job::{JobRequest, StatusResponse};
+use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
 use bcode_plugin_sdk::{
-    NativeServiceContext, PluginConfigContext, ProductHostBridge, ServiceBridge,
-    ServiceBridgeError, ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation,
-    ServiceEventEmitter, ServiceRequest,
+    InvocationHost, InvocationHostPort, NativeServiceContext, NestedCall, PluginConfigContext,
+    ServiceBridge, ServiceCancellation, ServiceEventEmitter, ServiceOutcome, ServiceRequest,
 };
 use bcode_shell_plugin::ShellPlugin;
 use bcode_tool::contract::v2::Tool as _;
 use bcode_tool::{
-    ToolHostContextEntry, ToolInvocationDescriptor, ToolInvocationRequest,
-    ToolInvocationServiceResolution, ToolPreparationRequest,
+    ToolHostContextEntry, ToolInvocationDescriptor, ToolInvocationRequest, ToolPreparationRequest,
 };
 use bmux_plugin_sdk::author::Call;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Records which invocation registered which job.
+/// Records the jobs that are registered.
 #[derive(Debug, Default)]
 struct FakeHost {
-    registered: Mutex<Vec<(String, String)>>,
+    registered: Mutex<Vec<String>>,
 }
 
-impl ProductHostBridge for FakeHost {
-    fn request(
-        &self,
-        request: &ServiceBridgeRequest,
-    ) -> Result<ServiceBridgeResponse, ServiceBridgeError> {
-        let ServiceBridgeRequest::InvokeService(request) = request;
-        self.registered.lock().unwrap().push((
-            request.invocation_id.clone(),
-            request.payload["request"]["job_id"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
-        ));
-        Ok(ServiceBridgeResponse::Service(
-            ToolInvocationServiceResolution::Responded {
-                payload: Value::Null,
-            },
+impl InvocationHost for FakeHost {
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        let asked = call.read::<RegisterEndpoint>().expect("a registration");
+        self.registered.lock().unwrap().push(asked.request.job_id);
+        Box::pin(std::future::ready(
+            ServiceOutcome::answer::<RegisterEndpoint>(&()),
         ))
     }
 }
@@ -77,11 +66,11 @@ fn context(host: &Arc<FakeHost>) -> NativeServiceContext {
         },
         events: ServiceEventEmitter::default(),
         cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::from_owned(
-            Arc::clone(host) as Arc<dyn ProductHostBridge>,
+        bridge: ServiceBridge::default(),
+        host: InvocationHostPort::serving(
+            Arc::clone(host) as Arc<dyn InvocationHost>,
             ServiceCancellation::default(),
         ),
-        host: bcode_plugin_sdk::InvocationHostPort::default(),
         transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
     }
 }
@@ -221,7 +210,7 @@ fn background_runs_use_the_session_workspace_artifacts_and_host_registration() {
     // Registered by the invocation that started it.
     assert_eq!(
         *session.host.registered.lock().unwrap(),
-        vec![("call-1".to_owned(), job_id.clone())]
+        vec![job_id.clone()]
     );
 
     std::fs::write(&gate, b"").unwrap();

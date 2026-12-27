@@ -25,10 +25,10 @@ use bcode_harness_models::{
     HarnessTerminalDisposition, MAX_HARNESS_ID_BYTES, MAX_HARNESS_OBSERVATIONS,
     MAX_HARNESS_TEXT_BYTES,
 };
+use bcode_plugin_sdk::InvocationHostPort;
 use bcode_plugin_sdk::managed_session::{
-    CallOperation, DELEGATED_BINDING, DELEGATED_HISTORY, ManagedDelegationBinding,
-    ManagedDelegationBindingRequest, ManagedDelegationBindingResponse,
-    ManagedDelegationHistoryRequest,
+    CallOperation, ManagedDelegationBinding, ManagedDelegationBindingRequest,
+    ManagedDelegationHistoryRequest, ManagedSessionCall, contract::client,
 };
 use bcode_session_models::SessionId;
 use serde::{Deserialize, Serialize};
@@ -398,32 +398,6 @@ impl SimpleInvocation {
         }
     }
 
-    /// Managed-session application operations this invocation may request.
-    #[must_use]
-    pub fn required_operations(&self) -> Vec<&'static str> {
-        let binding = DELEGATED_BINDING.as_str();
-        let history = DELEGATED_HISTORY.as_str();
-        match self {
-            Self::Delegate(_) => vec![
-                binding,
-                CallOperation::Start.as_str(),
-                CallOperation::Followup.as_str(),
-            ],
-            Self::Continue(_) => vec![binding, history, CallOperation::Followup.as_str()],
-            Self::Result(_) => vec![history],
-            Self::Respond(_) => vec![binding, CallOperation::Respond.as_str()],
-            Self::Interrupt(_) => vec![binding, CallOperation::Interrupt.as_str()],
-            // Native-only invocations need no external managed-session route.
-            Self::Wait(_)
-            | Self::Context(_)
-            | Self::Enqueue(_)
-            | Self::Queue(_)
-            | Self::Dequeue(_)
-            | Self::Dispatch(_)
-            | Self::Ledger(_) => Vec::new(),
-        }
-    }
-
     /// Whether this invocation only reads (and drains observations); all others mutate.
     #[must_use]
     pub const fn read_only(&self) -> bool {
@@ -531,7 +505,7 @@ pub enum CallFailure {
     },
     /// The application answered with a typed harness failure.
     Harness(bcode_harness_models::HarnessFailure),
-    /// The bridge failed, timed out or was cancelled; outcome is unknown.
+    /// The call was cancelled or its answer was lost; outcome is unknown.
     Unknown,
     /// The response did not satisfy the expected correlation or bounds.
     Invalid,
@@ -562,16 +536,6 @@ impl CallFailure {
             Self::HostDetail { .. } => false,
         }
     }
-}
-
-/// Bounded request/reply access to a managed-session or native delegation route.
-pub trait ManagedApplication {
-    /// Send one request over the route and return its `Responded` payload.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CallFailure`] for host refusal, bridge loss or malformed responses.
-    fn call(&self, operation: &str, payload: Value) -> Result<Value, CallFailure>;
 }
 
 /// Model-facing tool outcome: bounded JSON text and an error flag.
@@ -733,19 +697,20 @@ fn managed_request(child: Option<&str>, parent: Option<&str>, request: &HarnessR
     })
 }
 
-fn harness_call(
-    app: &dyn ManagedApplication,
+/// Ask the host to perform `operation` as `payload` describes, once.
+///
+/// A mutation whose answer was lost is never repeated; the retained IDs reconcile it.
+pub async fn harness_call(
+    host: &InvocationHostPort,
     operation: CallOperation,
     payload: Value,
 ) -> Result<HarnessServiceResponse, CallFailure> {
-    let request: HarnessRequest =
-        serde_json::from_value(payload["harness"].clone()).map_err(|_| CallFailure::Invalid)?;
     let payload =
         crate::call::validated_payload(operation, payload).map_err(|_| CallFailure::Invalid)?;
-    let response = app.call(operation.as_str(), payload)?;
-    crate::call::bounded_response(&response).map_err(|_| CallFailure::Invalid)?;
-    let response: HarnessServiceResponse =
-        serde_json::from_value(response).map_err(|_| CallFailure::Invalid)?;
+    let call: ManagedSessionCall =
+        serde_json::from_value(payload).map_err(|_| CallFailure::Invalid)?;
+    let request = call.harness.clone();
+    let response = crate::call::managed(host, operation, call).await?;
     response
         .validate_for(&request)
         .map_err(|_| CallFailure::Invalid)?;
@@ -755,28 +720,23 @@ fn harness_call(
     Ok(response)
 }
 
-fn binding(
-    app: &dyn ManagedApplication,
+async fn binding(
+    host: &InvocationHostPort,
     session_id: &str,
 ) -> Result<Option<ManagedDelegationBinding>, CallFailure> {
     let request = ManagedDelegationBindingRequest {
         session_id: session_id.to_owned(),
     };
-    let value = app.call(
-        DELEGATED_BINDING.as_str(),
-        serde_json::to_value(&request).map_err(|_| CallFailure::Invalid)?,
-    )?;
-    crate::call::bounded_response(&value).map_err(|_| CallFailure::Invalid)?;
-    let response: ManagedDelegationBindingResponse =
-        serde_json::from_value(value).map_err(|_| CallFailure::Invalid)?;
+    let ask = client::DelegatedBindingRequest { request };
+    let response = crate::call::invoke::<client::DelegatedBindingEndpoint>(host, &ask).await?;
     response
-        .validate_for(&request)
+        .validate_for(&ask.request)
         .map_err(|_| CallFailure::Invalid)?;
     Ok(response.binding)
 }
 
-fn history(
-    app: &dyn ManagedApplication,
+async fn history(
+    host: &InvocationHostPort,
     session_id: &str,
     after: Option<String>,
     limit: u16,
@@ -787,14 +747,9 @@ fn history(
         limit,
     };
     request.validate().map_err(|_| CallFailure::Invalid)?;
-    let value = app.call(
-        DELEGATED_HISTORY.as_str(),
-        serde_json::to_value(&request).map_err(|_| CallFailure::Invalid)?,
-    )?;
-    crate::call::bounded_response(&value).map_err(|_| CallFailure::Invalid)?;
-    let page: HarnessObservationPage =
-        serde_json::from_value(value).map_err(|_| CallFailure::Invalid)?;
-    request
+    let ask = client::DelegatedHistoryRequest { request };
+    let page = crate::call::invoke::<client::DelegatedHistoryEndpoint>(host, &ask).await?;
+    ask.request
         .validate_page(&page)
         .map_err(|_| CallFailure::Invalid)?;
     Ok(page)
@@ -827,22 +782,24 @@ fn failure_output(session_id: Option<&str>, stage: &str, failure: &CallFailure) 
 
 /// Execute one simplified invocation against the managed application.
 #[must_use]
-pub fn execute(
-    app: &dyn ManagedApplication,
+pub async fn execute(
+    host: &InvocationHostPort,
     scope: &InvocationScope,
     invocation_id: &str,
     invocation: &SimpleInvocation,
     instance: Option<&HarnessInstance>,
 ) -> Outcome {
     match invocation {
-        SimpleInvocation::Delegate(input) => instance.map_or_else(
-            || Outcome::error(json!({"status":"failed","reason":"instance_unavailable"})),
-            |instance| delegate(app, scope, invocation_id, input, instance),
-        ),
-        SimpleInvocation::Continue(input) => continue_child(app, scope, invocation_id, input),
-        SimpleInvocation::Result(input) => result(app, input),
-        SimpleInvocation::Respond(input) => respond(app, scope, invocation_id, input),
-        SimpleInvocation::Interrupt(input) => interrupt(app, scope, invocation_id, input),
+        SimpleInvocation::Delegate(input) => match instance {
+            Some(instance) => delegate(host, scope, invocation_id, input, instance).await,
+            None => Outcome::error(json!({"status":"failed","reason":"instance_unavailable"})),
+        },
+        SimpleInvocation::Continue(input) => {
+            continue_child(host, scope, invocation_id, input).await
+        }
+        SimpleInvocation::Result(input) => result(host, input).await,
+        SimpleInvocation::Respond(input) => respond(host, scope, invocation_id, input).await,
+        SimpleInvocation::Interrupt(input) => interrupt(host, scope, invocation_id, input).await,
         SimpleInvocation::Wait(_)
         | SimpleInvocation::Context(_)
         | SimpleInvocation::Enqueue(_)
@@ -855,8 +812,8 @@ pub fn execute(
     }
 }
 
-fn delegate(
-    app: &dyn ManagedApplication,
+async fn delegate(
+    host: &InvocationHostPort,
     scope: &InvocationScope,
     invocation_id: &str,
     input: &DelegateInput,
@@ -866,7 +823,7 @@ fn delegate(
         DelegationIdentities::derive(scope, invocation_id, &instance.instance_id, &input.prompt);
     let child = ids.session_id.to_string();
     // Reconcile an exact retry of this invocation from canonical state before any open.
-    let target = match binding(app, &child) {
+    let target = match binding(host, &child).await {
         Ok(Some(existing)) => {
             if existing.instance != *instance {
                 return failure_output(
@@ -909,7 +866,7 @@ fn delegate(
                 },
             };
             let payload = managed_request(Some(&child), Some(&scope.parent_session_id), &request);
-            match harness_call(app, CallOperation::Start, payload) {
+            match harness_call(host, CallOperation::Start, payload).await {
                 Ok(HarnessServiceResponse {
                     kind: HarnessServiceResponseKind::Prepared { response: prepared },
                     ..
@@ -925,14 +882,16 @@ fn delegate(
         Err(failure) => return failure_output(Some(&child), "reconcile", &failure),
     };
     match submit(
-        app,
+        host,
         &child,
         target,
         instance,
         &ids.submission_id,
         &ids.attempt_id,
         &input.prompt,
-    ) {
+    )
+    .await
+    {
         Ok(()) => Outcome::ok(json!({
             "session_id": child,
             "instance_id": instance.instance_id,
@@ -944,8 +903,8 @@ fn delegate(
     }
 }
 
-fn submit(
-    app: &dyn ManagedApplication,
+async fn submit(
+    host: &InvocationHostPort,
     child: &str,
     target: HarnessSessionTarget,
     instance: &HarnessInstance,
@@ -971,7 +930,7 @@ fn submit(
         },
     };
     let payload = managed_request(Some(child), None, &request);
-    match harness_call(app, CallOperation::Followup, payload)? {
+    match harness_call(host, CallOperation::Followup, payload).await? {
         HarnessServiceResponse {
             kind: HarnessServiceResponseKind::Receipt { .. },
             ..
@@ -988,8 +947,8 @@ fn native_only(child: &str, field: &str) -> Outcome {
     }))
 }
 
-fn continue_child(
-    app: &dyn ManagedApplication,
+async fn continue_child(
+    host: &InvocationHostPort,
     scope: &InvocationScope,
     invocation_id: &str,
     input: &ContinueInput,
@@ -999,10 +958,10 @@ fn continue_child(
         return native_only(child, "steer");
     }
     // Commit any pending native observations first so a just-confirmed binding is current.
-    if let Err(failure) = history(app, child, None, 1) {
+    if let Err(failure) = history(host, child, None, 1).await {
         return failure_output(Some(child), "observe", &failure);
     }
-    let existing = match binding(app, child) {
+    let existing = match binding(host, child).await {
         Ok(Some(existing)) => existing,
         Ok(None) => {
             return Outcome::error(json!({
@@ -1022,14 +981,16 @@ fn continue_child(
     let submission_id = derived_id("delegate-continue", &parts);
     let attempt_id = derived_uuid(&[&parts[..], &["attempt"]].concat()).to_string();
     match submit(
-        app,
+        host,
         child,
         existing.target,
         &existing.instance,
         &submission_id,
         &attempt_id,
         &input.prompt,
-    ) {
+    )
+    .await
+    {
         Ok(()) => Outcome::ok(json!({
             "session_id": child,
             "status": "submitted",
@@ -1040,8 +1001,8 @@ fn continue_child(
     }
 }
 
-fn respond(
-    app: &dyn ManagedApplication,
+async fn respond(
+    host: &InvocationHostPort,
     scope: &InvocationScope,
     invocation_id: &str,
     input: &RespondInput,
@@ -1050,7 +1011,7 @@ fn respond(
     if input.answers.is_some() {
         return native_only(child, "answers");
     }
-    let existing = match binding(app, child) {
+    let existing = match binding(host, child).await {
         Ok(Some(existing)) => existing,
         Ok(None) => {
             return Outcome::error(
@@ -1101,10 +1062,11 @@ fn respond(
         },
     };
     let result = harness_call(
-        app,
+        host,
         CallOperation::Respond,
         managed_request(Some(child), None, &request),
-    );
+    )
+    .await;
     match result {
         Ok(_) => Outcome::ok(json!({
             "session_id": child,
@@ -1116,14 +1078,14 @@ fn respond(
     }
 }
 
-fn interrupt(
-    app: &dyn ManagedApplication,
+async fn interrupt(
+    host: &InvocationHostPort,
     scope: &InvocationScope,
     invocation_id: &str,
     input: &InterruptInput,
 ) -> Outcome {
     let child = input.session_id.as_str();
-    let existing = match binding(app, child) {
+    let existing = match binding(host, child).await {
         Ok(Some(existing)) => existing,
         Ok(None) => {
             return Outcome::error(
@@ -1154,10 +1116,11 @@ fn interrupt(
         },
     };
     let result = harness_call(
-        app,
+        host,
         CallOperation::Interrupt,
         managed_request(Some(child), None, &request),
-    );
+    )
+    .await;
     match result {
         Ok(_) => Outcome::ok(json!({
             "session_id": child,
@@ -1168,13 +1131,13 @@ fn interrupt(
     }
 }
 
-fn result(app: &dyn ManagedApplication, input: &ResultInput) -> Outcome {
+async fn result(host: &InvocationHostPort, input: &ResultInput) -> Outcome {
     let child = input.session_id.as_str();
     let mut summary = Summary::default();
     let mut cursor = input.after.clone();
     let mut more = false;
     for page_index in 0..MAX_HISTORY_PAGES {
-        let page = match history(app, child, cursor.clone(), HISTORY_PAGE) {
+        let page = match history(host, child, cursor.clone(), HISTORY_PAGE).await {
             Ok(page) => page,
             Err(failure) => return failure_output(Some(child), "history", &failure),
         };

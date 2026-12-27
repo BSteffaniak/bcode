@@ -26,11 +26,11 @@ use bcode_plugin_sdk::background_interaction::{
     Interaction, NO_COMPATIBLE_CONSUMER, OpenInteractions, OpenRequest, UNSUPPORTED, Withdrawal,
     host_contract,
 };
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 use bcode_session_models::{
     DurableInteractionKey, DurableInteractionQuery, DurableInteractionRecord, SessionId,
     ToolExchangeRequest, ToolExchangeResolution, ToolExchangeResponsePolicy,
 };
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -153,7 +153,7 @@ pub async fn open_background_interactions(
     interactions
 }
 
-/// The live invocation calling the host, verified by the bridge that received the request.
+/// The live invocation calling the host, as the host admitted it.
 #[derive(Clone, Copy)]
 pub struct Caller<'a> {
     pub session: SessionId,
@@ -173,12 +173,6 @@ impl<'a> Caller<'a> {
     }
 }
 
-/// Whether `request` asks for this host contract.
-#[must_use]
-pub fn owns(request: &ToolInvocationServiceRequest) -> bool {
-    request.interface_id == host_contract::INTERFACE_ID_STR
-}
-
 /// Why a request was refused: a stable code and a bounded message.
 struct Refusal(&'static str, String);
 
@@ -196,78 +190,70 @@ impl Refusal {
     }
 }
 
-/// Serve a live tool call's bridge request, which must name that call.
+/// Answer `call` of a live tool call.
 ///
-/// Runs in a task of its own. The caller polls bridge requests between other work of the call and
-/// drops them when the call ends, while opening and withdrawing hold interaction and turn locks
-/// and must not stop between the commit and its publication.
+/// Runs in a task of its own. The caller drops its open calls when the tool call ends, while
+/// opening and withdrawing hold interaction and turn locks and must not stop between the commit
+/// and its publication.
 pub async fn serve(
     state: &Arc<ServerState>,
     caller: Caller<'_>,
-    request: ToolInvocationServiceRequest,
+    call: NestedCall,
     cancel_state: &super::TurnCancelState,
-) -> ToolInvocationServiceResolution {
-    if request.invocation_id != caller.invocation
-        || request.route_id.is_some()
-        || cancel_state.is_cancelled()
-    {
-        return ToolInvocationServiceResolution::Cancelled;
+) -> ServiceOutcome {
+    if cancel_state.is_cancelled() {
+        return ServiceOutcome::Cancelled;
     }
     let (state, session) = (Arc::clone(state), caller.session);
     let (plugin, invocation_id) = (caller.plugin.to_owned(), caller.invocation.to_owned());
     tokio::spawn(async move {
         let caller = Caller::new(session, &plugin, &invocation_id);
-        Box::pin(invocation(&state, caller, request)).await
+        Box::pin(invocation(&state, caller, &call)).await
     })
     .await
-    .unwrap_or_else(|_| ToolInvocationServiceResolution::Failed {
-        code: "unavailable".to_owned(),
-        message: "the background interaction request failed".to_owned(),
+    .unwrap_or_else(|_| {
+        ServiceOutcome::failed("unavailable", "the background interaction request failed")
     })
 }
 
-/// Serve one `background-interaction-host/v1` request of a live invocation.
+/// Answer one `background-interaction-host/v1` call of a live invocation.
 async fn invocation(
     state: &Arc<ServerState>,
     caller: Caller<'_>,
-    request: ToolInvocationServiceRequest,
-) -> ToolInvocationServiceResolution {
+    call: &NestedCall,
+) -> ServiceOutcome {
     use host_contract::client;
-    fn decode<T: serde::de::DeserializeOwned>(payload: serde_json::Value) -> Result<T, Refusal> {
-        serde_json::from_value(payload)
-            .map_err(|_| Refusal::new("invalid_request", "invalid background interaction request"))
-    }
-    fn encode(value: impl serde::Serialize) -> Result<serde_json::Value, Refusal> {
-        serde_json::to_value(value)
-            .map_err(|_| Refusal::unavailable("the background interaction could not be encoded"))
-    }
-    let operation = request.operation.as_str();
     let answer = async {
-        if operation == host_contract::OP_OPEN.as_str() {
-            let client::OpenRequest { request } = decode(request.payload)?;
-            encode(open(state, caller, request).await?)
-        } else if operation == host_contract::OP_LIST.as_str() {
-            encode(list(state, caller).await)
-        } else if operation == host_contract::OP_READ.as_str() {
-            let client::ReadRequest { id } = decode(request.payload)?;
-            encode(read(state, caller, &id).await?)
-        } else if operation == host_contract::OP_WITHDRAW.as_str() {
-            let client::WithdrawRequest { id } = decode(request.payload)?;
-            encode(withdraw(state, caller, &id).await?)
-        } else {
-            Err(Refusal::new(
-                "unsupported_operation",
-                "unsupported background interaction operation",
+        if let Some(client::OpenRequest { request }) = call.read::<client::OpenEndpoint>() {
+            let opened = open(state, caller, request).await?;
+            Ok(ServiceOutcome::answer::<client::OpenEndpoint>(&opened))
+        } else if call.names::<client::ListEndpoint>() {
+            let listed = list(state, caller).await;
+            Ok(ServiceOutcome::answer::<client::ListEndpoint>(&listed))
+        } else if let Some(client::ReadRequest { id }) = call.read::<client::ReadEndpoint>() {
+            let interaction = read(state, caller, &id).await?;
+            Ok(ServiceOutcome::answer::<client::ReadEndpoint>(&interaction))
+        } else if let Some(client::WithdrawRequest { id }) = call.read::<client::WithdrawEndpoint>()
+        {
+            let withdrawal = withdraw(state, caller, &id).await?;
+            Ok(ServiceOutcome::answer::<client::WithdrawEndpoint>(
+                &withdrawal,
             ))
+        } else if call.names::<client::OpenEndpoint>()
+            || call.names::<client::ReadEndpoint>()
+            || call.names::<client::WithdrawEndpoint>()
+        {
+            Err(Refusal::new(
+                "invalid_request",
+                "invalid background interaction request",
+            ))
+        } else {
+            Ok(ServiceOutcome::Unsupported)
         }
     };
-    match Box::pin(answer).await {
-        Ok(payload) => ToolInvocationServiceResolution::Responded { payload },
-        Err(Refusal(code, message)) => ToolInvocationServiceResolution::Failed {
-            code: code.to_owned(),
-            message,
-        },
-    }
+    Box::pin(answer)
+        .await
+        .unwrap_or_else(|Refusal(code, message)| ServiceOutcome::failed(code, message))
 }
 
 /// The caller's turn, when an outcome can be reported to it: the same turns that take

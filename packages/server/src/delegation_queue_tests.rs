@@ -123,8 +123,8 @@ impl Fixture {
         invocation_id: &str,
         operation: &str,
         payload: serde_json::Value,
-    ) -> ToolInvocationServiceResolution {
-        native_delegation::invocation(
+    ) -> native_delegation::by_name::Answer {
+        native_delegation::by_name::invocation(
             &self.state,
             native_delegation::Caller {
                 session_id: caller,
@@ -132,14 +132,8 @@ impl Fixture {
                 invocation_id,
                 cancel_state: &self.cancel_state,
             },
-            bcode_tool::ToolInvocationServiceRequest {
-                request_id: invocation_id.into(),
-                invocation_id: invocation_id.into(),
-                route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
-                interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
-                operation: operation.into(),
-                payload: serde_json::json!({ "request": payload }),
-            },
+            operation,
+            payload,
         )
         .await
     }
@@ -151,7 +145,7 @@ impl Fixture {
         payload: serde_json::Value,
     ) -> T {
         match self.resolve(caller, "call", operation, payload).await {
-            ToolInvocationServiceResolution::Responded { payload } => {
+            native_delegation::by_name::Answer::Responded { payload } => {
                 serde_json::from_value(payload).unwrap()
             }
             other => panic!("{operation} failed: {other:?}"),
@@ -165,7 +159,7 @@ impl Fixture {
         payload: serde_json::Value,
     ) -> String {
         match self.resolve(caller, "call", operation, payload).await {
-            ToolInvocationServiceResolution::Failed { code, .. } => code,
+            native_delegation::by_name::Answer::Failed { code, .. } => code,
             other => panic!("{operation} unexpectedly succeeded: {other:?}"),
         }
     }
@@ -188,7 +182,7 @@ impl Fixture {
             )
             .await
         {
-            ToolInvocationServiceResolution::Responded { payload } => {
+            native_delegation::by_name::Answer::Responded { payload } => {
                 let _: NativeAdmissionResponse = serde_json::from_value(payload).unwrap();
             }
             other => panic!("delegate failed: {other:?}"),

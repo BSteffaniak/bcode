@@ -276,7 +276,6 @@ use bcode_session::{
     AppendToolCallRequestedInput, CatalogLoadStatus, SessionManager,
     lease::SessionLeaseOwnerContext,
 };
-use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
 use bcode_session_models::{
     CURRENT_SESSION_EVENT_SCHEMA_VERSION, ClientId, ModelTurnOutcome, ProviderStreamEvent,
     ProviderToolCallProgress, RuntimeWorkKind, RuntimeWorkStatus, SessionEventKind, SessionId,
@@ -29590,58 +29589,7 @@ fn invocation_service_routes_for(
     state: &ServerState,
     selection: SessionModelSelection,
 ) -> Vec<ServerInvocationServiceRoute> {
-    let mut routes = provider_invocation_service_routes(state, selection);
-    // Host-owned application route: no plugin discovery or provider fallback.
-    routes.push(ServerInvocationServiceRoute {
-        advertised: bcode_tool::ToolInvocationServiceRoute {
-            route_id: bcode_plugin_sdk::managed_session::INTERFACE_ID_STR.to_owned(),
-            interface_id: bcode_plugin_sdk::managed_session::INTERFACE_ID_STR.to_owned(),
-            operations: {
-                use bcode_plugin_sdk::managed_session::{CallOperation, contract};
-                [
-                    CallOperation::Start.as_str(),
-                    CallOperation::Inspect.as_str(),
-                    CallOperation::Followup.as_str(),
-                    CallOperation::Respond.as_str(),
-                    CallOperation::Interrupt.as_str(),
-                    contract::OP_DELEGATED_BINDING.as_str(),
-                    contract::OP_DELEGATED_HISTORY.as_str(),
-                ]
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
-            },
-        },
-        target_plugin_id: None,
-        payload_overlay: serde_json::Value::Null,
-    });
-    // Host-owned native delegation: authority is bound to the invocation, never the payload.
-    routes.push(ServerInvocationServiceRoute {
-        advertised: bcode_tool::ToolInvocationServiceRoute {
-            route_id: native_delegation_contract::INTERFACE_ID_STR.to_owned(),
-            interface_id: native_delegation_contract::INTERFACE_ID_STR.to_owned(),
-            operations: [
-                native_delegation_contract::OP_DELEGATE,
-                native_delegation_contract::OP_CONTINUE_CHILD,
-                native_delegation_contract::OP_RESULT,
-                native_delegation_contract::OP_WAIT,
-                native_delegation_contract::OP_RESPOND,
-                native_delegation_contract::OP_INTERRUPT,
-                native_delegation_contract::OP_CONTEXT,
-                native_delegation_contract::OP_ENQUEUE,
-                native_delegation_contract::OP_QUEUE,
-                native_delegation_contract::OP_DEQUEUE,
-                native_delegation_contract::OP_DISPATCH,
-                native_delegation_contract::OP_LEDGER,
-            ]
-            .into_iter()
-            .map(|operation| operation.as_str().to_owned())
-            .collect(),
-        },
-        target_plugin_id: None,
-        payload_overlay: serde_json::Value::Null,
-    });
-    routes
+    provider_invocation_service_routes(state, selection)
 }
 
 fn provider_invocation_service_routes(
@@ -32564,7 +32512,6 @@ fn tool_invocation_metric_labels(
 
 struct ServerPluginBridgeCall {
     request: ServiceBridgeRequest,
-    cancellation: bcode_plugin_sdk::ServiceCancellation,
     response: std::sync::mpsc::SyncSender<Result<ServiceBridgeResponse, String>>,
 }
 
@@ -32586,11 +32533,7 @@ fn request_server_plugin_bridge(
 ) -> Result<ServiceBridgeResponse, String> {
     let (response, response_receiver) = std::sync::mpsc::sync_channel(1);
     sender
-        .send(ServerPluginBridgeCall {
-            request,
-            cancellation: cancellation.clone(),
-            response,
-        })
+        .send(ServerPluginBridgeCall { request, response })
         .map_err(|_| "server invocation bridge closed".to_string())?;
     loop {
         if cancellation.is_cancelled() {
@@ -33181,59 +33124,11 @@ async fn resolve_server_plugin_bridge_request(
     state: &Arc<ServerState>,
     session_id: SessionId,
     call: &bcode_model::ToolCall,
-    plugin_id: &str,
     policy_metadata: &ToolPolicyAuthorizationMetadata,
     request: ServiceBridgeRequest,
     cancel_state: &TurnCancelState,
 ) -> Result<ServiceBridgeResponse, String> {
     Ok(match request {
-        ServiceBridgeRequest::InvokeService(request)
-            if request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR =>
-        {
-            let resolution = if request.invocation_id == call.id && !cancel_state.is_cancelled() {
-                harness_dispatch::invocation(
-                    state,
-                    harness_dispatch::ManagedCaller::Invocation {
-                        session_id,
-                        plugin_id: plugin_id.to_owned(),
-                        invocation_id: call.id.clone(),
-                    },
-                    request,
-                )
-                .await
-            } else {
-                ToolInvocationServiceResolution::Cancelled
-            };
-            ServiceBridgeResponse::Service(resolution)
-        }
-        ServiceBridgeRequest::InvokeService(request)
-            if request.interface_id == native_delegation_contract::INTERFACE_ID_STR =>
-        {
-            let caller =
-                native_delegation::Caller::new(session_id, plugin_id, &call.id, cancel_state);
-            ServiceBridgeResponse::Service(
-                native_delegation::invocation(state, caller, request).await,
-            )
-        }
-        ServiceBridgeRequest::InvokeService(request) if background_interactions::owns(&request) => {
-            let caller = background_interactions::Caller::new(session_id, plugin_id, &call.id);
-            let served = background_interactions::serve(state, caller, request, cancel_state);
-            ServiceBridgeResponse::Service(served.await)
-        }
-        ServiceBridgeRequest::InvokeService(request)
-            if request.interface_id
-                == bcode_plugin_sdk::background_job::host_contract::INTERFACE_ID_STR =>
-        {
-            let resolution = if request.invocation_id != call.id
-                || request.route_id.is_some()
-                || cancel_state.is_cancelled()
-            {
-                ToolInvocationServiceResolution::Cancelled
-            } else {
-                background_jobs::serve_host(state, session_id, plugin_id, &request).await
-            };
-            ServiceBridgeResponse::Service(resolution)
-        }
         ServiceBridgeRequest::InvokeService(request)
             if request.interface_id
                 == bcode_plugin_sdk::worktree_host::contract::INTERFACE_ID_STR =>
@@ -33788,13 +33683,11 @@ async fn invoke_plugin_tool_transport(
                     .await
             }, if bridge_requests.is_some() => {
                 if let Some(bridge_call) = bridge_call {
-                    let plugin_id = &plugin_id;
                     bridge_resolutions.push(async move {
                         let resolution = resolve_server_plugin_bridge_request(
                             state,
                             session_id,
                             call,
-                            plugin_id,
                             policy_metadata,
                             bridge_call.request,
                             cancel_state,
@@ -37199,130 +37092,6 @@ fn command_invocation_session(
         .map(|request| request.request)
         .and_then(|request| request.context)
         .and_then(|context| context.session())
-}
-
-/// Resolve a nested command application call with producer identity retained by the host.
-/// `plugin_id` and `invocation_id` must come from the admitted command receipt, not its payload.
-async fn resolve_authenticated_command_plugin_bridge_request(
-    state: &ServerState,
-    authorized_session_id: Option<SessionId>,
-    plugin_id: &str,
-    invocation_id: &str,
-    request: ServiceBridgeRequest,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
-) -> Result<ServiceBridgeResponse, String> {
-    let ServiceBridgeRequest::InvokeService(call) = &request;
-    if call.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR {
-        if cancellation.is_cancelled() {
-            return Ok(ServiceBridgeResponse::Service(
-                ToolInvocationServiceResolution::Cancelled,
-            ));
-        }
-        let session_id = authorized_session_id
-            .ok_or_else(|| "managed command requires canonical session context".to_owned())?;
-        if call.invocation_id != invocation_id || plugin_id.is_empty() {
-            return Err("managed command invocation scope mismatch".into());
-        }
-        // Only admitted command drivers call this resolver with a host-owned identity.
-        // Retain the registration across nested canonical admission and native delivery.
-        let (inputs, _unused_inputs) = mpsc::channel(1);
-        let _registration = ActivePluginInvocationRegistration::register(
-            Arc::clone(&state.active_plugin_invocations),
-            Arc::clone(&state.active_artifacts),
-            session_id,
-            invocation_id,
-            ActivePluginInvocation {
-                producer_plugin_id: plugin_id.to_owned(),
-                inputs,
-            },
-            None,
-        )?;
-        return Ok(ServiceBridgeResponse::Service(
-            harness_dispatch::invocation(
-                state,
-                harness_dispatch::ManagedCaller::Invocation {
-                    session_id,
-                    plugin_id: plugin_id.to_owned(),
-                    invocation_id: invocation_id.to_owned(),
-                },
-                call.clone(),
-            )
-            .await,
-        ));
-    }
-    resolve_command_plugin_bridge_request(state, authorized_session_id, request, cancellation).await
-}
-
-async fn resolve_command_plugin_bridge_request(
-    state: &ServerState,
-    authorized_session_id: Option<SessionId>,
-    request: ServiceBridgeRequest,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
-) -> Result<ServiceBridgeResponse, String> {
-    resolve_session_plugin_application_request(
-        state,
-        authorized_session_id,
-        request,
-        cancellation,
-        false,
-    )
-    .await
-}
-
-async fn resolve_session_plugin_application_request(
-    state: &ServerState,
-    authorized_session_id: Option<SessionId>,
-    request: ServiceBridgeRequest,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    settled_observer: bool,
-) -> Result<ServiceBridgeResponse, String> {
-    let ServiceBridgeRequest::InvokeService(request) = request;
-    if request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR {
-        return Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
-            code: "managed_session_authenticated_caller_required".into(),
-            message: "managed command callbacks must retain their authenticated plugin and invocation identity".into(),
-        }));
-    }
-    if request.interface_id == bcode_plugin_sdk::milestones::contract::INTERFACE_ID_STR {
-        let payload = bcode_plugin_sdk::milestones::MilestonesHostRequest::from_bridge_call(
-            &request.operation,
-            request.payload,
-        )
-        .ok_or_else(|| "invalid milestone request".to_owned())?;
-        if matches!(
-            &payload,
-            bcode_plugin_sdk::milestones::MilestonesHostRequest::EvaluateSettled { .. }
-        ) && !settled_observer
-        {
-            return Err("automatic evaluation requires settled observer authority".into());
-        }
-        let target = payload.session_id();
-        if authorized_session_id != Some(target) {
-            return Err("milestone request requires matching canonical command context".into());
-        }
-        let operation: Pin<
-            Box<
-                dyn Future<
-                        Output = Result<
-                            bcode_plugin_sdk::milestones::MilestonesHostResponse,
-                            String,
-                        >,
-                    > + Send
-                    + '_,
-            >,
-        > = Box::pin(milestones::handle(state, payload, cancellation.clone()));
-        let result = operation.await;
-        return Ok(ServiceBridgeResponse::Service(match result {
-            Ok(result) => bcode_tool::ToolInvocationServiceResolution::Responded {
-                payload: serde_json::to_value(result)
-                    .map_err(|_| "milestone response encoding failed")?,
-            },
-            Err(error) => return Err(error),
-        }));
-    }
-    Ok(ServiceBridgeResponse::Service(
-        ToolInvocationServiceResolution::Unsupported,
-    ))
 }
 
 fn plugin_event_metric_labels(topic: &str) -> MetricLabels {

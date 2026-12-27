@@ -1814,11 +1814,10 @@ mod tests {
             let waited = tokio::time::timeout(Duration::from_millis(100), &mut waiting).await;
             assert!(waited.is_err(), "the poll must still wait");
         };
-        let (_bridge, bridge_requests) = server_plugin_bridge();
-        let driven = plugin_operations::drive_service_bridge_owned(
+        let driven = plugin_operations::drive_services(
             &state,
             None,
-            (bridge_requests, calls),
+            calls,
             invocation,
             Some(("plugin".into(), "serve".into())),
             None,

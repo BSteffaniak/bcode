@@ -11,11 +11,8 @@ use bcode_plugin_sdk::workspace_access::{
     ExternalResourceRequest, Operation, WorkspaceAccessGrant, WorkspaceAccessRequest,
     WorkspaceResourceGrant, WorkspaceResourceRequest, granted, read_call,
 };
-use bcode_plugin_sdk::{
-    NestedCall, ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation, ServiceOutcome,
-};
+use bcode_plugin_sdk::{NestedCall, ServiceCancellation, ServiceOutcome};
 use bcode_session_models::{ClientId, SessionId};
-use bcode_tool::ToolInvocationServiceResolution;
 
 use super::ServerState;
 use super::nested_services::{self, Caller, Service};
@@ -763,25 +760,6 @@ async fn wait_cancel(cancellation: &ServiceCancellation) {
     }
 }
 
-fn bound_identity(id: &str, bound: &str) -> bool {
-    id.is_empty() || id == bound
-}
-
-fn command_application_request_allowed(
-    command_id: Option<&str>,
-    bound_id: &str,
-    request: &bcode_tool::ToolInvocationServiceRequest,
-) -> bool {
-    command_id.is_some_and(|command_id| {
-        request.invocation_id == command_id
-            || request.invocation_id == bound_id
-            || (request.interface_id != bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
-                && bound_identity(&request.invocation_id, bound_id))
-    }) && request.route_id.is_none()
-        && (request.interface_id == bcode_plugin_sdk::milestones::contract::INTERFACE_ID_STR
-            || request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR)
-}
-
 fn route<'a>(
     state: &'a ServerState,
     bound: &'a BoundContext,
@@ -817,8 +795,7 @@ fn route<'a>(
                 .as_ref()
                 .map(|_| (plugin.to_owned(), bound.id.clone())),
         };
-        let (bridge, mut requests) = super::server_plugin_bridge();
-        let (bridge, service_calls) = nested_services::serving(bridge);
+        let (bridge, service_calls) = nested_services::services_only();
         // Only the admitted top-level command has a session. Nested providers and composers
         // cannot inherit it.
         let is_command = command_id.is_some();
@@ -846,8 +823,14 @@ fn route<'a>(
                             plugin,
                             invocation: &bound.id,
                         };
-                        nested_services::answer_command(state, bound.session, Some(owner), asked)
-                            .await;
+                        nested_services::answer_command(
+                            state,
+                            bound.session,
+                            Some(owner),
+                            owner,
+                            asked,
+                        )
+                        .await;
                     }
                     _ => {
                         asked
@@ -873,29 +856,6 @@ fn route<'a>(
                     return result.map_err(|error| super::plugin_operations::normalize_error(&error));
                 }
                 () = answering.run() => {}
-                Some(call) = requests.recv() => {
-                    let result = match call.request {
-                        ServiceBridgeRequest::InvokeService(mut request)
-                            if command_application_request_allowed(command_id.as_deref(), &bound.id, &request) => {
-                            // Only the admitted top-level command receives the existing session
-                            // application bridge. Nested providers and composers cannot inherit it.
-                            request.invocation_id.clone_from(&bound.id);
-                            match super::resolve_authenticated_command_plugin_bridge_request(
-                                state,
-                                bound.session,
-                                plugin,
-                                &bound.id,
-                                ServiceBridgeRequest::InvokeService(request),
-                                &call.cancellation,
-                            ).await {
-                                Ok(ServiceBridgeResponse::Service(result)) => result,
-                                _ => refused(),
-                            }
-                        }
-                        ServiceBridgeRequest::InvokeService(_) => refused(),
-                    };
-                    let _sent = call.response.send(Ok(ServiceBridgeResponse::Service(result)));
-                }
             }
         }
     })
@@ -908,13 +868,6 @@ const DENIED: (&str, &str) = (
 
 fn denied() -> ServiceOutcome {
     ServiceOutcome::failed(DENIED.0, DENIED.1)
-}
-
-fn refused() -> ToolInvocationServiceResolution {
-    ToolInvocationServiceResolution::Failed {
-        code: DENIED.0.into(),
-        message: DENIED.1.into(),
-    }
 }
 
 fn declared_route(state: &ServerState, plugin: &str, interface: &str, operation: &str) -> bool {
@@ -1698,50 +1651,6 @@ library = "libtest_command_context.dylib"
             error.message,
             "plugin command service must explicitly declare the invoke operation; check the plugin manifest"
         );
-    }
-
-    #[test]
-    fn command_application_bridge_does_not_inherit_or_accept_forged_identity() {
-        let allowed = |depth, invocation_id: &str, route_id: Option<String>, interface: &str| {
-            let command_id = (depth == 0).then_some("registered.command");
-            command_application_request_allowed(
-                command_id,
-                "bound-invocation",
-                &bcode_tool::ToolInvocationServiceRequest {
-                    invocation_id: invocation_id.into(),
-                    request_id: "request".into(),
-                    route_id,
-                    interface_id: interface.into(),
-                    operation: "request".into(),
-                    payload: serde_json::json!({}),
-                },
-            )
-        };
-        let interface = bcode_plugin_sdk::milestones::contract::INTERFACE_ID_STR;
-        assert!(allowed(0, "bound-invocation", None, interface));
-        assert!(allowed(0, "registered.command", None, interface));
-        assert!(allowed(0, "", None, interface));
-        assert!(!allowed(1, "bound-invocation", None, interface));
-        assert!(!allowed(0, "forged", None, interface));
-        assert!(!allowed(
-            0,
-            "bound-invocation",
-            Some("route".into()),
-            interface
-        ));
-        assert!(!allowed(0, "bound-invocation", None, "unrelated/v1"));
-        let managed = bcode_plugin_sdk::managed_session::INTERFACE_ID_STR;
-        assert!(allowed(0, "bound-invocation", None, managed));
-        assert!(allowed(0, "registered.command", None, managed));
-        assert!(!allowed(0, "", None, managed));
-        assert!(!allowed(0, "forged", None, managed));
-        assert!(!allowed(1, "bound-invocation", None, managed));
-        assert!(!allowed(
-            0,
-            "bound-invocation",
-            Some(managed.into()),
-            managed
-        ));
     }
 
     #[tokio::test]
@@ -3730,13 +3639,6 @@ library = "libtest_wait_second.dylib"
         let root = canonical_directory(&std::env::temp_dir()).await.unwrap();
         assert!(root.is_absolute());
         assert!(root.is_dir());
-    }
-
-    #[test]
-    fn forged_nested_identity_denied_and_empty_identity_bound() {
-        assert!(bound_identity("", "outer"));
-        assert!(bound_identity("outer", "outer"));
-        assert!(!bound_identity("another", "outer"));
     }
 
     #[test]

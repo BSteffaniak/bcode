@@ -1034,9 +1034,14 @@ impl From<wire::NativeLedgerChange> for crate::outcome_ledger::NativeLedgerChang
 /// One operation of `native-delegation/v1`, tying its generated endpoint to the domain request
 /// it asks and the domain response it answers.
 #[cfg(not(target_arch = "wasm32"))]
-pub trait Operation: bmux_plugin_sdk::TypedServiceEndpoint {
+pub trait Operation:
+    bmux_plugin_sdk::TypedServiceEndpoint<
+        Request: serde::Serialize + serde::de::DeserializeOwned + Send + Sync,
+        Response: serde::Serialize + serde::de::DeserializeOwned,
+    >
+{
     /// The domain request.
-    type Asked;
+    type Asked: Send + Sync;
     /// The domain response.
     type Answer;
 
@@ -1051,22 +1056,6 @@ pub trait Operation: bmux_plugin_sdk::TypedServiceEndpoint {
 
     /// The domain response a generated response carries.
     fn answer(response: Self::Response) -> Self::Answer;
-}
-
-/// The bridge operation and payload of a call to `E` asking `asked`: its operation name and
-/// the JSON of its generated request frame.
-///
-/// # Errors
-///
-/// Returns an error when the frame cannot be encoded as JSON.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn bridge_call<E: Operation>(
-    asked: E::Asked,
-) -> Result<(String, serde_json::Value), serde_json::Error> {
-    Ok((
-        E::OPERATION.as_str().to_owned(),
-        serde_json::to_value(E::request(asked))?,
-    ))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1200,10 +1189,8 @@ mod tests {
         let request = crate::delegation::NativeInterruptRequest {
             session_id: SessionId::new(),
         };
-        let (operation, payload) =
-            bridge_call::<wire::client::InterruptEndpoint>(request.clone()).unwrap();
-        assert_eq!(operation, wire::OP_INTERRUPT.as_str());
-        let frame: wire::client::InterruptRequest = serde_json::from_value(payload).unwrap();
+        let frame = <wire::client::InterruptEndpoint as Operation>::request(request.clone());
+        let frame = serde_json::from_value(serde_json::to_value(frame).unwrap()).unwrap();
         assert_eq!(
             <wire::client::InterruptEndpoint as Operation>::asked(frame),
             request

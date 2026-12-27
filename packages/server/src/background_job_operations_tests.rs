@@ -204,7 +204,7 @@ async fn two_clients_see_read_and_release_the_same_job() {
     let (first, second) = (daemon.client(), daemon.client());
     show(fixture.session, "job-seen", "one\ntwo\u{1b}\nthree\n");
     set_job("job-seen", StatusResponse::Running);
-    assert!(responded(&fixture.register("job-seen")));
+    assert!(fixture.register("job-seen"));
 
     for client in [&first, &second] {
         let list = client.list_background_jobs(fixture.session).await.unwrap();
@@ -409,7 +409,7 @@ async fn leaving_a_job_running_ends_the_turn_that_waits_for_it() {
     let client = daemon.client();
     show(fixture.session, "job-server", "");
     set_job("job-server", StatusResponse::Running);
-    assert!(responded(&fixture.register("job-server")));
+    assert!(fixture.register("job-server"));
     let finished = async || {
         fixture
             .state

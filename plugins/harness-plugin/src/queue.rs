@@ -5,6 +5,7 @@
 //! itself, through the same admission path as `harness.delegate`, whenever a lane is free. This
 //! module shapes requests, derives retry-stable task identities and presents bounded results.
 
+use bcode_plugin_sdk::InvocationHostPort;
 use bcode_session_models::delegation::{
     NativeDelegateRequest, NativeWorktreeCreation, SessionDelegationPermissions,
 };
@@ -17,7 +18,7 @@ use bcode_session_models::native_delegation_bpdl::native_delegation::client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::delegation::{InvocationScope, ManagedApplication, Outcome};
+use crate::delegation::{InvocationScope, Outcome};
 use crate::native::{NATIVE_TARGET, NativeSettings};
 
 /// Enqueue delegation tasks.
@@ -285,8 +286,8 @@ fn present(response: &NativeQueueResponse) -> Value {
 
 /// Enqueue tasks.
 #[must_use]
-pub fn enqueue(
-    app: &dyn ManagedApplication,
+pub async fn enqueue(
+    host: &InvocationHostPort,
     scope: &InvocationScope,
     invocation_id: &str,
     input: &EnqueueInput,
@@ -296,7 +297,7 @@ pub fn enqueue(
         Ok(request) => request,
         Err(message) => return invalid(&message),
     };
-    match crate::native::call::<client::EnqueueEndpoint>(app, &request) {
+    match crate::native::call::<client::EnqueueEndpoint>(host, &request).await {
         Ok(response) => {
             let mut output = present(&response);
             output["status"] = json!("enqueued");
@@ -312,11 +313,11 @@ pub fn enqueue(
 
 /// Read the queue.
 #[must_use]
-pub fn queue(app: &dyn ManagedApplication, settings: NativeSettings) -> Outcome {
+pub async fn queue(host: &InvocationHostPort, settings: NativeSettings) -> Outcome {
     let request = NativeQueueRequest {
         limits: settings.limits,
     };
-    match crate::native::call::<client::QueueEndpoint>(app, &request) {
+    match crate::native::call::<client::QueueEndpoint>(host, &request).await {
         Ok(response) if response.target_concurrency == 0 => Outcome::ok(json!({
             "tasks": [],
             "note": "This session has no work queue. harness.enqueue creates one.",
@@ -334,7 +335,7 @@ pub fn queue(app: &dyn ManagedApplication, settings: NativeSettings) -> Outcome 
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
-            let items = crate::ledger::referenced_items(app, &references);
+            let items = crate::ledger::referenced_items(host, &references).await;
             if !items.is_null() {
                 output["ledger_items"] = items;
             }
@@ -346,12 +347,12 @@ pub fn queue(app: &dyn ManagedApplication, settings: NativeSettings) -> Outcome 
 
 /// Cancel or reprioritize tasks.
 #[must_use]
-pub fn dequeue(app: &dyn ManagedApplication, input: &DequeueInput) -> Outcome {
+pub async fn dequeue(host: &InvocationHostPort, input: &DequeueInput) -> Outcome {
     let request = match input.request() {
         Ok(request) => request,
         Err(message) => return invalid(&message),
     };
-    match crate::native::call::<client::DequeueEndpoint>(app, &request) {
+    match crate::native::call::<client::DequeueEndpoint>(host, &request).await {
         Ok(response) => {
             let mut output = present(&response);
             if !response.skipped.is_empty() {
@@ -365,8 +366,8 @@ pub fn dequeue(app: &dyn ManagedApplication, input: &DequeueInput) -> Outcome {
 
 /// Set the target concurrency or pause dispatch.
 #[must_use]
-pub fn dispatch(
-    app: &dyn ManagedApplication,
+pub async fn dispatch(
+    host: &InvocationHostPort,
     input: &DispatchInput,
     settings: NativeSettings,
 ) -> Outcome {
@@ -381,7 +382,7 @@ pub fn dispatch(
             .queue_concurrency
             .min(settings.limits.max_active_children),
     };
-    match crate::native::call::<client::DispatchEndpoint>(app, &request) {
+    match crate::native::call::<client::DispatchEndpoint>(host, &request).await {
         Ok(response) => Outcome::ok(present(&response)),
         Err(failure) => crate::native::native_failure(None, "dispatch", &failure),
     }
@@ -459,23 +460,8 @@ pub fn definitions(settings: NativeSettings) -> Vec<bcode_tool::ToolDefinition> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delegation::CallFailure;
+    use crate::test_host::{TestHost, now};
     use bcode_session_models::SessionId;
-    use std::cell::RefCell;
-
-    struct Recorder {
-        calls: RefCell<Vec<(String, Value)>>,
-        reply: Value,
-    }
-
-    impl ManagedApplication for Recorder {
-        fn call(&self, operation: &str, payload: Value) -> Result<Value, CallFailure> {
-            self.calls
-                .borrow_mut()
-                .push((operation.to_owned(), payload));
-            Ok(self.reply.clone())
-        }
-    }
 
     fn scope() -> InvocationScope {
         InvocationScope {
@@ -495,10 +481,7 @@ mod tests {
     #[test]
     fn enqueued_tasks_get_retry_stable_distinct_identities() {
         let scope = scope();
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: empty_queue(),
-        };
+        let recorder = TestHost::answering(empty_queue());
         let mut second = task("same prompt");
         second.key = Some("b".into());
         second.depends_on = vec!["a".into()];
@@ -509,10 +492,10 @@ mod tests {
             tasks: vec![first, second],
         };
         let settings = NativeSettings::default();
-        let outcome = enqueue(&recorder, &scope, "call-1", &input, settings);
+        let outcome = now(enqueue(&recorder, &scope, "call-1", &input, settings));
         assert!(!outcome.is_error, "{}", outcome.output);
-        let _ = enqueue(&recorder, &scope, "call-1", &input, settings);
-        let calls = recorder.calls.borrow();
+        let _ = now(enqueue(&recorder, &scope, "call-1", &input, settings));
+        let calls = recorder.calls();
         let tasks = &calls[0].1["request"]["tasks"];
         assert_eq!(
             calls[0].0,
@@ -532,36 +515,33 @@ mod tests {
 
     #[test]
     fn invalid_queue_inputs_are_refused_before_the_host() {
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: empty_queue(),
-        };
+        let recorder = TestHost::answering(empty_queue());
         let mut bad = task("t");
         bad.priority = Some(MAX_QUEUE_PRIORITY + 1);
-        let outcome = enqueue(
+        let outcome = now(enqueue(
             &recorder,
             &scope(),
             "call",
             &EnqueueInput { tasks: vec![bad] },
             NativeSettings::default(),
-        );
+        ));
         assert_eq!(outcome.output["reason"], "invalid_request");
-        let outcome = dispatch(
+        let outcome = now(dispatch(
             &recorder,
             &DispatchInput::default(),
             NativeSettings::default(),
-        );
+        ));
         assert_eq!(outcome.output["reason"], "invalid_request");
-        let outcome = dequeue(
+        let outcome = now(dequeue(
             &recorder,
             &DequeueInput {
                 tasks: vec!["a".into()],
                 action: NativeDequeueAction::Reprioritize,
                 priority: None,
             },
-        );
+        ));
         assert_eq!(outcome.output["reason"], "invalid_request");
-        assert!(recorder.calls.borrow().is_empty());
+        assert_eq!(recorder.calls(), []);
         // cancel_with_turn is not a queue option.
         assert!(
             serde_json::from_value::<EnqueueTaskInput>(
@@ -603,11 +583,10 @@ mod tests {
         let view = |state: &str, order: usize| json!({"task_id": SessionId::new(), "priority": 0, "state": state, "key": format!("t{order}")});
         let mut tasks = vec![view("queued", 0), view("blocked", 1)];
         tasks.extend((0..20).map(|index| view("started", index + 2)));
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: json!({"target_concurrency": 2, "paused": true, "active_children": 1, "tasks": tasks}),
-        };
-        let outcome = queue(&recorder, NativeSettings::default());
+        let recorder = TestHost::answering(
+            json!({"target_concurrency": 2, "paused": true, "active_children": 1, "tasks": tasks}),
+        );
+        let outcome = now(queue(&recorder, NativeSettings::default()));
         assert!(!outcome.is_error);
         assert_eq!(outcome.output["counts"]["started"], 20);
         assert_eq!(outcome.output["counts"]["blocked"], 1);
@@ -621,11 +600,10 @@ mod tests {
 
     #[test]
     fn sessions_without_a_queue_say_so() {
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: json!({"target_concurrency": 0, "paused": false, "active_children": 0, "tasks": []}),
-        };
-        let outcome = queue(&recorder, NativeSettings::default());
+        let recorder = TestHost::answering(
+            json!({"target_concurrency": 0, "paused": false, "active_children": 0, "tasks": []}),
+        );
+        let outcome = now(queue(&recorder, NativeSettings::default()));
         assert!(
             outcome.output["note"]
                 .as_str()

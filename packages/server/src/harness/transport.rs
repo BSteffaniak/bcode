@@ -593,14 +593,10 @@ impl HarnessPluginTransport {
                         Ok(secret)
                     })
                 });
-            bcode_plugin::PluginInvocationBridge::new(|_, _| {
-                Err("unsupported bridge operation".into())
-            })
-            .with_credentials(resolver)
+            credentials_only(resolver)
         } else {
             // Suppress legacy serialized secret maps even when no admission exists.
-            bcode_plugin::PluginInvocationBridge::new(|_, _| Err("unadmitted bridge".into()))
-                .with_credentials(Arc::new(|_, _| Box::pin(std::future::ready(Err(())))))
+            credentials_only(Arc::new(|_, _| Box::pin(std::future::ready(Err(())))))
         })
     }
 
@@ -1110,3 +1106,15 @@ mod daemon_observation_tests {
         assert!(!admitted);
     }
 }
+
+/// What the host offers a native harness call: the credential `resolver` admits and no service.
+fn credentials_only(
+    resolver: bcode_plugin::SensitiveCredentialResolver,
+) -> bcode_plugin::PluginInvocationBridge {
+    bcode_plugin::PluginInvocationBridge::new(|_, _| Err("unsupported bridge operation".into()))
+        .with_credentials(resolver)
+}
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod tests;

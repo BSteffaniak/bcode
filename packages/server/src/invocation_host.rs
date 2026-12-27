@@ -8,13 +8,19 @@ use std::time::Duration;
 
 use bcode_plugin_sdk::definition::invocation_services::{Artifact, Exchange, HostAnswer};
 use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceOutcome};
+use bcode_session_models::native_delegation_bpdl::native_delegation::client as delegation;
 use bcode_tool::{
     ToolArtifactWriteResolution, ToolExchangeResolution, ToolInvocationInput,
     ToolInvocationInputResolution,
 };
 use futures::StreamExt as _;
+use futures::future::BoxFuture;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+use super::background_interactions;
+use super::background_jobs;
+use super::harness_dispatch;
+use super::native_delegation;
 use super::nested_services::{self, Asked, Caller, Owner, Service, ServiceHost};
 use super::{
     InvocationExchangeBroker as _, InvocationInputRouter as _, ServerExchangeBroker,
@@ -117,10 +123,10 @@ async fn answer(invocation: ToolInvocation<'_>, call: HostCall) {
     let ToolInvocation {
         state,
         session_id,
-        plugin_id,
         call: tool,
         inputs,
         cancel_state,
+        ..
     } = invocation;
     match call {
         // An artifact and a question that were asked for are completed, whoever still waits.
@@ -147,43 +153,11 @@ async fn answer(invocation: ToolInvocation<'_>, call: HostCall) {
                 .await;
             let _ = answer.send(resolution);
         }
-        HostCall::Service(asked) => match Caller::Tool.admit(&asked.call) {
-            Some(Service::ModelHost) if cancel_state.is_cancelled() => {
-                asked
-                    .answer(std::future::ready(ServiceOutcome::Cancelled))
-                    .await;
-            }
-            Some(Service::ModelHost) => {
-                let owner = Owner {
-                    plugin: plugin_id,
-                    invocation: &tool.id,
-                };
-                nested_services::answer_model_host(state, Some(owner), asked).await;
-            }
-            // The user may be asked, and is asked to the end like any question of the tool:
-            // the answer to a call nobody waits for ends at the latest with the tool.
-            Some(Service::Admission) => {
-                asked
-                    .complete(|call, _| async move {
-                        Box::pin(super::admit_external_effect(
-                            state,
-                            session_id,
-                            tool,
-                            plugin_id,
-                            &call,
-                            cancel_state,
-                        ))
-                        .await
-                    })
-                    .await;
-            }
-            _ => {
-                nested_services::answer_judgement(Caller::Tool, asked, |input| {
-                    judge(invocation, input)
-                })
-                .await;
-            }
-        },
+        HostCall::Service(asked) => {
+            // Boxed: one of these calls runs the whole turn of a delegated child's start.
+            let answer: BoxFuture<'_, ()> = Box::pin(answer_service(invocation, asked));
+            answer.await;
+        }
         // An input nobody waits for any more stays for the next wait.
         HostCall::Input(timeout, mut answer) => {
             let router = ServerInputRouter::new(&tool.id, inputs, cancel_state);
@@ -200,6 +174,97 @@ async fn answer(invocation: ToolInvocation<'_>, call: HostCall) {
                 () = expired => ToolInvocationInputResolution::TimedOut,
             };
             let _ = answer.send(received);
+        }
+    }
+}
+
+/// Answer one typed service call of the tool `invocation`.
+async fn answer_service(invocation: ToolInvocation<'_>, asked: Asked) {
+    let ToolInvocation {
+        state,
+        session_id,
+        plugin_id,
+        call: tool,
+        cancel_state,
+        ..
+    } = invocation;
+    let service = Caller::Tool.admit(&asked.call);
+    if service.is_some() && cancel_state.is_cancelled() {
+        asked
+            .answer(std::future::ready(ServiceOutcome::Cancelled))
+            .await;
+        return;
+    }
+    match service {
+        Some(Service::ModelHost) => {
+            let owner = Owner {
+                plugin: plugin_id,
+                invocation: &tool.id,
+            };
+            nested_services::answer_model_host(state, Some(owner), asked).await;
+        }
+        Some(Service::ManagedSession) => {
+            let caller = harness_dispatch::ManagedCaller::Invocation {
+                session_id,
+                plugin_id: plugin_id.to_owned(),
+                invocation_id: tool.id.clone(),
+            };
+            asked
+                .complete(|call, _| async move {
+                    Box::pin(harness_dispatch::invocation(state, caller, &call)).await
+                })
+                .await;
+        }
+        Some(Service::NativeDelegation) => {
+            let caller =
+                native_delegation::Caller::new(session_id, plugin_id, &tool.id, cancel_state);
+            let work = |call: NestedCall| async move {
+                Box::pin(native_delegation::invocation(state, caller, &call)).await
+            };
+            // Waiting has no effect; everything else is completed once it has started.
+            if asked.call.names::<delegation::WaitEndpoint>() {
+                asked.serve(work).await;
+            } else {
+                asked.complete(|call, _| work(call)).await;
+            }
+        }
+        Some(Service::BackgroundInteraction) => {
+            let caller = background_interactions::Caller::new(session_id, plugin_id, &tool.id);
+            asked
+                .complete(|call, _| {
+                    background_interactions::serve(state, caller, call, cancel_state)
+                })
+                .await;
+        }
+        Some(Service::BackgroundJob) => {
+            asked
+                .complete(|call, _| async move {
+                    background_jobs::serve_host(state, session_id, plugin_id, &call).await
+                })
+                .await;
+        }
+        // The user may be asked, and is asked to the end like any question of the tool:
+        // the answer to a call nobody waits for ends at the latest with the tool.
+        Some(Service::Admission) => {
+            asked
+                .complete(|call, _| async move {
+                    Box::pin(super::admit_external_effect(
+                        state,
+                        session_id,
+                        tool,
+                        plugin_id,
+                        &call,
+                        cancel_state,
+                    ))
+                    .await
+                })
+                .await;
+        }
+        _ => {
+            nested_services::answer_judgement(Caller::Tool, asked, |input| {
+                judge(invocation, input)
+            })
+            .await;
         }
     }
 }

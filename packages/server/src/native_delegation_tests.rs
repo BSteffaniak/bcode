@@ -43,8 +43,8 @@ impl Fixture {
         session_id: SessionId,
         operation: &str,
         payload: serde_json::Value,
-    ) -> ToolInvocationServiceResolution {
-        native_delegation::invocation(
+    ) -> native_delegation::by_name::Answer {
+        native_delegation::by_name::invocation(
             &self.state,
             native_delegation::Caller {
                 session_id,
@@ -52,14 +52,8 @@ impl Fixture {
                 invocation_id: "call-1",
                 cancel_state: &self.cancel_state,
             },
-            bcode_tool::ToolInvocationServiceRequest {
-                request_id: "call-1".into(),
-                invocation_id: "call-1".into(),
-                route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
-                interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
-                operation: operation.into(),
-                payload: serde_json::json!({ "request": payload }),
-            },
+            operation,
+            payload,
         )
         .await
     }
@@ -71,7 +65,7 @@ impl Fixture {
         payload: serde_json::Value,
     ) -> T {
         match self.call(session_id, operation, payload).await {
-            ToolInvocationServiceResolution::Responded { payload } => {
+            native_delegation::by_name::Answer::Responded { payload } => {
                 serde_json::from_value(payload).unwrap()
             }
             other => panic!("{operation} failed: {other:?}"),
@@ -85,7 +79,7 @@ impl Fixture {
         payload: serde_json::Value,
     ) -> String {
         match self.call(session_id, operation, payload).await {
-            ToolInvocationServiceResolution::Failed { code, .. } => code,
+            native_delegation::by_name::Answer::Failed { code, .. } => code,
             other => panic!("{operation} unexpectedly succeeded: {other:?}"),
         }
     }
@@ -280,30 +274,24 @@ async fn only_the_delegating_parent_controls_delegated_children() {
 }
 
 #[tokio::test]
-async fn invocations_are_bound_to_the_executing_tool_call() {
+async fn a_cancelled_turn_delegates_nothing() {
     let fixture = Fixture::new().await;
-    let resolution = native_delegation::invocation(
+    let (ended, request) = (
+        TurnCancelState::default(),
+        delegate_request(SessionId::new()),
+    );
+    let child_id = request.child_id;
+    ended.cancel().await;
+    let answer = native_delegation::by_name::invocation(
         &fixture.state,
-        native_delegation::Caller {
-            session_id: fixture.parent.id,
-            plugin_id: PLUGIN,
-            invocation_id: "call-1",
-            cancel_state: &fixture.cancel_state,
-        },
-        bcode_tool::ToolInvocationServiceRequest {
-            request_id: "other".into(),
-            invocation_id: "other-call".into(),
-            route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
-            interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
-            operation: native_delegation_contract::OP_CONTEXT.as_str().into(),
-            payload: serde_json::json!({ "request": {} }),
-        },
+        native_delegation::Caller::new(fixture.parent.id, PLUGIN, "call-1", &ended),
+        native_delegation_contract::OP_DELEGATE.as_str(),
+        serde_json::to_value(request).unwrap(),
     )
     .await;
-    assert!(matches!(
-        resolution,
-        ToolInvocationServiceResolution::Cancelled
-    ));
+    assert_eq!(answer, native_delegation::by_name::Answer::Cancelled);
+    let child = fixture.state.sessions.session_summary_non_owning(child_id);
+    assert!(child.await.is_err());
     drop(fixture);
 }
 
@@ -650,7 +638,7 @@ async fn many_parallel_delegations_all_spawn_their_children() {
             let invocation_id = format!("call-parallel-{index}");
             let request = delegate_request(SessionId::new());
             let child_id = request.child_id;
-            let resolution = native_delegation::invocation(
+            let resolution = native_delegation::by_name::invocation(
                 &fixture.state,
                 native_delegation::Caller {
                     session_id: fixture.parent.id,
@@ -658,14 +646,8 @@ async fn many_parallel_delegations_all_spawn_their_children() {
                     invocation_id: &invocation_id,
                     cancel_state: &fixture.cancel_state,
                 },
-                bcode_tool::ToolInvocationServiceRequest {
-                    request_id: invocation_id.clone(),
-                    invocation_id: invocation_id.clone(),
-                    route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
-                    interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
-                    operation: native_delegation_contract::OP_DELEGATE.as_str().into(),
-                    payload: serde_json::json!({ "request": request }),
-                },
+                native_delegation_contract::OP_DELEGATE.as_str(),
+                serde_json::to_value(request).unwrap(),
             )
             .await;
             (child_id, resolution)
@@ -675,7 +657,7 @@ async fn many_parallel_delegations_all_spawn_their_children() {
     while let Some(joined) = tasks.join_next().await {
         let (child_id, resolution) = joined.unwrap();
         match resolution {
-            ToolInvocationServiceResolution::Responded { payload } => {
+            native_delegation::by_name::Answer::Responded { payload } => {
                 let admitted: NativeAdmissionResponse = serde_json::from_value(payload).unwrap();
                 assert_eq!(admitted.child.session_id, child_id);
                 assert!(!admitted.reused);
@@ -692,8 +674,8 @@ async fn delegate_with_invocation_id(
     parent_id: SessionId,
     invocation_id: &str,
     request: NativeDelegateRequest,
-) -> ToolInvocationServiceResolution {
-    native_delegation::invocation(
+) -> native_delegation::by_name::Answer {
+    native_delegation::by_name::invocation(
         &fixture.state,
         native_delegation::Caller {
             session_id: parent_id,
@@ -701,14 +683,8 @@ async fn delegate_with_invocation_id(
             invocation_id,
             cancel_state: &fixture.cancel_state,
         },
-        bcode_tool::ToolInvocationServiceRequest {
-            request_id: invocation_id.to_owned(),
-            invocation_id: invocation_id.to_owned(),
-            route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
-            interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
-            operation: native_delegation_contract::OP_DELEGATE.as_str().into(),
-            payload: serde_json::json!({ "request": request }),
-        },
+        native_delegation_contract::OP_DELEGATE.as_str(),
+        serde_json::to_value(request).unwrap(),
     )
     .await
 }
@@ -745,13 +721,13 @@ async fn parallel_delegations_respect_max_active_children() {
     while let Some(joined) = tasks.join_next().await {
         let (child_id, resolution) = joined.unwrap();
         match resolution {
-            ToolInvocationServiceResolution::Responded { payload } => {
+            native_delegation::by_name::Answer::Responded { payload } => {
                 let response: NativeAdmissionResponse = serde_json::from_value(payload).unwrap();
                 assert_eq!(response.child.session_id, child_id);
                 assert!(!response.reused);
                 assert!(admitted.insert(child_id));
             }
-            ToolInvocationServiceResolution::Failed { code, .. } => {
+            native_delegation::by_name::Answer::Failed { code, .. } => {
                 assert_eq!(code, "native_delegation_active_children_exhausted");
                 exhausted += 1;
             }
@@ -1014,7 +990,7 @@ async fn retrying_existing_child_reconciles_without_double_counting() {
     let mut responses = Vec::new();
     while let Some(joined) = tasks.join_next().await {
         match joined.unwrap() {
-            ToolInvocationServiceResolution::Responded { payload } => {
+            native_delegation::by_name::Answer::Responded { payload } => {
                 let response: NativeAdmissionResponse = serde_json::from_value(payload).unwrap();
                 assert_eq!(response.child.session_id, shared_child_id);
                 responses.push(response);
@@ -1035,7 +1011,7 @@ impl Fixture {
         payload: serde_json::Value,
     ) -> (String, String) {
         match self.call(session_id, operation, payload).await {
-            ToolInvocationServiceResolution::Failed { code, message } => (code, message),
+            native_delegation::by_name::Answer::Failed { code, message } => (code, message),
             other => panic!("{operation} unexpectedly succeeded: {other:?}"),
         }
     }

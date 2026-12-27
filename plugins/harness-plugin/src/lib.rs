@@ -4,7 +4,7 @@
 
 //! Entry points for external sessions and delegated Bcode children. This plugin owns no process,
 //! session store or scheduler.
-//! The invocation-scoped application bridge owns admission and canonical receipts.
+//! The application hosting an invocation owns admission and canonical receipts.
 
 mod call;
 pub mod configuration;
@@ -13,6 +13,8 @@ mod ledger;
 mod native;
 mod notifications;
 mod queue;
+#[cfg(test)]
+mod test_host;
 mod tools;
 pub use delegation::{CONTINUE_TOOL, DELEGATE_TOOL, RESULT_TOOL, SIMPLE_TOOLS};
 
@@ -28,8 +30,10 @@ use bcode_harness_models::{
     configuration_contract, registrations_contract,
 };
 use bcode_model_provider_runtime::RetainedRuntime;
+use bcode_plugin_sdk::definition::product_invocation;
 use bcode_plugin_sdk::{
-    NativeServiceContext, ServiceEventEmitter, activation, child_outcome, dispatch_notification,
+    InvocationHostPort, NativeServiceContext, ServiceEventEmitter, activation, child_outcome,
+    dispatch_notification,
 };
 use bcode_tool::{
     ToolInvocationRequest, ToolInvocationResponse, ToolList, ToolPreparationRequest,
@@ -52,7 +56,7 @@ pub const PLUGIN_ID: &str = "bcode.harness";
 /// other harness calls.
 #[derive(Default)]
 pub struct HarnessPlugin {
-    /// Calls wait for the host's answers and read registrations, off the host's executor.
+    /// Reads settings and registrations, off the host's executor.
     runtime: RetainedRuntime,
 }
 
@@ -76,7 +80,7 @@ impl Plugin for HarnessPlugin {
 }
 
 impl HarnessPlugin {
-    /// Run `work` off the host's executor with the settings and bridge of the invocation `cx`
+    /// Run `work` off the host's executor with the settings of the invocation `cx`
     /// serves.
     async fn run<T: Send + 'static>(
         &self,
@@ -97,6 +101,13 @@ impl HarnessPlugin {
             .await
             .map_err(|_| Error::service("unavailable", "managed harness runtime unavailable"))?
     }
+}
+
+/// The host of the invocation `cx` serves.
+fn host(cx: &Call) -> author::Result<InvocationHostPort> {
+    product_invocation(cx)
+        .map(|invocation| invocation.host)
+        .map_err(|_| Error::service("unavailable", "managed harness host unavailable"))
 }
 
 /// The advanced operations as palette commands, contributed when the plugin activates.
@@ -170,15 +181,10 @@ impl bcode_tool::contract::v2::Tool for HarnessPlugin {
         cx: &Call,
         request: ToolInvocationRequest,
         _events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
-        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+        cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
-        self.run(
-            cx,
-            bcode_tool::contract::INTERFACE_ID_STR,
-            bcode_tool::contract::OP_INVOKE_TOOL,
-            move |context| tools::invoke_prepared(context, request),
-        )
-        .await
+        let host = host(cx)?;
+        Box::pin(tools::invoke_prepared(&host, &cancellation, &request)).await
     }
 }
 
@@ -195,13 +201,8 @@ impl Commands for HarnessPlugin {
         cx: &Call,
         request: InvokeCommandRequest,
     ) -> author::Result<InvokeCommandResponse> {
-        self.run(
-            cx,
-            bcode_command::contract::INTERFACE_ID_STR,
-            bcode_command::contract::OP_INVOKE,
-            move |context| invoke_command(context, &request),
-        )
-        .await
+        let host = host(cx)?;
+        Box::pin(invoke_command(&host, &request)).await
     }
 }
 
@@ -311,8 +312,8 @@ impl dispatch_notification::contract::v1::DispatchNotifier for HarnessPlugin {
     }
 }
 
-fn invoke_command(
-    context: &NativeServiceContext,
+async fn invoke_command(
+    host: &InvocationHostPort,
     request: &InvokeCommandRequest,
 ) -> author::Result<InvokeCommandResponse> {
     let Some(operation) = request
@@ -322,7 +323,7 @@ fn invoke_command(
     else {
         return Err(Error::service("unknown_command", "unknown harness command"));
     };
-    // Command args carry no route or caller authority. The host verifies the active command
+    // Command args carry no caller authority. The host verifies the active command
     // invocation and separately admits the operation, just as for prepared tools.
     let Some(encoded) = request
         .args
@@ -352,12 +353,8 @@ fn invoke_command(
             "invalid managed harness request",
         ));
     };
-    // Correlation is not authority; the command bridge must bind its active caller independently.
-    let invocation_id = payload["harness"]["request_id"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    match tools::bridge(context, invocation_id, None, operation.as_str(), payload) {
+    // Correlation is not authority; the host must bind the active caller independently.
+    match tools::managed(host, operation, payload).await {
         Ok(payload) => Ok(InvokeCommandResponse {
             success: true,
             message: Some(

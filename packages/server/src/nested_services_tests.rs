@@ -13,71 +13,106 @@ fn call(interface_id: &str, operation: &str) -> NestedCall {
     }
 }
 
-#[test]
-fn each_kind_of_invocation_reaches_only_its_own_services() {
-    let calls = [
+/// A call of each service, and the service.
+fn calls() -> Vec<(Service, NestedCall)> {
+    let mut calls: Vec<_> = [
         (
             Service::Judgement,
-            call(
-                application_contract::INTERFACE_ID_STR,
-                application_contract::OP_OPTIONAL_JUDGE.as_str(),
-            ),
+            application_contract::INTERFACE_ID_STR,
+            application_contract::OP_OPTIONAL_JUDGE,
         ),
         (
             Service::SessionDerivation,
-            call(derivation::INTERFACE_ID_STR, derivation::OP_DERIVE.as_str()),
+            derivation::INTERFACE_ID_STR,
+            derivation::OP_DERIVE,
         ),
         (
             Service::ModelHost,
-            call(
-                model_host::INTERFACE_ID_STR,
-                model_host::OP_ADMISSION.as_str(),
-            ),
+            model_host::INTERFACE_ID_STR,
+            model_host::OP_ADMISSION,
         ),
         (
             Service::CredentialGrants,
-            call(grants::INTERFACE_ID_STR, grants::OP_READ.as_str()),
+            grants::INTERFACE_ID_STR,
+            grants::OP_READ,
         ),
         (
             Service::ProviderAuth,
-            call(
-                provider_auth::INTERFACE_ID_STR,
-                provider_auth::OP_UPDATE_CREDENTIALS.as_str(),
-            ),
+            provider_auth::INTERFACE_ID_STR,
+            provider_auth::OP_UPDATE_CREDENTIALS,
         ),
         (
             Service::Admission,
-            call(
-                process_admission::INTERFACE_ID_STR,
-                process_admission::OP_AUTHORIZE.as_str(),
-            ),
+            process_admission::INTERFACE_ID_STR,
+            process_admission::OP_AUTHORIZE,
         ),
         (
             Service::Admission,
-            call(
-                web_admission::INTERFACE_ID_STR,
-                web_admission::OP_AUTHORIZE.as_str(),
-            ),
+            web_admission::INTERFACE_ID_STR,
+            web_admission::OP_AUTHORIZE,
         ),
         (
             Service::WorkspaceAccess,
-            call(
-                workspace_access::INTERFACE_ID_STR,
-                workspace_access::OP_AUTHORIZE.as_str(),
-            ),
+            workspace_access::INTERFACE_ID_STR,
+            workspace_access::OP_AUTHORIZE,
         ),
-        (Service::Plugin, call("filesystem-paths/v1", "search-paths")),
-    ];
+        (
+            Service::BackgroundInteraction,
+            interaction_host::INTERFACE_ID_STR,
+            interaction_host::OP_OPEN,
+        ),
+        (
+            Service::BackgroundJob,
+            job_host::INTERFACE_ID_STR,
+            job_host::OP_REGISTER,
+        ),
+        (
+            Service::Milestones,
+            milestones::contract::INTERFACE_ID_STR,
+            milestones::contract::OP_READ,
+        ),
+        (
+            Service::ManagedSession,
+            managed_session::INTERFACE_ID_STR,
+            managed_session::contract::OP_START,
+        ),
+        (
+            Service::NativeDelegation,
+            native_delegation::INTERFACE_ID_STR,
+            native_delegation::OP_DELEGATE,
+        ),
+    ]
+    .into_iter()
+    .map(|(service, interface_id, operation)| (service, call(interface_id, operation.as_str())))
+    .collect();
+    let plugin = call("filesystem-paths/v1", "search-paths");
+    calls.push((Service::Plugin, plugin));
+    calls
+}
+
+#[test]
+fn each_kind_of_invocation_reaches_only_its_own_services() {
+    let calls = calls();
     for (caller, offered) in [
         (
             Caller::Tool,
-            &[Service::Judgement, Service::ModelHost, Service::Admission][..],
+            &[
+                Service::Judgement,
+                Service::ModelHost,
+                Service::Admission,
+                Service::BackgroundInteraction,
+                Service::BackgroundJob,
+                Service::ManagedSession,
+                Service::NativeDelegation,
+            ][..],
         ),
         (
             Caller::Command,
             &[
                 Service::SessionDerivation,
                 Service::ModelHost,
+                Service::ManagedSession,
+                Service::Milestones,
                 Service::WorkspaceAccess,
                 Service::Plugin,
             ],
@@ -177,6 +212,11 @@ async fn an_ended_invocation_completes_work_that_has_effects() {
     assert_eq!(done.load(Ordering::SeqCst), 2);
 }
 
+const COMMAND: Owner<'_> = Owner {
+    plugin: "example.plugin",
+    invocation: "command:1",
+};
+
 /// The refusal's code of what `answer` makes of `call`.
 async fn refusal<F: Future<Output = ()>>(
     call: NestedCall,
@@ -216,7 +256,7 @@ async fn the_model_host_and_granted_credentials_need_an_admitted_owner() {
             refusal(admission(), service).await,
             refused("model_host_not_admitted")
         );
-        let command = |asked| answer_command(&state, None, owner, asked);
+        let command = |asked| answer_command(&state, None, owner, COMMAND, asked);
         assert_eq!(
             refusal(admission(), command).await,
             refused("model_host_not_admitted")
@@ -228,4 +268,55 @@ async fn the_model_host_and_granted_credentials_need_an_admitted_owner() {
         refusal(read(), service).await,
         refused("credential_not_granted")
     );
+}
+
+#[tokio::test]
+async fn a_command_acts_only_for_its_own_session() {
+    use bcode_plugin_sdk::managed_session::contract as managed;
+    use milestones::contract::{self, client};
+    let state = crate::tests::test_server_state(bcode_session::SessionManager::default());
+    let (own, other) = (SessionId::new(), SessionId::new());
+    let request = |session: SessionId| contract::MilestonesHostRequest {
+        session_id: session.into(),
+    };
+    let read = |session| {
+        let request = request(session);
+        NestedCall::new::<client::ReadEndpoint>(&client::ReadRequest { request }).unwrap()
+    };
+    let generate = |session| {
+        let request = request(session);
+        NestedCall::new::<client::GenerateEndpoint>(&client::GenerateRequest { request }).unwrap()
+    };
+    let evaluate =
+        NestedCall::new::<client::EvaluateSettledEndpoint>(&client::EvaluateSettledRequest {
+            request: request(own),
+        })
+        .unwrap();
+    let command = |session| {
+        let state = &state;
+        move |asked| Box::pin(answer_command(state, session, None, COMMAND, asked))
+    };
+    let mismatch = Some("session_scope_mismatch".to_owned());
+    for call in [read(other), generate(other)] {
+        assert_eq!(refusal(call.clone(), command(Some(own))).await, mismatch);
+        assert_eq!(refusal(call, command(None)).await, mismatch);
+    }
+    // Only the observer of a settled turn has its session evaluated.
+    assert_eq!(refusal(evaluate, command(Some(own))).await, None);
+    // An external session needs the session it is a child of, and a plugin the host knows.
+    let start = || {
+        call(
+            managed_session::INTERFACE_ID_STR,
+            managed::OP_START.as_str(),
+        )
+    };
+    assert_eq!(
+        refusal(start(), command(None)).await.as_deref(),
+        Some("managed_session_authenticated_caller_required")
+    );
+    assert_eq!(
+        refusal(start(), command(Some(own))).await.as_deref(),
+        Some("managed_session_scope_mismatch")
+    );
+    drop(state);
 }

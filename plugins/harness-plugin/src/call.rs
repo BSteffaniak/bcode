@@ -1,11 +1,17 @@
-//! Bounded managed-session call payloads the plugin sends over the tool bridge.
+//! The calls this plugin makes to the application that hosts its invocation: managed external
+//! sessions (`managed-session/v1`) and delegated Bcode children (`native-delegation/v1`).
 //!
-//! The payload is a JSON `ManagedSessionCall` of `managed-session/v1`, validated with the
-//! contract's own rules before it leaves the plugin; the host validates it again and admits
-//! the caller independently. Parent and assistance destinations are hints, never authority.
-use bcode_harness_models::MAX_HARNESS_WIRE_BYTES;
-use bcode_plugin_sdk::managed_session::{CallOperation, ManagedSessionCall};
+//! A managed call is validated with the contract's own rules before it leaves the plugin; the
+//! host validates it again and admits the caller independently. Parent and assistance
+//! destinations are hints, never authority.
+use crate::delegation::CallFailure;
+use bcode_harness_models::{HarnessServiceResponse, MAX_HARNESS_WIRE_BYTES};
+use bcode_plugin_sdk::managed_session::{CallOperation, ManagedSessionCall, contract::client};
+use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError, TypedServiceEndpoint};
+use bcode_session_models::delegation::{MAX_DELEGATION_DETAIL_BYTES, bounded_single_line};
+use bcode_session_models::native_delegation_bpdl::native_delegation;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 /// The call operations offered as tools and commands; none implicitly grants authority.
@@ -59,12 +65,77 @@ pub fn validated_payload(operation: CallOperation, value: Value) -> Result<Value
     Ok(value)
 }
 
-/// Check a bridged response against the wire bound before it is decoded or presented.
+/// Ask the host for operation `E`, once. The answer is within the wire bound.
 ///
 /// # Errors
-/// Rejects a response over the bound.
-pub fn bounded_response(value: &Value) -> Result<(), &'static str> {
-    bounded(value)
+/// Says why the host refused, or that the outcome is unknown: a call that was cancelled or
+/// whose answer was lost is never repeated.
+pub async fn invoke<E>(
+    host: &InvocationHostPort,
+    request: &E::Request,
+) -> Result<E::Response, CallFailure>
+where
+    E: TypedServiceEndpoint<
+            Request: Serialize + Send + Sync,
+            Response: Serialize + DeserializeOwned,
+        >,
+{
+    let response = host
+        .invoke::<E>(request)
+        .await
+        .map_err(|error| failure(E::INTERFACE_ID.as_str(), error))?;
+    bounded(&response).map_err(|_| CallFailure::Invalid)?;
+    Ok(response)
+}
+
+/// Ask the host to perform the managed-session `operation`, one of [`OPERATIONS`], once.
+///
+/// # Errors
+/// As [`invoke`].
+pub async fn managed(
+    host: &InvocationHostPort,
+    operation: CallOperation,
+    call: ManagedSessionCall,
+) -> Result<HarnessServiceResponse, CallFailure> {
+    match operation {
+        CallOperation::Start => {
+            invoke::<client::StartEndpoint>(host, &client::StartRequest { call }).await
+        }
+        CallOperation::Inspect => {
+            invoke::<client::InspectEndpoint>(host, &client::InspectRequest { call }).await
+        }
+        CallOperation::Followup => {
+            invoke::<client::FollowupEndpoint>(host, &client::FollowupRequest { call }).await
+        }
+        CallOperation::Respond => {
+            invoke::<client::RespondEndpoint>(host, &client::RespondRequest { call }).await
+        }
+        CallOperation::Interrupt => {
+            invoke::<client::InterruptEndpoint>(host, &client::InterruptRequest { call }).await
+        }
+        _ => Err(CallFailure::Invalid),
+    }
+}
+
+/// Why a call of `interface_id` failed. Host codes are fixed. Diagnostics of an external agent
+/// never cross this boundary; only the detail the native delegation host wrote itself is kept,
+/// bounded again here.
+fn failure(interface_id: &str, error: NestedServiceError) -> CallFailure {
+    match error {
+        NestedServiceError::Failed { code, message }
+            if code.len() <= 128 && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            let detail = bounded_single_line(&message, MAX_DELEGATION_DETAIL_BYTES);
+            if interface_id == native_delegation::INTERFACE_ID_STR && !detail.is_empty() {
+                CallFailure::HostDetail { code, detail }
+            } else {
+                CallFailure::Host(code)
+            }
+        }
+        NestedServiceError::Unsupported => CallFailure::Host("unsupported".into()),
+        // Cancellation, timeout or a lost reply: the outcome is unknown, never retried.
+        _ => CallFailure::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -181,7 +252,36 @@ mod tests {
 
     #[test]
     fn output_is_bounded_before_model_or_command_presentation() {
-        assert!(bounded_response(&json!({"text": "x".repeat(MAX_REQUEST_BYTES)})).is_err());
-        assert!(bounded_response(&json!({"receipt": "retained"})).is_ok());
+        assert!(bounded(&json!({"text": "x".repeat(MAX_REQUEST_BYTES)})).is_err());
+        assert!(bounded(&json!({"receipt": "retained"})).is_ok());
+    }
+
+    #[test]
+    fn only_the_native_delegation_host_explains_its_refusals() {
+        let refused = |code: &str| NestedServiceError::Failed {
+            code: code.into(),
+            message: "why\nit failed".into(),
+        };
+        assert_eq!(
+            failure(
+                client::StartEndpoint::INTERFACE_ID.as_str(),
+                refused("stale")
+            ),
+            CallFailure::Host("stale".into())
+        );
+        assert_eq!(
+            failure(native_delegation::INTERFACE_ID_STR, refused("stale")),
+            CallFailure::HostDetail {
+                code: "stale".into(),
+                detail: "why it failed".into()
+            }
+        );
+        // A code that is not one of the host's fixed strings, and a lost answer.
+        for unknown in [refused("not a code"), NestedServiceError::Cancelled] {
+            assert_eq!(
+                failure(native_delegation::INTERFACE_ID_STR, unknown),
+                CallFailure::Unknown
+            );
+        }
     }
 }

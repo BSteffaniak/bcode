@@ -1,3 +1,4 @@
+use crate::background::JobHost;
 use crate::invocation_input::Inputs;
 use bcode_config::{
     ShellToolConfig, ShellToolEnvAutoFallback, ShellToolEnvConfig, ShellToolEnvMode,
@@ -200,8 +201,8 @@ pub async fn invoke_tool_with_context(
     let host = context.host.clone();
     let cancellation = context.cancellation.clone();
     let takes_input = host.is_available() && request.name == SHELL_RUN_TOOL_NAME;
-    invocation_input::run(host, cancellation, takes_input, move |inputs| {
-        invoke_tool(&context, request, &StdMutex::new(inputs))
+    invocation_input::run(host, cancellation, takes_input, move |inputs, jobs| {
+        invoke_tool(&context, request, &StdMutex::new(inputs), jobs)
     })
     .await
     .unwrap_or_else(|error| ToolInvocationResponse {
@@ -599,6 +600,7 @@ fn invoke_tool(
     context: &NativeServiceContext,
     request: ToolInvocationRequest,
     inputs: &StdMutex<Inputs>,
+    jobs: &dyn JobHost,
 ) -> ToolInvocationResponse {
     let descriptor = match serde_json::from_value::<ShellPreparationDescriptor>(
         request.preparation_descriptor.clone(),
@@ -615,12 +617,7 @@ fn invoke_tool(
         }
     };
     if request.name == crate::background::SHELL_JOB_TOOL_NAME {
-        return shell_job_tool(
-            context,
-            &request.tool_call_id,
-            &descriptor,
-            request.arguments,
-        );
+        return shell_job_tool(context, jobs, &descriptor, request.arguments);
     }
     // A background command runs until it exits unless the model gave it a timeout.
     let background_timeout_ms = request
@@ -652,6 +649,7 @@ fn invoke_tool(
     {
         return run_background_shell_tool(
             context,
+            jobs,
             &request.tool_call_id,
             arguments,
             background_timeout_ms,
@@ -700,7 +698,7 @@ fn invoke_tool(
 
 fn shell_job_tool(
     context: &NativeServiceContext,
-    tool_call_id: &str,
+    jobs: &dyn JobHost,
     descriptor: &ShellPreparationDescriptor,
     arguments: serde_json::Value,
 ) -> ToolInvocationResponse {
@@ -724,10 +722,7 @@ fn shell_job_tool(
     crate::background::jobs().job_tool(
         session_id,
         descriptor.artifact_root.as_deref(),
-        &crate::background::Caller {
-            invocation_id: tool_call_id,
-            bridge: &context.bridge,
-        },
+        jobs,
         &arguments,
         &move || cancellation.is_cancelled(),
     )
@@ -738,6 +733,7 @@ fn shell_job_tool(
 /// environment as a foreground run, as a job that outlives the invocation.
 fn run_background_shell_tool(
     context: &NativeServiceContext,
+    jobs: &dyn JobHost,
     tool_call_id: &str,
     arguments: serde_json::Value,
     timeout_ms: Option<u64>,
@@ -812,8 +808,7 @@ fn run_background_shell_tool(
     crate::background::jobs().start(
         &crate::background::Owner {
             session_id,
-            invocation_id: tool_call_id,
-            bridge: &context.bridge,
+            host: jobs,
             artifact_dir,
             holds_turn: !leave_running,
         },

@@ -3,7 +3,7 @@ use super::nested_services::{self, Answering, Asked, Caller};
 use super::{
     CancellationHandle, RuntimeCommandContext, RuntimeWorkKind, RuntimeWorkSpec, RuntimeWorkStatus,
     ServerState, WorkId, finish_registered_runtime_work, process_cancel_turn_command,
-    process_steering_message_command, resolve_session_plugin_application_request,
+    process_steering_message_command,
 };
 use bcode_plugin::{PluginInvocationScope, StreamingServiceInvocationEvent};
 use bcode_plugin_sdk::settled_turn::{
@@ -14,7 +14,8 @@ use bcode_plugin_sdk::settled_turn::{
 
 /// The observer interface, `settled-turn-observer/v1`.
 const INTERFACE_ID: &str = contract::INTERFACE_ID_STR;
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceCancellation, ServiceOutcome};
+use bcode_plugin_sdk::milestones::{self, MilestonesHostRequest};
+use bcode_plugin_sdk::{ServiceCancellation, ServiceOutcome};
 use bcode_session_models::{ClientId, ModelTurnOutcome, SessionEvent, SessionEventKind, SessionId};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
@@ -303,25 +304,36 @@ async fn observe_with_preemption(
             ))
             .await;
         }
-        // Session authority comes from this host-created dispatch, never from the response.
-        let result = resolve_session_plugin_application_request(
+        let evaluate = evaluation(facts.session_id, request)?;
+        Box::pin(crate::milestones::handle(
             state,
-            Some(facts.session_id),
-            ServiceBridgeRequest::InvokeService(request),
-            cancellation,
-            true,
-        )
+            evaluate,
+            cancellation.clone(),
+        ))
         .await?;
-        if !matches!(
-            result,
-            bcode_plugin_sdk::ServiceBridgeResponse::Service(
-                bcode_tool::ToolInvocationServiceResolution::Responded { .. }
-            )
-        ) {
-            return Err("settled observer application unavailable".into());
-        }
     }
     Ok(None)
+}
+
+/// The milestone evaluation `request` asks for, which only the observer of a settled turn of
+/// `session` may ask for. Session authority comes from the host-created dispatch, never from
+/// the observer's answer.
+fn evaluation(
+    session: bcode_session_models::SessionId,
+    request: bcode_tool::ToolInvocationServiceRequest,
+) -> Result<MilestonesHostRequest, String> {
+    if request.interface_id != milestones::contract::INTERFACE_ID_STR {
+        return Err("settled observer application unavailable".into());
+    }
+    match MilestonesHostRequest::from_application_call(&request.operation, request.payload) {
+        Some(asked @ MilestonesHostRequest::EvaluateSettled { session_id })
+            if session_id == session =>
+        {
+            Ok(asked)
+        }
+        Some(_) => Err("a settled observer may only have its own turn's session evaluated".into()),
+        None => Err("invalid milestone request".into()),
+    }
 }
 
 /// Authorize one observer review of the dispatched turn: gather bounded context, invoke the
@@ -1689,47 +1701,34 @@ mod tests {
         assert_eq!(gathered.context.inputs.len(), 2);
     }
 
-    #[tokio::test]
-    async fn observer_application_cannot_target_another_session_or_impersonate_command() {
-        let state = crate::tests::test_server_state(bcode_session::SessionManager::default());
-        let authorized = SessionId::new();
-        let other = SessionId::new();
-        let request = |session_id| {
-            bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(
+    #[test]
+    fn an_observer_may_only_have_its_own_session_evaluated() {
+        use bcode_plugin_sdk::milestones::{MilestonesHostRequest as Asked, contract};
+        let (session_id, other) = (SessionId::new(), SessionId::new());
+        let ask = |asked: Asked, interface: &str| {
+            let (operation, payload) = asked.application_call();
+            super::evaluation(
+                session_id,
                 bcode_tool::ToolInvocationServiceRequest {
                     invocation_id: "observer".into(),
                     request_id: "request".into(),
                     route_id: None,
-                    interface_id: bcode_plugin_sdk::milestones::contract::INTERFACE_ID_STR.into(),
-                    operation: bcode_plugin_sdk::milestones::contract::OP_EVALUATE_SETTLED
-                        .as_str()
-                        .into(),
-                    payload: serde_json::json!({"request": {"session_id": session_id}}),
+                    interface_id: interface.into(),
+                    operation,
+                    payload,
                 },
             )
         };
-        let cancellation = ServiceCancellation::default();
-        assert!(
-            crate::resolve_session_plugin_application_request(
-                &state,
-                Some(authorized),
-                request(other),
-                &cancellation,
-                true
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            crate::resolve_command_plugin_bridge_request(
-                &state,
-                Some(authorized),
-                request(authorized),
-                &cancellation
-            )
-            .await
-            .is_err()
-        );
-        drop(state);
+        let evaluate = Asked::EvaluateSettled { session_id };
+        assert_eq!(ask(evaluate, contract::INTERFACE_ID_STR), Ok(evaluate));
+        for refused in [
+            Asked::EvaluateSettled { session_id: other },
+            Asked::Generate { session_id },
+            Asked::Read { session_id },
+        ] {
+            assert!(ask(refused, contract::INTERFACE_ID_STR).is_err());
+        }
+        let derivation = bcode_plugin_sdk::session_derivation::contract::INTERFACE_ID_STR;
+        assert!(ask(evaluate, derivation).is_err());
     }
 }

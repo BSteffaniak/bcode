@@ -1,66 +1,62 @@
 use super::*;
 use crate::parse_question_request;
-use bcode_plugin_sdk::{ProductHostBridge, ServiceBridgeError, ServiceCancellation};
+use bcode_plugin_sdk::background_interaction::OpenInteractions;
+use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
+use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceCancellation, ServiceOutcome};
 use std::sync::{Arc, Mutex};
 
-/// Host side of the bridge: answers every service request with one resolution.
-#[derive(Debug)]
+/// Answers every call with one outcome.
 struct FakeHost {
-    resolution: ToolInvocationServiceResolution,
-    requests: Mutex<Vec<ToolInvocationServiceRequest>>,
+    outcome: ServiceOutcome,
+    calls: Mutex<Vec<NestedCall>>,
 }
 
-impl ProductHostBridge for FakeHost {
-    fn request(
-        &self,
-        request: &ServiceBridgeRequest,
-    ) -> Result<ServiceBridgeResponse, ServiceBridgeError> {
-        let ServiceBridgeRequest::InvokeService(request) = request;
-        self.requests.lock().unwrap().push(request.clone());
-        Ok(ServiceBridgeResponse::Service(self.resolution.clone()))
+impl InvocationHost for FakeHost {
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        self.calls.lock().unwrap().push(call);
+        Box::pin(std::future::ready(self.outcome.clone()))
     }
 }
 
-fn host(resolution: ToolInvocationServiceResolution) -> (Arc<FakeHost>, ServiceBridge) {
+fn host(outcome: ServiceOutcome) -> (Arc<FakeHost>, InvocationHostPort) {
     let host = Arc::new(FakeHost {
-        resolution,
-        requests: Mutex::new(Vec::new()),
+        outcome,
+        calls: Mutex::new(Vec::new()),
     });
-    let bridge = ServiceBridge::from_owned(host.clone(), ServiceCancellation::default());
-    (host, bridge)
+    let port = InvocationHostPort::serving(host.clone(), ServiceCancellation::default());
+    (host, port)
 }
 
-fn failed(code: &str) -> ToolInvocationServiceResolution {
-    ToolInvocationServiceResolution::Failed {
-        code: code.to_owned(),
-        message: "refused".to_owned(),
+fn failed(code: &str) -> ServiceOutcome {
+    ServiceOutcome::failed(code, "refused")
+}
+
+fn interaction(report: Option<&str>) -> Interaction {
+    Interaction {
+        id: "call-question".into(),
+        title: "Which database?".into(),
+        turn_id: "turn".into(),
+        report: report.map(str::to_owned),
     }
 }
 
-fn interaction(report: Option<&str>) -> Value {
-    json!({
-        "id": "call-question", "title": "Which database?", "turn_id": "turn", "report": report,
-    })
-}
-
-#[test]
-fn an_open_question_is_named_by_its_text_and_returns_its_id() {
+#[tokio::test]
+async fn an_open_question_is_named_by_its_text_and_returns_its_id() {
     let request = parse_question_request(json!({
         "questions": [{"question": "Which database?", "options": ["SQLite"], "required": true}]
     }))
     .unwrap();
-    let (host, bridge) = host(ToolInvocationServiceResolution::Responded {
-        payload: interaction(None),
-    });
-    let Ok(Opened::Pending(opened)) = open(&bridge, "call", "call-question", &request) else {
+    let (host, port) = host(ServiceOutcome::answer::<client::OpenEndpoint>(
+        &interaction(None),
+    ));
+    let Ok(Opened::Pending(opened)) = open(&port, "call-question", &request).await else {
         panic!("the question is open");
     };
     assert!(pending_result(&opened).contains("call-question"));
 
-    let requests = host.requests.lock().unwrap();
-    let host_contract::client::OpenRequest { request: sent } =
-        serde_json::from_value(requests[0].payload.clone()).unwrap();
-    drop(requests);
+    let client::OpenRequest { request: sent } = host.calls.lock().unwrap()[0]
+        .read::<client::OpenEndpoint>()
+        .unwrap();
     assert!(sent.is_bounded());
     assert_eq!(sent.title, "Which database?");
     assert!(sent.required);
@@ -78,62 +74,78 @@ fn several_questions_are_numbered_in_the_title() {
     assert_eq!(title(&request), "1. Which database?\n2. Which port?");
 }
 
-#[test]
-fn hosts_that_keep_nothing_open_are_told_apart_from_refusals() {
+#[tokio::test]
+async fn hosts_that_keep_nothing_open_are_told_apart_from_refusals() {
     let request = parse_question_request(json!({"question": "Proceed?"})).unwrap();
-    let ask = |resolution| open(&host(resolution).1, "call", "call-question", &request);
+    let ask = async |outcome| open(&host(outcome).1, "call-question", &request).await;
     assert!(matches!(
-        ask(ToolInvocationServiceResolution::Unsupported),
+        ask(ServiceOutcome::Unsupported).await,
         Ok(Opened::Unsupported)
     ));
-    assert!(matches!(ask(failed(UNSUPPORTED)), Ok(Opened::Unsupported)));
     assert!(matches!(
-        ask(failed(NO_COMPATIBLE_CONSUMER)),
+        ask(failed(UNSUPPORTED)).await,
+        Ok(Opened::Unsupported)
+    ));
+    assert!(matches!(
+        ask(failed(NO_COMPATIBLE_CONSUMER)).await,
         Ok(Opened::NoConsumer)
     ));
-    assert!(ask(failed("limit_reached")).is_err_and(|error| error.contains("refused")));
+    assert!(
+        ask(failed("limit_reached"))
+            .await
+            .is_err_and(|error| error.contains("refused"))
+    );
 }
 
-#[test]
-fn managing_questions_reports_what_the_host_knows() {
-    let respond = |payload| host(ToolInvocationServiceResolution::Responded { payload }).1;
-    let listed = manage(
-        &respond(json!({"interactions": [interaction(None)]})),
-        "call",
-        json!({}),
-    )
-    .unwrap();
+#[tokio::test]
+async fn managing_questions_reports_what_the_host_knows() {
+    let list = async |interactions| {
+        let open = OpenInteractions { interactions };
+        let answer = ServiceOutcome::answer::<client::ListEndpoint>(&open);
+        manage(&host(answer).1, json!({})).await.unwrap()
+    };
+    let listed = list(vec![interaction(None)]).await;
     assert!(listed.contains("call-question") && listed.contains("Which database?"));
-    assert_eq!(
-        manage(&respond(json!({"interactions": []})), "call", json!({})).unwrap(),
-        "No question is open."
-    );
+    assert_eq!(list(Vec::new()).await, "No question is open.");
 
+    let answer = interaction(Some("selected=[SQLite]"));
     let read = manage(
-        &respond(interaction(Some("selected=[SQLite]"))),
-        "call",
+        &host(ServiceOutcome::answer::<client::ReadEndpoint>(&answer)).1,
         json!({"action": "read", "id": "call-question"}),
     )
+    .await
     .unwrap();
     assert!(read.contains("selected=[SQLite]"));
 
-    let withdraw = |withdrawn, report| {
+    let withdraw = async |withdrawn, report| {
+        let answer = ServiceOutcome::answer::<client::WithdrawEndpoint>(&Withdrawal {
+            interaction: interaction(report),
+            withdrawn,
+        });
         manage(
-            &respond(json!({"interaction": interaction(report), "withdrawn": withdrawn})),
-            "call",
+            &host(answer).1,
             json!({"action": "withdraw", "id": "call-question"}),
         )
+        .await
         .unwrap()
     };
-    assert!(withdraw(true, Some("cancelled")).contains("is withdrawn"));
+    assert!(
+        withdraw(true, Some("cancelled"))
+            .await
+            .contains("is withdrawn")
+    );
     // An answer that came first is reported, never hidden behind the withdrawal.
-    assert!(withdraw(false, Some("selected=[SQLite]")).contains("selected=[SQLite]"));
+    assert!(
+        withdraw(false, Some("selected=[SQLite]"))
+            .await
+            .contains("selected=[SQLite]")
+    );
 }
 
-#[test]
-fn managing_one_question_needs_its_id() {
-    let (host, bridge) = host(ToolInvocationServiceResolution::Unsupported);
-    assert!(manage(&bridge, "call", json!({"action": "withdraw"})).is_err());
-    assert!(manage(&bridge, "call", json!({"action": "answer"})).is_err());
-    assert!(host.requests.lock().unwrap().is_empty());
+#[tokio::test]
+async fn managing_one_question_needs_its_id() {
+    let (host, port) = host(ServiceOutcome::Unsupported);
+    assert!(manage(&port, json!({"action": "withdraw"})).await.is_err());
+    assert!(manage(&port, json!({"action": "answer"})).await.is_err());
+    assert!(host.calls.lock().unwrap().is_empty());
 }

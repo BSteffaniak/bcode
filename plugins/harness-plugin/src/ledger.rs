@@ -5,6 +5,7 @@
 //! requests and presents bounded results; the host keeps a turn open while actionable (not
 //! started or in progress) items remain.
 
+use bcode_plugin_sdk::InvocationHostPort;
 use bcode_session_models::delegation::MAX_DELEGATION_ID_BYTES;
 use bcode_session_models::native_delegation_bpdl::native_delegation::client;
 use bcode_session_models::outcome_ledger::{
@@ -16,7 +17,7 @@ use bcode_session_models::outcome_ledger::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::delegation::{ManagedApplication, Outcome};
+use crate::delegation::Outcome;
 
 /// Read and update the outcome ledger.
 pub const LEDGER_TOOL: &str = "harness.ledger";
@@ -92,8 +93,10 @@ impl LedgerInput {
     }
 }
 
-fn read(app: &dyn ManagedApplication) -> Option<NativeLedgerResponse> {
-    crate::native::call::<client::LedgerEndpoint>(app, &NativeLedgerRequest::default()).ok()
+async fn read(host: &InvocationHostPort) -> Option<NativeLedgerResponse> {
+    crate::native::call::<client::LedgerEndpoint>(host, &NativeLedgerRequest::default())
+        .await
+        .ok()
 }
 
 fn present(response: &NativeLedgerResponse) -> Value {
@@ -109,7 +112,7 @@ fn present(response: &NativeLedgerResponse) -> Value {
 
 /// `harness.ledger`: apply changes, then show the ledger.
 #[must_use]
-pub fn ledger(app: &dyn ManagedApplication, input: &LedgerInput) -> Outcome {
+pub async fn ledger(host: &InvocationHostPort, input: &LedgerInput) -> Outcome {
     let request = match input.request() {
         Ok(request) => request,
         Err(message) => {
@@ -118,7 +121,7 @@ pub fn ledger(app: &dyn ManagedApplication, input: &LedgerInput) -> Outcome {
             );
         }
     };
-    match crate::native::call::<client::LedgerEndpoint>(app, &request) {
+    match crate::native::call::<client::LedgerEndpoint>(host, &request).await {
         Ok(response) => {
             let mut output = if response.items.is_empty() {
                 json!({
@@ -166,8 +169,10 @@ fn summary_item(item: &NativeLedgerItemView) -> Value {
 /// A bounded summary of the ledger for `harness.context`: counts and the open (actionable or
 /// blocked) items. `None` when the ledger is empty or cannot be read.
 #[must_use]
-pub fn context_summary(app: &dyn ManagedApplication) -> Option<Value> {
-    let response = read(app).filter(|response| !response.items.is_empty())?;
+pub async fn context_summary(host: &InvocationHostPort) -> Option<Value> {
+    let response = read(host)
+        .await
+        .filter(|response| !response.items.is_empty())?;
     let open = response
         .items
         .iter()
@@ -190,11 +195,11 @@ pub fn context_summary(app: &dyn ManagedApplication) -> Option<Value> {
 /// The states and texts of the ledger items `references` name, for `harness.queue`. `Null` when
 /// no item is found or the ledger cannot be read.
 #[must_use]
-pub fn referenced_items(app: &dyn ManagedApplication, references: &[&str]) -> Value {
+pub async fn referenced_items(host: &InvocationHostPort, references: &[&str]) -> Value {
     if references.is_empty() {
         return Value::Null;
     }
-    let Some(response) = read(app) else {
+    let Some(response) = read(host).await else {
         return Value::Null;
     };
     let items = response
@@ -266,8 +271,7 @@ pub fn definition() -> bcode_tool::ToolDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delegation::CallFailure;
-    use std::cell::RefCell;
+    use crate::test_host::{TestHost, now};
 
     #[test]
     fn schema_limits_fields_by_action() {
@@ -344,20 +348,6 @@ mod tests {
         assert_eq!(input.changes.len(), 4);
     }
 
-    struct Recorder {
-        calls: RefCell<Vec<(String, Value)>>,
-        reply: Value,
-    }
-
-    impl ManagedApplication for Recorder {
-        fn call(&self, operation: &str, payload: Value) -> Result<Value, CallFailure> {
-            self.calls
-                .borrow_mut()
-                .push((operation.to_owned(), payload));
-            Ok(self.reply.clone())
-        }
-    }
-
     fn ledger_reply() -> Value {
         json!({
             "counts": {"not_started": 1, "in_progress": 0, "delivered": 1, "blocked": 1},
@@ -371,25 +361,22 @@ mod tests {
 
     #[test]
     fn changes_are_validated_before_the_host_and_reads_are_read_only() {
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: ledger_reply(),
-        };
+        let recorder = TestHost::answering(ledger_reply());
         let input: LedgerInput = serde_json::from_value(
             json!({"changes":[{"action":"update","id":"deploy","state":"blocked"}]}),
         )
         .unwrap();
         assert!(!input.read_only());
-        let outcome = ledger(&recorder, &input);
+        let outcome = now(ledger(&recorder, &input));
         assert_eq!(outcome.output["reason"], "invalid_request");
-        assert!(recorder.calls.borrow().is_empty());
+        assert_eq!(recorder.calls(), []);
         let read = LedgerInput::default();
         assert!(read.read_only());
-        let outcome = ledger(&recorder, &read);
+        let outcome = now(ledger(&recorder, &read));
         assert!(!outcome.is_error);
         assert_eq!(outcome.output["counts"]["blocked"], 1);
         assert_eq!(outcome.output["items"][0]["tasks"][0]["key"], "lane-a");
-        let calls = recorder.calls.borrow();
+        let calls = recorder.calls();
         assert_eq!(
             calls[0].0,
             bcode_session_models::native_delegation_bpdl::native_delegation::OP_LEDGER.as_str()
@@ -401,22 +388,16 @@ mod tests {
     fn delegated_workers_are_pointed_at_their_handoff() {
         let mut reply = ledger_reply();
         reply["delegated_worker"] = json!(true);
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply,
-        };
-        let outcome = ledger(&recorder, &LedgerInput::default());
+        let recorder = TestHost::answering(reply);
+        let outcome = now(ledger(&recorder, &LedgerInput::default()));
         assert!(!outcome.is_error);
         let note = outcome.output["note"].as_str().unwrap();
         assert!(note.contains("delegated worker") && note.contains("final response"));
         // The ledger is still shown.
         assert_eq!(outcome.output["counts"]["blocked"], 1);
-        let coordinator = Recorder {
-            calls: RefCell::default(),
-            reply: ledger_reply(),
-        };
+        let coordinator = TestHost::answering(ledger_reply());
         assert!(
-            ledger(&coordinator, &LedgerInput::default())
+            now(ledger(&coordinator, &LedgerInput::default()))
                 .output
                 .get("note")
                 .is_none()
@@ -425,11 +406,8 @@ mod tests {
 
     #[test]
     fn context_summaries_list_open_items_only() {
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: ledger_reply(),
-        };
-        let summary = context_summary(&recorder).unwrap();
+        let recorder = TestHost::answering(ledger_reply());
+        let summary = now(context_summary(&recorder)).unwrap();
         let ids: Vec<_> = summary["open_items"]
             .as_array()
             .unwrap()
@@ -439,22 +417,18 @@ mod tests {
         assert_eq!(ids, ["login", "deploy"]);
         assert_eq!(summary["open_items"][0]["tasks"], 1);
         assert_eq!(summary["open_items"][1]["reason"], "no credentials");
-        let empty = Recorder {
-            calls: RefCell::default(),
-            reply: json!({"counts": {"not_started":0,"in_progress":0,"delivered":0,"blocked":0}, "items": []}),
-        };
-        assert!(context_summary(&empty).is_none());
+        let empty = TestHost::answering(
+            json!({"counts": {"not_started":0,"in_progress":0,"delivered":0,"blocked":0}, "items": []}),
+        );
+        assert!(now(context_summary(&empty)).is_none());
     }
 
     #[test]
     fn queue_references_resolve_to_item_states() {
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: ledger_reply(),
-        };
-        let items = referenced_items(&recorder, &["login", "unknown"]);
+        let recorder = TestHost::answering(ledger_reply());
+        let items = now(referenced_items(&recorder, &["login", "unknown"]));
         assert_eq!(items["login"]["state"], "not_started");
         assert!(items.get("unknown").is_none());
-        assert_eq!(referenced_items(&recorder, &[]), Value::Null);
+        assert_eq!(now(referenced_items(&recorder, &[])), Value::Null);
     }
 }

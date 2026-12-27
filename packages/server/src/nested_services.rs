@@ -13,12 +13,17 @@ use std::time::Duration;
 use bcode_model::host_operation::contract as model_host;
 use bcode_model::judgement::{self, application_contract};
 use bcode_plugin::PluginInvocationBridge;
+use bcode_plugin_sdk::background_interaction::host_contract as interaction_host;
+use bcode_plugin_sdk::background_job::host_contract as job_host;
 use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
+use bcode_plugin_sdk::managed_session;
+use bcode_plugin_sdk::milestones;
 use bcode_plugin_sdk::session_derivation::contract as derivation;
 use bcode_plugin_sdk::workspace_access::contract as workspace_access;
 use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceCancellation, ServiceOutcome};
 use bcode_provider_auth_models::{grants_contract as grants, host_contract};
 use bcode_session_models::SessionId;
+use bcode_session_models::native_delegation_bpdl::native_delegation;
 use bcode_tool::admission::{process_admission, web_admission};
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
@@ -68,6 +73,16 @@ pub enum Service {
     Admission,
     /// `workspace-access/v1`, for the workspace of a client's context.
     WorkspaceAccess,
+    /// `background-interaction-host/v1`, for questions the session keeps open.
+    BackgroundInteraction,
+    /// `background-job-host/v1`, for jobs that outlive the tool's call.
+    BackgroundJob,
+    /// `managed-session/v1`, for the external sessions of the invocation's session.
+    ManagedSession,
+    /// `native-delegation/v1`, for the child sessions of the tool's session.
+    NativeDelegation,
+    /// `session-milestones-host/v1`, for the milestones of the command's session.
+    Milestones,
     /// A service of another plugin, which declares the operation as callable by plugins.
     Plugin,
 }
@@ -88,6 +103,11 @@ impl Service {
                 Some(Self::Admission)
             }
             workspace_access::INTERFACE_ID_STR => Some(Self::WorkspaceAccess),
+            milestones::contract::INTERFACE_ID_STR => Some(Self::Milestones),
+            managed_session::INTERFACE_ID_STR => Some(Self::ManagedSession),
+            native_delegation::INTERFACE_ID_STR => Some(Self::NativeDelegation),
+            interaction_host::INTERFACE_ID_STR => Some(Self::BackgroundInteraction),
+            job_host::INTERFACE_ID_STR => Some(Self::BackgroundJob),
             _ => Some(Self::Plugin),
         }
     }
@@ -97,11 +117,21 @@ impl Caller {
     /// The service `call` names, when this kind of invocation may call it.
     pub fn admit(self, call: &NestedCall) -> Option<Service> {
         let offered: &[Service] = match self {
-            Self::Tool => &[Service::Judgement, Service::ModelHost, Service::Admission],
+            Self::Tool => &[
+                Service::Judgement,
+                Service::ModelHost,
+                Service::Admission,
+                Service::BackgroundInteraction,
+                Service::BackgroundJob,
+                Service::ManagedSession,
+                Service::NativeDelegation,
+            ],
             // Without a client's context a command has no workspace and calls no plugin.
             Self::Command => &[
                 Service::SessionDerivation,
                 Service::ModelHost,
+                Service::ManagedSession,
+                Service::Milestones,
                 Service::WorkspaceAccess,
                 Service::Plugin,
             ],
@@ -206,12 +236,6 @@ impl InvocationHost for ServiceHost {
 
 /// The calls one invocation makes, received by the loop that drives it.
 pub type Calls = mpsc::UnboundedReceiver<Asked>;
-
-/// `bridge`, whose invocation's calls arrive at the returned receiver.
-pub fn serving(bridge: PluginInvocationBridge) -> (PluginInvocationBridge, Calls) {
-    let (sender, calls) = mpsc::unbounded_channel();
-    (bridge.with_host(Arc::new(ServiceHost::new(sender))), calls)
-}
 
 /// A bridge that offers an invocation nothing but typed services.
 pub fn services_only() -> (PluginInvocationBridge, Calls) {
@@ -370,11 +394,51 @@ pub async fn answer_service(state: &super::ServerState, owner: Option<Owner<'_>>
     }
 }
 
-/// Answer the typed calls of an admitted command, bound to `session`.
+/// Answer a managed-session call of the command `owner`, which acts for `session`.
+async fn command_managed_session(
+    state: &super::ServerState,
+    session: Option<SessionId>,
+    owner: Owner<'_>,
+    call: &NestedCall,
+) -> ServiceOutcome {
+    let Some(session_id) = session else {
+        return ServiceOutcome::failed(
+            "managed_session_authenticated_caller_required",
+            "a managed command needs its canonical session",
+        );
+    };
+    // The registration is what the canonical admission recognizes the command by; it stays
+    // for as long as the operation does.
+    let registered = super::ActivePluginInvocationRegistration::register(
+        Arc::clone(&state.active_plugin_invocations),
+        Arc::clone(&state.active_artifacts),
+        session_id,
+        owner.invocation,
+        super::ActivePluginInvocation {
+            producer_plugin_id: owner.plugin.to_owned(),
+            inputs: mpsc::channel(1).0,
+        },
+        None,
+    );
+    let _registration = match registered {
+        Ok(registration) => registration,
+        Err(message) => return ServiceOutcome::failed("managed_session_unavailable", message),
+    };
+    let caller = super::harness_dispatch::ManagedCaller::Invocation {
+        session_id,
+        plugin_id: owner.plugin.to_owned(),
+        invocation_id: owner.invocation.to_owned(),
+    };
+    super::harness_dispatch::invocation(state, caller, call).await
+}
+
+/// Answer the typed calls of the admitted command `command`, bound to `session`. Its model-host
+/// calls belong to `owner`, when it may have any.
 pub async fn answer_command(
     state: &super::ServerState,
     session: Option<SessionId>,
     owner: Option<Owner<'_>>,
+    command: Owner<'_>,
     asked: Asked,
 ) {
     match Caller::Command.admit(&asked.call) {
@@ -392,6 +456,27 @@ pub async fn answer_command(
                 .await;
         }
         Some(Service::ModelHost) => answer_model_host(state, owner, asked).await,
+        Some(Service::Milestones) => {
+            asked
+                .complete(|call, cancellation| async move {
+                    Box::pin(super::milestones::answer(
+                        state,
+                        session,
+                        &call,
+                        cancellation,
+                    ))
+                    .await
+                })
+                .await;
+        }
+        // An operation that has started is completed, within the deadline of its transport.
+        Some(Service::ManagedSession) => {
+            asked
+                .complete(|call, _| async move {
+                    Box::pin(command_managed_session(state, session, command, &call)).await
+                })
+                .await;
+        }
         _ => {
             asked
                 .answer(std::future::ready(ServiceOutcome::Unsupported))

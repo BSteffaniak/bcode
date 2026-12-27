@@ -11,6 +11,7 @@
 //! native delegated child; a `harness.result` with an `after` cursor goes straight to the external
 //! path. `harness.wait` and `harness.context` are native only.
 
+use bcode_plugin_sdk::InvocationHostPort;
 use bcode_session_models::SessionId;
 use bcode_session_models::delegation::{
     MAX_DELEGATION_WAIT_MS, NativeChildStatus, NativeChildSummary, NativeContextRequest,
@@ -20,13 +21,13 @@ use bcode_session_models::delegation::{
     SessionDelegationPermissions, bounded_single_line,
 };
 use bcode_session_models::delegation_queue::DEFAULT_QUEUE_CONCURRENCY;
-use bcode_session_models::delegation_wire::{Operation, bridge_call};
+use bcode_session_models::delegation_wire::Operation;
 use bcode_session_models::native_delegation_bpdl::native_delegation::client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 
-use crate::delegation::{CallFailure, InvocationScope, ManagedApplication, Outcome};
+use crate::delegation::{CallFailure, InvocationScope, Outcome};
 
 /// Reserved delegation target naming a native Bcode child.
 pub const NATIVE_TARGET: &str = "bcode";
@@ -356,17 +357,15 @@ pub fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailu
 
 /// Call native delegation operation `E` with the generated request frame carrying `asked`, and
 /// read its domain answer from the generated response.
-pub fn call<E>(app: &dyn ManagedApplication, asked: &E::Asked) -> Result<E::Answer, CallFailure>
+pub async fn call<E>(host: &InvocationHostPort, asked: &E::Asked) -> Result<E::Answer, CallFailure>
 where
     E: Operation,
     E::Asked: Clone,
 {
-    let (operation, payload) = bridge_call::<E>(asked.clone()).map_err(|_| CallFailure::Invalid)?;
-    let value = app.call(&operation, payload)?;
-    crate::call::bounded_response(&value).map_err(|_| CallFailure::Invalid)?;
-    serde_json::from_value::<E::Response>(value)
+    let request = E::request(asked.clone());
+    crate::call::invoke::<E>(host, &request)
+        .await
         .map(E::answer)
-        .map_err(|_| CallFailure::Invalid)
 }
 
 /// Whether the native delegation host refused because the session is not a native delegated
@@ -380,8 +379,8 @@ fn is_not_delegated(failure: &CallFailure) -> bool {
 
 /// Delegate `prompt` to a fresh native Bcode child.
 #[must_use]
-pub fn delegate(
-    app: &dyn ManagedApplication,
+pub async fn delegate(
+    host: &InvocationHostPort,
     scope: &InvocationScope,
     invocation_id: &str,
     prompt: &str,
@@ -418,7 +417,7 @@ pub fn delegate(
         );
     }
     let child = child_id.to_string();
-    match call::<client::DelegateEndpoint>(app, &request) {
+    match call::<client::DelegateEndpoint>(host, &request).await {
         Ok(response) => {
             let mut output = json!({
                 "session_id": child,
@@ -450,8 +449,8 @@ fn parse_session(value: &str) -> Result<SessionId, Outcome> {
 
 /// Continue a native child; `None` when the session is not a native delegated child.
 #[must_use]
-pub fn continue_child(
-    app: &dyn ManagedApplication,
+pub async fn continue_child(
+    host: &InvocationHostPort,
     scope: &InvocationScope,
     invocation_id: &str,
     session_id: &str,
@@ -476,7 +475,7 @@ pub fn continue_child(
         ),
         steer,
     };
-    match call::<client::ContinueChildEndpoint>(app, &request) {
+    match call::<client::ContinueChildEndpoint>(host, &request).await {
         Ok(response) => Some(Outcome::ok(json!({
             "session_id": session_id,
             "status": if response.reused { "already_submitted" } else { "submitted" },
@@ -490,7 +489,7 @@ pub fn continue_child(
 
 /// Summarize a native child; `None` when the session is not a native delegated child.
 #[must_use]
-pub fn result(app: &dyn ManagedApplication, session_id: &str) -> Option<Outcome> {
+pub async fn result(host: &InvocationHostPort, session_id: &str) -> Option<Outcome> {
     let child = match parse_session(session_id) {
         Ok(child) => child,
         Err(outcome) => return Some(outcome),
@@ -498,7 +497,7 @@ pub fn result(app: &dyn ManagedApplication, session_id: &str) -> Option<Outcome>
     let request = NativeResultRequest {
         session_ids: vec![child],
     };
-    match call::<client::ResultEndpoint>(app, &request) {
+    match call::<client::ResultEndpoint>(host, &request).await {
         Ok(mut response) => response.children.pop().map(|summary| {
             let note = if summary.status == NativeChildStatus::FailedTransient {
                 TRANSIENT_HINT
@@ -524,13 +523,13 @@ pub fn result(app: &dyn ManagedApplication, session_id: &str) -> Option<Outcome>
 
 /// Interrupt a native child; `None` when the session is not a native delegated child.
 #[must_use]
-pub fn interrupt(app: &dyn ManagedApplication, session_id: &str) -> Option<Outcome> {
+pub async fn interrupt(host: &InvocationHostPort, session_id: &str) -> Option<Outcome> {
     let child = match parse_session(session_id) {
         Ok(child) => child,
         Err(outcome) => return Some(outcome),
     };
     let request = NativeInterruptRequest { session_id: child };
-    match call::<client::InterruptEndpoint>(app, &request) {
+    match call::<client::InterruptEndpoint>(host, &request).await {
         Ok(response) => Some(Outcome::ok(json!({
             "session_id": session_id,
             "status": "interrupt_requested",
@@ -590,8 +589,8 @@ fn question_response(
 /// Answer a native child's pending permission request or question; `None` for other sessions.
 /// The host decides whether this session may.
 #[must_use]
-pub fn respond(
-    app: &dyn ManagedApplication,
+pub async fn respond(
+    host: &InvocationHostPort,
     input: &crate::delegation::RespondInput,
 ) -> Option<Outcome> {
     let session_id = input.session_id.as_str();
@@ -611,11 +610,13 @@ pub fn respond(
         None
     } else {
         let summary = match call::<client::ResultEndpoint>(
-            app,
+            host,
             &NativeResultRequest {
                 session_ids: vec![child],
             },
-        ) {
+        )
+        .await
+        {
             Ok(mut response) => response.children.pop()?,
             Err(failure) if is_not_delegated(&failure) => return None,
             Err(failure) => return Some(native_failure(Some(session_id), "respond", &failure)),
@@ -644,7 +645,7 @@ pub fn respond(
     if let Err(message) = request.validate() {
         return invalid(&message);
     }
-    match call::<client::RespondEndpoint>(app, &request) {
+    match call::<client::RespondEndpoint>(host, &request).await {
         Ok(response) => Some(Outcome::ok(json!({
             "session_id": session_id,
             "status": "answered",
@@ -657,7 +658,7 @@ pub fn respond(
 
 /// Wait for native children.
 #[must_use]
-pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
+pub async fn wait(host: &InvocationHostPort, input: &WaitInput) -> Outcome {
     let request = match input.request() {
         Ok(request) => request,
         Err(message) => {
@@ -666,7 +667,7 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
             );
         }
     };
-    match call::<client::WaitEndpoint>(app, &request) {
+    match call::<client::WaitEndpoint>(host, &request).await {
         Ok(response) => {
             let transient = response
                 .children
@@ -982,8 +983,8 @@ fn fit_children(mut children: Vec<NativeChildSummary>, budget: usize) -> Vec<Val
 
 /// Describe the calling session's delegation context.
 #[must_use]
-pub fn context(
-    app: &dyn ManagedApplication,
+pub async fn context(
+    host: &InvocationHostPort,
     input: &ContextInput,
     settings: NativeSettings,
 ) -> Outcome {
@@ -995,7 +996,7 @@ pub fn context(
             );
         }
     };
-    match call::<client::ContextEndpoint>(app, &request) {
+    match call::<client::ContextEndpoint>(host, &request).await {
         Ok(mut response) => {
             let children = std::mem::take(&mut response.children);
             let more = response.children_after.is_some();
@@ -1008,7 +1009,7 @@ pub fn context(
                 disk.insert("note".into(), Value::String(note));
             }
             // The outcome ledger's counts and open items, when the session records outcomes.
-            if let Some(ledger) = crate::ledger::context_summary(app)
+            if let Some(ledger) = crate::ledger::context_summary(host).await
                 && let Some(object) = output.as_object_mut()
             {
                 object.insert("ledger".into(), ledger);
@@ -1095,23 +1096,7 @@ pub fn delegate_option_properties() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-
-    type Reply = Box<dyn Fn(&str) -> Result<Value, CallFailure>>;
-
-    struct Recorder {
-        calls: RefCell<Vec<(String, Value)>>,
-        reply: Reply,
-    }
-
-    impl ManagedApplication for Recorder {
-        fn call(&self, operation: &str, payload: Value) -> Result<Value, CallFailure> {
-            self.calls
-                .borrow_mut()
-                .push((operation.to_owned(), payload));
-            (self.reply)(operation)
-        }
-    }
+    use crate::test_host::{TestHost, now};
 
     fn scope() -> InvocationScope {
         InvocationScope {
@@ -1155,7 +1140,10 @@ mod tests {
     #[test]
     fn context_explains_free_disk_space_and_the_worktree_floor() {
         let gib = 1024 * 1024 * 1024;
-        let reply = move |_: &str| {
+        let reply = move |operation: &str| {
+            if operation != "context" {
+                return Err(CallFailure::Unknown);
+            }
             Ok(json!({
                 "session_id": SessionId::new(),
                 "depth": 0,
@@ -1166,21 +1154,18 @@ mod tests {
                 "disk": {"workspace_available_bytes": 10 * gib, "min_free_bytes": 4 * gib},
             }))
         };
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(reply),
-        };
-        let outcome = context(
+        let recorder = TestHost::replying(reply);
+        let outcome = now(context(
             &recorder,
             &ContextInput::default(),
             NativeSettings::default(),
-        );
+        ));
         let note = outcome.output["disk"]["note"].as_str().unwrap();
         assert!(note.contains("10.0 GiB free"), "{note}");
         assert!(note.contains("refused below 4.0 GiB"), "{note}");
         assert!(note.contains("6.0 GiB of headroom"), "{note}");
         assert_eq!(
-            recorder.calls.borrow()[0].1["request"]["limits"]["min_free_disk_bytes"],
+            recorder.calls()[0].1["request"]["limits"]["min_free_disk_bytes"],
             4 * gib
         );
 
@@ -1202,10 +1187,7 @@ mod tests {
     #[test]
     fn retried_delegations_reuse_the_derived_child_identity() {
         let scope = scope();
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(|_| Err(CallFailure::Unknown)),
-        };
+        let recorder = TestHost::replying(|_| Err(CallFailure::Unknown));
         let options = NativeDelegateOptions {
             permissions: Some(SessionDelegationPermissions::AlwaysAsk),
             cancel_with_turn: Some(true),
@@ -1213,11 +1195,15 @@ mod tests {
             ..NativeDelegateOptions::default()
         };
         let settings = NativeSettings::default();
-        let first = delegate(&recorder, &scope, "call-1", "task", &options, settings);
-        let second = delegate(&recorder, &scope, "call-1", "task", &options, settings);
+        let first = now(delegate(
+            &recorder, &scope, "call-1", "task", &options, settings,
+        ));
+        let second = now(delegate(
+            &recorder, &scope, "call-1", "task", &options, settings,
+        ));
         assert!(first.is_error && second.is_error);
         assert_eq!(first.output["reason"], "outcome_unknown");
-        let calls = recorder.calls.borrow();
+        let calls = recorder.calls();
         assert_eq!(
             calls[0].1["request"]["child_id"],
             calls[1].1["request"]["child_id"]
@@ -1227,8 +1213,10 @@ mod tests {
         assert_eq!(calls[0].1["request"]["notify_parent"], false);
         assert_eq!(calls[0].1["request"]["limits"]["max_active_children"], 32);
         drop(calls);
-        let _ = delegate(&recorder, &scope, "call-2", "task", &options, settings);
-        let calls = recorder.calls.borrow();
+        let _ = now(delegate(
+            &recorder, &scope, "call-2", "task", &options, settings,
+        ));
+        let calls = recorder.calls();
         assert_ne!(
             calls[0].1["request"]["child_id"],
             calls[2].1["request"]["child_id"]
@@ -1246,20 +1234,27 @@ mod tests {
             },
         ];
         for refusal in refusals {
-            let recorder = Recorder {
-                calls: RefCell::default(),
-                reply: Box::new(move |_| Err(refusal())),
-            };
+            let recorder = TestHost::replying(move |_| Err(refusal()));
             let child = SessionId::new().to_string();
-            assert!(result(&recorder, &child).is_none());
-            assert!(interrupt(&recorder, &child).is_none());
-            assert!(continue_child(&recorder, &scope(), "call", &child, "next", false).is_none());
+            assert!(now(result(&recorder, &child)).is_none());
+            assert!(now(interrupt(&recorder, &child)).is_none());
+            assert!(
+                now(continue_child(
+                    &recorder,
+                    &scope(),
+                    "call",
+                    &child,
+                    "next",
+                    false
+                ))
+                .is_none()
+            );
             let answer = json!({"session_id": child, "request_id": "p1", "approve": true});
-            assert!(respond(&recorder, &serde_json::from_value(answer).unwrap()).is_none());
-            let waited = wait(
+            assert!(now(respond(&recorder, &serde_json::from_value(answer).unwrap())).is_none());
+            let waited = now(wait(
                 &recorder,
                 &serde_json::from_value(json!({"session_ids": [child]})).unwrap(),
-            );
+            ));
             assert!(waited.is_error);
             assert_eq!(waited.output["reason"], "not_a_bcode_child");
         }
@@ -1279,15 +1274,18 @@ mod tests {
     fn answered(form: &Value, input: Value) -> Result<Value, String> {
         let child = SessionId::new();
         let listed = waiting(child, form);
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(move |_| Ok(listed.clone())),
-        };
+        let recorder = TestHost::replying(move |operation| {
+            Ok(if operation == "respond" {
+                json!({"child": listed["children"][0]})
+            } else {
+                listed.clone()
+            })
+        });
         let mut input = input;
         input["session_id"] = json!(child.to_string());
         input["request_id"] = json!("q1");
-        let outcome = respond(&recorder, &serde_json::from_value(input).unwrap()).unwrap();
-        let calls = recorder.calls.borrow();
+        let outcome = now(respond(&recorder, &serde_json::from_value(input).unwrap())).unwrap();
+        let calls = recorder.calls();
         calls
             .iter()
             .find_map(|(_, payload)| payload["request"]["response_json"].as_str())
@@ -1332,21 +1330,18 @@ mod tests {
 
     #[test]
     fn the_host_decides_whether_an_approval_is_the_coordinators_to_give() {
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(|_| {
-                Err(CallFailure::HostDetail {
-                    code: "native_delegation_user_answers".into(),
-                    detail: "the user decides".into(),
-                })
-            }),
-        };
+        let recorder = TestHost::replying(|_| {
+            Err(CallFailure::HostDetail {
+                code: "native_delegation_user_answers".into(),
+                detail: "the user decides".into(),
+            })
+        });
         let child = SessionId::new().to_string();
         let input = json!({"session_id": child, "request_id": "p1", "approve": true});
-        let outcome = respond(&recorder, &serde_json::from_value(input).unwrap()).unwrap();
+        let outcome = now(respond(&recorder, &serde_json::from_value(input).unwrap())).unwrap();
         assert!(outcome.is_error);
         assert!(outcome.output.to_string().contains("the user decides"));
-        assert_eq!(recorder.calls.borrow()[0].1["request"]["approve"], true);
+        assert_eq!(recorder.calls()[0].1["request"]["approve"], true);
     }
 
     fn long_summary(index: usize) -> NativeChildSummary {
@@ -1376,18 +1371,15 @@ mod tests {
             .map(|child| child.session_id.to_string())
             .collect::<Vec<_>>();
         let response = json!({"children": children, "timed_out": false});
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(move |_| Ok(response.clone())),
-        };
-        let outcome = wait(
+        let recorder = TestHost::replying(move |_| Ok(response.clone()));
+        let outcome = now(wait(
             &recorder,
             &WaitInput {
                 session_ids: ids.clone(),
                 until: NativeWaitUntil::All,
                 timeout_seconds: Some(1),
             },
-        );
+        ));
         assert!(!outcome.is_error);
         let rendered = outcome.output.to_string();
         assert!(
@@ -1429,11 +1421,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let response = json!({"children": children, "timed_out": false});
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(move |_| Ok(response.clone())),
-        };
-        let outcome = wait(
+        let recorder = TestHost::replying(move |_| Ok(response.clone()));
+        let outcome = now(wait(
             &recorder,
             &WaitInput {
                 session_ids: children
@@ -1443,7 +1432,7 @@ mod tests {
                 until: NativeWaitUntil::Any,
                 timeout_seconds: Some(1),
             },
-        );
+        ));
         let rendered = outcome.output.to_string();
         assert!(
             rendered.len() <= WAIT_OUTPUT_BUDGET_BYTES,
@@ -1503,22 +1492,20 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let known = children.clone();
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(move |_| Ok(json!({"children": known, "timed_out": false}))),
-        };
+        let recorder =
+            TestHost::replying(move |_| Ok(json!({"children": known, "timed_out": false})));
         let ids = children
             .iter()
             .map(|child| child.session_id.to_string())
             .collect();
-        let listed = wait(
+        let listed = now(wait(
             &recorder,
             &WaitInput {
                 session_ids: ids,
                 until: NativeWaitUntil::Any,
                 timeout_seconds: Some(1),
             },
-        );
+        ));
         assert!(listed.output.to_string().len() <= WAIT_OUTPUT_BUDGET_BYTES);
         let entries = listed.output["children"].as_array().unwrap();
         assert_eq!(entries.len(), children.len());
@@ -1528,17 +1515,20 @@ mod tests {
             let child = children[index % children.len()].clone();
             let pending = &entry["pending"][0];
             assert_eq!(pending["kind"], "question");
-            let recorder = Recorder {
-                calls: RefCell::default(),
-                reply: Box::new(move |_| Ok(json!({"children": [child]}))),
-            };
+            let recorder = TestHost::replying(move |operation| {
+                Ok(if operation == "respond" {
+                    json!({"child": child})
+                } else {
+                    json!({"children": [child]})
+                })
+            });
             let answer = json!({
                 "session_id": entry["session_id"],
                 "request_id": pending["request_id"],
                 "answer": "9090",
             });
-            respond(&recorder, &serde_json::from_value(answer).unwrap()).unwrap();
-            let calls = recorder.calls.borrow();
+            now(respond(&recorder, &serde_json::from_value(answer).unwrap())).unwrap();
+            let calls = recorder.calls();
             let request = &calls.last().unwrap().1["request"];
             assert_eq!(request["session_id"], entry["session_id"]);
             assert_eq!(request["request_id"], pending["request_id"]);
@@ -1563,26 +1553,23 @@ mod tests {
             "children_after": cursor,
             "limits": NativeSettings::default().limits,
         });
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(move |operation| {
-                if operation
-                    == bcode_session_models::native_delegation_bpdl::native_delegation::OP_CONTEXT
-                        .as_str()
-                {
-                    Ok(response.clone())
-                } else {
-                    Err(CallFailure::Unknown)
-                }
-            }),
-        };
+        let recorder = TestHost::replying(move |operation| {
+            if operation
+                == bcode_session_models::native_delegation_bpdl::native_delegation::OP_CONTEXT
+                    .as_str()
+            {
+                Ok(response.clone())
+            } else {
+                Err(CallFailure::Unknown)
+            }
+        });
         let input: ContextInput = serde_json::from_value(
             json!({"children_after": cursor, "children_limit": 5, "compact": true}),
         )
         .unwrap();
         input.validate().unwrap();
-        let outcome = context(&recorder, &input, NativeSettings::default());
-        let request = recorder.calls.borrow()[0].1["request"].clone();
+        let outcome = now(context(&recorder, &input, NativeSettings::default()));
+        let request = recorder.calls()[0].1["request"].clone();
         assert_eq!(request["children_after"], cursor.to_string());
         assert_eq!(request["children_limit"], 5);
         assert_eq!(request["compact"], true);
@@ -1621,18 +1608,15 @@ mod tests {
         }];
         let id = child.session_id.to_string();
         let response = json!({"children": [child], "timed_out": false});
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(move |_| Ok(response.clone())),
-        };
-        let outcome = wait(
+        let recorder = TestHost::replying(move |_| Ok(response.clone()));
+        let outcome = now(wait(
             &recorder,
             &WaitInput {
                 session_ids: vec![id],
                 until: NativeWaitUntil::Any,
                 timeout_seconds: None,
             },
-        );
+        ));
         let child = &outcome.output["children"][0];
         assert_eq!(child["latest_result"], "short final answer");
         assert_eq!(child["latest_result_truncated"], false);
@@ -1655,17 +1639,14 @@ mod tests {
     #[test]
     fn transient_failures_point_to_continuing_the_same_child() {
         let child = SessionId::new();
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(move |_| {
-                Ok(json!({"children": [{
-                    "session_id": child,
-                    "status": "failed_transient",
-                    "failure": "account credentials are unavailable",
-                }]}))
-            }),
-        };
-        let outcome = result(&recorder, &child.to_string()).unwrap();
+        let recorder = TestHost::replying(move |_| {
+            Ok(json!({"children": [{
+                "session_id": child,
+                "status": "failed_transient",
+                "failure": "account credentials are unavailable",
+            }]}))
+        });
+        let outcome = now(result(&recorder, &child.to_string())).unwrap();
         assert!(!outcome.is_error);
         assert!(
             outcome.output["note"]
@@ -1673,14 +1654,14 @@ mod tests {
                 .unwrap()
                 .contains("harness.continue on the same session_id")
         );
-        let waited = wait(
+        let waited = now(wait(
             &recorder,
             &WaitInput {
                 session_ids: vec![child.to_string()],
                 until: NativeWaitUntil::Any,
                 timeout_seconds: None,
             },
-        );
+        ));
         assert!(waited.output["transient_failures"].is_string());
         assert_eq!(
             waited.output["children"][0]["failure"],
@@ -1698,18 +1679,15 @@ mod tests {
             .map(|child| child["session_id"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
         let response = json!({"children": children, "timed_out": timed_out});
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(move |_| Ok(response.clone())),
-        };
-        wait(
+        let recorder = TestHost::replying(move |_| Ok(response.clone()));
+        now(wait(
             &recorder,
             &WaitInput {
                 session_ids: ids,
                 until: NativeWaitUntil::Any,
                 timeout_seconds: None,
             },
-        )
+        ))
     }
 
     #[test]
@@ -1772,18 +1750,15 @@ mod tests {
                 ],
             },
         });
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(move |_| Ok(response.clone())),
-        };
-        let outcome = wait(
+        let recorder = TestHost::replying(move |_| Ok(response.clone()));
+        let outcome = now(wait(
             &recorder,
             &WaitInput {
                 session_ids: vec![child.to_string()],
                 until: NativeWaitUntil::Any,
                 timeout_seconds: None,
             },
-        );
+        ));
         let hint = outcome.output["pipeline"].as_str().unwrap();
         assert!(hint.contains("Before waiting again"), "{hint}");
         assert!(hint.contains("Lanes are draining: 0 child(ren) running (target 6)"));
@@ -1799,23 +1774,20 @@ mod tests {
 
     #[test]
     fn host_details_are_forwarded_with_failure_codes() {
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(|_| {
-                Err(CallFailure::HostDetail {
+        let recorder = TestHost::replying(|_| {
+            Err(CallFailure::HostDetail {
                     code: "native_delegation_spawn_failed".into(),
                     detail: "working directory is unavailable (stage Preparation, code working_directory_unavailable)".into(),
                 })
-            }),
-        };
-        let outcome = delegate(
+        });
+        let outcome = now(delegate(
             &recorder,
             &scope(),
             "call-1",
             "task",
             &NativeDelegateOptions::default(),
             NativeSettings::default(),
-        );
+        ));
         assert!(outcome.is_error);
         assert_eq!(outcome.output["reason"], "native_delegation_spawn_failed");
         assert!(
@@ -1825,46 +1797,41 @@ mod tests {
                 .contains("working_directory_unavailable")
         );
         // Code-only refusals carry no detail.
-        let plain = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(|_| Err(CallFailure::Host("native_delegation_conflict".into()))),
-        };
-        let outcome = delegate(
+        let plain =
+            TestHost::replying(|_| Err(CallFailure::Host("native_delegation_conflict".into())));
+        let outcome = now(delegate(
             &plain,
             &scope(),
             "call-1",
             "task",
             &NativeDelegateOptions::default(),
             NativeSettings::default(),
-        );
+        ));
         assert!(outcome.output.get("detail").is_none());
     }
 
     #[test]
     fn worktree_names_request_a_created_worktree_and_report_cleanup() {
         let child = SessionId::new();
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(move |_| {
-                Ok(json!({
-                    "child": {"session_id": child, "status": "running"},
-                    "reused": false,
-                    "worktree": {"path": "/repo/.bcode/worktrees/lane-a", "branch": "bcode/lane-a", "created": true},
-                }))
-            }),
-        };
+        let recorder = TestHost::replying(move |_| {
+            Ok(json!({
+                "child": {"session_id": child, "status": "running"},
+                "reused": false,
+                "worktree": {"path": "/repo/.bcode/worktrees/lane-a", "branch": "bcode/lane-a", "created": true},
+            }))
+        });
         let options = NativeDelegateOptions {
             worktree_name: Some("lane-a".into()),
             ..NativeDelegateOptions::default()
         };
-        let outcome = delegate(
+        let outcome = now(delegate(
             &recorder,
             &scope(),
             "call-1",
             "task",
             &options,
             NativeSettings::default(),
-        );
+        ));
         assert!(!outcome.is_error, "{}", outcome.output);
         assert_eq!(outcome.output["worktree"]["branch"], "bcode/lane-a");
         assert!(
@@ -1873,7 +1840,7 @@ mod tests {
                 .unwrap()
                 .contains("worktree.remove")
         );
-        let calls = recorder.calls.borrow();
+        let calls = recorder.calls();
         assert_eq!(calls[0].1["request"]["create_worktree"]["name"], "lane-a");
         assert_eq!(calls[0].1["request"]["worktree"], false);
         drop(calls);
@@ -1882,30 +1849,27 @@ mod tests {
             cwd: Some("/elsewhere".into()),
             ..NativeDelegateOptions::default()
         };
-        let refused = delegate(
+        let refused = now(delegate(
             &recorder,
             &scope(),
             "call-2",
             "task",
             &invalid,
             NativeSettings::default(),
-        );
+        ));
         assert_eq!(refused.output["reason"], "invalid_request");
     }
 
     #[test]
     fn context_asks_whether_this_agent_can_delegate() {
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(|_| Err(CallFailure::Unknown)),
-        };
-        let _ = context(
+        let recorder = TestHost::replying(|_| Err(CallFailure::Unknown));
+        let _ = now(context(
             &recorder,
             &ContextInput::default(),
             NativeSettings::default(),
-        );
+        ));
         assert_eq!(
-            recorder.calls.borrow()[0].1["request"]["delegate_tool"],
+            recorder.calls()[0].1["request"]["delegate_tool"],
             crate::delegation::DELEGATE_TOOL
         );
     }

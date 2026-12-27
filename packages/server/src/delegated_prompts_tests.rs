@@ -68,7 +68,7 @@ impl Fixture {
             notify_parent: false,
             limits: NativeDelegationLimits::default(),
         };
-        let ToolInvocationServiceResolution::Responded { payload } = fixture
+        let native_delegation::by_name::Answer::Responded { payload } = fixture
             .call(
                 contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(request).unwrap(),
@@ -143,18 +143,12 @@ impl Fixture {
         &self,
         operation: &str,
         payload: serde_json::Value,
-    ) -> ToolInvocationServiceResolution {
-        Box::pin(native_delegation::invocation(
+    ) -> native_delegation::by_name::Answer {
+        Box::pin(native_delegation::by_name::invocation(
             &self.state,
             native_delegation::Caller::new(self.parent, "bcode.harness", "call-1", &self.turn),
-            bcode_tool::ToolInvocationServiceRequest {
-                request_id: "call-1".into(),
-                invocation_id: "call-1".into(),
-                route_id: Some(contract::INTERFACE_ID_STR.into()),
-                interface_id: contract::INTERFACE_ID_STR.into(),
-                operation: operation.into(),
-                payload: serde_json::json!({ "request": payload }),
-            },
+            operation,
+            payload,
         ))
         .await
     }
@@ -164,8 +158,8 @@ impl Fixture {
         let mut request = answer;
         request["session_id"] = serde_json::json!(self.child);
         match self.call(contract::OP_RESPOND.as_str(), request).await {
-            ToolInvocationServiceResolution::Responded { .. } => None,
-            ToolInvocationServiceResolution::Failed { code, .. } => Some(code),
+            native_delegation::by_name::Answer::Responded { .. } => None,
+            native_delegation::by_name::Answer::Failed { code, .. } => Some(code),
             other => panic!("unexpected resolution: {other:?}"),
         }
     }
@@ -462,7 +456,7 @@ async fn a_message_for_a_working_child_joins_its_running_turn() {
         assert!(
             matches!(
                 resolution,
-                ToolInvocationServiceResolution::Responded { .. }
+                native_delegation::by_name::Answer::Responded { .. }
             ),
             "{key}: {resolution:?}"
         );

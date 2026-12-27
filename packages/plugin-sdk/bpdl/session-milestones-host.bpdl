@@ -1,8 +1,8 @@
-/// The host's session-milestones bridge: reads, explicit generation and
+/// The host's session-milestones service: reads, explicit generation and
 /// automatic evaluation of a session's milestones, requested by the milestones
 /// policy plugin. The host owns identities, source ranges, persistence and
 /// auxiliary model execution; reads stay available without the policy plugin.
-/// It is served over the tool-invocation bridge, where it crosses as JSON.
+/// Commands call it; a settled-turn observer names an operation in its answer.
 plugin bcode.session_milestones_host version 1;
 
 capability SESSION_MILESTONES_HOST = bcode.session_milestones.host;

@@ -294,12 +294,12 @@ fn project_service_response(
     }
 }
 
-fn command_callback_owner(
+fn command_identity(
     plugin_id: &str,
     interface_id: &str,
     operation: &str,
     payload: &[u8],
-) -> Option<(String, String, String)> {
+) -> Option<(String, String)> {
     bcode_command::is_command_invocation(interface_id, operation)
         .then(|| {
             bcode_plugin_sdk::decode_endpoint_request_payload::<
@@ -308,12 +308,10 @@ fn command_callback_owner(
             .ok()
         })
         .flatten()
-        .map(|request| request.request)
-        .map(|request| {
+        .map(|_| {
             (
                 plugin_id.to_owned(),
                 format!("command:{}", uuid::Uuid::new_v4()),
-                request.command_id,
             )
         })
 }
@@ -462,9 +460,8 @@ async fn invoke_prepared_service(
     let labels = plugin_service_metric_labels(Some(&plugin_id), &interface_id, &operation);
     let authorized_session_id =
         super::command_invocation_session(&interface_id, &operation, &payload);
-    let command_owner = command_callback_owner(&plugin_id, &interface_id, &operation, &payload);
-    let (bridge, bridge_requests) = super::server_plugin_bridge();
-    let (bridge, service_calls) = super::nested_services::serving(bridge);
+    let command = command_identity(&plugin_id, &interface_id, &operation, &payload);
+    let (bridge, service_calls) = super::nested_services::services_only();
     let invocation = async {
         let call = state.plugins.invoke_service_with_bridge_scoped(
             &plugin_id,
@@ -493,13 +490,13 @@ async fn invoke_prepared_service(
     let result = Box::pin(state.metrics.time_result_async(
         "plugin.service",
         labels,
-        drive_service_bridge_owned(
+        drive_services(
             state,
             authorized_session_id,
-            (bridge_requests, service_calls),
+            service_calls,
             invocation,
             owner_for_driver,
-            command_owner,
+            command,
         ),
     ))
     .await
@@ -526,58 +523,38 @@ impl Drop for ModelOwnerGuard {
     }
 }
 
-#[cfg(test)]
-async fn drive_service_bridge<T>(
-    state: &ServerState,
-    authorized_session_id: Option<bcode_session_models::SessionId>,
-    bridge_requests: mpsc::UnboundedReceiver<super::ServerPluginBridgeCall>,
-    invocation: impl std::future::Future<Output = T>,
-) -> T {
-    let (_, service_calls) = super::nested_services::services_only();
-    drive_service_bridge_owned(
-        state,
-        authorized_session_id,
-        (bridge_requests, service_calls),
-        invocation,
-        None,
-        None,
-    )
-    .await
-}
-
 /// Drive `invocation`, answering what it asks of the host.
-pub async fn drive_service_bridge_owned<T>(
+pub async fn drive_services<T>(
     state: &ServerState,
     authorized_session_id: Option<bcode_session_models::SessionId>,
-    (mut bridge_requests, service_calls): (
-        mpsc::UnboundedReceiver<super::ServerPluginBridgeCall>,
-        super::nested_services::Calls,
-    ),
+    service_calls: super::nested_services::Calls,
     invocation: impl std::future::Future<Output = T>,
     model_owner: Option<(String, String)>,
-    command_owner: Option<(String, String, String)>,
+    command: Option<(String, String)>,
 ) -> T {
     let _owner_guard = ModelOwnerGuard {
         host: state.model_host.clone(),
         owner: model_owner.clone(),
     };
-    let is_command = command_owner.is_some();
     let owner = model_owner
         .as_ref()
         .map(|(plugin, invocation)| super::nested_services::Owner { plugin, invocation });
+    let command = command
+        .as_ref()
+        .map(|(plugin, invocation)| super::nested_services::Owner { plugin, invocation });
     let mut answering = super::nested_services::Answering::new(service_calls, |asked| {
-        if is_command {
+        if let Some(command) = command {
             Box::pin(super::nested_services::answer_command(
                 state,
                 authorized_session_id,
                 owner,
+                command,
                 asked,
             )) as futures::future::BoxFuture<'_, ()>
         } else {
             Box::pin(super::nested_services::answer_service(state, owner, asked))
         }
     });
-    let mut bridge_open = true;
     tokio::pin!(invocation);
     loop {
         tokio::select! {
@@ -589,38 +566,6 @@ pub async fn drive_service_bridge_owned<T>(
                 break result;
             },
             () = answering.run() => {}
-            bridge_call = bridge_requests.recv(), if bridge_open => {
-                let Some(bridge_call) = bridge_call else {
-                    bridge_open = false;
-                    continue;
-                };
-                let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) =
-                    &bridge_call.request;
-                let response = if request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
-                {
-                    match &command_owner {
-                        Some((producer, invocation_id, command_id))
-                            if request.invocation_id == *command_id && request.route_id.is_none() => {
-                            let mut request = request.clone();
-                            request.invocation_id.clone_from(invocation_id);
-                            super::resolve_authenticated_command_plugin_bridge_request(
-                                state, authorized_session_id, producer, invocation_id,
-                                bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request),
-                                &bridge_call.cancellation,
-                            ).await
-                        }
-                        _ => Err("managed callback requires its admitted command identity".into()),
-                    }
-                } else {
-                    super::resolve_command_plugin_bridge_request(
-                        state,
-                        authorized_session_id,
-                        bridge_call.request,
-                        &bridge_call.cancellation,
-                    ).await
-                };
-                let _sent = bridge_call.response.send(response);
-            }
         }
     }
 }
@@ -710,48 +655,6 @@ mod tests {
         assert_eq!(budget.remaining, 0);
         assert!(budget.write_all(b"x").is_err());
     }
-    #[tokio::test]
-    async fn service_bridge_drains_queued_request_before_closure() {
-        let state = crate::tests::test_server_state(bcode_session::SessionManager::default());
-        let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
-        let (response, received) = std::sync::mpsc::sync_channel(1);
-        sender
-            .send(crate::ServerPluginBridgeCall {
-                request: bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(
-                    bcode_tool::ToolInvocationServiceRequest {
-                        invocation_id: "test-invocation".to_owned(),
-                        request_id: "test-request".to_owned(),
-                        route_id: None,
-                        interface_id: "test/v1".to_owned(),
-                        operation: "run".to_owned(),
-                        payload: serde_json::Value::Null,
-                    },
-                ),
-                cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-                response,
-            })
-            .expect("queue bridge request");
-        drop(sender);
-        let (complete, result) = tokio::sync::oneshot::channel::<u32>();
-        let value = async {
-            let driver = super::drive_service_bridge(&state, None, requests, result);
-            tokio::pin!(driver);
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(std::future::Future::poll(driver.as_mut(), &mut context).is_pending());
-            assert_eq!(
-                received.try_recv().expect("queued request answered"),
-                Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(
-                    bcode_tool::ToolInvocationServiceResolution::Unsupported
-                ))
-            );
-            complete.send(42).expect("complete invocation");
-            driver.await.expect("invocation result")
-        }
-        .await;
-        drop(state);
-        assert_eq!(value, 42);
-    }
-
     /// What `call` is answered in an invocation driven as `command` or as a plain service.
     async fn answer_to(
         state: &crate::ServerState,
@@ -759,16 +662,15 @@ mod tests {
         call: bcode_plugin_sdk::NestedCall,
     ) -> bcode_plugin_sdk::ServiceOutcome {
         use bcode_plugin_sdk::InvocationHost as _;
-        let (_bridge, requests) = crate::server_plugin_bridge();
         let (sender, calls) = tokio::sync::mpsc::unbounded_channel();
         let host = crate::nested_services::ServiceHost::new(sender);
-        Box::pin(super::drive_service_bridge_owned(
+        Box::pin(super::drive_services(
             state,
             command,
-            (requests, calls),
+            calls,
             host.call_service(call),
             None,
-            command.map(|_| ("test.plugin".into(), "command:1".into(), "test".into())),
+            command.map(|_| ("test.plugin".into(), "command:1".into())),
         ))
         .await
     }
@@ -865,44 +767,5 @@ mod tests {
             panic!("a refusal was expected, got {outcome:?}");
         };
         assert_eq!(code, expected);
-    }
-
-    #[tokio::test]
-    async fn closed_service_bridge_yields_until_invocation_completes() {
-        let state = crate::tests::test_server_state(bcode_session::SessionManager::default());
-        let (bridge, requests) = crate::server_plugin_bridge();
-        drop(bridge);
-        let (complete, result) = tokio::sync::oneshot::channel::<u32>();
-        let value = async {
-            let driver = super::drive_service_bridge(&state, None, requests, result);
-            tokio::pin!(driver);
-            let waker = std::task::Waker::noop();
-            let mut context = std::task::Context::from_waker(waker);
-            assert!(std::future::Future::poll(driver.as_mut(), &mut context).is_pending());
-            complete.send(42).expect("invocation still awaited");
-            driver.await.expect("invocation result")
-        }
-        .await;
-        drop(state);
-        assert_eq!(value, 42);
-    }
-
-    #[tokio::test]
-    async fn closed_service_bridge_preserves_invocation_failure() {
-        let state = crate::tests::test_server_state(bcode_session::SessionManager::default());
-        let (bridge, requests) = crate::server_plugin_bridge();
-        drop(bridge);
-        let (complete, result) = tokio::sync::oneshot::channel::<u32>();
-        let outcome = async {
-            let driver = super::drive_service_bridge(&state, None, requests, result);
-            tokio::pin!(driver);
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(std::future::Future::poll(driver.as_mut(), &mut context).is_pending());
-            drop(complete);
-            driver.await
-        }
-        .await;
-        drop(state);
-        assert!(outcome.is_err());
     }
 }

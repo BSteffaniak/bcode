@@ -56,7 +56,7 @@ async fn every_input_reaches_the_command_in_order() {
         .map(input)
         .chain([ToolInvocationInputResolution::TimedOut, input(count)]);
     let host = host(script, &cancellation);
-    let received = run(host, cancellation.clone(), true, move |mut inputs| {
+    let received = run(host, cancellation.clone(), true, move |mut inputs, _| {
         (0..=count)
             .map(|_| {
                 inputs
@@ -79,7 +79,7 @@ async fn ended_and_failed_routing_reach_the_command() {
     let cancellation = ServiceCancellation::default();
     let take = |script: Vec<ToolInvocationInputResolution>, takes_input| {
         let host = host(script, &cancellation);
-        run(host, cancellation.clone(), takes_input, |mut inputs| {
+        run(host, cancellation.clone(), takes_input, |mut inputs, _| {
             std::thread::sleep(Duration::from_millis(20));
             inputs.try_recv()
         })
@@ -109,7 +109,7 @@ async fn a_cancelled_wait_cancels_the_command() {
         [ToolInvocationInputResolution::Cancelled],
         &ServiceCancellation::default(),
     );
-    let cancelled = run(host, cancellation, true, move |_inputs| {
+    let cancelled = run(host, cancellation, true, move |_, _| {
         observed.wait_cancelled(PROMPT)
     })
     .await;
@@ -122,7 +122,7 @@ async fn an_abandoned_call_cancels_the_command() {
     let observed = cancellation.clone();
     let (ended, end) = std::sync::mpsc::channel();
     let host = host([], &cancellation);
-    let mut call = Box::pin(run(host, cancellation, true, move |_inputs| {
+    let mut call = Box::pin(run(host, cancellation, true, move |_, _| {
         ended
             .send(observed.wait_cancelled(PROMPT))
             .expect("the test waits");
@@ -137,7 +137,7 @@ async fn an_abandoned_call_cancels_the_command() {
 async fn a_command_that_panics_is_an_error() {
     let cancellation = ServiceCancellation::default();
     let host = host([], &cancellation);
-    let ended = run(host, cancellation, true, |_inputs| panic!("synthetic")).await;
+    let ended = run(host, cancellation, true, |_, _| panic!("synthetic")).await;
     assert_eq!(
         ended,
         Err::<(), _>("the shell tool ended without a result".to_owned())

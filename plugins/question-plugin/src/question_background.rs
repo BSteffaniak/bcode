@@ -8,11 +8,11 @@
 
 use super::{NormalizedQuestionRequest, QUESTION_EXCHANGE_SCHEMA};
 use bcode_plugin_sdk::background_interaction::{
-    Interaction, NO_COMPATIBLE_CONSUMER, OpenInteractions, OpenRequest, UNSUPPORTED, Withdrawal,
-    bounded_title, host_contract,
+    Interaction, NO_COMPATIBLE_CONSUMER, OpenRequest, UNSUPPORTED, Withdrawal, bounded_title,
+    host_contract::client,
 };
-use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse};
-use bcode_tool::{ToolDefinition, ToolInvocationServiceRequest, ToolInvocationServiceResolution};
+use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError};
+use bcode_tool::ToolDefinition;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -61,15 +61,13 @@ pub fn payload(request: &NormalizedQuestionRequest) -> Value {
 ///
 /// # Errors
 ///
-/// Returns the reason when the request cannot be encoded, the host cannot be reached, refuses
-/// or cancels the question, or answers unexpectedly.
-pub fn open(
-    bridge: &ServiceBridge,
-    invocation_id: &str,
+/// Returns the reason when the host cannot be reached, refuses or cancels the question.
+pub async fn open(
+    host: &InvocationHostPort,
     exchange_id: &str,
     request: &NormalizedQuestionRequest,
 ) -> Result<Opened, String> {
-    let open = host_contract::client::OpenRequest {
+    let open = client::OpenRequest {
         request: OpenRequest {
             id: exchange_id.to_owned(),
             schema: QUESTION_EXCHANGE_SCHEMA.to_owned(),
@@ -79,28 +77,23 @@ pub fn open(
             required: request.questions.iter().any(|question| question.required),
         },
     };
-    match call(
-        bridge,
-        invocation_id,
-        host_contract::OP_OPEN.as_str(),
-        json_value(open)?,
-    )? {
-        ToolInvocationServiceResolution::Responded { payload } => serde_json::from_value(payload)
-            .map(Opened::Pending)
-            .map_err(|error| format!("unexpected answer to an opened question: {error}")),
-        ToolInvocationServiceResolution::Unsupported => Ok(Opened::Unsupported),
-        ToolInvocationServiceResolution::Failed { code, .. } if code == UNSUPPORTED => {
-            Ok(Opened::Unsupported)
-        }
-        ToolInvocationServiceResolution::Failed { code, .. } if code == NO_COMPATIBLE_CONSUMER => {
+    let refused = match host.invoke::<client::OpenEndpoint>(&open).await {
+        Ok(interaction) => return Ok(Opened::Pending(interaction)),
+        Err(refused) => refused,
+    };
+    match refused {
+        NestedServiceError::Unsupported => Ok(Opened::Unsupported),
+        NestedServiceError::Failed { code, .. } if code == UNSUPPORTED => Ok(Opened::Unsupported),
+        NestedServiceError::Failed { code, .. } if code == NO_COMPATIBLE_CONSUMER => {
             Ok(Opened::NoConsumer)
         }
-        ToolInvocationServiceResolution::Failed { message, .. } => {
+        NestedServiceError::Failed { message, .. } => {
             Err(format!("the question could not be asked: {message}"))
         }
-        ToolInvocationServiceResolution::Cancelled => {
+        NestedServiceError::Cancelled => {
             Err(super::question_controller::EXCHANGE_CANCELLED.to_owned())
         }
+        NestedServiceError::Host(error) => Err(unreachable_host(&error)),
     }
 }
 
@@ -163,45 +156,33 @@ pub fn manage_definition() -> ToolDefinition {
 /// # Errors
 ///
 /// Returns why the arguments or the request were refused.
-pub fn manage(
-    bridge: &ServiceBridge,
-    invocation_id: &str,
-    arguments: Value,
-) -> Result<String, String> {
+pub async fn manage(host: &InvocationHostPort, arguments: Value) -> Result<String, String> {
     let ManageArguments { action, id } = serde_json::from_value(arguments)
         .map_err(|error| format!("invalid {MANAGE_TOOL_NAME} arguments: {error}"))?;
     if action == ManageAction::List {
-        return ask::<OpenInteractions>(
-            bridge,
-            invocation_id,
-            host_contract::OP_LIST.as_str(),
-            Value::Null,
-        )
-        .map(|open| describe_open(&open.interactions));
+        return host
+            .invoke::<client::ListEndpoint>(&())
+            .await
+            .map(|open| describe_open(&open.interactions))
+            .map_err(refusal);
     }
     let id = id
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| format!("{MANAGE_TOOL_NAME} needs the `id` of the question"))?;
     if action == ManageAction::Read {
-        let request = json_value(host_contract::client::ReadRequest { id })?;
-        return ask::<Interaction>(
-            bridge,
-            invocation_id,
-            host_contract::OP_READ.as_str(),
-            request,
-        )
-        .map(|interaction| describe(&interaction));
+        return host
+            .invoke::<client::ReadEndpoint>(&client::ReadRequest { id })
+            .await
+            .map(|interaction| describe(&interaction))
+            .map_err(refusal);
     }
-    let request = json_value(host_contract::client::WithdrawRequest { id })?;
     let Withdrawal {
         interaction,
         withdrawn,
-    } = ask(
-        bridge,
-        invocation_id,
-        host_contract::OP_WITHDRAW.as_str(),
-        request,
-    )?;
+    } = host
+        .invoke::<client::WithdrawEndpoint>(&client::WithdrawRequest { id })
+        .await
+        .map_err(refusal)?;
     Ok(if withdrawn {
         format!(
             "Question {} is withdrawn; its form is closed.",
@@ -238,44 +219,19 @@ fn describe_open(interactions: &[Interaction]) -> String {
         .join("\n\n")
 }
 
-fn json_value(value: impl serde::Serialize) -> Result<Value, String> {
-    serde_json::to_value(value).map_err(|error| error.to_string())
+fn unreachable_host(error: &str) -> String {
+    format!("the host could not be reached: {error}")
 }
 
-fn ask<T: serde::de::DeserializeOwned>(
-    bridge: &ServiceBridge,
-    invocation_id: &str,
-    operation: &str,
-    payload: Value,
-) -> Result<T, String> {
-    match call(bridge, invocation_id, operation, payload)? {
-        ToolInvocationServiceResolution::Responded { payload } => serde_json::from_value(payload)
-            .map_err(|error| format!("unexpected answer from the host: {error}")),
-        ToolInvocationServiceResolution::Failed { message, .. } => Err(message),
-        ToolInvocationServiceResolution::Unsupported => {
-            Err("this host keeps no questions open in the background".to_owned())
+/// Why a call of `question.manage` has no answer.
+fn refusal(error: NestedServiceError) -> String {
+    match error {
+        NestedServiceError::Failed { message, .. } => message,
+        NestedServiceError::Unsupported => {
+            "this host keeps no questions open in the background".to_owned()
         }
-        ToolInvocationServiceResolution::Cancelled => Err("the call was cancelled".to_owned()),
-    }
-}
-
-fn call(
-    bridge: &ServiceBridge,
-    invocation_id: &str,
-    operation: &str,
-    payload: Value,
-) -> Result<ToolInvocationServiceResolution, String> {
-    let request = ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
-        invocation_id: invocation_id.to_owned(),
-        request_id: format!("background-interaction-{operation}"),
-        route_id: None,
-        interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
-        operation: operation.to_owned(),
-        payload,
-    });
-    match bridge.request(&request) {
-        Ok(ServiceBridgeResponse::Service(resolution)) => Ok(resolution),
-        Err(error) => Err(format!("the host could not be reached: {error}")),
+        NestedServiceError::Cancelled => "the call was cancelled".to_owned(),
+        NestedServiceError::Host(error) => unreachable_host(&error),
     }
 }
 

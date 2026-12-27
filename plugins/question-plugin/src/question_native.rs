@@ -199,12 +199,9 @@ async fn invoke_tool(
     invocation: ToolInvocationRequest,
 ) -> ToolInvocationResponse {
     if invocation.name == question_background::MANAGE_TOOL_NAME {
-        return question_background::manage(
-            &context.bridge,
-            &invocation.tool_call_id,
-            invocation.arguments,
-        )
-        .map_or_else(tool_error, tool_text);
+        return question_background::manage(&context.host, invocation.arguments)
+            .await
+            .map_or_else(tool_error, tool_text);
     }
     if invocation.name != TOOL_NAME && invocation.name != "ask" {
         return tool_error(format!("unsupported question tool: {}", invocation.name));
@@ -219,12 +216,7 @@ async fn invoke_tool(
     };
     let exchange_id = format!("{}-question", invocation.tool_call_id);
     if !wait {
-        match question_background::open(
-            &context.bridge,
-            &invocation.tool_call_id,
-            &exchange_id,
-            &request,
-        ) {
+        match question_background::open(&context.host, &exchange_id, &request).await {
             Ok(Opened::Pending(interaction)) => {
                 return tool_text(question_background::pending_result(&interaction));
             }

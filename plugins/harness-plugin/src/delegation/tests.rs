@@ -1,6 +1,7 @@
 //! Behavior of the simplified delegation shapes against a fake managed application.
 use super::*;
-use std::cell::RefCell;
+use crate::test_host::{TestHost, now};
+use std::sync::{Arc, Mutex};
 
 const PARENT: &str = "11111111-1111-4111-8111-111111111111";
 
@@ -37,11 +38,11 @@ struct Child {
 /// recorded evidence, conflicting reuse fails, and every native effect is counted.
 #[derive(Default)]
 struct FakeApplication {
-    children: RefCell<BTreeMap<String, Child>>,
-    effects: RefCell<Vec<String>>,
-    calls: RefCell<Vec<String>>,
-    lose_next_submit_ack: RefCell<bool>,
-    require_approval: RefCell<bool>,
+    children: Mutex<BTreeMap<String, Child>>,
+    effects: Mutex<Vec<String>>,
+    calls: Mutex<Vec<String>>,
+    lose_next_submit_ack: Mutex<bool>,
+    require_approval: Mutex<bool>,
 }
 
 impl FakeApplication {
@@ -92,9 +93,14 @@ impl FakeApplication {
     }
 
     #[allow(clippy::too_many_lines)] // One fake canonical application dispatcher.
-    fn harness(&self, operation: &str, payload: &Value) -> Result<Value, CallFailure> {
+    fn harness(
+        &self,
+        children: &mut BTreeMap<String, Child>,
+        operation: &str,
+        payload: &Value,
+    ) -> Result<Value, CallFailure> {
+        let payload = &payload["call"];
         let request: HarnessRequest = serde_json::from_value(payload["harness"].clone()).unwrap();
-        let mut children = self.children.borrow_mut();
         match (operation, &request.kind) {
             ("start", HarnessRequestKind::Open { request: open }) => {
                 assert_eq!(payload["parent_session_id"], PARENT);
@@ -107,7 +113,8 @@ impl FakeApplication {
                 }
                 if child.target.is_none() {
                     self.effects
-                        .borrow_mut()
+                        .lock()
+                        .unwrap()
                         .push(format!("open:{}", open.session_id));
                     child.instance = Some(request.instance.clone());
                     child.open_id.clone_from(&open.open_id);
@@ -154,7 +161,8 @@ impl FakeApplication {
                     ));
                 }
                 self.effects
-                    .borrow_mut()
+                    .lock()
+                    .unwrap()
                     .push(format!("submit:{}", submission.text));
                 child
                     .submissions
@@ -190,7 +198,7 @@ impl FakeApplication {
                         native_turn_id: "turn".into(),
                     },
                 );
-                if *self.require_approval.borrow() {
+                if *self.require_approval.lock().unwrap() {
                     let request_id = format!("approval-{}", child.submissions.len());
                     child.pending_approval = Some(request_id.clone());
                     Self::observation(
@@ -219,7 +227,7 @@ impl FakeApplication {
                         &submission.text,
                     );
                 }
-                if std::mem::take(&mut *self.lose_next_submit_ack.borrow_mut()) {
+                if std::mem::take(&mut *self.lose_next_submit_ack.lock().unwrap()) {
                     return Err(CallFailure::Unknown);
                 }
                 Ok(Self::response(
@@ -248,7 +256,8 @@ impl FakeApplication {
                     ));
                 }
                 self.effects
-                    .borrow_mut()
+                    .lock()
+                    .unwrap()
                     .push(format!("respond:{}", response.request_id));
                 child.responses.insert(
                     response.response_id.clone(),
@@ -279,7 +288,7 @@ impl FakeApplication {
                 ))
             }
             ("interrupt", HarnessRequestKind::Interrupt { request: control }) => {
-                self.effects.borrow_mut().push("interrupt".into());
+                self.effects.lock().unwrap().push("interrupt".into());
                 Ok(Self::response(
                     &request,
                     &json!({"kind":"acknowledged","mutation_id":control.mutation_id}),
@@ -290,14 +299,22 @@ impl FakeApplication {
     }
 }
 
-impl ManagedApplication for FakeApplication {
-    fn call(&self, operation: &str, payload: Value) -> Result<Value, CallFailure> {
-        self.calls.borrow_mut().push(operation.to_owned());
+impl FakeApplication {
+    fn call(&self, operation: &str, payload: &Value) -> Result<Value, CallFailure> {
+        self.calls.lock().unwrap().push(operation.to_owned());
+        self.perform(&mut self.children.lock().unwrap(), operation, payload)
+    }
+
+    fn perform(
+        &self,
+        children: &mut BTreeMap<String, Child>,
+        operation: &str,
+        payload: &Value,
+    ) -> Result<Value, CallFailure> {
         match operation {
             "delegated-binding" => {
-                let request: ManagedDelegationBindingRequest =
-                    serde_json::from_value(payload).unwrap();
-                let children = self.children.borrow();
+                let request =
+                    ManagedDelegationBindingRequest::deserialize(&payload["request"]).unwrap();
                 let binding = children.get(&request.session_id).and_then(|child| {
                     Some(ManagedDelegationBinding {
                         session_id: request.session_id.clone(),
@@ -308,9 +325,8 @@ impl ManagedApplication for FakeApplication {
                 Ok(json!({"binding": binding}))
             }
             "delegated-history" => {
-                let request: ManagedDelegationHistoryRequest =
-                    serde_json::from_value(payload).unwrap();
-                let children = self.children.borrow();
+                let request =
+                    ManagedDelegationHistoryRequest::deserialize(&payload["request"]).unwrap();
                 let child = children
                     .get(&request.session_id)
                     .ok_or_else(|| CallFailure::Host("managed_session_stale_owner".into()))?;
@@ -333,7 +349,7 @@ impl ManagedApplication for FakeApplication {
                     "attention":"unknown","continuation":"unknown","completeness":"unknown"}}),
                 )
             }
-            operation => self.harness(operation, &payload),
+            operation => self.harness(children, operation, payload),
         }
     }
 }
@@ -344,11 +360,19 @@ fn delegate_input(prompt: &str) -> SimpleInvocation {
         .unwrap()
 }
 
-fn run(app: &FakeApplication, invocation_id: &str, invocation: &SimpleInvocation) -> Outcome {
-    execute(app, &scope(), invocation_id, invocation, Some(&instance()))
+fn run(app: &Arc<FakeApplication>, invocation_id: &str, invocation: &SimpleInvocation) -> Outcome {
+    let app = Arc::clone(app);
+    let host = TestHost::new(move |operation, payload| app.call(operation, &payload));
+    now(execute(
+        &host,
+        &scope(),
+        invocation_id,
+        invocation,
+        Some(&instance()),
+    ))
 }
 
-fn result_of(app: &FakeApplication, session: &str, after: Option<&str>) -> Value {
+fn result_of(app: &Arc<FakeApplication>, session: &str, after: Option<&str>) -> Value {
     let mut arguments = json!({"session_id": session});
     if let Some(after) = after {
         arguments["after"] = json!(after);
@@ -363,7 +387,7 @@ fn result_of(app: &FakeApplication, session: &str, after: Option<&str>) -> Value
 
 #[test]
 fn delegate_poll_and_continue_use_only_session_ids_and_prompts() {
-    let app = FakeApplication::default();
+    let app = Arc::new(FakeApplication::default());
     let started = run(&app, "call-1", &delegate_input("first"));
     assert!(!started.is_error, "{}", started.output);
     assert_eq!(started.output["status"], "submitted");
@@ -391,7 +415,7 @@ fn delegate_poll_and_continue_use_only_session_ids_and_prompts() {
     assert_eq!(polled["activity"], "settled");
     assert_eq!(polled["latest_result"], "reply second");
     assert_eq!(
-        *app.effects.borrow(),
+        *app.effects.lock().unwrap(),
         vec![
             format!("open:{session}"),
             "submit:first".into(),
@@ -402,8 +426,8 @@ fn delegate_poll_and_continue_use_only_session_ids_and_prompts() {
 
 #[test]
 fn lost_submission_ack_is_reconciled_by_the_same_invocation_never_replayed() {
-    let app = FakeApplication::default();
-    *app.lose_next_submit_ack.borrow_mut() = true;
+    let app = Arc::new(FakeApplication::default());
+    *app.lose_next_submit_ack.lock().unwrap() = true;
     let lost = run(&app, "call-1", &delegate_input("first"));
     assert!(lost.is_error);
     assert_eq!(lost.output["status"], "uncertain");
@@ -421,7 +445,8 @@ fn lost_submission_ack_is_reconciled_by_the_same_invocation_never_replayed() {
     );
     assert_eq!(
         app.effects
-            .borrow()
+            .lock()
+            .unwrap()
             .iter()
             .filter(|effect| effect.starts_with("submit:"))
             .count(),
@@ -429,7 +454,8 @@ fn lost_submission_ack_is_reconciled_by_the_same_invocation_never_replayed() {
     );
     assert_eq!(
         app.effects
-            .borrow()
+            .lock()
+            .unwrap()
             .iter()
             .filter(|effect| effect.starts_with("open:"))
             .count(),
@@ -439,13 +465,11 @@ fn lost_submission_ack_is_reconciled_by_the_same_invocation_never_replayed() {
 
 #[test]
 fn exact_retry_before_confirmation_resubmits_identical_retained_identities() {
-    let app = FakeApplication::default();
+    let app = Arc::new(FakeApplication::default());
     let first = run(&app, "call-1", &delegate_input("first"));
     let session = first.output["session_id"].as_str().unwrap().to_owned();
     // Simulate a target that is still prepared (no native confirmation yet).
-    {
-        let mut children = app.children.borrow_mut();
-        let child = children.get_mut(&session).unwrap();
+    let unconfirm = |child: &mut Child| {
         let HarnessSessionTarget::Confirmed { session: binding } = child.target.clone().unwrap()
         else {
             panic!("fake confirms on first submission")
@@ -460,7 +484,8 @@ fn exact_retry_before_confirmation_resubmits_identical_retained_identities() {
                 requested_native_session_id: None,
             },
         });
-    }
+    };
+    unconfirm(app.children.lock().unwrap().get_mut(&session).unwrap());
     let retried = run(&app, "call-1", &delegate_input("first"));
     assert!(!retried.is_error, "{}", retried.output);
     assert_eq!(retried.output["status"], "submitted");
@@ -469,7 +494,7 @@ fn exact_retry_before_confirmation_resubmits_identical_retained_identities() {
         first.output["submission_id"]
     );
     assert_eq!(
-        app.effects.borrow().len(),
+        app.effects.lock().unwrap().len(),
         2,
         "no second open or submission effect"
     );
@@ -477,7 +502,7 @@ fn exact_retry_before_confirmation_resubmits_identical_retained_identities() {
 
 #[test]
 fn distinct_invocations_create_distinct_children_and_identities() {
-    let app = FakeApplication::default();
+    let app = Arc::new(FakeApplication::default());
     let one = run(&app, "call-1", &delegate_input("same task"));
     let two = run(&app, "call-2", &delegate_input("same task"));
     assert_ne!(one.output["session_id"], two.output["session_id"]);
@@ -500,8 +525,8 @@ fn distinct_invocations_create_distinct_children_and_identities() {
 
 #[test]
 fn pending_approval_is_reported_and_answered_through_the_simple_respond_shape() {
-    let app = FakeApplication::default();
-    *app.require_approval.borrow_mut() = true;
+    let app = Arc::new(FakeApplication::default());
+    *app.require_approval.lock().unwrap() = true;
     let started = run(&app, "call-1", &delegate_input("first"));
     let session = started.output["session_id"].as_str().unwrap().to_owned();
     let polled = result_of(&app, &session, None);
@@ -525,7 +550,8 @@ fn pending_approval_is_reported_and_answered_through_the_simple_respond_shape() 
     assert!(!run(&app, "call-2", &respond).is_error);
     assert_eq!(
         app.effects
-            .borrow()
+            .lock()
+            .unwrap()
             .iter()
             .filter(|effect| effect.starts_with("respond:"))
             .count(),
@@ -539,8 +565,8 @@ fn pending_approval_is_reported_and_answered_through_the_simple_respond_shape() 
 
 #[test]
 fn busy_child_continue_fails_closed_with_guidance() {
-    let app = FakeApplication::default();
-    *app.require_approval.borrow_mut() = true;
+    let app = Arc::new(FakeApplication::default());
+    *app.require_approval.lock().unwrap() = true;
     let started = run(&app, "call-1", &delegate_input("first"));
     let session = started.output["session_id"].as_str().unwrap().to_owned();
     let next = SimpleInvocation::parse(
@@ -560,7 +586,8 @@ fn busy_child_continue_fails_closed_with_guidance() {
     );
     assert_eq!(
         app.effects
-            .borrow()
+            .lock()
+            .unwrap()
             .iter()
             .filter(|effect| effect.starts_with("submit:"))
             .count(),
@@ -570,7 +597,7 @@ fn busy_child_continue_fails_closed_with_guidance() {
 
 #[test]
 fn interrupt_simple_shape_targets_the_retained_binding() {
-    let app = FakeApplication::default();
+    let app = Arc::new(FakeApplication::default());
     let started = run(&app, "call-1", &delegate_input("first"));
     let session = started.output["session_id"].as_str().unwrap().to_owned();
     let interrupt = SimpleInvocation::parse("harness.interrupt", &json!({"session_id":session}))
@@ -704,10 +731,10 @@ struct BatchedHistory {
     batches: Vec<Vec<HarnessObservation>>,
 }
 
-impl ManagedApplication for BatchedHistory {
-    fn call(&self, operation: &str, payload: Value) -> Result<Value, CallFailure> {
+impl BatchedHistory {
+    fn call(&self, operation: &str, payload: &Value) -> Value {
         assert_eq!(operation, "delegated-history");
-        let request: ManagedDelegationHistoryRequest = serde_json::from_value(payload).unwrap();
+        let request = ManagedDelegationHistoryRequest::deserialize(&payload["request"]).unwrap();
         let index = request
             .after
             .as_deref()
@@ -716,11 +743,9 @@ impl ManagedApplication for BatchedHistory {
             .batches
             .get(index)
             .map_or((Vec::new(), index), |batch| (batch.clone(), index + 1));
-        Ok(
-            json!({"observations":observations,"next_after":next.to_string(),
+        json!({"observations":observations,"next_after":next.to_string(),
             "completeness":"partial","status":{"connectivity":"unknown","activity":"unknown",
-            "attention":"unknown","continuation":"unknown","completeness":"unknown"}}),
-        )
+            "attention":"unknown","continuation":"unknown","completeness":"unknown"}})
     }
 }
 
@@ -742,10 +767,17 @@ fn result_reads_past_empty_committed_batches_until_the_cursor_stops() {
     let app = BatchedHistory {
         batches: vec![vec![first], Vec::new(), observations.collect()],
     };
+    let host = TestHost::new(move |operation, payload| Ok(app.call(operation, &payload)));
     let invocation = SimpleInvocation::parse(RESULT_TOOL, &json!({"session_id": PARENT}))
         .unwrap()
         .unwrap();
-    let outcome = execute(&app, &scope(), "poll", &invocation, Some(&instance()));
+    let outcome = now(execute(
+        &host,
+        &scope(),
+        "poll",
+        &invocation,
+        Some(&instance()),
+    ));
     assert_eq!(outcome.output["activity"], "settled", "{}", outcome.output);
     assert_eq!(outcome.output["latest_result"], "reply batched");
     assert_eq!(outcome.output["cursor"], "3");

@@ -2,11 +2,11 @@
 
 use super::{ServerState, current_time_ms};
 use bcode_plugin::PluginInvocationScope;
-use bcode_plugin_sdk::ServiceCancellation;
 use bcode_plugin_sdk::milestones::{
     AuxiliaryGenerationRequest, AuxiliaryGenerationResult, MilestonesHostRequest,
     MilestonesHostResponse,
 };
+use bcode_plugin_sdk::{NestedCall, ServiceCancellation, ServiceOutcome};
 use bcode_session_models::{SessionEventKind, SessionId};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -478,6 +478,44 @@ async fn admit_and_generate(
         &cancellation,
     ))
     .await
+}
+
+/// Answer a `session-milestones-host/v1` call of a command bound to `session`.
+pub async fn answer(
+    state: &ServerState,
+    session: Option<SessionId>,
+    call: &NestedCall,
+    cancellation: ServiceCancellation,
+) -> ServiceOutcome {
+    use bcode_plugin_sdk::milestones::contract::client;
+    let request = if call.names::<client::ReadEndpoint>() {
+        call.read::<client::ReadEndpoint>()
+            .map(|call| MilestonesHostRequest::Read {
+                session_id: call.request.session_id.into(),
+            })
+    } else if call.names::<client::GenerateEndpoint>() {
+        call.read::<client::GenerateEndpoint>()
+            .map(|call| MilestonesHostRequest::Generate {
+                session_id: call.request.session_id.into(),
+            })
+    } else {
+        // Automatic evaluation belongs to the observer of a settled turn.
+        return ServiceOutcome::Unsupported;
+    };
+    let Some(request) = request else {
+        return ServiceOutcome::failed("invalid_request", "invalid milestone request");
+    };
+    if session != Some(request.session_id()) {
+        return ServiceOutcome::failed(
+            "session_scope_mismatch",
+            "milestones require the command's own session",
+        );
+    }
+    match handle(state, request, cancellation).await {
+        // Every operation answers the same response record.
+        Ok(response) => ServiceOutcome::answer::<client::ReadEndpoint>(&response),
+        Err(message) => ServiceOutcome::failed("milestones_unavailable", message),
+    }
 }
 
 /// Handle the plugin command over bounded canonical reads and explicit generation.

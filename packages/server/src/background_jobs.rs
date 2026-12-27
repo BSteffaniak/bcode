@@ -32,12 +32,11 @@
 use super::ServerState;
 use super::session_notifications::{self, SessionNotification};
 use bcode_plugin::PluginInvocationScope;
-use bcode_plugin_sdk::ServiceCancellation;
 use bcode_plugin_sdk::background_job::{
-    JobRequest, StatusResponse, contract, host_contract, is_valid_job_id,
+    JobRequest, RegisterRequest, StatusResponse, contract, host_contract, is_valid_job_id,
 };
+use bcode_plugin_sdk::{NestedCall, ServiceCancellation, ServiceOutcome};
 use bcode_session_models::SessionId;
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Seek as _, Write as _};
@@ -402,13 +401,6 @@ impl BackgroundJobs {
     }
 }
 
-fn failed(code: &str, message: impl Into<String>) -> ToolInvocationServiceResolution {
-    ToolInvocationServiceResolution::Failed {
-        code: code.to_owned(),
-        message: message.into(),
-    }
-}
-
 fn registry_dir(state: &ServerState) -> Option<PathBuf> {
     state
         .sessions
@@ -546,37 +538,54 @@ pub async fn serve_host(
     state: &Arc<ServerState>,
     session_id: SessionId,
     plugin_id: &str,
-    request: &ToolInvocationServiceRequest,
-) -> ToolInvocationServiceResolution {
-    let operation = request.operation.as_str();
-    if operation == host_contract::OP_REGISTER.as_str() {
-        register(state, session_id, plugin_id, request)
-    } else if operation == host_contract::OP_INPUT_WAITING.as_str() {
-        let waiting = super::open_work::input_waiting(state, session_id).await;
-        ToolInvocationServiceResolution::Responded {
-            payload: serde_json::json!({ "waiting": waiting }),
+    call: &NestedCall,
+) -> ServiceOutcome {
+    use host_contract::client;
+    if call.names::<client::RegisterEndpoint>() {
+        let Some(client::RegisterRequest { request }) = call.read::<client::RegisterEndpoint>()
+        else {
+            return ServiceOutcome::failed(
+                "invalid_request",
+                "invalid background job registration",
+            );
+        };
+        match register(state, session_id, plugin_id, request) {
+            Ok(()) => ServiceOutcome::answer::<client::RegisterEndpoint>(&()),
+            Err((code, message)) => ServiceOutcome::failed(code, message),
         }
+    } else if call.names::<client::InputWaitingEndpoint>() {
+        let waiting = super::open_work::input_waiting(state, session_id).await;
+        ServiceOutcome::answer::<client::InputWaitingEndpoint>(
+            &host_contract::InputWaitingResponse { waiting },
+        )
     } else {
-        ToolInvocationServiceResolution::Cancelled
+        ServiceOutcome::Unsupported
     }
 }
 
 /// Register a job that `plugin_id` started in an invocation owned by `session_id`, and start
 /// following it. The caller has verified that the request belongs to the live invocation.
+///
+/// # Errors
+///
+/// Returns why the job is refused: a stable code and a message.
 pub fn register(
     state: &Arc<ServerState>,
     session_id: SessionId,
     plugin_id: &str,
-    request: &ToolInvocationServiceRequest,
-) -> ToolInvocationServiceResolution {
-    // The invocation bridge carries JSON: the generated request frame's.
-    let Ok(host_contract::client::RegisterRequest { request: register }) =
-        serde_json::from_value(request.payload.clone())
-    else {
-        return failed("invalid_request", "invalid background job registration");
+    register: RegisterRequest,
+) -> Result<(), (&'static str, String)> {
+    let refused = |error: &std::io::Error| {
+        (
+            "registration_refused",
+            format!("the background job could not be recorded: {error}"),
+        )
     };
     if !is_valid_job_id(&register.job_id) {
-        return failed("invalid_request", "invalid background job identifier");
+        return Err((
+            "invalid_request",
+            "invalid background job identifier".to_owned(),
+        ));
     }
     let holds_turn = register.holds_turn.unwrap_or(true);
     if let Some(updated) =
@@ -584,22 +593,14 @@ pub fn register(
             .background_jobs
             .update(plugin_id, &register.job_id, session_id, holds_turn)
     {
-        return match updated {
-            Ok(()) => ToolInvocationServiceResolution::Responded {
-                payload: serde_json::Value::Null,
-            },
-            Err(error) => failed(
-                "registration_refused",
-                format!("the background job could not be recorded: {error}"),
-            ),
-        };
+        return updated.map_err(|error| refused(&error));
     }
     if let Err(message) =
         state
             .background_jobs
             .bind(plugin_id, &register.job_id, session_id, holds_turn, None)
     {
-        return failed("registration_refused", message);
+        return Err(("registration_refused", message));
     }
     if let Some(dir) = registry_dir(state) {
         let registration = Registration {
@@ -617,10 +618,7 @@ pub fn register(
                 state
                     .background_jobs
                     .release(plugin_id, &register.job_id, false);
-                return failed(
-                    "registration_refused",
-                    format!("the background job could not be recorded: {error}"),
-                );
+                return Err(refused(&error));
             }
         }
     }
@@ -631,9 +629,7 @@ pub fn register(
         session_id,
         false,
     ));
-    ToolInvocationServiceResolution::Responded {
-        payload: serde_json::Value::Null,
-    }
+    Ok(())
 }
 
 /// Follow the jobs no live daemon follows: those left by earlier daemons at once, and those a

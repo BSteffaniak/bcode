@@ -38,6 +38,9 @@ bmux_tui_components = { workspace = true, features = [
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
 # component with one of them; workspace builds never select them.

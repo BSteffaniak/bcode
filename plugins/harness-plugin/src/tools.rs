@@ -1,21 +1,21 @@
-//! Invocation-bound tools. A bridge request is never a direct native dispatch.
-use crate::call::{MAX_REQUEST_BYTES, OPERATIONS, bounded_response, validated_payload};
-use bcode_plugin_sdk::managed_session::INTERFACE_ID_STR as MANAGED_SESSION_INTERFACE_ID;
+//! Invocation-bound tools. What a tool does, the host of its invocation admits and performs.
+use crate::call::{MAX_REQUEST_BYTES, OPERATIONS, validated_payload};
+use bcode_plugin_sdk::managed_session::CallOperation;
 use bcode_plugin_sdk::{
-    NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse, ToolPolicyOperation,
-    ToolPolicyPreparation, prepare_tool,
+    InvocationHostPort, NativeServiceContext, ToolPolicyOperation, ToolPolicyPreparation,
+    prepare_tool,
 };
-use bcode_session_models::native_delegation_bpdl::native_delegation;
 use bcode_tool::{
-    ToolDefinition, ToolInvocationRequest, ToolInvocationResponse, ToolInvocationServiceRequest,
-    ToolInvocationServiceResolution, ToolList, ToolPreparationRequest, ToolPreparationResponse,
+    ToolDefinition, ToolInvocationRequest, ToolInvocationResponse, ToolList,
+    ToolPreparationRequest, ToolPreparationResponse,
 };
+use bmux_plugin_sdk::ServiceCancellation;
 use bmux_plugin_sdk::author::{self, Error};
 use serde_json::{Value, json};
 
-fn operation(name: &str) -> Result<&str, String> {
+fn operation(name: &str) -> Result<CallOperation, String> {
     name.strip_prefix("harness.")
-        .filter(|op| crate::call::operation(op).is_some())
+        .and_then(crate::call::operation)
         .ok_or_else(|| "unknown harness tool".into())
 }
 
@@ -174,7 +174,7 @@ fn definitions(config: &Value) -> Vec<ToolDefinition> {
     definitions
 }
 
-pub fn payload(op: &str, arguments: &Value) -> Result<Value, String> {
+fn payload(op: CallOperation, arguments: &Value) -> Result<Value, String> {
     let object = arguments.as_object().ok_or("expected request_json")?;
     if object.len() != 1 {
         return Err("unexpected harness arguments".into());
@@ -185,76 +185,10 @@ pub fn payload(op: &str, arguments: &Value) -> Result<Value, String> {
         .filter(|s| s.len() <= MAX_REQUEST_BYTES)
         .ok_or("expected bounded request_json")?;
     validated_payload(
-        crate::call::operation(op).ok_or("unknown harness tool")?,
+        op,
         serde_json::from_str(encoded).map_err(|_| "invalid request JSON")?,
     )
     .map_err(str::to_owned)
-}
-
-fn route(request: &ToolPreparationRequest, op: &str) -> Result<String, String> {
-    interface_route(request, MANAGED_SESSION_INTERFACE_ID, op)
-}
-
-fn interface_route(
-    request: &ToolPreparationRequest,
-    interface_id: &str,
-    op: &str,
-) -> Result<String, String> {
-    let mut routes = Vec::new();
-    for entry in &request.host_context {
-        if entry.schema != bcode_tool::TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA {
-            continue;
-        }
-        if entry.schema_version != 1 {
-            return Err("unsupported managed route version".into());
-        }
-        let entries: Vec<bcode_tool::ToolInvocationServiceRoute> =
-            serde_json::from_value(entry.payload.clone()).map_err(|_| "invalid managed routes")?;
-        routes.extend(entries.into_iter().filter(|r| {
-            r.interface_id == interface_id && r.operations.iter().any(|allowed| allowed == op)
-        }));
-    }
-    if routes.len() != 1 || routes[0].route_id.is_empty() {
-        return Err("one exact managed-session route is required".into());
-    }
-    Ok(routes.remove(0).route_id)
-}
-
-fn route_for(request: &ToolPreparationRequest, operations: &[&str]) -> Result<String, String> {
-    let mut selected = None;
-    for op in operations {
-        let route_id = route(request, op)?;
-        if selected.get_or_insert_with(|| route_id.clone()) != &route_id {
-            return Err("one exact managed-session route is required".into());
-        }
-    }
-    selected.ok_or_else(|| "one exact managed-session route is required".into())
-}
-
-/// The native delegation route offering `operation`, when the host advertises it.
-fn native_route(request: &ToolPreparationRequest, operation: &str) -> Option<String> {
-    interface_route(request, native_delegation::INTERFACE_ID_STR, operation).ok()
-}
-
-/// Native operation whose route `invocation` is bound to.
-fn native_operation(invocation: &crate::delegation::SimpleInvocation) -> String {
-    use crate::delegation::SimpleInvocation as S;
-    use native_delegation as c;
-    match invocation {
-        S::Delegate(_) => c::OP_DELEGATE,
-        S::Continue(_) => c::OP_CONTINUE_CHILD,
-        S::Result(_) | S::Respond(_) => c::OP_RESULT,
-        S::Interrupt(_) => c::OP_INTERRUPT,
-        S::Wait(_) => c::OP_WAIT,
-        S::Context(_) => c::OP_CONTEXT,
-        S::Enqueue(_) => c::OP_ENQUEUE,
-        S::Queue(_) => c::OP_QUEUE,
-        S::Dequeue(_) => c::OP_DEQUEUE,
-        S::Dispatch(_) => c::OP_DISPATCH,
-        S::Ledger(_) => c::OP_LEDGER,
-    }
-    .as_str()
-    .to_owned()
 }
 
 /// Whether a delegate input selects a native Bcode child.
@@ -345,22 +279,6 @@ fn prepare_simple(
         }
         _ => false,
     };
-    let native_route_id = if native.enabled {
-        native_route(request, &native_operation(invocation))
-    } else {
-        None
-    };
-    if native_target && native_route_id.is_none() {
-        return Err("the host does not offer native delegation for this invocation".into());
-    }
-    // External routes are required for external targets and optional for native-first
-    // follow-ups, which fall back to them for external children.
-    let route_id = match route_for(request, &invocation.required_operations()) {
-        Ok(route_id) => Some(route_id),
-        Err(_) if native_target => None,
-        Err(_) if native_route_id.is_some() && !matches!(invocation, S::Delegate(_)) => None,
-        Err(error) => return Err(error),
-    };
     let instance = match invocation {
         S::Delegate(input) if !native_target => Some(crate::delegation::resolve_instance(
             config,
@@ -379,8 +297,7 @@ fn prepare_simple(
         ToolPolicyPreparation::new(!read_only, policy_operation(read_only, external))
             .with_descriptor(json!({
                 "simple": invocation,
-                "route_id": route_id,
-                "native_route_id": native_route_id,
+                "native_enabled": native.enabled,
                 "native_target": native_target,
                 "native_limits": native.limits,
                 "native_queue_concurrency": native.queue_concurrency,
@@ -398,7 +315,7 @@ pub fn list(context: &NativeServiceContext) -> ToolList {
     })
 }
 
-/// Bind one tool call to its exact payload and host route.
+/// Bind one tool call to its exact payload.
 pub fn prepare(
     context: &NativeServiceContext,
     request: &ToolPreparationRequest,
@@ -413,8 +330,7 @@ pub fn prepare(
         }
         let op = operation(&request.invocation.tool_name)?;
         let payload = payload(op, &request.invocation.arguments)?;
-        let route_id = route(request, op)?;
-        let read_only = op == "inspect";
+        let read_only = op == CallOperation::Inspect;
         Ok(ToolPolicyPreparation::new(
             !read_only,
             if read_only {
@@ -423,85 +339,19 @@ pub fn prepare(
                 ToolPolicyOperation::Mutating
             },
         )
-        .with_descriptor(json!({"operation":op,"payload":payload,"route_id":route_id})))
+        .with_descriptor(json!({"operation":op.as_str(),"payload":payload})))
     })
     .map_err(Error::from)
 }
 
-/// Production managed application access through the host-issued invocation route.
-struct HostApplication<'a> {
-    context: &'a NativeServiceContext,
-    invocation_id: &'a str,
-    route_id: &'a str,
-    interface_id: &'a str,
-}
-
-impl crate::delegation::ManagedApplication for HostApplication<'_> {
-    fn call(
-        &self,
-        operation: &str,
-        payload: Value,
-    ) -> Result<Value, crate::delegation::CallFailure> {
-        use crate::delegation::CallFailure;
-        if self.context.cancellation.is_cancelled() {
-            return Err(CallFailure::Unknown);
-        }
-        match self
-            .context
-            .bridge
-            .request(&ServiceBridgeRequest::InvokeService(
-                ToolInvocationServiceRequest {
-                    request_id: self.invocation_id.to_owned(),
-                    invocation_id: self.invocation_id.to_owned(),
-                    route_id: Some(self.route_id.to_owned()),
-                    interface_id: self.interface_id.into(),
-                    operation: operation.into(),
-                    payload,
-                },
-            )) {
-            Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
-                payload,
-            })) => Ok(payload),
-            // Fixed host codes. Native (external agent) diagnostics never cross this boundary;
-            // only the native delegation host's own bounded detail is kept, re-bounded here.
-            Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
-                code,
-                message,
-            })) if code.len() <= 128
-                && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
-            {
-                Err(host_failure(self.interface_id, code, &message))
-            }
-            Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Unsupported)) => {
-                Err(CallFailure::Host("unsupported".into()))
-            }
-            // Cancellation, timeout or a lost reply: the outcome is unknown, never retried.
-            _ => Err(CallFailure::Unknown),
-        }
-    }
-}
-
-/// A host refusal; the bounded detail is kept only for the native delegation interface.
-fn host_failure(interface_id: &str, code: String, message: &str) -> crate::delegation::CallFailure {
-    use bcode_session_models::delegation::{MAX_DELEGATION_DETAIL_BYTES, bounded_single_line};
-    let detail = bounded_single_line(message, MAX_DELEGATION_DETAIL_BYTES);
-    if interface_id == native_delegation::INTERFACE_ID_STR && !detail.is_empty() {
-        crate::delegation::CallFailure::HostDetail { code, detail }
-    } else {
-        crate::delegation::CallFailure::Host(code)
-    }
-}
-
-fn invoke_simple(
-    context: &NativeServiceContext,
+async fn invoke_simple(
+    host: &InvocationHostPort,
+    cancellation: &ServiceCancellation,
     request: &ToolInvocationRequest,
     invocation: &crate::delegation::SimpleInvocation,
 ) -> author::Result<ToolInvocationResponse> {
     let descriptor = &request.preparation_descriptor;
-    let route_id = descriptor["route_id"].as_str().filter(|id| !id.is_empty());
-    let native_route_id = descriptor["native_route_id"]
-        .as_str()
-        .filter(|id| !id.is_empty());
+    let native_enabled = descriptor["native_enabled"].as_bool().unwrap_or(false);
     let native_target = descriptor["native_target"].as_bool().unwrap_or(false);
     let limits = serde_json::from_value::<bcode_session_models::delegation::NativeDelegationLimits>(
         descriptor["native_limits"].clone(),
@@ -518,19 +368,13 @@ fn invoke_simple(
             "managed-session preparation is not current",
         ));
     };
-    if context.cancellation.is_cancelled() || (route_id.is_none() && native_route_id.is_none()) {
+    if cancellation.is_cancelled() {
         return Err(Error::service(
             "stale_preparation",
             "managed-session preparation is not current",
         ));
     }
-    let native_outcome = native_route_id.and_then(|native_route_id| {
-        let application = HostApplication {
-            context,
-            invocation_id: &request.tool_call_id,
-            route_id: native_route_id,
-            interface_id: native_delegation::INTERFACE_ID_STR,
-        };
+    let native_outcome = if native_enabled {
         let settings = crate::native::NativeSettings {
             enabled: true,
             limits,
@@ -540,34 +384,23 @@ fn invoke_simple(
                 .filter(|value| *value > 0)
                 .unwrap_or(bcode_session_models::delegation_queue::DEFAULT_QUEUE_CONCURRENCY),
         };
-        invoke_native(
-            &application,
-            &scope,
-            &request.tool_call_id,
-            invocation,
-            native_target,
-            settings,
-        )
-    });
-    let outcome = match (native_outcome, route_id) {
-        (Some(outcome), _) => outcome,
-        (None, Some(route_id)) => crate::delegation::execute(
-            &HostApplication {
-                context,
-                invocation_id: &request.tool_call_id,
-                route_id,
-                interface_id: MANAGED_SESSION_INTERFACE_ID,
-            },
-            &scope,
-            &request.tool_call_id,
-            invocation,
-            instance.as_ref(),
-        ),
-        (None, None) => crate::delegation::Outcome::error(json!({
-            "status": "failed",
-            "reason": "unknown_session",
-            "hint": "Use a session_id returned by harness.delegate from this session.",
-        })),
+        let id = &request.tool_call_id;
+        invoke_native(host, &scope, id, invocation, native_target, settings).await
+    } else {
+        None
+    };
+    let outcome = match native_outcome {
+        Some(outcome) => outcome,
+        None => {
+            crate::delegation::execute(
+                host,
+                &scope,
+                &request.tool_call_id,
+                invocation,
+                instance.as_ref(),
+            )
+            .await
+        }
     };
     Ok(ToolInvocationResponse {
         output: outcome.output.to_string(),
@@ -579,8 +412,8 @@ fn invoke_simple(
 }
 
 /// Native-first dispatch; `None` when the invocation belongs to the external path.
-fn invoke_native(
-    app: &dyn crate::delegation::ManagedApplication,
+async fn invoke_native(
+    host: &InvocationHostPort,
     scope: &crate::delegation::InvocationScope,
     invocation_id: &str,
     invocation: &crate::delegation::SimpleInvocation,
@@ -589,51 +422,58 @@ fn invoke_native(
 ) -> Option<crate::delegation::Outcome> {
     use crate::delegation::SimpleInvocation as S;
     match invocation {
-        S::Delegate(input) if native_target => Some(crate::native::delegate(
-            app,
-            scope,
-            invocation_id,
-            &input.prompt,
-            &input.native_options(),
-            settings,
-        )),
-        S::Continue(input) => crate::native::continue_child(
-            app,
-            scope,
-            invocation_id,
-            &input.session_id,
-            &input.prompt,
-            input.steer.unwrap_or(false),
+        S::Delegate(input) if native_target => Some(
+            crate::native::delegate(
+                host,
+                scope,
+                invocation_id,
+                &input.prompt,
+                &input.native_options(),
+                settings,
+            )
+            .await,
         ),
+        S::Continue(input) => {
+            crate::native::continue_child(
+                host,
+                scope,
+                invocation_id,
+                &input.session_id,
+                &input.prompt,
+                input.steer.unwrap_or(false),
+            )
+            .await
+        }
         // External cursors only apply to external children.
-        S::Result(input) if input.after.is_none() => crate::native::result(app, &input.session_id),
+        S::Result(input) if input.after.is_none() => {
+            crate::native::result(host, &input.session_id).await
+        }
         // External delegates and cursor reads belong to the external path.
         S::Delegate(_) | S::Result(_) => None,
-        S::Respond(input) => crate::native::respond(app, input),
-        S::Interrupt(input) => crate::native::interrupt(app, &input.session_id),
-        S::Wait(input) => Some(crate::native::wait(app, input)),
-        S::Context(input) => Some(crate::native::context(app, input, settings)),
-        S::Enqueue(input) => Some(crate::queue::enqueue(
-            app,
-            scope,
-            invocation_id,
-            input,
-            settings,
-        )),
-        S::Queue(_) => Some(crate::queue::queue(app, settings)),
-        S::Dequeue(input) => Some(crate::queue::dequeue(app, input)),
-        S::Dispatch(input) => Some(crate::queue::dispatch(app, input, settings)),
-        S::Ledger(input) => Some(crate::ledger::ledger(app, input)),
+        S::Respond(input) => crate::native::respond(host, input).await,
+        S::Interrupt(input) => crate::native::interrupt(host, &input.session_id).await,
+        S::Wait(input) => Some(crate::native::wait(host, input).await),
+        S::Context(input) => Some(crate::native::context(host, input, settings).await),
+        S::Enqueue(input) => {
+            Some(crate::queue::enqueue(host, scope, invocation_id, input, settings).await)
+        }
+        S::Queue(_) => Some(crate::queue::queue(host, settings).await),
+        S::Dequeue(input) => Some(crate::queue::dequeue(host, input).await),
+        S::Dispatch(input) => Some(crate::queue::dispatch(host, input, settings).await),
+        S::Ledger(input) => Some(crate::ledger::ledger(host, input).await),
     }
 }
 
 /// Run one prepared tool call; a preparation that is not current is refused.
-pub fn invoke_prepared(
-    context: &NativeServiceContext,
-    request: ToolInvocationRequest,
+pub async fn invoke_prepared(
+    host: &InvocationHostPort,
+    cancellation: &ServiceCancellation,
+    request: &ToolInvocationRequest,
 ) -> author::Result<ToolInvocationResponse> {
     match crate::delegation::SimpleInvocation::parse(&request.name, &request.arguments) {
-        Ok(Some(invocation)) => return invoke_simple(context, &request, &invocation),
+        Ok(Some(invocation)) => {
+            return invoke_simple(host, cancellation, request, &invocation).await;
+        }
         Ok(None) => {}
         Err(_) => {
             return Err(Error::service("invalid_request", "invalid managed request"));
@@ -646,14 +486,13 @@ pub fn invoke_prepared(
         return Err(Error::service("invalid_request", "invalid managed request"));
     };
     let descriptor = &request.preparation_descriptor;
-    if !prepared_matches(descriptor, op, &payload) || context.cancellation.is_cancelled() {
+    if !prepared_matches(descriptor, op, &payload) || cancellation.is_cancelled() {
         return Err(Error::service(
             "stale_preparation",
             "managed-session preparation is not current",
         ));
     }
-    let route_id = descriptor["route_id"].as_str().map(str::to_owned);
-    match bridge(context, request.tool_call_id, route_id, op, payload) {
+    match managed(host, op, payload).await {
         Ok(value) => Ok(ToolInvocationResponse {
             output: value.to_string(),
             is_error: false,
@@ -668,75 +507,40 @@ pub fn invoke_prepared(
     }
 }
 
-fn prepared_matches(descriptor: &Value, op: &str, payload: &Value) -> bool {
-    descriptor["operation"].as_str() == Some(op)
+fn prepared_matches(descriptor: &Value, op: CallOperation, payload: &Value) -> bool {
+    descriptor["operation"].as_str() == Some(op.as_str())
         && descriptor.get("payload") == Some(payload)
-        && descriptor["route_id"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty())
 }
 
-pub fn bridge(
-    context: &NativeServiceContext,
-    invocation_id: String,
-    route_id: Option<String>,
-    operation: &str,
+/// Perform the validated managed-session `payload` once and present the host's answer.
+pub async fn managed(
+    host: &InvocationHostPort,
+    operation: CallOperation,
     payload: Value,
 ) -> Result<Value, ()> {
-    if context.cancellation.is_cancelled() {
-        return Err(());
-    }
-    let request: bcode_harness_models::HarnessRequest =
-        serde_json::from_value(payload["harness"].clone()).map_err(|_| ())?;
-    match context.bridge.request(&ServiceBridgeRequest::InvokeService(
-        ToolInvocationServiceRequest {
-            request_id: invocation_id.clone(),
-            invocation_id,
-            route_id,
-            interface_id: MANAGED_SESSION_INTERFACE_ID.into(),
-            operation: operation.into(),
-            payload,
-        },
-    )) {
-        Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
-            payload,
-        })) => {
-            bounded_response(&payload).map_err(|_| ())?;
-            let response: bcode_harness_models::HarnessServiceResponse =
-                serde_json::from_value(payload).map_err(|_| ())?;
-            response.validate_for(&request).map_err(|_| ())?;
-            if matches!(
-                response.kind,
-                bcode_harness_models::HarnessServiceResponseKind::Failure { .. }
-            ) {
-                return Err(());
-            }
-            serde_json::to_value(response).map_err(|_| ())
-        }
-        // Never repeat a bridge mutation after cancellation, timeout, unsupported routing or
-        // a lost response; the retained IDs are the only reconciliation handles.
-        _ => Err(()),
-    }
+    let response = crate::delegation::harness_call(host, operation, payload)
+        .await
+        .map_err(|_| ())?;
+    serde_json::to_value(response).map_err(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn exact_preparation_binds_operation_payload_and_route() {
+    fn exact_preparation_binds_operation_and_payload() {
         let input = json!({"submission_id":"retained", "generation":2});
-        let prepared = json!({"operation":"followup", "payload":input, "route_id":"host-route"});
-        assert!(prepared_matches(&prepared, "followup", &input));
-        assert!(!prepared_matches(&prepared, "interrupt", &input));
+        let prepared = json!({"operation":"followup", "payload":input});
+        assert!(prepared_matches(&prepared, CallOperation::Followup, &input));
         assert!(!prepared_matches(
             &prepared,
-            "followup",
-            &json!({"submission_id":"retained", "generation":3})
+            CallOperation::Interrupt,
+            &input
         ));
         assert!(!prepared_matches(
-            &json!({"operation":"followup","payload":input}),
-            "followup",
-            &input
+            &prepared,
+            CallOperation::Followup,
+            &json!({"submission_id":"retained", "generation":3})
         ));
     }
     #[test]
@@ -917,26 +721,6 @@ mod tests {
         disabled["enabled"] = json!(false);
         disabled["native"] = json!({"enabled": false});
         assert_eq!(definitions(&disabled).len(), 5);
-    }
-
-    #[test]
-    fn simple_preparation_requires_routes_for_every_used_operation() {
-        let routes = |operations: &[&str]| bcode_tool::ToolPreparationRequest {
-            invocation: bcode_tool::ToolInvocationDescriptor {
-                invocation_id: "call".into(),
-                tool_name: crate::delegation::RESULT_TOOL.into(),
-                arguments: json!({}),
-            },
-            host_context: vec![bcode_tool::ToolHostContextEntry {
-                schema: bcode_tool::TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA.into(),
-                schema_version: 1,
-                payload: json!([{"route_id":"host-route","interface_id":MANAGED_SESSION_INTERFACE_ID,
-                    "operations":operations}]),
-            }],
-        };
-        let needed = ["delegated-binding", "start", "followup"];
-        assert_eq!(route_for(&routes(&needed), &needed).unwrap(), "host-route");
-        assert!(route_for(&routes(&["start", "followup"]), &needed).is_err());
     }
 
     #[test]

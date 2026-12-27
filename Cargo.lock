@@ -3860,6 +3860,7 @@ dependencies = [
  "bmux_tui_components",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

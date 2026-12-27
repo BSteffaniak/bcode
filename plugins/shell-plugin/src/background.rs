@@ -38,11 +38,10 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bcode_plugin_sdk::background_job::{
-    JobRequest, MAX_NOTIFICATION_TEXT_BYTES, MAX_VIEW_TEXT_BYTES, Notification, RegisterRequest,
-    StatusResponse, TerminateResponse, host_contract, view_contract,
+    JobRequest, MAX_NOTIFICATION_TEXT_BYTES, MAX_VIEW_TEXT_BYTES, Notification, StatusResponse,
+    TerminateResponse, view_contract,
 };
-use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse};
-use bcode_tool::{ToolInvocationResponse, ToolInvocationServiceRequest};
+use bcode_tool::ToolInvocationResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -251,22 +250,25 @@ pub struct Spawn {
 pub struct Owner<'a> {
     /// Session that owns the invocation.
     pub session_id: &'a str,
-    /// The invocation starting the command.
-    pub invocation_id: &'a str,
-    /// The invocation's host bridge, used to register the job.
-    pub bridge: &'a ServiceBridge,
+    /// The host of the invocation starting the command.
+    pub host: &'a dyn JobHost,
     /// The session's artifact directory, where job files are written.
     pub artifact_dir: &'a Path,
     /// Whether the session's turn waits for the job before it ends.
     pub holds_turn: bool,
 }
 
-/// The invocation asking about a job.
-pub struct Caller<'a> {
-    /// The invocation.
-    pub invocation_id: &'a str,
-    /// Its host bridge.
-    pub bridge: &'a ServiceBridge,
+/// What the host of an invocation does for its jobs. Called on the invocation's own thread.
+pub trait JobHost {
+    /// Bind `job_id` to the invocation's session, whose turn waits for it if it `holds_turn`.
+    ///
+    /// # Errors
+    ///
+    /// Explains why the host refuses.
+    fn register(&self, job_id: &str, holds_turn: bool) -> Result<(), String>;
+
+    /// Whether any message waits for the invoking turn. A host that cannot say has none.
+    fn input_waiting(&self) -> bool;
 }
 
 /// The background jobs this process knows.
@@ -452,70 +454,6 @@ pub fn readable(bytes: &[u8]) -> String {
         }
     }
     out
-}
-
-/// Register `job_id` with the host for the invocation; `Err` explains a refusal.
-fn register(
-    bridge: &ServiceBridge,
-    invocation_id: &str,
-    job_id: &str,
-    holds_turn: bool,
-) -> Result<(), String> {
-    let response = bridge
-        .request(&ServiceBridgeRequest::InvokeService(
-            ToolInvocationServiceRequest {
-                invocation_id: invocation_id.to_owned(),
-                request_id: format!("background-job-{job_id}"),
-                route_id: None,
-                interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
-                operation: host_contract::OP_REGISTER.as_str().to_owned(),
-                // The invocation bridge carries JSON: the generated request frame's.
-                payload: serde_json::to_value(host_contract::client::RegisterRequest {
-                    request: RegisterRequest {
-                        job_id: job_id.to_owned(),
-                        holds_turn: Some(holds_turn),
-                    },
-                })
-                .map_err(|error| error.to_string())?,
-            },
-        ))
-        .map_err(|error| format!("the host did not accept the background job: {error}"))?;
-    match response {
-        ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Responded { .. },
-        ) => Ok(()),
-        ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Failed {
-            message,
-            ..
-        }) => Err(format!("the host refused the background job: {message}")),
-        ServiceBridgeResponse::Service(_) => {
-            Err("the host does not run background jobs for this invocation".into())
-        }
-    }
-}
-
-/// Whether any message waits for the invoking turn. A host that cannot say has
-/// none.
-#[must_use]
-pub fn input_waiting(bridge: &ServiceBridge, invocation_id: &str) -> bool {
-    let response = bridge.request(&ServiceBridgeRequest::InvokeService(
-        ToolInvocationServiceRequest {
-            invocation_id: invocation_id.to_owned(),
-            request_id: "background-job-input-waiting".to_owned(),
-            route_id: None,
-            interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
-            operation: host_contract::OP_INPUT_WAITING.as_str().to_owned(),
-            payload: json!({}),
-        },
-    ));
-    let Ok(ServiceBridgeResponse::Service(
-        bcode_tool::ToolInvocationServiceResolution::Responded { payload },
-    )) = response
-    else {
-        return false;
-    };
-    serde_json::from_value::<host_contract::InputWaitingResponse>(payload)
-        .is_ok_and(|response| response.waiting)
 }
 
 /// Start the supervisor of the job whose record is written, and wait until it has started the
@@ -1188,7 +1126,7 @@ impl BackgroundJobs {
         };
         let job_id = files.job_id().to_owned();
         let started = (|| {
-            register(owner.bridge, owner.invocation_id, &job_id, owner.holds_turn)?;
+            owner.host.register(&job_id, owner.holds_turn)?;
             std::fs::create_dir_all(files.dir())
                 .map_err(|error| format!("cannot create {}: {error}", files.dir().display()))?;
             write_atomic(&files.record(), &record)
@@ -1268,7 +1206,7 @@ impl BackgroundJobs {
     fn wait_tool(
         &self,
         view: View,
-        caller: &Caller<'_>,
+        host: &dyn JobHost,
         arguments: &JobArguments,
         cancelled: &dyn Fn() -> bool,
     ) -> (View, serde_json::Value) {
@@ -1285,7 +1223,7 @@ impl BackgroundJobs {
         let stop = || {
             if !interrupted.get() && self.clock.now() >= asked.get() + INPUT_CHECK {
                 asked.set(self.clock.now());
-                interrupted.set(input_waiting(caller.bridge, caller.invocation_id));
+                interrupted.set(host.input_waiting());
             }
             interrupted.get() || cancelled()
         };
@@ -1317,7 +1255,7 @@ impl BackgroundJobs {
         &self,
         session_id: &str,
         artifact_dir: Option<&Path>,
-        caller: &Caller<'_>,
+        host: &dyn JobHost,
         arguments: &JobArguments,
         cancelled: &dyn Fn() -> bool,
     ) -> ToolInvocationResponse {
@@ -1377,13 +1315,11 @@ impl BackgroundJobs {
                 result["output"] = json!(readable(&bytes));
                 (view, result)
             }
-            JobAction::Wait => self.wait_tool(view, caller, arguments, cancelled),
+            JobAction::Wait => self.wait_tool(view, host, arguments, cancelled),
             JobAction::LeaveRunning => {
                 let mut result = view.status_json();
                 if view.outcome.is_none() {
-                    if let Err(message) =
-                        register(caller.bridge, caller.invocation_id, job_id, false)
-                    {
+                    if let Err(message) = host.register(job_id, false) {
                         return error_response(message);
                     }
                     result["note"] = json!(

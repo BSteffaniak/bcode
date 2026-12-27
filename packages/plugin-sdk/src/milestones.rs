@@ -1,9 +1,9 @@
-//! Request-only milestone host bridge payloads.
+//! Request-only milestone host payloads.
 //!
 //! The contract (`session-milestones-host/v1`, [`contract`]) is declared in
-//! `bpdl/session-milestones-host.bpdl`. The host serves it over the invocation bridge, so a
-//! call carries the JSON of the generated request frame ([`MilestonesHostRequest::bridge_call`])
-//! and the host reads it back ([`MilestonesHostRequest::from_bridge_call`]).
+//! `bpdl/session-milestones-host.bpdl`. A command calls the host with the generated endpoints.
+//! A settled-turn observer names an operation in its answer instead, with the JSON of the
+//! generated request frame ([`MilestonesHostRequest::application_call`]).
 //!
 //! The plugin-owned policy the host consults before and after generation
 //! (`session-milestones-policy/v1`, [`policy_contract`]) is declared in
@@ -79,9 +79,9 @@ impl MilestonesHostRequest {
         }
     }
 
-    /// The contract operation and bridge payload (the generated request frame's JSON).
+    /// The contract operation and payload (the generated request frame's JSON) an observer names.
     #[must_use]
-    pub fn bridge_call(&self) -> (String, serde_json::Value) {
+    pub fn application_call(&self) -> (String, serde_json::Value) {
         let operation = match self {
             Self::Read { .. } => contract::OP_READ,
             Self::Generate { .. } => contract::OP_GENERATE,
@@ -95,10 +95,10 @@ impl MilestonesHostRequest {
         (operation.as_str().to_owned(), payload)
     }
 
-    /// Read a bridge call of `operation` carrying `payload`; `None` when either is not the
+    /// Read an application call of `operation` carrying `payload`; `None` when either is not the
     /// contract's.
     #[must_use]
-    pub fn from_bridge_call(operation: &str, payload: serde_json::Value) -> Option<Self> {
+    pub fn from_application_call(operation: &str, payload: serde_json::Value) -> Option<Self> {
         let contract::client::ReadRequest { request } = serde_json::from_value(payload).ok()?;
         let session_id = SessionId::from(request.session_id);
         if operation == contract::OP_READ.as_str() {
@@ -118,26 +118,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requests_cross_the_bridge_by_operation() {
+    fn requests_are_named_by_operation() {
         let session_id = SessionId::new();
         for request in [
             MilestonesHostRequest::Read { session_id },
             MilestonesHostRequest::Generate { session_id },
             MilestonesHostRequest::EvaluateSettled { session_id },
         ] {
-            let (operation, payload) = request.bridge_call();
+            let (operation, payload) = request.application_call();
             assert_eq!(
-                MilestonesHostRequest::from_bridge_call(&operation, payload),
+                MilestonesHostRequest::from_application_call(&operation, payload),
                 Some(request)
             );
         }
-        let (_, payload) = MilestonesHostRequest::Read { session_id }.bridge_call();
+        let (_, payload) = MilestonesHostRequest::Read { session_id }.application_call();
         assert_eq!(
-            MilestonesHostRequest::from_bridge_call("request", payload),
+            MilestonesHostRequest::from_application_call("request", payload),
             None
         );
         assert_eq!(
-            MilestonesHostRequest::from_bridge_call(
+            MilestonesHostRequest::from_application_call(
                 contract::OP_READ.as_str(),
                 serde_json::json!({"request": {"session_id": session_id, "extra": 1}})
             ),

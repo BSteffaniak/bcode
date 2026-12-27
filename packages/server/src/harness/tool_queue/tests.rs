@@ -1554,20 +1554,18 @@ async fn a_parent_tool_call_submitting_to_its_child_installs_the_childs_tool_gra
             plugin_id: "test.bypass-queue".into(),
             invocation_id: "delegate-call".into(),
         },
-        bcode_tool::ToolInvocationServiceRequest {
-            request_id: "delegated-first-turn".into(),
-            invocation_id: "delegate-call".into(),
-            route_id: None,
-            interface_id: bcode_plugin_sdk::managed_session::INTERFACE_ID_STR.into(),
-            operation: "followup".into(),
-            payload: serde_json::to_value(&submit).unwrap(),
-        },
+        &bcode_plugin_sdk::NestedCall::new::<
+            bcode_plugin_sdk::managed_session::contract::client::FollowupEndpoint,
+        >(
+            &bcode_plugin_sdk::managed_session::contract::client::FollowupRequest { call: submit }
+        )
+        .unwrap(),
     )
     .await;
     assert!(
         matches!(
             resolution,
-            bcode_tool::ToolInvocationServiceResolution::Responded { .. }
+            bcode_plugin_sdk::ServiceOutcome::Responded { .. }
         ),
         "{resolution:?}"
     );

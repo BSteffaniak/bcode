@@ -6,6 +6,8 @@ use crate::{
     ClientRuntimeContext, SessionManager, TurnCancelState, interaction_operations,
     native_delegation,
 };
+use bcode_plugin_sdk::TypedServiceEndpoint;
+use bcode_plugin_sdk::background_interaction::host_contract::client;
 use bcode_session_models::delegation::{
     NativeDelegateRequest, NativeDelegationLimits, NativeWaitUntil, SessionDelegationPermissions,
 };
@@ -75,7 +77,7 @@ impl Fixture {
         let session = SessionId::new();
         let cancel_state = TurnCancelState::default();
         let call = |operation: &str, payload: serde_json::Value| {
-            native_delegation::invocation(
+            native_delegation::by_name::invocation(
                 &state,
                 native_delegation::Caller {
                     session_id: parent,
@@ -83,14 +85,8 @@ impl Fixture {
                     invocation_id: "setup",
                     cancel_state: &cancel_state,
                 },
-                ToolInvocationServiceRequest {
-                    request_id: "setup".into(),
-                    invocation_id: "setup".into(),
-                    route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
-                    interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
-                    operation: operation.into(),
-                    payload: serde_json::json!({ "request": payload }),
-                },
+                operation.to_owned(),
+                payload,
             )
         };
         let delegated = call(
@@ -113,7 +109,10 @@ impl Fixture {
         )
         .await;
         assert!(
-            matches!(delegated, ToolInvocationServiceResolution::Responded { .. }),
+            matches!(
+                delegated,
+                native_delegation::by_name::Answer::Responded { .. }
+            ),
             "{delegated:?}"
         );
         let waited = call(
@@ -124,7 +123,7 @@ impl Fixture {
         )
         .await;
         assert!(
-            matches!(waited, ToolInvocationServiceResolution::Responded { .. }),
+            matches!(waited, native_delegation::by_name::Answer::Responded { .. }),
             "{waited:?}"
         );
         Self {
@@ -163,55 +162,38 @@ impl Fixture {
     }
 
     /// Call the host as the question plugin does during a tool call.
-    async fn manage(
+    async fn manage<E: TypedServiceEndpoint>(
         &self,
-        operation: &str,
-        payload: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        let resolution = invocation(
-            &self.state,
-            Caller {
-                session: self.session,
-                plugin: PLUGIN,
-                invocation: "manage",
-            },
-            ToolInvocationServiceRequest {
-                invocation_id: "manage".into(),
-                request_id: "manage".into(),
-                route_id: None,
-                interface_id: host_contract::INTERFACE_ID_STR.into(),
-                operation: operation.into(),
-                payload,
-            },
-        )
-        .await;
-        match resolution {
-            ToolInvocationServiceResolution::Responded { payload } => Ok(payload),
-            ToolInvocationServiceResolution::Failed { code, .. } => Err(code),
+        request: &E::Request,
+    ) -> Result<E::Response, String>
+    where
+        E::Response: serde::de::DeserializeOwned,
+    {
+        let caller = Caller {
+            session: self.session,
+            plugin: PLUGIN,
+            invocation: "manage",
+        };
+        let call = NestedCall::new::<E>(request).unwrap();
+        match invocation(&self.state, caller, &call).await {
+            ServiceOutcome::Responded { response } => {
+                Ok(bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response).unwrap())
+            }
+            ServiceOutcome::Failed { code, .. } => Err(code),
             other => panic!("{other:?}"),
         }
     }
 
     async fn read(&self, id: &str) -> Interaction {
-        let read = self
-            .manage(
-                host_contract::OP_READ.as_str(),
-                serde_json::json!({ "id": id }),
-            )
+        self.manage::<client::ReadEndpoint>(&client::ReadRequest { id: id.into() })
             .await
-            .expect("read");
-        serde_json::from_value(read).unwrap()
+            .expect("read")
     }
 
     async fn withdraw(&self, id: &str) -> Withdrawal {
-        let withdrawal = self
-            .manage(
-                host_contract::OP_WITHDRAW.as_str(),
-                serde_json::json!({ "id": id }),
-            )
+        self.manage::<client::WithdrawEndpoint>(&client::WithdrawRequest { id: id.into() })
             .await
-            .expect("withdraw");
-        serde_json::from_value(withdrawal).unwrap()
+            .expect("withdraw")
     }
 
     /// Forget the session's interactions as a stopped daemon does; its records stay.
@@ -364,10 +346,10 @@ async fn withdrawing_closes_the_form_without_a_notification() {
     let fixture = Box::pin(Fixture::asked(true)).await;
     let question = fixture.only_open().await;
     let listed = fixture
-        .manage(host_contract::OP_LIST.as_str(), serde_json::Value::Null)
+        .manage::<client::ListEndpoint>(&())
         .await
         .expect("list");
-    assert_eq!(listed["interactions"][0]["id"], question.id.as_str());
+    assert_eq!(listed.interactions[0].id, question.id);
     assert_eq!(fixture.read(&question.id).await.report, None);
 
     let withdrawal = fixture.withdraw(&question.id).await;
@@ -386,10 +368,9 @@ async fn withdrawing_closes_the_form_without_a_notification() {
     // Only the plugin that asked reaches it, and only by its identity.
     assert_eq!(
         fixture
-            .manage(
-                host_contract::OP_READ.as_str(),
-                serde_json::json!({"id": "unknown"})
-            )
+            .manage::<client::ReadEndpoint>(&client::ReadRequest {
+                id: "unknown".into()
+            })
             .await,
         Err("not_found".to_owned())
     );
