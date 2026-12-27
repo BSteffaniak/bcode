@@ -66,10 +66,12 @@ impl NativeWorkers {
             let outcome = catch_unwind(AssertUnwindSafe(work)).map_err(|_| {
                 "native blocking job panicked; execution retained for cleanup".to_string()
             });
+            // The job and its captures are gone. Return its capacity before the
+            // result is visible, or an observer's next job could be refused.
+            drop(permit);
             // Publication is nonblocking even if the observer has left. The
             // execution itself retains canonical operation outcomes for ack.
             let _ = result.send(outcome);
-            drop(permit);
         });
         self.enqueue(job)?;
         observation.await.map_err(|_| {
@@ -251,6 +253,39 @@ mod tests {
             .await
             .expect("explicit new admission after capacity returns");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        workers.shutdown().await.expect("shutdown");
+    }
+
+    /// Records the free capacity at the moment a result wakes its observer.
+    struct CapacityAtWake {
+        slots: Arc<Semaphore>,
+        observed: mpsc::Sender<usize>,
+    }
+
+    impl std::task::Wake for CapacityAtWake {
+        fn wake(self: Arc<Self>) {
+            let _ = self.observed.send(self.slots.available_permits());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn capacity_returns_before_the_result_is_visible() {
+        let workers = NativeWorkers::new(NonZeroUsize::MIN);
+        let (release, released) = mpsc::channel();
+        let (observed, capacity) = mpsc::channel();
+        let waker = std::task::Waker::from(Arc::new(CapacityAtWake {
+            slots: Arc::clone(&workers.slots),
+            observed,
+        }));
+        let mut job = Box::pin(workers.submit(move || released.recv().expect("release")));
+        assert!(
+            job.as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+        release.send(()).expect("release");
+        assert_eq!(capacity.recv().expect("observer woken"), 1);
+        job.await.expect("job settled");
         workers.shutdown().await.expect("shutdown");
     }
 
