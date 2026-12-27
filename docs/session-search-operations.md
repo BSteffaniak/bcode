@@ -137,9 +137,11 @@ symlink namespace boundaries fail closed. Explicitly configured provider roots a
 cleanup policy.
 
 `storage_root` must be an absolute, confined, non-root directory. Do not place it inside a canonical
-session directory. The provider stores only disposable derived state under that root. Its default
-quota is 2 GiB and its default writer cache is 32 MiB; writer memory below 15 MiB is rejected.
-Changing quota or content policy makes retained state incompatible until explicit rebuild.
+session directory. The provider stores only disposable derived state under that root. It refuses a
+directory that holds other files, except those that macOS adds to any directory, and purge and
+rebuild then delete nothing. Its default quota is 2 GiB and its default writer cache is 32 MiB;
+writer memory below 15 MiB is rejected. Changing quota or content policy makes retained state
+incompatible until explicit rebuild.
 
 The default content policy includes session titles, user/assistant/system messages, shell command
 text, tool errors, and compaction summaries. Reasoning, shell output, tool arguments, successful tool

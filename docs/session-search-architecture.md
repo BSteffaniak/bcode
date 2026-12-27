@@ -416,14 +416,13 @@ and normal use fails closed until the exact confirmed rebuild is retried. Succes
 the marker only after creating a compatible empty index. This marker records lifecycle state only; it
 is not an acknowledgment/replay log. The rebuild operation
 is deliberately provider-local: an exact provider-specific confirmation detaches live reader/writer
-state, removes only the canonicalized confined derived root, and creates an empty index and checkpoint
-at current versions. It does not read
-or replay canonical history; daemon-owned maintenance must refill it through bounded idempotent
-batches. Full historical work runs only after the explicit backfill command; daemon startup,
-catalog listing, attach, ordinary history, rendering, model-context construction, and ordinary
-search never schedule it. The check after a start only continues sessions that a provider already
-holds. Search failure, quota
-exhaustion, corruption, or provider absence never delays or rolls back canonical session writes.
+state, removes only its own files from the canonicalized confined derived root, and creates an empty
+index and checkpoint at current versions. It does not read or replay canonical history; daemon-owned
+maintenance must refill it through bounded idempotent batches. Full historical work runs only after
+the explicit backfill command; daemon startup, catalog listing, attach, ordinary history, rendering,
+model-context construction, and ordinary search never schedule it. The check after a start only
+continues sessions that a provider already holds. Search failure, quota exhaustion, corruption, or
+provider absence never delays or rolls back canonical session writes.
 
 ## Large-output search
 
@@ -568,15 +567,15 @@ Provider paths are canonicalized and confined to authorized, explicitly configur
 roots. A provider root must be an absolute non-root directory rather than a file, traversal,
 filesystem root, or symbolic-link provider boundary. Existing roots are canonicalized; new roots use
 a canonical parent plus one final provider-owned component. Tantivy stores only its `index/` and
-versioned checkpoint files there. Destructive operations revalidate the boundary and remove only that
-provider root, never canonical session directories. Provider errors are passed through the shared
+versioned checkpoint files there. Destructive operations revalidate the boundary. The Tantivy
+provider deletes only files that carry the names of its own, and refuses to delete anything, or to
+begin an index, in a directory that holds other files. Provider errors are passed through the shared
 credential sanitizer before character-bounded truncation. The server rejects previews and diagnostic
 messages above 4 KiB and bounds opaque scores, record IDs, and cursors; Tantivy creates UTF-8-safe
 bounded previews. Session-search metrics use fixed host-owned names without query text, session IDs,
 paths, or provider-controlled labels. Focused tests cover credential-shaped diagnostics, oversized
-responses, and UTF-8-safe truncation. Remote providers require separately approved configuration
-and the explicit portable `allow_remote` authorization described above before receiving session
-content.
+responses, and UTF-8-safe truncation. Remote providers require separately approved configuration and
+the explicit portable `allow_remote` authorization described above before receiving session content.
 
 Operational setup, supported CLI workflows, status interpretation, maintenance, recovery, and
 measured limits are documented in [`session-search-operations.md`](session-search-operations.md).

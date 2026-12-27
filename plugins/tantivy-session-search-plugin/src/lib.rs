@@ -9,6 +9,8 @@
 //! the versioned session-search service. It never opens or understands canonical Bcode session
 //! storage.
 
+mod storage;
+
 use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::{ServiceCancellation, prelude::*};
 use bcode_session_models::SessionId;
@@ -332,6 +334,17 @@ impl EngineState {
             failed_at: std::time::Instant::now(),
         }
     }
+
+    /// Close the index and wait for running merges, which would go on to write files.
+    fn close_for_deletion(&mut self) {
+        if let Self::Ready(engine) = std::mem::replace(self, Self::Uninitialized)
+            && let Some(engine) = Arc::into_inner(engine)
+            && let Ok(writer) = engine.writer.into_inner()
+        {
+            // A merge that failed has nothing left to write either.
+            let _ = writer.wait_merging_threads();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -582,8 +595,9 @@ impl SessionSearch for TantivySessionSearchPlugin {
         .await
     }
 
-    /// Delete the storage root and everything in it. When none is configured, that is the state
-    /// root the host manages for this plugin; without either, this does nothing.
+    /// Delete the files that this provider made, and then the empty storage root. When none is
+    /// configured, that is the state root the host manages for this plugin; without either, this
+    /// does nothing.
     ///
     /// # Errors
     ///
@@ -591,7 +605,8 @@ impl SessionSearch for TantivySessionSearchPlugin {
     ///
     /// * `confirmation_required` unless the request names this provider and carries the
     ///   confirmation `purge-bcode.tantivy-session-search`,
-    /// * `invalid_configuration` when the storage root is unacceptable,
+    /// * `invalid_configuration` when the storage root is unacceptable or holds anything that this
+    ///   provider did not make; nothing is deleted then,
     /// * `index_error` when the storage root cannot be inspected,
     /// * `purge_failed` when it cannot be deleted.
     async fn purge(
@@ -605,8 +620,8 @@ impl SessionSearch for TantivySessionSearchPlugin {
         .await
     }
 
-    /// Delete everything in the storage root and create an empty index there. Records have to be
-    /// ingested again.
+    /// Delete the files that this provider made in the storage root and create an empty index there.
+    /// Records have to be ingested again.
     ///
     /// # Errors
     ///
@@ -614,7 +629,8 @@ impl SessionSearch for TantivySessionSearchPlugin {
     ///
     /// * `confirmation_required` unless the request names this provider and carries the
     ///   confirmation `rebuild-bcode.tantivy-session-search`,
-    /// * `invalid_configuration` when the storage root is missing or unacceptable,
+    /// * `invalid_configuration` when the storage root is missing, unacceptable, or holds anything
+    ///   that this provider did not make; nothing is deleted then,
     /// * `rebuild_failed` when the old data cannot be deleted or the rebuild marker cannot be
     ///   written or removed,
     /// * `index_error` or `incompatible_index` when the storage root cannot be inspected or the
@@ -1140,20 +1156,20 @@ impl TantivySearch {
             .engine
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = EngineState::Uninitialized;
-        if root.exists()
-            && let Err(error) = std::fs::remove_dir_all(&root)
-        {
-            return Err(author::Error::service("rebuild_failed", error.to_string()));
-        }
+        storage::own_files(&root)?;
+        guard.close_for_deletion();
+        // The marker comes first, so that an interruption cannot leave a part of the old index.
+        let marker = root.join(REBUILD_MARKER_FILE);
         if let Err(error) = std::fs::create_dir_all(&root)
-            .and_then(|()| std::fs::write(root.join(REBUILD_MARKER_FILE), b"rebuild in progress\n"))
+            .and_then(|()| std::fs::write(&marker, b"rebuild in progress\n"))
         {
             return Err(author::Error::service("rebuild_failed", error.to_string()));
         }
-        match SearchEngine::open(root.clone(), config) {
+        storage::delete_own_files(&root, Some(&marker))
+            .map_err(|error| author::Error::service("rebuild_failed", error.message))?;
+        match SearchEngine::open(root, config) {
             Ok(engine) => {
-                if let Err(error) = std::fs::remove_file(root.join(REBUILD_MARKER_FILE)) {
+                if let Err(error) = std::fs::remove_file(&marker) {
                     *guard = EngineState::failed(&error);
                     drop(guard);
                     return Err(author::Error::service("rebuild_failed", error.to_string()));
@@ -1194,19 +1210,14 @@ impl TantivySearch {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = confined_storage_root(root)?;
-        {
-            let mut guard = self
-                .engine
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = EngineState::Uninitialized;
-        }
-        if root.exists()
-            && let Err(error) = std::fs::remove_dir_all(&root)
-        {
-            return Err(author::Error::service("purge_failed", error.to_string()));
-        }
-        Ok(())
+        storage::own_files(&root)?;
+        self.engine
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close_for_deletion();
+        storage::delete_own_files(&root, None)
+            .and_then(|()| storage::remove_empty_directory(&root))
+            .map_err(|error| author::Error::service("purge_failed", error.message))
     }
 
     fn ready_engine(&self, config: &ProviderConfig) -> Result<Arc<SearchEngine>, ProviderError> {
@@ -1251,8 +1262,10 @@ impl TantivySearch {
 
 impl SearchEngine {
     fn open(root: PathBuf, config: &ProviderConfig) -> Result<Self, ProviderError> {
-        std::fs::create_dir_all(&root).map_err(ProviderError::index)?;
         let index_dir = root.join(INDEX_DIRECTORY);
+        if !index_dir.join("meta.json").exists() {
+            storage::own_files(&root)?;
+        }
         std::fs::create_dir_all(&index_dir).map_err(ProviderError::index)?;
         let schema = build_schema();
         let directory = MmapDirectory::open(&index_dir).map_err(ProviderError::index)?;
@@ -2932,19 +2945,110 @@ mod tests {
     fn explicit_purge_removes_provider_state_without_touching_parent() {
         let parent = tempfile::tempdir().expect("parent");
         let root = parent.path().join("tantivy-provider");
-        std::fs::create_dir(&root).expect("root");
-        std::fs::write(root.join("derived"), b"derived").expect("derived state");
         let sentinel = parent.path().join("canonical-sentinel");
         std::fs::write(&sentinel, b"canonical").expect("sentinel");
         let plugin = TantivySearch::default();
-        let request = PurgeSessionSearchRequest {
-            provider_id: PLUGIN_ID.to_owned(),
-            confirmation: PURGE_CONFIRMATION.to_owned(),
-        };
-        let response = plugin.purge(&config(&root), &request);
-        assert!(response.is_ok());
+        let config = config(&root);
+        // Commits, deletions and merges leave files of every kind.
+        for number in 0..12 {
+            let session_id = SessionId::new();
+            let batch = apply_batch_request(session_id, &format!("batch-{number}"), 1, "text");
+            plugin
+                .apply_batch(&config, &batch, &ServiceCancellation::default())
+                .expect("index");
+            if number % 2 == 0 {
+                plugin
+                    .remove_session(
+                        &config,
+                        &RemoveSessionSearchRequest {
+                            session_id,
+                            expected_generation_fingerprint: None,
+                        },
+                    )
+                    .expect("remove");
+            }
+        }
+        // macOS adds these to directories that somebody looked at or copied.
+        std::fs::write(root.join(".DS_Store"), b"finder").expect("system file");
+        std::fs::write(root.join("index/._meta.json"), b"finder").expect("system file");
+        plugin.purge(&config, &purge_request()).expect("purge");
         assert!(!root.exists());
         assert!(sentinel.exists());
+    }
+
+    #[test]
+    fn an_interrupted_purge_never_leaves_coverage_without_its_records() {
+        let files_when_interrupted_after = |deleted: usize| {
+            let root = tempfile::tempdir().expect("root");
+            let config = config(root.path());
+            let plugin = TantivySearch::default();
+            let batch = apply_batch_request(SessionId::new(), "batch", 1, "needle");
+            plugin
+                .apply_batch(&config, &batch, &ServiceCancellation::default())
+                .expect("index");
+            drop(plugin);
+            let files = storage::own_files(root.path()).expect("own files");
+            for file in files.iter().take(deleted) {
+                std::fs::remove_file(file).expect("delete");
+            }
+            let plugin = TantivySearch::default();
+            let status = plugin.status(&config);
+            if status.state == SearchProviderState::Ready && !status.coverage.is_empty() {
+                let answer =
+                    plugin.search(&config, &request("needle"), &ServiceCancellation::default());
+                assert_eq!(answer.expect("search").hits.len(), 1, "after {deleted}");
+            }
+            files.len()
+        };
+        for deleted in 0..=files_when_interrupted_after(0) {
+            files_when_interrupted_after(deleted);
+        }
+    }
+
+    fn purge_request() -> PurgeSessionSearchRequest {
+        PurgeSessionSearchRequest {
+            provider_id: PLUGIN_ID.to_owned(),
+            confirmation: PURGE_CONFIRMATION.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_directory_with_foreign_files_is_refused_and_stays_as_it_is() {
+        let foreign_files: [&[&str]; 3] = [
+            &["notes.txt"],
+            &["index/index.html"],
+            // One stray file in the directory of a real index.
+            &["index/meta.json", "index/thesis.tex"],
+        ];
+        for files in foreign_files {
+            let root = tempfile::tempdir().expect("root");
+            for file in files {
+                let path = root.path().join(file);
+                std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+                std::fs::write(path, b"mine").expect("foreign file");
+            }
+            let plugin = TantivySearch::default();
+            let config = config(root.path());
+            let opened = plugin.status(&config);
+            assert_eq!(opened.state, SearchProviderState::Degraded);
+            let purged = plugin.purge(&config, &purge_request());
+            assert_eq!(service_code(&purged), Some("invalid_configuration"));
+            let rebuilt = plugin.rebuild(
+                &config,
+                &RebuildSessionSearchRequest {
+                    provider_id: PLUGIN_ID.to_owned(),
+                    confirmation: REBUILD_CONFIRMATION.to_owned(),
+                },
+            );
+            assert_eq!(service_code(&rebuilt), Some("invalid_configuration"));
+            for file in files {
+                assert_eq!(
+                    std::fs::read(root.path().join(file)).expect("foreign file"),
+                    b"mine"
+                );
+            }
+            assert!(!root.path().join(REBUILD_MARKER_FILE).exists());
+        }
     }
 
     #[test]
@@ -3284,25 +3388,29 @@ mod tests {
     fn enablement_and_purge_are_independent_lifecycle_controls() {
         let parent = tempfile::tempdir().expect("parent");
         let root = parent.path().join("provider-state");
-        std::fs::create_dir(&root).expect("provider root");
-        std::fs::write(root.join("retained-marker"), b"derived").expect("retained state");
+        let enabled = config(&root);
+        assert_eq!(
+            TantivySearch::default().status(&enabled).state,
+            SearchProviderState::Ready
+        );
+        let retained = root.join(INDEX_DIRECTORY).join("meta.json");
+        assert!(retained.exists());
 
         let plugin = TantivySearch::default();
         assert_eq!(
             plugin.status(&ProviderConfig::default()).state,
             SearchProviderState::Disabled
         );
-        assert!(root.join("retained-marker").exists());
+        assert!(retained.exists());
 
-        let enabled = config(&root);
         assert_eq!(plugin.status(&enabled).state, SearchProviderState::Ready);
-        assert!(root.join("retained-marker").exists());
+        assert!(retained.exists());
 
         assert_eq!(
             plugin.status(&ProviderConfig::default()).state,
             SearchProviderState::Disabled
         );
-        assert!(root.join("retained-marker").exists());
+        assert!(retained.exists());
 
         let response = plugin.purge(
             &enabled,
