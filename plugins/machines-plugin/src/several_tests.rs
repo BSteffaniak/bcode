@@ -231,6 +231,31 @@ async fn a_command_for_one_machine_is_done_to_no_other() {
     record::forget("one", "old").expect("forgotten");
 }
 
+#[test]
+fn a_machine_without_a_note_gets_one_only_when_nothing_can_go_away_unseen() {
+    let noted = |layer: Option<&str>, given: &str, agreed| {
+        let mut wares = Wares {
+            config: MachinesConfig::default(),
+            share: Share::default(),
+            sign_in: None,
+            record: Record {
+                layer: layer.map(str::to_owned),
+                ..Record::default()
+            },
+            given: given.to_owned(),
+        };
+        wares.note_none(agreed);
+        wares.record.layer
+    };
+    assert_eq!(noted(None, "a = 1", false), None);
+    assert_eq!(noted(None, "a = 1", true).as_deref(), Some(""));
+    assert_eq!(noted(None, "", false).as_deref(), Some(""));
+    assert_eq!(
+        noted(Some("b = 1"), "a = 1", true).as_deref(),
+        Some("b = 1")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn settings_that_stay_with_a_machine_can_be_replaced() {
     let fleet = Fleet::new(["kept1"]);
@@ -256,16 +281,30 @@ async fn settings_that_stay_with_a_machine_can_be_replaced() {
     let (provider, machine) = find(&providers, "kept1").await.expect("machine");
     record::save(provider, &machine, &record).expect("record");
     let noted = || record::load("one", &machine).expect("record").layer;
+    let told = still_kept(provider, &machine).expect("it keeps some");
+    assert!(told.contains(": a.key, rules.allow."), "{told}");
+    assert!(told.contains("sync kept1 --as-given"), "{told}");
+    assert!(!told.contains("old-key"), "{told}");
 
     // They stay, also over what the user changed since.
     assert_eq!(does(&["sync", "kept1"]).await, Ok(()));
     assert!(there().contains("old-key") && there().contains("allow"));
     assert_eq!(noted(), record.layer);
-    // The rule was removed and the key rotated.
-    assert_eq!(does(&["sync", "kept1", "--as-given"]).await, Ok(()));
+    // The rule was removed and the key rotated. What goes away is named, and nothing is sent before
+    // the user agreed.
+    let error = (does(&["sync", "kept1", "--as-given"]).await).expect_err("nobody to ask");
+    assert!(error.contains("the setting rules"), "{error}");
+    assert!(!error.contains("old-key"), "{error}");
+    assert!(there().contains("old-key"));
+    assert_eq!(noted(), record.layer);
+    assert_eq!(
+        does(&["sync", "kept1", "--as-given", "--yes"]).await,
+        Ok(())
+    );
     assert!(there().contains("new-key"), "{}", there());
     assert!(!there().contains("old-key") && !there().contains("allow"));
     assert_eq!(noted().as_deref(), Some(""));
+    assert_eq!(still_kept(provider, &machine), None);
     assert_eq!(does(&["sync", "kept1"]).await, Ok(()));
     assert!(there().contains("new-key"));
 

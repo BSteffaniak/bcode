@@ -732,6 +732,7 @@ async fn run_with(
             let wares = Wares::read(settings, provider, record, false).await?;
             wares.agree(provider, &machine, SET_UP, yes).await?;
             wares.set_up(provider, &machine).await?;
+            tell_kept(provider, &machine);
             setup::use_new_settings(provider, &machine).await
         }
         Operation::Sync {
@@ -1336,10 +1337,11 @@ async fn refresh_one(
         Ok(wares) if wares.record.sent == sent => Ok(()),
         Ok(wares) => {
             eprintln!("{name}: sending what changed in your settings");
-            wares
-                .send(provider, machine, &Agreed::nothing())
-                .await
-                .map(drop)
+            let sent = wares.send(provider, machine, &Agreed::nothing()).await;
+            if sent == Ok(true) {
+                tell_kept(provider, machine);
+            }
+            sent.map(drop)
         }
         Err(error) => Err(error),
     };
@@ -1360,7 +1362,8 @@ pub(crate) async fn replaced_by_sync(
     if as_given {
         keep_given(settings, provider, &mut record, false)?;
     }
-    let wares = Wares::look(settings, provider, record, false).await?;
+    let mut wares = Wares::look(settings, provider, record, false).await?;
+    wares.share.may_drop_settings |= as_given;
     wares.replaced(provider, &machine, false).await
 }
 
@@ -1423,7 +1426,8 @@ async fn sync(
                 if as_given {
                     keep_given(settings, provider, &mut record, false)?;
                 }
-                let wares = Wares::read(settings, provider, record, false).await?;
+                let mut wares = Wares::read(settings, provider, record, false).await?;
+                wares.share.may_drop_settings |= as_given;
                 let own = share::setting_names(wares.record.layer.as_deref().unwrap_or_default());
                 let nothing = Agreed::nothing();
                 let agreed = before.as_ref().or_else(|| agreed.get(&key));
@@ -1452,6 +1456,19 @@ fn kept(name: &str, own: &[String], as_given: bool) -> String {
         }
     }
     text
+}
+
+/// The same for a machine that was just sent the settings, when it keeps any of its own.
+fn still_kept(provider: &Provider<'_>, machine: &Machine) -> Option<String> {
+    let layer = record::load(&provider.info.provider_id, machine)?.layer?;
+    let own = share::setting_names(&layer);
+    (!own.is_empty()).then(|| kept(&machine.name, &own, false))
+}
+
+fn tell_kept(provider: &Provider<'_>, machine: &Machine) {
+    if let Some(text) = still_kept(provider, machine) {
+        eprintln!("{}: {text}", machine.name);
+    }
 }
 
 /// Read the token only for machines that may use it. One that inherits nothing gets a sign-in only
@@ -1802,7 +1819,12 @@ pub(crate) async fn create(
     }
     let file = arguments.task_file.clone();
     let task = the_task(arguments.task.take(), file.as_deref())?;
+    let took_over = arguments.layer.is_some();
     let (provider, machine) = make(client, providers, settings, arguments).await?;
+    // They came from the machine whose work goes on here, and not from this command.
+    if took_over {
+        tell_kept(provider, &machine);
+    }
     println!("{}", machine.name);
     if let Some(task) = task {
         let chosen = AgentConfig::default();
