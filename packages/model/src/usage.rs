@@ -13,6 +13,9 @@ pub struct UsageCaptureSpec {
     /// Event type used when the protocol omits a `type` field.
     pub default_source: &'static str,
     /// Billing labels outside `usage` that may be retained, declared by this protocol.
+    ///
+    /// Only string fields that [`OriginalUsage::validate`] accepts as billing settings: a report
+    /// with any other is not retained, and capture fails.
     pub confirmed_fields: &'static [&'static str],
     /// Source labels that declare complete usage.
     pub complete_sources: &'static [&'static str],

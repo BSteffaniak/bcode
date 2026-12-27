@@ -1,7 +1,7 @@
 //! Invariants the model-provider contract states but its wire types cannot express.
 //!
 //! The contract carries sets as lists that are sorted and unique, and bounds the lineage
-//! observations a request or event may carry. Decoding accepts any list, so both sides
+//! observations a request or event may carry. Decoding accepts any list, so both sides must
 //! validate a decoded value before acting on it: [`ValidateContract`] is implemented for every
 //! operation's request and response and for the turn event.
 
