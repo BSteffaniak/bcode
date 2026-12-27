@@ -51,7 +51,7 @@ pub struct NativeCalls {
     /// Where Claude Code keeps its plan files.
     plans: PathBuf,
     waiting: BTreeMap<String, HarnessNativeCall>,
-    /// Waiting calls that a page carried already.
+    /// Waiting calls that the last page carried.
     offered: BTreeSet<String>,
     /// Answers of the host that were not sent yet.
     answers: Vec<(String, CallbackResponse)>,
@@ -124,7 +124,7 @@ impl NativeCalls {
         bridged || plan()
     }
 
-    /// Whether a call waits that no page carried yet.
+    /// Whether a call waits that the last page did not carry.
     pub fn unoffered(&self) -> bool {
         self.waiting.keys().any(|id| !self.offered.contains(id))
     }
@@ -154,7 +154,8 @@ impl NativeCalls {
         calls
     }
 
-    /// Take the host's verdicts. One for a call that does not wait any more changes nothing.
+    /// Take the verdicts that the host's next request brings. One for a call that does not wait any
+    /// more changes nothing. A call without one is new again: the host did not take its page.
     pub fn decide(&mut self, verdicts: &[HarnessNativeVerdict]) {
         for verdict in verdicts {
             if self.withdraw(&verdict.call_id) {
@@ -171,6 +172,7 @@ impl NativeCalls {
                 self.answers.push((verdict.call_id.clone(), answer));
             }
         }
+        self.offered.clear();
     }
 
     /// The answers to send to Claude Code now.
@@ -311,6 +313,21 @@ mod tests {
         calls.decide(&verdicts);
         assert!(calls.take_answers().is_empty());
         assert_eq!(calls.offer(), Vec::new());
+    }
+
+    #[test]
+    fn a_call_whose_page_was_lost_is_offered_at_once() {
+        let mut calls = calls();
+        for id in ["a", "b"] {
+            calls.admit(id, &report("Bash", &json!({"command": "ls"}), "default"));
+        }
+        assert_eq!(calls.offer().len(), 2);
+        assert!(!calls.unoffered());
+        calls.decide(&[verdict("a", HarnessNativeVerdictKind::Pass)]);
+        assert!(calls.unoffered());
+        let again = calls.offer();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].call_id, "b");
     }
 
     #[test]
