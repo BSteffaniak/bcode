@@ -38,7 +38,9 @@ use bcode_plugin_sdk::definition::product_service_context;
 use bcode_plugin_sdk::harness::{
     RetryMemory, ToolQueueAttempt, admit_harness_request, hold_tool_queue_drain,
 };
-use bcode_plugin_sdk::{NativeServiceContext, ServiceCancellation, ServiceEventEmitter};
+use bcode_plugin_sdk::{
+    NativeServiceContext, PluginCredentialError, ServiceCancellation, ServiceEventEmitter,
+};
 use bcode_provider_auth_models::managed::AuthCustodyMode;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Error, Plugin};
 use session::CodexSession;
@@ -220,19 +222,28 @@ fn needs_key(request: &HarnessRequest) -> bool {
     }
 }
 
-/// The credentials configured for `instance`'s provider, and which provider it is. A key that
-/// cannot be read is a missing one: the operation that needs it refuses.
+/// The key a request hands the native process, or why there is none.
+pub type Key<'a> = Result<&'a str, CodexError>;
+
+/// The credentials configured for `instance`'s provider, and which provider it is.
+///
+/// A key that did not resolve is told apart from one nobody configured: the user has to mend the
+/// first, and it is not the fault of the request.
 async fn configured_key(
     context: &NativeServiceContext,
     instance: &HarnessInstance,
-) -> Option<(String, ConfiguredCredentials)> {
+) -> Result<(String, ConfiguredCredentials), CodexError> {
     let provider = instance.auth.provider_id.clone();
     let credentials = context
         .host
         .configured_credentials([(provider.as_str(), "api_key")])
         .await
-        .ok()?;
-    Some((provider, credentials))
+        .map_err(|error| match error {
+            PluginCredentialError::Unresolved { .. } => CodexError::Credential,
+            PluginCredentialError::Unavailable
+            | PluginCredentialError::InvalidIdentifier { .. } => CodexError::Configuration,
+        })?;
+    Ok((provider, credentials))
 }
 
 fn state_unavailable() -> Error {
@@ -245,8 +256,7 @@ impl CodexHarnessPlugin {
     /// Run `work` off the host's executor with the settings, credentials and cancellation of
     /// the invocation `cx` serves.
     ///
-    /// The work gets the configured key of `key_of`'s provider, when there is one: it is read
-    /// from the host here, before the work takes a thread and the plugin's state.
+    /// The work gets the configured key of `key_of`'s provider: it is read from the host here, before the work takes a thread and the plugin's state.
     ///
     /// Work outlives an abandoned wait: a native mutation in progress is always recorded.
     async fn run<T: Send + 'static>(
@@ -255,7 +265,7 @@ impl CodexHarnessPlugin {
         interface_id: &str,
         operation: &str,
         key_of: Option<&HarnessInstance>,
-        work: impl FnOnce(&CodexHarness, &NativeServiceContext, Option<&str>) -> author::Result<T>
+        work: impl FnOnce(&CodexHarness, &NativeServiceContext, Key<'_>) -> author::Result<T>
         + Send
         + 'static,
     ) -> author::Result<T> {
@@ -268,7 +278,7 @@ impl CodexHarnessPlugin {
         )?;
         let key = match key_of {
             Some(instance) => configured_key(&context, instance).await,
-            None => None,
+            None => Err(CodexError::Configuration),
         };
         let harness = Arc::clone(&self.harness);
         self.runtime
@@ -277,7 +287,11 @@ impl CodexHarnessPlugin {
                     &harness,
                     &context,
                     key.as_ref()
-                        .and_then(|(provider, key)| key.get(provider, "api_key")),
+                        .map_err(|error| *error)
+                        .and_then(|(provider, key)| {
+                            key.get(provider, "api_key")
+                                .ok_or(CodexError::Configuration)
+                        }),
                 )
             })
             .await
@@ -551,7 +565,7 @@ impl CodexHarness {
         &self,
         request: &HarnessRequest,
         context: &NativeServiceContext,
-        key: Option<&str>,
+        key: Key<'_>,
     ) -> author::Result<HarnessServiceResponse> {
         if let HarnessRequestKind::Observe { request: observe } = &request.kind {
             self.wait_for_observations(&request.instance, observe, &context.cancellation);
@@ -727,7 +741,7 @@ impl PluginState {
         &mut self,
         request: &HarnessRequest,
         context: &NativeServiceContext,
-        key: Option<&str>,
+        key: Key<'_>,
     ) -> author::Result<HarnessServiceResponse> {
         if context.cancellation.is_cancelled() {
             return Err(Error::service(
@@ -759,7 +773,7 @@ impl PluginState {
         &mut self,
         request: &HarnessRequest,
         context: &NativeServiceContext,
-        key: Option<&str>,
+        key: Key<'_>,
     ) -> Result<HarnessServiceResponseKind, CodexError> {
         let instance = &request.instance;
         let configuration = config::Config::from_context(context)?;
@@ -840,7 +854,7 @@ impl PluginState {
         &mut self,
         instance: &HarnessInstance,
         kind: &HarnessRequestKind,
-        key: Option<&str>,
+        key: Key<'_>,
         configuration: &config::Config,
     ) -> Result<HarnessServiceResponseKind, CodexError> {
         match kind {
@@ -874,7 +888,7 @@ impl PluginState {
                 self.terminal_login_step(instance, kind, auth, configuration)
             }
             HarnessRequestKind::AuthBegin { request: auth } if auth.method_id == "api_key" => {
-                let key = key.ok_or(CodexError::Configuration)?;
+                let key = key?;
                 let status = self.auth_owner(instance, configuration)?.vault_key(key)?;
                 Ok(HarnessServiceResponseKind::AuthStep {
                     response: HarnessAuthStep {
@@ -1002,7 +1016,7 @@ impl PluginState {
         &mut self,
         instance: &HarnessInstance,
         open: &HarnessOpenRequest,
-        key: Option<&str>,
+        key: Key<'_>,
         selection: Option<&bcode_harness_models::HarnessModelSelection>,
     ) -> Result<HarnessServiceResponseKind, CodexError> {
         // Without a native session (closed, or its open failed) the owner is only a record of its
@@ -1051,11 +1065,7 @@ impl PluginState {
                 native_version: "unverified-app-server-v2".to_owned(),
                 generation: open.generation,
             });
-        let key = if uses_key(instance) {
-            Some(key.ok_or(CodexError::Configuration)?)
-        } else {
-            None
-        };
+        let key = if uses_key(instance) { Some(key?) } else { None };
         // Retain an uncertain open before any native mutation; identical retry never spawns again.
         let mut owner = Owner::new(instance, open);
         owner.selection = selection.cloned();
@@ -1415,6 +1425,7 @@ const fn failure(error: CodexError) -> HarnessFailure {
         }
         CodexError::Busy => HarnessFailure::Conflict,
         CodexError::Rejected => HarnessFailure::Policy,
+        CodexError::Credential => HarnessFailure::Authentication,
         CodexError::Disconnected => HarnessFailure::Unavailable,
         CodexError::Uncertain => HarnessFailure::Uncertain,
     }
@@ -1489,6 +1500,8 @@ pub(crate) fn capabilities() -> HarnessCapabilities {
 mod tests {
     use super::*;
     use bcode_harness_models::HarnessPreparedSession;
+    use bcode_plugin_sdk::InvocationHostPort;
+    use bcode_plugin_sdk::definition::invocation_services::{ConfiguredName, HostAnswer};
     #[test]
     fn prepared_target_is_not_promoted_to_an_invented_codex_thread() {
         let target = HarnessSessionTarget::Prepared {
@@ -1648,9 +1661,12 @@ mod tests {
             bridged_tools: Vec::new(),
         };
         let mut state = PluginState::default();
-        let opened = |state: &mut PluginState, open: &HarnessOpenRequest| match state
-            .handle_open(&instance, open, None, None)?
-        {
+        let opened = |state: &mut PluginState, open: &HarnessOpenRequest| match state.handle_open(
+            &instance,
+            open,
+            Err(CodexError::Configuration),
+            None,
+        )? {
             HarnessServiceResponseKind::Opened { response } => Ok(response),
             other => panic!("expected Opened, got {other:?}"),
         };
@@ -1726,6 +1742,51 @@ mod tests {
         assert_eq!(mismatched.unwrap(), ManagedToolQueueResponse::Rejected);
     }
 
+    /// A host whose user configured a key in this way.
+    struct KeyHost(Result<Option<&'static str>, PluginCredentialError>);
+
+    impl bcode_plugin_sdk::InvocationHost for KeyHost {
+        fn configured_credentials(
+            &self,
+            names: Vec<ConfiguredName>,
+        ) -> HostAnswer<Result<ConfiguredCredentials, PluginCredentialError>> {
+            let answer = self.0.clone().map(|key| {
+                let mut found = ConfiguredCredentials::default();
+                for name in names {
+                    if let Some(key) = key {
+                        found.insert(name, key.to_owned()).unwrap();
+                    }
+                }
+                found
+            });
+            Box::pin(std::future::ready(answer))
+        }
+    }
+
+    #[test]
+    fn a_key_that_did_not_resolve_is_a_sign_in_failure() {
+        let key = |answer| {
+            let mut context = context(ServiceCancellation::default());
+            context.host = InvocationHostPort::serving(
+                Arc::new(KeyHost(answer)),
+                ServiceCancellation::default(),
+            );
+            futures::executor::block_on(configured_key(&context, &inspect().instance))
+                .map(|(provider, key)| key.get(&provider, "api_key").map(str::to_owned))
+        };
+        assert_eq!(key(Ok(Some("secret"))).unwrap().as_deref(), Some("secret"));
+        assert_eq!(key(Ok(None)).unwrap(), None);
+        let unresolved = PluginCredentialError::Unresolved {
+            message: "sshenv profile work is locked".into(),
+        };
+        let error = key(Err(unresolved)).unwrap_err();
+        assert_eq!(error, CodexError::Credential);
+        assert_eq!(failure(error), HarnessFailure::Authentication);
+        // No key is offered at all: the request cannot be served as it is.
+        let error = key(Err(PluginCredentialError::Unavailable)).unwrap_err();
+        assert_eq!(failure(error), HarnessFailure::InvalidRequest);
+    }
+
     #[test]
     fn refusals_keep_their_codes() {
         use bcode_harness_models::contract::v1::Harness as _;
@@ -1751,13 +1812,21 @@ mod tests {
         let cancelled = ServiceCancellation::default();
         cancelled.cancel();
         assert_eq!(
-            code(harness.serve(&inspect(), &context(cancelled), None)),
+            code(harness.serve(
+                &inspect(),
+                &context(cancelled),
+                Err(CodexError::Configuration)
+            )),
             "invalid_request"
         );
         // Nothing is launched after a release.
         harness.release();
         assert_eq!(
-            code(harness.serve(&inspect(), &context(ServiceCancellation::default()), None)),
+            code(harness.serve(
+                &inspect(),
+                &context(ServiceCancellation::default()),
+                Err(CodexError::Configuration)
+            )),
             "unavailable"
         );
     }

@@ -72,7 +72,7 @@ impl PluginState {
         &mut self,
         request: &HarnessModelsRequest,
         context: &NativeServiceContext,
-        key: Option<&str>,
+        key: crate::Key<'_>,
     ) -> author::Result<HarnessModelsResponse> {
         let result = self.invoke_models(request, context, key).map_err(failure);
         let response = HarnessModelsResponse {
@@ -91,7 +91,7 @@ impl PluginState {
         &mut self,
         request: &HarnessModelsRequest,
         context: &NativeServiceContext,
-        key: Option<&str>,
+        key: crate::Key<'_>,
     ) -> Result<HarnessModelsResponseKind, CodexError> {
         let configuration = Config::from_context(context)?;
         configuration.validate_instance(&request.instance)?;

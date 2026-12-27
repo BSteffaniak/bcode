@@ -21,6 +21,9 @@ pub enum CodexError {
     /// The launch selection, plugin or native configuration, or credentials are not acceptable.
     #[error("invalid Codex executable or configuration namespace")]
     Configuration,
+    /// The host could not resolve the key the user configured. The host's log says why.
+    #[error("the configured Codex API key did not resolve")]
+    Credential,
     /// The native process could not be started or reached, or local transport state is unusable.
     #[error("Codex transport unavailable; reconcile before retrying a mutation")]
     Disconnected,

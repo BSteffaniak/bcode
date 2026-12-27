@@ -183,6 +183,7 @@ impl bcode_plugin_sdk::InvocationHost for AuthorizedHost {
         let cancellation = self.cancellation.clone();
         Box::pin(async move {
             let source = source.ok_or(PluginCredentialError::Unavailable)?;
+            let plugin = source.plugin_id.clone();
             let (answer, resolved) = tokio::sync::oneshot::channel();
             // Resolving reads credential files, so it gets a thread of its own. It ends by
             // itself when the invocation stops waiting for it.
@@ -192,7 +193,13 @@ impl bcode_plugin_sdk::InvocationHost for AuthorizedHost {
                 .map_err(|_| PluginCredentialError::Unavailable)?;
             let credentials = resolved
                 .await
-                .unwrap_or(Err(PluginCredentialError::Unavailable))?;
+                .unwrap_or(Err(PluginCredentialError::Unavailable))
+                .inspect_err(|error| {
+                    // Not every plugin can pass the reason on, and it has no secret material.
+                    if let PluginCredentialError::Unresolved { message } = error {
+                        tracing::warn!(target: "bcode_plugin::credentials", plugin = %plugin, reason = %message, "configured credential did not resolve");
+                    }
+                })?;
             if cancellation.is_cancelled() {
                 return Err(PluginCredentialError::Unavailable);
             }
