@@ -1,16 +1,16 @@
-# Verified against public xAI model Markdown pages on 2026-10-08.
+# Verified against public xAI model Markdown pages on 2026-12-27.
 # No wildcard aliases: future discovered IDs must retain unknown metadata.
 provider_id = "xai"
 display_name = "xAI"
 kind = "open_ai_compatible"
 website_url = "https://x.ai"
 default_model_id = "grok-4.7"
-fallback_model_ids = ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4.3", "grok-4.20-0309-reasoning", "grok-4.20-0309-non-reasoning", "grok-4.20-multi-agent-0309", "grok-build-0.1"]
+fallback_model_ids = ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4.3", "grok-4.20-0309-reasoning", "grok-4.20-0309-non-reasoning"]
 
 [models."grok-4.7"]
 model_id = "grok-4.7"
 display_name = "Grok 4.7"
-aliases = []
+aliases = ["grok-4.7-latest"]
 status = "stable"
 bcode_support = "supported"
 family = "grok"
@@ -89,7 +89,7 @@ last_verified_at = "2026-10-08T00:00:00Z"
 [models."grok-4.6"]
 model_id = "grok-4.6"
 display_name = "Grok 4.6"
-aliases = []
+aliases = ["grok-4.6-latest"]
 status = "stable"
 bcode_support = "supported"
 family = "grok"
@@ -684,12 +684,12 @@ last_verified_at = "2026-10-08T00:00:00Z"
 model_id = "grok-build-0.1"
 display_name = "Grok Build 0.1"
 aliases = ["grok-code-fast-1", "grok-code-fast", "grok-code-fast-1-0825"]
-status = "stable"
+status = "unknown"
 bcode_support = "supported"
 family = "grok"
 context_window = 256000
 documentation_url = "https://docs.x.ai/developers/models/grok-build-0.1"
-notes = "Maximum output tokens are not documented. Pricing threshold is inclusive at 200,000 prompt tokens; rate limits and regional availability are account-dependent. See authoritative documentation."
+notes = "xAI no longer lists or documents this model (checked on 2026-12-27). Maximum output tokens are not documented. Pricing threshold is inclusive at 200,000 prompt tokens; rate limits and regional availability are account-dependent. See authoritative documentation."
 
 [models."grok-build-0.1".capabilities]
 text_input = true

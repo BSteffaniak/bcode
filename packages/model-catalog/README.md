@@ -106,9 +106,9 @@ candidates include every Bedrock catalog model, so narrow the run with `--id-pat
 
 `catalog/providers/xai.toml` is embedded and published by the same generic artifact builder
 as OpenAI and Bedrock. Grok 4.7 is the recommended coding model; 4.6, 4.5, 4.3, documented 4.20
-variants and Build 0.1 remain available choices. Only exact documented aliases are included.
+variants remain available choices. xAI no longer lists Build 0.1; its status is unknown. Only exact documented aliases are included.
 Prices include the inclusive 200k-prompt-token threshold and documented batch discounts. Sources
-are the public xAI model Markdown pages, verified on October 8, 2026. Output caps are not inferred.
+are the public xAI model Markdown pages, verified on December 27, 2026. Output caps are not inferred.
 
 Legacy Grok 4, Grok 3 and Grok 4 Fast reasoning/non-reasoning concrete IDs are retained with
 unknown current availability and pricing:
