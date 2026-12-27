@@ -236,7 +236,7 @@ impl Answer {
     /// they moved to it, or the question has no answer yet. It never unselects one.
     ///
     /// # Panics
-    /// As [`Self::choose`].
+    /// When this answer has no entry for the current question.
     pub fn take_highlighted(&mut self, questions: &[Question]) {
         let current = self.question;
         if (self.aimed || !self.answers(current)) && !self.selected[current].contains(&self.cursor)
@@ -293,7 +293,8 @@ impl Answer {
     /// entry, as in the plugin's own form.
     ///
     /// # Panics
-    /// When this answer has fewer entries than there are `questions`.
+    /// When a question answered in one of [`Self::selected`] and [`Self::custom`] has no entry in
+    /// the other.
     #[must_use]
     pub fn payload(&self, questions: &[Question]) -> Value {
         let answers: Vec<Value> = questions
@@ -351,7 +352,7 @@ pub fn resolution_for(
 /// The resolution sending a question prompt's answer.
 ///
 /// # Panics
-/// When `answer` has fewer entries than there are `questions`.
+/// As [`Answer::payload`].
 #[must_use]
 pub fn answered(questions: &[Question], answer: &Answer) -> ToolExchangeResolution {
     ToolExchangeResolution::Responded {

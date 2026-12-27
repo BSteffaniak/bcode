@@ -2956,7 +2956,8 @@ impl<H: Host> Atlas<H> {
     }
 
     /// Pin `entry`'s node at `rect` (anchor coordinates) in its containing frame, and store
-    /// its size when `resized`. Saved with the active view.
+    /// its size when `resized`. Resizing an inline child only stores its size. Saved with the
+    /// active view.
     fn commit_edit(&mut self, entry: &Entry, rect: WorldRect, resized: bool) {
         let Some(parent) = self.stack.frame(entry.frame).and_then(|frame| frame.parent) else {
             return;

@@ -52,7 +52,10 @@ impl From<std::io::Error> for LaunchError {
     }
 }
 
-/// `client` with its daemon running, started when none runs.
+/// Start the daemon of `client` when none runs.
+///
+/// Does nothing, successfully, for a client that requires an already-running daemon or is bound
+/// to an explicit daemon target or state location.
 ///
 /// # Errors
 /// * The daemon cannot be started or reached.
