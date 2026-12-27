@@ -117,7 +117,7 @@ pub struct ManagedAuthStep {
     pub terminal: bool,
     /// Local readiness or explicit verification observation from the owning plugin.
     pub readiness: AuthReadiness,
-    /// Opaque ephemeral continuation required for a pending step.
+    /// Opaque ephemeral continuation, allowed only for a pending step.
     pub state: Option<String>,
     /// Dedicated sensitive interaction, never generic transcript content.
     pub interaction: Option<SensitiveAuthInteraction>,
@@ -303,7 +303,8 @@ impl ManagedAuthCoordinator {
     }
 
     /// Compatibility entry point for non-native domain callers. Uses a distinct
-    /// reserved owner key; native server dispatch always uses `begin_or_join_owned`.
+    /// reserved owner key; native callers must pass their own to `begin_or_join_owned` or
+    /// `begin_client_terminal`.
     /// Admission must verify plugin ownership, explicit custody and supported method first.
     /// On startup an empty registry is NOT proof no native login is active: the caller
     /// must inspect/reconcile that namespace before permitting a fresh begin.
