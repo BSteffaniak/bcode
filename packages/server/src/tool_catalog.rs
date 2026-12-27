@@ -33,6 +33,8 @@ pub struct Snapshot {
     pub(super) failures: BTreeMap<String, PreparationFailure>,
     /// Client-provided tools pinned for one turn of one session, by tool name.
     client_tools: BTreeMap<String, super::client_tools::OfferedClientTool>,
+    /// Tools of this turn whose definitions the model did not get.
+    pub(super) on_demand: Option<Arc<super::on_demand_tools::OnDemandTools>>,
 }
 
 impl Snapshot {
@@ -61,6 +63,17 @@ impl Snapshot {
             .map(|tool| (tool.definition.name.clone(), tool))
             .collect();
         snapshot
+    }
+
+    /// This snapshot for a turn whose model did not get the definitions in `on_demand`.
+    pub(super) fn with_on_demand(
+        &self,
+        on_demand: Option<Arc<super::on_demand_tools::OnDemandTools>>,
+    ) -> Self {
+        Self {
+            on_demand,
+            ..self.clone()
+        }
     }
 
     /// Whether both snapshots list the tools of the same loaded plugins.

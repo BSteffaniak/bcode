@@ -1021,6 +1021,8 @@ pub enum ToolSource {
         /// Deadline the tool declared when it was offered to the turn, in milliseconds.
         deadline_ms: u32,
     },
+    /// Tool is answered by the host itself and has no effects.
+    Host,
 }
 
 /// Model-callable tool with routing metadata attached.

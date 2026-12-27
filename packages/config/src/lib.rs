@@ -3648,6 +3648,10 @@ pub struct ToolsConfig {
     /// Tool ids disabled even if exposed by the default posture.
     #[serde(default)]
     pub disabled: BTreeSet<String>,
+    /// Which tool definitions a model gets with every request.
+    #[config_doc(nested)]
+    #[serde(default)]
+    pub loading: ToolLoadingConfig,
     /// Tool execution scheduling configuration.
     #[config_doc(nested)]
     #[serde(default)]
@@ -3668,11 +3672,35 @@ impl Default for ToolsConfig {
             default: ToolDefaultMode::Agent,
             enabled: BTreeSet::new(),
             disabled: BTreeSet::new(),
+            loading: ToolLoadingConfig::default(),
             execution: ToolExecutionConfig::default(),
             shell: ShellToolConfig::default(),
             question: QuestionToolConfig::default(),
         }
     }
+}
+
+/// When a model gets the definitions of tools.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolLoadingMode {
+    /// Send every definition with every request.
+    #[default]
+    Eager,
+    /// Send the definitions in `always`; the model finds the others when it needs them.
+    OnDemand,
+}
+
+/// Loading of tool definitions (experimental).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "loading")]
+pub struct ToolLoadingConfig {
+    /// When a model gets the definitions of tools.
+    #[serde(default)]
+    pub mode: ToolLoadingMode,
+    /// Tool ids whose definitions are sent with every request in the mode `on-demand`.
+    #[serde(default)]
+    pub always: BTreeSet<String>,
 }
 
 const fn default_tool_execution_parallel() -> bool {

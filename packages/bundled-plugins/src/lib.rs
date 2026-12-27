@@ -200,6 +200,11 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(filesystem_plugin());
     #[cfg(feature = "static-bundled-git-plugin")]
     plugins.push(git_plugin());
+    #[cfg(feature = "static-bundled-mcp-plugin")]
+    plugins.push(bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_mcp_plugin::PLUGIN_MANIFEST,
+        bcode_mcp_plugin::plugin_definition,
+    ));
     #[cfg(feature = "static-bundled-github-review-publisher-plugin")]
     plugins.push(github_review_publisher_plugin());
     #[cfg(feature = "static-bundled-graphite-plugin")]
