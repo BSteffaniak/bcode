@@ -107,37 +107,40 @@ fn not_taken(reason: impl Into<String>) -> CliError {
     CliError::MessageNotTaken(reason.into())
 }
 
+/// Why a harness refused something, as the end of a sentence.
+const fn cause(failure: HarnessFailure) -> &'static str {
+    match failure {
+        HarnessFailure::Conflict => "it is still at work or waits for an answer",
+        HarnessFailure::Unavailable => "its tool cannot be reached now",
+        HarnessFailure::StaleGeneration => "it was started anew meanwhile",
+        HarnessFailure::Authentication => "its tool is not signed in",
+        HarnessFailure::Policy => "the settings of Bcode or of its tool do not allow it",
+        HarnessFailure::Unsupported | HarnessFailure::InvalidRequest => {
+            "its tool does not know how to do that"
+        }
+        HarnessFailure::Uncertain => "its tool gave no clear answer",
+    }
+}
+
 /// What `failure` means for a message to the agent of `session_id`, and what to do about it.
 fn why_not_taken(session_id: SessionId, failure: HarnessFailure) -> String {
     let id = session_id;
-    let (reason, advice) = match failure {
-        HarnessFailure::Conflict => (
-            "it is still at work or waits for an answer",
-            format!(
-                "`bcode session activity {id}` shows what it does. Send the message again when \
-                 that is done, or end it with `bcode cancel {id}`"
-            ),
+    let advice = match failure {
+        HarnessFailure::Conflict => format!(
+            "`bcode session activity {id}` shows what it does. Send the message again when that \
+             is done, or end it with `bcode cancel {id}`"
         ),
-        HarnessFailure::Unavailable => (
-            "its tool cannot be reached now",
-            format!("Send the message again later. `bcode tui {id}` shows the session"),
-        ),
-        HarnessFailure::StaleGeneration => (
-            "it was started anew meanwhile",
-            "Send the message again".to_owned(),
-        ),
-        HarnessFailure::Authentication => (
-            "its tool is not signed in",
-            "Sign in, then send the message again".to_owned(),
-        ),
-        HarnessFailure::Policy => (
-            "the settings of Bcode or of its tool do not allow it",
-            "Change them, or start another session".to_owned(),
-        ),
-        HarnessFailure::Unsupported | HarnessFailure::InvalidRequest => (
-            "its tool cannot take a message like this",
-            "Change the message, or start another session".to_owned(),
-        ),
+        HarnessFailure::Unavailable => {
+            format!("Send the message again later. `bcode tui {id}` shows the session")
+        }
+        HarnessFailure::StaleGeneration => "Send the message again".to_owned(),
+        HarnessFailure::Authentication => "Sign in, then send the message again".to_owned(),
+        HarnessFailure::Policy => "Change them, or start another session".to_owned(),
+        HarnessFailure::Unsupported | HarnessFailure::InvalidRequest => {
+            return "the agent did not take the message, because its tool cannot take a message \
+                    like this. Change the message, or start another session"
+                .to_owned();
+        }
         HarnessFailure::Uncertain => {
             return format!(
                 "it is not certain that the agent got the message. Look at the session with \
@@ -145,7 +148,8 @@ fn why_not_taken(session_id: SessionId, failure: HarnessFailure) -> String {
             );
         }
     };
-    format!("the agent did not take the message, because {reason}. {advice}")
+    let cause = cause(failure);
+    format!("the agent did not take the message, because {cause}. {advice}")
 }
 
 /// As [`failed`], when the same may work later.
@@ -397,7 +401,7 @@ async fn start_own(
     })?;
     match first_turn(&client, session_id, &receipt.turn_id.0).await {
         // Nobody works on it, so the message can be given again.
-        Beginning::Failed(reason) => Err(failed(format!(
+        Beginning::Failed(reason) => Err(not_taken(format!(
             "Bcode's own agent could not begin in session {session_id}: {reason}"
         ))
         .into()),
@@ -535,7 +539,7 @@ async fn open(
             .into());
         }
         let response = managed::decode_response_frame::<endpoint::StartEndpoint>(&response.payload)
-            .map_err(|_| failed("the harness gave an answer that Bcode does not understand"))?;
+            .map_err(|_| not_taken("the harness gave an answer that Bcode does not understand"))?;
         match response.kind {
             HarnessServiceResponseKind::Prepared { response: session } => {
                 Some(bcode_harness_models::HarnessSessionTarget::Prepared { session })
@@ -547,11 +551,15 @@ async fn open(
                 response: response @ (HarnessFailure::Unavailable | HarnessFailure::Uncertain),
             } => {
                 return Err(no_answer(format!(
-                    "the harness did not start ({response:?})"
+                    "the agent did not start, because {}. Try again later",
+                    cause(response)
                 )));
             }
             HarnessServiceResponseKind::Failure { response } => {
-                return Err(failed(format!("the harness did not start ({response:?})")));
+                return Err(not_taken(format!(
+                    "the agent did not start, because {}. `bcode tui` shows what is missing",
+                    cause(response)
+                )));
             }
             _ => None,
         }
@@ -559,7 +567,7 @@ async fn open(
     target
         .filter(|target| target.validate_owner(&session_id.to_string(), 1).is_ok())
         .ok_or_else(|| {
-            failed(format!(
+            not_taken(format!(
                 "it is not certain that the harness started. Look at session {session_id} before trying again"
             ))
         })?;
@@ -672,7 +680,7 @@ pub async fn send(session_id: SessionId, text: &str, json: bool) -> Result<(), C
             serde_json::json!({ "session_id": session_id, "queued": queued })
         );
     } else if queued {
-        println!("Queued. The agent gets the message when it is done with what it does now.");
+        println!("Queued. The agent gets the message as soon as it can take one.");
     } else {
         println!("The agent has the message.");
     }
@@ -705,7 +713,16 @@ pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, Cl
         .await?;
     match response.kind {
         HarnessServiceResponseKind::Failure { response } => {
-            Err(failed(format!("the agent did not stop ({response:?})")))
+            let advice = format!("`bcode tui {session_id}` shows what it does");
+            Err(not_taken(match response {
+                HarnessFailure::Conflict => {
+                    format!("the agent did not stop: it does nothing that can be stopped. {advice}")
+                }
+                failure => format!(
+                    "the agent did not stop, because {}. {advice}",
+                    cause(failure)
+                ),
+            }))
         }
         _ => Ok(true),
     }
@@ -912,7 +929,7 @@ pub async fn attend(session_id: SessionId, submission_id: Option<String>) -> Res
         serde_json::to_string(&delivery)?
     );
     if let Some(attached) = attached {
-        stay(session_id, attached).await;
+        Box::pin(stay(session_id, attached)).await;
     }
     Ok(())
 }
@@ -993,56 +1010,99 @@ async fn attach_or_resume(session_id: SessionId) -> Result<Attached, CliError> {
     }
 }
 
+/// What became of one attempt to give a message to an agent.
+enum Attempt {
+    /// The agent has it, or gets it after what it does now.
+    Given { queued: bool },
+    /// The agent refused it as busy, and certainly does not have it.
+    Busy,
+    /// The agent was let go of meanwhile and has to be brought back. It does not have it.
+    Gone,
+}
+
+/// Give a message to the agent of a session. One that refuses it for a moment, or that has to be
+/// brought back first, gets it again.
 async fn deliver(
     session_id: SessionId,
     text: String,
     submission_id: Option<String>,
 ) -> Result<(bool, Attached), NotGiven> {
-    let (connection, commands) = patiently(PATIENCE, || attach_or_resume(session_id)).await?;
-    let identities = (
-        submission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-        uuid::Uuid::new_v4().to_string(),
-    );
+    let mut attached = patiently(PATIENCE, || attach_or_resume(session_id)).await?;
+    let mut tries = 1;
+    loop {
+        // What was refused is recorded, so another attempt needs other identities. One that somebody
+        // else chose stands for this attempt only.
+        let is_last = tries >= TRIES || submission_id.is_some();
+        let id = submission_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        match submit(session_id, &attached.1, &text, id).await? {
+            Attempt::Given { queued } => return Ok((queued, attached)),
+            Attempt::Gone if tries < TRIES => {
+                attached = patiently(PATIENCE, || attach_or_resume(session_id)).await?;
+            }
+            // Before its first turn it can have asked something, and nothing can be queued yet.
+            Attempt::Busy if !is_last && is_confirmed(&attached.1).await? => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Attempt::Busy | Attempt::Gone => {
+                let reason = why_not_taken(session_id, HarnessFailure::Conflict);
+                return Err(not_taken(reason).into());
+            }
+        }
+        tries += 1;
+    }
+}
+
+/// Whether the agent has a conversation that it can continue.
+async fn is_confirmed(commands: &ManagedSessionCommandHandle) -> Result<bool, CliError> {
+    let target = commands.binding().await?.target;
+    Ok(matches!(
+        target,
+        bcode_harness_models::HarnessSessionTarget::Confirmed { .. }
+    ))
+}
+
+/// Give a message to an agent once, as `submission_id`.
+async fn submit(
+    session_id: SessionId,
+    commands: &ManagedSessionCommandHandle,
+    text: &str,
+    submission_id: String,
+) -> Result<Attempt, NotGiven> {
+    let identities = (submission_id, uuid::Uuid::new_v4().to_string());
     let request = patiently(PATIENCE, || async {
         Ok(commands
-            .prepare_managed_composer_submission(identities.clone(), text.clone(), false, None)
+            .prepare_managed_composer_submission(identities.clone(), text.to_owned(), false, None)
             .await?)
     })
     .await?;
     // Once only: an agent that works on it already would get a second one as its next message.
-    let response = commands
-        .submit_managed_composer_request(request)
-        .await
-        .map_err(|error| {
-            use bcode_client::ClientError;
-            // The daemon refuses before it gives anything to the agent, unless it says otherwise.
-            let refused = matches!(&error, ClientError::Server { code, .. } if !matches!(
-                code.as_str(), "managed_session_uncertain" | "managed_session_deadline"));
-            NotGiven {
-                error: error.into(),
-                perhaps: !refused,
-            }
-        })?;
-    let queued = match response.kind {
+    let response = match commands.submit_managed_composer_request(request).await {
+        Ok(response) => response,
+        // The daemon refuses before it gives anything to the agent, unless it says otherwise.
+        Err(bcode_client::ClientError::Server { code, .. })
+            if code == "managed_session_stale_owner" =>
+        {
+            return Ok(Attempt::Gone);
+        }
+        Err(error) => return Err(not_submitted(session_id, error)),
+    };
+    let failure = match response.kind {
         ExternalHarnessResponseKind::Receipt(receipt) => match receipt.state {
-            HarnessDeliveryState::Accepted => true,
             HarnessDeliveryState::Rejected => {
                 return Err(not_taken("the agent refused the message").into());
             }
-            HarnessDeliveryState::Uncertain => {
-                return Err(NotGiven {
-                    error: not_taken(why_not_taken(session_id, HarnessFailure::Uncertain)),
-                    perhaps: true,
-                });
+            HarnessDeliveryState::Uncertain => HarnessFailure::Uncertain,
+            state => {
+                let queued = state == HarnessDeliveryState::Accepted;
+                return Ok(Attempt::Given { queued });
             }
-            _ => false,
         },
-        ExternalHarnessResponseKind::Failure(failure) => {
-            return Err(NotGiven {
-                error: not_taken(why_not_taken(session_id, failure)),
-                perhaps: failure == HarnessFailure::Uncertain,
-            });
+        ExternalHarnessResponseKind::Failure(HarnessFailure::Conflict) => {
+            return Ok(Attempt::Busy);
         }
+        ExternalHarnessResponseKind::Failure(failure) => failure,
         _ => {
             return Err(NotGiven {
                 error: not_taken("the agent gave no answer to the message"),
@@ -1050,7 +1110,35 @@ async fn deliver(
             });
         }
     };
-    Ok((queued, (connection, commands)))
+    Err(NotGiven {
+        error: not_taken(why_not_taken(session_id, failure)),
+        perhaps: failure == HarnessFailure::Uncertain,
+    })
+}
+
+/// Why a message did not get through the daemon, in words that say what to do where it is known.
+fn not_submitted(session_id: SessionId, error: bcode_client::ClientError) -> NotGiven {
+    use bcode_client::ClientError;
+    let failure = match &error {
+        ClientError::Server { code, .. } => match code.as_str() {
+            "managed_session_uncertain" | "managed_session_deadline" => HarnessFailure::Uncertain,
+            "managed_session_conflict" => HarnessFailure::Conflict,
+            "managed_session_unsupported" => HarnessFailure::Unsupported,
+            "managed_session_invalid" => HarnessFailure::InvalidRequest,
+            "managed_session_unavailable" => HarnessFailure::Unavailable,
+            _ => return CliError::from(error).into(),
+        },
+        _ => {
+            return NotGiven {
+                error: error.into(),
+                perhaps: true,
+            };
+        }
+    };
+    NotGiven {
+        error: not_taken(why_not_taken(session_id, failure)),
+        perhaps: failure == HarnessFailure::Uncertain,
+    }
 }
 
 /// Whether the agent works, waits for somebody, or has messages to get yet.
@@ -1115,7 +1203,7 @@ async fn stay(session_id: SessionId, attached: Attached) {
             tries += 1;
             tokio::time::sleep(Duration::from_secs(1)).await;
             if matches!(is_working(&commands).await, Ok(true)) {
-                attached = attach(session_id).await.ok();
+                attached = attach_or_resume(session_id).await.ok();
             }
         }
     }
