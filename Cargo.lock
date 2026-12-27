@@ -1564,7 +1564,9 @@ dependencies = [
  "bcode_agent_runtime",
  "bcode_model",
  "bcode_tool",
+ "futures 0.3.34",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -2441,6 +2443,7 @@ dependencies = [
  "bcode_agent_policy",
  "bcode_agent_profile",
  "bcode_config",
+ "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
  "bcode_session_models",
  "bcode_shell_command_analysis",

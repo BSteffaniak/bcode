@@ -15,12 +15,14 @@ use bcode_agent_profile::{
     ResolveAgentPolicyProfileIdentityRequest, SelectReadablePathsRequest,
     SelectReadablePathsResponse,
 };
+use bcode_model_provider_runtime::RetainedRuntime;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::time::Duration;
 use toml::{Table, Value};
 
 const MANIFEST: &str = include_str!("../bcode-plugin.toml");
@@ -141,11 +143,32 @@ fn set_default_tools(agent: &mut AgentConfig, tool_ids: &[String], enabled: bool
 
 /// Default plan/build agent profile plugin.
 #[derive(Default)]
-pub struct DefaultAgentsPlugin;
+pub struct DefaultAgentsPlugin {
+    /// Judging a call reads the links of its paths, off the host's executor.
+    runtime: RetainedRuntime,
+}
 
 impl Plugin for DefaultAgentsPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::AgentProfile>();
+    }
+
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
+    }
+}
+
+impl DefaultAgentsPlugin {
+    async fn judge<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> author::Result<T> {
+        self.runtime.run_blocking(work).await.map_err(|error| {
+            author::Error::service("policy_unavailable", format!("policy did not run: {error}"))
+        })
     }
 }
 
@@ -171,35 +194,33 @@ impl contract::v1::AgentProfile for DefaultAgentsPlugin {
         std::future::ready(Ok(agent_context(&request)))
     }
 
-    fn evaluate_tool_call(
+    async fn evaluate_tool_call(
         &self,
         _cx: &Call,
         request: contract::EvaluateToolCallRequest,
-    ) -> impl Future<Output = author::Result<contract::EvaluateToolCallResponse>> + Send {
-        std::future::ready(Ok(evaluate_tool(&request.into()).into()))
+    ) -> author::Result<contract::EvaluateToolCallResponse> {
+        self.judge(move || evaluate_tool(&request.into()).into())
+            .await
     }
 
-    fn select_readable_paths(
+    async fn select_readable_paths(
         &self,
         _cx: &Call,
         request: SelectReadablePathsRequest,
-    ) -> impl Future<Output = author::Result<SelectReadablePathsResponse>> + Send {
-        std::future::ready(
-            select_readable_paths(request)
-                .map_err(|message| author::Error::service("policy_unavailable", message)),
-        )
+    ) -> author::Result<SelectReadablePathsResponse> {
+        self.judge(move || select_readable_paths(request))
+            .await?
+            .map_err(|message| author::Error::service("policy_unavailable", message))
     }
 
-    fn preview_command(
+    async fn preview_command(
         &self,
         _cx: &Call,
         request: bcode_agent_profile::PreviewCommandRequest,
-    ) -> impl Future<Output = author::Result<bcode_agent_profile::PreviewCommandResponse>> + Send
-    {
-        std::future::ready(
-            preview_command_request(&request)
-                .map_err(|message| author::Error::service("invalid_preview", message)),
-        )
+    ) -> author::Result<bcode_agent_profile::PreviewCommandResponse> {
+        self.judge(move || preview_command_request(&request))
+            .await?
+            .map_err(|message| author::Error::service("invalid_preview", message))
     }
 
     fn preview_tool_approvals(
@@ -2018,7 +2039,7 @@ tools = { "filesystem.read" = true }
     ) -> author::Result<bcode_agent_profile::PreviewToolApprovalsResponse> {
         use contract::v1::AgentProfile as _;
         futures::executor::block_on(
-            DefaultAgentsPlugin.preview_tool_approvals(&Call::detached(), request),
+            DefaultAgentsPlugin::default().preview_tool_approvals(&Call::detached(), request),
         )
     }
 

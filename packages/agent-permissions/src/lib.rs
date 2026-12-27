@@ -69,8 +69,8 @@ impl AgentPermissionPolicy {
 
     /// Configure the workspace used by this domain policy adapter.
     ///
-    /// The default is `.`, against which no path counts as external, so `external_directory`
-    /// never asks or denies.
+    /// The default is `.`, the directory of the process, against which no path counts as external,
+    /// so `external_directory` never asks or denies.
     #[must_use]
     pub fn with_working_directory(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = cwd.into();
@@ -113,7 +113,11 @@ impl PermissionPolicy for AgentPermissionPolicy {
         Box::pin(async move {
             let profile_request =
                 runtime_permission_request_to_profile_request(request, &self.cwd)?;
-            let evaluation = evaluate_profile_tool_call(&self.config, &profile_request, &self.cwd);
+            let policy = self.clone();
+            let evaluation = off_executor(move || {
+                evaluate_profile_tool_call(&policy.config, &profile_request, &policy.cwd)
+            })
+            .await?;
             Ok(self.runtime_decision(request, evaluation))
         })
     }
@@ -125,14 +129,28 @@ impl PermissionPolicy for AgentPermissionPolicy {
     ) -> bcode_agent_runtime::RuntimeFuture<'a, Option<Vec<bool>>> {
         Box::pin(async move {
             let call = runtime_permission_request_to_profile_request(request, &self.cwd)?;
-            Ok(Some(bcode_agent_policy::readable_paths(
-                &self.config,
-                &call,
-                &self.cwd,
-                paths,
-            )))
+            let (policy, paths) = (self.clone(), paths.to_vec());
+            let readable = off_executor(move || {
+                bcode_agent_policy::readable_paths(&policy.config, &call, &policy.cwd, &paths)
+            });
+            Ok(Some(readable.await?))
         })
     }
+}
+
+/// Run a decision, which reads the links of its paths, where it holds up no other task. Without
+/// a Tokio runtime there is no such place, and it runs here.
+async fn off_executor<T: Send + 'static>(
+    decide: impl FnOnce() -> T + Send + 'static,
+) -> bcode_agent_runtime::Result<T> {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return Ok(decide());
+    };
+    runtime.spawn_blocking(decide).await.map_err(|error| {
+        bcode_agent_runtime::RuntimeError::HostExtension(format!(
+            "agent policy did not run: {error}"
+        ))
+    })
 }
 
 impl AgentPermissionPolicy {
