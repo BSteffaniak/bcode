@@ -1652,6 +1652,26 @@ pub async fn waiting_turn(
     Ok(super::restart_answers::turn_waiting_for_permission(state, session_id).await)
 }
 
+/// Cancel the turn that a daemon restart left behind and that nothing continues: it waits for an
+/// answer, or nobody opened its session since. Returns whether there was one.
+///
+/// # Errors
+/// Several turns wait for answers, or the turn could not be ended.
+pub async fn cancel_turn_left_by_restart(
+    state: &Arc<ServerState>,
+    session_id: bcode_session_models::SessionId,
+) -> Result<bool, super::ServerError> {
+    let left = match waiting_turn(state, session_id).await? {
+        Some(turn_id) => Some(turn_id),
+        None if runs_a_turn(state, session_id).await => None,
+        None => super::submission_recovery::interrupted_turn(state, session_id).await?,
+    };
+    if left.is_none() {
+        return Ok(false);
+    }
+    Box::pin(cancel_turn_for(state, session_id, false, None, left)).await
+}
+
 /// Request canonical turn cancellation through the queued command path.
 ///
 /// A target that has not started yet is taken out of the queue; other queued input stays.

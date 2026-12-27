@@ -562,6 +562,8 @@ pub struct ServerState {
     compaction_waiters: work_submissions::CompactionWaiters,
     /// The turn each session's actor has taken up, from its activation on.
     running_work: work_submissions::RunningWork,
+    /// Turns of an earlier daemon that this one goes on with.
+    recovering_turns: provider_retry_recovery::RecoveringTurns,
     progress_observations: StdMutex<session_progress::SessionProgressRegistry>,
     /// Sessions whose model refused their last request because its use is limited.
     refused_requests: refused_requests::RefusedRequests,
@@ -582,9 +584,6 @@ pub struct ServerState {
     /// start it.
     runtime_recovery_locks: Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>,
     kept_rounds: turn_rounds::KeptRounds,
-    /// The turn this daemon went on with from an open round, by session. Its cancellation state lives as
-    /// long as the turn waits in the runtime or runs.
-    resumed_rounds: StdMutex<BTreeMap<SessionId, (String, std::sync::Weak<TurnCancelState>)>>,
     runtime_work: RuntimeWorkManager,
     model_checks: Mutex<BTreeMap<String, model_check::ActiveCheck>>,
     session_observations: session_observation::SessionObservationRegistry,
@@ -1054,11 +1053,16 @@ impl FollowupQueue {
         retain_dispatch_hint(&mut self.dispatch_hints, command);
     }
 
-    /// Drop every command that has not started and return how many there were.
+    /// Drop every command that has not started, except those of the messages in `pending`, and
+    /// return how many there were.
     ///
     /// The continuation of an interrupted turn stays: that turn has started, and without its
     /// continuation it would block the session's later input.
-    fn clear_unstarted(&mut self, queued_followups: &ActivityCounter) -> usize {
+    fn clear_unstarted(
+        &mut self,
+        queued_followups: &ActivityCounter,
+        pending: &BTreeSet<bcode_session_models::SubmissionId>,
+    ) -> usize {
         let mut waiting = std::mem::take(&mut self.dispatch_hints);
         while let Ok(command) = self.channel.try_recv() {
             count_followup_taken(&command, queued_followups);
@@ -1072,7 +1076,7 @@ impl FollowupQueue {
                     recovering: true,
                     ..
                 }
-            )
+            ) || command_submission_id(command).is_some_and(|id| pending.contains(id))
         });
         let cleared = total - waiting.len();
         for command in waiting {
@@ -1103,6 +1107,8 @@ struct CancelCommand {
     /// The turn to cancel. It is named when the cancellation is requested, so a turn that starts
     /// later is never hit; `None` when nothing ran or started then.
     expected_turn_id: Option<String>,
+    /// Drop the commands that have not started. The waiting messages were cancelled when the
+    /// cancellation was requested; one that is still pending came later and stays.
     clear_queue: bool,
     requested_by: Option<ClientId>,
     response: oneshot::Sender<bool>,
@@ -2174,6 +2180,7 @@ impl ServerState {
             stalled_submissions: stalled_submissions::StalledSubmissions::default(),
             compaction_waiters: work_submissions::CompactionWaiters::default(),
             running_work: work_submissions::RunningWork::default(),
+            recovering_turns: provider_retry_recovery::RecoveringTurns::default(),
             progress_observations: StdMutex::new(session_progress::SessionProgressRegistry::new(
                 std::num::NonZeroUsize::new(4096).expect("positive retention budget"),
             )),
@@ -2189,7 +2196,6 @@ impl ServerState {
             turn_admission_locks: Mutex::default(),
             runtime_recovery_locks: Mutex::default(),
             kept_rounds: turn_rounds::KeptRounds::default(),
-            resumed_rounds: StdMutex::default(),
             runtime_work: RuntimeWorkManager::with_metrics_observed(
                 init.metrics.clone(),
                 activity_changes.clone(),
@@ -5835,6 +5841,14 @@ mod test_pause {
         RecoveryReads,
         /// A turn whose message is activated and which is not registered as current yet.
         TurnStart,
+        /// A turn that is registered as current and has not asked its model yet.
+        TurnRegistered,
+        /// A turn whose model is done and which is still registered as current.
+        TurnEnd,
+        /// A waiting message that was selected to run and is not activated yet.
+        MessageSelected,
+        /// A cancelled turn that waits to go on: its cancellation is stored and not passed on yet.
+        CancelStored,
     }
 
     type Hooks = Mutex<BTreeMap<(Point, SessionId), (oneshot::Sender<()>, oneshot::Receiver<()>)>>;
@@ -13987,22 +14001,18 @@ async fn enqueue_targeted_cancel_turn_command(
         .await
         .get(&session_id)
         .cloned();
+    if live_handle.is_none() {
+        state.sessions.session_summary(session_id).await?;
+    }
+    if expected_turn_id.is_none() {
+        let stopped = cancel_running_turn(state, session_id, clear_queue, requested_by);
+        return Ok(Box::pin(stopped).await?.any());
+    }
     let handle = if let Some(handle) = live_handle {
         handle
     } else {
-        state.sessions.session_summary(session_id).await?;
         session_runtime_handle(state, session_id).await
     };
-    if expected_turn_id.is_none() {
-        return Box::pin(cancel_running_turn(
-            state,
-            session_id,
-            &handle,
-            clear_queue,
-            requested_by,
-        ))
-        .await;
-    }
     send_cancel_command(
         state,
         session_id,
@@ -14014,54 +14024,120 @@ async fn enqueue_targeted_cancel_turn_command(
     .await
 }
 
-/// Cancel whatever `session_id` runs now, also a turn whose message is activated and which is not
-/// registered as current yet, and with `clear_queue` the messages waiting now. Neither a turn nor
-/// a message that comes later is hit. Returns whether anything was cancelled.
+/// What a cancellation of "whatever runs now" stopped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Stopped {
+    /// A turn that ran or was about to.
+    turn: bool,
+    /// Messages that waited.
+    messages: usize,
+}
+
+impl Stopped {
+    const fn any(self) -> bool {
+        self.turn || self.messages > 0
+    }
+}
+
+/// Cancel whatever `session_id` runs now, and with `clear_queue` the messages waiting now. Neither
+/// a turn nor a message that comes later is hit.
+///
+/// A turn is known from the activation of its message on, and also while it waits to go on after a
+/// daemon restart. One that nobody continues yet is not: see
+/// [`session_operations::cancel_turn_left_by_restart`].
+///
+/// # Errors
+/// Returns why nothing could be stopped, when that is not because there was nothing.
 async fn cancel_running_turn(
     state: &ServerState,
     session_id: SessionId,
-    handle: &SessionRuntimeHandle,
     clear_queue: bool,
     requested_by: Option<ClientId>,
-) -> Result<bool, ServerError> {
-    let current = current_turn_id(handle).await;
-    if current.is_some() {
-        return send_cancel_command(
+) -> Result<Stopped, ServerError> {
+    if !clear_queue
+        && let Some(handle) = live_runtime(state, session_id).await
+        && let current @ Some(_) = current_turn_id(&handle).await
+    {
+        let turn =
+            send_cancel_command(state, session_id, &handle, current, false, requested_by).await?;
+        return Ok(Stopped { turn, messages: 0 });
+    }
+    // Activation, the end of a turn and the end of an idle runtime take the same lock: a message
+    // is either still pending here, or its turn is known. The queue is cleared here because the
+    // actor may read the command much later, and messages accepted until then are not meant.
+    let lock = turn_admission_lock(state, session_id).await;
+    let guard = lock.lock().await;
+    let handle = live_runtime(state, session_id).await;
+    let running = match (state.running_work.turn(session_id), &handle) {
+        (None, Some(handle)) => current_turn_id(handle).await,
+        (turn_id, _) => turn_id,
+    };
+    let recovering = if running.is_none() {
+        Box::pin(turn_rounds::cancel_waiting(
+            state,
+            session_id,
+            None,
+            requested_by,
+        ))
+        .await
+    } else {
+        None
+    };
+    let (messages, failure) = if clear_queue {
+        Box::pin(cancel_pending_submissions(state, session_id)).await
+    } else {
+        (0, None)
+    };
+    drop(guard);
+    let named = running.is_some();
+    let answer = if let Some(handle) = &handle {
+        send_cancel_command(
             state,
             session_id,
             handle,
-            current,
+            running,
             clear_queue,
             requested_by,
         )
+        .await
+    } else {
+        Ok(false)
+    };
+    if let Some(turn_id) = &recovering {
+        Box::pin(native_delegation::cancel_turn_dependents(
+            state, session_id, turn_id,
+        ))
         .await;
     }
-    // Activation takes the same lock: a message is either still pending here, or its turn is
-    // known. The queue is cleared here because the actor reads the command only once the turn is
-    // registered, and messages accepted until then are not meant.
-    let lock = turn_admission_lock(state, session_id).await;
-    let guard = lock.lock().await;
-    let starting = match state.running_work.turn(session_id) {
-        Some(turn_id) => Some(turn_id),
-        None => current_turn_id(handle).await,
-    };
-    let cleared = if clear_queue {
-        Box::pin(cancel_pending_submissions(state, session_id)).await
-    } else {
-        0
-    };
-    drop(guard);
-    let cancelled =
-        send_cancel_command(state, session_id, handle, starting, false, requested_by).await?;
-    if cancelled && cleared > 0 {
+    let turn = recovering.is_some() || matches!(answer, Ok(true));
+    let stopped = Stopped { turn, messages };
+    if !stopped.any() {
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        // An idle runtime may have ended meanwhile. It ran nothing.
+        if named {
+            answer?;
+        }
+    }
+    if turn && messages > 0 {
         append_system_event(
             state,
             session_id,
-            format!("Cancelled the active turn and cleared {cleared} queued follow-up(s)."),
+            format!("Cancelled the active turn and cleared {messages} queued follow-up(s)."),
         )
         .await;
     }
-    Ok(cancelled || cleared > 0)
+    Ok(stopped)
+}
+
+async fn live_runtime(state: &ServerState, session_id: SessionId) -> Option<SessionRuntimeHandle> {
+    state
+        .session_runtimes
+        .lock()
+        .await
+        .get(&session_id)
+        .cloned()
 }
 
 async fn current_turn_id(handle: &SessionRuntimeHandle) -> Option<String> {
@@ -15152,6 +15228,8 @@ async fn run_session_runtime_inner(
             }
             RuntimeQueueCommand::Followup(command) => *command,
         };
+        #[cfg(test)]
+        test_pause::at(test_pause::Point::MessageSelected, session_id).await;
         match command {
             FollowupCommand::ExecuteSubmission {
                 submission_id,
@@ -15238,6 +15316,7 @@ async fn run_session_runtime_inner(
                                     format!("retry recovery deferred: {error}"),
                                 )
                                 .await;
+                                set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
                                 continue;
                             }
                         };
@@ -15306,6 +15385,7 @@ async fn run_session_runtime_inner(
                                 "turn cancelled before activation",
                             ));
                         }
+                        set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
                         continue;
                     }
                     match activated_submission_event(&state, session_id, submission.id.clone())
@@ -15325,15 +15405,16 @@ async fn run_session_runtime_inner(
                                     format!("submission activation failed: {error}"),
                                 ));
                             }
+                            set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
                             continue;
                         }
                     }
                 } else {
                     user_event
                 };
-                state
-                    .running_work
-                    .start(session_id, execution_turn_id(&user_event));
+                let turn_id = execution_turn_id(&user_event);
+                state.recovering_turns.taken_up(session_id, &turn_id);
+                state.running_work.start(session_id, turn_id);
                 drop(guard);
                 Box::pin(process_existing_user_event_command(
                     &state,
@@ -15509,9 +15590,12 @@ async fn process_cancel_turn_command(
     cancelled.await;
 }
 
-/// Cancel every message that waits in the session's queue and return how many there were. The
-/// caller holds the admission lock.
-async fn cancel_pending_submissions(state: &ServerState, session_id: SessionId) -> usize {
+/// Cancel every message that waits in the session's queue. Returns how many were cancelled, and the
+/// error that kept others. The caller holds the admission lock.
+async fn cancel_pending_submissions(
+    state: &ServerState,
+    session_id: SessionId,
+) -> (usize, Option<bcode_session::SessionError>) {
     let mut cancelled = 0;
     loop {
         let pending = match state
@@ -15522,13 +15606,13 @@ async fn cancel_pending_submissions(state: &ServerState, session_id: SessionId) 
             Ok(pending) => pending,
             Err(error) => {
                 tracing::warn!(%session_id, %error, "could not read pending submissions for cancellation");
-                return cancelled;
+                return (cancelled, Some(error));
             }
         };
         if pending.is_empty() {
-            return cancelled;
+            return (cancelled, None);
         }
-        let mut failed = false;
+        let mut failed = None;
         for record in pending {
             let id = record.receipt.submission_id;
             match state
@@ -15542,12 +15626,12 @@ async fn cancel_pending_submissions(state: &ServerState, session_id: SessionId) 
                 }
                 Err(error) => {
                     tracing::warn!(%session_id, %error, "could not cancel pending submission");
-                    failed = true;
+                    failed = Some(error);
                 }
             }
         }
-        if failed {
-            return cancelled;
+        if failed.is_some() {
+            return (cancelled, failed);
         }
     }
 }
@@ -15602,15 +15686,21 @@ async fn process_cancel_turn_command_inner(
     }
     interaction_operations::cancel_pending_permissions_for_session(state, session_id).await;
     if command.clear_queue {
-        cancel_pending_submissions(state, session_id).await;
-        let cleared = followup_commands.clear_unstarted(queued_followups);
-        if cleared > 0 {
-            append_system_event(
-                state,
-                session_id,
-                format!("Cancelled the active turn and cleared {cleared} queued follow-up(s)."),
-            )
-            .await;
+        match state
+            .sessions
+            .pending_submissions(session_id, None, MAX_RETAINED_DISPATCH_HINTS)
+            .await
+        {
+            Ok(pending) => {
+                let pending = pending
+                    .into_iter()
+                    .map(|record| record.receipt.submission_id)
+                    .collect();
+                followup_commands.clear_unstarted(queued_followups, &pending);
+            }
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "could not read which queued commands are over");
+            }
         }
     }
     drop(admission_guard);
@@ -18957,6 +19047,8 @@ async fn prepare_turn_lifecycle(
         },
     )
     .await;
+    #[cfg(test)]
+    test_pause::at(test_pause::Point::TurnRegistered, session_id).await;
     if !recovering {
         append_model_turn_started_event(state, session_id, turn_id.clone()).await;
     }
@@ -19032,6 +19124,8 @@ async fn settle_turn_lifecycle(
         .await
         .retain(|_, capture| capture.session_id != session_id);
     service_runtime_priority_commands(state, session_id, command_context).await;
+    #[cfg(test)]
+    test_pause::at(test_pause::Point::TurnEnd, session_id).await;
     let terminal_lock = turn_admission_lock(state, session_id).await;
     let terminal_guard = terminal_lock.lock().await;
     set_runtime_phase(phase, SessionRuntimePhase::FinishingTurn).await;
@@ -57574,7 +57668,10 @@ library = "libbcode_shell_plugin.dylib"
         drop(sender);
 
         let queued = ActivityCounter::new(1);
-        assert_eq!(FollowupQueue::new(receiver).clear_unstarted(&queued), 1);
+        assert_eq!(
+            FollowupQueue::new(receiver).clear_unstarted(&queued, &BTreeSet::new()),
+            1
+        );
         assert_eq!(queued.load(Ordering::Acquire), 0);
         tokio::time::timeout(Duration::from_secs(1), async {
             while sessions.session_is_owned(session.id).await {
@@ -59249,7 +59346,7 @@ library = "libbcode_shell_plugin.dylib"
         let (followup_commands, followups) = mpsc::channel(1);
         let mut followups = FollowupQueue::new(followups);
         let (steering_commands, _steering) = mpsc::channel(1);
-        let (cancel_commands, _cancels) = mpsc::channel(1);
+        let (cancel_commands, mut cancels) = mpsc::channel(1);
         let queued = Arc::new(ActivityCounter::new(0));
         state.session_runtimes.lock().await.insert(
             session.id,
@@ -59275,21 +59372,21 @@ library = "libbcode_shell_plugin.dylib"
         )
         .await
         .unwrap();
-        let (response, completion) = oneshot::channel();
-        process_cancel_turn_command(
-            &state,
-            session.id,
-            &mut followups,
-            &queued,
-            CancelCommand {
-                expected_turn_id: None,
-                clear_queue: true,
-                requested_by: None,
-                response,
-            },
-        )
-        .await;
-        assert!(!completion.await.unwrap());
+        let answered = async {
+            let command = cancels.recv().await.expect("cancellation");
+            process_cancel_turn_command(&state, session.id, &mut followups, &queued, command).await;
+        };
+        let (stopped, ()) = tokio::join!(
+            Box::pin(cancel_running_turn(&state, session.id, true, None)),
+            answered
+        );
+        assert_eq!(
+            stopped.unwrap(),
+            Stopped {
+                turn: false,
+                messages: 1
+            }
+        );
         assert!(matches!(
             state
                 .sessions

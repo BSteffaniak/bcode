@@ -573,7 +573,10 @@ impl GiveUp {
 }
 
 /// Whether the user cancelled the turn before its daemon stopped.
-async fn is_cancelled(
+///
+/// # Errors
+/// Storage failures.
+pub async fn is_cancelled(
     state: &ServerState,
     session_id: SessionId,
     turn_id: &str,
@@ -614,10 +617,6 @@ async fn go_on(
     if cancelled {
         cancel_state.cancel().await;
     }
-    lock(&state.resumed_rounds).insert(
-        session_id,
-        (turn_id.to_owned(), Arc::downgrade(&cancel_state)),
-    );
     Box::pin(provider_retry_recovery::dispatch(
         state,
         session_id,
@@ -737,35 +736,66 @@ pub async fn kept_turn(state: &ServerState, session_id: SessionId) -> Option<Str
     }
 }
 
-/// Whether this daemon goes on with the open round of `turn_id`: the turn waits in the runtime or runs.
+/// Whether this daemon goes on with `turn_id` of an earlier one: the turn waits in the runtime or runs.
 pub fn goes_on(state: &ServerState, session_id: SessionId, turn_id: &str) -> bool {
-    lock(&state.resumed_rounds)
-        .get(&session_id)
-        .is_some_and(|(owner, turn)| owner == turn_id && turn.strong_count() > 0)
+    state.recovering_turns.goes_on(session_id, turn_id)
 }
 
-/// Cancel a resumed turn that waits in the runtime and has not begun yet, so that nothing takes its
-/// cancellation there. The turn then begins as cancelled and settles its calls.
+/// Cancel a turn that this daemon goes on with and that waits in the runtime, so that nothing takes
+/// its cancellation there: `turn_id`, or whichever waits. The turn then begins as cancelled and
+/// settles its calls. The caller holds the admission lock.
 ///
-/// Returns false when this daemon does not go on with the turn or could not store the cancellation.
+/// The cancellation is stored first, and once: a daemon that stops in between must not go on with
+/// the turn. When it cannot be stored, the turn is stopped here all the same.
+///
+/// Returns the cancelled turn.
+pub async fn cancel_waiting(
+    state: &ServerState,
+    session_id: SessionId,
+    turn_id: Option<&str>,
+    requested_by: Option<ClientId>,
+) -> Option<String> {
+    let (waiting, turn) = state
+        .recovering_turns
+        .waiting(session_id)
+        .filter(|(waiting, _)| turn_id.is_none_or(|turn_id| turn_id == waiting))?;
+    if !cancel(state, session_id, &turn.round, requested_by).await && !turn.is_cancelled() {
+        // A turn that goes on after a provider retry has no open round.
+        let stored = append_model_turn_cancel_requested_event(
+            state,
+            session_id,
+            waiting.clone(),
+            requested_by,
+        )
+        .await;
+        lock(&turn.round.stored).cancelled |= stored;
+        if !stored {
+            tracing::warn!(%session_id, turn_id = waiting, "a later daemon may go on with a cancelled turn");
+        }
+    }
+    #[cfg(test)]
+    test_pause::at(test_pause::Point::CancelStored, session_id).await;
+    turn.close();
+    Some(waiting)
+}
+
+/// [`cancel_waiting`], with the children tied to the turn.
+///
+/// Returns false when `turn_id` does not wait in the runtime.
 pub async fn cancel_resumed(
     state: &ServerState,
     session_id: SessionId,
     turn_id: &str,
     requested_by: Option<ClientId>,
 ) -> bool {
-    let turn = lock(&state.resumed_rounds)
-        .get(&session_id)
-        .filter(|(owner, _)| owner == turn_id)
-        .and_then(|(_, turn)| turn.upgrade());
-    let Some(turn) = turn else {
-        return false;
+    let cancelled = {
+        let lock = turn_admission_lock(state, session_id).await;
+        let _admission = lock.lock().await;
+        cancel_waiting(state, session_id, Some(turn_id), requested_by).await
     };
-    if !cancel(state, session_id, &turn.round, requested_by).await {
+    if cancelled.is_none() {
         return false;
     }
-    turn.close();
-    drop(turn);
     Box::pin(native_delegation::cancel_turn_dependents(
         state, session_id, turn_id,
     ))

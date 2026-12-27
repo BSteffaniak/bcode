@@ -639,6 +639,48 @@ async fn cancelling_stops_the_running_turn_and_not_a_request_that_waits() {
     interrupted.finish();
 }
 
+/// Nobody opened the child since the restart, or its request waits again: either way its parent
+/// ends the turn and what waits behind it.
+#[tokio::test]
+async fn a_parent_interrupts_a_child_that_a_restart_left_behind() {
+    for recovered in [false, true] {
+        let interrupted = Interrupted::new(1).await;
+        let (state, child) = (&interrupted.state, interrupted.session);
+        state.share(state);
+        interrupted.ask(0).await;
+        if recovered {
+            interrupted.recover().await;
+        }
+        submit(state, child, "behind").await;
+        let parent = SessionId::new();
+        state
+            .delegated_turn_dependents
+            .lock()
+            .unwrap()
+            .entry((parent, "delegating".into()))
+            .or_default()
+            .insert(child);
+        crate::native_delegation::cancel_turn_dependents(state, parent, "delegating").await;
+        interrupted
+            .ends(&interrupted.turn, ModelTurnOutcome::Cancelled)
+            .await;
+        let behind = state
+            .sessions
+            .submission(child, bcode_session_models::SubmissionId("behind".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                behind.status,
+                bcode_session_models::SubmissionStatus::Cancelled { .. }
+            ),
+            "{behind:?}"
+        );
+        interrupted.finish();
+    }
+}
+
 #[tokio::test]
 async fn a_request_outlives_the_end_of_a_newer_turn() {
     let interrupted = Interrupted::of_skill(1).await;

@@ -459,7 +459,7 @@ async fn clearing_the_queue_keeps_the_continuation_of_a_started_turn() {
     }
     let queued = ActivityCounter::new(2);
     let mut queue = FollowupQueue::new(receiver);
-    assert_eq!(queue.clear_unstarted(&queued), 1);
+    assert_eq!(queue.clear_unstarted(&queued, &BTreeSet::new()), 1);
     assert_eq!(queued.load(Ordering::Acquire), 0);
     assert!(matches!(
         queue.dispatch_hints.as_slice(),

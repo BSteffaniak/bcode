@@ -1,9 +1,64 @@
 //! Bounded, canonical checkpoints for safe provider-only retry recovery.
 use super::*;
+use std::sync::Weak;
 
 /// How often a continuation is offered to a session runtime that cannot take it yet.
 const DISPATCH_ATTEMPTS: u32 = 20;
 const DISPATCH_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The turn of an earlier daemon that this daemon goes on with, by session: from an open tool round
+/// or after a provider retry. Until its actor takes it up, nothing else shows that it will run.
+#[derive(Debug, Default)]
+pub struct RecoveringTurns(StdMutex<BTreeMap<SessionId, RecoveringTurn>>);
+
+#[derive(Debug)]
+struct RecoveringTurn {
+    turn_id: String,
+    /// Lives as long as the turn waits in the runtime or runs.
+    cancel_state: Weak<TurnCancelState>,
+    taken_up: bool,
+}
+
+impl RecoveringTurns {
+    fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<SessionId, RecoveringTurn>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn insert(&self, session_id: SessionId, turn_id: String, cancel_state: &Arc<TurnCancelState>) {
+        let turn = RecoveringTurn {
+            turn_id,
+            cancel_state: Arc::downgrade(cancel_state),
+            taken_up: false,
+        };
+        self.entries().insert(session_id, turn);
+    }
+
+    /// The session's actor took up `turn_id`. The caller holds the admission lock.
+    pub fn taken_up(&self, session_id: SessionId, turn_id: &str) {
+        if let Some(turn) = self.entries().get_mut(&session_id)
+            && turn.turn_id == turn_id
+        {
+            turn.taken_up = true;
+        }
+    }
+
+    /// Whether `turn_id` waits in the runtime or runs.
+    pub fn goes_on(&self, session_id: SessionId, turn_id: &str) -> bool {
+        self.entries()
+            .get(&session_id)
+            .is_some_and(|turn| turn.turn_id == turn_id && turn.cancel_state.strong_count() > 0)
+    }
+
+    /// The turn that the session's actor has not taken up yet.
+    pub fn waiting(&self, session_id: SessionId) -> Option<(String, Arc<TurnCancelState>)> {
+        self.entries()
+            .get(&session_id)
+            .filter(|turn| !turn.taken_up)
+            .and_then(|turn| Some((turn.turn_id.clone(), turn.cancel_state.upgrade()?)))
+    }
+}
 
 const CHECKPOINT_EVENT: &str = bcode_session_models::PROVIDER_RETRY_CHECKPOINT_EVENT;
 
@@ -199,7 +254,8 @@ pub async fn preserve_abandoned(
         return Ok(true);
     }
     let cancel_state = Arc::new(TurnCancelState::default());
-    if work.status == RuntimeWorkStatus::Cancelling {
+    // The earlier daemon may have stopped between storing the cancellation and passing it on.
+    if turn_rounds::is_cancelled(state, session_id, turn_id, std::slice::from_ref(work)).await? {
         cancel_state.cancel().await;
     }
     // Work whose original execution context is unavailable is preserved.
@@ -301,6 +357,9 @@ pub async fn dispatch(
             Err(issue) => return Ok(Dispatched::Refused(issue)),
         };
     let mut before = Some(before);
+    state
+        .recovering_turns
+        .insert(session_id, turn_id.to_owned(), &cancel_state);
     let mut command = FollowupCommand::ExecuteTurn {
         client_id: *client_id,
         runtime_context,
@@ -800,6 +859,105 @@ mod tests {
                 .expect("preserve terminal")
         );
         assert!(receiver.try_recv().is_err());
+        drop(state);
+    }
+
+    /// Between its dispatch and its start, nothing but the dispatched command shows the turn.
+    #[tokio::test]
+    async fn a_turn_that_waits_to_go_on_is_cancelled_by_an_untargeted_cancellation() {
+        let (state, id, mut work) = dispatch_fixture().await;
+        work.status = RuntimeWorkStatus::Running;
+        let (followup_commands, mut receiver) = mpsc::channel(2);
+        let (steering_commands, _steering_receiver) = mpsc::channel(1);
+        let (cancel_commands, mut cancels) = mpsc::channel(2);
+        state.session_runtimes.lock().await.insert(
+            id,
+            SessionRuntimeHandle {
+                followup_commands,
+                steering_commands,
+                cancel_commands,
+                queued_followups: Arc::new(crate::activity_changes::ActivityCounter::new(0)),
+                queued_steering: Arc::new(crate::activity_changes::ActivityCounter::new(0)),
+                phase: Arc::new(crate::activity_changes::ActivityMutex::new(
+                    SessionRuntimePhase::Idle,
+                )),
+                current_turn: Arc::new(Mutex::new(None)),
+            },
+        );
+        assert!(
+            preserve_abandoned(&state, id, &work)
+                .await
+                .expect("dispatch")
+        );
+        let actor = tokio::spawn(async move {
+            while let Some(command) = cancels.recv().await {
+                acknowledge_cancel_command(command, false);
+            }
+        });
+        let (stored, resume) = test_pause::arm(test_pause::Point::CancelStored, id);
+        let before_it_is_passed_on = async {
+            stored.await.expect("the cancellation is stored");
+            let FollowupCommand::ExecuteTurn {
+                cancel_state: Some(cancel_state),
+                ..
+            } = receiver.try_recv().expect("dispatched turn")
+            else {
+                panic!("dispatched turn");
+            };
+            assert!(!cancel_state.is_cancelled());
+            // A daemon that starts now reads this, whatever became of the runtime work.
+            assert!(
+                turn_rounds::is_cancelled(&state, id, "retry-turn", std::slice::from_ref(&work))
+                    .await
+                    .expect("stored cancellation")
+            );
+            resume.send(()).expect("cancellation goes on");
+            cancel_state
+        };
+        let (stopped, cancel_state) = Box::pin(async {
+            tokio::join!(
+                cancel_running_turn(&state, id, false, None),
+                before_it_is_passed_on
+            )
+        })
+        .await;
+        assert!(stopped.expect("cancel").turn);
+        assert!(cancel_state.is_cancelled());
+        let again = Box::pin(cancel_running_turn(&state, id, false, None)).await;
+        assert!(again.expect("cancel again").turn);
+        let history = state.sessions.session_history(id).await.expect("history");
+        let cancellations = history.iter().filter(|event| {
+            matches!(
+                event.kind,
+                SessionEventKind::ModelTurnCancelRequested { .. }
+            )
+        });
+        assert_eq!(cancellations.count(), 1);
+        // The actor took the turn up: from here on it is found as the running one.
+        state.recovering_turns.taken_up(id, "retry-turn");
+        let stopped = Box::pin(cancel_running_turn(&state, id, false, None)).await;
+        assert!(!stopped.expect("cancel a taken turn").any());
+        drop(cancel_state);
+        // The turn never ran, so the next recovery offers it again, as cancelled.
+        let queued = live_runtime(&state, id)
+            .await
+            .expect("runtime")
+            .queued_followups;
+        queued.store(0, Ordering::Release);
+        assert!(
+            preserve_abandoned(&state, id, &work)
+                .await
+                .expect("dispatch again")
+        );
+        let FollowupCommand::ExecuteTurn {
+            cancel_state: Some(cancel_state),
+            ..
+        } = receiver.try_recv().expect("dispatched again")
+        else {
+            panic!("dispatched again");
+        };
+        assert!(cancel_state.is_cancelled());
+        actor.abort();
         drop(state);
     }
 

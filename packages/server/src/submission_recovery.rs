@@ -153,6 +153,23 @@ pub async fn status(
     Ok(observed)
 }
 
+/// The turn that started, did not end and is not running.
+///
+/// # Errors
+/// Returns storage errors.
+pub async fn interrupted_turn(
+    state: &ServerState,
+    session_id: SessionId,
+) -> Result<Option<String>, super::ServerError> {
+    let observed = status(state, session_id)
+        .await
+        .map_err(|error| super::ServerError::OperationUnauthorized(error.message))?;
+    Ok(observed
+        .oldest
+        .filter(|_| observed.blocker == Some(SubmissionQueueBlocker::InterruptedTurn))
+        .map(|record| record.submission.target.turn_id().0.clone()))
+}
+
 pub async fn prepare(
     state: &ServerState,
     session_id: SessionId,

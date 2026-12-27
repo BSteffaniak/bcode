@@ -21,6 +21,7 @@
 //!   they never replay a child's history.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -1836,55 +1837,34 @@ async fn wait(
     }
 }
 
-/// Interrupt what `child` runs and clear its queue. A turn that an earlier daemon left waiting is
-/// ended as well: a later recovery would go on with it.
+/// Interrupt `child`'s active turn and clear its queue. A turn that a daemon restart left behind
+/// is ended too.
 ///
-/// Returns whether a turn was interrupted. Boxed, because an actor that cancels its turn interrupts
-/// children, for which this may start an actor.
+/// Returns whether a turn or a waiting message was cancelled. The type is erased because
+/// cancelling a turn interrupts its own children in turn.
+///
+/// # Errors
+/// Returns why nothing could be stopped, when that is not because there was nothing.
 pub fn interrupt_child(
     state: &ServerState,
     child: SessionId,
-) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-    Box::pin(interrupt_child_inner(state, child))
-}
-
-async fn interrupt_child_inner(state: &ServerState, child: SessionId) -> bool {
-    let waiting = match crate::session_operations::waiting_turn(state, child).await {
-        Ok(turn_id) => state.shared().zip(turn_id),
-        Err(error) => {
-            tracing::warn!(%child, %error, "the waiting turn of a child was not found");
-            None
+) -> Pin<Box<dyn Future<Output = Result<bool, crate::ServerError>> + Send + '_>> {
+    Box::pin(async move {
+        let stopped = crate::cancel_running_turn(state, child, true, None).await?;
+        if stopped.turn {
+            return Ok(true);
         }
-    };
-    let Some((state, turn_id)) = waiting else {
-        return interrupt_running_child(state, child).await;
-    };
-    // Its queue is cleared first, by an actor that may not exist yet: queued input runs as soon as
-    // the turn has ended.
-    crate::session_runtime_handle(&state, child).await;
-    let interrupted = interrupt_running_child(&state, child).await;
-    let cancelled =
-        crate::session_operations::cancel_turn_for(&state, child, false, None, Some(turn_id));
-    match Box::pin(cancelled).await {
-        Ok(cancelled) => cancelled || interrupted,
-        Err(error) => {
-            tracing::warn!(%child, %error, "the waiting turn of a child was not interrupted");
-            interrupted
+        let Some(shared) = state.shared() else {
+            return Ok(stopped.any());
+        };
+        match crate::session_operations::cancel_turn_left_by_restart(&shared, child).await {
+            Err(error) if stopped.any() => {
+                tracing::warn!(%child, %error, "a turn left by a restart could not be interrupted");
+                Ok(true)
+            }
+            left => Ok(left? || stopped.any()),
         }
-    }
-}
-
-/// Interrupt `child`'s active turn and clear its queue through its runtime actor.
-///
-/// Returns whether a turn or a waiting message was cancelled.
-async fn interrupt_running_child(state: &ServerState, child: SessionId) -> bool {
-    let handle = state.session_runtimes.lock().await.get(&child).cloned();
-    let Some(handle) = handle else {
-        return false;
-    };
-    crate::cancel_running_turn(state, child, &handle, true, None)
-        .await
-        .unwrap_or(false)
+    })
 }
 
 async fn interrupt(
@@ -1893,11 +1873,21 @@ async fn interrupt(
     input: NativeInterruptRequest,
 ) -> Result<NativeControlResponse, Failure> {
     let (summary, _) = require_delegated_child(state, caller.session_id, input.session_id).await?;
-    if !interrupt_child(state, summary.id).await {
-        return Err(Failure::new(
-            "native_delegation_not_running",
-            "nothing was interrupted: the child runs no turn and no message waits",
-        ));
+    match interrupt_child(state, summary.id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(Failure::new(
+                "native_delegation_not_running",
+                "nothing could be stopped; check harness.result",
+            ));
+        }
+        Err(error) => {
+            tracing::warn!(child = %summary.id, %error, "a delegated child could not be interrupted");
+            return Err(Failure::new(
+                "native_delegation_interrupt_failed",
+                "the child could not be interrupted and may still run; check harness.result",
+            ));
+        }
     }
     Ok(NativeControlResponse {
         child: summarize(state, &summary).await,
@@ -2603,8 +2593,17 @@ pub async fn cancel_turn_dependents(state: &ServerState, parent: SessionId, turn
                         && intent.cancel_with_turn
                         && intent.delegating_turn_id.as_deref() == Some(turn_id)
             );
-        if dependent && interrupt_child(state, child).await {
-            tracing::info!(%parent, %child, turn_id, "interrupted delegated child with its turn");
+        if !dependent {
+            continue;
+        }
+        match interrupt_child(state, child).await {
+            Ok(true) => {
+                tracing::info!(%parent, %child, turn_id, "interrupted delegated child with its turn");
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%parent, %child, turn_id, %error, "could not interrupt a delegated child with its turn");
+            }
         }
     }
 }

@@ -17,7 +17,7 @@ default; external coding agents remain available as configured targets of the sa
 | `harness.wait` | Block until any (default) or all named children settle, fail or need attention, or a timeout passes. Accepts queued task IDs (see [work queue](#work-queue)). |
 | `harness.result` | Summarize one child: status, latest assistant text, pending prompts. Accepts a queued task ID. |
 | `harness.continue` | Submit the next turn to a child. |
-| `harness.interrupt` | Interrupt a child's active turn, or one that waits since a daemon restart, and clear its queue. Fails with `native_delegation_not_running` when there was nothing to stop. |
+| `harness.interrupt` | Interrupt a child's active turn, or one that a daemon restart left behind, and clear its queue. Fails with `native_delegation_not_running` when there was nothing to stop, and with `native_delegation_interrupt_failed` when the child could not be reached. |
 | `harness.context` | This session's ID, parent, depth, workspace, model, agent profiles, children, limits, and whether and how much it can still delegate. |
 | `harness.enqueue` | Queue one or more Bcode child tasks the host starts as lanes free up (see [work queue](#work-queue)). |
 | `harness.queue` | This session's queue: each task's state and the target concurrency. |

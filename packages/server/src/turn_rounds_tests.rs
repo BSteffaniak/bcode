@@ -1453,7 +1453,11 @@ async fn an_interrupted_child_does_not_go_on_with_its_open_round() {
             )
             .await
             .unwrap();
-        assert!(crate::native_delegation::interrupt_child(&state, session).await);
+        assert!(
+            crate::native_delegation::interrupt_child(&state, session)
+                .await
+                .unwrap()
+        );
         let finished = scenario.answer(&state, session).await;
         assert_eq!(finished.outcome, ModelTurnOutcome::Cancelled);
         let kept = crate::turn_rounds::kept_turn(&state, session).await;
@@ -1466,7 +1470,9 @@ async fn an_interrupted_child_does_not_go_on_with_its_open_round() {
             .await
             .unwrap();
         assert!(
-            !crate::native_delegation::interrupt_child(&state, session).await,
+            !crate::native_delegation::interrupt_child(&state, session)
+                .await
+                .unwrap(),
             "nothing is left to interrupt"
         );
         let history = state.sessions.session_history(session).await.unwrap();
@@ -1693,45 +1699,68 @@ async fn a_resumed_turn_that_has_not_begun_can_be_cancelled() {
     scenario.take_runs();
     let stored = until(&live.history, asks);
     let session = stored[0].session_id;
-    let root = tempfile::tempdir().unwrap();
-    let state = scenario.stopped(root.path(), &stored, ASK).await;
-    // A runtime that does not get to the turn.
-    let (followup_commands, mut followups) = tokio::sync::mpsc::channel(1);
-    let (steering_commands, _) = tokio::sync::mpsc::channel(1);
-    let (cancel_commands, _) = tokio::sync::mpsc::channel(1);
-    state.session_runtimes.lock().await.insert(
-        session,
-        crate::SessionRuntimeHandle {
-            followup_commands,
-            steering_commands,
-            cancel_commands,
-            queued_followups: Arc::new(crate::ActivityCounter::new(0)),
-            queued_steering: Arc::new(crate::ActivityCounter::new(0)),
-            phase: Arc::new(crate::ActivityMutex::new(
-                crate::SessionRuntimePhase::default(),
-            )),
-            current_turn: Arc::default(),
-        },
-    );
-    recover_abandoned_session_runtime_work(&state, session)
-        .await
-        .unwrap();
-    assert!(
-        SessionApplicationHandle::new(&state, scenario.client)
-            .cancel_session_turn(session, false, None)
+    for interrupt in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let state = scenario.stopped(root.path(), &stored, ASK).await;
+        // A runtime that does not get to the turn.
+        let (followup_commands, mut followups) = tokio::sync::mpsc::channel(1);
+        let (steering_commands, _) = tokio::sync::mpsc::channel(1);
+        let (cancel_commands, _) = tokio::sync::mpsc::channel(1);
+        state.session_runtimes.lock().await.insert(
+            session,
+            crate::SessionRuntimeHandle {
+                followup_commands,
+                steering_commands,
+                cancel_commands,
+                queued_followups: Arc::new(crate::ActivityCounter::new(0)),
+                queued_steering: Arc::new(crate::ActivityCounter::new(0)),
+                phase: Arc::new(crate::ActivityMutex::new(
+                    crate::SessionRuntimePhase::default(),
+                )),
+                current_turn: Arc::default(),
+            },
+        );
+        recover_abandoned_session_runtime_work(&state, session)
             .await
-            .unwrap()
-    );
-    let history = state.sessions.session_history(session).await.unwrap();
-    let cancellations = history.iter().filter(|event| cancels(&event.kind));
-    assert_eq!(cancellations.count(), 1);
-    let Some(crate::FollowupCommand::ExecuteTurn {
-        cancel_state: Some(turn),
-        ..
-    }) = followups.recv().await
-    else {
-        panic!("the turn was handed over");
-    };
-    assert!(turn.is_cancelled(), "it begins as cancelled");
-    state.request_shutdown();
+            .unwrap();
+        // The second request finds the cancellation of the first.
+        for _ in 0..2 {
+            let cancelled = if interrupt {
+                crate::native_delegation::interrupt_child(&state, session)
+                    .await
+                    .unwrap()
+            } else {
+                SessionApplicationHandle::new(&state, scenario.client)
+                    .cancel_session_turn(session, false, None)
+                    .await
+                    .unwrap()
+            };
+            assert!(cancelled);
+        }
+        let history = state.sessions.session_history(session).await.unwrap();
+        let cancellations = history.iter().filter(|event| cancels(&event.kind));
+        assert_eq!(cancellations.count(), 1);
+        let Some(crate::FollowupCommand::ExecuteTurn {
+            cancel_state: Some(turn),
+            ..
+        }) = followups.recv().await
+        else {
+            panic!("the turn was handed over");
+        };
+        assert!(turn.is_cancelled(), "it begins as cancelled");
+        state.request_shutdown();
+        drop(state);
+        // This daemon stops before the turn begins. The next one does not go on with its calls.
+        let finished = scenario.resume(&history, ASK).await;
+        assert_eq!(finished.outcome, ModelTurnOutcome::Cancelled);
+        assert_eq!(
+            finished
+                .history
+                .iter()
+                .filter(|event| cancels(&event.kind))
+                .count(),
+            1
+        );
+        assert_eq!(scenario.take_runs(), Vec::<String>::new());
+    }
 }

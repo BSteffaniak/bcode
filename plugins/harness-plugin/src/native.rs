@@ -305,7 +305,10 @@ pub fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailu
                 }
                 NOT_DELEGATED => "Use a session_id returned by harness.delegate from this session.",
                 "native_delegation_not_running" => {
-                    "The child has nothing left to interrupt; harness.result says how it ended."
+                    "Nothing could be stopped. Check the child with harness.result."
+                }
+                "native_delegation_interrupt_failed" => {
+                    "The child may still run. Check it with harness.result, then interrupt it again."
                 }
                 "native_delegation_conflict" => {
                     "This exact delegation was already used with different settings; change the prompt or options."
