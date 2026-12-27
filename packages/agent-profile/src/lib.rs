@@ -382,8 +382,8 @@ pub struct ShellPolicyDiagnostic {
     pub dialect: bcode_shell_command_analysis_models::ShellDialect,
     /// Match candidate evaluated against policy.
     pub match_candidate: String,
-    /// Winning command rule, `<missing-rule>` when none matches, or `redirection:<path>` for a
-    /// redirection.
+    /// Winning command rule, or text that is no configured pattern when something else decided,
+    /// such as `<missing-rule>` when none matches or `redirection:<path>` for a redirection.
     pub matched_rule: String,
     /// Action of the winning rule, or the fallback action when none matches; distinct from final
     /// authorization.
