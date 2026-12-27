@@ -14,6 +14,120 @@ agent may use its judgment inside them. You can name a place everywhere, and nev
 It is a module of the machines plugin, `src/placement/`. Ranking and rules are pure functions of recorded
 inputs, so that tests can repeat a decision.
 
+## How it is used
+
+```sh
+bcode machine task "The tabs jump when a file is closed. Fix it."   # all of it: choose, set up, begin
+bcode machine open                   # Bcode on a machine for the project you are in
+bcode machine create                 # a new machine, with a name of its own
+bcode machine task --on sprites "Watch the nightly run and report."   # naming a place
+```
+
+```text
+web-3 on plan (boat, default): the free runners are full; about 0.07 USD, paid by the plan
+web-2 (boat, default) again: idle, everything pushed, 3 hours left
+```
+
+One such line says what was chosen and why. It goes to standard error, so that scripts read what they read today.
+
+These are the present commands with fewer words required:
+
+| Command | Today | New |
+| --- | --- | --- |
+| `task NAME "PROMPT"`, `task NAME --file F` | a new session on that machine | the same |
+| `task "PROMPT"`, `task --file F` | an error | reuses or creates a machine, sets it up, gives the task |
+| `open NAME` | opens that machine | the same; a name that does not exist stays an error |
+| `open` | an error | reuses or creates a machine and opens it |
+| `create NAME` | creates it; an error when several providers are ready and none is configured | always a new one, chosen |
+| `create` | an error | the same, named after the project, such as `web-3` |
+
+`task "PROMPT"` and `open` take the flags of `create` that describe a machine, such as `--profile` and `--hours`.
+`open` waits in the terminal while all is full, and ctrl+c gives its place up.
+
+**The project** is the repository of the checkout that you are in. Today a new machine only has it when a layer or
+the provider brings it. `task "PROMPT"` and `open` clone it otherwise, and the agent begins there, on your branch as
+its remote has it, else on the usual branch. Commits and changes that are only here are not sent, and you are told
+so. Outside of a checkout there is no project: nothing is cloned or reused.
+
+### A prompt or a name
+
+The number of words that your shell passes decides, never what they say or which machines exist:
+
+* Two are a machine and a prompt, as today. When there is no such machine, the error reminds of the quotes.
+* One is a prompt, or a machine when `--file` gives the prompt.
+* A prompt without any space is refused, because `task web` is more likely a forgotten prompt than a task. `--file -`
+  takes any text.
+
+### `--on NAME`
+
+It names an existing machine, a target, a group or a provider, for `task`, `open`, `create` and `place`.
+
+* `boat/web` is always a machine, as elsewhere.
+* A name that means one thing is that.
+* A target with the name of its own provider is the target, which is the narrower one.
+* Any other name that means several is an error. It changes nothing and lists the exact ways to say each:
+  `--on boat/web` for the machine, `--target web`, `--provider web`.
+* A target or provider is taken without asking services. Only machines that this computer remembers are compared
+  with it. When it is neither, every provider is asked for a machine of that name.
+* `create --on` an existing machine is an error, and so is `--on` beside a machine that is already named.
+
+**What a person typed for this start wins.** For a machine, a target or a provider that a flag names, whatever a rule or
+limit says against it is a warning, and Bcode goes on. Only what cannot be done fails, such as a provider that is not
+signed in. A group still leaves something to choose, so its limits hold.
+
+**What is configured obeys.** A `provider` or `target` in the settings or a profile says where work goes, today as
+before, but no further than the limits allow. So does what an agent types: see [Judgment](#4-judgment).
+
+### An idle machine again
+
+`task "PROMPT"` and `open` may take a machine that is there already. `create` never does. **Your order comes first:**
+Bcode goes through the ranked targets, and in each one takes an idle machine, else a sleeping one, else a new one. So
+a sprite that sleeps is not woken, and paid for, while a free runner can be had. With `--on`,
+`--target` or `--provider` it looks only there. A target that the judge took comes first. A machine is used only when
+a fresh look shows all of this, and what is not known counts as no:
+
+* A start without a name made it, from this computer, for the same project and profile; or you marked it with
+  `bcode machine reuse NAME`. One that you named, or `add`ed, is never taken otherwise.
+* No agent works, asks or waits there, no message is queued, and no session is open.
+* Nobody uses it in another way: no program there has a terminal, and no command of `shell` or `run` is active. These
+  leave a mark on the machine that goes with them. Today's look sees Bcode's own sessions only.
+* No checkout has uncommitted files, stashes, or commits that no remote has.
+* It has what the work needs, and enough time left. It is extended where its provider can and the limits allow it.
+
+**One that sleeps is woken for it**, when no awake one of that target will do: its place and cost are reserved first,
+then it is looked at afresh. When it cannot be used, it sleeps again and the next is tried, at most three for one
+start. This keeps sprites, which never end, from piling up. Machines that are off are left alone.
+
+It is claimed under the lock, so that two tasks do not take the same one. The checkout then goes to the same commit as
+on a new machine. Builds and other files that Git ignores stay, which is what makes this fast.
+
+When one is left out because of unpushed work, the line names it, so that `open NAME` goes there. `--new` skips all of
+this once, and `reuse = false` in the settings or a profile always.
+
+### Without any rules
+
+Every provider that is signed in and can create machines is a target, with [the size that the work
+needs](#the-size), in this order:
+
+1. free for this repository
+2. paid by the plan for the whole time
+3. what costs money, by the estimate
+4. what does not tell its price
+
+**Without a [store](../plugins/s3-store-plugin/README.md), machines that keep nothing come after all that keep their
+disk**, as what is not pushed would be gone at their end. The line says so: "not the free runner, which keeps nothing
+without a store". When only such machines are left, it says that instead. Rules that you wrote stay as they are.
+
+There are no limits then, and the line says what it costs or that this is not known. No model is asked. A machine that
+does not start within ten minutes makes way for the next target. A configured `provider` is used as today, and so is
+the only one that is ready.
+
+### The same choice everywhere
+
+The commands, the control panel, `/machines` and the tool for sessions' agents call the same
+function. The request to allow an agent's tool shows the line before anything is made. An agent that names a place
+does not pass a limit; see [Judgment](#4-judgment).
+
 ## Configuration
 
 It is in your own `[plugins.config."bcode.machines"]`. A repository's `bcode.toml` still sets nothing about
