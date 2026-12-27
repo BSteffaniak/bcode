@@ -1022,6 +1022,17 @@ impl InvocationRunner {
         Ok(host_context)
     }
 
+    /// Close what the ended call still asks. The runtime stops waiting for a withdrawn call without
+    /// an answer, and no turn of Bcode ends here to clean up after it.
+    async fn close_exchanges(&self, invocation_id: &str) {
+        crate::interaction_operations::end_bridged_call(
+            &self.state,
+            self.grant.owner.session_id,
+            invocation_id,
+        )
+        .await;
+    }
+
     async fn invoke(&self, retained: Arc<RetainedPreparation>) -> BridgeResult<ManagedToolOutcome> {
         bridge_stage("invoke_start");
         let _authority = self.grant.check(&self.state).await?;
@@ -1047,13 +1058,14 @@ impl InvocationRunner {
         catalog.insert(retained.tool.clone());
         let host_context = self.invoke_host_context().await?;
         let outcome = Mutex::new(None);
-        let unasked_refusal = std::sync::OnceLock::new();
+        let (unasked_refusal, claimed) = (std::sync::OnceLock::new(), std::sync::OnceLock::new());
         {
             let invoker = PinnedInvoker {
                 state: &self.state,
                 grant: &self.grant,
                 retained: &retained,
                 outcome: &outcome,
+                claimed: &claimed,
             };
             let context = bcode_agent_runtime::RuntimePermissionContext {
                 session_id: self.grant.owner.session_id,
@@ -1111,6 +1123,9 @@ impl InvocationRunner {
                     result = &mut execution => { let _ = result; }
                 }
             }
+        }
+        if claimed.get().is_some() {
+            self.close_exchanges(&retained.call.id).await;
         }
         bridge_stage("invoke_runtime_done");
         Ok(outcome
@@ -1190,6 +1205,8 @@ struct PinnedInvoker<'a> {
     grant: &'a Arc<Grant>,
     retained: &'a RetainedPreparation,
     outcome: &'a Mutex<Option<ManagedToolOutcome>>,
+    /// Set once this attempt, and no other one, runs the call.
+    claimed: &'a std::sync::OnceLock<()>,
 }
 impl PinnedInvoker<'_> {
     async fn record_result(
@@ -1280,6 +1297,12 @@ impl ToolInvoker for PinnedInvoker<'_> {
                     return Err(RuntimeError::Cancelled);
                 }
             };
+            self.state.bridged_calls.begin(
+                self.grant.owner.session_id,
+                &self.retained.call.id,
+                self.grant.ceiling.interaction_route.clone(),
+            );
+            let _ = self.claimed.set(());
             // Any failure from here leaves uncertainty, never an unclaimed retry opportunity.
             *self.outcome.lock().await = Some(ManagedToolOutcome::Uncertain);
             self.state

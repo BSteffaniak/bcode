@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -196,14 +197,14 @@ def write_port_log(gemini_dir, port):
         log.write(f"I0101 server.go:1313] Language server listening on random port at {port} for HTTP\n")
 
 
-def mcp_post(url, headers, payload):
+def mcp_post(url, headers, payload, timeout=15):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", "application/json")
     for key, value in headers.items():
         req.add_header(key, value)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             body = json.loads(raw.decode("utf-8")) if raw else None
             return resp.status, body
@@ -610,6 +611,7 @@ def main():
                                 "method": "tools/call",
                                 "params": {"name": tool, "arguments": arguments},
                             },
+                            timeout=120,
                         )
                         if status != 200 or body is None:
                             text = f"MCP_HTTP_ERROR:{status}"
@@ -634,6 +636,33 @@ def main():
                     send({"jsonrpc": "2.0", "id": prompt_rpc_id, "result": {"stopReason": "end_turn"}})
 
                 threading.Thread(target=run_mcp_call, daemon=True).start()
+            elif prompt_text.startswith("TRIGGER_MCP_WITHDRAWN_CALL:"):
+                # The agent withdraws its call when WITHDRAW_CALL appears, and works on until END_TURN.
+                _, wire_name, args_json = prompt_text.split(":", 2)
+                mcp_rpc_seq += 1
+
+                def await_marker(name):
+                    while not os.path.exists(os.path.join(gemini_dir, name)):
+                        time.sleep(0.05)
+
+                def run_withdrawn_call(
+                    prompt_rpc_id=req_id, tool=wire_name, arguments=json.loads(args_json), seq=mcp_rpc_seq, cfg=mcp_client
+                ):
+                    call = {
+                        "jsonrpc": "2.0",
+                        "id": seq,
+                        "method": "tools/call",
+                        "params": {"name": tool, "arguments": arguments},
+                    }
+                    ask = threading.Thread(target=mcp_post, args=(cfg["url"], cfg["headers"], call, 120), daemon=True)
+                    ask.start()
+                    await_marker("WITHDRAW_CALL")
+                    withdrawal = {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": seq}}
+                    mcp_post(cfg["url"], cfg["headers"], withdrawal)
+                    await_marker("END_TURN")
+                    send({"jsonrpc": "2.0", "id": prompt_rpc_id, "result": {"stopReason": "end_turn"}})
+
+                threading.Thread(target=run_withdrawn_call, daemon=True).start()
             elif prompt_text == "TRIGGER_MCP_LIST":
                 mcp_rpc_seq += 1
                 rpc_seq = mcp_rpc_seq

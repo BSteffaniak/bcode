@@ -511,6 +511,7 @@ async fn postapproval_owner_generation_recheck_prevents_claim() {
                 grant: &bridge.grant,
                 retained: &retained,
                 outcome: &outcome,
+                claimed: &std::sync::OnceLock::new(),
             }
             .invoke_tool(
                 &retained.tool,
@@ -570,6 +571,7 @@ async fn session_agent_change_revokes_queue_and_postapproval_authority_before_cl
             grant: &grant,
             retained: &retained,
             outcome: &outcome,
+            claimed: &std::sync::OnceLock::new(),
         }
         .invoke_tool(
             &retained.tool,

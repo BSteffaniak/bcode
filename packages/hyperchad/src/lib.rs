@@ -118,6 +118,9 @@ pub(crate) struct LocalInteractionControllers {
     /// is applied over the committed view rather than committed with it.
     attachment_focus: BTreeMap<String, bcode_tool::InteractionControlId>,
     legacy_sessions: BTreeSet<SessionId>,
+    /// Pending exchanges without a durable record in sessions that support them, like the questions
+    /// of an external agent. They are answered like those of a legacy session.
+    legacy_exchanges: BTreeSet<String>,
     /// Held while the pending interactions of a session are discovered, and from discovery to the
     /// input that relies on it. Discovery for one session forgets what is known of the others.
     discovery: Arc<tokio::sync::Mutex<()>>,
@@ -959,6 +962,11 @@ fn durable_failure(error: InteractionControllerError) -> ClientError {
 }
 
 impl LocalInteractionControllers {
+    /// Whether discovery admitted this exchange to the legacy route.
+    fn is_legacy(&self, session_id: SessionId, interaction_id: &str) -> bool {
+        self.legacy_sessions.contains(&session_id) || self.legacy_exchanges.contains(interaction_id)
+    }
+
     /// The committed view as this attachment presents it, with its focus applied through the
     /// producer's own controller.
     fn summary(&self, committed: &DurableInteractionView) -> InteractionViewSummary {
@@ -1115,7 +1123,7 @@ impl LocalInteractionControllers {
             return Ok(Some(pending.clone()));
         }
         let Some(view) = self.durable.get(interaction_id) else {
-            return if self.legacy_sessions.contains(&session_id) {
+            return if self.is_legacy(session_id, interaction_id) {
                 Ok(None)
             } else {
                 Err(InteractionControllerError::Unavailable)
@@ -1288,16 +1296,17 @@ impl HyperChadAppState {
                 .interaction_controllers
                 .lock()
                 .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?;
-            return if controllers.durable_sessions.contains(&session_id) {
+            let focused = if controllers.is_legacy(session_id, interaction_id) {
+                Ok(false)
+            } else if controllers.durable_sessions.contains(&session_id) {
                 controllers
                     .attachment_focus_input(interaction_id, &input)
-                    .map_err(durable_failure)?;
-                Ok(true)
-            } else if controllers.legacy_sessions.contains(&session_id) {
-                Ok(false)
+                    .map(|()| true)
             } else {
-                Err(durable_failure(InteractionControllerError::Unavailable))
+                Err(InteractionControllerError::Unavailable)
             };
+            drop(controllers);
+            return focused.map_err(durable_failure);
         }
         let operation = self
             .interaction_controllers
@@ -1305,7 +1314,7 @@ impl HyperChadAppState {
             .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?
             .prepare_operation(session_id, interaction_id, input)
             .map_err(durable_failure)?;
-        // None means discovery explicitly selected the legacy Unsupported route.
+        // None means discovery explicitly selected the legacy route.
         let Some(operation) = operation else {
             return Ok(false);
         };
@@ -1327,6 +1336,179 @@ impl HyperChadAppState {
             .accept_receipt(receipt)
             .map_err(durable_failure)?;
         Ok(true)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ephemeral_exchange_tests {
+    use super::*;
+
+    type PendingExchanges =
+        Arc<std::sync::Mutex<Vec<bcode_session_models::PendingToolExchangeSummary>>>;
+
+    /// A daemon with a session that has no durable interaction, whatever `pending` lists.
+    async fn serve_ephemeral_exchanges(
+        listener: bcode_ipc::LocalIpcListener,
+        pending: PendingExchanges,
+    ) {
+        let digest = bcode_daemon_lifecycle::current_executable_identity()
+            .expect("test executable identity")
+            .1;
+        loop {
+            let mut stream = listener.accept().await.unwrap();
+            let (pending, digest) = (Arc::clone(&pending), digest.clone());
+            tokio::spawn(async move {
+                while let Ok(envelope) = bcode_ipc::recv_envelope(&mut stream).await {
+                    let response = match bcode_ipc::decode_request(&envelope.payload).unwrap() {
+                        bcode_ipc::Request::Hello { .. } => bcode_ipc::ResponsePayload::Hello {
+                            protocol_version: bcode_ipc::ProtocolVersion::current(),
+                            client_id: bcode_session_models::ClientId::new(),
+                            daemon: bcode_ipc::DaemonStatus {
+                                namespace: bcode_ipc::daemon_namespace(),
+                                protocol_version: u32::from(
+                                    bcode_ipc::ProtocolVersion::current().0,
+                                ),
+                                artifact_id: Some(bcode_ipc::ArtifactId::current()),
+                                executable_digest: Some(digest.clone()),
+                                build_fingerprint: bcode_ipc::BUILD_FINGERPRINT.to_owned(),
+                                storage_writer_epoch: Some(
+                                    bcode_session_models::CURRENT_SESSION_STORAGE_WRITER_EPOCH,
+                                ),
+                                session_event_schema_version: Some(
+                                    bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+                                ),
+                                state_location_id: Some(bcode_ipc::state_location_id()),
+                                ..Default::default()
+                            },
+                        },
+                        bcode_ipc::Request::DurableInteractionControllers { .. } => {
+                            bcode_ipc::ResponsePayload::DurableInteractionControllers {
+                                page: serde_json::from_value(serde_json::json!({
+                                    "generation": 1, "views": [], "next_after_event_sequence": null
+                                }))
+                                .unwrap(),
+                            }
+                        }
+                        bcode_ipc::Request::ListPendingToolExchanges => {
+                            bcode_ipc::ResponsePayload::PendingToolExchangeList {
+                                exchanges: pending.lock().unwrap().clone(),
+                            }
+                        }
+                        bcode_ipc::Request::ResolveToolExchange {
+                            exchange_id,
+                            resolution_json,
+                        } => {
+                            assert_eq!(
+                                resolution_json,
+                                serde_json::to_value(
+                                    bcode_session_models::ToolExchangeResolution::Responded {
+                                        payload: serde_json::json!({"way": "right"}),
+                                    }
+                                )
+                                .unwrap()
+                            );
+                            let mut pending = pending.lock().unwrap();
+                            let before = pending.len();
+                            pending.retain(|pending| pending.request.exchange_id != exchange_id);
+                            bcode_ipc::ResponsePayload::ToolExchangeResolved {
+                                resolved: pending.len() < before,
+                            }
+                        }
+                        other => panic!("unexpected request {other:?}"),
+                    };
+                    let reply = bcode_ipc::response_envelope(
+                        envelope.request_id,
+                        &bcode_ipc::Response::Ok(response),
+                    )
+                    .unwrap();
+                    if bcode_ipc::send_envelope(&mut stream, &reply).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    fn private_listener() -> (
+        tempfile::TempDir,
+        bcode_ipc::IpcEndpoint,
+        bcode_ipc::LocalIpcListener,
+    ) {
+        // The transport refuses a socket below a directory that others can write to.
+        let directory = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let endpoint =
+            bcode_ipc::IpcEndpoint::unix_socket(directory.path().join("ipc/daemon.sock"));
+        let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
+        (directory, endpoint, listener)
+    }
+
+    #[tokio::test]
+    async fn a_pending_question_without_a_durable_record_is_shown_and_answered() {
+        let (parent, child) = (SessionId::new(), SessionId::new());
+        let route = bcode_session_models::ExecutionInteractionRoute {
+            version: 1,
+            destination_session_id: parent,
+        };
+        let pending: PendingExchanges = Arc::new(Mutex::new(vec![
+            bcode_session_models::PendingToolExchangeSummary {
+                interaction_route: Some(route),
+                session_id: child,
+                request: bcode_session_models::ToolExchangeRequest {
+                    invocation_id: "bridged-call".to_owned(),
+                    exchange_id: "asked".to_owned(),
+                    producer_id: "test.input".to_owned(),
+                    schema: "test.input.request".to_owned(),
+                    schema_version: 1,
+                    payload: serde_json::json!({}),
+                    response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
+                },
+                background: false,
+                native_request: None,
+            },
+        ]));
+        let (_directory, endpoint, listener) = private_listener();
+        let daemon = tokio::spawn(serve_ephemeral_exchanges(listener, Arc::clone(&pending)));
+        let app = HyperChadAppState::new(BcodeClient::new(endpoint), "test-token");
+        let shown = |session_id| {
+            let app = app.clone();
+            async move {
+                let mut view = SessionView::new();
+                hydrate_pending_interactions(
+                    &app.client,
+                    session_id,
+                    &mut view,
+                    &app.interaction_controllers,
+                )
+                .await
+                .unwrap();
+                view.snapshot()
+                    .interactions
+                    .iter()
+                    .map(|interaction| interaction.interaction_id.clone())
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(shown(child).await, ["asked"]);
+        assert_eq!(shown(SessionId::new()).await, [] as [String; 0]);
+
+        // The session that delegated the work shows and answers it too.
+        assert_eq!(shown(parent).await, ["asked"]);
+        let form = InteractionForm {
+            session_id: parent.to_string(),
+            interaction_id: "asked".to_owned(),
+            kind: InteractionInputKind::Submit,
+            control_id: None,
+            value: Some(r#"{"way": "right"}"#.to_owned()),
+            value_is_json: true,
+            direction: None,
+        };
+        let answered = app.deliver_interaction(parent, &form).await;
+        assert_eq!(answered, Ok("interaction submitted"));
+        assert_eq!(shown(child).await, [] as [String; 0]);
+        daemon.abort();
     }
 }
 
@@ -1733,6 +1915,7 @@ async fn discover_pending_interactions(
             .lock()
             .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?;
         controllers.legacy_sessions.remove(&session_id);
+        controllers.legacy_exchanges.clear();
     }
     let consumer = client.interaction_controller_consumer().await?;
     let query = interaction_controllers
@@ -1746,7 +1929,7 @@ async fn discover_pending_interactions(
             after_event_sequence: None,
             expected_generation: None,
         });
-    match consumer
+    let durable = match consumer
         .durable_controllers(session_id.to_string(), query.clone())
         .await
     {
@@ -1759,25 +1942,39 @@ async fn discover_pending_interactions(
             for summary in &summaries {
                 view.upsert_interaction(summary.clone());
             }
-            view.set_pending_interactions(summaries);
-            return Ok(());
+            view.set_pending_interactions(summaries.clone());
+            Some(summaries)
         }
-        Err(error) => interaction_controllers
-            .lock()
-            .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?
-            .discovery_failure(session_id, error)
-            .map_err(durable_failure)?,
-    }
+        Err(error) => {
+            interaction_controllers
+                .lock()
+                .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?
+                .discovery_failure(session_id, error)
+                .map_err(durable_failure)?;
+            None
+        }
+    };
     let exchanges = client.list_pending_tool_exchanges().await?;
     let pending_ids = exchanges
         .iter()
         .map(|pending| pending.request.exchange_id.as_str())
         .collect::<BTreeSet<_>>();
     retire_stale_interaction_controllers(interaction_controllers, &pending_ids)?;
-    for request in exchanges
+    let mut exchanges = exchanges
         .into_iter()
         .filter(|request| request.native_request.is_none() && request.is_addressed_to(session_id))
-    {
+        .collect::<Vec<_>>();
+    if let Some(durable) = durable {
+        exchanges = without_durable_record(&consumer, exchanges, &durable).await?;
+        interaction_controllers
+            .lock()
+            .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?
+            .legacy_exchanges = exchanges
+            .iter()
+            .map(|pending| pending.request.exchange_id.clone())
+            .collect();
+    }
+    for request in exchanges {
         let exchange = request.request;
         let interaction_id = exchange.exchange_id.clone();
         let snapshot = local_interaction_snapshot(&exchange, interaction_controllers)?;
@@ -1811,6 +2008,30 @@ async fn discover_pending_interactions(
         });
     }
     Ok(())
+}
+
+/// The listed `exchanges` that have no durable record, neither among those `shown` nor elsewhere.
+async fn without_durable_record(
+    consumer: &bcode_client::InteractionControllerConsumer,
+    exchanges: Vec<bcode_session_models::PendingToolExchangeSummary>,
+    shown: &[InteractionViewSummary],
+) -> Result<Vec<bcode_session_models::PendingToolExchangeSummary>, ClientError> {
+    let mut found = Vec::new();
+    for pending in exchanges {
+        let exchange_id = pending.request.exchange_id.as_str();
+        if shown
+            .iter()
+            .all(|summary| summary.interaction_id != exchange_id)
+            && consumer
+                .find_durable_controller(pending.session_id, exchange_id)
+                .await
+                .map_err(durable_failure)?
+                .is_none()
+        {
+            found.push(pending);
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(feature = "static-bundled-question-plugin")]
@@ -3029,7 +3250,7 @@ impl HyperChadAppState {
         let Some(exchange) = exchanges
             .into_iter()
             .find(|pending| {
-                pending.session_id == session_id && pending.request.exchange_id == interaction_id
+                pending.is_addressed_to(session_id) && pending.request.exchange_id == interaction_id
             })
             .map(|pending| pending.request)
         else {

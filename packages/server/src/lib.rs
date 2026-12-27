@@ -593,6 +593,7 @@ pub struct ServerState {
     /// enforcement across concurrent `delegate` calls. See [`native_delegation`].
     delegation_reservations: native_delegation::DelegationReservations,
     pending_tool_exchanges: Mutex<BTreeMap<String, PendingToolExchange>>,
+    bridged_calls: harness::BridgedCalls,
     recovered_interaction_owners:
         Mutex<BTreeMap<(SessionId, String), Arc<durable_interaction::RecoveredTurnBinding>>>,
     interaction_controllers: Mutex<bcode_plugin::interaction_controller::InteractionControllerHost>,
@@ -2177,6 +2178,7 @@ impl ServerState {
             delegated_turn_dependents: StdMutex::default(),
             delegation_reservations: native_delegation::DelegationReservations::default(),
             pending_tool_exchanges: Mutex::default(),
+            bridged_calls: harness::BridgedCalls::default(),
             recovered_interaction_owners: Mutex::default(),
             interaction_controllers: Mutex::default(),
             active_plugin_invocations: Arc::default(),
@@ -33252,6 +33254,8 @@ impl InvocationExchangeBroker for ServerExchangeBroker<'_> {
                     message: "exchange ID must not be empty".to_owned(),
                 };
             }
+            let bridged_calls = &self.state.bridged_calls;
+            bridged_calls.asks(self.session_id, &self.call.id, &request.exchange_id);
             // Canonical source evidence commits before producer admission is considered.
             let exchange_sequence = match append_tool_exchange_requested_event(
                 self.state,
@@ -33262,6 +33266,7 @@ impl InvocationExchangeBroker for ServerExchangeBroker<'_> {
             {
                 Ok(sequence) => sequence,
                 Err(message) => {
+                    bridged_calls.settled(self.session_id, &self.call.id, &request.exchange_id);
                     return ToolExchangeResolution::Failed {
                         code: "exchange_commit_failed".to_owned(),
                         message,
@@ -33308,16 +33313,19 @@ impl InvocationExchangeBroker for ServerExchangeBroker<'_> {
             {
                 return committed;
             }
-            append_tool_exchange_resolved_event(
-                self.state,
-                self.session_id,
-                bcode_session_models::ToolExchangeResolutionEvent {
-                    invocation_id: request.invocation_id,
-                    exchange_id: request.exchange_id,
-                    resolution: resolution.clone(),
-                },
-            )
-            .await;
+            // From here the outcome is recorded even if the call is withdrawn meanwhile.
+            bridged_calls.settled(self.session_id, &self.call.id, &request.exchange_id);
+            let state = Arc::clone(self.state);
+            let session_id = self.session_id;
+            let event = bcode_session_models::ToolExchangeResolutionEvent {
+                invocation_id: request.invocation_id,
+                exchange_id: request.exchange_id,
+                resolution: resolution.clone(),
+            };
+            let recorded = tokio::spawn(async move {
+                append_tool_exchange_resolved_event(&state, session_id, event).await;
+            });
+            let _ = recorded.await;
             resolution
         })
     }

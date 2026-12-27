@@ -311,7 +311,10 @@ impl HyperChadAppState {
                 .lock()
                 .map_err(|_| "control_state_unavailable")?;
             let retry = controllers.pending_operations.contains_key(interaction_id);
-            if !controllers.durable_sessions.contains(&session_id) && !retry {
+            if !retry
+                && (!controllers.durable_sessions.contains(&session_id)
+                    || controllers.is_legacy(session_id, interaction_id))
+            {
                 return Ok(false);
             }
             if !valid_id(interaction_id) {

@@ -2561,6 +2561,19 @@ pub async fn execute_tool_exchange_committed(
         ))
         .await;
     }
+    if state.bridged_calls.is_running(session_id, tool_call_id) {
+        // Its call has no position in a turn of Bcode, which a durable wait needs to go on after a
+        // restart. The agent does not outlive the daemon either.
+        return Box::pin(execute_tool_exchange_inner(
+            state,
+            session_id,
+            tool_call_id,
+            request,
+            cancel_state,
+            None,
+        ))
+        .await;
+    }
     tracing::warn!(%session_id, exchange_id = %request.exchange_id,
         "committed exchange source unavailable or conflicting; original invocation preserved");
     cancel_state.cancelled().await;
@@ -2695,8 +2708,14 @@ async fn request_tool_exchange_inner(
             return Ok(ToolExchangeResolution::Cancelled);
         }
     };
-    // An ephemeral exchange that no connected client can answer never had a consumer.
-    if !retain_without_consumer(Ok(durable)) && !has_exchange_consumer(state, request).await {
+    // An ephemeral exchange that no connected client can answer never had a consumer. The question
+    // of an external agent waits as long as its call does, like those of the agent's own tools.
+    if !retain_without_consumer(Ok(durable))
+        && !has_exchange_consumer(state, request).await
+        && !state
+            .bridged_calls
+            .is_running(session_id, &request.invocation_id)
+    {
         observation.finish("no_compatible_consumer");
         return Ok(abort_tool_exchange(
             state,
@@ -2913,10 +2932,16 @@ async fn register_exchange_after_checkpoint(
     let durable = checkpoint
         .await
         .map_err(ExchangeRegistrationError::Durability)?;
+    // As for permissions, the route of the current turn wins. An external agent has no such turn.
     let route = state
         .session_current_turn(session_id)
         .await
-        .and_then(|turn| turn.interaction_route);
+        .and_then(|turn| turn.interaction_route)
+        .or_else(|| {
+            state
+                .bridged_calls
+                .route(session_id, &request.invocation_id)
+        });
     let pending = PendingToolExchange {
         summary: PendingToolExchangeSummary {
             native_request: None,
@@ -3020,6 +3045,12 @@ pub async fn drop_background_exchanges(state: &ServerState, session_id: SessionI
 /// Resolve pending exchanges that no longer have any compatible connected consumer.
 pub async fn resolve_exchanges_without_consumers(state: &Arc<ServerState>) {
     resolve_exchanges_with_retention(state, |candidate| async move {
+        if state
+            .bridged_calls
+            .is_running(candidate.session_id, &candidate.request.invocation_id)
+        {
+            return Ok(true);
+        }
         crate::durable_interaction::retain_wait_on_detach(
             state,
             candidate.session_id,
@@ -3261,6 +3292,27 @@ pub async fn cancel_session_tool_exchanges(state: &ServerState, session_id: Sess
     }
     crate::xray_tools::exchanges_cleaned(state, session_id, removed_count);
     observation.finish("completed");
+}
+
+/// Close what an ended call of an external agent left open, and record that.
+///
+/// The call may have been withdrawn before its question was pending, or after an answer that it did
+/// not get any more. Its exchanges are therefore known from the call, not from the pending ones.
+pub async fn end_bridged_call(state: &ServerState, session_id: SessionId, invocation_id: &str) {
+    for exchange_id in state.bridged_calls.end(session_id, invocation_id) {
+        let resolution =
+            abort_tool_exchange(state, &exchange_id, ToolExchangeResolution::Cancelled).await;
+        crate::append_tool_exchange_resolved_event(
+            state,
+            session_id,
+            bcode_session_models::ToolExchangeResolutionEvent {
+                invocation_id: invocation_id.to_owned(),
+                exchange_id,
+                resolution,
+            },
+        )
+        .await;
+    }
 }
 
 /// Remove one pending exchange because its owning execution cancelled or lost its consumer.
@@ -4115,5 +4167,164 @@ mod permission_denial_tests {
                 .len()
                 < 512
         );
+    }
+}
+
+#[cfg(test)]
+mod bridged_call_tests {
+    use super::*;
+
+    async fn fixture() -> (Arc<ServerState>, SessionId) {
+        let state = Arc::new(crate::tests::test_server_state(
+            bcode_session::SessionManager::default(),
+        ));
+        let session = state
+            .sessions
+            .create_session(None, std::env::temp_dir())
+            .await
+            .unwrap();
+        (state, session.id)
+    }
+
+    fn question(exchange_id: &str) -> bcode_tool::ToolExchangeRequest {
+        bcode_tool::ToolExchangeRequest {
+            invocation_id: "bridged-call".to_owned(),
+            exchange_id: exchange_id.to_owned(),
+            producer_id: "bcode.question".to_owned(),
+            schema: "bcode.question.request".to_owned(),
+            schema_version: 1,
+            payload: serde_json::json!({}),
+            response_policy: bcode_tool::ToolExchangeResponsePolicy::Required,
+        }
+    }
+
+    /// The resolutions that the session recorded, by exchange.
+    async fn recorded_resolutions(
+        state: &ServerState,
+        session: SessionId,
+    ) -> Vec<(String, ToolExchangeResolution)> {
+        state
+            .sessions
+            .session_history(session)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                bcode_session_models::SessionEventKind::ToolExchangeResolved { event } => {
+                    Some((event.exchange_id, event.resolution))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_question_of_a_delegated_agent_surfaces_in_the_delegating_session() {
+        let (state, child) = fixture().await;
+        let (parent, call) = (SessionId::new(), bridged_call());
+        let route = bcode_session_models::ExecutionInteractionRoute {
+            version: 1,
+            destination_session_id: parent,
+        };
+        state
+            .bridged_calls
+            .begin(child, &call.id, Some(route.clone()));
+        let cancel = TurnCancelState::default();
+        let (broker,) = (crate::ServerExchangeBroker::new(
+            &state, child, &call, &cancel,
+        ),);
+        let mut asked = crate::InvocationExchangeBroker::request(&broker, question("asked"));
+        let listed = async {
+            loop {
+                if let [listed] = list_pending_tool_exchanges(&state).await.as_slice() {
+                    break listed.clone();
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let listed = tokio::select! {
+            answer = &mut asked => panic!("nobody answered: {answer:?}"),
+            listed = listed => listed,
+        };
+        assert_eq!(listed.session_id, child);
+        assert_eq!(listed.interaction_route, Some(route));
+        assert!(listed.is_addressed_to(parent));
+    }
+
+    #[tokio::test]
+    async fn an_ended_bridged_call_records_an_outcome_for_everything_it_asked() {
+        let (state, session) = fixture().await;
+        let call = bridged_call();
+        let cancel = TurnCancelState::default();
+        let (broker,) = (crate::ServerExchangeBroker::new(
+            &state, session, &call, &cancel,
+        ),);
+        let answer = |payload: &str| ToolExchangeResolution::Responded {
+            payload: serde_json::json!(payload),
+        };
+        state.bridged_calls.begin(session, &call.id, None);
+
+        // One got its answer.
+        let mut got = crate::InvocationExchangeBroker::request(&broker, question("got"));
+        poll_until_pending(&state, "got", &mut got).await;
+        assert!(complete_pending_tool_exchange(&state, "got", answer("yes")).await);
+        assert_eq!(
+            got.await,
+            bcode_tool::ToolExchangeResolution::Responded {
+                payload: serde_json::json!("yes"),
+            }
+        );
+
+        // One was answered, but its call was withdrawn before it saw that.
+        let mut missed = crate::InvocationExchangeBroker::request(&broker, question("missed"));
+        poll_until_pending(&state, "missed", &mut missed).await;
+        assert!(complete_pending_tool_exchange(&state, "missed", answer("late")).await);
+        state.pending_tool_exchanges.lock().await.remove("missed");
+        drop(missed);
+
+        // One was still open.
+        let mut open = crate::InvocationExchangeBroker::request(&broker, question("open"));
+        poll_until_pending(&state, "open", &mut open).await;
+        drop(open);
+
+        end_bridged_call(&state, session, &call.id).await;
+        assert_eq!(list_pending_tool_exchanges(&state).await, []);
+        let expected = [
+            ("got".to_owned(), answer("yes")),
+            ("missed".to_owned(), ToolExchangeResolution::Cancelled),
+            ("open".to_owned(), ToolExchangeResolution::Cancelled),
+        ];
+        assert_eq!(recorded_resolutions(&state, session).await, expected);
+        end_bridged_call(&state, session, &call.id).await;
+        assert_eq!(recorded_resolutions(&state, session).await, expected);
+    }
+
+    fn bridged_call() -> bcode_model::ToolCall {
+        bcode_model::ToolCall {
+            id: "bridged-call".to_owned(),
+            name: "question".to_owned(),
+            arguments: serde_json::Value::Null,
+        }
+    }
+
+    async fn poll_until_pending<T: std::fmt::Debug>(
+        state: &ServerState,
+        exchange_id: &str,
+        asked: &mut (impl Future<Output = T> + Unpin),
+    ) {
+        let pending = async {
+            while !state
+                .pending_tool_exchanges
+                .lock()
+                .await
+                .contains_key(exchange_id)
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            answer = asked => panic!("nobody answered: {answer:?}"),
+            () = pending => {}
+        }
     }
 }

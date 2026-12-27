@@ -341,47 +341,42 @@ pub enum InteractiveSurfaceEventOutcome {
 
 use bcode_plugin_sdk::interaction_application::{
     DURABLE_INTERACTION_VERSION, DurableInteractionInput, DurableInteractionOperation,
-    DurableInteractionQuery, DurableInteractionReceipt, DurableInteractionView,
-    InteractionApplication as _, InteractionControllerError,
+    DurableInteractionReceipt, DurableInteractionView, InteractionApplication as _,
+    InteractionControllerError,
 };
 
-/// Canonical evidence lookup. Only explicit Unsupported permits the legacy route.
+/// Canonical evidence lookup. `None` permits the legacy route: the exchange is pending in the daemon
+/// and has no durable record, like a question of an external agent.
 async fn discover_native_view(
+    client: &bcode_client::BcodeClient,
     consumer: &bcode_client::InteractionControllerConsumer,
     session_id: bcode_session_models::SessionId,
     exchange_id: &str,
 ) -> Result<Option<DurableInteractionView>, InteractionControllerError> {
-    let mut query = DurableInteractionQuery {
-        limit: 100,
-        after_event_sequence: None,
-        expected_generation: None,
-    };
-    loop {
-        let page = match consumer
-            .durable_controllers(session_id.to_string(), query.clone())
+    if let Some(view) = consumer
+        .find_durable_controller(session_id, exchange_id)
+        .await?
+    {
+        return consumer
+            .open_durable_controller(DURABLE_INTERACTION_VERSION, view.binding)
             .await
-        {
-            Err(InteractionControllerError::Unsupported) if query.expected_generation.is_none() => {
-                return Ok(None);
-            }
-            result => result?,
-        };
-        page.validate(&session_id.to_string(), &query)?;
-        if let Some(view) = page
-            .views
-            .into_iter()
-            .find(|view| view.binding.exchange_id == exchange_id)
-        {
-            return consumer
-                .open_durable_controller(DURABLE_INTERACTION_VERSION, view.binding)
-                .await
-                .map(Some);
-        }
-        let Some(after) = page.next_after_event_sequence else {
-            return Err(InteractionControllerError::Unavailable);
-        };
-        query.after_event_sequence = Some(after);
-        query.expected_generation = Some(page.generation);
+            .map(Some);
+    }
+    let pending = client
+        .list_pending_tool_exchanges()
+        .await
+        .map_err(|_| InteractionControllerError::Unavailable)?
+        .into_iter()
+        .find(|pending| pending.request.exchange_id == exchange_id)
+        .ok_or(InteractionControllerError::Unavailable)?;
+    // A durable exchange may have been committed since the first lookup, or belong to the session
+    // that routed it here. It never takes the legacy route.
+    match consumer
+        .find_durable_controller(pending.session_id, exchange_id)
+        .await?
+    {
+        Some(_) => Err(InteractionControllerError::Unavailable),
+        None => Ok(None),
     }
 }
 
@@ -846,9 +841,10 @@ impl InteractiveSurfaceState {
             .interaction_controller_consumer()
             .await
             .map_err(|error| request.transient(error.to_string()))?;
-        let Some(view) = discover_native_view(&consumer, session_id, request.interaction_id())
-            .await
-            .map_err(|error| request.controller_failure(error))?
+        let Some(view) =
+            discover_native_view(client, &consumer, session_id, request.interaction_id())
+                .await
+                .map_err(|error| request.controller_failure(error))?
         else {
             return Self::open_request_with_presentation(presentation, request, keymap)
                 .await
@@ -2490,6 +2486,173 @@ mod tests {
                 }),
             }
         );
+    }
+
+    #[cfg(unix)]
+    type PendingExchanges =
+        Arc<std::sync::Mutex<Vec<bcode_session_models::PendingToolExchangeSummary>>>;
+
+    /// A daemon with a session that has no durable interaction, whatever `pending` lists.
+    #[cfg(unix)]
+    async fn serve_ephemeral_exchanges(
+        listener: bcode_ipc::LocalIpcListener,
+        pending: PendingExchanges,
+    ) {
+        let digest = bcode_daemon_lifecycle::current_executable_identity()
+            .expect("test executable identity")
+            .1;
+        loop {
+            let mut stream = listener.accept().await.unwrap();
+            let (pending, digest) = (Arc::clone(&pending), digest.clone());
+            tokio::spawn(async move {
+                while let Ok(envelope) = bcode_ipc::recv_envelope(&mut stream).await {
+                    let response = match bcode_ipc::decode_request(&envelope.payload).unwrap() {
+                        bcode_ipc::Request::Hello { .. } => bcode_ipc::ResponsePayload::Hello {
+                            protocol_version: bcode_ipc::ProtocolVersion::current(),
+                            client_id: bcode_session_models::ClientId::new(),
+                            daemon: bcode_ipc::DaemonStatus {
+                                namespace: bcode_ipc::daemon_namespace(),
+                                protocol_version: u32::from(
+                                    bcode_ipc::ProtocolVersion::current().0,
+                                ),
+                                artifact_id: Some(bcode_ipc::ArtifactId::current()),
+                                executable_digest: Some(digest.clone()),
+                                build_fingerprint: bcode_ipc::BUILD_FINGERPRINT.to_owned(),
+                                storage_writer_epoch: Some(
+                                    bcode_session_models::CURRENT_SESSION_STORAGE_WRITER_EPOCH,
+                                ),
+                                session_event_schema_version: Some(
+                                    bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+                                ),
+                                state_location_id: Some(bcode_ipc::state_location_id()),
+                                ..Default::default()
+                            },
+                        },
+                        bcode_ipc::Request::DurableInteractionControllers { .. } => {
+                            bcode_ipc::ResponsePayload::DurableInteractionControllers {
+                                page: serde_json::from_value(serde_json::json!({
+                                    "generation": 1, "views": [], "next_after_event_sequence": null
+                                }))
+                                .unwrap(),
+                            }
+                        }
+                        bcode_ipc::Request::ListPendingToolExchanges => {
+                            bcode_ipc::ResponsePayload::PendingToolExchangeList {
+                                exchanges: pending.lock().unwrap().clone(),
+                            }
+                        }
+                        other => panic!("unexpected request {other:?}"),
+                    };
+                    let reply = bcode_ipc::response_envelope(
+                        envelope.request_id,
+                        &bcode_ipc::Response::Ok(response),
+                    )
+                    .unwrap();
+                    if bcode_ipc::send_envelope(&mut stream, &reply).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    fn private_listener() -> (
+        tempfile::TempDir,
+        bcode_ipc::IpcEndpoint,
+        bcode_ipc::LocalIpcListener,
+    ) {
+        // The transport refuses a socket below a directory that others can write to.
+        let directory = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let endpoint =
+            bcode_ipc::IpcEndpoint::unix_socket(directory.path().join("ipc/daemon.sock"));
+        let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
+        (directory, endpoint, listener)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pending_question_without_a_durable_record_opens_and_an_unlisted_one_is_retried() {
+        let plugin = bcode_plugin::StaticBundledPlugin::from_definition(
+            include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
+            bcode_question_plugin::plugin_definition,
+        );
+        let runtime = crate::plugin_tui::fixture::runtime(
+            &bcode_plugin::PluginSelection::all_enabled(),
+            &[plugin],
+        )
+        .unwrap();
+        let presentation =
+            crate::plugin_tui::PluginTuiPresentation::with_runtime_config_and_registries(
+                runtime,
+                bcode_config::TuiVisualAdapterConfig::default(),
+                std::collections::BTreeMap::from([(
+                    "bcode.question".to_owned(),
+                    Arc::new(bcode_question_plugin::question_tui_registry()),
+                )]),
+            )
+            .unwrap();
+        let session_id = bcode_session_models::SessionId::new();
+        let request = InteractiveSurfaceRequest::new(
+            "asked",
+            "bcode.question.inline",
+            serde_json::json!({"questions": [{
+                "header": null, "question": "Which way?",
+                "options": [{"label": "Right", "value": "right", "description": null}],
+                "control": "radio", "selection_mode": "single", "custom": false,
+                "custom_mode": "additional", "required": true
+            }]})
+            .to_string(),
+        );
+        let (_directory, endpoint, listener) = private_listener();
+        let pending = PendingExchanges::default();
+        let daemon = tokio::spawn(serve_ephemeral_exchanges(listener, Arc::clone(&pending)));
+        let client = bcode_client::BcodeClient::new(endpoint);
+        let keymap = BmuxKeyMap::from_config(&bcode_config::TuiConfig::default());
+        let open = || {
+            InteractiveSurfaceState::open_canonical_request_with_presentation(
+                &presentation,
+                &request,
+                &keymap,
+                &client,
+                session_id,
+                Arc::new(|_, _| {}),
+            )
+        };
+
+        // It may be a durable question that is not committed yet.
+        let Err(error) = open().await else {
+            panic!("an unlisted question opened");
+        };
+        assert!(!error.permanent);
+
+        pending
+            .lock()
+            .unwrap()
+            .push(bcode_session_models::PendingToolExchangeSummary {
+                interaction_route: None,
+                session_id,
+                request: bcode_session_models::ToolExchangeRequest {
+                    invocation_id: "bridged-call".to_owned(),
+                    exchange_id: "asked".to_owned(),
+                    producer_id: "bcode.question".to_owned(),
+                    schema: "bcode.question.request".to_owned(),
+                    schema_version: 1,
+                    payload: serde_json::json!({}),
+                    response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
+                },
+                background: false,
+                native_request: None,
+            });
+        let surface = open()
+            .await
+            .unwrap_or_else(|error| panic!("the pending question did not open: {error:?}"));
+        assert_eq!(surface.interaction_id(), "asked");
+        assert!(!surface.is_canonical());
+        daemon.abort();
     }
 
     #[tokio::test]

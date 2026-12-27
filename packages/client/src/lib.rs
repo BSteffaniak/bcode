@@ -11689,6 +11689,56 @@ impl InteractionControllerConsumer {
         .await
     }
 
+    /// Find the committed durable view of `exchange_id` in `session_id`.
+    ///
+    /// A durable exchange is committed before the daemon lists it as pending. So `None` for one that
+    /// was listed before this call means that it only waits in the daemon, and is answered there.
+    ///
+    /// # Errors
+    /// As [`Self::durable_controllers`], except that a session without durable hosting has no view.
+    pub async fn find_durable_controller(
+        &self,
+        session_id: SessionId,
+        exchange_id: &str,
+    ) -> Result<
+        Option<bcode_plugin_sdk::interaction_application::DurableInteractionView>,
+        bcode_plugin_sdk::interaction_application::InteractionControllerError,
+    > {
+        use bcode_plugin_sdk::interaction_application::{
+            DurableInteractionQuery, InteractionControllerError,
+        };
+        let mut query = DurableInteractionQuery {
+            limit: 100,
+            after_event_sequence: None,
+            expected_generation: None,
+        };
+        loop {
+            let page = match self
+                .durable_controllers(session_id.to_string(), query.clone())
+                .await
+            {
+                Err(InteractionControllerError::Unsupported)
+                    if query.expected_generation.is_none() =>
+                {
+                    return Ok(None);
+                }
+                page => page?,
+            };
+            if let Some(view) = page
+                .views
+                .into_iter()
+                .find(|view| view.binding.exchange_id == exchange_id)
+            {
+                return Ok(Some(view));
+            }
+            let Some(after) = page.next_after_event_sequence else {
+                return Ok(None);
+            };
+            query.after_event_sequence = Some(after);
+            query.expected_generation = Some(page.generation);
+        }
+    }
+
     /// Open one pending exchange on this retained caller connection.
     /// # Errors
     /// Returns normalized authorization, compatibility, lifecycle or transport failure.

@@ -9,6 +9,7 @@ mod admission;
 mod application;
 mod assistance;
 mod auth_inspection;
+mod bridged_calls;
 mod canonical;
 pub(crate) mod configuration_views;
 mod context;
@@ -80,6 +81,7 @@ pub use auth_inspection::{
     HarnessAuthAdmissionEvidence, HarnessNativeLoginState, InspectedHarnessAuth,
     validate_client_terminal,
 };
+pub use bridged_calls::BridgedCalls;
 pub use canonical::CanonicalHarnessStore;
 pub use history::canonical_history;
 pub use native_approvals::Delivery;

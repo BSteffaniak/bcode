@@ -314,6 +314,62 @@ impl Cli {
         cli
     }
 
+    /// A fixture whose only harness is Antigravity, played by that plugin's own offline `agy`.
+    #[cfg(all(
+        feature = "static-bundled-harness-plugin",
+        feature = "static-bundled-antigravity-harness-plugin",
+        feature = "static-bundled-question-plugin"
+    ))]
+    fn antigravity() -> Self {
+        let mut cli = Self::new("multi_turn");
+        let executable = cli.root.path().join("offline-agy");
+        let source = include_str!(
+            "../../../plugins/antigravity-harness-plugin/tests/fixtures/acp_server.py"
+        );
+        let (_, body) = source.split_once('\n').unwrap();
+        fixture_executable::link_warm_executable(
+            &format!("#!{}\n{body}", fixture_python::python().display()),
+            &["--version"],
+            &executable,
+        );
+        cli.instance = json!({"instance_id":"offline-agy","plugin_id":"bcode.antigravity-harness",
+            "executable":executable,"config_namespace":cli.native,
+            "auth":{"provider_id":"bcode.antigravity","profile":"native",
+                "credential_namespace":cli.native,"custody":"native_managed"}});
+        // JSON string literals are valid TOML basic strings for these paths.
+        let quoted = |value: &Value| value.to_string();
+        let (executable, namespace) = (
+            quoted(&cli.instance["executable"]),
+            quoted(&cli.instance["config_namespace"]),
+        );
+        std::fs::write(
+            &cli.config,
+            format!(
+                r#"[plugins]
+default = "none"
+enabled = ["bcode.antigravity-harness", "bcode.harness", "bcode.question"]
+
+[plugins.config."bcode.harness".instances.offline-agy]
+enabled = true
+
+[plugins.config."bcode.harness".instances.offline-agy.instance]
+instance_id = "offline-agy"
+plugin_id = "bcode.antigravity-harness"
+executable = {executable}
+config_namespace = {namespace}
+auth = {{ provider_id = "bcode.antigravity", profile = "native", credential_namespace = {namespace}, custody = "native_managed" }}
+
+[plugins.config."bcode.antigravity-harness".instances.offline-agy]
+executable = {executable}
+gemini_dir = {namespace}
+exact_version = "1.5.15"
+"#
+            ),
+        )
+        .unwrap();
+        cli
+    }
+
     /// Save the installation in Bcode's local registration state with `version`.
     #[cfg(feature = "static-bundled-harness-plugin")]
     fn register(&self, version: &str) {
@@ -1799,6 +1855,90 @@ fn a_native_question_is_listed_and_answered_from_any_directory() {
     cli.await_effect("respond");
     let listed = person.run(&["interaction", "list", "--json"]);
     assert_eq!(listed.value, json!([]));
+    cli.stop();
+}
+
+/// An external agent without a question tool of its own asks with Bcode's. The question is listed
+/// and answered like a native one, and its form closes when the agent withdraws the call.
+#[test]
+#[cfg(all(
+    feature = "static-bundled-harness-plugin",
+    feature = "static-bundled-antigravity-harness-plugin",
+    feature = "static-bundled-question-plugin"
+))]
+fn a_question_of_bcodes_tool_is_answered_or_closes_with_its_call() {
+    let cli = Cli::antigravity();
+    let person = Elsewhere::new(&cli);
+    let question = json!({"questions":[{"question":"Which way?",
+        "options":[{"label":"Left"},{"label":"Right"}]}]});
+    let listed = || person.run(&["interaction", "list", "--json"]);
+    let asked = |session: &str| {
+        cli.await_activity(session, |states| states.contains(&"input_wait"));
+        let open = listed();
+        let [asked] = open.value.as_array().unwrap().as_slice() else {
+            panic!("one question waits: {}", open.output);
+        };
+        assert_eq!(asked["session_id"], session);
+        assert_eq!(
+            asked["request"]["payload"]["questions"][0]["question"],
+            "Which way?"
+        );
+        asked["request"]["exchange_id"].as_str().unwrap().to_owned()
+    };
+
+    let started = cli.run(
+        &cli.config,
+        &[
+            "session",
+            "start",
+            "--harness=offline-agy",
+            "--model=gemini-4-neon-high",
+            "--cwd",
+            cli.root.path().to_str().unwrap(),
+            "--json",
+            &format!("TRIGGER_MCP_WITHDRAWN_CALL:question:{question}"),
+        ],
+    );
+    assert!(started.ok, "{} {}", started.output, cli.daemon_warnings());
+    let session = started.value["session_id"].as_str().unwrap();
+    asked(session);
+    std::fs::write(cli.native.join("WITHDRAW_CALL"), "").unwrap();
+    // The turn goes on, so that only the end of the call can close the form.
+    cli.await_activity(session, |states| {
+        assert!(!at_rest(states), "the turn ended: {states:?}");
+        !states.contains(&"input_wait")
+    });
+    assert_eq!(listed().value, json!([]));
+    std::fs::write(cli.native.join("END_TURN"), "").unwrap();
+    cli.await_activity(session, at_rest);
+
+    let message = format!("TRIGGER_MCP_CALL:question:{question}");
+    let sent = cli.run(&cli.config, &["send", session, &message, "--json"]);
+    assert!(sent.ok, "{} {}", sent.output, cli.daemon_warnings());
+    let exchange = asked(session);
+    let payload = person.1.join("answer.json");
+    std::fs::write(
+        &payload,
+        r#"{"status":"answered","questions":[{"question_index":0,"selected":["Right"]}]}"#,
+    )
+    .unwrap();
+    let answered = person.run(&[
+        "interaction",
+        "respond",
+        &exchange,
+        "--payload",
+        payload.to_str().unwrap(),
+    ]);
+    assert!(answered.ok, "{} {}", answered.output, cli.daemon_warnings());
+    cli.await_activity(session, at_rest);
+    assert_eq!(listed().value, json!([]));
+    let history = cli.run(&cli.config, &["harness", "history", session]);
+    assert!(
+        history.output.contains("MCP_OK:False"),
+        "{}",
+        history.output
+    );
+    assert!(history.output.contains("Right"), "{}", history.output);
     cli.stop();
 }
 
