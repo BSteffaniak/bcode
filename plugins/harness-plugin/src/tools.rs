@@ -527,6 +527,10 @@ pub async fn managed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delegation::CallFailure;
+    use crate::test_host::{TestHost, now};
+    use bcode_plugin_sdk::managed_session::ManagedSessionCall;
+
     #[test]
     fn exact_preparation_binds_operation_and_payload() {
         let input = json!({"submission_id":"retained", "generation":2});
@@ -551,26 +555,6 @@ mod tests {
             assert!(operation(&definition.name).is_ok());
         }
         assert!(operation("harness.auth_continue").is_err());
-    }
-
-    /// A host that refuses every operation, remembering which one was asked of which route.
-    #[derive(Debug, Default)]
-    struct RefusingHost(std::sync::Mutex<Vec<(String, Option<String>)>>);
-
-    impl bcode_plugin_sdk::ProductHostBridge for RefusingHost {
-        fn request(
-            &self,
-            request: &ServiceBridgeRequest,
-        ) -> Result<ServiceBridgeResponse, bcode_plugin_sdk::ServiceBridgeError> {
-            let ServiceBridgeRequest::InvokeService(call) = request;
-            self.0
-                .lock()
-                .unwrap()
-                .push((call.operation.clone(), call.route_id.clone()));
-            Ok(ServiceBridgeResponse::Service(
-                ToolInvocationServiceResolution::Unsupported,
-            ))
-        }
     }
 
     const CHILD: &str = "062eb7ca-1970-4e5c-9f2e-43121a388b11";
@@ -610,12 +594,8 @@ mod tests {
                 None,
             ),
         ] {
-            let host = std::sync::Arc::new(RefusingHost::default());
-            let mut context = crate::configuration::tests::context(Value::Null);
-            context.bridge = bcode_plugin_sdk::ServiceBridge::from_owned(
-                host.clone(),
-                bcode_plugin_sdk::ServiceCancellation::default(),
-            );
+            let host = TestHost::replying(|_| Err(CallFailure::Host("refused".into())));
+            let context = crate::configuration::tests::context(Value::Null);
             let name = format!("harness.{operation}");
             let mut request = ToolPreparationRequest {
                 invocation: bcode_tool::ToolInvocationDescriptor {
@@ -623,28 +603,32 @@ mod tests {
                     tool_name: name.clone(),
                     arguments: call(&kind, session_id, parent),
                 },
-                host_context: vec![bcode_tool::ToolHostContextEntry {
-                    schema: bcode_tool::TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA.into(),
-                    schema_version: 1,
-                    payload: json!([{"route_id":"host-route",
-                        "interface_id":MANAGED_SESSION_INTERFACE_ID,"operations":[operation]}]),
-                }],
+                host_context: Vec::new(),
             };
             let prepared = prepare(&context, &request).expect(operation);
-            let refused = invoke_prepared(
-                &context,
-                ToolInvocationRequest {
+            let refused = now(invoke_prepared(
+                &host,
+                &ServiceCancellation::default(),
+                &ToolInvocationRequest {
                     tool_call_id: "call".into(),
                     name,
                     arguments: request.invocation.arguments.clone(),
                     preparation_descriptor: prepared.descriptor,
                 },
-            )
+            ))
             .expect_err("this host refuses");
             assert_eq!(refused.service_code(), Some("managed_session_unavailable"));
+            let [(asked, sent)] = &host.calls()[..] else {
+                panic!("the host is asked once");
+            };
+            assert_eq!(asked, operation);
+            let typed = |call: Value| serde_json::from_value::<ManagedSessionCall>(call).unwrap();
+            let asked_for = request.invocation.arguments["request_json"]
+                .as_str()
+                .unwrap();
             assert_eq!(
-                *host.0.lock().unwrap(),
-                [(operation.to_owned(), Some("host-route".to_owned()))]
+                typed(sent["call"].clone()),
+                typed(serde_json::from_str(asked_for).unwrap())
             );
 
             // Input of another shape is refused for what is wrong with it.
