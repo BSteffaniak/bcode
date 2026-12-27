@@ -387,6 +387,17 @@ impl Settings {
             .unwrap_or_default()
     }
 
+    /// Whether a target is configured for any new machine, so that what the settings say of
+    /// providers does not tell where one goes.
+    #[cfg(feature = "tui")]
+    pub fn names_a_target(&self) -> bool {
+        let profiles = self.profiles.values().map(|profile| &profile.settings);
+        let mut levels = std::iter::once(&self.general).chain(profiles);
+        let mut projects = self.placement.projects.values();
+        levels.any(|level| level.contains_key("target"))
+            || projects.any(|project| project.target.is_some())
+    }
+
     /// What a profile's work needs, and what all work needs.
     pub fn needs(&self, profile: Option<&str>) -> [NeedConfig; 2] {
         let of = |settings: &Table| typed(settings).map_or_default(|settings| settings.need);

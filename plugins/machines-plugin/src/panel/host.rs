@@ -429,14 +429,16 @@ fn makers(providers: &[Known]) -> Vec<Maker> {
 fn configured(settings: &Settings, makers: &[Maker]) -> Vec<Configured> {
     let profiles = settings.profiles().map(|(name, _)| Some(name));
     let only = makers.iter().filter(|one| one.ready).count() == 1;
+    let names_a_target = settings.names_a_target();
     let mut configured = Vec::new();
     for profile in profiles.chain([None]) {
         let Ok(usual) = settings.unplaced(profile) else {
             continue;
         };
         for maker in makers {
-            // Without a name the only one is taken, with the size that is set for no provider.
-            let named = usual.provider.is_some() || !(only && maker.ready);
+            // Without a name the only one is taken, with the size that is set for no provider. A
+            // target may lead elsewhere than the form shows.
+            let named = usual.provider.is_some() || names_a_target || !(only && maker.ready);
             let Ok(placed) = settings.placed(profile, &maker.id, false, named) else {
                 continue;
             };
@@ -480,8 +482,11 @@ fn choices(settings: &Settings, makers: &[Maker]) -> Choices {
     };
     let profile = settings.profile(None).ok().flatten();
     let placed = settings.unplaced(profile.as_deref()).ok();
+    let (target, _) = settings.usual_place(profile.as_deref(), None);
+    let of_target = target.and_then(|name| settings.placement.targets.get(&name));
+    let of_target = of_target.map(|target| target.provider.clone());
     Choices {
-        usual_provider: placed.and_then(|placed| placed.provider),
+        usual_provider: placed.and_then(|placed| placed.provider).or(of_target),
         last_provider: None,
         configured: configured(settings, makers),
         project: None,
@@ -725,6 +730,27 @@ mod tests {
         // Of several nobody knows whose size it is.
         let both = [maker("one", true), maker("two", true)];
         assert_eq!(size(&both), (true, None, 2.0));
+    }
+
+    #[test]
+    fn a_target_in_the_settings_leads_nowhere_else_than_the_form_shows() {
+        let targets = "
+            [placement.targets.near]
+            provider = \"two\"
+        ";
+        let alone = [maker("one", true), maker("two", false)];
+        let named = |text: &str| {
+            let choices = chosen(&format!("{text}\n{targets}"), &alone);
+            let all: Vec<_> = choices.configured.iter().map(|one| one.named).collect();
+            (choices.usual_provider, all)
+        };
+        let two = Some("two".to_owned());
+        assert_eq!(named(""), (None, vec![false, true]));
+        assert_eq!(named("target = \"near\""), (two, vec![true; 2]));
+        let profile = "[profiles.heavy]\ntarget = \"near\"";
+        assert_eq!(named(profile), (None, vec![true; 4]));
+        let project = "[placement.projects.\"github.com/me/web\"]\ntarget = \"near\"";
+        assert_eq!(named(project), (None, vec![true; 2]));
     }
 
     #[test]
