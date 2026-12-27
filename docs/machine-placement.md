@@ -345,26 +345,24 @@ no list of commands: the one place that hands out a connection does it, so that 
   when they are over and it still runs.
 * When a limit forbids it, a person who typed the command gets a warning, and an agent is refused.
 
-This is no protection from an agent that keeps its sprite awake on purpose. What that costs is counted as soon as the
-service tells it.
+This is no protection from an agent that keeps its sprite awake on purpose.
 
 #### The formula
 
 For a limit `most` in one unit and period, on some targets:
 
 ```text
-counted   what the service tells for all machines of its kind, from the period's start to `as_of`;
-          without that, what Bcode's machines on these targets used in the period up to now
+counted   what Bcode's machines on these targets used in the period up to now
 still     for each of Bcode's machines and reservations on these targets, the most that it can still cost
-          from `as_of` (or now) to its end or the period's end, whichever is first,
-          and its kept disk from its end to the period's end;
-          for one that ended or fell asleep after `as_of`, what it used since then
+          from now to its end or the period's end, whichever is first,
+          and its kept disk from its end to the period's end
 passes    when  counted + still + the most of the new start  <=  most - what is kept for urgent work
 ```
 
-* **The service's number counts** only when the limit covers all targets of that provider, and `since` is the start of
-  the limit's period, and `also_includes` nothing else: a server for 300 USD on the same bill must not use up a limit of
-  20 for machines. A limit over several providers takes it for each one that has it. Else it is only shown.
+* **What a service charges** can take the place of `counted` once a provider tells it. It then counts only when the
+  limit covers all targets of that provider and the same period, and nothing else is in it: a server for 300 USD on the
+  same bill must not use up a limit of 20 for machines. As services are late, `still` then begins at the time up to
+  which they counted.
 * **What a plan pays for** is no money and counts in hours. When it is used up midway, the rest is money: with 3 hours
   left and 8 needed, 5 count at the usual rates. `within_plan` refuses such a start.
 * **Disks count in full**, by `disk_bytes`, as an agent can fill them. Where that size is not known, a
@@ -373,8 +371,7 @@ passes    when  counted + still + the most of the new start  <=  most - what is 
   of the target then tells it, or 0 where it is free.
 * **A machine that runs past the period's end** is split there. Each part must pass in its own period, so the next one
   begins with what is already promised in it.
-* **Other computers** are in `counted` when the service tells it, but what their machines will still cost is not. A
-  limit holds for what this computer starts, and the lines call the rest estimated.
+* **Other computers** are not in `counted`. A limit holds for what this computer starts, and the lines say so.
 
 In numbers, with 20 USD a month on Sprites of which 5 are for urgent work, on the 21st, with ten days (240 hours) left.
 A `default` sprite can fill a disk of 100 GB, whatever the work needs. So it costs at most 4 × 0.0385 + 8 × 0.021875 +
@@ -382,14 +379,14 @@ A `default` sprite can fill a disk of 100 GB, whatever the work needs. So it cos
 
 | | USD |
 | --- | --- |
-| `counted`: for all computers, as of 10:00, should Fly.io tell it | 8.00 |
+| `counted`: what Bcode's machines used up to now, 10:00 | 8.00 |
 | `still`: `web-1` ends at 14:00, 4 h × 0.3973 | 1.59 |
 | `still`: its disk after that, until the month ends | 0.66 |
 | the new start: 8 h × 0.3973, then its disk | 3.84 |
 | together, rounded at the end, at most 15.00: it passes | **14.08** |
 | the same start once more, so only with `--urgent` | 17.92 |
 
-Taking the higher of what the service counts and what is reserved would have allowed both. A start of 8 hours at 22:00
+Taking the higher of what was used and what is reserved would have allowed both. A start of 8 hours at 22:00
 on the last day costs 2 × 0.3973 = 0.79 this month and 6 × 0.3973 = 2.38 in the next, plus its disk there.
 
 **`within_plan`** goes by what is left, which falls while machines run, so only what is still to come is subtracted, and
@@ -472,7 +469,10 @@ From `made` on, the machine counts as [above](#what-counts-at-once) until it is 
   Setting up can be repeated, so whoever finds `made` without a process goes on there. When it fails twice, or needs a
   terminal, a message and `status` say what is missing and that the machine costs money until its end.
 * **"Not found" is certain after that time**, also when the provider never heard of the attempt. Until then the provider
-  says when to ask again, at most ten minutes after it.
+  says when to ask again. How long it allows for what its service shows late is its own choice.
+* **Bcode does not trust that alone.** It waits that margin by a clock that never jumps too, as the time of the computer
+  may be set meanwhile. And it looks for refused attempts for a day more: a machine that a failing service shows late
+  is deleted, and a message says so.
 * **The next target is tried only when it is certain that no machine was made.** A lost answer is not a refusal.
   Without `machine-attempts/v1` every failure is unclear: Bcode stops, names the provider, and creates nothing else for
   this task.
@@ -510,213 +510,35 @@ the rules decide again, also from free to paid, within the limits. The message s
 
 ## New interfaces
 
-Four, all optional and beside the published ones. `machine-allowances/v1` already tells what a plan has left and
+Three, all optional and beside the published ones. `machine-allowances/v1` already tells what a plan has left and
 when it renews, and `machine-sleep/v1` which machines sleep. Both stay as they are.
 
 A published interface cannot gain even an optional field. So words that may grow are text with a stated meaning, and
 a client treats one that it does not know as the careful case.
 
-```text
-/// What sizes have and cost, and how their machines end. It may ask the service.
-interface machine-sizes {
-    record rate {
-        /// What an hour is charged for: `time`, or one `processor`, or one GB (10^9 bytes) of
-        /// `memory` or `disk` in use. With any other word only `at_most` of the price is known.
-        what: string,
-        amount: f64,
-    }
+Their contract is
+[`machine-provider.bpdl`](../packages/machines/models/bpdl/machine-provider.bpdl), which says what each field means:
 
-    /// What a machine costs.
-    record price {
-        /// Such as `USD`.
-        unit: string,
-        /// All that is charged while it is awake, except what `not_included` names. Empty is free.
-        awake: list<rate>,
-        /// While it sleeps or is off. Absent when that is not known.
-        @default asleep: list<rate>?,
-        /// How much an hour takes from the plan, in the unit of `machine-allowances`. Absent when
-        /// the plan does not pay for it.
-        @default plan_per_hour: f64?,
-        /// What is charged besides, in a few words, such as `traffic`.
-        @default not_included: string?,
-        /// The most that an awake hour can cost, with everything. Of what has no bound, such as
-        /// traffic, it has what heavy work needs, and `not_included` names it.
-        @default at_most: f64?,
-        /// Time is charged in steps of so many seconds, such as 3600 for each started hour.
-        @default step_seconds: u64?,
-        /// The least time that is charged.
-        @default least_seconds: u64?,
-        /// Absolute UNIX-seconds time until which these prices hold. Absent when they are fixed.
-        @default holds_until: u64?,
-    }
+| Interface | Asked for | Tells |
+| --- | --- | --- |
+| `machine-sizes` | a project or what is worked on | Each size with what it has, its price, and whether the service may end it early. Who ends machines, where they would be made, and for which repositories that place is. |
+| `machine-room` | a size, and the same place | The pools that a machine takes from: how much there is, is taken, and waits. |
+| `machine-attempts` | one named attempt | `create-once` makes a machine at most once. `find-attempt` says what became of it: made, refused, or not certain until a time. |
 
-    /// One size. What is absent is not known.
-    record size {
-        /// As in `machine-offers`.
-        value: string,
-        @default processors: u32?,
-        @default memory_bytes: u64?,
-        @default disk_bytes: u64?,
-        /// Such as `linux` or `macos`.
-        @default system: string?,
-        /// Such as `x86_64` or `aarch64`.
-        @default architecture: string?,
-        @default price: price?,
-        /// Why the service may take the machine away before its end, such as `spot capacity`.
-        @default may_end_early: string?,
-    }
+What an account is **charged** gets an interface of its own, `machine-spending`, with the first provider that serves
+it. Services differ in the period that they count, in how late they are, and in what else is on the bill, so it is
+written when a real one can prove it.
 
-    /// As in `machine-create-request`.
-    @strict
-    record sizes-request {
-        @default project: string?,
-        @default origin: string?,
-    }
-
-    record size-list {
-        /// The usual one first.
-        sizes: list<size>,
-        /// What happens at the end of `lifetime_seconds`, also while the user's computer is off.
-        /// `stops`: the service stops or removes the machine. `sleeps`: it has no end, but sleeps
-        /// when nothing keeps it awake, and nothing of the provider does so past the time in
-        /// `$HOME/.local/state/bcode/ends` on the machine: absolute UNIX seconds in decimal, by the
-        /// machine's own clock, whatever `XDG_STATE_HOME` says. Absent, or another word: nothing.
-        @default ends: string?,
-        /// Where `create` would make a machine for this request.
-        @default project: string?,
-        /// The only repository that may be worked on there, such as `github.com/me/web`.
-        @default only_for: string?,
-    }
-
-    command sizes(request: sizes-request) -> size-list;
-}
-
-/// Whether another machine can run.
-interface machine-room {
-    @strict
-    record room-request {
-        @default size: string?,
-        @default project: string?,
-    }
-
-    /// Something else that takes from the same pool.
-    record other-use {
-        /// Such as `CI`.
-        what: string,
-        used: f64,
-        /// How much more waits for it.
-        waiting: f64,
-    }
-
-    /// Something of which there is only so much. What is absent is not known.
-    record pool {
-        /// The same for all sizes and projects that share it.
-        id: string,
-        /// What it is, for people, such as `macOS jobs of me`.
-        title: string,
-        /// `machines`, `processors`, `memory` (GB), or another word.
-        unit: string,
-        /// How much a machine of this size takes.
-        takes: f64,
-        @default most: f64?,
-        /// What everything takes now, also what Bcode did not make.
-        @default used: f64?,
-        /// Whether `used` has all of it. Otherwise it is at least that.
-        complete: bool,
-        /// How much more could start now, for a service that only tells that.
-        @default free: f64?,
-        @default others: list<other-use>,
-    }
-
-    record room {
-        /// Every one of them must have room. The narrowest first.
-        pools: list<pool>,
-        @default wait_seconds: u64?,
-    }
-
-    command room(request: room-request) -> room;
-}
-
-/// What the account is charged for machines of this provider's kind, as the service counts it, also
-/// for those that Bcode did not make.
-interface machine-spending {
-    @strict
-    record spending-request {
-        /// Absolute UNIX-seconds time from which to count. The service may only know its own period.
-        since: u64,
-    }
-
-    record spending {
-        /// From when it really counts, and up to when. Services may be late.
-        since: u64,
-        as_of: u64,
-        /// What else is in the amounts and cannot be left out, in a few words, such as `all
-        /// products of the account`. They are only shown then, and never count for a limit.
-        @default also_includes: string?,
-        /// Without what a plan pays for.
-        amounts: list<machine-care.machine-amount>,
-    }
-
-    command spending(request: spending-request) -> spending;
-}
-
-/// Creating a machine at most once, and saying for certain when none was made.
-interface machine-attempts {
-    record refusal {
-        /// `full`: no place now, later it may work. `limit`: one of the account. `down`: the
-        /// service does not work now. `impossible`: this machine cannot be made there. `none`:
-        /// there is no machine of this attempt, and none will come. `unsupported`: an attempt
-        /// could not be recognised here, but `create` works. Any other word counts as `impossible`.
-        reason: string,
-        message: string,
-        @default retry_after_seconds: u64?,
-    }
-
-    @strict
-    record attempt-request {
-        /// Up to 64 letters, digits and `-`, never used for another machine.
-        attempt: string,
-        /// Absolute UNIX-seconds time after which nothing may create it any more.
-        create_before: u64,
-        machine: machine-provider.machine-create-request,
-        /// Snapshot to create it from.
-        @default snapshot: string?,
-    }
-
-    @strict
-    record attempt-name {
-        attempt: string,
-        /// As it was asked for: the provider may never have heard of the attempt.
-        create_before: u64,
-        /// What `create-once` was given, by which it may be found.
-        name: string,
-        @default project: string?,
-    }
-
-    /// Exactly one of them. With `refused` there is no machine, and none will come of it.
-    record attempt-result {
-        @default made: machine-provider.machine?,
-        @default refused: refusal?,
-        /// Not certain before this absolute UNIX-seconds time, which is at most ten minutes after
-        /// `create_before`. Ask again then.
-        @default unclear_until: u64?,
-    }
-
-    /// Create a machine. It is asked for once with each attempt, and later only looked for. An
-    /// error means the same as `unclear_until`.
-    command create-once(request: attempt-request) -> attempt-result;
-
-    /// What became of an attempt. An error only means that the service could not be asked.
-    command find-attempt(request: attempt-name) -> attempt-result;
-}
-```
+**The place is chosen once.** `sizes` tells the `project` where a machine would be made. Bcode keeps it with the start
+and passes it on to `room`, `create-once` and `find-attempt`, so that all are about the same place, also when you take
+it off the provider's list meanwhile.
 
 How a provider recognises an attempt is its own matter, but by the attempt's own name, never by the machine's name and
 the time: two computers may start the same name at once. The contract tests lose an answer on purpose, crash before
 asking, ask while another process still waits, and delete the machine, and expect one machine or none.
 
 Providers are asked beside each other, for at most 5 seconds. Sizes are kept for an hour or until their price ends, room
-for 20 seconds, spending and allowance for a minute. When a provider is slow or fails, its last answer counts for ten
+for 20 seconds, the allowance for a minute. When a provider is slow or fails, its last answer counts for ten
 more minutes and is shown with its age. After that it is not known.
 
 ### Prices and limits
@@ -749,25 +571,25 @@ and the line says "at least 15 of 20". A wrong guess there costs waiting and no 
 | | boat | github | sprites | a cloud with spot prices |
 | --- | --- | --- | --- | --- |
 | `ends` | `stops` | `stops` | `sleeps`; its watcher obeys `ends` | `stops`, by a timer that is set as it starts |
-| price | fixed; the plan by the hour | free where the repository is public, else not known | processor, memory, disk; `asleep` disk; `not_included` write requests; `at_most` | `time`, `holds_until`, `step_seconds`; `at_most` is the highest price that is offered; `may_end_early` |
+| price | as boat tells it, fixed; the plan by the hour; sizes that the plan lacks are left out | free where the repository is public, else not known | processor, memory, disk; `asleep` disk; `not_included` write requests; `at_most` | `time`, `holds_until`, `step_seconds`; `at_most` is the highest price that is offered; `may_end_early` |
 | pools | machines, where boat tells the most | all jobs of the owner, before that the macOS ones for a macOS size; not complete, `most` not known | none told | processors of the account |
-| spending | where boat tells | no | to be checked; the plugin reads the use of one sprite, not of the account | days late, by `as_of`; `also_includes` where the bill has other products |
 | attempt found by | a label | the run's name | `external_group_id` | a tag |
 | a lost answer | certain 5 minutes after `create_before` | the same, as a run may appear late | the same: a unique name prevents two sprites, not a late one | the same |
 
-* **boat:** a money limit holds: the price is fixed and boat ends the machine. Machines of other computers lower `left`.
+* **boat:** a money limit holds: the price is fixed and boat ends the machine. Machines of other computers lower
+  `left`. Limits for a time count Bcode's own records, which do not have other computers.
 * **github:** in a public repository it is free and passes. In a private one the price is not known, so a limit in money
   removes the target until you give it a `price`. The run's name gets a new input `attempt` of `machine.yml`.
   Workflows that you have already are yours and lack it: `create-once` answers `unsupported` and names the command that
   shows the new one, and Bcode uses `create`, where a failure is unclear.
 * **sprites:** 20 USD a month hold for eight hours that become thirty: at the end the watcher takes no lease, the
   sprite sleeps, and going on reserves again. Write requests (0.005 USD for a thousand) have no bound, so `at_most`
-  has a margin for them, and the lines name them. Unless Fly.io tells what all sprites cost, Bcode's own records
-  count, which do not have other computers. The attempt is in `external_group_id`, which the plugin sends today and
+  has a margin for them, and the lines name them. Bcode's own records count, which do not have other computers. The
+  attempt is in `external_group_id`, which the plugin sends today and
   the limited token allows. A copy takes that of its source, so `create-once` answers `unsupported` for one.
 * **spot:** the price of the next hour is unknown, and `at_most` makes a limit hold. The machine can go at any time,
   so a target there needs a store. What was saved last, up to ten minutes ago, is what moves on.
-* ssh: none of the four, as `create` makes no machine.
+* ssh: none of the three, as `create` makes no machine.
 
 A provider with only `machine-provider/v1` can be a target too. Give it a `price`, and `need` nothing firm that
 it cannot tell. Its limits are estimates, as nobody tells how its machines end.
@@ -857,7 +679,7 @@ sleep in the rest. Here Sprites cost 8 × (1.6 × 0.0385 + 4 × 0.021875 + 20 ×
 ## Order of work
 
 1. This document.
-2. The four interfaces in boat and github, why ssh has none, and the contract tests. Sprites follow on their branch.
+2. The three interfaces in boat and github, why ssh has none, and the contract tests. Sprites follow on their branch.
 3. `task "PROMPT"`, `open` and `create` without a name, `--on`, and the order without any rules. Targets, need from
    flags and configuration, the size by that need, ends and hard rules, `order`, reservations, records, `place`, and
    their use in `extend`, `start` and when work moves on, with the choice before the pause. When all is full, `ask`

@@ -164,6 +164,18 @@ abilities, or of the commands of `bcode machine`.
 | Logs: `logs` | – | added, commands of 24 hours | added, the run's steps and log | No: `run` shows its own |
 | Delete | present | present | present | takes it off the list |
 
+For the choice of a place:
+
+| Interface | boat | github | ssh |
+| --- | --- | --- | --- |
+| `machine-sizes/v1` | Processors, memory, disk and price of the sizes that the plan has. The price is boat's own answer. A machine stops at its end. | The usual runners, which are larger in a public repository, and free there. Elsewhere the price is not known. A machine stops at its end. | No |
+| `machine-room/v1` | Running machines of the account and the most there can be, complete | Jobs of the owner in the repositories in use, and those on macOS apart. GitHub tells no limit and no jobs of other repositories. | No |
+| `machine-attempts/v1` | By a label. A copy that boat does not rename keeps its first name | By the name of the run, with a workflow that has the input `attempt` | No |
+
+**Why `ssh` has none of them.** They are about a machine that is made: which size to take, whether there is a
+place, what it costs, and whether it was made. Here `create` only adds a computer that exists. It has no sizes,
+nobody charges for it, and adding it again finds it on the list.
+
 ### Commands of boat's tool
 
 | Command | Here |
