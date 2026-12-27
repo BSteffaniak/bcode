@@ -350,6 +350,8 @@ pub struct BmuxApp {
     child_cursors: BTreeMap<SessionId, Option<SessionId>>,
     session_id: Option<SessionId>,
     selected_auth_profile: Option<String>,
+    /// The skill that sets the model, as of the last model status.
+    model_skill: Option<String>,
     selected_context_format_version: Option<u16>,
     selected_compatibility_key: Option<String>,
     current_agent_accent: Option<String>,
@@ -578,6 +580,7 @@ impl BmuxApp {
             child_cursors: BTreeMap::new(),
             session_id,
             selected_auth_profile: None,
+            model_skill: None,
             selected_context_format_version: None,
             selected_compatibility_key: None,
             current_agent_accent: None,
@@ -3022,10 +3025,14 @@ impl BmuxApp {
             .as_deref()
             .or_else(|| self.selected_model_id())
             .unwrap_or("default");
-        Some(self.reasoning_header_label().map_or_else(
+        let mut label = self.reasoning_header_label().map_or_else(
             || model.to_owned(),
             |reasoning| format!("{model} [{reasoning}]"),
-        ))
+        );
+        if let Some(skill) = &self.model_skill {
+            label = format!("{label} (skill {skill})");
+        }
+        Some(label)
     }
 
     fn reasoning_header_label(&self) -> Option<&str> {
@@ -3430,6 +3437,7 @@ impl BmuxApp {
             self.reconcile_pending_reasoning_effort(effort);
         }
         self.selected_auth_profile.clone_from(&status.auth_profile);
+        self.model_skill.clone_from(&status.model_skill_id);
         self.selected_context_format_version = status.context_format_version;
         self.selected_compatibility_key
             .clone_from(&status.compatibility_key);
@@ -4740,6 +4748,7 @@ impl BmuxApp {
         self.reasoning_effort_values.clear();
         self.pending_reasoning_effort = None;
         self.token_usage.clear_model_info();
+        self.model_skill = None;
         self.status = format!("model: {provider}/{model}");
     }
 

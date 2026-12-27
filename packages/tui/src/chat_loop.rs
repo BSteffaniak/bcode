@@ -7812,7 +7812,12 @@ fn absorb_bcode_event(
                 ) {
                     chat.app.attention_mut().request_soon(Instant::now());
                 }
-                if matches!(event.kind, SessionEventKind::ModelChanged { .. }) {
+                // The end of a skill can change who sets the model without changing the model.
+                if matches!(
+                    event.kind,
+                    SessionEventKind::ModelChanged { .. }
+                        | SessionEventKind::SkillDeactivated { .. }
+                ) {
                     ChatLoopState::queue_effect_cancellation(
                         chat,
                         TuiEffect::LoadSessionStatus {
@@ -8184,6 +8189,36 @@ mod scheduler_tests {
         assert!(chat.app.status().contains("queue a follow-up"));
         assert_eq!(chat.app.pending_submissions().len(), 0);
         assert!(chat.pending_effects.drain_runtime().0.is_empty());
+        drop(chat);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_skill_reloads_who_sets_the_model() {
+        let client = BcodeClient::new(bcode_ipc::IpcEndpoint::unix_socket("/nonexistent/bcode"));
+        let mut loop_state = ChatLoopState::new(&client, &client, false);
+        let mut chat = managed_test_chat();
+        let current = chat.attached_session_id().unwrap();
+        absorb_bcode_event(
+            &mut chat,
+            &mut loop_state,
+            BcodeEvent::Session(bcode_session_models::SessionEvent {
+                schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+                sequence: 1,
+                timestamp_ms: 1,
+                session_id: current,
+                provenance: None,
+                kind: SessionEventKind::SkillDeactivated {
+                    skill_id: bcode_skill_models::SkillId::new("review"),
+                    deactivated_at_ms: 1,
+                },
+            }),
+        );
+        assert!(
+            chat.pending_effects
+                .contains_effect(&TuiEffect::LoadSessionModelStatus {
+                    session_id: current,
+                })
+        );
         drop(chat);
     }
 

@@ -4297,7 +4297,7 @@ fn replayed_legacy_shell_artifact_does_not_read_files_during_render() {
 fn thinking_label_uses_effective_values() {
     let mut app = BmuxApp::new_with_history(None, &[], &[]);
     app.apply_model_status(bcode_model::SessionModelStatus {
-        model_skill_id: None,
+        model_skill_id: Some("review".to_owned()),
         account_reference: None,
         provider_plugin_id: None,
         requested_model_id: None,
@@ -4343,7 +4343,7 @@ fn thinking_label_uses_effective_values() {
     );
     assert_eq!(
         app.model_header_label().as_deref(),
-        Some("default [medium]")
+        Some("default [medium] (skill review)")
     );
     drop(app);
 }
