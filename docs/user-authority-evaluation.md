@@ -28,7 +28,8 @@ control because providers may already honor overrides without the policy.
 
 `fixtures/evals/independent-cli/suite.toml` exercises a clarification when no
 managed target is offered. Run only in a disposable sandbox with an authorized
-provider: `permission_mode = "approve"` approves shell prompts; a temporary
+provider: `permission_mode = "approve"` approves shell prompts of the session that the eval
+started and of its child sessions, never those of other sessions of the daemon; a temporary
 workspace is not a security sandbox. The local probe appends one line without
 launching an agent. Check the trace as well as the snapshot: no launch on the
 first turn, one background shell invocation on the follow-up, and a confirmed

@@ -13,6 +13,7 @@
 
 mod agent_cleanup;
 mod agent_progress;
+mod permission_desk;
 mod xray_capture;
 pub use xray_capture::{
     CaptureLimits, EvalXrayAggregate, EvalXrayAggregation, EvalXrayCapture, EvalXrayEvidence,
@@ -95,6 +96,7 @@ use bcode_eval_models::{
     EvalRunResult, EvalSuite, EvalVariant, EvalVariantRunResult,
 };
 use bcode_plugin_sdk::path::display_from_current_dir;
+use permission_desk::{PermissionDesk, own_permissions};
 use regex::Regex;
 use repetition::{ExecutionOutput, RunContext};
 use serde::Serialize;
@@ -2114,13 +2116,16 @@ async fn wait_for_agent_turn(
             )?;
             return Ok(events);
         }
-        handle_eval_permissions(client, variant, rep_dir).await?;
+        handle_eval_permissions(client, session_id, variant, rep_dir).await?;
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 }
 
+/// Answer the permission prompts of the eval's own session and of the sessions below it. Those
+/// of other sessions stay with whoever runs them.
 async fn handle_eval_permissions(
-    client: &bcode_client::BcodeClient,
+    desk: &impl PermissionDesk,
+    session_id: bcode_session_models::SessionId,
     variant: &EvalVariant,
     rep_dir: &Path,
 ) -> Result<(), EvalError> {
@@ -2129,10 +2134,7 @@ async fn handle_eval_permissions(
         .get("permission_mode")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("fail");
-    let permissions = client
-        .list_permissions()
-        .await
-        .map_err(|error| EvalError::Client(error.to_string()))?;
+    let permissions = own_permissions(desk, session_id).await?;
     if permissions.is_empty() {
         return Ok(());
     }
@@ -2147,18 +2149,12 @@ async fn handle_eval_permissions(
     match mode {
         "approve" => {
             for permission in permissions {
-                client
-                    .resolve_permission(permission.permission_id, true)
-                    .await
-                    .map_err(|error| EvalError::Client(error.to_string()))?;
+                desk.resolve(permission.permission_id, true).await?;
             }
         }
         "deny" => {
             for permission in permissions {
-                client
-                    .resolve_permission(permission.permission_id, false)
-                    .await
-                    .map_err(|error| EvalError::Client(error.to_string()))?;
+                desk.resolve(permission.permission_id, false).await?;
             }
         }
         "fail" => {
