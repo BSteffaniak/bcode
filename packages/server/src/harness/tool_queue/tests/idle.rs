@@ -56,6 +56,23 @@ struct NativeQueue {
     /// `wait_millis` of every drain the host sent.
     drains: Vec<u32>,
     completed: Vec<ManagedToolResponse>,
+    /// How long the plugin needs for a drain.
+    drain_takes: Duration,
+    /// How long the plugin holds the response to an answered preparation, which it took at once.
+    prepared_takes: Duration,
+    /// Answers whose response the plugin holds now, and the most there were at once.
+    completing: usize,
+    most_completing: usize,
+}
+
+fn inspect(id: &str) -> ManagedToolRequest {
+    ManagedToolRequest {
+        version: MANAGED_TOOL_BRIDGE_VERSION,
+        request_id: id.into(),
+        operation: ManagedToolOperation::Inspect {
+            invocation_id: id.into(),
+        },
+    }
 }
 
 fn native<T>(session: &str, look: impl FnOnce(&mut NativeQueue) -> T) -> T {
@@ -95,17 +112,39 @@ impl HeldQueuePlugin {
         request: ManagedToolQueueRequest,
     ) -> impl Future<Output = author::Result<ManagedToolQueueResponse>> + Send + use<> {
         let cancellation = cx.cancellation().cloned().unwrap_or_default();
-        if let ManagedToolQueueRequest::Drain { scope, wait_millis } = &request {
-            native(&scope.session_id, |queue| queue.drains.push(*wait_millis));
-        }
+        let takes = match &request {
+            ManagedToolQueueRequest::Drain { scope, wait_millis } => {
+                native(&scope.session_id, |queue| {
+                    queue.drains.push(*wait_millis);
+                    queue.drain_takes
+                })
+            }
+            _ => Duration::ZERO,
+        };
         async move {
+            tokio::time::sleep(takes).await;
             // Held until the queue changes; the host cancels it when it stops the queue.
-            hold_tool_queue_drain(
+            let response = hold_tool_queue_drain(
                 || std::future::ready(Ok(answer(&request))),
                 std::future::pending(),
                 &cancellation,
             )
-            .await
+            .await;
+            if let ManagedToolQueueRequest::Complete { scope, response } = &request {
+                let prepared = response.request_id.starts_with("prepare-");
+                let takes = native(&scope.session_id, |queue| {
+                    queue.completing += 1;
+                    queue.most_completing = queue.most_completing.max(queue.completing);
+                    if prepared {
+                        queue.prepared_takes
+                    } else {
+                        Duration::ZERO
+                    }
+                });
+                tokio::time::sleep(takes).await;
+                native(&scope.session_id, |queue| queue.completing -= 1);
+            }
+            response
         }
     }
 }
@@ -131,6 +170,11 @@ fn answer(request: &ManagedToolQueueRequest) -> ToolQueueAttempt {
             },
             ManagedToolQueueRequest::Complete { response, .. } if bound => {
                 queue.completed.push(response.clone());
+                // A completed preparation queues its invocation at once.
+                if let Some(call) = response.request_id.strip_prefix("prepare-") {
+                    queue.queued.push_back(inspect(&format!("invoke-{call}")));
+                    queue.changed.notify();
+                }
                 ManagedToolQueueResponse::Completed
             }
             _ => ManagedToolQueueResponse::Rejected,
@@ -275,13 +319,7 @@ impl Installed {
     /// Queue one native request and wait for its answer.
     async fn ask(&self, id: &str) -> ManagedToolOutcome {
         self.native(|queue| {
-            queue.queued.push_back(ManagedToolRequest {
-                version: MANAGED_TOOL_BRIDGE_VERSION,
-                request_id: id.into(),
-                operation: ManagedToolOperation::Inspect {
-                    invocation_id: id.into(),
-                },
-            });
+            queue.queued.push_back(inspect(id));
             queue.changed.notify();
         });
         let answered = |queue: &NativeQueue| {
@@ -334,6 +372,61 @@ async fn a_plugin_serving_one_call_at_a_time_is_never_asked_to_hold_a_drain() {
         ManagedToolOutcome::Missing
     ));
     assert!(queue.native(|native| native.drains.iter().all(|wait| *wait == 0)));
+    queue.host.revoke(&queue.state, queue.session).await;
+    queue.until_stopped("revoked").await;
+}
+
+/// The answer has to wait for the drain the host sent meanwhile, and the host must see that drain
+/// end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_serving_one_call_at_a_time_gets_an_answer_while_it_is_drained() {
+    let queue = Installed::new(held_queue_plugin!(EXCLUSIVE)).await;
+    queue.native(|native| native.drain_takes = Duration::from_millis(500));
+    for number in 1..=2 {
+        let outcome = queue.ask(&format!("request-{number}")).await;
+        assert!(matches!(outcome, ManagedToolOutcome::Missing));
+    }
+    queue.native(|native| native.drain_takes = Duration::ZERO);
+    queue.host.revoke(&queue.state, queue.session).await;
+    queue.until_stopped("revoked").await;
+}
+
+/// The native side takes an answer, and may queue the next request in its place, before the host
+/// sees the response. Answers on their way must not count as running requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_queue_survives_answers_that_are_confirmed_late() {
+    let prepared = 3;
+    let calls = MAX_MANAGED_TOOL_QUEUE - 1;
+    let queue = Installed::new(held_queue_plugin!(CONCURRENT)).await;
+    queue.native(|native| {
+        // Longer than the host needs to run a request, so that several would be on their way.
+        native.prepared_takes = Duration::from_secs(2);
+        for call in 0..calls {
+            let kind = if call < prepared { "prepare" } else { "call" };
+            native.queued.push_back(inspect(&format!("{kind}-{call}")));
+        }
+        native.changed.notify();
+    });
+    // Until the next requests were taken in the place of answers on their way, ...
+    queue
+        .until("the next requests", |native| {
+            native.completed.len() >= prepared && native.queued.is_empty()
+        })
+        .await;
+    // ... and answers still arrive after that.
+    let before = queue.native(|native| native.completed.len());
+    queue
+        .until("further answers, or a stop", |native| {
+            native.completed.len() >= before + 3 || native.scope.is_none()
+        })
+        .await;
+    assert!(queue.host.has_live_queue(queue.session));
+    queue.native(|native| {
+        assert_eq!(native.most_completing, 1, "answers go one at a time");
+        for (call, response) in native.completed.iter().take(prepared).enumerate() {
+            assert_eq!(response.request_id, format!("prepare-{call}"));
+        }
+    });
     queue.host.revoke(&queue.state, queue.session).await;
     queue.until_stopped("revoked").await;
 }

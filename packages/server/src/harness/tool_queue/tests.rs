@@ -43,6 +43,27 @@ struct StartQueueState {
     scope: Option<ManagedToolQueueScope>,
     catalog_pending: bool,
 }
+
+/// Ends a test that hangs. How long the steps take depends on how busy the machine is and says
+/// nothing about the queue.
+const HANG: Duration = Duration::from_secs(120);
+
+/// Wait until the native side got more than `before` answers. A queue that stops before it
+/// delivers one, as `serving` tells, fails the test at once: nothing else would deliver it.
+async fn delivered_after(before: usize, serving: impl Fn() -> bool + Send + Sync, what: &str) {
+    let delivered = || COMPLETIONS.load(Ordering::SeqCst) > before;
+    tokio::time::timeout(HANG, async {
+        while !delivered() {
+            // Read before the count: a queue may deliver and then stop.
+            let serving = serving();
+            assert!(serving || delivered(), "the queue stopped: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the queue delivered nothing: {what}"));
+}
+
 fn capabilities() -> HarnessCapabilities {
     let capability = HarnessCapability {
         support: HarnessSupportLevel::Supported,
@@ -431,13 +452,12 @@ fn submit_journey(
         let _ = host.install(state, &caller, &submit).await.unwrap();
         let first_grant = host.live.lock().await.get(&session).unwrap().clone();
         assert!(endpoint_live(&first_grant.endpoint).await);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while COMPLETIONS.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("exclusive plugin lock released before catalog and completion");
+        delivered_after(
+            0,
+            || !first_grant.cancellation.is_cancelled(),
+            "exclusive plugin lock released before catalog and completion",
+        )
+        .await;
         let _ = host.install(state, &caller, &submit).await.unwrap();
         assert_eq!(
             host.live.lock().await.get(&session).unwrap().scope,
@@ -659,13 +679,12 @@ async fn confirmed_grant_journey(
     assert!(!cancellation.is_cancelled());
     let completed = COMPLETIONS.load(Ordering::SeqCst);
     CONFIRMED_CATALOG.store(true, Ordering::SeqCst);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while COMPLETIONS.load(Ordering::SeqCst) <= completed {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("production Submit pump must survive confirmation and deliver queued catalog");
+    delivered_after(
+        completed,
+        || state.has_live_tool_queue(session.into()),
+        "production Submit pump must survive confirmation and deliver queued catalog",
+    )
+    .await;
     cancellation.close();
     assert!(!endpoint_live(&endpoint).await);
     driver.await.unwrap();
@@ -683,7 +702,7 @@ async fn failed_queue_journey(
     let failed = host.live.lock().await.get(&session).unwrap().clone();
     assert_eq!(failed.scope, failed_scope);
     FAIL_DRAIN.store(true, Ordering::SeqCst);
-    tokio::time::timeout(Duration::from_secs(5), failed.cancellation.cancelled())
+    tokio::time::timeout(HANG, failed.cancellation.cancelled())
         .await
         .expect("queue transport rejection must close grant admission");
     assert!(!endpoint_live(&failed.endpoint).await);
@@ -694,7 +713,7 @@ async fn failed_queue_journey(
     assert!(last.cancellation.is_cancelled());
     assert!(!endpoint_live(&last.endpoint).await);
     assert!(host.live.lock().await.is_empty());
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG, async {
         loop {
             if queue_call(
                 state,
@@ -752,13 +771,12 @@ fn production_submit_journey(
         assert!(failed.is_err());
         let completed = COMPLETIONS.load(Ordering::SeqCst);
         CONFIRMED_CATALOG.store(true, Ordering::SeqCst);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while COMPLETIONS.load(Ordering::SeqCst) <= completed {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("failed Inspect must not revoke the admitted Submit queue");
+        delivered_after(
+            completed,
+            || state.has_live_tool_queue(submit.session_id.unwrap().into()),
+            "failed Inspect must not revoke the admitted Submit queue",
+        )
+        .await;
         let binds = BINDS.load(Ordering::SeqCst);
         let retry = crate::harness_dispatch::dispatch(
             &state,
@@ -822,7 +840,7 @@ fn cancelled_bind_journey(
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(cancellation.is_cancelled());
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG, async {
             loop {
                 if queue_call(
                     &state,

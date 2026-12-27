@@ -20,7 +20,7 @@ use bcode_harness_models::{
 use bcode_plugin_sdk::managed_session::ManagedSessionCall;
 use bcode_session_models::{SessionId, TurnExecutionOptions, TurnPermissionMode};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
@@ -617,6 +617,30 @@ async fn drain(
     }
 }
 
+/// Tell the native side one answer. Errs with why the queue must stop.
+async fn deliver(
+    state: std::sync::Weak<ServerState>,
+    plugin: String,
+    scope: ManagedToolQueueScope,
+    response: ManagedToolResponse,
+) -> Result<(), &'static str> {
+    let state = state.upgrade().ok_or("state_unavailable")?;
+    let request = ManagedToolQueueRequest::Complete { scope, response };
+    match queue_call(&state, &plugin, &request).await {
+        Ok(ManagedToolQueueResponse::Completed) => Ok(()),
+        _ => Err("completion_rejected"),
+    }
+}
+
+/// Serve one queue until its grant ends.
+///
+/// Every plugin call is a task that the loop polls, and none is awaited in a branch: a plugin that
+/// serves one call at a time stays reserved for a call until that call's future is polled to its
+/// end. Awaiting another call meanwhile would wait for the loop itself.
+///
+/// Answers are delivered one at a time, so that each has the whole time limit of its call. One
+/// that waits for its delivery is no longer a running request: the native side may reuse its place
+/// before the host sees the delivery end.
 async fn pump(
     state: std::sync::Weak<ServerState>,
     plugin: String,
@@ -625,8 +649,10 @@ async fn pump(
     mut grant: GrantWatch,
 ) {
     use futures::StreamExt;
-    let mut pending =
-        futures::stream::FuturesUnordered::<Task<Result<ManagedToolResponse, String>>>::new();
+    // Requests that still run.
+    let mut pending = futures::stream::FuturesUnordered::<Task<_>>::new();
+    let mut answered = VecDeque::<ManagedToolResponse>::new();
+    let mut delivering: Option<Task<Result<(), &'static str>>> = None;
     let mut draining: Option<Task<Drained>> = None;
     let mut next_drain = Instant::now();
     let mut backoff = Duration::ZERO;
@@ -635,6 +661,16 @@ async fn pump(
     let mut checked = Instant::now();
     let mut next_check = checked + GRANT_RECHECK;
     let stopped = loop {
+        if delivering.is_none()
+            && let Some(response) = answered.pop_front()
+        {
+            delivering = Some(Box::pin(deliver(
+                state.clone(),
+                plugin.clone(),
+                live.scope.clone(),
+                response,
+            )));
+        }
         tokio::select! {
             biased;
             () = live.cancellation.cancelled() => break "cancelled",
@@ -657,15 +693,20 @@ async fn pump(
                 checking = Some(Box::pin(async move { endpoint_live(&endpoint).await }));
             }
             Some(result) = pending.next(), if !pending.is_empty() => {
-                let Some(state) = state.upgrade() else { break "state_unavailable"; };
                 let Ok(response) = result else { break "endpoint_request_failed"; };
-                if !matches!(queue_call(&state, &plugin, &ManagedToolQueueRequest::Complete { scope: live.scope.clone(), response }).await,
-                    Ok(ManagedToolQueueResponse::Completed)) { break "completion_rejected"; }
+                answered.push_back(response);
+            }
+            delivered = finished(&mut delivering) => {
+                delivering = None;
+                if let Err(category) = delivered { break category; }
                 // A completed preparation queues its invocation.
                 next_drain = Instant::now();
                 backoff = Duration::ZERO;
             }
-            () = tokio::time::sleep_until(next_drain), if draining.is_none() && pending.len() < MAX_MANAGED_TOOL_QUEUE => {
+            // Undelivered answers only put off the next drain, so that they stay bounded.
+            () = tokio::time::sleep_until(next_drain), if draining.is_none()
+                && pending.len() < MAX_MANAGED_TOOL_QUEUE
+                && answered.len() < MAX_MANAGED_TOOL_QUEUE => {
                 draining = Some(Box::pin(drain(state.clone(), plugin.clone(), live.scope.clone())));
             }
             drained = finished(&mut draining) => {
@@ -685,7 +726,7 @@ async fn pump(
     live.cancellation.close();
     // Dropping receivers is not settlement or replay authority; canonical started claims remain.
     // Dropping a held drain cancels it.
-    drop((pending, draining, checking));
+    drop((pending, delivering, draining, checking));
     if let Some(state) = state.upgrade() {
         let _ = queue_call(
             &state,
