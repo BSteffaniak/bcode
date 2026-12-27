@@ -391,8 +391,9 @@ pub fn has_dollar_quotes(pieces: &[WordPieceWithSource]) -> bool {
 
 /// Whether the shell can only evaluate `pieces` as arithmetic, once their expansions are done.
 ///
-/// Quotes and backslashes are not taken, because they can hide a substitution that evaluating
-/// the expression performs. With unbalanced parentheses, `$((` can begin a command substitution.
+/// Single quotes and backslashes are not taken, because they can hide a substitution that
+/// evaluating the expression performs. With unbalanced parentheses, `$((` can begin a command
+/// substitution.
 pub fn is_arithmetic(pieces: &[WordPieceWithSource]) -> bool {
     let mut depth = 0_usize;
     pieces.iter().all(|piece| match &piece.piece {

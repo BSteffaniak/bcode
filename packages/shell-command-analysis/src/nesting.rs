@@ -8,7 +8,8 @@ use brush_parser::{ParserOptions, Token, tokenize_str_with_options};
 /// Deepest nesting of `$(…)`, `` `…` `` and `$((…))`.
 pub const MAX_SUBSTITUTIONS: usize = 12;
 
-/// Deepest nesting of brackets of any kind, and of compound commands without brackets.
+/// Deepest nesting of parentheses, braces, double quotes and backquotes, and of compound commands
+/// without brackets.
 pub const MAX_BRACKETS: usize = 100;
 
 /// Words that a command can follow at once.
@@ -44,9 +45,9 @@ pub fn excess(source: &str, options: &ParserOptions) -> Option<String> {
     }
 }
 
-/// The deepest nesting of substitutions and of all brackets. Quotes that this scan and the parser
-/// read differently could hide some, so the larger of two counts holds: one that follows quotes
-/// and one that ignores them.
+/// The deepest nesting of substitutions, and of parentheses, braces, double quotes and backquotes.
+/// Quotes that this scan and the parser read differently could hide some, so the larger of two
+/// counts holds: one that follows quotes and one that ignores them.
 fn depths(source: &str) -> (usize, usize) {
     let (quoted, plain) = (following_quotes(source), ignoring_quotes(source));
     (quoted.0.max(plain.0), quoted.1.max(plain.1))

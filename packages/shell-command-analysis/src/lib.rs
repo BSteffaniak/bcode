@@ -54,8 +54,9 @@ use std::io::Cursor;
 ///   shell it makes the result incomplete instead);
 /// * substitutions, brackets or compound commands are nested deeper than the parser can take;
 /// * a visited word cannot be parsed;
-/// * a parameter expansion operand is reached at or beyond the nesting depth limit (limits
-///   exceeded elsewhere during traversal mark the result incomplete instead); or
+/// * the inside of a parameter or arithmetic expansion is reached at or beyond the nesting depth
+///   limit, or a `[[ … ]]` expression goes beyond it (limits exceeded elsewhere during traversal
+///   mark the result incomplete instead); or
 /// * parser source locations are missing or cannot be represented safely.
 pub fn analyze(
     request: &bcode_shell_command_analysis_models::ShellAnalysisRequest,
