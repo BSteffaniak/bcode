@@ -1003,7 +1003,7 @@ pub struct SessionSearchPlan {
 ///
 /// The first eligible provider for each requested content kind wins in stable plugin-ID order.
 /// Providers with disjoint requested coverage may therefore execute together, while redundant
-/// overlap is excluded. Empty content filters select one exact-capability provider.
+/// overlap is excluded. An empty content filter requests every kind that the providers may search.
 ///
 /// A provider whose content cannot carry the facts that the filters compare is left out. When that
 /// leaves none, the plan has an `unsupported_query` failure that says what the filters need.
@@ -1493,7 +1493,7 @@ pub struct SearchProgress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchOmissionReason {
-    /// Sessions without any searchable record.
+    /// Sessions that the index does not hold.
     NotIndexed,
     /// Sessions with committed events that are not indexed yet.
     BehindHistory,
@@ -1562,7 +1562,7 @@ pub struct FederatedProviderReport {
     pub next_cursor: Option<SearchCursor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub searched_content: Vec<SearchContentKind>,
-    /// Requested content that the provider holds and has not read yet.
+    /// Requested content that the provider holds and did not read in the steps reported here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_content: Vec<SearchContentKind>,
     /// Sessions in scope with records in the provider's index, when the host knows them.
