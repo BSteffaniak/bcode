@@ -20,7 +20,8 @@
 //!   the preferred one is absent from this build or machine. A `bcode` found on `PATH` counts
 //!   as installed but never outranks a preference for embedded.
 //!
-//! [`Attached::runtime`] reports which runtime serves, and why, for the application to show.
+//! [`Attached::runtime`] reports which runtime serves, and [`Attached::reason`] why, for the
+//! application to show.
 
 mod installed;
 mod resolve;
@@ -90,10 +91,13 @@ impl ActiveRuntime {
 
 /// A Bcode an application hosts in its own process, serving the session bridge in-process.
 pub trait EmbeddedBcode: Send + Sync {
-    /// Start (or find) the embedded Bcode and connect to its bridge.
+    /// Start (or find) the embedded Bcode's bridge and connect to it.
+    ///
+    /// Success does not mean that Bcode's daemon runs: it may start only when a request needs it,
+    /// and that request then reports a failure to start.
     ///
     /// # Errors
-    /// [`AttachError::Failed`] when it cannot start or its bridge does not answer, or
+    /// [`AttachError::Failed`] when the bridge cannot start or answer, or
     /// [`AttachError::VersionMismatch`] when the bridge shares no version with the application.
     fn attach<'a>(
         &'a self,
@@ -115,8 +119,8 @@ pub struct RuntimeOptions {
     /// How users name the executable, for messages, such as "`--bcode`, `BCODE_BIN`, or
     /// `[feedback] bcode`".
     pub naming_hint: String,
-    /// Environment variables withheld from the bridge, and from commands an embedded Bcode
-    /// runs, such as credentials.
+    /// Environment variables withheld from an installed bridge, and from commands an embedded
+    /// Bcode runs, such as credentials.
     pub private_env: BTreeSet<String>,
     /// Environment variables set for an installed bridge. They are applied after
     /// [`Self::private_env`] is removed, so a name in both is set.
