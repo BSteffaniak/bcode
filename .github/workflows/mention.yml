@@ -1,0 +1,173 @@
+# Answers those who write to the bot. Call it from a workflow of your own; see
+# plugins/github-agents-plugin/README.md.
+name: Mention
+
+on:
+  workflow_call:
+    inputs:
+      bcode:
+        description: Bcode to use, as in agents.yml
+        type: string
+        default: latest
+      name:
+        description: What a line of a comment has to begin with to be a request
+        type: string
+        default: /bcode
+      setup:
+        description: Shell commands that prepare a runner for the job's checks, such as installing packages
+        type: string
+        default: ""
+    secrets:
+      claude-code-oauth-token:
+        description: A Claude subscription's token, from `claude setup-token`
+      anthropic-api-key:
+        description: An API key, billed by use
+      github-token:
+        description: Token of another account to answer as
+      app-id:
+        description: ID of a GitHub App to answer as
+      app-private-key:
+        description: That App's private key
+
+permissions:
+  contents: read
+
+jobs:
+  bcode:
+    name: Get Bcode
+    if: >-
+      github.event.sender.type != 'Bot' &&
+      contains(github.event.comment.body || github.event.review.body || github.event.issue.body, inputs.name)
+    uses: ./.github/workflows/agents-bcode.yml
+    with:
+      bcode: ${{ inputs.bcode }}
+
+  # Decides by GitHub's own word on who somebody is, and says in a comment that it began.
+  admit:
+    name: Admit
+    needs: bcode
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: write
+    outputs:
+      go: ${{ steps.admit.outputs.go }}
+      number: ${{ steps.admit.outputs.number }}
+      plan: ${{ steps.admit.outputs.plan }}
+      bot: ${{ steps.admit.outputs.bot }}
+    env:
+      HAS_APP: ${{ secrets.app-id != '' }}
+    steps:
+      # The default branch and no other: its files say what may be done.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: bcode
+          path: ${{ runner.temp }}/bcode
+      - name: Install Bcode
+        run: |
+          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+      - uses: actions/create-github-app-token@v3
+        id: app
+        if: env.HAS_APP == 'true'
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-issues: write
+          permission-pull-requests: write
+      - name: Admit
+        id: admit
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.github-token || github.token }}
+          RUNS_TOKEN: ${{ github.token }}
+          AGENTS_BOT: >-
+            ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) ||
+            (secrets.github-token == '' && 'github-actions[bot]' || '') }}
+          NAME: ${{ inputs.name }}
+        run: |
+          bcode github-agents reply admit mention --name "$NAME"
+          echo "$GITHUB_RUN_ID" >"$RUNNER_TEMP/run"
+      # By these the runs of a day are counted.
+      - uses: actions/upload-artifact@v7
+        if: steps.admit.outputs.go == 'true'
+        with:
+          name: agents-run-mention
+          path: ${{ runner.temp }}/run
+          overwrite: true
+          retention-days: 2
+
+  # One after another in each thread, so that each knows what the one before said and did. GitHub drops
+  # a waiting run when another one comes. A newer one then answers both requests, and else `end` says
+  # that nobody does. This is not on the whole workflow, where a stranger's comment could push a request
+  # out.
+  work:
+    name: Answer
+    needs: [bcode, admit]
+    if: needs.admit.outputs.go == 'true'
+    concurrency:
+      group: bcode-mention-${{ needs.admit.outputs.number }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/mention-work.yml
+    with:
+      plan: ${{ needs.admit.outputs.plan }}
+      bot: ${{ needs.admit.outputs.bot }}
+      digest: ${{ needs.bcode.outputs.digest }}
+      setup: ${{ inputs.setup }}
+    secrets:
+      claude-code-oauth-token: ${{ secrets.claude-code-oauth-token }}
+      anthropic-api-key: ${{ secrets.anthropic-api-key }}
+      github-token: ${{ secrets.github-token }}
+      app-id: ${{ secrets.app-id }}
+      app-private-key: ${{ secrets.app-private-key }}
+
+  # Without this, a request whose run never got its turn would say for ever that somebody is on it.
+  end:
+    name: Say how it ended
+    needs: [bcode, admit, work]
+    if: always() && needs.admit.outputs.go == 'true' && needs.work.result != 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    env:
+      HAS_APP: ${{ secrets.app-id != '' }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: bcode
+          path: ${{ runner.temp }}/bcode
+      - name: Install Bcode
+        env:
+          DIGEST: ${{ needs.bcode.outputs.digest }}
+        run: |
+          # The job that runs what an agent wrote could put another program there.
+          echo "$DIGEST  $RUNNER_TEMP/bcode/bcode.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+      - uses: actions/create-github-app-token@v3
+        id: app
+        if: env.HAS_APP == 'true'
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-issues: write
+          permission-pull-requests: write
+      - name: Say it
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.github-token || github.token }}
+          AGENTS_BOT: ${{ needs.admit.outputs.bot }}
+          PLAN: ${{ needs.admit.outputs.plan }}
+          HOW: ${{ needs.work.result }}
+        run: bcode github-agents reply end --plan "$PLAN" --how "$HOW"

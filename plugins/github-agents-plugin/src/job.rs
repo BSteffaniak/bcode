@@ -15,7 +15,10 @@ const BUNDLED: [(&str, &str); 4] = [
 ];
 
 /// Jobs that answer to what happens in the repository, instead of going through its parts.
-const REPLIES: [(&str, &str); 1] = [("review", include_str!("jobs/review.toml"))];
+const REPLIES: [(&str, &str); 2] = [
+    ("review", include_str!("jobs/review.toml")),
+    ("mention", include_str!("jobs/mention.toml")),
+];
 
 /// The names of the jobs that come with Bcode.
 pub fn bundled_names() -> impl Iterator<Item = &'static str> {

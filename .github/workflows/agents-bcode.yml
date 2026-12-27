@@ -8,6 +8,10 @@ on:
         description: Which one, as in agents.yml
         type: string
         required: true
+    outputs:
+      digest:
+        description: SHA-256 of bcode.tar.gz in the artifact, which jobs after a `check` have to compare
+        value: ${{ jobs.bcode.outputs.digest }}
 
 permissions:
   contents: read
@@ -20,6 +24,15 @@ jobs:
   bcode:
     name: Get Bcode
     runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+    env:
+      BUILD: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q build-essential libssl-dev pkg-config
+        cargo build --locked -p bcode --features app,static-bundled-plugins
+        mkdir -p bin
+        strip -o bin/bcode target/debug/bcode
     steps:
       - name: Choose
         id: choose
@@ -36,6 +49,23 @@ jobs:
             [ "$released" != true ] || build=false
           fi
           echo "build=$build" >>"$GITHUB_OUTPUT"
+      # A `check` for mentions runs what an agent wrote for somebody, and that could put another
+      # program into the cache. Then none is taken from there. In doubt neither.
+      - name: See whether the cache can be trusted
+        id: cache
+        if: steps.choose.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          trusted=false
+          if gh api "repos/$GITHUB_REPOSITORY/contents/.github/agents/mention.toml" \
+            --header 'Accept: application/vnd.github.raw' >"$RUNNER_TEMP/mention.toml" 2>"$RUNNER_TEMP/error"; then
+            trusted=$(python3 -I -c 'import sys, tomllib
+          print("false" if tomllib.load(sys.stdin.buffer).get("check") else "true")' <"$RUNNER_TEMP/mention.toml") || trusted=false
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/error"; then
+            trusted=true
+          fi
+          echo "trusted=$trusted" >>"$GITHUB_OUTPUT"
       # This job has no files of the caller, unless the caller is Bcode itself.
       - uses: actions/checkout@v7
         if: steps.choose.outputs.build == 'true'
@@ -49,17 +79,15 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/source"
           git ls-files --stage -- Cargo.lock Cargo.toml rust-toolchain.toml .cargo packages plugins >"$RUNNER_TEMP/source/files"
+      - name: Build without the cache
+        if: steps.choose.outputs.build == 'true' && steps.cache.outputs.trusted != 'true'
+        run: bash -euo pipefail -c "$BUILD"
       - name: Build
-        if: steps.choose.outputs.build == 'true'
+        if: steps.choose.outputs.build == 'true' && steps.cache.outputs.trusted == 'true'
         uses: BSteffaniak/cache-artifact@master
         with:
           directory: ${{ runner.temp }}/source
-          command: |
-            sudo apt-get update -q
-            sudo apt-get install -y -q build-essential libssl-dev pkg-config
-            cargo build --locked -p bcode --features app,static-bundled-plugins
-            mkdir -p bin
-            strip -o bin/bcode target/debug/bcode
+          command: ${{ env.BUILD }}
           output-path: bin/bcode
           artifact-name: bcode-${{ runner.arch }}
           scope: none
@@ -79,10 +107,12 @@ jobs:
           mkdir -p bin
           tar -xzf ./*.tar.gz --strip-components=1 -C bin
       - name: Pack
+        id: pack
         run: |
           file=$(find bin -type f -name bcode | head -n 1)
           "$file" --version
           tar -czf bcode.tar.gz -C "$(dirname "$file")" .
+          echo "digest=$(sha256sum bcode.tar.gz | cut -d ' ' -f 1)" >>"$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
           name: bcode

@@ -2,6 +2,7 @@
 use super::{
     Ended, Here,
     github::{Gh, GitHub as _, text},
+    mention::{self, Handed},
     read, review, write,
 };
 use crate::{agent::Agents, cli::tell};
@@ -18,6 +19,8 @@ use std::{
 pub enum Kind {
     /// Reviewing pull requests.
     Review,
+    /// Answering those who write to the bot.
+    Mention,
 }
 
 /// The stages. Each reads what GitHub Actions says about the run from the environment.
@@ -56,6 +59,12 @@ pub enum Stage {
         #[arg(long, default_value = "claude")]
         claude: PathBuf,
     },
+    /// Run the checks of what a mention changed. There must be no secret on this machine.
+    Check {
+        /// The file with the result.
+        #[arg(long)]
+        result: PathBuf,
+    },
     /// Check the result, then post it and push the changes.
     Post {
         /// The job.
@@ -66,6 +75,18 @@ pub enum Stage {
         /// The file with the result. It is missing when the stage before did not get to its end.
         #[arg(long)]
         result: PathBuf,
+        /// What `check` found, as it wrote it.
+        #[arg(long, default_value = "")]
+        checked: String,
+    },
+    /// Say at a mention that its run ended without an answer, unless it says already how it ended.
+    End {
+        /// What `admit` planned.
+        #[arg(long)]
+        plan: String,
+        /// How GitHub says that the jobs between ended.
+        #[arg(long)]
+        how: String,
     },
 }
 
@@ -78,15 +99,45 @@ pub fn execute(root: &Path, stage: Stage) -> Result<(), String> {
             result,
             claude,
         } => answer(root, job, &place, &result, claude),
+        Stage::Check { result } => {
+            let rules = mention::Rules::load(root)?;
+            let (made, _) = read::<(mention::Made, Option<Ended>)>(&result)?;
+            let verdict = mention::check(root, &rules, &made)?;
+            println!("{verdict:?}");
+            tell("checked", &json(&verdict)?)
+        }
+        Stage::End { plan, how } => with_github(|here, _| {
+            let plan = parse(&plan)?;
+            if how == "failure" {
+                let why = Ended::Failed("a job ended before it could answer".to_owned());
+                mention::fail(here, &plan, &why)
+            } else {
+                mention::drop_out(here, &plan)
+            }
+        }),
         Stage::Admit { job, name } => with_github(|here, _| admit(root, here, job, &name)),
         Stage::Collect { job, plan, place } => with_github(|here, token| match job {
             Kind::Review => {
                 let rules = review::Rules::load(root)?;
                 review::collect(here, &rules, root, token, &parse(&plan)?, &place)
             }
+            Kind::Mention => {
+                let rules = mention::Rules::load(root)?;
+                let (kind, event) = event()?;
+                let event = (kind.as_str(), &event);
+                let plan = parse(&plan)?;
+                let go = mention::collect(here, &rules, root, token, &plan, event, &place)?;
+                tell("go", &go.to_string())
+            }
         }),
-        Stage::Post { job, plan, result } => with_github(|here, _| match job {
+        Stage::Post {
+            job,
+            plan,
+            result,
+            checked,
+        } => with_github(|here, token| match job {
             Kind::Review => post_review(root, here, &parse(&plan)?, &result),
+            Kind::Mention => post_mention(root, here, token, &parse(&plan)?, &result, &checked),
         }),
     }
 }
@@ -100,6 +151,16 @@ fn admit(root: &Path, here: &Here<'_>, job: Kind, name: &str) -> Result<(), Stri
         Kind::Review => {
             let rules = review::Rules::load(root)?;
             review::admit(here, &rules, name, &kind, &event)?
+                .map(|plan| Ok::<_, String>((plan.number, json(&plan)?)))
+        }
+        Kind::Mention => {
+            if mention::is_taken(here.github, name, &here.bot)? {
+                return Err(format!(
+                    "`{name}` is the login of somebody else, who would be notified each time"
+                ));
+            }
+            let rules = mention::Rules::load(root)?;
+            mention::admit(here, &rules, name, &kind, &event)?
                 .map(|plan| Ok::<_, String>((plan.number, json(&plan)?)))
         }
     }
@@ -134,9 +195,21 @@ fn answer(
             write(result, &found)?;
             found.err()
         }
+        Kind::Mention => {
+            let rules = mention::Rules::load(root)?;
+            let agents = agents(rules.model.clone(), rules.minutes, true);
+            let (made, ended) = mention::answer(&agents, &rules, place);
+            let check = !made.patch.is_empty() && !rules.check.is_empty();
+            tell("check", &check.to_string())?;
+            if check {
+                tell("base", &made.base)?;
+            }
+            write(result, &(&made, &ended))?;
+            ended
+        }
     };
     // The comment says it. The run itself did what it could.
-    if let Some(Ended::Failed(why) | Ended::Spent(why)) = ended {
+    if let Some(Ended::Failed(why) | Ended::Spent(why) | Ended::Limit(why)) = ended {
         println!("::warning::{}", super::harmless::line(&why, 500));
     }
     Ok(())
@@ -157,6 +230,31 @@ fn post_review(
     done.inspect_err(|error| {
         // Whatever it is, the comment should not go on to say that somebody works on it.
         let _ = review::fail(here, plan, &Ended::Failed(error.clone()));
+    })
+}
+
+fn post_mention(
+    root: &Path,
+    here: &Here<'_>,
+    token: &str,
+    plan: &mention::Plan,
+    result: &Path,
+    checked: &str,
+) -> Result<(), String> {
+    let done = mention::Rules::load(root).and_then(|rules| {
+        let (made, ended) = match read(result) {
+            Ok((made, ended)) => (Some(made), ended),
+            Err(_) => (None, Some(Ended::Failed(DIED.to_owned()))),
+        };
+        let handed = Handed {
+            made,
+            ended,
+            verdict: serde_json::from_str(checked).ok(),
+        };
+        mention::post(here, &rules, root, token, plan, handed)
+    });
+    done.inspect_err(|error| {
+        let _ = mention::fail(here, plan, &Ended::Failed(error.clone()));
     })
 }
 

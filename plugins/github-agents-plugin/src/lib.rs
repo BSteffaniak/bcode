@@ -19,7 +19,6 @@ mod init;
 mod job;
 mod only_tests;
 mod plan;
-#[allow(dead_code)] // The jobs that need the rest of it follow.
 mod reply;
 mod seal;
 mod work;

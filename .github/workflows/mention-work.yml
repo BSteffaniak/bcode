@@ -1,0 +1,207 @@
+# The part of mention.yml that takes turns in a thread. Only that calls it.
+name: Mention, one at a time
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        type: string
+        required: true
+      bot:
+        type: string
+        required: true
+      digest:
+        description: Of Bcode, as agents-bcode.yml says it
+        type: string
+        required: true
+      setup:
+        type: string
+        default: ""
+    secrets:
+      claude-code-oauth-token:
+      anthropic-api-key:
+      github-token:
+      app-id:
+      app-private-key:
+
+permissions:
+  contents: read
+
+env:
+  CLAUDE_CODE_VERSION: 2.1.355
+
+jobs:
+  # The agent runs here. This job can change nothing on GitHub.
+  agent:
+    name: Agent
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      check: ${{ steps.answer.outputs.check }}
+      base: ${{ steps.answer.outputs.base }}
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      # The default branch and no other: its files say what may be done.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: bcode
+          path: ${{ runner.temp }}/bcode
+      - name: Install Bcode
+        env:
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          # The job that runs what an agent wrote could put another program there.
+          echo "$DIGEST  $RUNNER_TEMP/bcode/bcode.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+      - name: Install Claude Code
+        run: npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+      - name: Collect
+        id: collect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENTS_BOT: ${{ inputs.bot }}
+          PLAN: ${{ inputs.plan }}
+        run: bcode github-agents reply collect mention --plan "$PLAN" --place "$RUNNER_TEMP/place"
+      # The only step with the sign-in, and it has no token of GitHub.
+      - name: Answer
+        id: answer
+        if: steps.collect.outputs.go == 'true'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.claude-code-oauth-token }}
+          ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
+        run: |
+          [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
+          if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+            echo "::error::Neither claude-code-oauth-token nor anthropic-api-key is set"
+            exit 1
+          fi
+          bcode github-agents reply answer mention --place "$RUNNER_TEMP/place" --result "$RUNNER_TEMP/result.json"
+      - name: Name the result
+        id: digest
+        if: steps.collect.outputs.go == 'true'
+        run: echo "digest=$(sha256sum "$RUNNER_TEMP/result.json" | cut -d ' ' -f 1)" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: result
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+
+  # What the agent wrote runs here, so nothing here may be secret.
+  check:
+    name: Check
+    needs: agent
+    if: needs.agent.outputs.check == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      checked: ${{ steps.check.outputs.checked }}
+    steps:
+      # The default branch and no other: its files say what may be done.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Fetch what the changes are for
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.agent.outputs.base }}
+        run: git -c credential.helper='!gh auth git-credential' fetch --quiet --depth=1 origin "$BASE"
+      - uses: actions/download-artifact@v8
+        with:
+          name: bcode
+          path: ${{ runner.temp }}/bcode
+      - name: Install Bcode
+        env:
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          # The job that runs what an agent wrote could put another program there.
+          echo "$DIGEST  $RUNNER_TEMP/bcode/bcode.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+      - uses: actions/download-artifact@v8
+        with:
+          name: result
+          path: ${{ runner.temp }}/result
+      - name: Prepare
+        if: inputs.setup != ''
+        env:
+          SETUP: ${{ inputs.setup }}
+        run: bash -euo pipefail -c "$SETUP"
+      - name: Check
+        id: check
+        run: bcode github-agents reply check --result "$RUNNER_TEMP/result/result.json"
+
+  # What the agent made is text of a stranger here.
+  post:
+    name: Post
+    needs: [agent, check]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    env:
+      HAS_APP: ${{ secrets.app-id != '' }}
+    steps:
+      # The default branch and no other: its files say what may be done.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: bcode
+          path: ${{ runner.temp }}/bcode
+      - name: Install Bcode
+        env:
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          # The job that runs what an agent wrote could put another program there.
+          echo "$DIGEST  $RUNNER_TEMP/bcode/bcode.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+      - uses: actions/download-artifact@v8
+        # Without a result it says that there is none.
+        continue-on-error: true
+        with:
+          name: result
+          path: ${{ runner.temp }}/result
+      - uses: actions/create-github-app-token@v3
+        id: app
+        if: env.HAS_APP == 'true'
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+      - name: Post
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.github-token || github.token }}
+          AGENTS_BOT: ${{ inputs.bot }}
+          PLAN: ${{ inputs.plan }}
+          DIGEST: ${{ needs.agent.outputs.digest }}
+          CHECKED: ${{ needs.check.outputs.checked }}
+        run: |
+          # The job that ran what an agent wrote could have put another file there.
+          if [ -f "$RUNNER_TEMP/result/result.json" ]; then
+            echo "$DIGEST  $RUNNER_TEMP/result/result.json" | sha256sum --check --strict ||
+              rm "$RUNNER_TEMP/result/result.json"
+          fi
+          bcode github-agents reply post mention --plan "$PLAN" --result "$RUNNER_TEMP/result/result.json" --checked "$CHECKED"

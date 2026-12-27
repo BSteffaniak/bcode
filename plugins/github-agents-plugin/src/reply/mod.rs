@@ -22,6 +22,7 @@ pub mod cli;
 pub mod github;
 pub mod harmless;
 pub mod mark;
+pub mod mention;
 pub mod review;
 
 #[cfg(test)]
