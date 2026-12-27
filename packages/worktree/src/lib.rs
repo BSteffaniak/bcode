@@ -11,6 +11,7 @@ use bcode_worktree_models::{
     WorktreeListResponse, WorktreeRemoveResponse,
 };
 use sha2::{Digest as _, Sha256};
+use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -318,18 +319,42 @@ fn create_worktree_with_direnv(
 
 /// Have Git create the worktree. Returns whether its `post-checkout` hook failed. Git reports that
 /// like a failed creation, but removes the worktree again after every failure before the hook.
+///
+/// Creations in one repository wait for each other. Otherwise the second of two with the same path
+/// would take the worktree of the first for its own.
 fn add_worktree(
     repo: &worktree_setup_git::Repository,
     cwd: &Path,
     path: &Path,
     options: &WorktreeCreateOptions,
 ) -> Result<bool, WorktreeError> {
+    let lock = File::create(repo.commondir().join("bcode-worktree-create.lock"))?;
+    if let Err(error) = lock.lock()
+        && error.kind() != ErrorKind::Unsupported
+    {
+        return Err(error.into());
+    }
     let was_there = validate_registered_worktree(cwd, path).is_ok();
     match setup_create_worktree(repo, path, options) {
         Ok(()) => Ok(false),
-        Err(_) if !was_there && validate_registered_worktree(cwd, path).is_ok() => Ok(true),
+        Err(_)
+            if !was_there
+                && validate_registered_worktree(cwd, path).is_ok()
+                && has_checkout_hook(path) =>
+        {
+            Ok(true)
+        }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Whether Git runs a `post-checkout` hook in `worktree`. A relative `core.hooksPath` starts there.
+fn has_checkout_hook(worktree: &Path) -> bool {
+    run_git(
+        worktree,
+        &["rev-parse", "--git-path", "hooks/post-checkout"],
+    )
+    .is_some_and(|hook| worktree.join(hook).is_file())
 }
 
 /// Directory under which [`create_worktree`] places a new worktree without an explicit path.
@@ -881,8 +906,10 @@ fn apply_setup(config: &BcodeConfig, repo_root: &Path, path: &Path) -> Result<()
     for config_path in &config_paths {
         match load_config(config_path, repo_root) {
             Ok(config) => loaded.push(config),
-            // Worktrees usually lie inside the repository, and one may hold unfinished edits.
-            Err(_) if is_in_linked_worktree(config_path, repo_root) => {}
+            // Worktrees usually lie inside the repository, and another may hold unfinished edits.
+            Err(_)
+                if !is_below(config_path, path)
+                    && is_in_linked_worktree(config_path, repo_root) => {}
             Err(_) => {
                 let file = config_path.strip_prefix(repo_root).unwrap_or(config_path);
                 // The parser's own text can quote the file.
@@ -892,6 +919,9 @@ fn apply_setup(config: &BcodeConfig, repo_root: &Path, path: &Path) -> Result<()
                 ));
             }
         }
+    }
+    if loaded.is_empty() {
+        return Ok(());
     }
     let selected = if let Some(profile) = config.worktree.setup.profile.as_deref() {
         let profile_names = vec![profile.to_string()];
@@ -933,13 +963,30 @@ fn apply_setup(config: &BcodeConfig, repo_root: &Path, path: &Path) -> Result<()
     Ok(())
 }
 
-/// Whether `file` belongs to another checkout of the repository than its main one. A linked
-/// worktree has a `.git` file where a main one has a directory.
+/// Whether `file` lies below `directory`, whichever way the two are written.
+fn is_below(file: &Path, directory: &Path) -> bool {
+    file.canonicalize()
+        .ok()
+        .zip(directory.canonicalize().ok())
+        .is_some_and(|(file, directory)| file.starts_with(directory))
+}
+
+/// Whether `file` belongs to another checkout of the repository than its main one.
 fn is_in_linked_worktree(file: &Path, main_worktree: &Path) -> bool {
     file.ancestors()
         .skip(1)
         .take_while(|directory| *directory != main_worktree)
-        .any(|directory| directory.join(".git").is_file())
+        .any(is_linked_worktree)
+}
+
+/// Whether `directory` is the top of a linked worktree. Its `.git` is a file that names a directory
+/// below `worktrees`; that of a submodule names one below `modules`.
+fn is_linked_worktree(directory: &Path) -> bool {
+    std::fs::read_to_string(directory.join(".git")).is_ok_and(|text| {
+        text.strip_prefix("gitdir:")
+            .and_then(|path| Path::new(path.trim()).parent())
+            .is_some_and(|parent| parent.ends_with("worktrees"))
+    })
 }
 
 /// Why copying or linking files failed. Names the file only by its path in a worktree.
@@ -1789,13 +1836,100 @@ mod tests {
         assert!(!next.setup_failed, "{:?}", next.warnings);
     }
 
+    const BROKEN_SETUP: &str = "copy = [\n";
+
+    #[test]
+    fn a_broken_setup_file_of_the_new_worktree_or_a_submodule_is_a_failed_setup() {
+        let config = bcode_config::BcodeConfig::default();
+        let repo = TempRepo::init();
+        run(&repo.root, &["checkout", "-q", "-b", "other"]);
+        std::fs::write(repo.root.join("worktree.config.toml"), BROKEN_SETUP).expect("setup");
+        run(&repo.root, &["add", "worktree.config.toml"]);
+        run(&repo.root, &["commit", "-m", "broken setup"]);
+        run(&repo.root, &["checkout", "-q", "main"]);
+        let mut request = create_request("own");
+        request.no_setup = false;
+        request.revision = Some("other".to_owned());
+        let own = create_worktree(&config, &request, &repo.root).expect("worktree");
+        assert!(own.setup_failed);
+
+        // The same file is passed over for the next worktree, but not one of a submodule.
+        request.name = "next".to_owned();
+        request.revision = None;
+        let next = create_worktree(&config, &request, &repo.root).expect("worktree");
+        assert!(!next.setup_failed, "{:?}", next.warnings);
+        let module = repo.root.join("module");
+        std::fs::create_dir(&module).expect("module");
+        std::fs::write(module.join(".git"), "gitdir: ../.git/modules/module\n").expect("link");
+        std::fs::write(module.join("worktree.config.toml"), BROKEN_SETUP).expect("setup");
+        request.name = "third".to_owned();
+        let third = create_worktree(&config, &request, &repo.root).expect("worktree");
+        assert!(third.setup_failed);
+        assert!(
+            third.warnings[0].contains("module/worktree.config.toml"),
+            "{:?}",
+            third.warnings
+        );
+    }
+
+    #[test]
+    fn a_profile_is_not_looked_for_when_only_another_worktree_has_a_setup_file() {
+        let repo = TempRepo::init();
+        let mut config = bcode_config::BcodeConfig::default();
+        let mut request = create_request("first");
+        let first = create_worktree(&config, &request, &repo.root).expect("worktree");
+        std::fs::write(first.path.join("worktree.config.toml"), BROKEN_SETUP).expect("setup");
+        config.worktree.setup.profile = Some("mine".to_owned());
+        request.name = "second".to_owned();
+        request.no_setup = false;
+
+        let second = create_worktree(&config, &request, &repo.root).expect("worktree");
+
+        assert!(!second.setup_failed, "{:?}", second.warnings);
+    }
+
+    #[test]
+    fn only_one_of_several_that_create_the_same_worktree_at_once_gets_it() {
+        let repo = TempRepo::init();
+        let config = bcode_config::BcodeConfig::default();
+        let request = create_request("same");
+        // With a hook, a failure that left a worktree is taken for that of the hook.
+        let hooks = repo.root.join("hooks");
+        std::fs::create_dir(&hooks).expect("hooks directory");
+        std::fs::write(hooks.join("post-checkout"), "#!/bin/sh\n").expect("hook");
+        run(
+            &repo.root,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        let start = std::sync::Barrier::new(4);
+        let created = std::thread::scope(|scope| {
+            let all = [(); 4].map(|()| {
+                scope.spawn(|| {
+                    start.wait();
+                    create_worktree(&config, &request, &repo.root).is_ok()
+                })
+            });
+            all.into_iter()
+                .map(|one| one.join().expect("creation"))
+                .filter(|created| *created)
+                .count()
+        });
+        assert_eq!(created, 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_failing_checkout_hook_leaves_a_worktree_with_a_warning() {
         use std::os::unix::fs::PermissionsExt as _;
         let repo = TempRepo::init();
         let hook = repo.root.join(".git/hooks/post-checkout");
-        std::fs::create_dir_all(hook.parent().unwrap()).expect("hooks directory");
+        let hooks = hook.parent().unwrap();
+        std::fs::create_dir_all(hooks).expect("hooks directory");
+        // The user's own Git configuration may name another directory.
+        run(
+            &repo.root,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
         std::fs::write(&hook, "#!/bin/sh\necho secret-text >&2\nexit 3\n").expect("hook");
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("mode");
         let config = bcode_config::BcodeConfig::default();
