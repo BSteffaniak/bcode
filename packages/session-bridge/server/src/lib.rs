@@ -103,6 +103,10 @@ struct Bridge {
 ///
 /// Returns an error when reading the input fails. Output failures are not reported: writing
 /// stops and later frames are discarded, but serving continues until the input ends.
+///
+/// # Panics
+///
+/// When awaited outside a Tokio runtime.
 pub async fn serve<R, W>(
     reader: R,
     writer: W,
