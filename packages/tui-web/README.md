@@ -22,7 +22,7 @@ WASM std, it enters the resolved BMUX flake. It does not change Cargo's target
 directory or use a sibling checkout. Generation occurs in a private sibling
 staging directory; publication refuses to replace an existing output.
 
-Manifest schema 2 identifies the bytes of six assets using SHA-256 and lengths,
+Manifest schema 2 identifies the bytes of eight assets using SHA-256 and lengths,
 and records the remote BMUX source, wasm-bindgen version and CLI executable hash.
 Its compatibility tuple is `session_view: 1`, `browser_bridge: 1`, `canvas: 1`.
 These hashes detect corruption/mixing; they are not publisher authentication.
@@ -33,11 +33,10 @@ For a checkout-built executable with the web-renderer feature
 `static-bundled-plugins` it has no model providers or tools), use:
 
 ```sh
-/path/to/bcode web --tui-assets /absolute/path/to/NEW_OUTPUT_DIRECTORY --session UUID
+/path/to/bcode web --tui-assets /absolute/path/to/NEW_OUTPUT_DIRECTORY
 ```
 
-The browser TUI has no session picker, so `--session` is required, with embedded
-assets too, unless `--launch-token-file` serves a page of your own. `bcode session list` prints the session UUIDs.
+It opens the list of sessions, or with `--session UUID` that session.
 
 A web-enabled build embeds those same files in the executable when
 `BCODE_TUI_WEB_BUNDLE` names the built directory; release builds require it. Its
@@ -46,12 +45,11 @@ executable, checkout paths, or an acceptance-only route. `bcode web --verify-tui
 validates the embedded distribution and prints its artifact digest. The command opens the private
 launch URL through the platform browser opener; console output contains only a
 redacted address, not a reusable capability URL. The browser receives a launch
-token, not a daemon credential; it is valid for every session, not only the one
-named by `--session`, until that `bcode web` stops. Bootstrap removes the token from
-browser history, so reloading the page cannot reconnect; run `bcode web` again.
+token, not a daemon credential; it is valid for every session until that `bcode web` stops.
+See [Sessions and addresses](#sessions-and-addresses) for where the page keeps it.
 
 Static embedding serves these files from a page of your own. Its launch hash is
-`#token=TOKEN&session=UUID&backend=ORIGIN`. Start `bcode web` with a fixed `--port` and
+`#token=TOKEN&session=UUID&backend=ORIGIN`; without `session` it shows the list. Start `bcode web` with a fixed `--port` and
 `--launch-token-file FILE`, which also writes the launch token to that file, readable only by you
 and replaced once the server has its port. Whoever has the token can read every session, send
 messages and approve tool calls until that `bcode web` stops, so they can run commands as you:
@@ -65,6 +63,31 @@ unless its host is `localhost`, `127.0.0.1` or `[::1]`. Never accept a URL-owned
 allowlist. `src/browser-session.js` exports `mountBrowserSession` for hosts. A host document
 should carry the Content Security Policy `frame-src 'none'`, as `browser/index.html` does: pages show in
 `srcdoc` frames, which it allows, and it keeps them from navigating to an address.
+
+## Sessions and addresses
+
+* The list shows the title, directory, last activity and, where it applies, that a session runs or
+  waits for an answer. It holds the sessions of every directory, newest activity first, and loads
+  them in bounded pages. The newest page is read again every five seconds while the tab is visible.
+* The search takes the words of a title or directory and `origin:APP`, like the session picker of
+  the terminal. Up and Down move between the search and the sessions, Enter opens one, and Enter in
+  the search opens the first.
+* *New session* takes an existing directory. A relative path starts where `bcode web` was started,
+  which is also what it suggests.
+* *Sessions* below a session leads back to the list. Its access key is S (Alt+S in Chromium on
+  Linux and Windows).
+* The address names the session after `#session=`, so reload, back, forward, bookmarks and further
+  tabs work. Leaving a session only stops showing it: its work goes on. A draft and an unresolved
+  submission stay in the memory of the tab until it is reloaded or closed.
+* A session that cannot be opened says why: it was deleted, another Bcode daemon has it, or it needs
+  repair or another build. This also replaces a session that is open when it happens. A damaged
+  session whose catalog entry cannot be read is missing from the list, which says so.
+* The launch token leaves the address at once. The tab keeps it in its session storage, for its
+  reloads, and a new tab asks the open tabs of the same `bcode web` for it, in the browser and never
+  over the network. The browser may write session storage into its profile, where the token is
+  worthless once that `bcode web` stops. When no tab is left, run `bcode web` again. On a page of your own, with
+  `backend` in its address, the token stays in the memory of the page: other pages may share that
+  origin. Switching works there, but a reload needs the launch address again.
 
 ## Capability and evidence matrix
 
@@ -123,7 +146,7 @@ Run all build/test commands under the Nix toolchain:
 * `nix develop --command cargo test --locked -p bcode_tui_web`
 * `nix develop --command cargo clippy -p bcode_tui_web --all-targets -- -D warnings`
 * `nix develop --command cargo check --locked -p bcode_tui_web --target wasm32-unknown-unknown --features wasm`
-* `node --test packages/tui-web/tests/browser-session.test.mjs`
+* `node --test packages/tui-web/tests/*.test.mjs`
 * `python3 scripts/test-tui-web-e2e.py --self-test --bundle /absolute/real-bundle`
 * `python3 scripts/test-tui-web-browser.py /absolute/real-bundle --chromium /absolute/chromium`
   runs the real WASM in Chromium without a backend. `tests/typing.html` types, pastes and copies
@@ -143,6 +166,9 @@ BCODE_E2E_CHROMIUM=/absolute/chromium BCODE_E2E_PYTHON=/absolute/python3 \
   --features renderer-html-actix,static-bundled-question-plugin --test browser_e2e \
   real_wasm_registered_router_durable_retry_and_restart -- --ignored --exact --nocapture
 ```
+
+It first drives the real page in `tests/session-switching.html`: list, search, new session, prompt,
+switching, back, reload, a second tab and sessions that do not open.
 
 That fixture exercises production Actix with an isolated fake provider; by itself
 it does not prove the extracted CLI's normal packaged launch. Release verification

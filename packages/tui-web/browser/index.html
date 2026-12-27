@@ -6,14 +6,36 @@
   <meta http-equiv="Content-Security-Policy" content="frame-src 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>Bcode · BMUX browser TUI</title>
+  <title>Bcode</title>
   <style>
     html, body { margin: 0; width: 100%; height: 100%; background: #101216; color: #e0e4ec; }
-    body { display: flex; flex-direction: column; }
+    body { display: flex; flex-direction: column; font: 16px system-ui, sans-serif; }
+    [hidden] { display: none !important; }
     #surface { position: relative; width: 100%; flex: 1; min-height: 0; }
     #bcode-canvas { display: block; width: 100%; height: 100%; touch-action: none; }
     #status { margin: 0; font: 14px monospace; }
-    #recovery-controls { padding: .25rem; }
+    footer { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem 1rem; padding: .25rem .5rem; }
+    a { color: #9fcaff; }
+    button, input { font: inherit; }
+    #sessions, #notice { flex: 1; min-height: 0; overflow-y: auto; box-sizing: border-box; width: 100%; max-width: 60rem;
+      margin: 0 auto; padding: 1rem; overflow-wrap: anywhere; }
+    #sessions header { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+    #sessions h1 { flex: 1; margin: 0; font-size: 1.4rem; }
+    #sessions input { flex: 1 1 100%; min-width: 0; box-sizing: border-box; width: 100%; padding: .5rem;
+      background: #161a20; color: inherit; border: 1px solid #566; border-radius: .25rem; }
+    #sessions button, #notice button { min-height: 2.5rem; padding: 0 1rem; }
+    #sessions ul { list-style: none; margin: .5rem 0; padding: 0; }
+    #sessions li a { display: flex; flex-wrap: wrap; gap: .1rem 1rem; padding: .6rem .5rem; border-bottom: 1px solid #2a303a;
+      color: inherit; text-decoration: none; }
+    #sessions li a:hover { background: #1b2028; }
+    :focus-visible { outline: 2px solid #9fcaff; outline-offset: -2px; }
+    #sessions .title { flex: 1 1 60%; font-weight: 600; }
+    #sessions .directory { flex: 1 1 60%; }
+    #sessions .directory, #sessions .time, #sessions [data-sessions="status"] { color: #a4adbb; font-size: .875rem; }
+    #sessions .state { font-size: .875rem; }
+    #sessions .state[data-state="waiting"] { color: #ffcf70; }
+    #sessions .state[data-state="running"] { color: #86d993; }
+    #sessions .state[data-state="unavailable"], [data-sessions="problem"] { color: #ff9f9f; }
     dialog { max-width: min(90vw, 60rem); max-height: 85vh; overflow: auto; background: #161a20; color: #e0e4ec; }
     dialog::backdrop { background: #0008; }
     dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -23,14 +45,40 @@
   </style>
 </head>
 <body>
+  <section id="sessions" aria-label="Sessions" hidden>
+    <header>
+      <h1>Sessions</h1>
+      <button type="button" data-sessions="new">New session</button>
+      <input type="search" data-sessions="search" aria-label="Search sessions" placeholder="Search by title or directory" autocomplete="off" maxlength="256">
+    </header>
+    <p data-sessions="status" role="status"></p>
+    <ul data-sessions="list"></ul>
+    <button type="button" data-sessions="more" hidden>Load more</button>
+    <dialog data-sessions="dialog" aria-label="New session">
+      <form>
+        <label>Directory <input type="text" data-sessions="directory" autocomplete="off" spellcheck="false" required></label>
+        <p data-sessions="problem" role="alert"></p>
+        <button type="submit">Start</button>
+        <button type="button" data-sessions="cancel">Cancel</button>
+      </form>
+    </dialog>
+  </section>
+  <section id="notice" aria-labelledby="notice-title" hidden>
+    <h1 id="notice-title"></h1>
+    <p id="notice-message" role="alert"></p>
+    <button id="try-again" type="button">Try again</button>
+  </section>
   <main id="surface"><canvas id="bcode-canvas" aria-label="Bcode session"></canvas></main>
   <section id="semantics" aria-label="Visible session regions"></section>
   <section id="platform-dialogs" aria-label="Browser platform actions"></section>
-  <footer id="recovery-controls" aria-label="Session recovery">
+  <footer aria-label="Session">
+    <span id="session-controls" hidden>
+      <a id="show-sessions" href="#" accesskey="s">Sessions</a>
+      <button id="refresh-session" type="button" disabled>Refresh canonical state</button>
+      <button id="retry-submission" type="button" hidden disabled>Retry exact unresolved submission</button>
+      <button id="acknowledge-control" type="button" hidden disabled>Acknowledge unknown control outcome after refresh</button>
+    </span>
     <p id="status" role="status">Loading browser-local BMUX TUI…</p>
-    <button id="refresh-session" type="button" disabled>Refresh canonical state</button>
-    <button id="retry-submission" type="button" hidden disabled>Retry exact unresolved submission</button>
-    <button id="acknowledge-control" type="button" hidden disabled>Acknowledge unknown control outcome after refresh</button>
   </footer>
   <script type="module" src="./bootstrap.js"></script>
 </body>

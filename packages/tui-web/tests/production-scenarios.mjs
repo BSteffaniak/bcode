@@ -7,12 +7,6 @@ const pause = () => new Promise(resolve => setTimeout(resolve, 35));
 export async function runProductionScenarios({configuration, wasm, mountInteractiveSurface, mountBrowserSession}) {
   const results = [];
   for (const scenario of configuration.scenarios) {
-    // The app deliberately retains at most eight consumers for 60 seconds,
-    // including the page's initial session. Finish each bounded batch before
-    // admitting more; disposal does not revoke a server-owned lease.
-    if (results.length > 0 && results.length % 7 === 0) {
-      await new Promise(resolve => setTimeout(resolve, 61000));
-    }
     let mounted, regions = [], observed, errors = [], controls = [], copied = [], navigated = [];
     let clicks = 0, downloadHash, overbudgetError, overbudgetBytes;
     const recoveryState = {};

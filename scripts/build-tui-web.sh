@@ -135,13 +135,13 @@ STAGING=$(mktemp -d "${OUTPUT}.building.XXXXXXXX")
 trap '[[ ! -d "$STAGING" ]] || printf "Unpublished build retained at %s\\n" "$STAGING" >&2' EXIT
 "$BINDGEN" "$TARGET/wasm32-unknown-unknown/release/bcode_tui_web.wasm" --target web --out-dir "$STAGING" --out-name bcode_tui_web --no-typescript
 cp packages/tui-web/browser/index.html packages/tui-web/browser/bootstrap.js "$STAGING/"
-cp packages/tui-web/src/browser-session.js "$STAGING/"
+cp packages/tui-web/src/{browser-session,session-list,launch-token}.js "$STAGING/"
 cp "$BRIDGE" "$STAGING/interactive-surface.js"
 python3 - "$STAGING" "$VERSION" "$BMUX_SOURCE" "$BINDGEN" <<'PY'
 import hashlib,json,pathlib,sys
 root=pathlib.Path(sys.argv[1])
 files={p.name:{"sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"bytes":p.stat().st_size} for p in sorted(root.iterdir()) if p.is_file()}
-required={"index.html","bootstrap.js","browser-session.js","interactive-surface.js","bcode_tui_web.js","bcode_tui_web_bg.wasm"}
+required={"index.html","bootstrap.js","browser-session.js","session-list.js","launch-token.js","interactive-surface.js","bcode_tui_web.js","bcode_tui_web_bg.wasm"}
 assert files.keys()==required, "unexpected artifact files"
 identity=hashlib.sha256(json.dumps(files,sort_keys=True,separators=(",",":")).encode()).hexdigest()
 manifest={"schema_version":2,"protocol":{"session_view":1,"browser_bridge":1,"canvas":1},"artifact_sha256":identity,"wasm_bindgen_version":sys.argv[2],"bmux_source":sys.argv[3],"wasm_bindgen_cli_sha256":hashlib.sha256(pathlib.Path(sys.argv[4]).read_bytes()).hexdigest(),"files":files}

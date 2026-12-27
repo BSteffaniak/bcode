@@ -45,6 +45,8 @@ mod policy_roundtrip;
 mod readiness;
 #[path = "browser_acceptance/scenarios.rs"]
 mod scenarios;
+#[path = "browser_acceptance/switching.rs"]
+mod switching;
 
 #[tokio::test]
 #[ignore = "exact-executable isolated backend child"]
@@ -106,6 +108,11 @@ fn production_actix_child() -> TestResult<()> {
     .with_browser_policy(&policy)?;
     let origin_state = state.clone();
     let address_file = PathBuf::from(fixture["address_file"].as_str().ok_or("address_file")?);
+    let page = |route: &str, contents: &'static [u8]| StaticAssetRoute {
+        route: route.into(),
+        target: AssetPathTarget::FileContents(contents.into()),
+        not_found_behavior: None,
+    };
     let builder = bcode_hyperchad::init_with_snapshot(
         bcode_session_view_models::SessionViewSnapshot::empty(),
         Vec::new(),
@@ -119,35 +126,14 @@ fn production_actix_child() -> TestResult<()> {
         ]).expect("install exact fixture listener and embed origins");
         std::fs::write(&address_file, address.to_string()).expect("publish test listener");
     })
-    .with_static_asset_route(StaticAssetRoute {
-        route: "backend-e2e.html".into(),
-        target: AssetPathTarget::FileContents(
-            include_bytes!("../../tui-web/tests/backend-e2e.html")
-                .as_slice()
-                .into(),
-        ),
-        not_found_behavior: None,
-    })
-    .with_static_asset_route(StaticAssetRoute {
-        route: "production-evidence.mjs".into(),
-        target: AssetPathTarget::FileContents(
-            include_bytes!("../../tui-web/tests/production-evidence.mjs")
-                .as_slice()
-                .into(),
-        ),
-        not_found_behavior: None,
-    })
-    .with_static_asset_route(StaticAssetRoute {
-        route: "production-scenarios.mjs".into(),
-        target: AssetPathTarget::FileContents(
-            include_bytes!("../../tui-web/tests/production-scenarios.mjs").as_slice().into(),
-        ),
-        not_found_behavior: None,
-    })
+    .with_static_asset_route(page("backend-e2e.html", include_bytes!("../../tui-web/tests/backend-e2e.html")))
+    .with_static_asset_route(page("session-switching.html", include_bytes!("../../tui-web/tests/session-switching.html")))
+    .with_static_asset_route(page("production-evidence.mjs", include_bytes!("../../tui-web/tests/production-evidence.mjs")))
+    .with_static_asset_route(page("production-scenarios.mjs", include_bytes!("../../tui-web/tests/production-scenarios.mjs")))
     .with_static_asset_route(StaticAssetRoute {
         route: "fixture.json".into(),
         target: AssetPathTarget::FileContents(
-            serde_json::to_vec(&json!({"session": fixture["session"], "token": fixture["token"], "scenarios": fixture["scenarios"]}))?
+            serde_json::to_vec(&json!({"session": fixture["session"], "token": fixture["token"], "scenarios": fixture["scenarios"], "switching": fixture["switching"]}))?
                 .into(),
         ),
         not_found_behavior: None,
@@ -434,6 +420,7 @@ async fn exercise(
         .create_session_in_working_directory(Some("browser-e2e".into()), root.to_path_buf())
         .await?;
     let scenarios = scenarios::create(client, root).await?;
+    let switching = switching::create(client, root).await?;
     let token = SessionId::new().to_string();
     let address_file = root.join("actix-address");
     let fixture_file = root.join("actix-fixture.json");
@@ -446,6 +433,7 @@ async fn exercise(
             "token": token,
             "session": session.id,
             "scenarios": scenarios,
+            "switching": switching.fixture(),
             "bundle": bundle,
             "address_file": address_file,
         }))?,
@@ -553,6 +541,8 @@ async fn exercise(
         "rejected browser controls must not resolve canonical permissions",
     )?;
     scenarios::canonical(client, root, &scenarios, &report["scenarios"]).await?;
+    switching::canonical(client, &report["switching"]).await?;
+    drop(switching);
     // Read back through a fresh client, not retained HTTP/browser state.
     println!(
         "BROWSER_E2E {}",

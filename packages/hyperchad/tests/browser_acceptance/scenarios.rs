@@ -27,6 +27,14 @@ pub fn configure(config: &mut bcode_config::BcodeConfig) {
         {"gate":"browser-cancel-release", "event":{"type":"text_delta", "text":"FORBIDDEN LATE PROVIDER OUTPUT"}},
         {"event":{"type":"turn_finished", "stop_reason":"end_turn"}}
     ]}));
+    scripts.insert(
+        "[browser-switch]",
+        json!({"steps":[
+            {"event":{"type":"text_delta", "text":"switch started\n\n"}},
+            {"delay_ms":10_000, "event":{"type":"text_delta", "text":"switch finished"}},
+            {"event":{"type":"turn_finished", "stop_reason":"end_turn"}}
+        ]}),
+    );
     scripts.insert("[browser-rich-markdown]", json!({"steps":[
         {"event":{"type":"text_delta", "text":"# Browser rich output\n\n日本語 🦀 e\u{301}\n\n```rust\nlet browser = true;\n```\n\n[Acceptance link](https://example.invalid/browser-acceptance)\n\n<details><summary>Expand detail</summary>\nHidden detail body\n</details>\n"}},
         {"event":{"type":"turn_finished", "stop_reason":"end_turn"}}

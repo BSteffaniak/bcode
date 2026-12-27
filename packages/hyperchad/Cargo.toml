@@ -58,6 +58,7 @@ bcode_plugin = { workspace = true }
 bcode_provider_auth = { workspace = true }
 bcode_question_plugin = { workspace = true, features = ["tui"] }
 bcode_server = { workspace = true }
+bcode_session = { workspace = true }
 bcode_shell_plugin = { workspace = true, default-features = false, features = [
     "tui",
 ] }

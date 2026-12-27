@@ -1591,10 +1591,12 @@ fn selected_browser_bundle(
     Ok(Some(source.canonicalize()?))
 }
 
-const BROWSER_BUNDLE_FILES: [&str; 7] = [
+const BROWSER_BUNDLE_FILES: [&str; 9] = [
     "index.html",
     "bootstrap.js",
     "browser-session.js",
+    "session-list.js",
+    "launch-token.js",
     "interactive-surface.js",
     "bcode_tui_web.js",
     "bcode_tui_web_bg.wasm",

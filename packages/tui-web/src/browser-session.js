@@ -1,6 +1,16 @@
 // Browser platform glue only. Rust/BMUX remains the sole UI/compositor authority.
 class ControlOutcomeError extends Error {}
 
+/** An error that the backend answered with: its bounded code and what it says to the reader. */
+export class BackendError extends Error {
+  constructor({ error, message }) {
+    const code = String(error).slice(0, 64);
+    super(`backend rejected session request: ${code}`);
+    this.code = code;
+    this.detail = typeof message === 'string' ? message.slice(0, 512) : '';
+  }
+}
+
 // One history read answers with at most one 16 MiB canonical event (pages of several events
 // stay within 2 MiB); Rust re-checks the bound (`feed::MAX_HISTORY_RESPONSE_BYTES`).
 const HISTORY_RESPONSE_LIMIT = 16 * 1024 * 1024 + 64 * 1024;
@@ -287,7 +297,7 @@ export async function mountBrowserSession({
   backendOrigin, allowedBackendOrigins = [], cellWidth = 9, cellHeight = 18,
   fetch: fetchImpl = globalThis.fetch, pollMs = 1000, requestTimeoutMs = 15000, liveTimeoutMs = 30000,
   bindings = {}, recoveryState = {}, signal, capabilities = {}, onError = () => {}, onBackendResult = () => {},
-  onState = () => {}, onSemantics = () => {},
+  onState = () => {}, onSemantics = () => {}, onRefused = () => {},
 }) {
   if (!wasm?.BrowserSession || typeof mountInteractiveSurface !== 'function') {
     throw new Error('initialized WASM and BMUX input bridge required');
@@ -819,9 +829,7 @@ export async function mountBrowserSession({
         // Inspect only error envelopes; pass original observation/receipt bytes to Rust.
         const envelope = JSON.parse(json);
         if (envelope.error !== undefined && !envelopes) {
-          // Name the backend's bounded error code; the envelope carries no secrets.
-          const code = String(envelope.error).slice(0, 64);
-          throw Object.assign(new Error(`backend rejected session request: ${code}`), { code });
+          throw new BackendError(envelope);
         }
         return json;
       })(), aborted]);
@@ -1346,7 +1354,12 @@ export async function mountBrowserSession({
   function schedule() {
     if (disposed) return;
     timer = window.setTimeout(() => {
-      void start(refresh).catch(() => {}).finally(schedule);
+      void start(refresh).catch(error => {
+        // Deleted, taken over or damaged meanwhile, or the launch ended. `session_unavailable` may
+        // pass, and other codes are about one request.
+        if (!disposed && error instanceof BackendError && (error.code === 'unauthorized'
+            || (error.detail && error.code !== 'session_unavailable'))) onRefused(error);
+      }).finally(schedule);
     }, Math.max(250, pollMs));
   }
   try {

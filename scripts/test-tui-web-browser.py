@@ -24,7 +24,8 @@ def verified_assets(bundle):
     """Fail closed before serving an incomplete or modified distribution."""
     manifest = json.loads((bundle / "manifest.json").read_text())
     required = {
-        "index.html", "bootstrap.js", "browser-session.js", "interactive-surface.js",
+        "index.html", "bootstrap.js", "browser-session.js", "session-list.js",
+        "launch-token.js", "interactive-surface.js",
         "bcode_tui_web.js", "bcode_tui_web_bg.wasm",
     }
     files = manifest["files"]

@@ -24,7 +24,8 @@ import tempfile
 from urllib.parse import urlsplit
 
 REQUIRED = {
-    "index.html", "bootstrap.js", "browser-session.js", "interactive-surface.js",
+    "index.html", "bootstrap.js", "browser-session.js", "session-list.js",
+    "launch-token.js", "interactive-surface.js",
     "bcode_tui_web.js", "bcode_tui_web_bg.wasm",
 }
 PROTOCOL = {"session_view": 1, "browser_bridge": 1, "canvas": 1}
@@ -106,6 +107,8 @@ def security_checks(backend, args, identity):
         status, _, data = request(backend, 'GET', path, headers={'Origin': origin})
         assert status == 200 and 'snapshot' in json.loads(data), 'configured exact origin rejected'
     for route, body in (
+        ('/api/sessions', {}),
+        ('/api/sessions/create', {'directory':'/'}),
         ('/api/session-view/submit-message', {'session_id':args.session,'submission_id':'foreign-origin-e2e','text':'must never be admitted'}),
         ('/api/session-view/control', {'session_id':args.session,'epoch':args.session,'revision':1,'action':{'type':'permission','permission_id':'foreign','approved':True,'remember':False}}),
         ('/api/session-view/artifact', {'session_id':args.session,'epoch':args.session,'revision':1,'item_id':'foreign','reference_key':'foreign','offset':0,'length':1}),
@@ -390,6 +393,8 @@ def run(args):
     with tempfile.TemporaryDirectory(prefix="bcode-e2e-chromium-") as profile:
         command = [str(chromium), "--headless", "--disable-gpu", "--no-first-run",
                    "--disable-background-networking", "--disable-component-update",
+                   # The switching page opens a second tab without a click.
+                   "--disable-popup-blocking",
                    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                    f"--user-data-dir={profile}"]
         if args.no_sandbox:
@@ -426,13 +431,18 @@ def run(args):
             for path in paths:
                 if (args.fixture_root / path).exists():
                     raise RuntimeError('filesystem side effect preceded actual permission approval')
-        dom = browser_dom(command, f"{args.backend}/backend-e2e.html", evidence_dir, verify_pending)
-    match = re.search(r'<pre id="result">(.*?)</pre>', dom, re.DOTALL)
-    if match is None:
-        raise RuntimeError("Chromium did not emit browser acceptance evidence")
-    report = json.loads(html.unescape(match[1]))
-    if report.get("passed") is not True:
-        raise RuntimeError(f"{report.get('error', 'browser did not pass')}; evidence_dir={evidence_dir}")
+        def result(fixture, directory, on_checkpoint=None):
+            dom = browser_dom(command, f"{args.backend}/{fixture}", directory, on_checkpoint)
+            match = re.search(r'<pre id="result">(.*?)</pre>', dom, re.DOTALL)
+            if match is None:
+                raise RuntimeError("Chromium did not emit browser acceptance evidence")
+            report = json.loads(html.unescape(match[1]))
+            if report.get("passed") is not True:
+                raise RuntimeError(f"{report.get('error', 'browser did not pass')}; evidence_dir={directory}")
+            return report
+        switching = result("session-switching.html", evidence_dir / "switching")
+        report = result("backend-e2e.html", evidence_dir, verify_pending)
+        report["switching"] = switching
     required_checkpoints = {'initial', 'editor', 'transcript', 'history-resize'}
     checkpoints = report.get('checkpoints', [])
     if not required_checkpoints.issubset({checkpoint.get('label') for checkpoint in checkpoints}):

@@ -1,0 +1,140 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>The page of bcode web: list, new session, switching and addresses</title>
+<!-- The real page in a frame: its address, history and reload are those of a tab. -->
+<iframe id="page" style="width:1000px;height:640px;border:0"></iframe>
+<pre id="result">pending</pre>
+<script type="module">
+const output = document.getElementById('result'), page = document.getElementById('page');
+const assert = (value, message) => { if (!value) throw new Error(message); };
+const pause = (ms = 50) => new Promise(resolve => setTimeout(resolve, ms));
+const view = () => page.contentWindow, doc = () => page.contentDocument;
+const find = selector => doc()?.querySelector(selector);
+const shown = selector => { const element = find(selector); return element && element.getClientRects().length > 0; };
+const rows = () => [...(doc()?.querySelectorAll('#sessions li a') ?? [])];
+const row = text => rows().find(link => link.textContent.includes(text));
+const describe = () => `address=${view()?.location.hash}; status=${find('#status')?.textContent}; notice=${shown('#notice') && find('#notice').textContent}; list=${find('#sessions')?.innerText?.slice(0, 1500)}`;
+const wait = async (predicate, label, ms = 30000) => {
+  const until = performance.now() + ms;
+  while (true) {
+    const value = await predicate();
+    if (value) return value;
+    if (performance.now() > until) throw new Error(`timeout: ${label}; ${describe()}`);
+    await pause();
+  }
+};
+const connected = session => () => view().location.hash === `#session=${session}` && shown('#bcode-canvas')
+  && find('#status').textContent === 'Browser BMUX session connected';
+const listed = () => shown('#sessions') && rows().length > 0;
+const evidence = [];
+try {
+  const { session, token, switching } = await (await fetch('/fixture.json')).json();
+  const api = async path => (await fetch(`${path}?token=${encodeURIComponent(token)}`)).json();
+  const transcript = async id => JSON.stringify((await api(`/api/session-view/${id}`)).snapshot?.transcript ?? '');
+
+  // Without a session the page shows the list, and the token leaves the address.
+  page.src = `/tui/index.html#token=${encodeURIComponent(token)}`;
+  await wait(listed, 'list');
+  assert(!view().location.href.includes(token), 'token stayed in the address');
+  assert(doc().activeElement === find('[data-sessions="search"]'), 'the search has no focus');
+  assert(row('browser-e2e') && /ago|now/.test(row('browser-e2e').querySelector('time').textContent), 'row without its activity');
+  evidence.push('list without a session');
+
+  // It is searched, and moved through with the keyboard.
+  const search = find('[data-sessions="search"]');
+  const type = text => { search.value = text; search.dispatchEvent(new (view().Event)('input', { bubbles: true })); };
+  type('browser-cancel');
+  await wait(() => rows().length === 1 && row('browser-cancel'), 'search');
+  search.dispatchEvent(new (view().KeyboardEvent)('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+  assert(doc().activeElement === rows()[0], 'arrow down does not reach the first session');
+  type('no session has this name');
+  await wait(() => find('[data-sessions="status"]').textContent === 'No session matches.', 'empty search');
+  type('');
+  await wait(() => rows().length > 5, 'cleared search');
+  evidence.push('search and keyboard');
+
+  // A narrow screen scrolls in one direction only.
+  page.style.width = '320px';
+  await pause();
+  assert(find('#sessions').scrollWidth <= find('#sessions').clientWidth, 'the list is wider than a narrow screen');
+  assert(shown('[data-sessions="new"]') && find('[data-sessions="new"]').getBoundingClientRect().right <= 320, 'new session is cut off');
+  page.style.width = '1000px';
+  evidence.push('narrow screen');
+
+  // A new session starts in a directory that exists.
+  find('[data-sessions="new"]').click();
+  const directory = find('[data-sessions="directory"]');
+  const launchDirectory = directory.value;
+  assert(launchDirectory.startsWith('/'), 'no directory suggested');
+  directory.value = 'does-not-exist';
+  find('[data-sessions="dialog"] [type="submit"]').click();
+  await wait(() => find('[data-sessions="problem"]').textContent.includes('not accessible'), 'refused directory');
+  directory.value = launchDirectory;
+  find('[data-sessions="dialog"] [type="submit"]').click();
+  const created = await wait(() => new URLSearchParams(view().location.hash.slice(1)).get('session'), 'new session address');
+  await wait(connected(created), 'new session');
+  evidence.push('new session');
+
+  // It gets a prompt whose turn takes a while.
+  const editor = await wait(() => find('[data-bmux-input]'), 'composer');
+  editor.focus();
+  editor.value = '[browser-switch]';
+  editor.dispatchEvent(new (view().InputEvent)('input', { inputType: 'insertText', data: editor.value, bubbles: true }));
+  await pause(200);
+  editor.dispatchEvent(new (view().KeyboardEvent)('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+  await wait(async () => (await transcript(created)).includes('[browser-switch]'), 'prompt of the new session');
+  assert(!(await transcript(created)).includes('switch finished'), 'the turn ended before the session was left');
+  evidence.push('prompt');
+
+  // Leaving the session does not stop its turn, and the list says that it runs.
+  find('#show-sessions').click();
+  const running = await wait(() => rows().find(link => link.href.includes(created) && link.querySelector('.state').textContent === 'Running'), 'running mark');
+  assert(running, 'no running mark');
+  row('browser-e2e').click();
+  await wait(connected(session), 'other session');
+  assert(!(await transcript(created)).includes('switch finished'), 'the turn was too short to show anything');
+  await wait(async () => (await transcript(created)).includes('switch finished'), 'turn of the session that was left');
+  evidence.push('switch without stopping work');
+
+  // Back goes through the views, and a reload keeps the session.
+  view().history.back();
+  await wait(listed, 'back to the list');
+  view().history.back();
+  await wait(connected(created), 'back to the session');
+  view().document.documentElement.dataset.old = 'yes';
+  view().location.reload();
+  await wait(() => doc()?.documentElement && !doc().documentElement.dataset.old && connected(created)(), 'reload');
+  evidence.push('back and reload');
+
+  // A second tab opens the address with the token of the first.
+  const kept = sessionStorage.getItem('bcode-launch-token');
+  assert(kept === token, 'the tab did not keep its token');
+  sessionStorage.removeItem('bcode-launch-token');
+  const tab = window.open(`/tui/index.html#session=${session}`);
+  assert(tab, 'second tab blocked');
+  sessionStorage.setItem('bcode-launch-token', kept);
+  await wait(() => tab.document?.querySelector('#status')?.textContent === 'Browser BMUX session connected', 'second tab')
+    .catch(error => { throw new Error(`${error.message}; tab=${tab.document?.body?.innerText?.slice(0, 500)}`); });
+  assert(connected(created)(), 'the second tab disturbed the first');
+  tab.close();
+  evidence.push('second tab');
+
+  // Sessions that do not open say why, and lead back to the list.
+  for (const [id, title] of [
+    ['00000000-0000-4000-8000-00000000dead', 'Session not found'],
+    [switching.elsewhere, 'Session in use elsewhere'],
+    [switching.damaged, 'Session needs repair'],
+  ]) {
+    view().location.hash = `#session=${id}`;
+    await wait(() => shown('#notice') && find('#notice-title').textContent === title, title);
+    assert(find('#notice-message').textContent.length > 10, `${title}: no explanation`);
+    assert(!shown('#surface'), `${title}: the surface is still there`);
+    find('#show-sessions').click();
+    await wait(listed, `list after: ${title}`);
+  }
+  evidence.push('refused sessions');
+  output.textContent = JSON.stringify({ passed: true, evidence, created });
+} catch (error) {
+  output.textContent = JSON.stringify({ passed: false, error: error?.stack ?? String(error), evidence });
+}
+</script>

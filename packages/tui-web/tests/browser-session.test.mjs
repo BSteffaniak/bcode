@@ -25,7 +25,7 @@ const ID = '00000000-0000-4000-8000-000000000002';
 
 // Host contract double only: native semantic validation and real Canvas/browser
 // behavior require their owning native tests and packaged browser smoke harness.
-async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signal, capabilities = {}, intents = [], visualReferences, acceptVisual, feed, document, policyRevision, pages, context = { value: 'composer' }, selection = {}, enterSubmits = false } = {}) {
+async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signal, capabilities = {}, intents = [], visualReferences, acceptVisual, feed, document, policyRevision, pages, context = { value: 'composer' }, selection = {}, enterSubmits = false, pollMs = 60000, onRefused } = {}) {
   const calls = [], errors = [], results = [], accessibility = [], instances = [], bodies = [], states = [], semantics = [];
   let callbacks;
   class BrowserSession {
@@ -181,7 +181,7 @@ async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signa
     addEventListener(type, callback) { listeners[type] = callback; }, after(panel) { pages?.panels?.push(panel); } };
   const mounting = mountBrowserSession({
     wasm: { BrowserSession }, container, canvas, sessionId: SESSION, token: 'private-launch', recoveryState,
-    requestTimeoutMs: timeout, pollMs: 60000, signal, capabilities, onError: message => errors.push(message), onBackendResult: result => results.push(result),
+    requestTimeoutMs: timeout, pollMs, onRefused, signal, capabilities, onError: message => errors.push(message), onBackendResult: result => results.push(result),
     onState: state => states.push(state), onSemantics: regions => semantics.push(regions),
     mountInteractiveSurface(options) { callbacks = options; options.onResize({ width: 90, height: 90, device_pixel_ratio: 1 }); return { setAccessibility(value) { accessibility.push(value); }, dispose() { calls.push('bridge-dispose'); }, focus() {} }; },
     async fetch(url, options) {
@@ -1722,4 +1722,25 @@ test('a frame that loads a second time is dropped and no longer heard', async ()
     await page.host.refresh();
     assert.equal(page.f.calls.filter(call => call === 'document:ask').length, documents);
   } finally { await page.host.dispose(); }
+});
+
+test('a session that is refused while it is open says so, and a passing failure does not', async () => {
+  for (const [envelope, refused] of [
+    [{ error: 'session_not_found', message: 'This session is no longer available.' }, true],
+    [{ error: 'unauthorized' }, true],
+    [{ error: 'session_unavailable', message: 'Try again.' }, false],
+    [{ error: 'browser_busy' }, false],
+  ]) {
+    let reads = 0;
+    const seen = [];
+    const f = await fixture({
+      pollMs: 250, onRefused: error => seen.push([error.code, error.detail]),
+      fetch: async () => jsonResponse(reads++ === 0 ? { epoch: 'first' } : { schema_version: 1, ...envelope }),
+    });
+    const host = await f.mounting;
+    while (reads < 2) await new Promise(resolve => setTimeout(resolve, 20));
+    await settle();
+    await host.dispose();
+    assert.deepEqual(seen, refused ? [[envelope.error, envelope.message ?? '']] : []);
+  }
 });
