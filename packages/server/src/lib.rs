@@ -838,6 +838,18 @@ impl FollowupReservation {
         }
     }
 
+    /// Count a follow-up only if none is counted yet.
+    fn of_empty_queue(handle: &SessionRuntimeHandle) -> Option<Self> {
+        handle
+            .queued_followups
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|before| Self {
+                queued_followups: Some(Arc::clone(&handle.queued_followups)),
+                before,
+            })
+    }
+
     /// The command is in the channel: whoever takes it from there takes the count back.
     fn sent(mut self) {
         self.queued_followups = None;
