@@ -216,8 +216,12 @@ reads at most one retry checkpoint alongside existing terminal/output evidence; 
 history cannot hide it. The epoch-15-to-16 migration rebuilds derived evidence through the normal
 exclusive migration path; older writers are fenced from silently discarding retry evidence.
 
-A version-1 checkpoint authorizes recovery only during a provider-only backoff interval, after
-failed-attempt cleanup. It is retired before another provider attempt or tool execution can begin.
+A version-1 checkpoint authorizes recovery at two points, in both of which the next step is a
+provider request and nothing of the turn runs: during a provider-only backoff interval, after
+failed-attempt cleanup; and after a daemon restart, once every tool call of the interrupted turn has
+its canonical result because the user answered what the turn waited for (see "Answers after a daemon
+restart" in [`interactive-tools-architecture.md`](interactive-tools-architecture.md)). The second kind
+has no backoff and no spent attempts. It is retired before another provider attempt or tool execution can begin.
 Version-2 protected automatic compaction recovery is described above. Restart
 recovery retains nonterminal work and verifies the original submission execution descriptor and
 session ownership before dispatching the same activation. It restores remaining backoff,
@@ -225,7 +229,7 @@ limits and source positions without activating input again or replaying tools. A
 unavailable execution context defers recovery rather than selecting replacement defaults. Terminal
 turn evidence is never reopened. An interrupted attempt after checkpoint retirement is not proven
 safe by an older checkpoint; general in-flight/provider/tool reconciliation remains outside this
-backoff-only recovery contract.
+recovery contract, which never dispatches a tool.
 
 ## Prompt acceptance and conversation activation
 
@@ -397,6 +401,10 @@ of its work are separate appends, so a daemon can also stop between them. An act
 followed by no event that could belong to its turn never started, and it ends the same way. Later
 input then runs. The check holds the turn admission lock and leaves a turn alone that is starting
 in this daemon.
+
+A turn that waits for a permission or for the answer to a blocking question is not ended. Its request
+is shown again, and the answer decides how the turn goes on (see "Answers after a daemon restart" in
+[`interactive-tools-architecture.md`](interactive-tools-architecture.md)).
 
 ### Explicitly ending an interrupted interactive turn
 

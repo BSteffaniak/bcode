@@ -306,20 +306,24 @@ fn recovered_cancel_input(
     }
 }
 
+/// Longest a restored question waits for the turn admission of its session.
+const CLAIM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Claim the original waiting turn's admission/ownership boundary after restart.
 /// Retain `recovered_binding()` through answer CAS and original model continuation;
 /// request-local stores may be dropped without releasing that retained owner.
-/// No model request, turn event, or tool is created. A second invocation in the same
-/// turn currently conflicts on admission; shared multi-invocation recovery is not
-/// supported and must preserve/defer that work rather than resolve it.
+/// No model request, turn event, or tool is created. Only one invocation of a turn can hold
+/// the admission: the caller claims a second one after the first is settled.
 /// Coordinator cancellation must call `revoke_recovered` before releasing this owner.
 pub async fn claim_recovered_wait(
     state: &std::sync::Arc<crate::ServerState>,
     proof: &CommittedWait,
 ) -> Result<SessionDurableInteractionStore, InteractionControllerError> {
-    let admission = crate::turn_admission_lock(state, proof.session_id)
+    // Whoever waited for the lock while another question of the turn held it goes first, and only
+    // has its input accepted.
+    let lock = crate::turn_admission_lock(state, proof.session_id).await;
+    let admission = tokio::time::timeout(CLAIM_TIMEOUT, lock.lock_owned())
         .await
-        .try_lock_owned()
         .map_err(|_| InteractionControllerError::Conflict)?;
     let ownership = state
         .sessions
@@ -1209,16 +1213,13 @@ pub async fn resolve_live_wait(
                 .map(|resolution| Some((resolution, false)));
         }
         let binding = CommittedExport::read(&record.checkpoint)?.view.binding;
-        let store = SessionDurableInteractionStore {
-            state: std::sync::Arc::clone(state),
-            initial_exchange_sequence: None,
-            recovered: None,
-            settlement: (source == LiveResolutionSource::OriginalInvocation).then_some(
-                LiveSettlement {
-                    allow_cancelled_turn: respond.is_none(),
-                },
-            ),
-        };
+        // A wait an earlier daemon left behind has no live turn: its recovery owner, which this
+        // store then uses, admits the answer.
+        let mut store = crate::durable_store_for_binding(state, &binding).await;
+        store.settlement =
+            (source == LiveResolutionSource::OriginalInvocation).then_some(LiveSettlement {
+                allow_cancelled_turn: respond.is_none(),
+            });
         let cancellation = ServiceCancellation::default();
         let controller = DurableController {
             store: &store,
@@ -1237,6 +1238,7 @@ pub async fn resolve_live_wait(
                 .map(drop),
         };
         drop(controller);
+        drop(store);
         match attempt {
             Ok(()) => return committed().await.map(|resolution| Some((resolution, true))),
             // A concurrent edit moved the revision; a concurrent terminal commit wins.

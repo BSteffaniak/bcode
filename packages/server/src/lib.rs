@@ -107,6 +107,9 @@ mod plugin_operations;
 mod provider_accounts;
 mod provider_retry_recovery;
 mod request_routing;
+mod restart_answers;
+#[cfg(test)]
+mod restart_answers_tests;
 mod runtime_work;
 /// Transport-neutral runtime-work reads, observations and cancellation operations.
 pub mod runtime_work_operations;
@@ -5519,28 +5522,20 @@ async fn shutdown_constructed_server(
     Ok(())
 }
 
-async fn recover_abandoned_session_runtime_work_best_effort(
+fn recover_abandoned_session_runtime_work_best_effort(
     state: &Arc<ServerState>,
     session_id: SessionId,
-) {
+) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
     Box::pin(recover_abandoned_session_runtime_work_best_effort_inner(
         state, session_id,
     ))
-    .await;
 }
 
 async fn recover_abandoned_session_runtime_work_best_effort_inner(
     state: &Arc<ServerState>,
     session_id: SessionId,
 ) {
-    let lock = Arc::clone(
-        state
-            .runtime_recovery_locks
-            .lock()
-            .await
-            .entry(session_id)
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    );
+    let lock = restart_answers::recovery_lock(state, session_id).await;
     let _serialized = lock.lock().await;
     let recovered = recover_abandoned_session_runtime_work(state, session_id).await;
     // After the abandoned turn settled, so an outcome reported here follows it.
@@ -5638,17 +5633,35 @@ async fn preserve_committed_durable_wait(
             "durable interaction restored identity mismatch".into(),
         ));
     }
-    let mut owners = state.recovered_interaction_owners.lock().await;
-    if let std::collections::btree_map::Entry::Vacant(entry) = owners.entry(identity) {
+    let (claimed, waits_behind_another) = {
+        let owners = state.recovered_interaction_owners.lock().await;
+        let mut of_session = owners.keys().filter(|(session, _)| *session == session_id);
+        (
+            owners.contains_key(&identity),
+            of_session.any(|(_, invocation)| *invocation != identity.1),
+        )
+    };
+    if waits_behind_another {
+        // One wait at a time holds the interrupted turn. This one takes its place when the
+        // answer to the other is settled.
+        return Ok(true);
+    }
+    // The recovery lock keeps the session's owners as they are while this one is claimed.
+    if !claimed {
         let store = durable_interaction::claim_recovered_wait(state, &proof)
             .await
             .map_err(unavailable)?;
         let owner = store.recovered_binding().ok_or_else(|| {
             ServerError::OperationUnauthorized("durable interaction ownership missing".into())
         })?;
-        entry.insert(owner);
+        state
+            .recovered_interaction_owners
+            .lock()
+            .await
+            .insert(identity, owner);
     }
-    drop(owners);
+    interaction_operations::register_recovered_exchange(state, session_id, restored.request())
+        .await;
     Ok(true)
 }
 
@@ -5659,6 +5672,8 @@ async fn recover_abandoned_tool_runs(
 ) -> Result<(), ServerError> {
     let active_tool_runs = state.sessions.active_tool_runs(session_id).await?;
     let mut continuation_required = false;
+    // One limit for all of them: whoever opens the session waits for this recovery.
+    let mut prepare_until = None;
     for tool in active_tool_runs {
         if active_runtime_ids.contains(&WorkId::new(format!("tool_{}", tool.tool_call_id))) {
             continue;
@@ -5676,35 +5691,48 @@ async fn recover_abandoned_tool_runs(
                 1024,
             )
             .await?;
-        if matches!(
-            observation,
-            bcode_session::InvocationRecoveryObservation::WaitingForPermission { .. }
-                | bcode_session::InvocationRecoveryObservation::PermissionDecided { .. }
-        ) {
-            // An unresolved authorization request is not a failed invocation. Preserve its
-            // canonical identity and parent work until a continuation can be restored.
-            if let Some(checkpoint) = state
-                .sessions
-                .invocation_recovery_checkpoint(
-                    session_id,
-                    &tool.tool_call_id,
-                    tool.event_seq_start,
-                    1024,
-                )
-                .await?
-                && matches!(
-                    observation,
-                    bcode_session::InvocationRecoveryObservation::WaitingForPermission { .. }
-                )
-            {
-                interaction_operations::restore_permission(state, checkpoint).await?;
+        let tool_name = tool.tool_name.as_deref().unwrap_or("unknown");
+        match observation {
+            bcode_session::InvocationRecoveryObservation::WaitingForPermission { .. } => {
+                // An unresolved authorization request is not a failed invocation. Its call and
+                // turn stay as they are until it is answered (see `restart_answers`).
+                if let Some(checkpoint) = state
+                    .sessions
+                    .invocation_recovery_checkpoint(
+                        session_id,
+                        &tool.tool_call_id,
+                        tool.event_seq_start,
+                        1024,
+                    )
+                    .await?
+                {
+                    let prepare_until = *prepare_until.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + restart_answers::PREPARE_TIMEOUT
+                    });
+                    interaction_operations::restore_permission(state, checkpoint, prepare_until)
+                        .await?;
+                }
+                continuation_required = true;
+                continue;
             }
-            continuation_required = true;
-            continue;
+            // A denied call can never have started.
+            bcode_session::InvocationRecoveryObservation::PermissionDecided {
+                approved: false,
+                ..
+            } => {
+                let message = format!(
+                    "permission denied: `{tool_name}` was declined and was not executed. The daemon restarted before the call could report it."
+                );
+                restart_answers::settle_call(state, session_id, &tool.tool_call_id, message)
+                    .await?;
+                continue;
+            }
+            // Approved, but its result is missing: it may have started, so it is reported as
+            // any other interrupted tool.
+            _ => {}
         }
         let message = format!(
-            "The daemon restarted while tool `{}` was running. Its outcome could not be verified, so Bcode did not execute it again.",
-            tool.tool_name.as_deref().unwrap_or("unknown")
+            "The daemon restarted while tool `{tool_name}` was running. Its outcome could not be verified, so Bcode did not execute it again."
         );
         let event = state
             .sessions
@@ -5728,7 +5756,7 @@ async fn recover_abandoned_tool_runs(
     }
     if continuation_required {
         return Err(ServerError::OperationUnauthorized(
-            "pending tool permission requires invocation continuation recovery; canonical work was preserved".into(),
+            "the interrupted turn waits for the answer to a restored request; canonical work was preserved".into(),
         ));
     }
     Ok(())
@@ -5812,6 +5840,7 @@ async fn recover_abandoned_session_runtime_work_inner(
     // Work being finished stays among the owned ids until its terminal event is saved, and
     // the second read drops work whose terminal event was saved meanwhile.
     let active_runtime_ids = state.runtime_work.owned_ids_for_session(session_id).await;
+    restart_answers::settle_answered_questions(state, session_id).await?;
     recover_abandoned_tool_runs(state, session_id, &active_runtime_ids).await?;
     let still_active = state
         .sessions
@@ -9823,8 +9852,7 @@ async fn handle_durable_interaction_request(
             send_durable_view_response(writer, request_id, result).await
         }
         PermissionInteractionRequest::DurableInteractionControllerInput { input } => {
-            let store = durable_store_for_binding(state, &input.binding).await;
-            match application.durable_controller_input(&store, &input).await {
+            match application.answer_durable_controller(&input).await {
                 Ok(receipt) => {
                     send_response(
                         writer,
@@ -13742,6 +13770,10 @@ async fn finish_recovered_interaction_cancellation(
     session_id: SessionId,
     turn_id: &str,
 ) -> Result<bool, ServerError> {
+    // A cancellation also gives the question its outcome. Recovery must not take it for an
+    // answer and continue the turn.
+    let lock = restart_answers::recovery_lock(state, session_id).await;
+    let _serialized = lock.lock().await;
     let completion = Box::pin(durable_interaction::cancel_recovered(
         state, session_id, turn_id,
     ))
@@ -14350,20 +14382,47 @@ async fn recover_pending_submission_hint(
     recover_pending_submission_hint_with_authority(state, session_id, record, false).await
 }
 
+/// The execution context `record` was accepted with, or why this daemon cannot provide it.
+/// Records nothing and takes no ownership.
+async fn verified_submission_context(
+    state: &ServerState,
+    session_id: SessionId,
+    record: &bcode_session_models::SubmissionRecord,
+) -> Result<ClientRuntimeContext, bcode_session_models::SubmissionContextIssue> {
+    use bcode_session_models::SubmissionContextIssue;
+    let expected = record
+        .effective_execution_descriptor()
+        .ok_or(SubmissionContextIssue::Unavailable)?;
+    if expected.version == 2 {
+        let context = Box::pin(resolve_submission_context(state, session_id, expected)).await?;
+        verify_submission_model_target(state, expected, &context).await?;
+        return Ok(context);
+    }
+    let mut selection = session_model_selection_with_runtime_context(state, session_id, None).await;
+    apply_turn_model_selection(&mut selection, &record.submission.admission.execution);
+    let actual = submission_execution_descriptor(
+        &selection,
+        &state.startup_config,
+        &record.submission.admission.execution,
+    );
+    if actual.as_ref() != Some(expected) {
+        return Err(SubmissionContextIssue::Incompatible);
+    }
+    Ok(ClientRuntimeContext {
+        selected_provider_plugin_id: selection.provider_plugin_id.clone(),
+        selected_model_id: selection.model_id.clone(),
+        requested_model_id: selection.requested_model_id.clone(),
+        provider_context: selection.provider_context,
+        ..ClientRuntimeContext::default()
+    })
+}
+
 async fn recover_submission_recipe(
     state: &ServerState,
     session_id: SessionId,
     record: &bcode_session_models::SubmissionRecord,
-    expected: &bcode_session_models::SubmissionExecutionDescriptor,
 ) -> Result<Option<FollowupCommand>, bcode_session::SessionError> {
-    let resolved = match Box::pin(resolve_submission_context(state, session_id, expected)).await {
-        Ok(context) => match verify_submission_model_target(state, expected, &context).await {
-            Ok(()) => Ok(context),
-            Err(issue) => Err(issue),
-        },
-        Err(issue) => Err(issue),
-    };
-    match resolved {
+    match Box::pin(verified_submission_context(state, session_id, record)).await {
         Ok(context) => {
             let ownership = state
                 .sessions
@@ -14447,7 +14506,6 @@ async fn recover_pending_submission_hint_with_authority_inner(
     record: &bcode_session_models::SubmissionRecord,
     execution_authorized: bool,
 ) -> Result<Option<FollowupCommand>, bcode_session::SessionError> {
-    use bcode_session_models::SubmissionContextIssue;
     // Execution-owned recovery must supply its ownership-fenced cancellation/completion association.
     if record.submission.admission.execution.correlation.is_some() && !execution_authorized {
         return Ok(None);
@@ -14459,28 +14517,14 @@ async fn recover_pending_submission_hint_with_authority_inner(
     ) {
         return Ok(None);
     }
-    if let Some(expected) = record.effective_execution_descriptor()
-        && expected.version == 2
+    if record
+        .effective_execution_descriptor()
+        .is_some_and(|expected| expected.version == 2)
     {
-        return recover_submission_recipe(state, session_id, record, expected).await;
+        return recover_submission_recipe(state, session_id, record).await;
     }
-    let issue = if let Some(expected) = record.effective_execution_descriptor() {
-        let mut selection =
-            session_model_selection_with_runtime_context(state, session_id, None).await;
-        apply_turn_model_selection(&mut selection, &record.submission.admission.execution);
-        let actual = submission_execution_descriptor(
-            &selection,
-            &state.startup_config,
-            &record.submission.admission.execution,
-        );
-        if actual.as_ref() == Some(expected) {
-            let runtime_context = ClientRuntimeContext {
-                selected_provider_plugin_id: selection.provider_plugin_id.clone(),
-                selected_model_id: selection.model_id.clone(),
-                requested_model_id: selection.requested_model_id.clone(),
-                provider_context: selection.provider_context.clone(),
-                ..ClientRuntimeContext::default()
-            };
+    let issue = match Box::pin(verified_submission_context(state, session_id, record)).await {
+        Ok(runtime_context) => {
             let ownership = state
                 .sessions
                 .acquire_session_ownership(
@@ -14494,9 +14538,7 @@ async fn recover_pending_submission_hint_with_authority_inner(
                 ownership,
             }));
         }
-        SubmissionContextIssue::Incompatible
-    } else {
-        SubmissionContextIssue::Unavailable
+        Err(issue) => issue,
     };
     if matches!(
         record.status,
@@ -35266,6 +35308,77 @@ struct PermissionPolicyContext {
     facts: Option<ToolPolicyAuthorizationMetadata>,
 }
 
+/// Judge a call a restored permission request asks about, as if it were made now. The call is
+/// prepared by its plugin but never started. The caller limits how long this may take.
+async fn judge_unstarted_call(
+    state: &ServerState,
+    summary: &PermissionSummary,
+    plugin_id: &str,
+    working_directory: &Path,
+) -> Result<PermissionPolicyContext, String> {
+    let arguments = serde_json::from_str::<serde_json::Value>(&summary.arguments_json)
+        .map_err(|error| error.to_string())?;
+    let host_context = invocation_service_host_context_with(
+        state,
+        summary.session_id,
+        working_directory,
+        SessionRuntimeOverrides {
+            agent: Some(&summary.agent_id),
+            ..SessionRuntimeOverrides::default()
+        },
+    )
+    .await?;
+    let preparation = prepare_plugin_tool(
+        state,
+        plugin_id,
+        &ToolPreparationRequest {
+            invocation: ToolInvocationDescriptor {
+                invocation_id: summary.tool_call_id.clone(),
+                tool_name: summary.tool_name.clone(),
+                arguments: arguments.clone(),
+            },
+            host_context,
+        },
+        bcode_plugin::PluginInvocationScope::session(summary.session_id.to_string()),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let metadata =
+        tool_policy_authorization_metadata(&preparation.authorization, &summary.tool_name)?;
+    if summary.policy_source.as_deref() == Some("skill") {
+        let judgement =
+            judge_active_skill_tool_call(state, summary.session_id, &summary.tool_name, &metadata)
+                .await;
+        let asks = matches!(judgement.outcome, SkillToolPolicyOutcome::Ask { .. });
+        return Ok(PermissionPolicyContext {
+            skill_decision_key: if asks && judgement.rememberable {
+                skill_tool_decision_key(state, summary.session_id, &summary.tool_name).await
+            } else {
+                None
+            },
+            ..PermissionPolicyContext::default()
+        });
+    }
+    let judged = evaluate_agent_tool_policy_with_metadata(
+        state,
+        summary.session_id,
+        &summary.agent_id,
+        &bcode_model::ToolCall {
+            id: summary.tool_call_id.clone(),
+            name: summary.tool_name.clone(),
+            arguments,
+        },
+        &metadata,
+        None,
+    )
+    .await;
+    Ok(PermissionPolicyContext {
+        resources: judged.resources,
+        remember_options: judged.remember_options,
+        ..PermissionPolicyContext::default()
+    })
+}
+
 /// What a permission request tells the person it asks: what the tool's owner says the call does,
 /// then why the policy asks.
 fn permission_reason(context: &PermissionPolicyContext) -> Option<String> {
@@ -55463,7 +55576,7 @@ library = "test"
 
     #[tokio::test]
     async fn interaction_operations_list_and_resolve_permissions_without_transport_writing() {
-        let state = test_server_state(SessionManager::default());
+        let state = Arc::new(test_server_state(SessionManager::default()));
         let session_id = state
             .sessions
             .create_session(None, test_working_directory())
@@ -57149,12 +57262,12 @@ library = "libbcode_shell_plugin.dylib"
                 .current_session_generation(session.id)
                 .await
                 .unwrap(),
-            generation + 3
+            generation + 7
         );
         drop(state);
     }
 
-    async fn assert_recovered_cancellation(state: &ServerState) {
+    async fn assert_recovered_cancellation(state: &Arc<ServerState>) {
         assert!(interaction_operations::cancel_pending_permission(state, "permission-0").await);
         assert!(
             !interaction_operations::resolve_permission(state, "permission-0", true, false).await
@@ -57262,11 +57375,11 @@ library = "libbcode_shell_plugin.dylib"
             interaction_operations::resolve_permission(&state, "pending-permission", true, false)
                 .await
         );
-        assert_recovered_decision_preserved(&state, session.id, generation).await;
+        assert_recovered_decision_settled_once(&state, session.id, generation).await;
         drop(state);
     }
 
-    async fn assert_recovered_decision_preserved(
+    async fn assert_recovered_decision_settled_once(
         state: &Arc<ServerState>,
         session_id: SessionId,
         generation: u64,
@@ -57279,18 +57392,26 @@ library = "libbcode_shell_plugin.dylib"
             interaction_operations::list_permissions(state).await,
             [] as [bcode_session_models::PermissionSummary; 0]
         );
+        recover_abandoned_session_runtime_work(state, session_id)
+            .await
+            .unwrap();
+        let history = state.sessions.session_history(session_id).await.unwrap();
+        let settled = history
+            .iter()
+            .filter(|event| event.sequence > generation)
+            .map(|event| &event.kind)
+            .collect::<Vec<_>>();
+        // The turn has no submission it could go on with, which the user is told.
         assert!(
-            recover_abandoned_session_runtime_work(state, session_id)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            state
-                .sessions
-                .current_session_generation(session_id)
-                .await
-                .unwrap(),
-            generation + 1
+            matches!(
+                settled[..],
+                [
+                    SessionEventKind::PermissionResolved { approved: true, .. },
+                    SessionEventKind::ToolInvocationResultRecorded { record },
+                    SessionEventKind::SystemMessage { .. },
+                ] if record.is_error && record.model_output.contains("not executed")
+            ),
+            "{settled:?}"
         );
     }
 
@@ -60173,14 +60294,14 @@ library = "libbcode_shell_plugin.dylib"
         state: &ServerState,
         permission: &PendingPermission,
     ) {
+        let taken = interaction_operations::take_pending_permission_for_individual(
+            state,
+            &permission.summary.permission_id,
+        )
+        .await
+        .expect("pending permission must still be resolvable");
         assert!(
-            interaction_operations::resolve_permission(
-                state,
-                &permission.summary.permission_id,
-                true,
-                false,
-            )
-            .await,
+            interaction_operations::complete_pending_permission(state, taken, true, false).await,
             "pending permission {} must still be resolvable",
             permission.summary.permission_id
         );
@@ -78192,13 +78313,8 @@ library = "libbcode_shell_plugin.dylib"
                 if let Some(permission_id) = pending {
                     asked.store(true, Ordering::SeqCst);
                     assert!(
-                        interaction_operations::resolve_permission(
-                            state,
-                            &permission_id,
-                            false,
-                            false
-                        )
-                        .await
+                        interaction_operations::cancel_pending_permission(state, &permission_id)
+                            .await
                     );
                     return;
                 }

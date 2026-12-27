@@ -121,9 +121,9 @@ impl<'a> InteractionApplicationHandle<'a> {
     ///
     /// # Errors
     /// Rejects caller/session mismatch, `remember` for a native agent's request and an answer
-    /// that did not reach the native agent. Returns false when no longer pending, or when a
-    /// permission recovered after a restart cannot be decided, such as with `remember`; that one
-    /// stays pending.
+    /// that did not reach the native agent. Returns false when no longer pending, or when the
+    /// decision about a permission recovered after a restart could not be saved; that one stays
+    /// pending.
     pub async fn resolve_permission(
         &self,
         session_id: SessionId,
@@ -288,6 +288,38 @@ impl<'a> InteractionApplicationHandle<'a> {
         .await
     }
 
+    /// Commit semantic input through the owner of its interaction. Input that ends a question an
+    /// earlier daemon had asked lets its session go on.
+    ///
+    /// # Errors
+    /// As [`Self::durable_controller_input`].
+    pub(crate) async fn answer_durable_controller(
+        &self,
+        input: &bcode_plugin_models::interaction_controller::DurableInteractionInput,
+    ) -> Result<
+        bcode_plugin_models::interaction_controller::DurableInteractionReceipt,
+        InteractionControllerError,
+    > {
+        let store = crate::durable_store_for_binding(self.state, &input.binding).await;
+        let result = self.durable_controller_input(&store, input).await;
+        // The store keeps the interrupted turn reserved.
+        drop(store);
+        let receipt = result?;
+        if !matches!(
+            receipt.view.snapshot.output,
+            InteractionOutput::None | InteractionOutput::Redraw
+        ) && let Ok(session_id) = input.binding.session_id.parse()
+        {
+            crate::restart_answers::question_answered(
+                self.state,
+                session_id,
+                &input.binding.invocation_id,
+            )
+            .await;
+        }
+        Ok(receipt)
+    }
+
     async fn require_durable_session(
         &self,
         version: u32,
@@ -428,6 +460,23 @@ impl<'a> InteractionApplicationHandle<'a> {
                     Err(InteractionControllerError::NotPending)
                 };
             }
+            // Nothing in this daemon waits for a question an earlier one asked, so its answer
+            // counts only once its producer committed it.
+            if let Some(pending) =
+                crate::restart_answers::recovered_question(self.state, &input.exchange_id).await
+            {
+                drop(controllers);
+                let committed = Box::pin(interaction_operations::commit_tool_exchange(
+                    self.state, &pending, resolution,
+                ))
+                .await
+                .map_err(|_| InteractionControllerError::Unavailable)?;
+                return if committed {
+                    Ok(snapshot)
+                } else {
+                    Err(InteractionControllerError::NotPending)
+                };
+            }
             let completed = interaction_operations::complete_tool_exchange_under_controller_lock(
                 self.state,
                 &input.exchange_id,
@@ -529,8 +578,7 @@ impl bcode_plugin_sdk::interaction_application::InteractionApplication
         bcode_plugin_models::interaction_controller::DurableInteractionReceipt,
         InteractionControllerError,
     > {
-        let store = crate::durable_store_for_binding(self.state, &input.binding).await;
-        InteractionApplicationHandle::durable_controller_input(self, &store, &input).await
+        self.answer_durable_controller(&input).await
     }
 
     async fn pending_exchanges(

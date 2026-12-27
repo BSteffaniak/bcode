@@ -40,6 +40,50 @@ struct RetryRecoveryFlags {
     instruction: Option<u8>,
 }
 
+impl RetryCheckpoint {
+    /// Continue an activated submission at once with its next model request, after every tool
+    /// call of the round before it has its result.
+    pub fn after_tools(
+        activation_sequence: u64,
+        provider_round: u32,
+        completed_tool_rounds: u32,
+        segment_order: u32,
+        output_position: u64,
+    ) -> Self {
+        Self {
+            version: 1,
+            activation_sequence,
+            resume_at_ms: 0,
+            consecutive_attempts: 0,
+            attempts: BTreeMap::new(),
+            provider_round,
+            completed_tool_rounds,
+            segment_order,
+            output_position,
+            recovery_flags: RetryRecoveryFlags::default(),
+            compaction: None,
+            compaction_plan: None,
+            overflow_trigger: None,
+        }
+    }
+}
+
+/// Whether the original execution context of an activated submission is still available, so that
+/// a checkpoint of it can be dispatched. Only looks: it tells the session nothing.
+///
+/// # Errors
+/// Returns storage errors, which say nothing about the context.
+pub async fn can_continue(
+    state: &ServerState,
+    session_id: SessionId,
+    record: &bcode_session_models::SubmissionRecord,
+) -> Result<bool, bcode_session::SessionError> {
+    state.sessions.session_summary(session_id).await?;
+    Ok(verified_submission_context(state, session_id, record)
+        .await
+        .is_ok())
+}
+
 pub async fn load(
     state: &ServerState,
     session_id: SessionId,

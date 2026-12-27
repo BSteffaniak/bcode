@@ -616,7 +616,7 @@ async fn prompt_offers_to_remember(state: &ServerState, session: SessionId, tool
                 .next()
                 .map(|(id, pending)| (id.clone(), pending.skill_decision_key.is_some()));
             if let Some((id, offers)) = pending {
-                assert!(interaction_operations::resolve_permission(state, &id, false, false).await);
+                assert!(interaction_operations::cancel_pending_permission(state, &id).await);
                 return offers;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

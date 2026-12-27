@@ -163,6 +163,9 @@ impl SessionManager {
     /// Unpositioned requests, changed generations, incomplete reads, and request-only context
     /// cannot establish a recoverable continuation and return `None`.
     ///
+    /// The session may have moved to another directory since the request. That does not matter to
+    /// a decision, but a caller that dispatches the call must compare the two itself.
+    ///
     /// # Errors
     /// Returns session ownership, storage, and bounded history-read errors.
     pub async fn invocation_recovery_checkpoint(
@@ -207,10 +210,7 @@ impl SessionManager {
         else {
             return Ok(None);
         };
-        if producer.trim().is_empty()
-            || !working_directory.is_absolute()
-            || self.session_working_directory(session_id).await? != *working_directory
-        {
+        if producer.trim().is_empty() || !working_directory.is_absolute() {
             return Ok(None);
         }
         let Some(turn) = self
