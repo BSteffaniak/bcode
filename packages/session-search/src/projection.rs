@@ -329,9 +329,8 @@ pub const fn classify_persisted_event(kind: &SessionEventKind) -> PersistedEvent
         | SessionEventKind::PageResourcesResolved { .. }
         | SessionEventKind::DelegationQueueChanged { .. }
         | SessionEventKind::OutcomeLedgerChanged { .. }
-        | SessionEventKind::WorkSubmissionChanged { .. } => {
-            PersistedEventClassification::MetadataOnly
-        }
+        | SessionEventKind::WorkSubmissionChanged { .. }
+        | SessionEventKind::TurnRoundChanged { .. } => PersistedEventClassification::MetadataOnly,
         SessionEventKind::InertHistory { .. }
         | SessionEventKind::ToolContribution { .. }
         | SessionEventKind::ToolContributionPlaced { .. } => PersistedEventClassification::Excluded,
@@ -647,7 +646,8 @@ fn project_non_transcript_event(
         | SessionEventKind::PageResourcesResolved { .. }
         | SessionEventKind::DelegationQueueChanged { .. }
         | SessionEventKind::OutcomeLedgerChanged { .. }
-        | SessionEventKind::WorkSubmissionChanged { .. } => {
+        | SessionEventKind::WorkSubmissionChanged { .. }
+        | SessionEventKind::TurnRoundChanged { .. } => {
             EventProjection::Excluded(ProjectionExclusion::NoSearchableContent)
         }
         SessionEventKind::ExternalSubmissionAccepted { .. }
@@ -2210,6 +2210,10 @@ mod tests {
             },
             SessionEventKind::OutcomeLedgerChanged {
                 ledger: Box::default(),
+            },
+            SessionEventKind::TurnRoundChanged {
+                turn_id: "turn".into(),
+                round: bcode_session_models::TurnRoundState::Closed,
             },
         ] {
             let event = event(7, kind);

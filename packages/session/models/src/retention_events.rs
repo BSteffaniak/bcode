@@ -1785,6 +1785,11 @@ fn durable_child_and_results(
             let ledger = serde_json::to_value(ledger).unwrap_or(serde_json::Value::Null);
             i.json(&ledger, 3)?;
         }
+        SessionEventKind::TurnRoundChanged { turn_id, round } => {
+            i.json(&serde_json::Value::String(turn_id.clone()), 3)?;
+            let round = serde_json::to_value(round).unwrap_or(serde_json::Value::Null);
+            i.json(&round, 3)?;
+        }
         SessionEventKind::DelegationQueueChanged { queue, requests } => {
             let queue = serde_json::to_value(queue).unwrap_or(serde_json::Value::Null);
             i.json(&queue, 3)?;
@@ -1874,6 +1879,7 @@ fn durable_results_and_external(
         | SessionEventKind::SubmissionRecoveryAuthorized { .. }
         | SessionEventKind::SubmissionPendingCancelled { .. }
         | SessionEventKind::WorkSubmissionChanged { .. }
+        | SessionEventKind::TurnRoundChanged { .. }
         | SessionEventKind::SubmissionContextObserved { .. }
         | SessionEventKind::SessionChildLinked { .. }
         | SessionEventKind::SessionChildPublished { .. }

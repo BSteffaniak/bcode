@@ -1067,6 +1067,14 @@ older decoder cannot even preserve (for example a changed payload encoding).
   `DegradedReadOnly`: history, observation and catalog work, and every mutation is refused with
   `session_requires_features`, naming each feature and the build that introduced it.
 
+### Held features
+
+A feature that describes a state, not a kind of data, is held: it is recorded in the transaction of
+the event that begins the state and removed in the transaction of the event that ends it. Its class
+binds other builds only in between. A held feature is never listed in an event, because the event
+outlives the state; the events themselves use a `compat` feature. Removing a held record is the only
+way a recorded feature goes away.
+
 ### Known features
 
 | Feature | Class | Used by |
@@ -1081,6 +1089,8 @@ older decoder cannot even preserve (for example a changed payload encoding).
 | `submission_startup_recipe` | `compat` | `submission_accepted` and `submission_recovery_authorized` events whose execution descriptor carries a remembered startup choice (`startup_selection`). |
 | `background_interactions` | `read_incompat` | `durable_interaction_committed` events that create (`background`) or resolve (`settle`) an interaction the session owns instead of its invocation (see `docs/interactive-tools-architecture.md`). |
 | `work_submissions` | `compat` | `work_submission_changed` events: skill invocations and compactions waiting in the session's queue (see "Queued work"). |
+| `turn_rounds` | `compat` | `turn_round_changed` events: the open tool round of a turn (see "Open tool rounds" in `docs/interactive-tools-architecture.md`). |
+| `open_turn_round` | `read_incompat`, held | A session with an open tool round. Recorded with `turn_round_changed` `open`; removed with `closed` or the turn's `model_turn_finished`. |
 
 ### Schema steps
 

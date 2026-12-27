@@ -358,6 +358,7 @@ fn is_source_operation(event: &SessionEvent) -> bool {
             | SessionEventKind::DurableInteractionCommitted { .. }
             | SessionEventKind::DelegationQueueChanged { .. }
             | SessionEventKind::OutcomeLedgerChanged { .. }
+            | SessionEventKind::TurnRoundChanged { .. }
             | SessionEventKind::MilestoneEvaluationRequested { .. }
             | SessionEventKind::MilestonePublicationRequested { .. }
             | SessionEventKind::MilestonePublished { .. }

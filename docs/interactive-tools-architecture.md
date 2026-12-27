@@ -173,8 +173,9 @@ session, not the terminal window, browser mount, or client connection. The same 
 contract serves terminal and browser consumers. Disconnecting the last consumer is not
 an answer, cancellation, or permission to discard an acknowledged selection.
 
-Implementation is staged; this section describes the target contract. What a restart does
-today is described under "Answers after a daemon restart".
+Implementation is staged; this section describes the target contract. What a restart does today is
+described under "Open tool rounds: going on after a restart" and, for turns without an open round,
+under "Answers after a daemon restart".
 
 ### Authority and producer contract
 
@@ -214,11 +215,93 @@ schema steps and their rows extension projections
 (`packages/session/src/db_durable_interaction_storage.rs`), so an existing session gains them
 and catches up from its canonical events when it is next opened for writing.
 
+### Open tool rounds: going on after a restart
+
+A tool round is the batch of calls of one model response. A daemon that stops while a call of the
+round waits for permission, or for the answer to a blocking question, leaves the round open. The
+next daemon runs the same turn again from that round: it shows the same request, runs exactly the
+call the user answers, and makes the next model request with the same model, tools and rules.
+
+The session store owns the open round, as canonical events. `packages/server/src/turn_rounds.rs`
+captures and resumes it.
+
+#### Storage format, version 1
+
+`turn_round_changed` events hold a `turn_id` and a state:
+
+* `open { round }`: the round waits, or its calls run. `round` (`OpenTurnRound`) holds:
+  * `version`: `1` (`OPEN_TURN_ROUND_VERSION`). A reader refuses another version.
+  * `activation_sequence`: the event that activated the turn's submission.
+  * `calls`: every call of the batch in the order of the model: its id, the sequence of its
+    canonical request, and `checked`, a digest of what was judged (tool, owner, arguments and the
+    facts its owner gave). `checked` is absent for a call that could not be prepared.
+  * `resume`: where the model loop goes on once every call has a result: a schema name, a version
+    and private JSON that only the server reads (counters and retry accounting). It is not
+    shown in log lines, debug output or command line listings.
+* `closed`: every call has its result, and the next model request follows.
+
+The latest such event is the current state, found through the event-type index. An open round
+whose turn has a terminal event is over. Nothing else is stored: arguments, requests for
+permission, decisions, start markers, questions, answers and results stay in the canonical events
+that already hold them.
+
+Bounds: at most 256 calls (`MAX_TURN_ROUND_CALLS`, the present limit of a recoverable batch) and
+256 KiB for one encoded round. A larger round is not saved; it runs as before and is not resumed.
+
+Two storage features cover it (see `docs/session-persistence-architecture.md`, "Held features"):
+
+* `turn_rounds` (`compat`): the events. Older builds keep them as inert history.
+* `open_turn_round` (`read_incompat`, held): recorded with an `open` event, and removed with the
+  `closed` event or the terminal event of the same turn. While it is recorded, older builds cannot
+  open the session. They would settle the round or end its turn.
+
+`turn_continuation_committed` events (below) are not used for this. They allow one selected
+question for a batch, cannot describe a wait for permission, and older builds read them as base
+events, so nothing would keep such a build away.
+
+#### When it is written
+
+The round is saved once, before the first request for permission of the batch is recorded, or
+before a blocking question is offered. A round in which nothing waits is never saved. When it
+cannot be saved, the call waits as before and the round is not resumed. It is saved only for a turn
+that can be dispatched again: an activated submission that recorded its execution context, without
+request-only context and without an execution owner.
+
+#### What a restart does
+
+When the session is recovered, an open round is dispatched as its original turn, with the
+execution context its submission recorded. For each call the canonical events decide:
+
+| Evidence | What happens |
+| --- | --- |
+| A result | It stays. |
+| A start marker and an open durable question | The question is offered again; its answer is the result. |
+| A start marker and no result | The call may have run. It gets an "outcome could not be verified" result and never runs again. |
+| No start marker | It is prepared and judged again, then runs if it is allowed. |
+
+A start marker is recorded before a tool is entered, so a call without one never started. That makes
+every step repeatable: a daemon that stops during recovery leaves the evidence for the next one.
+
+Judging again uses the rules that are in force now, and the stricter of then and now wins:
+
+* A call the user was asked about is never allowed without the user's decision. A recorded decision
+  counts and is not asked for again.
+* A call the rules deny now is not run, also when it had been approved. The user is told.
+* When `checked` differs, because the tool, its owner's facts or the arguments changed, the earlier
+  request is withdrawn and the user is asked again. The new request says why.
+* A permission bypass of the interrupted turn ends with its daemon, as for provider retries.
+* When the configuration the turn began with has changed, its permission rules included, or its
+  model or account is not available, the turn does not go on. Its waiting requests are withdrawn,
+  its calls get a "not executed" result, the round is closed, and the user is told. Only a stored
+  question stays, as in a session without an open round.
+
 ### Answers after a daemon restart
 
-A call that waited for permission, or for the answer to a blocking question, does not survive
-its daemon. When the session is recovered, its request is listed again and every client can
-answer it. `packages/server/src/restart_answers.rs` settles the answer:
+This covers a turn without an open tool round: one of an older session, of a skill, or whose round
+could not be saved or was given up. Recovery takes open rounds first. Here a call that waited for
+permission, or for the answer to a blocking question, does not survive its daemon. When the session
+is recovered, its request is listed again and every client can answer it.
+`packages/server/src/restart_answers.rs` settles the answer:
 
 * **Permission.** The call never started, because each dispatch is recorded before the tool
   runs. The decision and one "not executed" result are recorded, for an approval and for a
@@ -248,8 +331,8 @@ the checkpoint leaves a turn that ends as interrupted.
 ### Original accepted-turn continuation
 
 Producer `Complete` publishes the original tool result; it does not by itself resume the
-model. The server resumes it as described above. The dedicated resume below, which would
-restore the complete loop state and could dispatch the original call, is not wired.
+model. The server goes on as described in the two sections above. The session can store the
+continuation records described here, but nothing writes them.
 The following schema/API names are an integration proposal, not implemented interfaces.
 Storage/model ownership must be agreed before adding the server continuation module.
 No historical reconstruction or runtime migration is part of this path.

@@ -1556,6 +1556,7 @@ fn released_event_schema_range(kind: &str) -> (u16, u16) {
         "page_resources_resolved"
         | "delegation_queue_changed"
         | "outcome_ledger_changed"
+        | "turn_round_changed"
         | "work_submission_changed" => (61, CURRENT_EVENT_SCHEMA),
         "session_derived" => (46, CURRENT_EVENT_SCHEMA),
         "session_forked" => (22, 52),
@@ -1943,6 +1944,10 @@ pub const RELEASED_EVENT_VARIANTS: &[ReleasedEventVariantDescriptor] = &[
     },
     ReleasedEventVariantDescriptor {
         kind: "trace_event",
+        treatment: ReleasedEventTreatment::CurrentEquivalent,
+    },
+    ReleasedEventVariantDescriptor {
+        kind: "turn_round_changed",
         treatment: ReleasedEventTreatment::CurrentEquivalent,
     },
     ReleasedEventVariantDescriptor {

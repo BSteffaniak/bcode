@@ -71,6 +71,8 @@ pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[
     BACKGROUND_INTERACTIONS,
     SUBMISSION_STARTUP_RECIPE,
     WORK_SUBMISSIONS,
+    TURN_ROUNDS,
+    OPEN_TURN_ROUND,
 ];
 
 /// Permission requests owned by something other than a tool call
@@ -188,6 +190,25 @@ pub const WORK_SUBMISSIONS: StorageFeature = StorageFeature {
     class: StorageFeatureClass::Compat,
 };
 
+/// `turn_round_changed` events: the open tool round of a turn ([`crate::TurnRoundState`]).
+///
+/// Builds that do not know them keep them as inert history. While a round is open,
+/// [`OPEN_TURN_ROUND`] keeps those builds away.
+pub const TURN_ROUNDS: StorageFeature = StorageFeature {
+    id: "turn_rounds",
+    class: StorageFeatureClass::Compat,
+};
+
+/// A session with an open tool round. Held: recorded with the event that opens the round and
+/// removed with the one that ends it, and never listed in an event.
+///
+/// Builds that do not know it would settle the calls of the round or end its turn, so they cannot
+/// open the session meanwhile.
+pub const OPEN_TURN_ROUND: StorageFeature = StorageFeature {
+    id: "open_turn_round",
+    class: StorageFeatureClass::ReadIncompat,
+};
+
 /// Whether a context compaction summary uses [`COMPACTION_USER_REFERENCES_FORMAT`].
 #[must_use]
 pub fn compaction_summary_uses_user_references(summary: &str) -> bool {
@@ -222,6 +243,7 @@ pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeat
         // The recipe its descriptor may carry needs no feature of its own: every build that knows
         // the event knows the recipes that are older than it.
         crate::SessionEventKind::WorkSubmissionChanged { .. } => vec![WORK_SUBMISSIONS],
+        crate::SessionEventKind::TurnRoundChanged { .. } => vec![TURN_ROUNDS],
         crate::SessionEventKind::ChildSessionCreated {
             spawning: Some(spawning),
             ..

@@ -19271,6 +19271,7 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
         SessionEventKind::DelegationQueueChanged { .. } => "delegation_queue_changed",
         SessionEventKind::OutcomeLedgerChanged { .. } => "outcome_ledger_changed",
         SessionEventKind::WorkSubmissionChanged { .. } => "work_submission_changed",
+        SessionEventKind::TurnRoundChanged { .. } => "turn_round_changed",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",
@@ -21271,6 +21272,16 @@ fn print_non_trace_session_event(event: &SessionEvent) {
                 counts.blocked
             );
         }
+        SessionEventKind::TurnRoundChanged { turn_id, round } => match round {
+            bcode_session_models::TurnRoundState::Open { round } => println!(
+                "#{} tool round open: turn={turn_id} calls={}",
+                event.sequence,
+                round.calls.len()
+            ),
+            bcode_session_models::TurnRoundState::Closed => {
+                println!("#{} tool round closed: turn={turn_id}", event.sequence);
+            }
+        },
         SessionEventKind::DelegationQueueChanged { queue, requests } => {
             let count = |state| {
                 queue

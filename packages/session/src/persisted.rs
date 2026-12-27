@@ -824,6 +824,10 @@ enum PersistedSessionEventKind {
         submission_id: bcode_session_models::SubmissionId,
         change: Box<bcode_session_models::WorkSubmissionChange>,
     },
+    TurnRoundChanged {
+        turn_id: String,
+        round: bcode_session_models::TurnRoundState,
+    },
     ModelChanged {
         provider: String,
         model: String,
@@ -1397,6 +1401,10 @@ impl From<&SessionEventKind> for PersistedSessionEventKind {
                 submission_id: submission_id.clone(),
                 change: change.clone(),
             },
+            SessionEventKind::TurnRoundChanged { turn_id, round } => Self::TurnRoundChanged {
+                turn_id: turn_id.clone(),
+                round: round.clone(),
+            },
             SessionEventKind::PermissionResolved {
                 permission_id,
                 approved,
@@ -1958,6 +1966,9 @@ impl PersistedSessionEventKind {
                 submission_id,
                 change,
             },
+            Self::TurnRoundChanged { turn_id, round } => {
+                SessionEventKind::TurnRoundChanged { turn_id, round }
+            }
             Self::PermissionResolved {
                 permission_id,
                 approved,

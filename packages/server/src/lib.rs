@@ -36946,6 +36946,7 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
         SessionEventKind::DelegationQueueChanged { .. } => "delegation_queue_changed",
         SessionEventKind::OutcomeLedgerChanged { .. } => "outcome_ledger_changed",
         SessionEventKind::WorkSubmissionChanged { .. } => "work_submission_changed",
+        SessionEventKind::TurnRoundChanged { .. } => "turn_round_changed",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",

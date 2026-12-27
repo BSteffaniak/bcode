@@ -166,6 +166,9 @@ impl SessionSummaryRebuildBudget {
 pub mod turn_continuation;
 pub use turn_continuation::*;
 
+pub mod turn_rounds;
+pub use turn_rounds::*;
+
 pub mod durable_interaction;
 pub use durable_interaction::*;
 
@@ -1876,6 +1879,7 @@ persisted_session_event_kinds! {
     DelegationQueueChanged => "delegation_queue_changed",
     OutcomeLedgerChanged => "outcome_ledger_changed",
     WorkSubmissionChanged => "work_submission_changed",
+    TurnRoundChanged => "turn_round_changed",
     ModelChanged => "model_changed",
     ReasoningChanged => "reasoning_changed",
     SystemMessage => "system_message",
@@ -5912,6 +5916,15 @@ pub enum SessionEventKind {
         submission_id: SubmissionId,
         /// What changed.
         change: Box<WorkSubmissionChange>,
+    },
+    /// The tool round of a turn was opened or closed (storage feature
+    /// [`storage_features::TURN_ROUNDS`]). The latest such event is the current state, unless its
+    /// turn has ended. Not model context and not shown in transcripts.
+    TurnRoundChanged {
+        /// The turn the round belongs to.
+        turn_id: String,
+        /// The round's state after the change.
+        round: TurnRoundState,
     },
 }
 

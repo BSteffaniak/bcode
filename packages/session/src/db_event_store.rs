@@ -59,7 +59,8 @@ pub async fn insert_event_payload(
         Some(event.sequence),
         event_created_at_ms(event),
     )
-    .await
+    .await?;
+    crate::db_storage_features::hold_open_turn_round(db, event).await
 }
 
 pub async fn strict_events(db: &dyn Database) -> SessionDbResult<Vec<SessionEvent>> {

@@ -583,6 +583,7 @@ fn stopped_at_tail(tail: &[SessionEvent]) -> bool {
             | SessionEventKind::DelegationQueueChanged { .. }
             | SessionEventKind::OutcomeLedgerChanged { .. }
             | SessionEventKind::WorkSubmissionChanged { .. }
+            | SessionEventKind::TurnRoundChanged { .. }
             | SessionEventKind::AssistantReasoningActivity { .. }
             | SessionEventKind::PositionedAssistantReasoningActivity { .. } => {}
             SessionEventKind::AssistantMessage { .. }
