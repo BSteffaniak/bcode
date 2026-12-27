@@ -632,15 +632,8 @@ impl SessionSurface {
         if seen.owner != current.owner
             && let [event @ (Event::Key(_) | Event::Paste(_))] = input.events.as_slice()
         {
-            self.inner.guard_question(event);
             let commands = seen.owner == InputOwner::Composer;
-            if self
-                .inner
-                .edit_draft(event, commands, same_turn, &mut submit)
-            {
-                self.prepare();
-            }
-            return Ok(submit && !repeat && self.admit_submission());
+            return Ok(self.edit_draft_instead(event, commands, same_turn, repeat));
         }
         for route in self.local.route_input(input) {
             self.inner.bindings.effective.begin_event();
@@ -716,6 +709,26 @@ impl SessionSurface {
             self.prepare();
         }
         Ok(submit && !repeat && self.admit_submission())
+    }
+
+    /// Give the draft a key or paste that something else owned when it was made. Returns whether
+    /// the draft is to be sent.
+    fn edit_draft_instead(
+        &mut self,
+        event: &Event,
+        commands: bool,
+        same_turn: bool,
+        repeat: bool,
+    ) -> bool {
+        let mut submit = false;
+        self.inner.guard_question(event);
+        if self
+            .inner
+            .edit_draft(event, commands, same_turn, &mut submit)
+        {
+            self.prepare();
+        }
+        submit && !repeat && self.admit_submission()
     }
 
     /// Whether the draft can be sent. A blank one is ignored, as the draft has just left the
