@@ -180,7 +180,6 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
     placing::sizes_are_told(provider, &told).await;
     placing::room_is_told(provider, &told).await;
     first_interface(provider, offered, given).await;
-    account_works(provider, offered).await;
     care_works(provider, offered, given).await;
     snapshots_work(provider, offered, given).await;
     placing::attempts_work(provider, offered, given).await;
@@ -203,6 +202,8 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
             }
         }
     }
+    // The last one, because it signs out.
+    account_works(provider, offered).await;
 }
 
 const fn is_word_byte(byte: u8) -> bool {
@@ -374,6 +375,8 @@ async fn first_interface(provider: &Provider, offered: Offered<'_>, given: Given
         client.stop(request(given.running)).await,
     );
     let mut copy = wanted(given);
+    // A service may take each name only once.
+    "contract-copy".clone_into(&mut copy.name);
     copy.copy_of = Some(given.running.to_owned());
     if offered.info.existing {
         // Its computers are added.
