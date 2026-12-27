@@ -488,18 +488,19 @@ jobs:
       group: homebrew-tap
       cancel-in-progress: false
     steps:
-      - name: Checkout release commit
+      # The reviewed script, whatever commit is released.
+      - name: Checkout the default branch
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.commit_sha }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Checkout the tap
         uses: actions/checkout@v7
         with:
           repository: ${{ vars.HOMEBREW_TAP }}
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
+          persist-credentials: false
 
       - name: Download artifacts
         uses: actions/download-artifact@v8
@@ -508,7 +509,7 @@ jobs:
           path: target/dist
           merge-multiple: true
 
-      - name: Write and push the formulas
+      - name: Write the formulas
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASES: ${{ github.server_url }}/${{ github.repository }}/releases
@@ -523,4 +524,12 @@ jobs:
           git -c user.name='github-actions[bot]' \
             -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             commit --message "Bcode $RELEASE_VERSION"
-          git push
+
+      # Only this step has the token. Without a new commit it changes nothing.
+      - name: Push to the tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          git -C tap \
+            -c credential.helper='!f() { echo username=x-access-token; echo "password=$HOMEBREW_TAP_TOKEN"; }; f' \
+            push origin HEAD
