@@ -6053,7 +6053,7 @@ impl BcodeClient {
     ///
     /// Takes 1 to 16 non-blank model IDs of at most 256 bytes each, a `timeout_seconds` from
     /// 1 to 60, and requires `allow_provider_requests` to be `true`. A violation is not sent
-    /// and returns [`ClientError::UnexpectedResponse`].
+    /// and returns [`ClientError::Protocol`].
     ///
     /// Models are checked one after another, each for up to `timeout_seconds`. The client's
     /// request timeout ([`Self::with_request_timeout`]) must cover all of them, or the report
@@ -7270,7 +7270,7 @@ impl BcodeClient {
     ///
     /// # Errors
     /// Returns transport, context, authorization or invocation errors. Returns
-    /// [`ClientError::UnexpectedResponse`] when 64 contextual invocations are already in flight
+    /// [`ClientError::Protocol`] when 64 contextual invocations are already in flight
     /// or one of them has the same `invocation_id`.
     pub async fn invoke_plugin_service_contextual(
         &self,
