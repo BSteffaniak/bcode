@@ -5,6 +5,7 @@
 //! surface emits.
 use bcode_session_models::{SessionEvent, SessionHistoryDirection, SessionHistoryQuery, SessionId};
 use bcode_session_view_models::{SessionViewSnapshot, TranscriptViewItemId};
+use bcode_tui_components::answer_guard::READ_TIME;
 use bcode_tui_web::SessionSurface;
 use bmux_tui::geometry::Rect;
 
@@ -662,9 +663,12 @@ fn shared_question_requires_committed_snapshot_and_emits_only_canonical_semantic
         .accept_snapshot(&envelope(1, &snapshot, None))
         .unwrap();
     let activate = r#"{"type":"key","key":"Enter","code":"Enter"}"#;
-    assert!(!surface.input(activate).unwrap());
+    surface.input(activate).unwrap();
     assert_eq!(surface.take_intents().unwrap(), "[]");
+    let shown = web_time::Instant::now();
+    surface.set_question_clock(shown);
     let _ = present(&mut surface);
+    surface.set_question_clock(shown + READ_TIME);
     // A failed repaint of the same checkpoint must not revoke the input
     // authority of the still-visible committed question.
     assert!(
@@ -702,6 +706,44 @@ fn shared_question_requires_committed_snapshot_and_emits_only_canonical_semantic
         .input(r#"{"type":"text","text":"composer restored"}"#)
         .unwrap();
     assert_eq!(surface.draft(), "composer restored");
+}
+
+#[test]
+fn input_in_flight_does_not_answer_a_question_that_was_not_read() {
+    let mut snapshot = empty_snapshot();
+    snapshot
+        .interactions
+        .push(question_interaction("q1", "Delete it?"));
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+    surface
+        .accept_snapshot(&envelope(1, &snapshot, None))
+        .unwrap();
+    let shown = web_time::Instant::now();
+    surface.set_question_clock(shown);
+    let (x, y) = present(&mut surface).find("One").expect("option painted");
+    let option = Rect::new(x, y, 1, 1);
+
+    // What is being typed goes on in the composer, and starts the time over.
+    surface.input(r#"{"type":"text","text":"fix it"}"#).unwrap();
+    surface.set_question_clock(shown + READ_TIME * 2 / 3);
+    surface.input(r#"{"type":"text","text":" now"}"#).unwrap();
+    surface.set_question_clock(shown + READ_TIME * 4 / 3);
+    click(&mut surface, option);
+    assert_eq!(surface.draft(), "fix it now");
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+
+    // Another question in its place has to be read first as well.
+    surface.set_question_clock(shown + READ_TIME * 3);
+    snapshot.interactions[0].interaction_id = "q2".into();
+    surface
+        .accept_snapshot(&envelope(2, &snapshot, None))
+        .unwrap();
+    let _ = present(&mut surface);
+    click(&mut surface, option);
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+    surface.set_question_clock(shown + READ_TIME * 4);
+    click(&mut surface, option);
+    assert_eq!(intents(&mut surface).as_array().unwrap().len(), 1);
 }
 
 #[test]

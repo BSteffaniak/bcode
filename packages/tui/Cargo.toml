@@ -45,6 +45,7 @@ bcode_syntax_render = { workspace = true }
 bcode_tool = { workspace = true }
 bcode_tui_components = { workspace = true, features = [
     "activity",
+    "answer-guard",
     "chrome",
     "compact",
     "composer",

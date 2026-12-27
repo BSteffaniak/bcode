@@ -769,8 +769,33 @@ impl ChatLoopState {
         chat.replace_effect(TuiEffect::ClearStreamingPresentation);
     }
 
-    pub fn mark_presentation_committed(&mut self) {
+    /// The frame painted last is on the screen since `now`.
+    pub fn mark_presentation_committed(&mut self, now: Instant) {
         self.request_draft_handoff.mark_painted();
+        let covered = self.foreground().is_some();
+        if let Some(surface) = &mut self.interactive_surface {
+            surface.presented(covered, now);
+        }
+    }
+
+    /// The user pressed something at `now`, whatever it was meant for.
+    pub fn note_interactive_surface_input(&mut self, now: Instant) {
+        if let Some(surface) = &mut self.interactive_surface {
+            surface.note_input(now);
+        }
+    }
+
+    /// Let answers to the visible surface in once it was on the screen long enough. Returns
+    /// whether that changed where the keys go.
+    pub fn elapse_interactive_surface_guard(&mut self, now: Instant) -> bool {
+        self.interactive_surface
+            .as_mut()
+            .is_some_and(|surface| surface.elapse(now))
+    }
+
+    /// When [`Self::elapse_interactive_surface_guard`] is due next.
+    pub fn interactive_surface_answerable_at(&self) -> Option<Instant> {
+        self.interactive_surface.as_ref()?.answerable_at()
     }
 
     pub fn apply_session_stream_update(
@@ -2549,7 +2574,7 @@ impl ChatLoopState {
         now: Instant,
     ) -> Option<&super::interactive_surface::InteractiveSurfaceRequest> {
         match &self.interactive_surface {
-            Some(surface) if surface.takes_keys() => None,
+            Some(surface) if surface.holds_keys() => None,
             Some(_) => self.interactive_surface_queue.next_ready(now, true),
             None => self.interactive_surface_queue.next_ready(now, false),
         }
@@ -2606,6 +2631,20 @@ impl ChatLoopState {
         self.interactive_surface
             .as_ref()
             .is_some_and(InteractiveSurfaceState::is_session_owned)
+    }
+
+    /// Whether ordinary keys are for the visible surface, once it was read.
+    pub fn interactive_surface_holds_keys(&self) -> bool {
+        self.interactive_surface
+            .as_ref()
+            .is_some_and(InteractiveSurfaceState::holds_keys)
+    }
+
+    /// Whether a click on the visible surface may act on it.
+    pub fn interactive_surface_takes_clicks(&self) -> bool {
+        self.interactive_surface
+            .as_ref()
+            .is_some_and(InteractiveSurfaceState::takes_clicks)
     }
 
     /// Whether the visible surface gets ordinary keys rather than the composer.
@@ -3386,6 +3425,9 @@ impl ChatLoopState {
             {
                 return InteractiveSurfaceEventOutcome::Ignored;
             }
+            if !self.interactive_surface_takes_clicks() {
+                return InteractiveSurfaceEventOutcome::Consumed;
+            }
             translated = InteractiveSurfaceState::translate_clipped_event(
                 event.clone(),
                 Rect::new(0, 0, geometry.destination.width, geometry.logical_height),
@@ -3427,7 +3469,14 @@ impl ChatLoopState {
     }
 
     #[cfg(test)]
-    pub fn install_interactive_surface_for_test(&mut self, surface: InteractiveSurfaceState) {
+    pub fn install_interactive_surface_for_test(&mut self, mut surface: InteractiveSurfaceState) {
+        surface.read_for_test();
+        self.interactive_surface = Some(surface);
+    }
+
+    /// Show `surface` as one that just opened, which nobody has read.
+    #[cfg(test)]
+    pub fn open_interactive_surface_for_test(&mut self, surface: InteractiveSurfaceState) {
         self.interactive_surface = Some(surface);
     }
 
@@ -7395,6 +7444,7 @@ fn paint_interactive_surface(
     geometry: Option<InteractiveSurfaceGeometry>,
     frame: &mut bmux_tui::paint::PaintCx<'_, '_>,
 ) {
+    let covered = loop_state.foreground().is_some();
     if let Some(surface) = &mut loop_state.interactive_surface
         && let Some(geometry) = geometry
         && !geometry.destination.is_empty()
@@ -7412,6 +7462,13 @@ fn paint_interactive_surface(
             geometry.destination,
             frame,
         );
+        if !covered {
+            let first = geometry.visible_logical_offset;
+            let end = first
+                .saturating_add(geometry.destination.height)
+                .min(geometry.logical_height);
+            surface.note_painted(&(first..end), geometry.destination.width);
+        }
     }
 }
 
@@ -10182,8 +10239,9 @@ mod scheduler_tests {
         assert_eq!(state.interactive_surface_queue.interaction_ids(), ["first"]);
         assert_eq!(next(&state), None);
 
-        // The user goes on to it, and gets to answer it at once.
-        assert!(state.interactive_surface_takes_keys());
+        // The user goes on to it, and gets to answer it once it was read.
+        assert!(state.interactive_surface_holds_keys());
+        assert!(!state.interactive_surface_takes_keys());
         assert!(state.focus_next_session_owned_surface());
         assert_eq!(next(&state).as_deref(), Some("first"));
         assert_eq!(
@@ -10193,7 +10251,7 @@ mod scheduler_tests {
             InteractiveSurfaceOpenCompletion::Opened
         );
         assert_eq!(state.active_interactive_surface_id(), Some("first"));
-        assert!(state.interactive_surface_takes_keys());
+        assert!(state.interactive_surface_holds_keys());
 
         // Once it is answered, the other one comes back by itself.
         observe_interactive_surface_event(&mut state, &resolved_event("first"));

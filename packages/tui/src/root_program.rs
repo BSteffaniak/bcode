@@ -400,6 +400,8 @@ enum RootTimer {
     StreamingPresentation,
     DraftSave,
     InteractiveSurfaceRetry,
+    /// The visible question was on the screen long enough to be answered.
+    InteractiveSurfaceAnswerable,
     TelemetryFlush,
     ThemeReload,
     /// V2 transcript engine timers (motion frames, grace expiry).
@@ -423,6 +425,7 @@ impl RootTimer {
             Self::StreamingPresentation => "bcode.streaming_presentation",
             Self::DraftSave => "bcode.draft_save",
             Self::InteractiveSurfaceRetry => "bcode.interactive_surface_retry",
+            Self::InteractiveSurfaceAnswerable => "bcode.interactive_surface_answerable",
             Self::TelemetryFlush => "bcode.telemetry_flush",
             Self::ThemeReload => "bcode.theme_reload",
             Self::TranscriptV2 => "bcode.transcript_v2",
@@ -3888,6 +3891,35 @@ impl BcodeRuntimeModel {
         .then_some(action)
     }
 
+    /// Let input reach the visible question only once the user could read it, whatever `event`
+    /// is meant for. The keys then move from the composer to a question that waits for them.
+    fn guard_interactive_surface(
+        &mut self,
+        event: &bmux_tui_runtime::RuntimeEvent<BcodeRuntimeMessage>,
+    ) {
+        use bmux_tui::event::MouseEventKind;
+        let now = self.transcript_host.now();
+        let elapsed = self.loop_state.elapse_interactive_surface_guard(now);
+        if let bmux_tui_runtime::RuntimeEvent::Terminal(input)
+        | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(input)) = event
+            && match input {
+                Event::Key(_) | Event::Paste(_) => true,
+                Event::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),
+                _ => false,
+            }
+        {
+            self.loop_state.note_interactive_surface_input(now);
+        }
+        if elapsed {
+            // The cursor moves too.
+            let _screen = self.synchronize_screen();
+            self.invalidation = self
+                .invalidation
+                .merge(super::invalidation::UiInvalidation::Structural);
+            self.presentation_damage = bmux_tui::damage::Damage::Full;
+        }
+    }
+
     /// Move the keys between the composer and a question the session does not wait for: a press
     /// on it or the focus key turns to it, the focus key again goes on to the next open
     /// question, and Escape, the interrupt key or a press elsewhere return to the composer.
@@ -3898,7 +3930,7 @@ impl BcodeRuntimeModel {
         if !self.loop_state.session_owned_surface() {
             return false;
         }
-        let focused = self.loop_state.interactive_surface_takes_keys();
+        let focused = self.loop_state.interactive_surface_holds_keys();
         let consumed = match event {
             Event::Key(stroke) => {
                 let action = self
@@ -3934,6 +3966,10 @@ impl BcodeRuntimeModel {
                     .loop_state
                     .active_interactive_surface_geometry()
                     .is_some_and(|geometry| geometry.destination.contains(mouse.position));
+                if inside && !self.loop_state.interactive_surface_takes_clicks() {
+                    // Meant for what was there before the question.
+                    return true;
+                }
                 if inside == focused {
                     return false;
                 }
@@ -4167,6 +4203,10 @@ impl BcodeRuntimeModel {
             (
                 RootTimer::InteractiveSurfaceRetry,
                 self.loop_state.next_interactive_surface_retry_at(now),
+            ),
+            (
+                RootTimer::InteractiveSurfaceAnswerable,
+                self.loop_state.interactive_surface_answerable_at(),
             ),
             (
                 RootTimer::TelemetryFlush,
@@ -5193,7 +5233,8 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         self.invalidation = super::invalidation::UiInvalidation::None;
         self.last_presented_at = Some(Instant::now());
         let (transcript_redraw, transcript_effects) = self.commit_transcript_presentation();
-        self.loop_state.mark_presentation_committed();
+        self.loop_state
+            .mark_presentation_committed(self.transcript_host.now());
         let deferred = self
             .loop_state
             .apply_deferred_session_stream_updates(&mut self.chat);
@@ -5236,6 +5277,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         {
             self.page_proposals.typed(Instant::now());
         }
+        self.guard_interactive_surface(&event);
         // Normalize through the existing application path. Keep the token on this stack:
         // any early return/error drops it as recovery-required, never as acknowledgment.
         let (event, mut frontend_completion) = match event {
@@ -5468,10 +5510,14 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                     && !transcript_focus_owns
                 {
                     if let Event::Key(stroke) = event
-                        && self.loop_state.interactive_surface_takes_keys()
+                        && self.loop_state.interactive_surface_holds_keys()
                         && !(stroke.key == bmux_keyboard::KeyCode::Escape
                             && self.loop_state.composer_interaction.visible())
                         && let Some(action) = self.root_interactive_surface_host_key(stroke)
+                        // Before the question was read, only the key that brings it into view
+                        // is the question's.
+                        && (self.loop_state.interactive_surface_takes_keys()
+                            || action == super::keymap::BmuxAction::InteractionFocusActive)
                     {
                         match action {
                             super::keymap::BmuxAction::AppInterrupt => {
@@ -11166,6 +11212,19 @@ X"
         keymap: &super::super::keymap::BmuxKeyMap,
         questions: serde_json::Value,
     ) -> super::super::interactive_surface::InteractiveSurfaceState {
+        question_surface_from_request_for_root_test(
+            keymap,
+            "question-root-test",
+            serde_json::json!({ "questions": questions }),
+        )
+        .await
+    }
+
+    async fn question_surface_from_request_for_root_test(
+        keymap: &super::super::keymap::BmuxKeyMap,
+        id: &str,
+        request: serde_json::Value,
+    ) -> super::super::interactive_surface::InteractiveSurfaceState {
         let plugin = bcode_plugin::StaticBundledPlugin::from_definition(
             include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
             bcode_question_plugin::plugin_definition,
@@ -11181,9 +11240,9 @@ X"
             .to_vec()));
         super::super::interactive_surface::InteractiveSurfaceState::open(
             &runtime,
-            "question-root-test",
+            id,
             "bcode.question.inline",
-            &serde_json::json!({ "questions": questions }).to_string(),
+            &request.to_string(),
             &effective_keymap,
         )
         .await
@@ -11210,6 +11269,261 @@ X"
             }]),
         )
         .await
+    }
+
+    /// A pinned terminal in simulated time, for what happens around a question that opens.
+    struct QuestionScreen {
+        model: super::BcodeRuntimeModel,
+        now: std::time::Instant,
+    }
+
+    impl QuestionScreen {
+        fn new() -> Self {
+            let mut model = root_test_model();
+            let mut config = model.chat.app.tui_config().clone();
+            config.interactions.placement = bcode_config::TuiInteractionPlacement::Pinned;
+            model.chat.app.apply_tui_config(config);
+            let now = std::time::Instant::now();
+            model.transcript_host_mut_for_test().set_scripted_now(now);
+            Self { model, now }
+        }
+
+        /// Open a native agent's question that nobody has read, as a click or key answers at once.
+        async fn open(&mut self, id: &str, session_owned: bool) {
+            let mut surface = question_surface_from_request_for_root_test(
+                self.model.settings.keymap(),
+                id,
+                serde_json::json!({ "submit_on_choice": true, "questions": [{
+                    "header": null, "question": "Delete the old migrations?",
+                    "options": [
+                        {"label": "Yes", "value": "yes", "description": null},
+                        {"label": "No", "value": "no", "description": null}
+                    ],
+                    "control": "radio", "selection_mode": "single", "custom": true,
+                    "custom_mode": "exclusive", "required": true
+                }] }),
+            )
+            .await;
+            if session_owned {
+                surface = surface.session_owned_for_test();
+            }
+            self.model
+                .loop_state
+                .open_interactive_surface_for_test(surface);
+            self.model.presentation_damage = bmux_tui::damage::Damage::Full;
+        }
+
+        fn paint(&mut self) {
+            let mut writer = Vec::new();
+            let area = bmux_tui::geometry::Rect::new(0, 0, 80, 24);
+            let mut terminal = bmux_tui::terminal::Terminal::new(&mut writer, area);
+            self.model.presentation_damage = bmux_tui::damage::Damage::Full;
+            let report = bmux_tui_runtime::Presenter::present(
+                &mut super::bcode_runtime_presenter(&mut terminal),
+                &mut self.model,
+            )
+            .expect("frame");
+            let _ = bmux_tui_runtime::Program::presentation_committed(&mut self.model, report);
+        }
+
+        fn wait(&mut self, time: std::time::Duration) {
+            self.now += time;
+            self.model
+                .transcript_host_mut_for_test()
+                .set_scripted_now(self.now);
+        }
+
+        fn send(&mut self, event: bmux_tui::event::Event) {
+            let _ = bmux_tui_runtime::Program::update(
+                &mut self.model,
+                bmux_tui_runtime::RuntimeEvent::Terminal(event),
+            )
+            .expect("input");
+        }
+
+        fn key(&mut self, key: &str) {
+            self.send(bmux_tui::event::Event::Key(
+                bmux_keyboard::parse_key_stroke(key).unwrap(),
+            ));
+        }
+
+        /// Press the first option.
+        fn click(&mut self) {
+            self.click_row(2);
+        }
+
+        /// Press the form's row `row`.
+        fn click_row(&mut self, row: u16) {
+            let area = self
+                .model
+                .loop_state
+                .active_interactive_surface_geometry()
+                .expect("painted question")
+                .destination;
+            self.send(bmux_tui::event::Event::Mouse(
+                bmux_tui::event::MouseEvent::new(
+                    bmux_tui::event::MouseEventKind::Down(bmux_tui::event::MouseButton::Left),
+                    bmux_tui::geometry::Point::new(area.x + 8, area.y + row),
+                ),
+            ));
+        }
+
+        fn answer(&mut self) -> Option<bcode_session_models::ToolExchangeResolution> {
+            self.model.loop_state.latched_surface_outcome_for_test()
+        }
+
+        fn draft(&self) -> &str {
+            self.model.chat.app.composer().text()
+        }
+    }
+
+    const READ_TIME: std::time::Duration = bcode_tui_components::answer_guard::READ_TIME;
+
+    #[tokio::test]
+    async fn typing_goes_on_in_the_composer_while_a_question_opens() {
+        let mut screen = QuestionScreen::new();
+        screen.open("q1", false).await;
+        // Not painted yet, however long that takes.
+        screen.key("space");
+        screen.wait(READ_TIME * 4);
+        screen.key("f");
+        screen.paint();
+        for key in ["i", "x", "space", "1", "space", "b", "u", "g"] {
+            screen.wait(READ_TIME / 3);
+            screen.key(key);
+            screen.paint();
+        }
+        assert_eq!(screen.draft(), " fix 1 bug");
+        assert_eq!(screen.answer(), None);
+
+        screen.wait(READ_TIME);
+        screen.key("space");
+        assert_eq!(screen.draft(), " fix 1 bug");
+        assert!(screen.answer().is_some(), "read, so it can be answered");
+        drop(screen);
+    }
+
+    #[tokio::test]
+    async fn neither_escape_nor_a_paste_in_flight_answers_a_question() {
+        let mut screen = QuestionScreen::new();
+        screen.open("q1", false).await;
+        screen.paint();
+        screen.key("escape");
+        screen.send(bmux_tui::event::Event::Paste("1".to_owned()));
+        assert_eq!(screen.answer(), None);
+        assert_eq!(screen.draft(), "1");
+        drop(screen);
+    }
+
+    #[tokio::test]
+    async fn a_double_press_on_one_question_does_not_answer_the_next() {
+        for click in [false, true] {
+            let press = |screen: &mut QuestionScreen| {
+                if click {
+                    screen.click();
+                } else {
+                    screen.key("enter");
+                }
+            };
+            let mut screen = QuestionScreen::new();
+            screen.open("q1", false).await;
+            screen.paint();
+            screen.wait(READ_TIME);
+            press(&mut screen);
+            assert!(screen.answer().is_some(), "click: {click}");
+            screen
+                .model
+                .loop_state
+                .complete_interactive_surface_resolution(true);
+
+            screen.open("q2", false).await;
+            screen.paint();
+            screen.wait(READ_TIME / 5);
+            press(&mut screen);
+            assert_eq!(screen.answer(), None, "click: {click}");
+            screen.wait(READ_TIME);
+            press(&mut screen);
+            assert!(screen.answer().is_some(), "click: {click}");
+            drop(screen);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_click_chooses_the_option_it_is_on() {
+        for (row, chosen) in [(2, "yes"), (3, "no")] {
+            let mut screen = QuestionScreen::new();
+            screen.open("q1", false).await;
+            screen.paint();
+            screen.wait(READ_TIME);
+            screen.click_row(row);
+            let Some(bcode_session_models::ToolExchangeResolution::Responded { payload }) =
+                screen.answer()
+            else {
+                panic!("row {row} is an option");
+            };
+            drop(screen);
+            assert_eq!(payload["questions"][0]["selected"][0], chosen);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_that_was_covered_has_to_be_read_again() {
+        let mut screen = QuestionScreen::new();
+        screen.open("q1", false).await;
+        screen.paint();
+        screen.wait(READ_TIME);
+        screen
+            .model
+            .loop_state
+            .open_command_palette(&mut screen.model.chat);
+        screen.model.synchronize_screen();
+        screen.paint();
+        screen.key("escape");
+        assert_eq!(screen.model.loop_state.foreground(), None);
+        screen.paint();
+        screen.key("space");
+        assert_eq!(screen.answer(), None);
+        screen.wait(READ_TIME);
+        screen.key("space");
+        assert!(screen.answer().is_some());
+        drop(screen);
+    }
+
+    #[tokio::test]
+    async fn a_click_in_flight_does_not_turn_to_a_background_question() {
+        let mut screen = QuestionScreen::new();
+        screen.open("q1", true).await;
+        screen.paint();
+        screen.click();
+        assert!(!screen.model.loop_state.interactive_surface_holds_keys());
+        assert_eq!(screen.answer(), None);
+        screen.wait(READ_TIME);
+        screen.click();
+        assert!(screen.model.loop_state.interactive_surface_takes_keys());
+        drop(screen);
+    }
+
+    #[tokio::test]
+    async fn keys_wait_until_the_control_they_act_on_was_shown() {
+        let mut screen = QuestionScreen::new();
+        screen.open("q1", false).await;
+        let surface = screen
+            .model
+            .loop_state
+            .interactive_surface
+            .as_mut()
+            .unwrap();
+        let rows = surface.preferred_height(80);
+        surface.note_painted(&(rows - 1..rows), 80);
+        surface.presented(false, screen.now);
+        surface.elapse(screen.now + READ_TIME);
+        assert!(surface.takes_clicks());
+        assert!(!surface.takes_keys());
+        surface.note_painted(&(0..rows), 80);
+        surface.presented(false, screen.now);
+        surface.elapse(screen.now + READ_TIME);
+        assert!(surface.takes_keys());
+        drop(screen);
     }
 
     #[tokio::test]

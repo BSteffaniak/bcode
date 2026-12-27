@@ -12,6 +12,8 @@ mod source_text;
 
 #[cfg(feature = "activity")]
 pub mod activity;
+#[cfg(feature = "answer-guard")]
+pub mod answer_guard;
 #[cfg(feature = "chrome")]
 pub mod chrome;
 #[cfg(feature = "compact")]

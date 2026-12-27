@@ -9,6 +9,7 @@ use bcode_plugin_sdk::tui::{
     BoxedPluginTuiSurface, PluginTuiAction, PluginTuiSurfaceOpenRequest, TokioPluginTuiHost,
 };
 use bcode_session_models::ToolExchangeResolution;
+use bcode_tui_components::answer_guard::AnswerGuard;
 use bmux_tui::event::Event;
 #[cfg(test)]
 use bmux_tui::frame::Frame;
@@ -654,6 +655,19 @@ pub struct InteractiveSurfaceState {
     focused: bool,
     /// Keys that turn to it, as configured.
     focus_keys: String,
+    /// Whether keys may answer it: its focused control has to be read first.
+    key_guard: AnswerGuard,
+    /// Whether clicks may answer it: any part of it has to be read first.
+    pointer_guard: AnswerGuard,
+    /// What of it the frame being presented shows uncovered; `None` when it paints none of it.
+    painted: Option<PaintedParts>,
+}
+
+/// What a frame shows of a surface.
+#[derive(Debug, Clone, Copy)]
+struct PaintedParts {
+    /// Whether the control that keys act on is among it.
+    focused: bool,
 }
 
 fn focus_keys(keymap: &BmuxKeyMap) -> String {
@@ -693,7 +707,69 @@ impl InteractiveSurfaceState {
             session_owned,
             focused: false,
             focus_keys: focus_keys(keymap),
+            key_guard: AnswerGuard::default(),
+            pointer_guard: AnswerGuard::default(),
+            painted: None,
         }
+    }
+
+    /// Note that the frame being painted shows the rows `visible` of the surface, `width` cells
+    /// wide, with nothing over them.
+    pub fn note_painted(&mut self, visible: &std::ops::Range<u16>, width: u16) {
+        let focused = self
+            .surface
+            .focused_row_range(width)
+            .is_none_or(|rows| rows.start < visible.end && visible.start < rows.end);
+        self.painted = (!visible.is_empty()).then_some(PaintedParts { focused });
+    }
+
+    /// The frame painted last is on the screen since `now`. A surface that something `covered`
+    /// has to be read again: input meant for what covered it is not meant for the surface.
+    pub fn presented(&mut self, covered: bool, now: Instant) {
+        let painted = self.painted.take();
+        if covered {
+            self.key_guard = AnswerGuard::Unseen;
+            self.pointer_guard = AnswerGuard::Unseen;
+            return;
+        }
+        self.key_guard
+            .presented(painted.is_some_and(|parts| parts.focused), now);
+        self.pointer_guard.presented(painted.is_some(), now);
+    }
+
+    /// The user pressed something at `now`, whatever it was meant for.
+    pub fn note_input(&mut self, now: Instant) {
+        self.key_guard.input(now);
+        self.pointer_guard.input(now);
+    }
+
+    /// Let answers in once the surface was on the screen long enough. Returns whether that
+    /// changed where the keys go.
+    pub fn elapse(&mut self, now: Instant) -> bool {
+        self.pointer_guard.elapse(now);
+        self.key_guard.elapse(now) && self.holds_keys()
+    }
+
+    /// When [`Self::elapse`] is due next.
+    #[must_use]
+    pub fn answerable_at(&self) -> Option<Instant> {
+        match (self.key_guard.due(), self.pointer_guard.due()) {
+            (Some(keys), Some(pointer)) => Some(keys.min(pointer)),
+            (keys, pointer) => keys.or(pointer),
+        }
+    }
+
+    /// Whether a click on this surface may act on it.
+    #[must_use]
+    pub const fn takes_clicks(&self) -> bool {
+        self.pointer_guard.is_open()
+    }
+
+    /// Let input in at once, as after the user has read the surface.
+    #[cfg(test)]
+    pub(crate) const fn read_for_test(&mut self) {
+        self.key_guard = AnswerGuard::Open;
+        self.pointer_guard = AnswerGuard::Open;
     }
 
     /// Whether the session went on without waiting for this interaction.
@@ -702,10 +778,17 @@ impl InteractiveSurfaceState {
         self.session_owned
     }
 
-    /// Whether ordinary keys belong to this surface instead of the composer.
+    /// Whether ordinary keys are for this surface instead of the composer, once it was read.
+    #[must_use]
+    pub const fn holds_keys(&self) -> bool {
+        !self.session_owned || self.focused
+    }
+
+    /// Whether ordinary keys go to this surface. Until it was read, the composer keeps them, so
+    /// what the user is typing arrives where they type it.
     #[must_use]
     pub const fn takes_keys(&self) -> bool {
-        !self.session_owned || self.focused
+        self.holds_keys() && self.key_guard.is_open()
     }
 
     /// Give the keys to a session-owned surface, or back to the composer.
@@ -1014,7 +1097,7 @@ impl InteractiveSurfaceState {
     #[must_use]
     #[allow(dead_code)]
     pub fn focused_row_range(&mut self, width: u16) -> Option<std::ops::Range<u16>> {
-        if !self.takes_keys() {
+        if !self.holds_keys() {
             return None;
         }
         self.surface.prepare_keymap(&self.host);

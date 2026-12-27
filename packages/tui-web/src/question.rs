@@ -4,7 +4,9 @@ use bcode_question_plugin::presentation::{
     QuestionSnapshot,
 };
 use bcode_session_view_models::InteractionViewSummary;
+use bcode_tui_components::answer_guard::AnswerGuard;
 use bmux_tui::{event::Event, geometry::Rect, paint::PaintCx};
+use web_time::Instant;
 
 #[derive(Clone, Default)]
 pub struct QuestionSurface {
@@ -17,6 +19,12 @@ pub struct QuestionSurface {
     pub inline_item: Option<bcode_session_view_models::TranscriptViewItemId>,
     painted_area: Rect,
     committed_area: Rect,
+    /// Whether the painted rows show the control that keys act on.
+    painted_focus: bool,
+    /// Whether keys may answer the question: its focused control has to be read first.
+    key_guard: AnswerGuard,
+    /// Whether clicks may answer it: any part of it has to be read first.
+    pointer_guard: AnswerGuard,
 }
 
 struct EffectiveQuestionPort<'a>(&'a crate::policy::PolicyBindings);
@@ -82,6 +90,9 @@ impl QuestionSurface {
             inline_item: self.inline_item.clone(),
             painted_area: self.painted_area,
             committed_area: self.committed_area,
+            painted_focus: self.painted_focus,
+            key_guard: self.key_guard,
+            pointer_guard: self.pointer_guard,
         }
     }
     pub fn prepare(&mut self, bindings: &crate::policy::PolicyBindings) {
@@ -122,6 +133,8 @@ impl QuestionSurface {
                 .map(|(interaction, _)| &interaction.interaction_id)
         {
             self.presentation = QuestionPresentation::default();
+            self.key_guard = AnswerGuard::Unseen;
+            self.pointer_guard = AnswerGuard::Unseen;
             self.invalidate_geometry();
         }
         if self.accepted.as_ref().map(|(interaction, _)| interaction)
@@ -180,12 +193,62 @@ impl QuestionSurface {
             return;
         };
         self.painted_area = area;
+        let focused = self.presentation.focused_rows(snapshot, area.width);
+        self.painted_focus =
+            focused.start < offset.saturating_add(area.height) && offset < focused.end;
+        let cursor = cx.cursor();
         cx.with_child(0, 0, bmux_tui::paint::LocalRect::terminal(area), |cx| {
             self.presentation.render_slice(snapshot, offset, area, cx);
         });
+        if !self.key_guard.is_open() && cx.cursor() != cursor {
+            // Typing still goes to the composer, so its cursor is the one to show.
+            match cursor {
+                Some(cursor) => cx.set_cursor(cursor.position, cursor.visible),
+                None => cx.hide_cursor(),
+            }
+        }
     }
 
-    pub fn commit(&mut self, visible: bool) {
+    /// The user pressed something at `now`, whatever it was meant for.
+    pub fn note_input(&mut self, now: Instant) {
+        self.key_guard.input(now);
+        self.pointer_guard.input(now);
+    }
+
+    /// Let answers in once the question was on the screen long enough. Returns whether that
+    /// changed where the keys go.
+    pub fn elapse(&mut self, now: Instant) -> bool {
+        self.pointer_guard.elapse(now);
+        self.key_guard.elapse(now)
+    }
+
+    /// When [`Self::elapse`] is due next.
+    pub fn answerable_at(&self) -> Option<Instant> {
+        match (self.key_guard.due(), self.pointer_guard.due()) {
+            (Some(keys), Some(pointer)) => Some(keys.min(pointer)),
+            (keys, pointer) => keys.or(pointer),
+        }
+    }
+
+    /// Whether `event` may act on the question, which was read by then.
+    pub const fn takes(&self, event: &Event) -> bool {
+        match event {
+            Event::Mouse(_) => self.pointer_guard.is_open(),
+            _ => self.key_guard.is_open(),
+        }
+    }
+
+    /// The frame painted last is on the screen since `now`: with the question `visible`, or with
+    /// something that `covered` it, so that it has to be read again.
+    pub fn commit(&mut self, visible: bool, covered: bool, now: Instant) {
+        if covered {
+            self.key_guard = AnswerGuard::Unseen;
+            self.pointer_guard = AnswerGuard::Unseen;
+        } else {
+            let painted = visible && !self.painted_area.is_empty();
+            self.key_guard.presented(painted && self.painted_focus, now);
+            self.pointer_guard.presented(painted, now);
+        }
         self.committed_area = if visible {
             self.painted_area
         } else {
@@ -236,7 +299,10 @@ impl QuestionSurface {
         held: bool,
         bindings: &crate::policy::PolicyBindings,
     ) -> Option<serde_json::Value> {
-        if !self.takes_input() || (!self.visible && matches!(event, Event::Mouse(_))) {
+        if !self.takes_input()
+            || (!self.visible && matches!(event, Event::Mouse(_)))
+            || !self.takes(event)
+        {
             return None;
         }
         let (_, snapshot) = self.accepted.as_ref()?;
@@ -289,6 +355,13 @@ mod tests {
     use bmux_keyboard::{KeyCode, KeyStroke};
     use bmux_text_edit::{TextEditBuffer, TextMotion};
     use bmux_tui_components::text_input::TextInputState;
+
+    /// Commit the painted question, which the user then reads.
+    fn commit_as_read(surface: &mut QuestionSurface) {
+        let shown = Instant::now();
+        surface.commit(true, false, shown);
+        surface.elapse(shown + bcode_tui_components::answer_guard::READ_TIME);
+    }
 
     fn bindings() -> crate::policy::PolicyBindings {
         let mut bindings = crate::policy::PolicyBindings::default();
@@ -359,7 +432,7 @@ mod tests {
             let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
             surface.paint_slice(0, area, &mut PaintCx::new(&mut frame));
             surface.visible = true;
-            surface.commit(true);
+            commit_as_read(&mut surface);
             let submit = Event::Key(bmux_keyboard::KeyStroke::with_modifiers(
                 if submit_key == "Enter" {
                     bmux_keyboard::KeyCode::Enter
@@ -419,7 +492,7 @@ mod tests {
                 surface.input(&submit, false, &bindings).is_none(),
                 "ack alone must not restore committed geometry"
             );
-            surface.commit(true);
+            commit_as_read(&mut surface);
             bindings = custom_submit_bindings(submit_key, &serde_json::json!({"type":"ignored"}));
             bindings.begin_event();
             assert!(
@@ -457,7 +530,7 @@ mod tests {
         let committed = Rect::new(0, 0, 40, height);
         question.paint_slice(0, committed, &mut PaintCx::new(&mut frame));
         question.visible = true;
-        question.commit(true);
+        commit_as_read(&mut question);
         assert!(
             question
                 .input(

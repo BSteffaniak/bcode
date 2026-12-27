@@ -189,6 +189,8 @@ pub struct SurfaceState {
     intents: Vec<serde_json::Value>,
     permission: Option<PermissionDialogState>,
     question: crate::question::QuestionSurface,
+    /// Simulated time for when a question may be answered; the platform clock without it.
+    question_clock: Option<Instant>,
     pending_image: Option<crate::image::PendingImage>,
     pending_visual_artifact: Option<PendingVisualArtifact>,
     visual_fetches: std::collections::BTreeMap<String, VisualFetchState>,
@@ -248,6 +250,7 @@ impl SessionSurface {
                 intents: Vec::new(),
                 permission: None,
                 question: crate::question::QuestionSurface::default(),
+                question_clock: None,
                 pending_image: None,
                 pending_visual_artifact: None,
                 visual_fetches: std::collections::BTreeMap::new(),
@@ -442,10 +445,21 @@ impl SessionSurface {
         if self.inner.transcript.visuals_pending() {
             return Some(0.0);
         }
-        self.inner
+        let transcript = self
+            .inner
             .transcript
             .next_deadline(now)
-            .map(|deadline| deadline.saturating_duration_since(now).as_secs_f64() * 1000.0)
+            .map(|deadline| deadline.saturating_duration_since(now));
+        let question = self
+            .inner
+            .question
+            .answerable_at()
+            .map(|due| due.saturating_duration_since(self.inner.question_now()));
+        [transcript, question]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|wait| wait.as_secs_f64() * 1000.0)
     }
 
     /// Fire due transcript timers. Returns whether a redraw is needed.
@@ -453,7 +467,8 @@ impl SessionSurface {
         let changed = self.inner.transcript.advance(Instant::now());
         let changed = changed || self.inner.transcript.visuals_pending();
         self.transcript_changed(changed);
-        changed
+        let now = self.inner.question_now();
+        self.inner.question.elapse(now) || changed
     }
 
     fn transcript_changed(&mut self, changed: bool) {
@@ -519,6 +534,12 @@ impl SessionSurface {
     /// never activate until a time is supplied.
     pub fn set_event_time(&mut self, millis: u64) {
         self.inner.bindings.effective.set_event_time(millis);
+    }
+
+    /// Simulate the time that decides when a question may be answered, for tests.
+    #[doc(hidden)]
+    pub const fn set_question_clock(&mut self, now: Instant) {
+        self.inner.question_clock = Some(now);
     }
 
     /// Route a bounded bridge event against the last successfully displayed scene.
@@ -606,6 +627,7 @@ impl SessionSurface {
         if seen.owner != current.owner
             && let [event @ (Event::Key(_) | Event::Paste(_))] = input.events.as_slice()
         {
+            self.inner.guard_question(event);
             let commands = seen.owner == InputOwner::Composer;
             if self
                 .inner
@@ -617,6 +639,7 @@ impl SessionSurface {
         }
         for route in self.local.route_input(input) {
             self.inner.bindings.effective.begin_event();
+            self.inner.guard_question(&route.event);
             if let Event::Focus(focus) = route.event {
                 self.inner.focused = focus == bmux_tui::event::FocusEvent::Gained;
                 if !self.inner.focused {
@@ -1663,6 +1686,8 @@ impl SessionSurface {
             (self.inner.question.visible || retain_hidden)
                 && !self.inner.area.is_empty()
                 && self.inner.permission.is_none(),
+            self.inner.permission.is_some(),
+            self.inner.question_now(),
         );
     }
 
@@ -2540,6 +2565,25 @@ impl SurfaceState {
 
     // ---- routed input ---------------------------------------------------------------------
 
+    fn question_now(&self) -> Instant {
+        self.question_clock.unwrap_or_else(Instant::now)
+    }
+
+    /// Let input reach the question only once the user could read it, whatever `event` is meant
+    /// for.
+    fn guard_question(&mut self, event: &Event) {
+        let now = self.question_now();
+        self.question.elapse(now);
+        let pressed = match event {
+            Event::Key(_) | Event::Paste(_) => true,
+            Event::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),
+            _ => false,
+        };
+        if pressed {
+            self.question.note_input(now);
+        }
+    }
+
     /// `held`: the event repeats a key that is held down.
     fn route_question(
         &mut self,
@@ -2564,6 +2608,8 @@ impl SurfaceState {
             && self.question.owns_pointer(&route.event)
             && interaction_routes
             && !focus_active
+            // Until it was read, the composer keeps the keys; a click on it does nothing.
+            && (matches!(route.event, Event::Mouse(_)) || self.question.takes(&route.event))
         {
             if let Some(intent) = self
                 .question
