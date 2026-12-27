@@ -455,10 +455,12 @@ impl Strays {
 
     /// Note what the process `command`, which leads its own group, started outside it so far.
     pub fn note(&mut self, command: u32) {
-        self.note_descendants(Some(command));
+        self.note_descendants(&platform::Processes::read(), Some(command));
     }
 
-    fn note_descendants(&mut self, command: Option<u32>) {
+    /// Note what the noted processes, and those of the group that `command` leads, started
+    /// outside that group.
+    fn note_descendants(&mut self, processes: &platform::Processes, command: Option<u32>) {
         let mut pending = command.into_iter().collect::<Vec<_>>();
         pending.extend(self.running().map(|process| process.pid));
         let mut visited = std::collections::BTreeSet::new();
@@ -466,7 +468,7 @@ impl Strays {
             if !visited.insert(parent) || visited.len() > MAX_DESCENDANTS {
                 continue;
             }
-            for child in platform::children(parent) {
+            for child in processes.children(parent) {
                 pending.push(child);
                 if command.is_none_or(|command| !platform::in_group(child, command)) {
                     self.add(child, false);
@@ -478,11 +480,12 @@ impl Strays {
     /// Note a job's `command` and all it started so far. `supervisor` leads the job's session, in
     /// which nothing else runs.
     pub fn note_job(&mut self, command: u32, supervisor: u32) {
+        let processes = platform::Processes::read();
         self.add(command, true);
-        self.note(command);
+        self.note_descendants(&processes, Some(command));
         if platform::in_session(command, supervisor) {
             self.session = Some(supervisor);
-            for process in platform::session_members(supervisor) {
+            for process in processes.session_members(supervisor) {
                 if process != supervisor {
                     self.add(process, platform::in_group(process, command));
                 }
@@ -492,14 +495,15 @@ impl Strays {
 
     /// Note what the noted processes started meanwhile.
     fn refresh(&mut self) {
-        self.note_descendants(None);
+        let processes = platform::Processes::read();
+        self.note_descendants(&processes, None);
         // The session's number is not given to another while a member of it runs.
         let session = self.session.filter(|session| {
             self.running()
                 .any(|process| platform::in_session(process.pid, *session))
         });
         if let Some(session) = session {
-            for process in platform::session_members(session) {
+            for process in processes.session_members(session) {
                 if process != session {
                     self.add(process, false);
                 }
@@ -549,6 +553,13 @@ impl Strays {
             std::thread::sleep(WATCH_INTERVAL);
         }
     }
+}
+
+/// How often this thread read all processes.
+#[cfg(all(test, target_os = "linux"))]
+#[must_use]
+pub fn process_reads() -> usize {
+    platform::PROCESS_READS.get()
 }
 
 /// Stop the group of the job `process` describes, and what else it started, from a process other

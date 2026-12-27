@@ -1418,3 +1418,28 @@ fn the_end_of_a_log_shows_a_long_last_line() {
         fixture.jobs.lock().jobs.clear();
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn one_read_of_the_process_table_finds_all_of_a_job() {
+    let fixture = Fixture::new();
+    let job = job_id(&fixture.start(
+        "(set -m; (sleep 60 & echo $! > deep.pid; wait) & wait) & (set -m; sleep 60 & echo $! > orphan.pid) ; wait",
+    ));
+    let expected = [fixture.pid_from("deep.pid"), fixture.pid_from("orphan.pid")];
+    let process = read_versioned::<ProcessRecord>(&fixture.files(&job).process()).unwrap();
+    let mut strays = supervisor::Strays::default();
+    let before = supervisor::process_reads();
+    strays.note_job(process.command.pid, process.supervisor.pid);
+    assert_eq!(supervisor::process_reads() - before, 1);
+    let found = strays.remaining();
+    assert!(found.len() > 3, "{found:?}");
+    for pid in expected {
+        assert!(
+            found
+                .iter()
+                .any(|known| i32::try_from(known.pid) == Ok(pid)),
+            "{pid} is missing in {found:?}"
+        );
+    }
+}

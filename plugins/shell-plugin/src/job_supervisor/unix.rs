@@ -2,6 +2,8 @@
 //! signals to stop it.
 
 use super::{ProcessIdentity, ProcessRecord, Stop};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::collections::BTreeMap;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Child, Command, ExitStatus};
 
@@ -160,23 +162,34 @@ fn listed(list: impl Fn(*mut libc::c_void, libc::c_int) -> libc::c_int) -> Vec<u
         .collect()
 }
 
-/// The processes whose parent is `pid`.
+/// The running processes, as the system lists them on request.
 #[cfg(target_os = "macos")]
-pub fn children(pid: u32) -> Vec<u32> {
-    let Ok(parent) = i32::try_from(pid) else {
-        return Vec::new();
-    };
-    // SAFETY: `listed` passes a writable buffer of exactly `bytes` bytes.
-    listed(|buffer, bytes| unsafe { libc::proc_listchildpids(parent, buffer, bytes) })
-}
+pub struct Processes;
 
-/// The processes of the session `leader` leads.
 #[cfg(target_os = "macos")]
-pub fn session_members(leader: u32) -> Vec<u32> {
-    // SAFETY: `listed` passes a writable buffer of exactly `bytes` bytes.
-    let mut members = listed(|buffer, bytes| unsafe { libc::proc_listallpids(buffer, bytes) });
-    members.retain(|process| in_session(*process, leader));
-    members
+#[allow(clippy::unused_self)]
+impl Processes {
+    /// Nothing is read ahead: the system answers for one parent at a time.
+    pub const fn read() -> Self {
+        Self
+    }
+
+    /// The processes whose parent is `pid`.
+    pub fn children(&self, pid: u32) -> Vec<u32> {
+        let Ok(parent) = i32::try_from(pid) else {
+            return Vec::new();
+        };
+        // SAFETY: `listed` passes a writable buffer of exactly `bytes` bytes.
+        listed(|buffer, bytes| unsafe { libc::proc_listchildpids(parent, buffer, bytes) })
+    }
+
+    /// The processes of the session `leader` leads.
+    pub fn session_members(&self, leader: u32) -> Vec<u32> {
+        // SAFETY: `listed` passes a writable buffer of exactly `bytes` bytes.
+        let mut members = listed(|buffer, bytes| unsafe { libc::proc_listallpids(buffer, bytes) });
+        members.retain(|process| in_session(*process, leader));
+        members
+    }
 }
 
 /// The fields of `/proc/<pid>/stat` after the process name: state, parent, group, session, ….
@@ -187,44 +200,80 @@ fn stat_fields(pid: u32) -> Option<String> {
     Some(stat.get(stat.rfind(')')? + 2..)?.to_owned())
 }
 
-/// The processes whose [`stat_fields`] have `value` at `index`.
+/// The running processes by parent and by session, from one read of `/proc`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn processes_with(index: usize, value: u32) -> Vec<u32> {
-    std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|process| {
-            stat_fields(*process)
-                .and_then(|fields| fields.split_whitespace().nth(index)?.parse::<u32>().ok())
-                == Some(value)
-        })
-        .collect()
+pub struct Processes {
+    children: BTreeMap<u32, Vec<u32>>,
+    sessions: BTreeMap<u32, Vec<u32>>,
 }
 
-/// The processes whose parent is `pid`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn children(pid: u32) -> Vec<u32> {
-    processes_with(1, pid)
+impl Processes {
+    /// Read the processes that run now.
+    pub fn read() -> Self {
+        #[cfg(test)]
+        PROCESS_READS.set(PROCESS_READS.get() + 1);
+        let mut processes = Self {
+            children: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+        };
+        let listed = std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok());
+        for process in listed {
+            let Some(fields) = stat_fields(process) else {
+                continue;
+            };
+            // State, parent, group, session.
+            let mut fields = fields.split_whitespace().skip(1);
+            let mut next = |skipped| fields.nth(skipped)?.parse::<u32>().ok();
+            if let Some(parent) = next(0) {
+                processes.children.entry(parent).or_default().push(process);
+            }
+            if let Some(session) = next(1) {
+                processes.sessions.entry(session).or_default().push(process);
+            }
+        }
+        processes
+    }
+
+    /// The processes whose parent is `pid`.
+    pub fn children(&self, pid: u32) -> Vec<u32> {
+        self.children.get(&pid).cloned().unwrap_or_default()
+    }
+
+    /// The processes of the session `leader` leads.
+    pub fn session_members(&self, leader: u32) -> Vec<u32> {
+        self.sessions.get(&leader).cloned().unwrap_or_default()
+    }
 }
 
-/// The processes of the session `leader` leads.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn session_members(leader: u32) -> Vec<u32> {
-    processes_with(3, leader)
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+thread_local! {
+    /// How often this thread read all processes.
+    pub static PROCESS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Other Unix platforms list no children; only the process group is stopped there.
+/// Other Unix platforms list no processes; only the process group is stopped there.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
-pub const fn children(_pid: u32) -> Vec<u32> {
-    Vec::new()
-}
+pub struct Processes;
 
-/// See [`children`].
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
-pub const fn session_members(_leader: u32) -> Vec<u32> {
-    Vec::new()
+#[allow(clippy::unused_self)]
+impl Processes {
+    pub const fn read() -> Self {
+        Self
+    }
+
+    pub const fn children(&self, _pid: u32) -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub const fn session_members(&self, _leader: u32) -> Vec<u32> {
+        Vec::new()
+    }
 }
 
 /// Start time of `pid` in microseconds since the epoch, or `None` when it is gone or a zombie.

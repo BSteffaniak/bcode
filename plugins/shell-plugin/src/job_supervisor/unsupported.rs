@@ -46,24 +46,32 @@ pub const fn alive(_identity: &ProcessIdentity) -> bool {
 }
 
 /// No command runs on this platform.
-pub const fn children(_pid: u32) -> Vec<u32> {
-    Vec::new()
+pub struct Processes;
+
+#[allow(clippy::unused_self)]
+impl Processes {
+    pub const fn read() -> Self {
+        Self
+    }
+
+    pub const fn children(&self, _pid: u32) -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub const fn session_members(&self, _leader: u32) -> Vec<u32> {
+        Vec::new()
+    }
 }
 
-/// See [`children`].
+/// See [`Processes`].
 pub const fn in_group(_pid: u32, _leader: u32) -> bool {
     true
 }
 
-/// See [`children`].
+/// See [`Processes`].
 pub const fn stop_process(_pid: u32, _stop: Stop) {}
 
-/// See [`children`].
+/// See [`Processes`].
 pub const fn in_session(_pid: u32, _leader: u32) -> bool {
     false
-}
-
-/// See [`children`].
-pub const fn session_members(_leader: u32) -> Vec<u32> {
-    Vec::new()
 }
