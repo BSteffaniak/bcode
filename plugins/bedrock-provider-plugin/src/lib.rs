@@ -520,7 +520,7 @@ fn validate_bedrock_request(
         ));
     }
     validate_bedrock_cache_ttl(request, responses_surface)?;
-    validate_fable_5_1_request(request)?;
+    validate_auto_tool_choice_claude_request(request)?;
     validate_declared_bedrock_features(request, responses_surface)?;
     validate_tool_choice_registration(request)
 }
@@ -596,29 +596,57 @@ fn validate_bedrock_cache_ttl(
     ))
 }
 
-fn is_claude_fable_5_1(model_id: &str) -> bool {
-    let normalized = model_id.trim().to_ascii_lowercase();
-    matches!(
-        normalized.as_str(),
-        "anthropic.claude-fable-5-1"
-            | "us.anthropic.claude-fable-5-1"
-            | "global.anthropic.claude-fable-5-1"
-    )
+/// A Claude model that accepts only the tool choices `auto` and `none`.
+struct AutoToolChoiceClaude {
+    display_name: &'static str,
+    /// Whether AWS documents that the model accepts only a temperature of 1.0 or a `top_p` of 0.99.
+    fixed_sampling: bool,
 }
 
-fn validate_fable_5_1_request(request: &ModelTurnRequest) -> Result<(), ProviderError> {
-    if !is_claude_fable_5_1(&request.model_id) {
-        return Ok(());
+/// Look up a model ID, with or without an inference profile prefix, among the Claude models that
+/// refuse a forced tool.
+fn auto_tool_choice_claude(model_id: &str) -> Option<AutoToolChoiceClaude> {
+    let normalized = model_id.trim().to_ascii_lowercase();
+    let (prefix, name) = normalized.split_once("anthropic.")?;
+    if !prefix.is_empty() && !prefix.ends_with(['.', '/']) {
+        return None;
     }
+    let (display_name, fixed_sampling) = match name {
+        "claude-fable-5-1" => ("Claude Fable 5.1", true),
+        "claude-fable-5-2" => ("Claude Fable 5.2", true),
+        "claude-mythos-5-1" => ("Claude Mythos 5.1", true),
+        "claude-mythos-5-2" => ("Claude Mythos 5.2", true),
+        "claude-opus-5-5" => ("Claude Opus 5.5", false),
+        "claude-opus-5-6" => ("Claude Opus 5.6", true),
+        "claude-sonnet-5-5" => ("Claude Sonnet 5.5", false),
+        "claude-sonnet-5-6" => ("Claude Sonnet 5.6", true),
+        _ => return None,
+    };
+    Some(AutoToolChoiceClaude {
+        display_name,
+        fixed_sampling,
+    })
+}
+
+fn validate_auto_tool_choice_claude_request(
+    request: &ModelTurnRequest,
+) -> Result<(), ProviderError> {
+    let Some(model) = auto_tool_choice_claude(&request.model_id) else {
+        return Ok(());
+    };
+    let name = model.display_name;
     if matches!(
         request.tool_call_policy.choice,
         ToolChoice::Required | ToolChoice::Tool { .. }
     ) {
         return Err(provider_error(
-            "bedrock_fable_5_1_forced_tool_choice_unsupported",
+            "bedrock_claude_forced_tool_choice_unsupported",
             ProviderErrorCategory::UnsupportedFeature,
-            "Claude Fable 5.1 supports only auto or none tool choice",
+            format!("{name} supports only auto or none tool choice"),
         ));
+    }
+    if !model.fixed_sampling {
+        return Ok(());
     }
     if request
         .parameters
@@ -626,9 +654,9 @@ fn validate_fable_5_1_request(request: &ModelTurnRequest) -> Result<(), Provider
         .is_some_and(|value| (value - 1.0).abs() > f32::EPSILON)
     {
         return Err(provider_error(
-            "bedrock_fable_5_1_temperature_invalid",
+            "bedrock_claude_temperature_invalid",
             ProviderErrorCategory::InvalidRequest,
-            "Claude Fable 5.1 temperature must be 1.0 or omitted",
+            format!("{name} temperature must be 1.0 or omitted"),
         ));
     }
     if request
@@ -637,16 +665,16 @@ fn validate_fable_5_1_request(request: &ModelTurnRequest) -> Result<(), Provider
         .is_some_and(|value| (value - 0.99).abs() > f32::EPSILON)
     {
         return Err(provider_error(
-            "bedrock_fable_5_1_top_p_invalid",
+            "bedrock_claude_top_p_invalid",
             ProviderErrorCategory::InvalidRequest,
-            "Claude Fable 5.1 top_p must be 0.99 or omitted",
+            format!("{name} top_p must be 0.99 or omitted"),
         ));
     }
     if request.parameters.temperature.is_some() && request.parameters.top_p.is_some() {
         return Err(provider_error(
-            "bedrock_fable_5_1_sampling_parameters_conflict",
+            "bedrock_claude_sampling_parameters_conflict",
             ProviderErrorCategory::InvalidRequest,
-            "Claude Fable 5.1 temperature and top_p cannot be specified together",
+            format!("{name} temperature and top_p cannot be specified together"),
         ));
     }
     Ok(())
@@ -2069,7 +2097,7 @@ async fn stream_bedrock_messages_model(
         Ok(outcome) => Ok(outcome),
         Err(error)
             if request.structured_output.is_some()
-                && !is_claude_fable_5_1(&request.model_id)
+                && auto_tool_choice_claude(&request.model_id).is_none()
                 && bedrock_messages_native_structured_output_rejected(&error) =>
         {
             let (fallback, synthetic) = bedrock_messages_structured_fallback_request(request)?;
@@ -12151,31 +12179,70 @@ mod tests {
     }
 
     #[test]
-    fn fable_5_1_rejects_forced_tools_and_invalid_sampling() {
-        let mut request = test_model_turn_request();
-        request.model_id = "global.anthropic.claude-fable-5-1".to_string();
-        request.tools = vec![ToolDefinition {
-            name: "filesystem.read".to_string(),
-            description: "read".to_string(),
-            input_schema: serde_json::json!({"type":"object"}),
-        }];
-        request.tool_call_policy.choice = ToolChoice::Required;
-        let error = validate_bedrock_request(&request, false).expect_err("forced tools must fail");
-        assert_eq!(
-            error.code,
-            "bedrock_fable_5_1_forced_tool_choice_unsupported"
-        );
+    fn auto_only_claude_models_reject_forced_tools_and_invalid_sampling() {
+        for (model_id, fixed_sampling) in [
+            ("global.anthropic.claude-fable-5-1", true),
+            ("eu.anthropic.claude-fable-5-2", true),
+            ("us.anthropic.claude-mythos-5-2", true),
+            ("global.anthropic.claude-opus-5-6", true),
+            ("in.anthropic.claude-sonnet-5-6", true),
+            ("anthropic.claude-opus-5-5", false),
+            ("jp.anthropic.claude-sonnet-5-5", false),
+        ] {
+            let mut request = test_model_turn_request();
+            request.model_id = model_id.to_string();
+            request.tools = vec![ToolDefinition {
+                name: "filesystem.read".to_string(),
+                description: "read".to_string(),
+                input_schema: serde_json::json!({"type":"object"}),
+            }];
+            let code = |request: &ModelTurnRequest| {
+                validate_bedrock_request(request, false)
+                    .err()
+                    .map(|error| error.code)
+            };
+            request.tool_call_policy.choice = ToolChoice::Required;
+            assert_eq!(
+                code(&request).as_deref(),
+                Some("bedrock_claude_forced_tool_choice_unsupported"),
+                "{model_id}"
+            );
 
-        request.tool_call_policy.choice = ToolChoice::Auto;
-        request.parameters.temperature = Some(0.5);
-        let error = validate_bedrock_request(&request, false).expect_err("temperature must fail");
-        assert_eq!(error.code, "bedrock_fable_5_1_temperature_invalid");
+            request.tool_call_policy.choice = ToolChoice::Auto;
+            assert_eq!(code(&request), None, "{model_id}");
+            request.parameters.temperature = Some(0.5);
+            assert_eq!(
+                code(&request).as_deref(),
+                fixed_sampling.then_some("bedrock_claude_temperature_invalid"),
+                "{model_id}"
+            );
+            request.parameters.temperature = Some(1.0);
+            request.parameters.top_p = Some(0.99);
+            assert_eq!(
+                code(&request).as_deref(),
+                fixed_sampling.then_some("bedrock_claude_sampling_parameters_conflict"),
+                "{model_id}"
+            );
+        }
+    }
 
-        request.parameters.temperature = Some(1.0);
-        request.parameters.top_p = Some(0.99);
-        let error =
-            validate_bedrock_request(&request, false).expect_err("combined sampling must fail");
-        assert_eq!(error.code, "bedrock_fable_5_1_sampling_parameters_conflict");
+    #[test]
+    fn claude_models_that_accept_a_forced_tool_are_not_restricted() {
+        for model_id in [
+            "global.anthropic.claude-opus-5",
+            "us.anthropic.claude-haiku-5-5",
+            "global.anthropic.claude-opus-4-8",
+        ] {
+            let mut request = test_model_turn_request();
+            request.model_id = model_id.to_string();
+            request.tools = vec![ToolDefinition {
+                name: "filesystem.read".to_string(),
+                description: "read".to_string(),
+                input_schema: serde_json::json!({"type":"object"}),
+            }];
+            request.tool_call_policy.choice = ToolChoice::Required;
+            validate_bedrock_request(&request, false).expect(model_id);
+        }
     }
 
     #[test]
