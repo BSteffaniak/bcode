@@ -2655,6 +2655,11 @@ fn search_call_error(error: &bcode_plugin::PluginServiceCallError) -> SessionSea
         {
             (SearchErrorCode::InvalidRequest, false)
         }
+        bcode_plugin::PluginServiceCallError::Service { code, .. }
+            if code == "unsupported_query" =>
+        {
+            (SearchErrorCode::UnsupportedQuery, false)
+        }
         _ => (SearchErrorCode::ProviderUnavailable, true),
     };
     SessionSearchServiceError {

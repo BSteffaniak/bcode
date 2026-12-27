@@ -9,6 +9,9 @@
 //! the versioned session-search service. It never opens or understands canonical Bcode session
 //! storage.
 
+mod ranking;
+#[cfg(test)]
+mod scan_tests;
 mod storage;
 
 use bcode_model_provider_runtime::RetainedRuntime;
@@ -23,10 +26,11 @@ use bcode_session_search::{
     SearchContentKind, SearchCursor, SearchExecutionKind, SearchFeature, SearchField,
     SearchOmission, SearchOmissionReason, SearchProviderState, SessionSearchCapabilities,
     SessionSearchHit, SessionSearchLocator, SessionSearchRequest, SessionSearchResponse,
-    SessionSearchSort, SessionSearchStatus, TextMatchMode, classify_batch_delivery, contract,
+    SessionSearchStatus, TextMatchMode, classify_batch_delivery, contract,
 };
 use bmux_plugin_sdk::OperationId;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use ranking::{Interruption, SearchTime, Timed};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,11 +39,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
-use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, TermQuery, TermSetQuery};
+use tantivy::query::{
+    BooleanQuery, EmptyQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, QueryParser, RegexQuery,
+    TermQuery, TermSetQuery,
+};
 use tantivy::schema::{
     FAST, Field, IndexRecordOption, STORED, STRING, Schema, TantivyDocument, TextFieldIndexing,
     TextOptions, Value,
 };
+use tantivy::tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer};
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 
 const PLUGIN_ID: &str = "bcode.tantivy-session-search";
@@ -54,6 +62,15 @@ const REBUILD_CONFIRMATION: &str = "rebuild-bcode.tantivy-session-search";
 const CHECKPOINT_FILE: &str = "provider-state.json";
 const REBUILD_MARKER_FILE: &str = "rebuild-in-progress";
 const INDEX_DIRECTORY: &str = "index";
+/// Words of this length and longer ones are left out of the index.
+///
+/// The limit keeps encoded data out. The default of Tantivy is 40, which is the length of a commit
+/// hash. The index holds the longer words of a session since its records have projection revision 3.
+const UNINDEXED_WORD_BYTES: usize = 256;
+/// Words that the last word of a longer prefix search may stand for.
+///
+/// Each one is a search for a phrase, and keeps a reader open while a segment is searched.
+const MAX_PREFIX_WORDS: usize = 1_000;
 /// Minimum interval between engine open attempts after a failed open.
 ///
 /// A failed open is remembered so status and ingestion stay bounded, but it is not permanent:
@@ -322,15 +339,15 @@ enum EngineState {
     Uninitialized,
     Ready(Arc<SearchEngine>),
     Failed {
-        message: String,
+        error: ProviderError,
         failed_at: std::time::Instant,
     },
 }
 
 impl EngineState {
-    fn failed(error: &impl std::fmt::Display) -> Self {
+    fn failed(error: ProviderError) -> Self {
         Self::Failed {
-            message: bounded_message(&error.to_string()),
+            error,
             failed_at: std::time::Instant::now(),
         }
     }
@@ -347,7 +364,7 @@ impl EngineState {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ProviderError {
     code: &'static str,
     message: String,
@@ -371,6 +388,13 @@ impl ProviderError {
     const fn invalid_request(message: String) -> Self {
         Self {
             code: "invalid_request",
+            message,
+        }
+    }
+
+    const fn unsupported(message: String) -> Self {
+        Self {
+            code: "unsupported_query",
             message,
         }
     }
@@ -498,31 +522,37 @@ impl SessionSearch for TantivySessionSearchPlugin {
 
     /// Search the index with a bounded portable query.
     ///
-    /// Pages are cut by relevance. A `sort` other than relevance only reorders the hits within a
-    /// page: `NewestFirst` by descending sequence, the others by session, then sequence.
+    /// The requested order holds over all hits, and pages are cut from it. Time orders use the time
+    /// of the event, then its sequence. Only hits in the order of relevance have a score.
     ///
     /// `Terms` text is parsed as Tantivy query syntax, where words are alternatives by default.
-    /// `Prefix` currently finds only whole words, not longer words that start with the text.
-    /// `Regex` has to match a whole indexed word, which is lowercase. The `inspection_categories`
-    /// filter and `deadline_ms` do not restrict the search. The `roles` filter matches only a
-    /// record whose `role` attribute is spelled like `User`. Words of 40 or more bytes, such as
-    /// full commit hashes, are not indexed, so no search finds them.
+    /// `Prefix` finds the words of the text one after the other, where the last one may be the
+    /// beginning of a longer word. `Regex` has to match a whole indexed word, which is lowercase.
+    /// `Fuzzy` finds any word that differs in one letter at most. Words of 256 or
+    /// more bytes are not indexed, so a search for one is refused.
+    ///
+    /// When `deadline_ms` is over, the step ends with `TimedOut`, the hits it has loaded and a
+    /// cursor to go on. The time is checked before each match and each loaded hit; opening the index
+    /// is not interrupted.
     ///
     /// # Errors
     ///
     /// Besides the errors common to every operation, listed on `capabilities`, returns:
     ///
     /// * `invalid_request` for a malformed request, or a cursor that is unreadable or comes from
-    ///   another search. `limit` and `deadline_ms` may differ from those of the earlier request,
-    /// * `unsupported_query` when the provider's capabilities do not cover the request,
+    ///   another search. `limit` and `deadline_ms` may differ from those of the earlier request.
+    ///   Query syntax and patterns that cannot be read are malformed too,
+    /// * `unsupported_query` when the provider's capabilities do not cover the request, when it
+    ///   filters by facts that no searched content carries together, when it
+    ///   targets a match field other than title or text, when it looks for a word that is too long
+    ///   to be indexed, or when a prefix stands for too many words,
     /// * `cancelled` when the call is cancelled,
-    /// * `invalid_configuration` when the storage root is missing or unacceptable, or the query
-    ///   targets a match field other than title or text,
+    /// * `invalid_configuration` when the storage root is missing or unacceptable,
     /// * `incompatible_index` when a rebuild was interrupted or stored data is incompatible,
-    /// * `index_error` when the index cannot be opened or read, or the query cannot be parsed.
+    /// * `index_error` when the index cannot be opened or read.
     ///
     /// For 30 seconds after a failed open, searching, `apply_batch` and `remove_session` return
-    /// `index_error`, whatever made the open fail.
+    /// the same error without another try.
     async fn search(
         &self,
         cx: &Call,
@@ -734,9 +764,9 @@ impl TantivySearch {
                     )
                     .collect();
             }
-            EngineState::Failed { message, .. } => {
+            EngineState::Failed { error, .. } => {
                 response.state = SearchProviderState::Degraded;
-                response.degraded_reason = Some(bounded_message(message));
+                response.degraded_reason = Some(bounded_message(&error.message));
             }
         }
         drop(guard);
@@ -748,6 +778,16 @@ impl TantivySearch {
         config: &ProviderConfig,
         request: &SessionSearchRequest,
         cancellation: &ServiceCancellation,
+    ) -> author::Result<SessionSearchResponse> {
+        let time = SearchTime::start(request.deadline_ms, cancellation);
+        self.search_within(config, request, &time)
+    }
+
+    fn search_within(
+        &self,
+        config: &ProviderConfig,
+        request: &SessionSearchRequest,
+        time: &Arc<SearchTime>,
     ) -> author::Result<SessionSearchResponse> {
         let _lifecycle = self
             .lifecycle
@@ -762,15 +802,16 @@ impl TantivySearch {
                 error.to_string(),
             ));
         }
+        refuse_unanswerable_filters(request, config)?;
         let position = decode_search_position(request)?;
-        if cancellation.is_cancelled() {
+        if time.interruption() == Some(Interruption::Cancelled) {
             return Err(author::Error::service(
                 "cancelled",
                 "search cancelled before execution",
             ));
         }
         let engine = self.ready_engine(config)?;
-        let query = build_query(&engine, request)?;
+        let query = build_query(&engine, request, time)?;
         let searcher = engine.reader.searcher();
         let view = index_view(&searcher);
         let SearchPosition {
@@ -780,62 +821,60 @@ impl TantivySearch {
             offset: 0,
             view: view.clone(),
         });
-        // Results are counted in the order of their relevance. Other documents change that order,
-        // so a result can have moved to a step that is already done.
+        // Results are counted in the requested order. Other documents change that order, so a result
+        // can have moved to a step that is already done.
         let index_changed = first_view != view;
-        let fields = engine.fields;
-        let collector = TopDocs::with_limit(request.limit.saturating_add(1))
-            .and_offset(offset)
-            .order_by_score();
-        let results = searcher
-            .search(&query, &collector)
-            .map_err(ProviderError::index)?;
-        let has_more = results.len() > request.limit;
-        let mut hits = Vec::with_capacity(results.len().min(request.limit));
-        for (rank, (score, address)) in results.into_iter().take(request.limit).enumerate() {
-            if cancellation.is_cancelled() {
-                return Err(author::Error::service(
-                    "cancelled",
-                    "search cancelled during result load",
-                ));
+        let page = TopDocs::with_limit(request.limit.saturating_add(1)).and_offset(offset);
+        let ranked = ranking::rank(
+            &searcher,
+            query,
+            request.sort,
+            engine.fields.session_id,
+            page,
+            time,
+        )?;
+        let (ranked, mut interruption) = match ranked {
+            Ok(ranked) => (ranked, None),
+            Err(interruption) => (Vec::new(), Some(interruption)),
+        };
+        let mut hits = Vec::with_capacity(ranked.len().min(request.limit));
+        for (rank, (score, address)) in ranked.iter().take(request.limit).enumerate() {
+            // A step whose results are chosen returns one of them at least, so that it gets further.
+            interruption = time
+                .interruption()
+                .filter(|reason| rank > 0 || *reason == Interruption::Cancelled);
+            if interruption.is_some() {
+                break;
             }
             let document = searcher
-                .doc::<TantivyDocument>(address)
+                .doc::<TantivyDocument>(*address)
                 .map_err(ProviderError::index)?;
-            hits.push(document_hit(fields, &document, rank, score)?);
+            hits.push(document_hit(engine.fields, &document, rank, *score)?);
         }
-        match request.sort {
-            SessionSearchSort::ProviderRelevance => {}
-            SessionSearchSort::NewestFirst => hits.sort_by(|left, right| {
-                right
-                    .locator
-                    .sequence
-                    .cmp(&left.locator.sequence)
-                    .then(left.provider_rank.cmp(&right.provider_rank))
-            }),
-            SessionSearchSort::OldestFirst | SessionSearchSort::SessionThenSequence => {
-                hits.sort_by(|left, right| left.locator.cmp(&right.locator));
-            }
+        if interruption == Some(Interruption::Cancelled) {
+            return Err(author::Error::service("cancelled", "search cancelled"));
         }
-        for (index, hit) in hits.iter_mut().enumerate() {
-            hit.provider_rank = u32::try_from(index + 1).unwrap_or(u32::MAX);
-        }
-        let next_cursor = has_more.then(|| SearchCursor {
+        let timed_out = interruption.is_some();
+        let next_cursor = (timed_out || ranked.len() > hits.len()).then(|| SearchCursor {
             provider_id: PLUGIN_ID.to_owned(),
             query_fingerprint: search_query_fingerprint(request),
-            value: format!("{}:{first_view}", offset.saturating_add(request.limit)),
+            value: format!("{}:{first_view}", offset.saturating_add(hits.len())),
         });
         Ok(SessionSearchResponse {
             provider_id: PLUGIN_ID.to_owned(),
-            outcome: ProviderSearchOutcome::Complete,
+            outcome: if timed_out {
+                ProviderSearchOutcome::TimedOut
+            } else {
+                ProviderSearchOutcome::Complete
+            },
             hits,
             next_cursor,
-            query_complete: true,
+            query_complete: !timed_out,
             coverage_complete: !index_changed
                 && coverage_complete_for_request(engine.as_ref(), request),
             searched_content: requested_content(request, config),
             excluded_content: Vec::new(),
-            message: None,
+            message: timed_out.then(|| "search deadline reached".to_owned()),
             progress: None,
             omissions: index_changed
                 .then_some(SearchOmission {
@@ -1170,7 +1209,7 @@ impl TantivySearch {
         match SearchEngine::open(root, config) {
             Ok(engine) => {
                 if let Err(error) = std::fs::remove_file(&marker) {
-                    *guard = EngineState::failed(&error);
+                    *guard = EngineState::failed(ProviderError::index(&error));
                     drop(guard);
                     return Err(author::Error::service("rebuild_failed", error.to_string()));
                 }
@@ -1184,7 +1223,7 @@ impl TantivySearch {
                 })
             }
             Err(error) => {
-                *guard = EngineState::failed(&error);
+                *guard = EngineState::failed(error.clone());
                 drop(guard);
                 Err(error.into())
             }
@@ -1245,14 +1284,14 @@ impl TantivySearch {
             match SearchEngine::open(root, config) {
                 Ok(engine) => *guard = EngineState::Ready(Arc::new(engine)),
                 Err(error) => {
-                    *guard = EngineState::failed(&error);
+                    *guard = EngineState::failed(error.clone());
                     return Err(error);
                 }
             }
         }
         match &*guard {
             EngineState::Ready(engine) => Ok(Arc::clone(engine)),
-            EngineState::Failed { message, .. } => Err(ProviderError::index(message)),
+            EngineState::Failed { error, .. } => Err(error.clone()),
             EngineState::Uninitialized => Err(ProviderError::index(
                 "provider initialization did not reach a terminal state",
             )),
@@ -1276,6 +1315,14 @@ impl SearchEngine {
                 "Tantivy schema changed; explicit rebuild is required".to_owned(),
             ));
         }
+        // The schema refers to it by the name of the default tokenizer of Tantivy.
+        index.tokenizers().register(
+            "default",
+            TextAnalyzer::builder(SimpleTokenizer::default())
+                .filter(RemoveLongFilter::limit(UNINDEXED_WORD_BYTES))
+                .filter(LowerCaser)
+                .build(),
+        );
         let fields = Fields::from_schema(&schema)?;
         let writer = index
             .writer::<TantivyDocument>(config.writer_memory_bytes)
@@ -1378,11 +1425,30 @@ const fn attribute_fields(fields: Fields) -> [(&'static str, Field); 8] {
     ]
 }
 
+/// Refuse filters on facts that no searched record carries, instead of finding nothing.
+fn refuse_unanswerable_filters(
+    request: &SessionSearchRequest,
+    config: &ProviderConfig,
+) -> Result<(), ProviderError> {
+    let allowed = config.allowed_content();
+    let mut role_content = request.filters.roles.iter().map(|role| role.content_kind());
+    if let Some(kind) = role_content.find(|kind| !allowed.contains(kind)) {
+        return Err(ProviderError::unsupported(format!(
+            "the role filter asks for {}, which this provider does not index",
+            kind.plain_name()
+        )));
+    }
+    let searched = requested_content(request, config).into_iter().collect();
+    bcode_session_search::projection::unanswerable_filters(&request.filters, &searched)
+        .map_or(Ok(()), |reason| Err(ProviderError::unsupported(reason)))
+}
+
 fn build_query(
     engine: &SearchEngine,
     request: &SessionSearchRequest,
+    time: &Arc<SearchTime>,
 ) -> Result<Box<dyn Query>, ProviderError> {
-    let query = build_text_query(engine, &request.query)?;
+    let query = build_text_query(engine, &request.query, time)?;
     let mut clauses = vec![(Occur::Must, query)];
     add_set_filter(
         &mut clauses,
@@ -1411,7 +1477,7 @@ fn build_query(
     add_set_filter(
         &mut clauses,
         engine.fields.role,
-        request.filters.roles.iter().map(|role| format!("{role:?}")),
+        request.filters.roles.iter().map(|role| role.name()),
     );
     for (field, values) in [
         (engine.fields.tool_name, &request.filters.tool_names),
@@ -1449,6 +1515,7 @@ fn build_query(
 fn build_text_query(
     engine: &SearchEngine,
     query: &bcode_session_search::SessionSearchQuery,
+    time: &Arc<SearchTime>,
 ) -> Result<Box<dyn Query>, ProviderError> {
     use bcode_session_search::SessionSearchQuery;
     match query {
@@ -1457,25 +1524,11 @@ fn build_text_query(
                 .iter()
                 .any(|field| !matches!(field, SearchField::Title | SearchField::Text))
             {
-                return Err(ProviderError::configuration(
+                return Err(ProviderError::unsupported(
                     "this provider supports title and text match fields".to_owned(),
                 ));
             }
-            let mut parser = QueryParser::for_index(&engine.index, vec![engine.fields.text]);
-            if *mode == TextMatchMode::Regex {
-                parser.allow_regexes();
-            }
-            if *mode == TextMatchMode::Fuzzy {
-                parser.set_field_fuzzy(engine.fields.text, false, 1, true);
-            }
-            let encoded = match mode {
-                TextMatchMode::Terms => text.clone(),
-                TextMatchMode::Phrase => format!("\"{}\"", escape_query_text(text)),
-                TextMatchMode::Prefix => format!("{}*", escape_query_text(text)),
-                TextMatchMode::Regex => format!("text:/{text}/"),
-                TextMatchMode::Fuzzy => escape_query_text(text),
-            };
-            let text_query = parser.parse_query(&encoded).map_err(ProviderError::index)?;
+            let text_query = build_match_query(engine, text, *mode, time)?;
             if fields.is_empty() {
                 return Ok(text_query);
             }
@@ -1494,20 +1547,127 @@ fn build_text_query(
         SessionSearchQuery::And { clauses } => Ok(Box::new(BooleanQuery::intersection(
             clauses
                 .iter()
-                .map(|clause| build_text_query(engine, clause))
+                .map(|clause| build_text_query(engine, clause, time))
                 .collect::<Result<Vec<_>, _>>()?,
         ))),
         SessionSearchQuery::Or { clauses } => Ok(Box::new(BooleanQuery::union(
             clauses
                 .iter()
-                .map(|clause| build_text_query(engine, clause))
+                .map(|clause| build_text_query(engine, clause, time))
                 .collect::<Result<Vec<_>, _>>()?,
         ))),
         SessionSearchQuery::Not { clause } => Ok(Box::new(BooleanQuery::new(vec![
             (Occur::Must, Box::new(tantivy::query::AllQuery)),
-            (Occur::MustNot, build_text_query(engine, clause)?),
+            (Occur::MustNot, build_text_query(engine, clause, time)?),
         ]))),
     }
+}
+
+fn build_match_query(
+    engine: &SearchEngine,
+    text: &str,
+    mode: TextMatchMode,
+    time: &Arc<SearchTime>,
+) -> Result<Box<dyn Query>, ProviderError> {
+    let invalid = |error: &dyn std::fmt::Display| ProviderError::invalid_request(error.to_string());
+    let field = engine.fields.text;
+    if mode != TextMatchMode::Regex
+        && let Some(word) = text
+            .split(|character: char| !character.is_alphanumeric())
+            .find(|word| word.len() >= UNINDEXED_WORD_BYTES)
+    {
+        return Err(ProviderError::unsupported(format!(
+            "words of {UNINDEXED_WORD_BYTES} or more bytes are not indexed; leave out '{word}'"
+        )));
+    }
+    match mode {
+        TextMatchMode::Terms => {
+            return QueryParser::for_index(&engine.index, vec![field])
+                .parse_query(text)
+                .map_err(|error| invalid(&error));
+        }
+        TextMatchMode::Regex => {
+            return match RegexQuery::from_pattern(text, field) {
+                Ok(query) => Ok(Box::new(query)),
+                Err(error) => Err(invalid(&error)),
+            };
+        }
+        TextMatchMode::Phrase | TextMatchMode::Prefix | TextMatchMode::Fuzzy => {}
+    }
+    let mut words = Vec::new();
+    engine
+        .index
+        .tokenizer_for_field(field)
+        .map_err(ProviderError::index)?
+        .token_stream(text)
+        .process(&mut |token| words.push((token.position, token.text.clone())));
+    let mut terms = words
+        .iter()
+        .map(|(position, word)| (*position, Term::from_field_text(field, word)))
+        .collect::<Vec<_>>();
+    let Some((_, last_word)) = words.last() else {
+        return Ok(Box::new(EmptyQuery));
+    };
+    Ok(match mode {
+        TextMatchMode::Fuzzy => Box::new(BooleanQuery::union(
+            terms
+                .into_iter()
+                .map(|(_, term)| Box::new(FuzzyTermQuery::new(term, 1, true)) as Box<dyn Query>)
+                .collect(),
+        )),
+        // Words consist of letters and digits, so none has a meaning of its own in a pattern.
+        TextMatchMode::Prefix if words.len() == 1 => Box::new(
+            RegexQuery::from_pattern(&format!("{last_word}.*"), field)
+                .map_err(ProviderError::index)?,
+        ),
+        TextMatchMode::Prefix => {
+            let Some(endings) = words_with_prefix(engine, last_word)? else {
+                return Err(ProviderError::unsupported(format!(
+                    "more than {MAX_PREFIX_WORDS} indexed words begin with '{last_word}'; type more of the last word"
+                )));
+            };
+            // Tantivy's own query compares each document that has the first words with every ending,
+            // without a chance to stop. A phrase starts from its rarest word instead.
+            let last = terms.len() - 1;
+            let phrases = endings.iter().map(|ending| {
+                terms[last].1 = Term::from_field_text(field, ending);
+                let phrase = PhraseQuery::new_with_offset(terms.clone());
+                Box::new(Timed::new(Box::new(phrase), time)) as Box<dyn Query>
+            });
+            Box::new(BooleanQuery::union(phrases.collect()))
+        }
+        _ if terms.len() == 1 => Box::new(TermQuery::new(
+            terms.remove(0).1,
+            IndexRecordOption::WithFreqs,
+        )),
+        _ => Box::new(PhraseQuery::new_with_offset(terms)),
+    })
+}
+
+/// List the indexed words that begin with `prefix`, or `None` when there are too many.
+fn words_with_prefix(
+    engine: &SearchEngine,
+    prefix: &str,
+) -> Result<Option<BTreeSet<String>>, ProviderError> {
+    let mut found = BTreeSet::new();
+    for segment in engine.reader.searcher().segment_readers() {
+        let index = segment
+            .inverted_index(engine.fields.text)
+            .map_err(ProviderError::index)?;
+        let mut words = index
+            .terms()
+            .range()
+            .ge(prefix)
+            .into_stream()
+            .map_err(ProviderError::index)?;
+        while words.advance() && words.key().starts_with(prefix.as_bytes()) {
+            found.insert(String::from_utf8_lossy(words.key()).into_owned());
+            if found.len() > MAX_PREFIX_WORDS {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(found))
 }
 
 fn add_set_filter<T>(clauses: &mut Vec<(Occur, Box<dyn Query>)>, field: Field, values: T)
@@ -1544,7 +1704,7 @@ fn document_hit(
     fields: Fields,
     document: &TantivyDocument,
     rank: usize,
-    score: f32,
+    score: Option<f32>,
 ) -> Result<SessionSearchHit, ProviderError> {
     let string = |field, name| {
         document
@@ -1577,7 +1737,7 @@ fn document_hit(
         matched_field: parse_field(&string(fields.matched_field, "matched_field")?)?,
         provider_id: PLUGIN_ID.to_owned(),
         provider_rank: u32::try_from(rank + 1).unwrap_or(u32::MAX),
-        provider_score: Some(format!("{score:.6}")),
+        provider_score: score.map(|score| format!("{score:.6}")),
         preview: document
             .get_first(fields.preview)
             .and_then(|value| value.as_value().as_str())
@@ -1880,20 +2040,6 @@ fn bounded_message(message: &str) -> String {
     }
 }
 
-fn escape_query_text(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        if matches!(
-            character,
-            '+' | '^' | '`' | ':' | '{' | '}' | '"' | '[' | ']' | '(' | ')' | '\\' | '!' | '*'
-        ) {
-            escaped.push('\\');
-        }
-        escaped.push(character);
-    }
-    escaped
-}
-
 const fn content_kind_name(kind: SearchContentKind) -> &'static str {
     match kind {
         SearchContentKind::SessionTitle => "session_title",
@@ -1997,6 +2143,7 @@ mod tests {
     };
     use bcode_session_search::{
         SearchCanonicalGeneration, SessionSearchFilters, SessionSearchQuery, SessionSearchRecord,
+        SessionSearchSort,
     };
 
     #[test]
@@ -2032,7 +2179,7 @@ mod tests {
         assert!(parse_content_kind("future_milestone").is_err());
     }
 
-    fn config(root: &Path) -> ProviderConfig {
+    pub fn config(root: &Path) -> ProviderConfig {
         ProviderConfig {
             storage_root: Some(root.to_path_buf()),
             quota_bytes: 32 * 1024 * 1024,
@@ -2041,7 +2188,7 @@ mod tests {
         }
     }
 
-    fn record(session_id: SessionId, sequence: u64, text: &str) -> SessionSearchRecord {
+    pub fn record(session_id: SessionId, sequence: u64, text: &str) -> SessionSearchRecord {
         SessionSearchRecord {
             schema_version: CURRENT_SEARCH_RECORD_VERSION,
             record_id: format!("{session_id}-{sequence}"),
@@ -2054,7 +2201,7 @@ mod tests {
             content_kind: SearchContentKind::UserMessage,
             field: Some(SearchField::Text),
             text: Some(text.to_owned()),
-            attributes: BTreeMap::from([("role".to_owned(), "User".to_owned())]),
+            attributes: BTreeMap::from([("role".to_owned(), "user".to_owned())]),
             source_bytes: u64::try_from(text.len()).unwrap_or(u64::MAX),
             normalized_bytes: u64::try_from(text.len()).unwrap_or(u64::MAX),
             indexed_bytes: u64::try_from(text.len()).unwrap_or(u64::MAX),
@@ -2068,7 +2215,7 @@ mod tests {
         }
     }
 
-    fn request_with_mode(text: &str, mode: TextMatchMode) -> SessionSearchRequest {
+    pub fn request_with_mode(text: &str, mode: TextMatchMode) -> SessionSearchRequest {
         SessionSearchRequest {
             query: SessionSearchQuery::Text {
                 text: text.to_owned(),
@@ -2090,7 +2237,7 @@ mod tests {
         request_with_mode(text, TextMatchMode::Terms)
     }
 
-    fn index_records(engine: &SearchEngine, records: &[SessionSearchRecord]) {
+    pub fn index_records(engine: &SearchEngine, records: &[SessionSearchRecord]) {
         let mut writer = engine.writer.lock().expect("writer");
         for record in records {
             writer
@@ -2102,8 +2249,12 @@ mod tests {
         engine.reader.reload().expect("reload");
     }
 
+    fn no_limit() -> Arc<SearchTime> {
+        SearchTime::start(None, &ServiceCancellation::default())
+    }
+
     fn search_count(engine: &SearchEngine, request: &SessionSearchRequest) -> usize {
-        let query = build_query(engine, request).expect("query");
+        let query = build_query(engine, request, &no_limit()).expect("query");
         engine
             .reader
             .searcher()
@@ -2113,7 +2264,7 @@ mod tests {
     }
 
     /// The service error code a refused operation reports.
-    fn service_code<T>(answer: &author::Result<T>) -> Option<&str> {
+    pub fn service_code<T>(answer: &author::Result<T>) -> Option<&str> {
         answer.as_ref().err().and_then(author::Error::service_code)
     }
 
@@ -2195,7 +2346,7 @@ mod tests {
         for (mode, text) in [
             (TextMatchMode::Terms, "database failure"),
             (TextMatchMode::Phrase, "database locking"),
-            (TextMatchMode::Prefix, "locking"),
+            (TextMatchMode::Prefix, "lock"),
             (TextMatchMode::Regex, "lock.*"),
             (TextMatchMode::Fuzzy, "databaze"),
         ] {
@@ -2265,9 +2416,9 @@ mod tests {
             fields: BTreeSet::from([SearchField::Command]),
         };
         assert!(matches!(
-            build_query(&engine, &request),
+            build_query(&engine, &request, &no_limit()),
             Err(ProviderError {
-                code: "invalid_configuration",
+                code: "unsupported_query",
                 ..
             })
         ));
@@ -2288,7 +2439,7 @@ mod tests {
             writer.commit().expect("commit");
         }
         engine.reader.reload().expect("reload");
-        let query = build_query(&engine, &request("needle")).expect("query");
+        let query = build_query(&engine, &request("needle"), &no_limit()).expect("query");
         let results = engine
             .reader
             .searcher()
@@ -2300,7 +2451,7 @@ mod tests {
             .searcher()
             .doc::<TantivyDocument>(results[0].1)
             .expect("document");
-        let hit = document_hit(engine.fields, &document, 0, results[0].0).expect("hit");
+        let hit = document_hit(engine.fields, &document, 0, Some(results[0].0)).expect("hit");
         assert_eq!(hit.locator.session_id, session_id);
         assert_eq!(hit.locator.sequence, 7);
         assert_eq!(hit.preview.as_deref(), Some("needle transcript text"));
@@ -2655,6 +2806,20 @@ mod tests {
         // Within the cooldown the remembered failure is returned without reopening.
         drop(holder);
         assert!(plugin.ready_engine(&config).is_err());
+
+        // A remembered failure keeps its own code.
+        let incompatible = tempfile::tempdir().expect("root");
+        let mut state = PersistedProviderState::new(&config);
+        state.tokenizer_version = TOKENIZER_VERSION + 1;
+        persist_state(incompatible.path(), &state).expect("incompatible state");
+        let other = TantivySearch::default();
+        for _ in 0..2 {
+            let error = other.ready_engine(&self::config(incompatible.path()));
+            assert_eq!(
+                error.err().map(|error| error.code),
+                Some("incompatible_index")
+            );
+        }
 
         // Once the cooldown elapses the next call reopens and recovers instead of staying degraded
         // until an explicit rebuild.

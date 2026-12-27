@@ -81,10 +81,14 @@ coverage/freshness/status, normalized errors, and idempotent ingestion batches.
 
 Regex and fuzzy semantics are requested explicitly and may only be routed to providers advertising
 the corresponding capability. Unsupported behavior is returned as `unsupported_query`; it is never
-silently approximated. Provider scores are opaque and only comparable within one provider response.
-Cursors carry provider identity and query fingerprint but keep backend pagination state opaque. The
-fingerprint covers the query, the filters, the match mode, and the sort order. The hit limit and the
-deadline bound one step and may differ in the next one.
+silently approximated. This includes filters on facts that no searched record can have together,
+such as a model when trace metadata is not indexed. `content_can_pass`, next to the projection, says
+which content carries which facts. The planner leaves out a provider whose content cannot pass the
+filters, and refuses the search only when no provider is left. A sort order holds over all matches
+of a provider, and its pages are cut from that order. Provider scores are opaque and only comparable
+within one provider response. Cursors carry provider identity and query fingerprint but keep backend
+pagination state opaque. The fingerprint covers the query, the filters, the match mode, and the sort
+order. The hit limit and the deadline bound one step and may differ in the next one.
 
 The contract crate depends on portable session models and serialization only. It contains no
 Tantivy, SQL, daemon, renderer, or generic plugin-host implementation types. The server's initial

@@ -167,14 +167,22 @@ bcode session search 'database locked' --json --hydrate
 bcode session search 'permission denied' --match phrase --content tool-error --json
 ```
 
-Search failed commands and restrict by working directory or canonical timestamp:
+Search for errors of failed tools, or restrict by working directory or canonical timestamp:
 
 ```sh
-bcode session search 'exit status' --content shell-command --content tool-error \
-  --tool-status failed --json
+bcode session search 'exit status' --tool-status failed --json
+bcode session search 'exit status' --tool shell.run --tool-status failed --deep --json
 bcode session search 'migration' --working-directory /workspace/project \
   --after-timestamp-ms 1767225600000 --before-timestamp-ms 1769817600000 --json
 ```
+
+A tool status is `completed`, `failed` or `cancelled`. Tool errors and output carry it, and a shell
+command does not, because it is recorded before its result. Only shell output has both a tool name
+and a status, so a search by both needs `--deep`. A filter that no searched content can answer, such
+as `--model` without indexed trace metadata, is refused with the content that it needs. The
+transcript index leaves out words of 256 or more bytes and refuses to search for them. Sessions
+indexed by an earlier release also lack the words from 40 bytes on, such as full commit hashes,
+until they are indexed again.
 
 Sensitive content must be both provider-allowlisted and explicitly targeted. The shared planner
 rejects `shell_output` and `tool_output` in ordinary mode, so those categories always require
@@ -292,6 +300,9 @@ bcode session search-purge --provider bcode.tantivy-session-search \
 * `stale` or incomplete coverage: run selected/time-bounded backfill and inspect terminal progress.
 * quota exhaustion: increase the configured quota or purge/rebuild intentionally; no automatic
   eviction occurs and completeness remains false.
+* sessions indexed by an earlier projection: they stay searchable, and the next commit or a backfill
+  indexes each one again. Until then filters by role and tool status, and searches for words of 40 or
+  more bytes, do not find their records.
 * incompatible policy, normalization, record, tokenizer, or index version: rebuild, then backfill.
 * interrupted rebuild: provider status reports `rebuilding` from a confined provider-owned marker and
   normal provider use fails closed. Retry the exact confirmed rebuild; after it creates a compatible
@@ -299,8 +310,6 @@ bcode session search-purge --provider bcode.tantivy-session-search \
   replayable operation log.
 * corrupt/degraded provider state: preserve canonical storage, purge or rebuild only the provider
   root, then backfill.
-* sessions indexed by an earlier projection: they stay searchable, and the next commit or a backfill
-  indexes each one again. Until then filters by role and tool status do not find their records.
 * canonical `repair_required` or incompatible hydration: use `session diagnose`, `session doctor`,
   and explicit canonical repair/migration commands. Never use a derived index to repair canonical
   history. Search ingestion refuses active canonical migration. After repair or truncation, a
