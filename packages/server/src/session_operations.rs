@@ -621,57 +621,88 @@ pub async fn refresh(
         .await
 }
 
-/// Return the current bounded skill inventory without transport framing.
-#[must_use]
-pub fn list_skills(state: &ServerState) -> bcode_skill_models::SkillList {
-    state.skills.as_ref().map_or_else(
+/// The skills that a session offers, or without one, those for the client's configuration and
+/// working directory. `None` when that configuration turns skills off.
+///
+/// A session that has no configuration yet, as after a restart of the daemon, takes that of the
+/// client.
+async fn offered_skills(
+    state: &ServerState,
+    client_id: bcode_session_models::ClientId,
+    session_id: Option<bcode_session_models::SessionId>,
+) -> Result<Option<std::sync::Arc<bcode_skill::SkillRegistry>>, bcode_session::SessionError> {
+    let context = state.client_runtime_context(client_id).await;
+    if let Some(session_id) = session_id {
+        state.sessions.session_working_directory(session_id).await?;
+        let configured = state.session_configs.lock().await.contains_key(&session_id);
+        // A client without a configuration must not keep a later one from giving its own.
+        if !configured
+            && context
+                .as_ref()
+                .is_some_and(|context| context.effective_config_toml.is_some())
+        {
+            state
+                .set_session_config_from_runtime_context(session_id, context.as_ref())
+                .await;
+        }
+        return Ok(state.session_skills(session_id).await);
+    }
+    let Some((context, working_directory)) = context.and_then(|mut context| {
+        let working_directory = context.working_directory.take()?;
+        Some((context, working_directory))
+    }) else {
+        return Ok(state.skills.clone().map(std::sync::Arc::new));
+    };
+    let config = context
+        .effective_config_toml
+        .and_then(|contents| bcode_config::decode_effective_config(&contents).ok())
+        .unwrap_or_else(|| state.startup_config.clone());
+    Ok(super::session_skills::discover(config, working_directory)
+        .await
+        .map(std::sync::Arc::new))
+}
+
+/// Return the skill inventory of a session, or without one, of the client, without transport
+/// framing. Fails when the session cannot be read.
+pub async fn list_skills(
+    state: &ServerState,
+    client_id: bcode_session_models::ClientId,
+    session_id: Option<bcode_session_models::SessionId>,
+) -> Result<bcode_skill_models::SkillList, bcode_session::SessionError> {
+    let registry = offered_skills(state, client_id, session_id).await?;
+    Ok(registry.map_or_else(
         || bcode_skill_models::SkillList {
             skills: Vec::new(),
             diagnostics: Vec::new(),
         },
-        bcode_skill::SkillRegistry::list,
-    )
+        |registry| registry.list(),
+    ))
 }
 
 /// Application-level failure while describing a skill.
 #[derive(Debug, thiserror::Error)]
 pub enum DescribeSkillError {
-    /// Skills are disabled for this server.
+    /// Skills are disabled for the session or client.
     #[error("skills are disabled")]
     Disabled,
     /// The skill registry could not describe the requested skill.
     #[error(transparent)]
     Registry(#[from] bcode_skill::SkillRegistryError),
+    /// The session cannot be read.
+    #[error(transparent)]
+    Session(#[from] bcode_session::SessionError),
 }
 
-impl DescribeSkillError {
-    /// Stable public operation error code.
-    #[must_use]
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::Disabled => "skills_disabled",
-            Self::Registry(_) => "skill_describe_failed",
-        }
-    }
-
-    /// Secret-safe public operation error message.
-    #[must_use]
-    pub const fn message(&self) -> &'static str {
-        match self {
-            Self::Disabled => "skills are disabled",
-            Self::Registry(_) => "skill is unavailable",
-        }
-    }
-}
-
-/// Return one skill manifest without transport framing.
-pub fn describe_skill(
+/// Return the manifest of one of the skills that [`list_skills`] returns.
+pub async fn describe_skill(
     state: &ServerState,
+    client_id: bcode_session_models::ClientId,
+    session_id: Option<bcode_session_models::SessionId>,
     skill_id: &bcode_skill_models::SkillId,
 ) -> Result<bcode_skill_models::SkillManifest, DescribeSkillError> {
-    let Some(registry) = &state.skills else {
-        return Err(DescribeSkillError::Disabled);
-    };
+    let registry = offered_skills(state, client_id, session_id)
+        .await?
+        .ok_or(DescribeSkillError::Disabled)?;
     Ok(registry.describe(skill_id)?)
 }
 

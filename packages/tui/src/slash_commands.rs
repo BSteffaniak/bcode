@@ -152,10 +152,11 @@ pub enum SlashCommandOutcome {
 
 async fn describe_skill(
     client: &BcodeClient,
+    session_id: Option<SessionId>,
     skill_id: &str,
 ) -> Result<SlashCommandOutcome, bcode_client::ClientError> {
     let skill_id = bcode_skill_models::SkillId::new(skill_id);
-    let manifest = client.describe_skill(skill_id).await?;
+    let manifest = client.describe_skill(session_id, skill_id).await?;
     Ok(SlashCommandOutcome::SystemMarkdown(
         format_skill_details_markdown(
             &manifest.summary.name,
@@ -589,10 +590,11 @@ async fn resync_command(
 
 async fn skill_command(
     client: &BcodeClient,
+    session_id: Option<SessionId>,
     parts: &[&str],
 ) -> Result<SlashCommandOutcome, bcode_client::ClientError> {
     if parts.get(1) == Some(&"describe") && parts.len() > 2 {
-        return describe_skill(client, parts[2]).await;
+        return describe_skill(client, session_id, parts[2]).await;
     }
     let Some(skill) = parts.get(1) else {
         return Ok(SlashCommandOutcome::PickSkill);
@@ -1071,7 +1073,7 @@ async fn execute_builtin(
         BuiltinCommandId::Skill => {
             if parts.get(1) == Some(&"describe") {
                 if let Some(skill_id) = parts.get(2) {
-                    return describe_skill(client, skill_id).await;
+                    return describe_skill(client, session_id, skill_id).await;
                 }
                 return Ok(SlashCommandOutcome::Handled(
                     "usage: /skill describe <skill-id>".to_owned(),
@@ -1086,7 +1088,7 @@ async fn execute_builtin(
                     arguments: parts.iter().skip(2).copied().collect::<Vec<_>>().join(" "),
                 });
             }
-            skill_command(client, parts).await
+            skill_command(client, session_id, parts).await
         }
         BuiltinCommandId::Thinking => {
             let Some(session_id) = session_id else {
@@ -1183,7 +1185,9 @@ mod tests {
     async fn preset_import_is_a_local_review_not_a_model_switch() {
         let client = BcodeClient::default_endpoint();
         let message = "/preset-import cancel";
-        let resolution = slash_registry::resolve(&client, message).await.unwrap();
+        let resolution = slash_registry::resolve(&client, None, message)
+            .await
+            .unwrap();
         let pending = crate::preset_import::Pending::default();
         let outcome = execute_resolved(
             &client,

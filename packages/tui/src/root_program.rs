@@ -2514,8 +2514,12 @@ impl BcodeRuntimeModel {
                     self.chat.app.set_status("skill picker closed".to_owned());
                 }
                 super::skill_picker::SkillPickerAction::Help(skill_id) => {
+                    let session_id = self.chat.app.session_id();
                     self.chat
-                        .replace_effect(super::effects::TuiEffect::DescribeSkill { skill_id });
+                        .replace_effect(super::effects::TuiEffect::DescribeSkill {
+                            session_id,
+                            skill_id,
+                        });
                     self.chat
                         .app
                         .set_status("loading skill details…".to_owned());

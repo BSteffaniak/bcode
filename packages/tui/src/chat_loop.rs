@@ -5797,7 +5797,9 @@ fn apply_root_slash_command_outcome(
             request_execution_picker(chat, loop_state);
         }
         SlashCommandOutcome::PickSkill => {
-            chat.replace_effect(TuiEffect::LoadSkillPicker);
+            chat.replace_effect(TuiEffect::LoadSkillPicker {
+                session_id: chat.app.session_id(),
+            });
             chat.app.set_status("loading skills…".to_owned());
         }
         SlashCommandOutcome::PickSession => {

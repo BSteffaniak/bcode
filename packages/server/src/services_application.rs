@@ -152,41 +152,77 @@ impl AgentApplication for ServicesApplicationHandle<'_> {
     }
 }
 
-impl SkillApplication for ServicesApplicationHandle<'_> {
-    fn list_skills(
+impl ServicesApplicationHandle<'_> {
+    /// The skills of a session, or without one, those of the calling client.
+    pub(super) async fn list_skills_in(
         &self,
-    ) -> impl std::future::Future<
-        Output = Result<bcode_skill_models::SkillList, SkillApplicationFailure>,
-    > + Send {
-        std::future::ready((|| {
-            self.require_running()
-                .map_err(|(code, message)| SkillApplicationFailure {
-                    code: code.into(),
-                    message: message.into(),
-                })?;
-            Ok(session_operations::list_skills(self.state))
-        })())
+        session_id: Option<bcode_session_models::SessionId>,
+    ) -> Result<bcode_skill_models::SkillList, SkillApplicationFailure> {
+        self.require_running()
+            .map_err(|(code, message)| SkillApplicationFailure {
+                code: code.into(),
+                message: message.into(),
+            })?;
+        session_operations::list_skills(self.state, self.client_id, session_id)
+            .await
+            .map_err(|error| self.skill_session_failure(&error))
     }
 
-    fn describe_skill(
+    /// One of the skills that `list_skills_in` returns.
+    pub(super) async fn describe_skill_in(
         &self,
+        session_id: Option<bcode_session_models::SessionId>,
         skill_id: bcode_skill_models::SkillId,
-    ) -> impl std::future::Future<
-        Output = Result<bcode_skill_models::SkillManifest, SkillApplicationFailure>,
-    > + Send {
-        std::future::ready((|| {
-            self.require_running()
-                .map_err(|(code, message)| SkillApplicationFailure {
+    ) -> Result<bcode_skill_models::SkillManifest, SkillApplicationFailure> {
+        self.require_running()
+            .map_err(|(code, message)| SkillApplicationFailure {
+                code: code.into(),
+                message: message.into(),
+            })?;
+        session_operations::describe_skill(self.state, self.client_id, session_id, &skill_id)
+            .await
+            .map_err(|error| {
+                let (code, message) = match error {
+                    session_operations::DescribeSkillError::Disabled => {
+                        ("skills_disabled", "skills are disabled")
+                    }
+                    session_operations::DescribeSkillError::Registry(_) => {
+                        ("skill_describe_failed", "skill is unavailable")
+                    }
+                    session_operations::DescribeSkillError::Session(error) => {
+                        return self.skill_session_failure(&error);
+                    }
+                };
+                SkillApplicationFailure {
                     code: code.into(),
                     message: message.into(),
-                })?;
-            session_operations::describe_skill(self.state, &skill_id).map_err(|error| {
-                SkillApplicationFailure {
-                    code: error.code().into(),
-                    message: error.message().into(),
                 }
             })
-        })())
+    }
+
+    fn skill_session_failure(
+        &self,
+        error: &bcode_session::SessionError,
+    ) -> SkillApplicationFailure {
+        let response =
+            super::session_error_response_for_daemon(&self.state.daemon_status.instance_id, error);
+        SkillApplicationFailure {
+            code: response.code,
+            message: response.message,
+        }
+    }
+}
+
+impl SkillApplication for ServicesApplicationHandle<'_> {
+    async fn list_skills(&self) -> Result<bcode_skill_models::SkillList, SkillApplicationFailure> {
+        self.list_skills_in(None).await
+    }
+
+    async fn describe_skill(
+        &self,
+        skill_id: bcode_skill_models::SkillId,
+    ) -> Result<bcode_skill_models::SkillManifest, SkillApplicationFailure> {
+        self.describe_skill_in(None, skill_id).await
     }
 }
 
@@ -1648,7 +1684,9 @@ mod tests {
                 plugin_operations::list_contributions(state)
             );
             let discovered = app.list_skills().await.unwrap();
-            let existing = session_operations::list_skills(state);
+            let existing = session_operations::list_skills(state, caller, None)
+                .await
+                .unwrap();
             assert_eq!(
                 serde_json::to_value(discovered).unwrap(),
                 serde_json::to_value(existing).unwrap()

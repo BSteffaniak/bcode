@@ -25,8 +25,7 @@ use bcode_model::judgement::OptionalResponse;
 use bcode_plugin_sdk::activation;
 use bcode_plugin_sdk::advisory_selection::context_contract::{self, v1::ContextSelection};
 use bcode_plugin_sdk::advisory_selection::skills_contract::{self, v1::SkillsSelection};
-use bcode_skill::{SkillRegistry, SkillRegistryOptions, SkillSourceRoot};
-use bcode_skill_models::SkillSourceKind;
+use bcode_skill_models::SkillList;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use bmux_tui::component::{Component, Constraints, LayoutCx};
 use bmux_tui::composition::{Column, TextBlock};
@@ -520,7 +519,7 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for SkillsCommandSurface {
 
 fn skills_surface_lines(surface_kind: &str, options: &serde_json::Value) -> Vec<String> {
     match surface_kind {
-        "skills.list" => available_skills_lines(),
+        "skills.list" => available_skills_lines(options),
         "skills.active" => active_skills_lines(options),
         _ => vec!["Skills command surface".to_string()],
     }
@@ -557,15 +556,12 @@ fn active_skills_lines(options: &serde_json::Value) -> Vec<String> {
     lines
 }
 
-fn available_skills_lines() -> Vec<String> {
-    let config = match bcode_config::load_config() {
-        Ok(config) => config,
-        Err(error) => return vec![format!("skills config unavailable: {error}")],
+/// The skills of the session, or before there is one, those of the client.
+fn available_skills_lines(options: &serde_json::Value) -> Vec<String> {
+    let list = options.get("available_skills").cloned();
+    let Some(list) = list.and_then(|list| serde_json::from_value::<SkillList>(list).ok()) else {
+        return vec!["The available skills could not be loaded.".to_string()];
     };
-    let Some(registry) = build_skill_registry(&config) else {
-        return vec!["skills are disabled".to_string()];
-    };
-    let list = registry.list();
     if list.skills.is_empty() {
         return vec!["No skills are available.".to_string()];
     }
@@ -577,69 +573,6 @@ fn available_skills_lines() -> Vec<String> {
             format!("* {} — {description} ({})", skill.id, skill.source.label)
         }))
         .collect()
-}
-
-fn build_skill_registry(config: &bcode_config::BcodeConfig) -> Option<SkillRegistry> {
-    if !config.skills.enabled {
-        return None;
-    }
-    let mut roots = Vec::new();
-    if config.skills.include_repo_skills {
-        roots.push(SkillSourceRoot::new(
-            std::path::PathBuf::from(".bcode/skills"),
-            SkillSourceKind::Repository,
-            "repo:.bcode/skills",
-            10,
-        ));
-    }
-    if config.skills.include_generic_repo_skills {
-        roots.push(SkillSourceRoot::new(
-            std::path::PathBuf::from("skills"),
-            SkillSourceKind::Repository,
-            "repo:skills",
-            15,
-        ));
-    }
-    if config.skills.include_compat_claude_skills {
-        roots.push(SkillSourceRoot::new(
-            std::path::PathBuf::from(".claude/skills"),
-            SkillSourceKind::Compatibility,
-            "repo:.claude/skills",
-            20,
-        ));
-    }
-    if config.skills.include_user_skills {
-        roots.push(SkillSourceRoot::new(
-            bcode_config::default_config_dir().join("skills"),
-            SkillSourceKind::User,
-            "user-config:skills",
-            30,
-        ));
-        roots.push(SkillSourceRoot::new(
-            bcode_config::default_state_dir().join("skills"),
-            SkillSourceKind::User,
-            "user-state:skills",
-            35,
-        ));
-    }
-    for (index, path) in config.skills.sources.paths.iter().enumerate() {
-        roots.push(SkillSourceRoot::new(
-            path.clone(),
-            SkillSourceKind::Configured,
-            format!("configured:{index}"),
-            40 + u16::try_from(index).unwrap_or(u16::MAX - 40),
-        ));
-    }
-    let options = SkillRegistryOptions {
-        max_skill_file_bytes: config.skills.max_skill_file_bytes.get(),
-        max_context_bytes: config
-            .skills
-            .max_context_bytes
-            .map(std::num::NonZeroUsize::get),
-        follow_symlinks: config.skills.follow_symlinks,
-        disabled_ids: config.skills.disabled_skill_ids(),
-    };
-    SkillRegistry::discover(&roots, options).ok()
 }
 
 #[cfg(test)]
@@ -661,6 +594,33 @@ mod tests {
                 .map(str::to_owned)
                 .collect()
         }
+    }
+
+    #[test]
+    fn the_list_shows_the_skills_that_the_host_passes() {
+        let lines = |options| skills_surface_lines("skills.list", &options);
+        assert_eq!(
+            lines(serde_json::json!({
+                "available_skills": {
+                    "skills": [{
+                        "id": "deploy",
+                        "name": "deploy",
+                        "description": "Ship it",
+                        "source": {"kind": "repository", "label": "repo:skills", "precedence": 15},
+                    }],
+                    "diagnostics": [],
+                },
+            })),
+            ["Available skills: 1", "* deploy — Ship it (repo:skills)"]
+        );
+        assert_eq!(
+            lines(serde_json::json!({"available_skills": {"skills": [], "diagnostics": []}})),
+            ["No skills are available."]
+        );
+        assert_eq!(
+            lines(serde_json::json!({})),
+            ["The available skills could not be loaded."]
+        );
     }
 
     #[test]

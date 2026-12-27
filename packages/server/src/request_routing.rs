@@ -766,8 +766,11 @@ pub enum PermissionInteractionRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentSkillPluginRequest {
     ListAgents,
-    ListSkills,
+    ListSkills {
+        session_id: Option<SessionId>,
+    },
     DescribeSkill {
+        session_id: Option<SessionId>,
         skill_id: SkillId,
     },
     ActivateSkill {
@@ -1342,10 +1345,16 @@ impl RoutedRequest {
                 request_json,
             })),
             Request::ListAgents => Self::AgentSkillPlugin(AgentSkillPluginRequest::ListAgents),
-            Request::ListSkills => Self::AgentSkillPlugin(AgentSkillPluginRequest::ListSkills),
-            Request::DescribeSkill { skill_id } => {
-                Self::AgentSkillPlugin(AgentSkillPluginRequest::DescribeSkill { skill_id })
+            Request::ListSkills { session_id } => {
+                Self::AgentSkillPlugin(AgentSkillPluginRequest::ListSkills { session_id })
             }
+            Request::DescribeSkill {
+                session_id,
+                skill_id,
+            } => Self::AgentSkillPlugin(AgentSkillPluginRequest::DescribeSkill {
+                session_id,
+                skill_id,
+            }),
             Request::ActivateSkill {
                 session_id,
                 skill_id,

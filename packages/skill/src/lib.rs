@@ -112,10 +112,10 @@ impl SkillSourceRoot {
     }
 }
 
-/// Resolve repository-relative skill roots against one canonical workspace.
+/// Resolve relative skill roots against one canonical workspace.
 ///
-/// Relative roots of kind [`SkillSourceKind::Repository`] and [`SkillSourceKind::Compatibility`]
-/// are joined to `workspace`. All others are returned unchanged.
+/// Relative roots of the repository and of the configuration are joined to `workspace`. The user's
+/// own directories do not depend on a workspace and are returned unchanged, as are absolute roots.
 #[must_use]
 pub fn anchor_skill_source_roots(
     roots: &[SkillSourceRoot],
@@ -127,7 +127,9 @@ pub fn anchor_skill_source_roots(
         .map(|mut root| {
             if matches!(
                 root.kind,
-                SkillSourceKind::Repository | SkillSourceKind::Compatibility
+                SkillSourceKind::Repository
+                    | SkillSourceKind::Compatibility
+                    | SkillSourceKind::Configured
             ) && root.path.is_relative()
             {
                 root.path = workspace.join(root.path);
@@ -139,7 +141,8 @@ pub fn anchor_skill_source_roots(
 
 /// Build configured skill source roots from the Bcode configuration.
 ///
-/// The repository and `.claude/skills` roots are relative paths; see [`anchor_skill_source_roots`].
+/// The repository and `.claude/skills` roots are relative paths, and configured ones can be; see
+/// [`anchor_skill_source_roots`].
 #[must_use]
 pub fn skill_source_roots_from_config(config: &bcode_config::BcodeConfig) -> Vec<SkillSourceRoot> {
     let mut roots = Vec::new();
@@ -1414,7 +1417,7 @@ mod tests {
     }
 
     #[test]
-    fn repository_roots_anchor_to_canonical_workspace() {
+    fn relative_roots_anchor_to_canonical_workspace() {
         let workspace = Path::new("/canonical/workspace");
         let roots = vec![
             SkillSourceRoot::new(".bcode/skills", SkillSourceKind::Repository, "repo", 10),
@@ -1430,11 +1433,13 @@ mod tests {
                 "claude",
                 30,
             ),
+            SkillSourceRoot::new("team/skills", SkillSourceKind::Configured, "configured", 40),
         ];
         let anchored = anchor_skill_source_roots(&roots, workspace);
         assert_eq!(anchored[0].path, workspace.join(".bcode/skills"));
         assert_eq!(anchored[1].path, PathBuf::from("/configured/skills"));
         assert_eq!(anchored[2].path, workspace.join(".claude/skills"));
+        assert_eq!(anchored[3].path, workspace.join("team/skills"));
     }
 
     #[test]

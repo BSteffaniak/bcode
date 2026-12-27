@@ -1499,9 +1499,14 @@ pub enum TuiEffect {
         action: super::auth_pool_picker::AccountAction,
     },
     /// Load skills before opening the root skill picker.
-    LoadSkillPicker,
+    LoadSkillPicker {
+        /// Session whose skills are offered.
+        session_id: Option<SessionId>,
+    },
     /// Load one skill manifest for root picker help.
     DescribeSkill {
+        /// Session whose skill is described.
+        session_id: Option<SessionId>,
         /// Skill to describe.
         skill_id: SkillId,
     },
@@ -2871,10 +2876,10 @@ impl TuiEffect {
                     result: Err(client_error),
                 }
             }
-            Self::LoadSkillPicker => TuiEffectResult::SkillPickerLoaded {
+            Self::LoadSkillPicker { .. } => TuiEffectResult::SkillPickerLoaded {
                 result: Err(client_error),
             },
-            Self::DescribeSkill { skill_id } => TuiEffectResult::SkillDescribed {
+            Self::DescribeSkill { skill_id, .. } => TuiEffectResult::SkillDescribed {
                 skill_id,
                 result: Err(client_error),
             },
@@ -3016,7 +3021,7 @@ impl TuiEffect {
             | Self::AnnounceExternalConnections
             | Self::LoadAuthPoolPicker { .. }
             | Self::SetAuthPoolPreference { .. }
-            | Self::LoadSkillPicker
+            | Self::LoadSkillPicker { .. }
             | Self::DescribeSkill { .. }
             | Self::LoadThinkingDialog { .. }
             | Self::LoadMilestones { .. }
@@ -3417,7 +3422,7 @@ impl TuiEffect {
             Self::AnnounceExternalConnections => EffectKey::ExternalConnectionNotice,
             Self::LoadAuthPoolPicker { .. } => EffectKey::AuthPoolPicker,
             Self::SetAuthPoolPreference { .. } => EffectKey::AuthPoolPreference,
-            Self::LoadSkillPicker => EffectKey::SkillPicker,
+            Self::LoadSkillPicker { .. } => EffectKey::SkillPicker,
             Self::DescribeSkill { .. } => EffectKey::SkillDescription,
             Self::LoadThinkingDialog { .. } => EffectKey::ThinkingDialog,
             Self::LoadMilestones { .. } => EffectKey::TimelineJump,
@@ -4186,7 +4191,9 @@ impl TuiEffect {
                 message,
                 preset_import,
             } => {
-                let result = match super::slash_registry::resolve(&client, &message).await {
+                let resolution =
+                    super::slash_registry::resolve(&client, session_id, &message).await;
+                let result = match resolution {
                     Ok(resolution) => {
                         super::slash_commands::execute_resolved(
                             &client,
@@ -4218,7 +4225,10 @@ impl TuiEffect {
             } => {
                 let opened = async {
                     let options = super::palette_flow::hydrate_root_plugin_surface_options(
-                        &client, session_id, options,
+                        &client,
+                        &surface_kind,
+                        session_id,
+                        options,
                     )
                     .await;
                     let presentation = presentation.ok_or_else(|| TuiError::PluginService {
@@ -4283,12 +4293,15 @@ impl TuiEffect {
                 };
                 TuiEffectResult::AuthPoolPreferenceSet { session_id, result }
             }
-            Self::LoadSkillPicker => TuiEffectResult::SkillPickerLoaded {
-                result: client.list_skills().await,
+            Self::LoadSkillPicker { session_id } => TuiEffectResult::SkillPickerLoaded {
+                result: client.list_skills(session_id).await,
             },
-            Self::DescribeSkill { skill_id } => TuiEffectResult::SkillDescribed {
+            Self::DescribeSkill {
+                session_id,
+                skill_id,
+            } => TuiEffectResult::SkillDescribed {
                 skill_id: skill_id.clone(),
-                result: client.describe_skill(skill_id).await,
+                result: client.describe_skill(session_id, skill_id).await,
             },
             Self::LoadInputHistory { session_id, before } => TuiEffectResult::InputHistoryLoaded {
                 session_id,

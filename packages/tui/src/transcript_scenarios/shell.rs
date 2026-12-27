@@ -107,7 +107,7 @@ impl ShellEffects {
         let client = bcode_client::BcodeClient::default_endpoint()
             .with_daemon_availability(bcode_client::DaemonAvailability::RequireRunning);
         let future = std::pin::pin!(async {
-            let resolution = crate::slash_registry::resolve(&client, &message).await?;
+            let resolution = crate::slash_registry::resolve(&client, session_id, &message).await?;
             crate::slash_commands::execute_resolved(
                 &client,
                 session_id,

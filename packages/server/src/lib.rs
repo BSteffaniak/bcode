@@ -199,7 +199,6 @@ use bcode_session_import::application::ImportApplication as _;
 use bcode_session_models::SessionProgressApplication as _;
 use bcode_session_models::{SessionApplication as _, application::RuntimeWorkApplication as _};
 use bcode_session_search::application::SearchApplication as _;
-use bcode_skill_models::application::SkillApplication as _;
 use bcode_worktree_models::application::WorktreeApplication as _;
 
 use judgement::invoke_judgement_model;
@@ -6667,7 +6666,7 @@ const fn request_kind(request: &Request) -> &'static str {
         Request::JudgementVerify { .. } => "judgement_verify",
         Request::Judge { .. } => "judge",
         Request::ListAgents => "list_agents",
-        Request::ListSkills => "list_skills",
+        Request::ListSkills { .. } => "list_skills",
         Request::DescribeSkill { .. } => "describe_skill",
         Request::ActivateSkill { .. } => "activate_skill",
         Request::DeactivateSkill { .. } => "deactivate_skill",
@@ -9512,7 +9511,7 @@ async fn handle_agent_permission_plugin_request(
 ) -> Result<(), ServerError> {
     match request {
         request @ (AgentSkillPluginRequest::ListAgents
-        | AgentSkillPluginRequest::ListSkills
+        | AgentSkillPluginRequest::ListSkills { .. }
         | AgentSkillPluginRequest::DescribeSkill { .. }) => {
             handle_agent_skill_discovery_request(request, request_id, client_id, state, writer)
                 .await
@@ -9685,7 +9684,7 @@ async fn handle_plugin_dispatch_request(
             send_response(writer, request_id, response).await
         }
         AgentSkillPluginRequest::ListAgents
-        | AgentSkillPluginRequest::ListSkills
+        | AgentSkillPluginRequest::ListSkills { .. }
         | AgentSkillPluginRequest::DescribeSkill { .. }
         | AgentSkillPluginRequest::ActivateSkill { .. }
         | AgentSkillPluginRequest::DeactivateSkill { .. }
@@ -9715,9 +9714,11 @@ async fn handle_agent_skill_discovery_request(
             );
             send_response(writer, request_id, response).await
         }
-        AgentSkillPluginRequest::ListSkills => {
-            let result =
-                Box::pin(ServicesApplicationHandle::new(state, client_id).list_skills()).await;
+        AgentSkillPluginRequest::ListSkills { session_id } => {
+            let result = Box::pin(
+                ServicesApplicationHandle::new(state, client_id).list_skills_in(session_id),
+            )
+            .await;
             let response = result.map_or_else(
                 |error| Response::Err(ErrorResponse::new(error.code, error.message)),
                 |skills| {
@@ -9728,10 +9729,15 @@ async fn handle_agent_skill_discovery_request(
             );
             send_response(writer, request_id, response).await
         }
-        AgentSkillPluginRequest::DescribeSkill { skill_id } => {
-            let result =
-                Box::pin(ServicesApplicationHandle::new(state, client_id).describe_skill(skill_id))
-                    .await;
+        AgentSkillPluginRequest::DescribeSkill {
+            session_id,
+            skill_id,
+        } => {
+            let result = Box::pin(
+                ServicesApplicationHandle::new(state, client_id)
+                    .describe_skill_in(session_id, skill_id),
+            )
+            .await;
             let response = result.map_or_else(
                 |error| Response::Err(ErrorResponse::new(error.code, error.message)),
                 |skill| {
@@ -55092,11 +55098,15 @@ library = "test"
 
         let inactive_skill = bcode_skill_models::SkillId::new("not-active");
         assert_eq!(
-            session_operations::list_skills(&state).skills,
+            session_operations::list_skills(&state, operation_client_id, None)
+                .await
+                .expect("skills")
+                .skills,
             [] as [bcode_skill_models::SkillSummary; 0]
         );
         assert!(matches!(
-            session_operations::describe_skill(&state, &inactive_skill),
+            session_operations::describe_skill(&state, operation_client_id, None, &inactive_skill,)
+                .await,
             Err(session_operations::DescribeSkillError::Disabled)
         ));
         assert_eq!(
@@ -56928,16 +56938,22 @@ library = "libbcode_shell_plugin.dylib"
         let (mut state,) = (test_server_state(SessionManager::default()),);
         state.skills = Some(registry);
         let state = Arc::new(state);
-        let direct_skills = session_operations::list_skills(&state);
+        let direct_skills = session_operations::list_skills(&state, ClientId::new(), None)
+            .await
+            .expect("skills");
         assert_eq!(direct_skills.skills.len(), 1);
         let skill_id = direct_skills.skills[0].id.clone();
         let direct_skill =
-            session_operations::describe_skill(&state, &skill_id).expect("direct skill manifest");
+            session_operations::describe_skill(&state, ClientId::new(), None, &skill_id)
+                .await
+                .expect("direct skill manifest");
         let direct_agents = session_operations::list_agents(&state, ClientId::new()).await;
         let direct_policy = session_operations::agent_policy_status(&state).await;
         let missing_id = SkillId::new("missing-discovery-skill");
-        let direct_error =
-            session_operations::describe_skill(&state, &missing_id).expect_err("missing skill");
+        assert!(matches!(
+            session_operations::describe_skill(&state, ClientId::new(), None, &missing_id).await,
+            Err(session_operations::DescribeSkillError::Registry(_))
+        ));
 
         let socket_dir = test_socket_dir().expect("socket directory");
         let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket_dir.path().join("server.sock"));
@@ -56965,24 +56981,30 @@ library = "libbcode_shell_plugin.dylib"
             direct_policy
         );
         assert_eq!(
-            client.list_skills().await.expect("IPC skills"),
+            client.list_skills(None).await.expect("IPC skills"),
             direct_skills
         );
         assert_eq!(
-            client.describe_skill(skill_id).await.expect("IPC manifest"),
+            client
+                .describe_skill(None, skill_id)
+                .await
+                .expect("IPC manifest"),
             direct_skill
         );
         let error = client
-            .describe_skill(missing_id)
+            .describe_skill(None, missing_id)
             .await
             .expect_err("IPC missing skill");
         assert!(
             matches!(error, bcode_client::ClientError::Server { code, message }
-            if code == direct_error.code() && message == direct_error.message())
+            if code == "skill_describe_failed" && message == "skill is unavailable")
         );
         // A rejected inspection must not damage subsequent discovery.
         assert_eq!(
-            client.list_skills().await.expect("IPC skills after error"),
+            client
+                .list_skills(None)
+                .await
+                .expect("IPC skills after error"),
             direct_skills
         );
         server.abort();

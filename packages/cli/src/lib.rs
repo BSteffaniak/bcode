@@ -5784,7 +5784,7 @@ async fn read_artifact_range_to(
 async fn describe_skill(skill_id: String, json: bool) -> Result<(), CliError> {
     ensure_server_running().await?;
     let skill = BcodeClient::default_endpoint()
-        .describe_skill(bcode_skill_models::SkillId::new(skill_id))
+        .describe_skill(None, bcode_skill_models::SkillId::new(skill_id))
         .await?;
     if json {
         print_json(&skill)?;
@@ -6547,7 +6547,7 @@ fn dispatch_non_ranking_session_command(
         }),
         SessionCommand::Skills { json } => Box::pin(async move {
             ensure_server_running().await?;
-            let result = BcodeClient::default_endpoint().list_skills().await?;
+            let result = BcodeClient::default_endpoint().list_skills(None).await?;
             if json {
                 print_json(&result)?;
             } else {

@@ -75,6 +75,11 @@ impl Daemon {
         )
         .unwrap();
         state.startup_config.skills = skills_config(&[root.join("configured-skills")]).skills;
+        // As in a daemon that a client started, so that clients may bring a configuration.
+        state.startup_plugin_selection = bcode_config::plugin_selection_with_default_plugin_ids(
+            &state.startup_config,
+            &state.default_plugin_ids,
+        );
         let state = Arc::new(state);
         let socket = crate::tests::test_socket_dir().unwrap();
         let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket.path().join("skills.sock"));
@@ -817,6 +822,153 @@ async fn a_repository_skill_follows_its_session_not_the_daemon_or_the_prompting_
     assert_repository_skill_in_force(&daemon, session).await;
     drop(client);
     daemon.state.request_shutdown();
+    daemon.server.abort();
+}
+
+/// The IDs and descriptions of the skills that a client is offered.
+async fn offered(client: &BcodeClient, session: Option<SessionId>) -> BTreeMap<String, String> {
+    client
+        .list_skills(session)
+        .await
+        .unwrap()
+        .skills
+        .into_iter()
+        .map(|skill| (skill.id.to_string(), skill.description.unwrap_or_default()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_of_one_daemon_offer_the_skills_of_their_own_repositories() {
+    let root = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(root.path());
+    let client = daemon.client();
+    let mut sessions = Vec::new();
+    for name in ["first", "second"] {
+        let repository = root.path().join(name);
+        for source in [".bcode/skills", "skills", ".claude/skills", "team/skills"] {
+            let own = format!("{name}-{}", source.replace(['.', '/'], ""));
+            let description = format!("description: {name}\n");
+            write_skills(
+                &repository.join(source),
+                &[(&own, &description), ("shared", &description)],
+            );
+        }
+        let session = daemon
+            .state
+            .sessions
+            .create_session(None, repository.clone())
+            .await
+            .unwrap()
+            .id;
+        daemon
+            .state
+            .session_configs
+            .lock()
+            .await
+            .insert(session, skills_config(&[PathBuf::from("team/skills")]));
+        sessions.push((name, repository, session));
+    }
+    for (name, repository, session) in sessions {
+        let mut expected = ["bcodeskills", "skills", "claudeskills", "teamskills"]
+            .map(|source| (format!("{name}-{source}"), name.to_owned()))
+            .into_iter()
+            .chain([("shared".to_owned(), name.to_owned())])
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(offered(&client, Some(session)).await, expected);
+        let described = client
+            .describe_skill(Some(session), SkillId::new("shared"))
+            .await
+            .unwrap();
+        assert_eq!(described.summary.description.as_deref(), Some(name));
+
+        // Before there is a session, the client's directory counts. The daemon's configuration
+        // has no `team/skills`.
+        let elsewhere = BcodeClient::new(daemon.endpoint.clone()).with_runtime_context(Some(
+            ClientRuntimeContext {
+                working_directory: Some(repository),
+                ..ClientRuntimeContext::default()
+            },
+        ));
+        expected.remove(&format!("{name}-teamskills"));
+        assert_eq!(offered(&elsewhere, None).await, expected);
+    }
+    daemon.server.abort();
+}
+
+// `Daemon::stop` consumes each daemon, which the lint does not see.
+#[allow(clippy::significant_drop_tightening)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_session_offers_the_skills_of_the_clients_configuration_before_a_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let repository = root.path().join("repository");
+    write_skills(
+        &repository.join("team/skills"),
+        &[("team-skill", "description: team\n")],
+    );
+    let daemon = Daemon::start(root.path());
+    let session = daemon
+        .state
+        .sessions
+        .create_session(None, repository.clone())
+        .await
+        .unwrap()
+        .id;
+    daemon.stop(session).await;
+
+    let daemon = Daemon::start(root.path());
+    let (attached, _) = daemon.attach(session).await;
+    // A client that brings no configuration does not decide it for the others.
+    assert_eq!(
+        offered(&daemon.client(), Some(session)).await,
+        BTreeMap::new()
+    );
+    let config = skills_config(&[PathBuf::from("team/skills")]);
+    let client = BcodeClient::new(daemon.endpoint.clone()).with_runtime_context(Some(
+        ClientRuntimeContext {
+            working_directory: Some(repository),
+            effective_config_toml: Some(Box::new(
+                bcode_config::encode_effective_config(&config).unwrap(),
+            )),
+            ..ClientRuntimeContext::default()
+        },
+    ));
+    let expected = BTreeMap::from([("team-skill".to_owned(), "team".to_owned())]);
+    assert_eq!(offered(&client, Some(session)).await, expected);
+    client
+        .describe_skill(Some(session), SkillId::new("team-skill"))
+        .await
+        .unwrap();
+    client
+        .activate_skill(session, SkillId::new("team-skill"))
+        .await
+        .unwrap();
+    // The configuration belongs to the session now.
+    assert_eq!(offered(&daemon.client(), Some(session)).await, expected);
+    drop(attached);
+    daemon.server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_cannot_be_read_offers_no_skills_of_the_daemon() {
+    let root = tempfile::tempdir().unwrap();
+    write_skills(&root.path().join("configured-skills"), &[("daemons", "")]);
+    let daemon = Daemon::start(root.path());
+    let client = daemon.client();
+    let unknown = Some(SessionId::new());
+    let listed = client.list_skills(unknown).await.map(|_| ());
+    let described = client
+        .describe_skill(unknown, SkillId::new("daemons"))
+        .await
+        .map(|_| ());
+    for result in [listed, described] {
+        assert!(
+            matches!(
+                &result,
+                Err(bcode_client::ClientError::Server { code, .. }) if code == "session_not_found"
+            ),
+            "{result:?}"
+        );
+    }
     daemon.server.abort();
 }
 

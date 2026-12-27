@@ -6737,26 +6737,40 @@ impl BcodeClient {
         }
     }
 
-    /// List available skills.
+    /// List the skills that a session offers, or without one, those for this client's configuration
+    /// and working directory.
     ///
     /// # Errors
     ///
     /// Returns an error when the daemon cannot be reached or rejects the request.
-    pub async fn list_skills(&self) -> Result<SkillList, ClientError> {
-        match self.send_request(Request::ListSkills).await? {
+    pub async fn list_skills(
+        &self,
+        session_id: Option<SessionId>,
+    ) -> Result<SkillList, ClientError> {
+        match self
+            .send_request(Request::ListSkills { session_id })
+            .await?
+        {
             ResponsePayload::SkillList { skills } => Ok(*skills),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
 
-    /// Describe a skill.
+    /// Describe one of the skills that [`Self::list_skills`] returns.
     ///
     /// # Errors
     ///
     /// Returns an error when the daemon cannot be reached or rejects the request.
-    pub async fn describe_skill(&self, skill_id: SkillId) -> Result<SkillManifest, ClientError> {
+    pub async fn describe_skill(
+        &self,
+        session_id: Option<SessionId>,
+        skill_id: SkillId,
+    ) -> Result<SkillManifest, ClientError> {
         match self
-            .send_request(Request::DescribeSkill { skill_id })
+            .send_request(Request::DescribeSkill {
+                session_id,
+                skill_id,
+            })
             .await?
         {
             ResponsePayload::SkillManifest { skill } => Ok(*skill),
@@ -11309,7 +11323,7 @@ impl bcode_skill_models::application::SkillApplication for BcodeClient {
         bcode_skill_models::SkillList,
         bcode_skill_models::application::SkillApplicationFailure,
     > {
-        Self::list_skills(self).await.map_err(|error| {
+        Self::list_skills(self, None).await.map_err(|error| {
             let error = session_application_failure(error);
             bcode_skill_models::application::SkillApplicationFailure {
                 code: error.code,
@@ -11324,13 +11338,15 @@ impl bcode_skill_models::application::SkillApplication for BcodeClient {
         bcode_skill_models::SkillManifest,
         bcode_skill_models::application::SkillApplicationFailure,
     > {
-        Self::describe_skill(self, skill_id).await.map_err(|error| {
-            let error = session_application_failure(error);
-            bcode_skill_models::application::SkillApplicationFailure {
-                code: error.code,
-                message: error.message,
-            }
-        })
+        Self::describe_skill(self, None, skill_id)
+            .await
+            .map_err(|error| {
+                let error = session_application_failure(error);
+                bcode_skill_models::application::SkillApplicationFailure {
+                    code: error.code,
+                    message: error.message,
+                }
+            })
     }
 }
 

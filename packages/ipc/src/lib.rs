@@ -174,7 +174,8 @@ const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
 /// Version 77 adds the session choice of a named import file.
 /// Version 78 adds to session glances who works in the session and what came of it last.
 /// Version 79 adds listing, reading, stopping and leaving behind a session's background jobs.
-pub const CURRENT_PROTOCOL_VERSION: u16 = 79;
+/// Version 80 adds the session whose skills are listed or described.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 80;
 
 /// Durable session-storage writer epoch expected by this IPC build.
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
@@ -985,8 +986,14 @@ pub enum Request {
         request_json: String,
     },
     ListAgents,
-    ListSkills,
+    /// The skills that a session offers, or without one, those for the client's configuration and
+    /// working directory.
+    ListSkills {
+        session_id: Option<SessionId>,
+    },
+    /// One of the skills that `ListSkills` returns.
     DescribeSkill {
+        session_id: Option<SessionId>,
         skill_id: SkillId,
     },
     ActivateSkill {
@@ -4215,7 +4222,8 @@ mod tests {
             panic!("typed discovery response");
         };
         assert_eq!(actual, page);
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 79);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 80);
+        assert_ne!(ProtocolVersion(79), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(78), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(77), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(76), ProtocolVersion::current());

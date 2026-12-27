@@ -86,6 +86,8 @@ Skill discovery is layered and deterministic:
 6. Explicit configured paths from `bcode.toml`
 7. Bundled skills from Bcode/plugin distributions when present
 
+The repository directories, and configured paths that are relative, belong to the working directory of the session. Before there is a session, that of the client counts.
+
 When duplicate IDs exist, higher-precedence sources shadow lower-precedence sources. Shadowed skills appear in diagnostics rather than causing startup failure.
 
 ## Configuration

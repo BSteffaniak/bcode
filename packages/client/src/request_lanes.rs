@@ -88,7 +88,7 @@ const fn reusable(request: &Request) -> bool {
             | Request::PendingSubmissions { .. }
             | Request::SubmissionQueueStatus { .. }
             | Request::ListAgents
-            | Request::ListSkills
+            | Request::ListSkills { .. }
             | Request::DescribeSkill { .. }
             | Request::ListPluginServices
             | Request::ListPluginContributions

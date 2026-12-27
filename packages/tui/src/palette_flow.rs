@@ -17,6 +17,7 @@ fn insert_surface_session_id(
 
 pub async fn hydrate_root_plugin_surface_options(
     client: &bcode_client::BcodeClient,
+    surface_kind: &str,
     session_id: Option<bcode_session_models::SessionId>,
     options: serde_json::Value,
 ) -> serde_json::Value {
@@ -41,6 +42,13 @@ pub async fn hydrate_root_plugin_surface_options(
         map.insert("server_status".to_string(), value);
     }
     insert_surface_session_id(&mut map, session_id);
+    // The skills are those of the session, not of the directory this process runs in.
+    if surface_kind == "skills.list"
+        && let Ok(skills) = client.list_skills(session_id).await
+        && let Ok(value) = serde_json::to_value(skills)
+    {
+        map.insert("available_skills".to_string(), value);
+    }
     if let Some(session_id) = session_id {
         if let Ok(status) = client.session_model_status(session_id).await
             && let Ok(value) = serde_json::to_value(status)

@@ -390,7 +390,7 @@ async fn slash_items(
             .map(|agent| item(format!("/agent {}", agent.id), agent.name))
             .collect()
     } else if matches!(parts.first(), Some(&"skill")) {
-        let skills = client.list_skills().await.ok()?;
+        let skills = client.list_skills(session_id).await.ok()?;
         skills
             .skills
             .into_iter()
@@ -440,7 +440,7 @@ async fn slash_items(
             items.extend(plugin_slash_items(contributions.command_contributions));
         }
         {
-            let skills = client.list_skills().await.ok()?;
+            let skills = client.list_skills(session_id).await.ok()?;
             items.extend(skills.skills.into_iter().filter_map(|skill| {
                 slash_registry::is_non_conflicting_skill_alias(&skill.id).then(|| {
                     let description = skill

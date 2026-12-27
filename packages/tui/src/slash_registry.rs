@@ -482,6 +482,7 @@ pub fn is_non_conflicting_skill_alias(skill_id: &SkillId) -> bool {
 /// Returns an error when dynamic skill discovery fails.
 pub async fn resolve(
     client: &BcodeClient,
+    session_id: Option<bcode_session_models::SessionId>,
     message: &str,
 ) -> Result<SlashResolution, bcode_client::ClientError> {
     let Some(command) = slash_command_name(message) else {
@@ -498,7 +499,7 @@ pub async fn resolve(
     {
         return Ok(SlashResolution::PluginCommand(Box::new(contribution)));
     }
-    let skills = client.list_skills().await?;
+    let skills = client.list_skills(session_id).await?;
     let Some(skill) = skills
         .skills
         .into_iter()
