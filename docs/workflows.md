@@ -1235,8 +1235,9 @@ what it established:
 
 The earlier run is left as it ended; the `continues` parameter in the new run's input is the
 durable link, and `/goal status` shows it. Continuing the same run twice returns the run that
-already continues it. A run that is still active, that reached its stop condition, or a goal
-that ended before it had a plan, is not continued.
+already continues it: the reply says so, and that the run keeps the limit it was started with,
+whatever the new `--max` is (with `--json`, `existing` is `true`). A run that is still active,
+that reached its stop condition, or a goal that ended before it had a plan, is not continued.
 
 ### The `loop` template
 
