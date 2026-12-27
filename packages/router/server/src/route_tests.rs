@@ -1158,12 +1158,12 @@ fn discovered_models_do_not_win_over_a_configured_model() {
     config.models.retain(|id, _| id == "strong_cloud");
     let strong = config.models.get_mut("strong_cloud");
     strong.expect("the example has this model").quality = None;
-    assert_eq!(picked(&config, "Write a Rust function"), "gpt-4.1");
+    assert_eq!(picked(&config, "Write a Rust function"), "claude-opus-5-6");
     // Only what no configured model can do goes to a discovered one.
     config.router.metadata.allow_fallback_catalog = false;
     let strong = config.models.get_mut("strong_cloud");
     strong.expect("the example has this model").capabilities = vec!["chat".to_string()];
-    assert_eq!(picked(&config, "Hello there"), "gpt-4.1");
+    assert_eq!(picked(&config, "Hello there"), "claude-opus-5-6");
     assert_eq!(
         picked(&config, "Write a Rust function"),
         "openai/gpt-5-nano"
@@ -1181,7 +1181,7 @@ fn a_guessed_capability_only_fills_a_gap() {
     .expect("the configuration is valid");
     let snapshot = || vec![discovered("openrouter", DISCOVERED)];
     let code = "Write a Rust function";
-    assert_eq!(picked_with(&config, snapshot(), code), "gpt-4.1");
+    assert_eq!(picked_with(&config, snapshot(), code), "gpt-6-luna");
 
     let mut only_discovered = config;
     only_discovered.providers.remove("openai");
@@ -1255,10 +1255,10 @@ fn openai_without_configured_models_answers_every_kind_of_prompt() {
     .expect("the configuration is valid");
 
     for (prompt, model) in [
-        ("Hello there", "gpt-4.1"),
-        ("Write a Rust function", "gpt-4.1"),
-        ("Compare the architecture of both", "gpt-6.2-sol"),
-        ("Why is this complex?", "gpt-6.2-sol"),
+        ("Hello there", "gpt-6-luna"),
+        ("Write a Rust function", "gpt-6-luna"),
+        ("Compare the architecture of both", "gpt-6-luna"),
+        ("Why is this complex?", "gpt-6-luna"),
     ] {
         assert_eq!(picked(&config, prompt), model, "{prompt}");
     }
@@ -1270,7 +1270,7 @@ fn the_example_config_sends_code_to_its_strong_model() {
     let config = brouter_config::load_config(&path).expect("the example should load");
 
     for prompt in ["Hello there", "Write a Rust function"] {
-        assert_eq!(picked(&config, prompt), "gpt-4.1", "{prompt}");
+        assert_eq!(picked(&config, prompt), "claude-opus-5-6", "{prompt}");
     }
 }
 

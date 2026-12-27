@@ -336,18 +336,18 @@ Fields:
 Example:
 
 ```toml
-[models.gpt41]
-provider = "openai"
-model = "gpt-4.1"
+[models.opus]
+provider = "anthropic"
+model = "claude-opus-5-6"
 
-[models.gpt41.metadata_overrides]
+[models.opus.metadata_overrides]
 mode = "force"
 reason = "Provider API has not reflected the latest documented context window yet"
-source_url = "https://platform.openai.com/docs/models"
-verified_at_ms = 1762560000000
-context_window = 1047576
-max_output_tokens = 32768
-capabilities = ["chat", "code", "json", "tools"]
+source_url = "https://platform.claude.com/docs/en/about-claude/models/overview"
+verified_at_ms = 1798329600000
+context_window = 1000000
+max_output_tokens = 128000
+capabilities = ["chat", "code", "json", "tools", "reasoning"]
 ```
 
 ## Built-in fallback catalog

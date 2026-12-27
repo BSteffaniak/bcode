@@ -1494,9 +1494,9 @@ fn discovered_model_id(provider: &ProviderId, upstream_model: &str) -> String {
 
 fn discovered_quality(capabilities: &[ModelCapability], upstream_model: &str) -> u8 {
     let lower_model = upstream_model.to_lowercase();
-    if lower_model.contains("opus")
-        || lower_model.contains("gpt-4.1")
-        || lower_model.contains("gpt-5")
+    if ["opus", "fable", "gpt-4.1", "gpt-5", "gpt-6"]
+        .iter()
+        .any(|family| lower_model.contains(family))
     {
         92
     } else if capabilities.contains(&ModelCapability::Reasoning)
