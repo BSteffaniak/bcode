@@ -3932,6 +3932,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"]
         );
+        assert_eq!(provider.default_model_id.as_deref(), Some("gpt-6.3-astra"));
     }
 
     #[tokio::test]
@@ -3998,31 +3999,70 @@ mod tests {
     }
 
     #[test]
-    fn gpt_5_6_sol_resolves_operational_limits_for_chatgpt_codex() {
+    fn models_that_codex_retired_stay_available_with_an_api_key() {
         let catalog = ModelCatalog::load_bundled().expect("catalog should load");
-        let target = ModelSupportTarget::new(
-            "openai",
-            "chatgpt_subscription",
-            "chatgpt_codex",
-            Some("bcode"),
-        );
-        let model = catalog
-            .provider_models_for_support_target("openai", &target, false)
-            .into_iter()
-            .find(|model| model.model_id == "gpt-5.6-sol")
-            .expect("Sol should support ChatGPT Codex");
+        let offered = |auth_mode, surface| {
+            let target = ModelSupportTarget::new("openai", auth_mode, surface, Some("bcode"));
+            catalog
+                .provider_models_for_support_target("openai", &target, false)
+                .into_iter()
+                .map(|model| (model.model_id, model.context_window))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let chatgpt = offered("chatgpt_subscription", "chatgpt_codex");
+        let api_key = offered("api_key", "responses_api");
 
-        assert_eq!(model.context_window, Some(372_000));
-        assert_eq!(model.max_output_tokens, Some(128_000));
+        for model_id in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.5", "gpt-5.4"] {
+            assert!(!chatgpt.contains_key(model_id), "{model_id}");
+            assert_eq!(api_key.get(model_id), Some(&Some(1_050_000)), "{model_id}");
+        }
+        for model_id in [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+        ] {
+            assert!(chatgpt.contains_key(model_id), "{model_id}");
+            assert!(api_key.contains_key(model_id), "{model_id}");
+        }
+    }
 
-        let public_target =
-            ModelSupportTarget::new("openai", "api_key", "responses_api", Some("bcode"));
-        let public_model = catalog
-            .provider_models_for_support_target("openai", &public_target, false)
-            .into_iter()
-            .find(|model| model.model_id == "gpt-5.6-sol")
-            .expect("Sol should support the public Responses API");
-        assert_eq!(public_model.context_window, Some(1_050_000));
+    #[test]
+    fn every_default_and_fallback_model_can_be_offered() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        for provider in catalog.document().providers.values() {
+            let defaults = [&provider.default_model_id, &provider.default_codex_model_id];
+            for model_id in defaults
+                .into_iter()
+                .flatten()
+                .chain(&provider.fallback_model_ids)
+            {
+                let entry = catalog
+                    .model(&provider.provider_id, model_id)
+                    .unwrap_or_else(|| panic!("{model_id} should be in the catalog"));
+                assert!(
+                    matches!(
+                        entry.status,
+                        CatalogModelStatus::Stable | CatalogModelStatus::Preview
+                    ),
+                    "{model_id} is {:?}",
+                    entry.status
+                );
+                assert!(entry.capabilities.tool_use, "{model_id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_model_without_an_entry_does_not_become_unavailable_with_its_family() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        for model_id in ["gpt-5-2025-08-07", "o3-2025-04-16"] {
+            let entry = catalog.model("openai", model_id).expect("a known snapshot");
+            assert_eq!(entry.status, CatalogModelStatus::Unavailable, "{model_id}");
+        }
+        for model_id in ["gpt-5.6-cyber", "gpt-5.9-new"] {
+            assert!(catalog.model("openai", model_id).is_none(), "{model_id}");
+        }
     }
 
     #[test]
@@ -4035,26 +4075,19 @@ mod tests {
         assert_eq!(entry.model_id, "gpt-5.6-sol");
         assert_eq!(entry.context_window, Some(1_050_000));
         assert_eq!(entry.max_output_tokens, Some(128_000));
-        assert_eq!(entry.deployments.len(), 2);
-        assert!(
-            entry
-                .deployments
-                .iter()
-                .any(|deployment| deployment.context_window == Some(372_000))
-        );
         assert_eq!(
             entry
                 .pricing
                 .as_ref()
                 .and_then(|pricing| pricing.input_micros),
-            Some(4_000_000)
+            Some(5_000_000)
         );
         assert_eq!(
             entry
                 .pricing
                 .as_ref()
                 .and_then(|pricing| pricing.output_micros),
-            Some(20_000_000)
+            Some(30_000_000)
         );
         assert!(
             entry
@@ -5189,8 +5222,8 @@ status = "stable"
                 integration: Some("bcode".to_string()),
             };
             let candidate = ModelInfo {
-                model_id: "gpt-5.6-sol".to_string(),
-                display_name: "Sol".to_string(),
+                model_id: "gpt-5.6-luna".to_string(),
+                display_name: "Luna".to_string(),
                 is_default: true,
                 context_window: None,
                 max_output_tokens: None,
@@ -5238,7 +5271,7 @@ status = "stable"
                 expanded
                     .models
                     .iter()
-                    .find(|model| model.model_id == "gpt-5.6-sol")
+                    .find(|model| model.model_id == "gpt-5.6-luna")
                     .and_then(|model| model.context_window),
                 Some(372_000)
             );
@@ -5254,7 +5287,10 @@ status = "stable"
             .get("openai")
             .expect("openai provider exists")
             .clone();
-        let entry = provider.models.get_mut("gpt-5.6-sol").expect("Sol exists");
+        let entry = provider
+            .models
+            .get_mut("gpt-5.6-luna")
+            .expect("Luna exists");
         let mut chatgpt = entry
             .deployments
             .iter()
@@ -5269,8 +5305,8 @@ status = "stable"
         let entry = local
             .providers
             .get("openai")
-            .and_then(|provider| provider.models.get("gpt-5.6-sol"))
-            .expect("merged Sol");
+            .and_then(|provider| provider.models.get("gpt-5.6-luna"))
+            .expect("merged Luna");
         assert_eq!(entry.deployments.len(), 2);
         assert_eq!(
             entry
@@ -5297,8 +5333,8 @@ status = "stable"
         let entry = document
             .providers
             .get_mut("openai")
-            .and_then(|provider| provider.models.get_mut("gpt-5.6-sol"))
-            .expect("Sol entry");
+            .and_then(|provider| provider.models.get_mut("gpt-5.6-luna"))
+            .expect("Luna entry");
         let deployment = entry
             .deployments
             .iter_mut()
@@ -5319,8 +5355,8 @@ status = "stable"
         let resolved = catalog
             .provider_models_for_support_target("openai", &target, false)
             .into_iter()
-            .find(|model| model.model_id == "gpt-5.6-sol")
-            .expect("resolved Sol");
+            .find(|model| model.model_id == "gpt-5.6-luna")
+            .expect("resolved Luna");
         let pricing = resolved.pricing.expect("resolved pricing");
 
         assert_eq!(pricing.input.map(|price| price.micros), Some(123));

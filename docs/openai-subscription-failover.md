@@ -137,7 +137,7 @@ profiles = ["openai", "openai-2"]
 
 [model.profiles.openai]
 provider_plugin_id = "bcode.openai-compatible"
-model_id = "gpt-5.5"
+model_id = "gpt-6.3-astra"
 auth_pool = "openai"
 ```
 
