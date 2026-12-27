@@ -259,23 +259,42 @@ pub async fn prepare(
     Ok(())
 }
 
-/// Have the machine's Bcode begin anew with settings that were just sent.
+/// Have the machine's Bcode begin anew with settings that were just sent, and tell the user when it
+/// goes on as it is, with what that means.
 ///
 /// A running daemon reads settings for each new session, but keeps the plugins and the environment
-/// that it started with. An idle one is stopped here, and starts by itself when it is needed. One
-/// that has work is left alone. It refuses sessions whose settings name other plugins, and the first
-/// such session after its work is done replaces it; only a new environment needs another `sync`.
+/// that it started with. It refuses sessions whose settings name other plugins, and the first such
+/// session after its work is done replaces it; only a new environment needs another `sync`.
 pub async fn use_new_settings(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
-    let answer = remote(provider, machine, &login(STOP_IDLE), &[]).await?;
-    if let Some(reason) = not_restarted(&answer) {
-        eprintln!(
-            "{0}: Bcode there was not restarted ({reason}). New sessions use the new settings, \
-             but if the set of plugins changed, they only start when that work is done. For new \
-             environment variables, repeat `bcode machine sync {0}` then.",
-            machine.name
-        );
+    if let Some(reason) = restart_idle(provider, machine).await? {
+        eprintln!("{}: {}", machine.name, goes_on(&machine.name, &reason));
     }
     Ok(())
+}
+
+/// What it means that Bcode on a machine was not restarted for new settings.
+fn goes_on(name: &str, reason: &str) -> String {
+    // An agent that a usage limit stopped is in the way too, and does not work.
+    let why = reason.split_once("work goes on in ").map_or_else(
+        || format!("({reason})"),
+        |(_, sessions)| format!("because of unfinished {sessions}"),
+    );
+    format!(
+        "Bcode there was not restarted {why}. Its agents use a new sign-in from their next message \
+         on, and new sessions the new settings. Only if you changed which plugins there are, new \
+         sessions wait until those are finished, and for changed environment variables, repeat \
+         `bcode machine sync {name}` then."
+    )
+}
+
+/// Stop the machine's Bcode when it has nothing to do; it starts by itself when it is needed. One
+/// that has work is left alone. Returns why, then.
+pub async fn restart_idle(
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<Option<String>, String> {
+    let answer = remote(provider, machine, &login(STOP_IDLE), &[]).await?;
+    Ok(not_restarted(&answer).map(str::to_owned))
 }
 
 const NOT_RESTARTED: &str = "--- bcode was not restarted: ";
@@ -469,6 +488,11 @@ mod tests {
             not_restarted(&busy),
             Some("daemon_busy: daemon has active work")
         );
+        // Agents that a limit stopped are in the way too, and do not work.
+        let limited = goes_on("web", "daemon_busy: work goes on in session 1 (Tabs)");
+        assert!(limited.contains("unfinished session 1 (Tabs)"), "{limited}");
+        assert!(!limited.contains("work goes on"), "{limited}");
+        assert!(goes_on("web", "daemon has 1 active turn").contains("1 active turn"));
         let absent = "echo 'No such file or directory (os error 2)' >&2; return 1";
         assert_eq!(not_restarted(&answer(absent)), None);
         assert_eq!(not_restarted(&answer("echo 'idle server stopping'")), None);
