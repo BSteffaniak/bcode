@@ -40,7 +40,7 @@ pub struct Polled {
 /// What the UI shows for a feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase<'a> {
-    /// Subscribed; nothing has arrived yet.
+    /// No snapshot has arrived yet, even when [`Live::state`] says the feed is disconnected.
     Loading,
     /// The subscription failed.
     Failed(&'a str),

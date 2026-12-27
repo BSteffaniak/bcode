@@ -1,9 +1,10 @@
 //! Edits of a definition's top-level steps: the editor's model operations.
 //!
 //! Every operation works on the canonical [`Workflow`] and keeps it consistent: step keys stay
-//! unique, `needs` and the step outputs that expressions read only name existing steps, and
-//! connecting never creates a cycle. Steps inside `map` and `loop` bodies are shown but not
-//! edited here; their expressions see no outputs of the top-level steps.
+//! unique, `needs` only name existing steps, removing or renaming a step leaves no expression
+//! reading `steps.<key>` of a step that is gone, and connecting never creates a cycle. Steps
+//! inside `map` and `loop` bodies are shown but not edited here; their expressions see no
+//! outputs of the top-level steps.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -386,7 +387,8 @@ fn optional_millis(field: &'static str, value: &str) -> Result<Option<u64>, Edit
 /// Apply edited field values (by field id) to step `key` and return its key, which may be
 /// new.
 ///
-/// Nothing changes unless every value is valid. A field absent from `values` stays as it
+/// Nothing changes when it fails. It checks only for the errors below: an expression may be
+/// malformed or read a step that does not exist. A field absent from `values` stays as it
 /// is, and ids that [`step_fields`] does not list for the step are ignored. A new key renames
 /// as [`rename_step`] does.
 ///
