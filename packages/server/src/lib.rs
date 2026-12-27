@@ -43,6 +43,8 @@ mod outcome_ledger;
 #[cfg(test)]
 mod outcome_ledger_tests;
 #[cfg(test)]
+mod starting_turn_cancellation_tests;
+#[cfg(test)]
 mod test_model_provider;
 mod usage_limits;
 #[cfg(test)]
@@ -558,6 +560,7 @@ pub struct ServerState {
     stalled_submissions: stalled_submissions::StalledSubmissions,
     /// Requesters waiting for the result of a queued compaction.
     compaction_waiters: work_submissions::CompactionWaiters,
+    /// The turn each session's actor has taken up, from its activation on.
     running_work: work_submissions::RunningWork,
     progress_observations: StdMutex<session_progress::SessionProgressRegistry>,
     /// Sessions whose model refused their last request because its use is limited.
@@ -1097,6 +1100,8 @@ struct SteeringCommand {
 
 #[derive(Debug)]
 struct CancelCommand {
+    /// The turn to cancel. It is named when the cancellation is requested, so a turn that starts
+    /// later is never hit; `None` when nothing ran or started then.
     expected_turn_id: Option<String>,
     clear_queue: bool,
     requested_by: Option<ClientId>,
@@ -5815,39 +5820,50 @@ async fn recover_abandoned_tool_runs(
     Ok(())
 }
 
-/// A test hook pausing runtime-work recovery between its reads of saved and running work, so
-/// tests can start or finish work in that window.
+/// A test hook pausing a session where another request may come in between, so tests can act in
+/// that window.
 #[cfg(test)]
-mod recovery_pause {
+mod test_pause {
     use bcode_session_models::SessionId;
     use std::collections::BTreeMap;
     use std::sync::{Mutex, OnceLock};
     use tokio::sync::oneshot;
 
-    type Hooks = Mutex<BTreeMap<SessionId, (oneshot::Sender<()>, oneshot::Receiver<()>)>>;
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Point {
+        /// Runtime-work recovery, between its reads of saved and running work.
+        RecoveryReads,
+        /// A turn whose message is activated and which is not registered as current yet.
+        TurnStart,
+    }
+
+    type Hooks = Mutex<BTreeMap<(Point, SessionId), (oneshot::Sender<()>, oneshot::Receiver<()>)>>;
 
     fn hooks() -> &'static Hooks {
         static HOOKS: OnceLock<Hooks> = OnceLock::new();
         HOOKS.get_or_init(Hooks::default)
     }
 
-    /// Pause the next recovery of `session_id` between its reads: the first receiver fires
-    /// when it pauses, and sending on the returned sender resumes it.
-    pub fn arm(session_id: SessionId) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    /// Pause `session_id` the next time it gets to `point`: the receiver fires when it pauses,
+    /// and sending on the returned sender resumes it.
+    pub fn arm(
+        point: Point,
+        session_id: SessionId,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (reached, reached_rx) = oneshot::channel();
         let (resume, resume_rx) = oneshot::channel();
         hooks()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session_id, (reached, resume_rx));
+            .insert((point, session_id), (reached, resume_rx));
         (reached_rx, resume)
     }
 
-    pub async fn between_reads(session_id: SessionId) {
+    pub async fn at(point: Point, session_id: SessionId) {
         let hook = hooks()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&session_id);
+            .remove(&(point, session_id));
         if let Some((reached, resume)) = hook {
             let _ = reached.send(());
             let _ = resume.await;
@@ -5889,7 +5905,7 @@ async fn recover_abandoned_session_runtime_work_inner(
         return Ok(());
     }
     #[cfg(test)]
-    recovery_pause::between_reads(session_id).await;
+    test_pause::at(test_pause::Point::RecoveryReads, session_id).await;
     // Work being finished stays among the owned ids until its terminal event is saved, and
     // the second read drops work whose terminal event was saved meanwhile.
     let active_runtime_ids = state.runtime_work.owned_ids_for_session(session_id).await;
@@ -13977,16 +13993,95 @@ async fn enqueue_targeted_cancel_turn_command(
         state.sessions.session_summary(session_id).await?;
         session_runtime_handle(state, session_id).await
     };
-    let clear_queue = clear_queue && expected_turn_id.is_none();
-    let expected_turn_id = match expected_turn_id {
+    if expected_turn_id.is_none() {
+        return Box::pin(cancel_running_turn(
+            state,
+            session_id,
+            &handle,
+            clear_queue,
+            requested_by,
+        ))
+        .await;
+    }
+    send_cancel_command(
+        state,
+        session_id,
+        &handle,
+        expected_turn_id,
+        false,
+        requested_by,
+    )
+    .await
+}
+
+/// Cancel whatever `session_id` runs now, also a turn whose message is activated and which is not
+/// registered as current yet, and with `clear_queue` the messages waiting now. Neither a turn nor
+/// a message that comes later is hit. Returns whether anything was cancelled.
+async fn cancel_running_turn(
+    state: &ServerState,
+    session_id: SessionId,
+    handle: &SessionRuntimeHandle,
+    clear_queue: bool,
+    requested_by: Option<ClientId>,
+) -> Result<bool, ServerError> {
+    let current = current_turn_id(handle).await;
+    if current.is_some() {
+        return send_cancel_command(
+            state,
+            session_id,
+            handle,
+            current,
+            clear_queue,
+            requested_by,
+        )
+        .await;
+    }
+    // Activation takes the same lock: a message is either still pending here, or its turn is
+    // known. The queue is cleared here because the actor reads the command only once the turn is
+    // registered, and messages accepted until then are not meant.
+    let lock = turn_admission_lock(state, session_id).await;
+    let guard = lock.lock().await;
+    let starting = match state.running_work.turn(session_id) {
         Some(turn_id) => Some(turn_id),
-        None => handle
-            .current_turn
-            .lock()
-            .await
-            .as_ref()
-            .map(|turn| turn.turn_id.clone()),
+        None => current_turn_id(handle).await,
     };
+    let cleared = if clear_queue {
+        Box::pin(cancel_pending_submissions(state, session_id)).await
+    } else {
+        0
+    };
+    drop(guard);
+    let cancelled =
+        send_cancel_command(state, session_id, handle, starting, false, requested_by).await?;
+    if cancelled && cleared > 0 {
+        append_system_event(
+            state,
+            session_id,
+            format!("Cancelled the active turn and cleared {cleared} queued follow-up(s)."),
+        )
+        .await;
+    }
+    Ok(cancelled || cleared > 0)
+}
+
+async fn current_turn_id(handle: &SessionRuntimeHandle) -> Option<String> {
+    handle
+        .current_turn
+        .lock()
+        .await
+        .as_ref()
+        .map(|turn| turn.turn_id.clone())
+}
+
+/// Hand a cancellation to the session's actor and wait for its answer.
+async fn send_cancel_command(
+    state: &ServerState,
+    session_id: SessionId,
+    handle: &SessionRuntimeHandle,
+    expected_turn_id: Option<String>,
+    clear_queue: bool,
+    requested_by: Option<ClientId>,
+) -> Result<bool, ServerError> {
     let (response, completion) = oneshot::channel();
     if handle
         .cancel_commands
@@ -14929,6 +15024,8 @@ async fn run_session_runtime_inner(
     let mut unrecorded_work = work_submissions::UnrecordedWork::new();
     let mut idle_since = Instant::now();
     loop {
+        // Whatever the last command ran is over.
+        state.running_work.end(session_id);
         if state.shutdown_requested.load(Ordering::SeqCst) {
             break;
         }
@@ -15066,6 +15163,13 @@ async fn run_session_runtime_inner(
                 set_runtime_phase(&phase, SessionRuntimePhase::PreparingModelRequest).await;
                 let event =
                     activated_submission_event(&state, session_id, submission_id.clone()).await;
+                if let Ok(Some(event)) = &event
+                    && matches!(event.kind, SessionEventKind::SubmissionActivated { .. })
+                {
+                    state
+                        .running_work
+                        .start(session_id, execution_turn_id(event));
+                }
                 let work = match &event {
                     // Known as running before the admission lock is released, so a cancellation
                     // finds the work either waiting or running.
@@ -15155,7 +15259,8 @@ async fn run_session_runtime_inner(
                         ))
                         .await;
                     }
-                    Ok(None) => {}
+                    // Cancelled between its selection and its activation.
+                    Ok(None) => set_runtime_phase(&phase, SessionRuntimePhase::Idle).await,
                     Err(error) => {
                         append_system_event(
                             &state,
@@ -15178,11 +15283,11 @@ async fn run_session_runtime_inner(
                 ownership,
                 ..
             } => {
+                let lock = turn_admission_lock(&state, session_id).await;
+                let guard = lock.lock().await;
                 let user_event = if let SessionEventKind::SubmissionAccepted { submission } =
                     &user_event.kind
                 {
-                    let lock = turn_admission_lock(&state, session_id).await;
-                    let _guard = lock.lock().await;
                     set_runtime_phase(&phase, SessionRuntimePhase::PreparingModelRequest).await;
                     if cancel_state
                         .as_ref()
@@ -15210,6 +15315,7 @@ async fn run_session_runtime_inner(
                         Ok(None) => {
                             // A repeated dispatch hint observes the original turn; it must not
                             // synthesize cancellation or reopen an already activated turn.
+                            set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
                             continue;
                         }
                         Err(error) => {
@@ -15225,6 +15331,10 @@ async fn run_session_runtime_inner(
                 } else {
                     user_event
                 };
+                state
+                    .running_work
+                    .start(session_id, execution_turn_id(&user_event));
+                drop(guard);
                 Box::pin(process_existing_user_event_command(
                     &state,
                     &mut permit,
@@ -15399,6 +15509,49 @@ async fn process_cancel_turn_command(
     cancelled.await;
 }
 
+/// Cancel every message that waits in the session's queue and return how many there were. The
+/// caller holds the admission lock.
+async fn cancel_pending_submissions(state: &ServerState, session_id: SessionId) -> usize {
+    let mut cancelled = 0;
+    loop {
+        let pending = match state
+            .sessions
+            .pending_submissions(session_id, None, 128)
+            .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "could not read pending submissions for cancellation");
+                return cancelled;
+            }
+        };
+        if pending.is_empty() {
+            return cancelled;
+        }
+        let mut failed = false;
+        for record in pending {
+            let id = record.receipt.submission_id;
+            match state
+                .sessions
+                .cancel_submission(session_id, id.clone())
+                .await
+            {
+                Ok(_) => {
+                    state.compaction_waiters.cancel(session_id, &id);
+                    cancelled += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "could not cancel pending submission");
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            return cancelled;
+        }
+    }
+}
+
 async fn process_cancel_turn_command_inner(
     state: &ServerState,
     session_id: SessionId,
@@ -15449,40 +15602,7 @@ async fn process_cancel_turn_command_inner(
     }
     interaction_operations::cancel_pending_permissions_for_session(state, session_id).await;
     if command.clear_queue {
-        loop {
-            let pending = match state
-                .sessions
-                .pending_submissions(session_id, None, 128)
-                .await
-            {
-                Ok(pending) => pending,
-                Err(error) => {
-                    tracing::warn!(%session_id, %error, "could not read pending submissions for cancellation");
-                    break;
-                }
-            };
-            if pending.is_empty() {
-                break;
-            }
-            let mut failed = false;
-            for record in pending {
-                let id = record.receipt.submission_id;
-                match state
-                    .sessions
-                    .cancel_submission(session_id, id.clone())
-                    .await
-                {
-                    Ok(_) => state.compaction_waiters.cancel(session_id, &id),
-                    Err(error) => {
-                        tracing::warn!(%session_id, %error, "could not cancel pending submission");
-                        failed = true;
-                    }
-                }
-            }
-            if failed {
-                break;
-            }
-        }
+        cancel_pending_submissions(state, session_id).await;
         let cleared = followup_commands.clear_unstarted(queued_followups);
         if cleared > 0 {
             append_system_event(
@@ -15769,6 +15889,8 @@ async fn process_existing_user_event_command(
     recovering: bool,
 ) {
     set_runtime_phase(&phase, SessionRuntimePhase::PreparingModelRequest).await;
+    #[cfg(test)]
+    test_pause::at(test_pause::Point::TurnStart, permit.session_id()).await;
     // Matching follows the configuration that comes with this prompt.
     state
         .set_session_config_from_runtime_context(permit.session_id(), runtime_context.as_ref())
@@ -56720,7 +56842,7 @@ library = "libbcode_shell_plugin.dylib"
             .await
             .expect("session");
         let state = Arc::new(test_server_state(sessions.clone()));
-        let (reached, resume) = recovery_pause::arm(session.id);
+        let (reached, resume) = test_pause::arm(test_pause::Point::RecoveryReads, session.id);
         let recovery = tokio::spawn({
             let state = Arc::clone(&state);
             async move { recover_abandoned_session_runtime_work(&state, session.id).await }
@@ -56772,7 +56894,7 @@ library = "libbcode_shell_plugin.dylib"
             ),
         )
         .await;
-        let (reached, resume) = recovery_pause::arm(session.id);
+        let (reached, resume) = test_pause::arm(test_pause::Point::RecoveryReads, session.id);
         let recovery = tokio::spawn({
             let state = Arc::clone(&state);
             async move { recover_abandoned_session_runtime_work(&state, session.id).await }

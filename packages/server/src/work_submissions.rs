@@ -73,8 +73,10 @@ impl CompactionWaiters {
     }
 }
 
-/// The turn each session's running work was listed with while it waited. The turn it runs has
-/// an identity of its own, so a cancellation by the listed one is matched here.
+/// The turn each session's actor has taken up, by the identity it was listed with while it
+/// waited. It is known here from its activation on, before it is registered as the current turn.
+/// Work runs a turn with an identity of its own, so a cancellation by the listed one is matched
+/// here.
 #[derive(Debug, Default)]
 pub struct RunningWork(std::sync::Mutex<BTreeMap<SessionId, String>>);
 
@@ -85,14 +87,25 @@ impl RunningWork {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether the session runs the work that was listed with `turn_id`.
+    /// The session's actor took up `turn_id`. The caller holds the admission lock, under which the
+    /// message of that turn was activated.
+    pub fn start(&self, session_id: SessionId, turn_id: String) {
+        self.entries().insert(session_id, turn_id);
+    }
+
+    /// The turn the session's actor has taken up.
+    pub fn turn(&self, session_id: SessionId) -> Option<String> {
+        self.entries().get(&session_id).cloned()
+    }
+
+    /// Whether the session runs what was listed with `turn_id`.
     pub fn targets(&self, session_id: SessionId, turn_id: &str) -> bool {
         self.entries()
             .get(&session_id)
             .is_some_and(|target| target == turn_id)
     }
 
-    /// The session's work is over.
+    /// What the session ran is over.
     pub fn end(&self, session_id: SessionId) {
         self.entries().remove(&session_id);
     }
@@ -222,8 +235,7 @@ pub async fn begin(
         Ok(Some(record)) => {
             state
                 .running_work
-                .entries()
-                .insert(session_id, record.submission.target.turn_id().0.clone());
+                .start(session_id, record.submission.target.turn_id().0.clone());
             Some(record.submission)
         }
         Ok(None) => None,

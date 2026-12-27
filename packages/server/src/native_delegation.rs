@@ -1876,33 +1876,15 @@ async fn interrupt_child_inner(state: &ServerState, child: SessionId) -> bool {
 
 /// Interrupt `child`'s active turn and clear its queue through its runtime actor.
 ///
-/// Returns whether a live runtime accepted the request.
+/// Returns whether a turn or a waiting message was cancelled.
 async fn interrupt_running_child(state: &ServerState, child: SessionId) -> bool {
     let handle = state.session_runtimes.lock().await.get(&child).cloned();
     let Some(handle) = handle else {
         return false;
     };
-    let expected_turn_id = handle
-        .current_turn
-        .lock()
+    crate::cancel_running_turn(state, child, &handle, true, None)
         .await
-        .as_ref()
-        .map(|turn| turn.turn_id.clone());
-    let (response, completion) = tokio::sync::oneshot::channel();
-    if handle
-        .cancel_commands
-        .send(crate::CancelCommand {
-            expected_turn_id,
-            clear_queue: true,
-            requested_by: None,
-            response,
-        })
-        .await
-        .is_err()
-    {
-        return false;
-    }
-    completion.await.unwrap_or(false)
+        .unwrap_or(false)
 }
 
 async fn interrupt(
@@ -1911,7 +1893,12 @@ async fn interrupt(
     input: NativeInterruptRequest,
 ) -> Result<NativeControlResponse, Failure> {
     let (summary, _) = require_delegated_child(state, caller.session_id, input.session_id).await?;
-    interrupt_child(state, summary.id).await;
+    if !interrupt_child(state, summary.id).await {
+        return Err(Failure::new(
+            "native_delegation_not_running",
+            "nothing was interrupted: the child runs no turn and no message waits",
+        ));
+    }
     Ok(NativeControlResponse {
         child: summarize(state, &summary).await,
     })

@@ -304,6 +304,9 @@ pub fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailu
                     "Use an agent listed by harness.context."
                 }
                 NOT_DELEGATED => "Use a session_id returned by harness.delegate from this session.",
+                "native_delegation_not_running" => {
+                    "The child has nothing left to interrupt; harness.result says how it ended."
+                }
                 "native_delegation_conflict" => {
                     "This exact delegation was already used with different settings; change the prompt or options."
                 }
