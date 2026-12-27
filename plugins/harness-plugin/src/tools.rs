@@ -22,7 +22,7 @@ fn operation(name: &str) -> Result<CallOperation, String> {
 const ADVANCED_DESCRIPTION: &str = "Supply a typed managed-session request as request_json; retain all mutation IDs after lost acknowledgements. Inspect/reconcile instead of replaying uncertain mutations. Parentage grants no response, approval, cancellation or execution authority beyond delegated control of the calling session's own managed children. Respond permits explicit parent assistance while a parent waits; the host checks current generation and independent response authority. Native tool observations never invoke Bcode tools. Interrupt acknowledgement is not settlement.";
 
 fn request_json_property() -> Value {
-    json!({"type":"string", "maxLength":MAX_REQUEST_BYTES, "description":"Advanced: ManagedSessionCall: harness (versioned HarnessRequest), parent_session_id (creation only or null). Never include secrets/auth inputs."})
+    json!({"type":"string", "maxLength":MAX_REQUEST_BYTES, "description":"Advanced: ManagedSessionCall: harness (versioned HarnessRequest), session_id (the managed session; required to inspect, else optional), parent_session_id (start only: the calling session; otherwise null). Never include secrets/auth inputs."})
 }
 
 fn advanced_definition(op: &str) -> ToolDefinition {
@@ -551,6 +551,107 @@ mod tests {
             assert!(operation(&definition.name).is_ok());
         }
         assert!(operation("harness.auth_continue").is_err());
+    }
+
+    /// A host that refuses every operation, remembering which one was asked of which route.
+    #[derive(Debug, Default)]
+    struct RefusingHost(std::sync::Mutex<Vec<(String, Option<String>)>>);
+
+    impl bcode_plugin_sdk::ProductHostBridge for RefusingHost {
+        fn request(
+            &self,
+            request: &ServiceBridgeRequest,
+        ) -> Result<ServiceBridgeResponse, bcode_plugin_sdk::ServiceBridgeError> {
+            let ServiceBridgeRequest::InvokeService(call) = request;
+            self.0
+                .lock()
+                .unwrap()
+                .push((call.operation.clone(), call.route_id.clone()));
+            Ok(ServiceBridgeResponse::Service(
+                ToolInvocationServiceResolution::Unsupported,
+            ))
+        }
+    }
+
+    const CHILD: &str = "062eb7ca-1970-4e5c-9f2e-43121a388b11";
+    const CALLER: &str = "9b0a7f52-6d2e-4d0c-8a53-0f6f3f0f7c11";
+
+    /// The `request_json` of a call as the host admits it: `kind`, and what it needs besides.
+    fn call(kind: &Value, session_id: Option<&str>, parent: Option<&str>) -> Value {
+        let call = json!({"harness": {"schema_version":1, "request_id":"retained", "instance": {
+            "instance_id":"instance", "plugin_id":"test.harness",
+            "executable":"/explicit/harness", "config_namespace":"isolated",
+            "auth":{"provider_id":"test.auth", "profile":"native",
+                "credential_namespace":"isolated", "custody":"native_managed"}
+        }, "kind":kind}, "session_id":session_id, "parent_session_id":parent, "assistance_destination_session_id":null});
+        json!({"request_json": call.to_string()})
+    }
+
+    #[test]
+    fn every_offered_operation_without_a_simple_form_reaches_the_host() {
+        let binding = json!({"state":"confirmed","session":{"schema_version":1,
+            "session_id":CHILD,"instance_id":"instance","native_session_id":"native",
+            "native_version":"1.0.0","generation":1}});
+        for (operation, kind, session_id, parent) in [
+            (
+                "start",
+                json!({"operation":"open","request":{"open_id":"retained","session_id":CHILD,
+                    "generation":1,"working_directory":"/workspace","resume":null}}),
+                None,
+                Some(CALLER),
+            ),
+            ("inspect", json!({"operation":"inspect"}), Some(CHILD), None),
+            (
+                "followup",
+                json!({"operation":"submit","target":binding,"submission":{
+                    "submission_id":"retained","attempt_id":"attempt","session_id":CHILD,
+                    "generation":1,"text":"Follow up","placement":{"kind":"next_turn"}}}),
+                None,
+                None,
+            ),
+        ] {
+            let host = std::sync::Arc::new(RefusingHost::default());
+            let mut context = crate::configuration::tests::context(Value::Null);
+            context.bridge = bcode_plugin_sdk::ServiceBridge::from_owned(
+                host.clone(),
+                bcode_plugin_sdk::ServiceCancellation::default(),
+            );
+            let name = format!("harness.{operation}");
+            let mut request = ToolPreparationRequest {
+                invocation: bcode_tool::ToolInvocationDescriptor {
+                    invocation_id: "call".into(),
+                    tool_name: name.clone(),
+                    arguments: call(&kind, session_id, parent),
+                },
+                host_context: vec![bcode_tool::ToolHostContextEntry {
+                    schema: bcode_tool::TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA.into(),
+                    schema_version: 1,
+                    payload: json!([{"route_id":"host-route",
+                        "interface_id":MANAGED_SESSION_INTERFACE_ID,"operations":[operation]}]),
+                }],
+            };
+            let prepared = prepare(&context, &request).expect(operation);
+            let refused = invoke_prepared(
+                &context,
+                ToolInvocationRequest {
+                    tool_call_id: "call".into(),
+                    name,
+                    arguments: request.invocation.arguments.clone(),
+                    preparation_descriptor: prepared.descriptor,
+                },
+            )
+            .expect_err("this host refuses");
+            assert_eq!(refused.service_code(), Some("managed_session_unavailable"));
+            assert_eq!(
+                *host.0.lock().unwrap(),
+                [(operation.to_owned(), Some("host-route".to_owned()))]
+            );
+
+            // Input of another shape is refused for what is wrong with it.
+            request.invocation.arguments = json!({"prompt":"x"});
+            let error = prepare(&context, &request).expect_err("no request_json");
+            assert!(error.to_string().contains("request_json"), "{error}");
+        }
     }
 
     #[test]

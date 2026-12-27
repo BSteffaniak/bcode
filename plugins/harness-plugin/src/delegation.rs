@@ -305,7 +305,8 @@ impl SimpleInvocation {
 
     /// Parse a simplified invocation for `tool_name`.
     ///
-    /// Returns `Ok(None)` for advanced `request_json` invocations of respond/interrupt.
+    /// Returns `Ok(None)` for advanced `request_json` invocations: those of respond/interrupt, and
+    /// every invocation of the operations without a simplified form (start, inspect, followup).
     ///
     /// # Errors
     ///
@@ -330,6 +331,12 @@ impl SimpleInvocation {
             crate::queue::DISPATCH_TOOL => Self::Dispatch(arguments_of(tool_name, arguments)?),
             crate::ledger::LEDGER_TOOL => {
                 Self::Ledger(crate::ledger::LedgerInput::parse(arguments)?)
+            }
+            _ if tool_name
+                .strip_prefix("harness.")
+                .is_some_and(|name| crate::call::operation(name).is_some()) =>
+            {
+                return Ok(None);
             }
             _ => return Err("unknown harness tool".into()),
         };

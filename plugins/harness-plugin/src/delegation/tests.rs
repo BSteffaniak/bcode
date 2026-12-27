@@ -659,7 +659,14 @@ fn simple_inputs_are_strict_and_advanced_inputs_keep_their_route() {
         SimpleInvocation::parse("harness.interrupt", &json!({"request_json":"{}"})).unwrap(),
         None
     );
-    assert!(SimpleInvocation::parse("harness.start", &json!({"prompt":"x"})).is_err());
+    // These have no simplified form: their input is checked as `request_json`.
+    for tool in ["harness.start", "harness.inspect", "harness.followup"] {
+        assert_eq!(
+            SimpleInvocation::parse(tool, &json!({"request_json":"{}"})).unwrap(),
+            None
+        );
+    }
+    assert!(SimpleInvocation::parse("harness.close", &json!({"request_json":"{}"})).is_err());
     assert!(
         SimpleInvocation::parse(RESULT_TOOL, &json!({"session_id":PARENT}))
             .unwrap()
