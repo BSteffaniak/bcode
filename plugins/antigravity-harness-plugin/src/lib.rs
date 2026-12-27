@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 use transport::{AcpError, Clock, Launch};
 
 pub(crate) const PLUGIN_ID: &str = "bcode.antigravity-harness";
-/// Auth provider registered by this plugin and required on every instance binding.
+/// Auth provider required on every instance binding.
 pub(crate) const AUTH_PROVIDER_ID: &str = "bcode.antigravity";
 /// Upper bound on one blocking observe wait slice, so cancellation is observed promptly.
 const OBSERVE_WAIT_SLICE: Duration = Duration::from_millis(100);
