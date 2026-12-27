@@ -10,6 +10,8 @@ Bcode daemon if it was started without `boat` on its `PATH`.
 * A copy is a fork. boat reports it ready while its disk is still arriving, when a build is far
   slower than on a finished one; Bcode waits for the disk.
 * Sizes are boat's: `small`, `default`, `large`, `xlarge`.
+* `boat list` tells at most 200 sandboxes, and has no option for more. When there are more machines, listing
+  them fails and says so, as one that is missing would be taken for one that is gone.
 * A stopped machine's disk is kept for at least 14 days. `bcode machine list` shows how many are left.
 * Snapshots are saved with `machine-` before their name. Only those are shown and deleted.
 * `bcode machine recover` restarts a sandbox that does not answer. `logs` shows its commands of the last 24

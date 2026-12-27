@@ -117,6 +117,42 @@ struct Stop {
     ended_at: Option<String>,
 }
 
+/// What `boat list` tells. It has no option for the pages after the first.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Listing {
+    sandboxes: Vec<Sandbox>,
+    #[serde(default)]
+    page_info: Option<PageInfo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    #[serde(default)]
+    has_more: bool,
+}
+
+impl Listing {
+    /// All of them.
+    ///
+    /// # Errors
+    /// When there are more, as one that is missing here would be taken for one that is gone.
+    fn all(self) -> Result<Vec<Sandbox>, Failure> {
+        if self.page_info.is_some_and(|page| page.has_more) {
+            return Err(Failure::new(
+                "boat_incomplete",
+                format!(
+                    "boat lists only the first {} of these sandboxes, so the others are not known; \
+                     delete some that are not needed any more",
+                    self.sandboxes.len()
+                ),
+            ));
+        }
+        Ok(self.sandboxes)
+    }
+}
+
 impl Sandbox {
     /// Why it is off, as far as the times tell.
     fn stopped_because(&self) -> Option<String> {
@@ -185,7 +221,8 @@ impl Sandbox {
 
 impl Boat {
     pub fn describe(&self) -> MachineProviderInfo {
-        let failure = self.list().err();
+        // Too many to list are no reason not to be used.
+        let failure = self.listing(&["--label", &label()]).err();
         MachineProviderInfo {
             provider_id: "boat".to_owned(),
             display_name: "boat.dev".to_owned(),
@@ -237,30 +274,25 @@ impl Boat {
 
     /// What all running sandboxes use up in an hour, unless one is of a size without a known rate.
     fn used_per_hour(&self) -> Option<f64> {
-        #[derive(Deserialize)]
-        struct Listing {
-            sandboxes: Vec<Sandbox>,
-        }
-        let listing: Listing = serde_json::from_str(&self.run(&["list"]).ok()?).ok()?;
-        (listing.sandboxes.iter())
+        let sandboxes = self.listing(&[]).ok()?.all().ok()?;
+        (sandboxes.iter())
             .filter(|sandbox| !matches!(&*sandbox.state, "stopped" | "error" | "failed"))
             .map(|sandbox| placing::rate(sandbox.size.as_deref().unwrap_or("default")))
             .sum()
     }
 
+    fn listing(&self, which: &[&str]) -> Result<Listing, Failure> {
+        self.answer(&[&["list"], which].concat())
+    }
+
+    /// All sandboxes that are machines.
+    fn machines(&self) -> Result<Vec<Sandbox>, Failure> {
+        let all = self.listing(&["--label", &label()])?.all()?;
+        Ok(all.into_iter().filter(Sandbox::is_machine).collect())
+    }
+
     pub fn list(&self) -> Result<Vec<Machine>, Failure> {
-        #[derive(Deserialize)]
-        struct Listing {
-            sandboxes: Vec<Sandbox>,
-        }
-        let output = self.run(&["list", "--label", &label()])?;
-        let listing: Listing = serde_json::from_str(&output).map_err(|_| Failure::unexpected())?;
-        Ok(listing
-            .sandboxes
-            .into_iter()
-            .filter(Sandbox::is_machine)
-            .map(Sandbox::machine)
-            .collect())
+        Ok(self.machines()?.into_iter().map(Sandbox::machine).collect())
     }
 
     pub fn get(&self, id: &str) -> Result<Machine, Failure> {

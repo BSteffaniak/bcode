@@ -1,5 +1,5 @@
 //! What Bcode needs to choose where a machine runs, and to make it at most once.
-use super::{Boat, Failure, NOT_FOUND, Sandbox, announced, created, creating, label, more};
+use super::{Boat, Failure, NOT_FOUND, announced, created, creating, label, more};
 use bcode_machine_models::{
     AttemptName, AttemptRequest, AttemptResult, Machine, Pool, Price, Rate, Refused, Room, Size,
     SizeList, is_attempt,
@@ -192,27 +192,23 @@ impl Boat {
 
     /// The machine of an attempt, by the label that it was made with.
     pub fn find_attempt(&self, request: &AttemptName) -> Result<AttemptResult, Failure> {
-        #[derive(Deserialize)]
-        struct Listing {
-            sandboxes: Vec<Sandbox>,
-        }
         if !is_attempt(&request.attempt) {
             let message = "no attempt is called that";
             return Ok(AttemptResult::refused(Refused::None, message));
         }
         // By this label alone, whatever the service makes of several. The rest is seen here.
         let attempt = format!("{ATTEMPT}={}", request.attempt);
-        let listing: Listing = self.answer(&["list", "--label", &attempt])?;
-        let found = listing.sandboxes.into_iter().find(|sandbox| {
+        let mut listing = self.listing(&["--label", &attempt])?;
+        let found = listing.sandboxes.iter().position(|sandbox| {
             sandbox.is_machine() && sandbox.labels.get(ATTEMPT) == Some(&request.attempt)
         });
-        found.map_or_else(
-            || Ok(AttemptResult::not_found(request.create_before, now())),
-            |sandbox| {
-                self.named(&sandbox.id, &request.name)
-                    .map(AttemptResult::made)
-            },
-        )
+        if let Some(found) = found {
+            let id = listing.sandboxes.swap_remove(found).id;
+            return self.named(&id, &request.name).map(AttemptResult::made);
+        }
+        // It may be among those that are not listed.
+        listing.all()?;
+        Ok(AttemptResult::not_found(request.create_before, now()))
     }
 
     /// A new machine under its name, which a copy cannot be given as it is made. It keeps the one
@@ -356,6 +352,41 @@ mod tests {
         let failure = boat.create_once(&request).expect_err("unclear");
         assert!(failure.message.contains("took too long"));
         assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn what_an_incomplete_list_lacks_is_not_known() {
+        const RUNS: &str = r#"{"id":"bx_new","name":"contract","state":"idle","type":"small","labels":{"machine":"managed","attempt":"a1"}}"#;
+        let listed = |sandboxes: &str, has_more: bool| {
+            fake(&format!(
+                r#"case "$1" in
+limits) echo '{{"planIncluded":{{"vmHoursRemaining":3}}}}';;
+info) echo '{{"sandbox":{RUNS}}}';;
+*) echo '{{"sandboxes":[{sandboxes}],"pageInfo":{{"hasMore":{has_more},"limit":200,"nextCursor":null}}}}';;
+esac"#
+            ))
+        };
+        let other = RUNS.replace("a1", "b1");
+        let mut past = name();
+        past.create_before = 0;
+
+        let (boat, _directory) = listed(&other, true);
+        assert_eq!(boat.list().expect_err("unknown").code, "boat_incomplete");
+        assert!(boat.kept().is_err());
+        assert_eq!(boat.allowance().expect("allowance").used_per_hour, None);
+        boat.find_attempt(&past).expect_err("it may be there");
+        assert_eq!(boat.describe().problem, None, "it can still be used");
+        // What is found is found.
+        let (boat, _directory) = listed(RUNS, true);
+        assert!(boat.find_attempt(&past).expect("found").made.is_some());
+
+        let (boat, _directory) = listed(&other, false);
+        assert_eq!(boat.list().expect("all").len(), 1);
+        assert_eq!(boat.kept().expect("all").len(), 0);
+        let used = boat.allowance().expect("allowance").used_per_hour;
+        assert_eq!(used, Some(0.5));
+        let refused = boat.find_attempt(&past).expect("certain").refused;
+        assert_eq!(refused.expect("refused").reason, "none");
     }
 
     #[test]

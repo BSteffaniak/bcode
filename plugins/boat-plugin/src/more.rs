@@ -1,7 +1,5 @@
 //! What boat.dev can do beyond turning machines on and off.
-use super::{
-    Boat, Failure, NOT_FOUND, SIGNED_OUT, Sandbox, UNSUPPORTED, checked, label, unix_seconds,
-};
+use super::{Boat, Failure, NOT_FOUND, SIGNED_OUT, UNSUPPORTED, checked, unix_seconds};
 use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, KeptMachine, Machine, MachineAbility, MachineAction,
     MachineAmount, MachineChoice, MachineCommand, MachineParameter, MachineState, MachineUsage,
@@ -357,13 +355,9 @@ impl Boat {
     }
 
     pub fn kept(&self) -> Result<Vec<KeptMachine>, Failure> {
-        #[derive(Deserialize)]
-        struct Listing {
-            sandboxes: Vec<Sandbox>,
-        }
-        let listing: Listing = self.answer(&["list", "--label", &label()])?;
-        let stopped = listing.sandboxes.into_iter().filter(Sandbox::is_machine);
-        Ok(stopped
+        Ok(self
+            .machines()?
+            .into_iter()
             .filter(|sandbox| sandbox.state == "stopped")
             .filter_map(|sandbox| {
                 Some(KeptMachine {
