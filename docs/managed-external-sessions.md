@@ -234,8 +234,9 @@ bcode cancel ID            # do not go on; so do Esc and /stop in the terminal
   no usage limit.
 * **The daemon decides.** It asks the agent once to go on where it stopped, half a minute to one and
   a half minutes after the reset. The sessions of one sign-in go on at least 15 seconds apart, also
-  when you let them go on. A
-  permission or a question still waits for somebody, as always.
+  when you let them go on. A permission or a question still waits for somebody, as always.
+* **Going on before the reset can cost money.** If the account allows paid extra usage, an agent that
+  you let go on, or send a message, before the limit is reset can spend it.
 * **Without a known reset**, or when the limit is still reached, it tries again after 5, 10, 20 and 40
   minutes, and then every hour, until there is usage again or you end it. Only when its message does
   not reach the agent ten times does it stop, and the session tells that it needs you: write to it or
@@ -243,10 +244,12 @@ bcode cancel ID            # do not go on; so do Esc and /stop in the terminal
 * **Your own message** goes to the agent at once and ends the wait. Messages that were queued before
   stay queued and follow once the session goes on. The terminal counts down to the time when it goes on.
 * **After you cancelled it**, queued messages stay queued until you send something or the reset has
-  passed, since they would only reach the limit again. You can cancel until the agent has the message.
+  passed, since they would only reach the limit again. You can cancel until the agent has the message,
+  also a `go-on` that is queued behind other work.
 * **It survives restarts.** Each wait is a file in `usage-limits` beside the sessions, which the next
   daemon takes over. It is marked before the agent is asked, so a daemon that ends in between leaves
-  the session as it is, and never asks twice. A daemon with waiting sessions does not stop for
+  the session as it is, and never asks twice. `session limits` still lists such a session, and
+  `go-on` tells it. A daemon with waiting sessions does not stop for
   idleness; when the computer was off at the reset, they go on once a daemon runs.
 * **Other daemons**, as of a newer build beside an older one, show the same waits, and cancelling
   there works too. When a session got a message through another daemon, its history tells: the wait
@@ -254,7 +257,8 @@ bcode cancel ID            # do not go on; so do Esc and /stop in the terminal
 * **All at once.** `go-on --all` tells every agent that a limit stopped to go on, whether its session
   waits, gave up, or does not go on by itself. It keeps them apart too, so many agents take some
   minutes, and tells which have the message, and why others do not. One that went on meanwhile, or
-  whose wait somebody cancelled meanwhile, gets no message. `--text TEXT` or `--stdin` replaces what they are told. An agent that ended normally, whose
+  whose wait somebody cancelled meanwhile, gets no message; with `--json`, `went_on` tells which it
+  was. `--text TEXT` or `--stdin` replaces what they are told. An agent that ended normally, whose
   wait you cancelled or that got a message since is left alone. `bcode machine go-on` does this on
   [machines](../plugins/machines-plugin/README.md#usage-limits). Agents that were stopped before Bcode
   recorded limits are not known to it; send them a message. One that did not go on is forgotten a
