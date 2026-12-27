@@ -215,7 +215,10 @@ try {
   refuse = undefined;
   const retried = host.retrySubmission();
   await until(() => refuse, 'retry');
+  const leaving = host.settle(5000);
   refuse();
+  const unkept = await leaving;
+  assert(unkept === 'unkept', `the draft that is too long to keep was ${unkept}`);
   await retried;
   await until(() => errors.some(error => error.includes('cannot be kept')), 'long draft after the retry');
   assert(!state.unresolvedSubmission, 'the message is still unresolved after the retry');

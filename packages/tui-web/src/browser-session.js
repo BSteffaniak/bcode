@@ -1212,7 +1212,10 @@ export async function mountBrowserSession({
   // Runs in the queue. The draft leaves the composer as it is sent, so that what is typed next
   // belongs to the next message; it returns when the submission fails.
   function beginSubmission() {
-    if (rust.retry_submission() != null) throw new Error('unresolved submission requires explicit exact retry');
+    if (rust.retry_submission() != null) {
+      delivered = 'unresolved';
+      throw new Error('unresolved submission requires explicit exact retry');
+    }
     rust.prepare_submission(window.crypto.randomUUID());
     rust.detach_draft();
     // Retain the exact operation before transport begins, even on an ambiguous failure.
@@ -1483,12 +1486,14 @@ export async function mountBrowserSession({
     control: actionJson => start(() => control(actionJson)),
     /**
      * Wait at most `ms` for the input made so far and the message it sends. Never rejects. Resolves
-     * to `returned` when that message was refused and is a draft again, to `unresolved` when it
-     * failed or is still on its way, and to `sent` otherwise, also when there was none.
+     * to `returned` when that message was refused and is a draft again, to `unkept` when that draft
+     * is too long to keep as it is, to `unresolved` when the message failed, is still on its way or
+     * waits for the retry of another, and to `sent` otherwise, also when there was none.
      */
     settle: async ms => {
       await Promise.race([settleSubmission().catch(() => {}), pause(ms)]);
-      return submitting || submissionWaits ? 'unresolved' : delivered;
+      if (submitting || submissionWaits) return 'unresolved';
+      return delivered === 'returned' && recoveryStale ? 'unkept' : delivered;
     },
     dispose,
   };

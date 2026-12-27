@@ -94,16 +94,17 @@ const REFUSALS = {
 };
 // What stands in the way of a session or the list. A token that is no longer good may only be one
 // of an earlier launch: another tab can have the new one.
+// A message on its way has no time to arrive here, but the reader hears of it.
 async function refused(error) {
   const current = generation;
   if (error.code === 'unauthorized') {
-    await stop(0);
+    await stop(1);
     if (await launch.renew()) { if (current + 1 === generation) await route(); return; }
     if (current + 1 !== generation) return;
     notice('No access', 'This page has no valid launch token. Open a session from a tab that still works, or run `bcode web` again.');
     return;
   }
-  await stop(0);
+  await stop(1);
   if (current + 1 !== generation) return;
   notice(REFUSALS[error.code] ?? 'Session unavailable', error.detail || 'The session could not be opened.');
 }
@@ -133,12 +134,23 @@ async function stop(settleMs = SETTLE_MS) {
   // Another change of the view meanwhile waits for the same end.
   await departed;
 }
+const LEFT_MESSAGE = {
+  returned: 'was not sent. Open that session to change it.',
+  unkept: 'was not sent. Open that session to see it.',
+  unresolved: 'may not have been sent. Open that session to retry it.',
+};
+// The session that `left-message` is about.
+let toldSession;
 // What the reader has to know of a message in the session that they left.
 function tellLeft(sessionId, outcome) {
+  if (!LEFT_MESSAGE[outcome]) return;
   const title = titles.get(sessionId);
-  const where = title ? `“${title}”` : 'the session that you left';
-  if (outcome === 'returned') element('left-message').textContent = `A message in ${where} was not sent. Open that session to change it.`;
-  else if (outcome === 'unresolved') element('left-message').textContent = `A message in ${where} may not have been sent. Open that session to retry it.`;
+  element('left-message').textContent = `A message in ${title ? `“${title}”` : 'the session that you left'} ${LEFT_MESSAGE[outcome]}`;
+  toldSession = sessionId;
+}
+function clearLeft() {
+  element('left-message').textContent = '';
+  toldSession = undefined;
 }
 async function leave(session, settleMs, sessionId) {
   // The next view has the address already, so nothing more is typed into this one.
@@ -228,6 +240,8 @@ async function startSession(sessionId) {
     else {
       host = next;
       shownSession = sessionId;
+      // The session itself shows what became of its message.
+      if (toldSession === sessionId) clearLeft();
       status.textContent = 'Browser BMUX session connected';
       setControls(lastState);
       if (lastState.unresolvedSubmission) status.textContent = 'Unresolved submission retained. Review before exact retry.';
@@ -243,7 +257,7 @@ async function startSession(sessionId) {
 }
 window.addEventListener('hashchange', () => {
   // It was there for the view before. The session that is left now may bring one of its own.
-  element('left-message').textContent = '';
+  clearLeft();
   void route();
 });
 window.addEventListener('pagehide', () => {

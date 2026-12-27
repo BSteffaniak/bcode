@@ -921,6 +921,38 @@ test('leaving a session tells what became of its message, and of an earlier one 
   }
 });
 
+test('leaving a session tells of a message that waits for the retry of another', async () => {
+  const f = await fixture({ enterSubmits: true, fetch: async (_url, options) => {
+    if (options.body) throw new Error('offline');
+    return jsonResponse({ epoch: 'first' });
+  } });
+  const host = await f.mounting;
+  const enter = { type: 'key', key: 'Enter', code: 'Enter' };
+  f.callbacks.onInput({ type: 'text', text: 'first' });
+  f.callbacks.onInput(enter);
+  assert.equal(await host.settle(60000), 'unresolved');
+  f.callbacks.onInput({ type: 'text', text: 'second' });
+  f.callbacks.onInput(enter);
+  assert.equal(await host.settle(60000), 'unresolved');
+  await host.dispose();
+  assert.equal(f.bodies.length, 1);
+});
+
+test('leaving a session tells of a returned draft that is too long to keep', async () => {
+  const f = await fixture({ enterSubmits: true, intents: [], capabilities: { managedPreparation: true },
+    fetch: async (_url, options) => jsonResponse(options.body ? { outcome: { type: 'too_long' } } : { epoch: 'first' }) });
+  const host = await f.mounting, session = f.instances[0], exporting = session.export_recovery;
+  session.export_recovery = () => {
+    if (session.pending === null && session.draft.includes('long')) throw new Error('draft exceeds recovery limit');
+    return exporting.call(session);
+  };
+  f.callbacks.onInput({ type: 'text', text: 'long' });
+  await settle();
+  f.callbacks.onInput({ type: 'key', key: 'Enter', code: 'Enter' });
+  assert.equal(await host.settle(60000), 'unkept');
+  await host.dispose();
+});
+
 test('leaving a session tells of a message that is too long when its turn comes', async () => {
   const backend = slowBackend(), intents = [];
   const f = await fixture({ enterSubmits: true, intents, fetch: (...request) => backend.fetch(...request) });

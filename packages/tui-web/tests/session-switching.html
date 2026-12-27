@@ -169,6 +169,37 @@ try {
   await wait(connected(session), 'session after the refused message');
   assert(find('#left-message').textContent === '', 'the refused message is told again');
   evidence.push('refused message told');
+
+  // A session that ends while a message is on its way tells of the message, until it opens again.
+  view().location.hash = '#';
+  await wait(listed, 'list before the session that ends');
+  const backend = view().fetch.bind(view());
+  let ended = false, tellEnd;
+  view().fetch = (url, options) => {
+    if (!ended) return backend(url, options);
+    if (options.body) return new Promise(() => {});
+    return new Promise(resolve => {
+      tellEnd = () => resolve(new Response(JSON.stringify({ schema_version: 1, error: 'session_not_found', message: 'This session is gone.' })));
+    });
+  };
+  view().location.hash = `#session=${created}`;
+  await wait(connected(created), 'session that ends');
+  const last = await wait(() => find('[data-bmux-input]'), 'composer of the session that ends');
+  last.focus();
+  last.value = 'on its way';
+  last.dispatchEvent(new (view().InputEvent)('input', { inputType: 'insertText', data: last.value, bubbles: true }));
+  // The message is sent while the answer that the session is gone is on its way, too.
+  ended = true;
+  await wait(() => tellEnd, 'last question about the session');
+  last.dispatchEvent(new (view().KeyboardEvent)('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+  await pause(200);
+  tellEnd();
+  await wait(() => shown('#notice') && find('#notice-title').textContent === 'Session not found', 'session that ended');
+  assert(/may not have been sent/.test(find('#left-message').textContent), 'the message on its way is not told');
+  ended = false;
+  find('#try-again').click();
+  await wait(() => shown('#retry-submission') && find('#left-message').textContent === '', 'session with the unresolved message, which nothing else tells');
+  evidence.push('message of an ended session told');
   output.textContent = JSON.stringify({ passed: true, evidence, created });
 } catch (error) {
   output.textContent = JSON.stringify({ passed: false, error: error?.stack ?? String(error), evidence });
