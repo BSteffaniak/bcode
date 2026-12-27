@@ -1640,3 +1640,55 @@ fn one_read_of_the_process_table_finds_all_of_a_job() {
         );
     }
 }
+
+#[test]
+fn a_stop_that_gives_up_keeps_the_record_of_another_under_way() {
+    let fixture = Fixture::new();
+    // It is just starting: its processes are not recorded yet.
+    let mut child = job_without_exit_record(&fixture, "job-start");
+    let files = fixture.files("job-start");
+    let process = read_versioned::<ProcessRecord>(&files.process()).unwrap();
+    std::fs::remove_file(files.process()).unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| fixture.stop_in("session-a", "job-start"));
+        until("the first stop is recorded", || files.user_stop().exists());
+        std::thread::sleep(TERMINATE_GRACE / 2);
+        let second = scope.spawn(|| fixture.stop_in("session-a", "job-start"));
+        let first = first.join().unwrap();
+        assert!(!first.stopped);
+        assert!(files.user_stop().exists(), "the second one needs it");
+        write_atomic(&files.process(), &process).unwrap();
+        child.wait().unwrap();
+        let view = second.join().unwrap().job.unwrap();
+        assert!(view.stopped_by_user, "{view:?}");
+    });
+    assert!(fixture.jobs.lock().user_stops.is_empty());
+
+    // A stop that ends alone without having reached the job takes its record back.
+    let mut child = job_without_exit_record(&fixture, "job-alone");
+    let files = fixture.files("job-alone");
+    std::fs::remove_file(files.process()).unwrap();
+    let view = fixture.stop_in("session-a", "job-alone").job.unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!view.stopped_by_user, "{view:?}");
+    assert!(!files.user_stop().exists());
+}
+
+#[test]
+fn a_stop_that_reached_nothing_keeps_what_the_agents_left() {
+    let fixture = Fixture::new();
+    let (pid, reaped) = job_with_leftover(&fixture, "job-kept", left_by_the_agent);
+    let files = fixture.files("job-kept");
+    let left = recorded_remaining(&files);
+    fixture.jobs.begin_user_stop("job-kept", &files).unwrap();
+    // Its processes move into the record of the request, and back when that goes.
+    assert_eq!(fixture.jobs.record_remaining(&files, Vec::new()), left);
+    assert!(!files.leftovers().exists());
+    fixture.jobs.end_user_stop("job-kept", &files, false);
+    assert!(!files.user_stop().exists());
+    assert_eq!(recorded_remaining(&files), left);
+    assert_eq!(left[0].pid, pid);
+    assert!(fixture.stop_in("session-a", "job-kept").stopped);
+    reaped.join().unwrap();
+}

@@ -282,6 +282,18 @@ struct State {
     finished: VecDeque<String>,
     /// How many [`Ending`]s there are, by job.
     ending: BTreeMap<String, usize>,
+    /// Requests of people that are under way, by job.
+    user_stops: BTreeMap<String, UserStops>,
+}
+
+/// The requests of people to stop one job that are under way at once. They share its [`UserStop`].
+#[derive(Debug, Default)]
+struct UserStops {
+    under_way: usize,
+    /// Whether one of them wrote the record.
+    recorded: bool,
+    /// Whether one of them signalled the job.
+    signalled: bool,
 }
 
 static JOBS: LazyLock<BackgroundJobs> = LazyLock::new(BackgroundJobs::default);
@@ -1613,23 +1625,14 @@ impl BackgroundJobs {
             let killed = self.kill(job_id, &|| false);
             return answer(&look().unwrap_or(view), killed.as_ref());
         }
-        // The earliest request counts when two people stop a job at once.
-        let first = !view.stopped_by_user();
-        if first {
-            let stop = UserStop {
-                version: FORMAT_VERSION,
-                asked_at_ms: now_ms(),
-                processes: Vec::new(),
+        if let Err(error) = self.begin_user_stop(job_id, &files) {
+            return view_contract::StopResponse {
+                job: Some(view.job_view()),
+                stopped: false,
+                refused: Some(view_text(&format!(
+                    "the job was not stopped, because the request could not be recorded: {error}"
+                ))),
             };
-            if let Err(error) = write_atomic(&files.user_stop(), &stop) {
-                return view_contract::StopResponse {
-                    job: Some(view.job_view()),
-                    stopped: false,
-                    refused: Some(view_text(&format!(
-                        "the job was not stopped, because the request could not be recorded: {error}"
-                    ))),
-                };
-            }
         }
         // A job that is just starting cannot be signalled until its processes are recorded.
         let deadline = Instant::now() + TERMINATE_GRACE;
@@ -1638,15 +1641,53 @@ impl BackgroundJobs {
         }
         // Until this ends, whoever looks at the job sees which of its processes still run.
         let killed = self.kill(job_id, &|| false);
-        if first && killed.as_ref().is_some_and(|killed| !killed.signalled) {
-            // Its end is, or will be, its own. What still runs was recorded in the request.
-            let state = self.lock();
-            let remaining = recorded_remaining(&files);
-            let _ = std::fs::remove_file(files.user_stop());
-            merge_remaining(&files, remaining);
-            drop(state);
-        }
+        let signalled = killed.as_ref().is_some_and(|killed| killed.signalled);
+        self.end_user_stop(job_id, &files, signalled);
         answer(&look().unwrap_or(view), killed.as_ref())
+    }
+
+    /// Record that a person asked to stop the job, unless one already did: the earliest request
+    /// counts. Pairs with [`Self::end_user_stop`].
+    fn begin_user_stop(&self, job_id: &str, files: &JobFiles) -> std::io::Result<()> {
+        let mut state = self.lock();
+        let recorded = read_versioned::<UserStop>(&files.user_stop()).is_none();
+        if recorded {
+            let stop = UserStop {
+                version: FORMAT_VERSION,
+                asked_at_ms: now_ms(),
+                processes: Vec::new(),
+            };
+            write_atomic(&files.user_stop(), &stop)?;
+        }
+        let stops = state.user_stops.entry(job_id.to_owned()).or_default();
+        stops.under_way += 1;
+        stops.recorded |= recorded;
+        drop(state);
+        Ok(())
+    }
+
+    /// End a request that may have `signalled` the job. When it was the last one under way and none
+    /// of them signalled the job, its end is, or will be, its own: their record is removed. What is
+    /// recorded in it as still running stays recorded.
+    fn end_user_stop(&self, job_id: &str, files: &JobFiles, signalled: bool) {
+        let mut state = self.lock();
+        let Some(stops) = state.user_stops.get_mut(job_id) else {
+            return;
+        };
+        stops.under_way -= 1;
+        stops.signalled |= signalled;
+        if stops.under_way > 0 {
+            return;
+        }
+        let unused = stops.recorded && !stops.signalled;
+        state.user_stops.remove(job_id);
+        if unused {
+            // Under the lock, so that a request that begins now records itself anew.
+            let remaining = recorded_remaining(files);
+            let _ = std::fs::remove_file(files.user_stop());
+            merge_remaining(files, remaining);
+        }
+        drop(state);
     }
 
     /// Answer the host's `background-job/v1` status request.
