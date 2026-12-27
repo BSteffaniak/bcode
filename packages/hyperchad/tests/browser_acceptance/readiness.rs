@@ -20,6 +20,10 @@ fn locations(root: &Path) -> TestResult<bcode_config::StateLocationSet> {
 
 /// A private directory, and a client of the socket `ipc.sock` in it.
 fn fixture() -> TestResult<(tempfile::TempDir, BcodeClient)> {
+    // The first attempt of a process hashes its executable, and nothing else in its task goes on
+    // meanwhile. That is about 1 GB here, for which a slow machine needs longer than the silences.
+    // The daemon and the clients of a release have an embedded identity instead.
+    let _ = bcode_ipc::ArtifactId::current();
     let directory = tempfile::tempdir()?;
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
     let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.path().join("ipc.sock"));
