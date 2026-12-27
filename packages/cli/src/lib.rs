@@ -1026,7 +1026,6 @@ async fn handle_cli(cli: Cli) -> Result<(), CliError> {
         Commands::Atlas(args) => run_atlas(args).await?,
         Commands::SessionBridge { stdio: _ } => run_session_bridge().await?,
         Commands::ArtifactId => write_artifact_id()?,
-        Commands::Update(arguments) => update::run(&arguments)?,
         Commands::Server { command } => handle_server_command(command).await?,
         Commands::Harness { command } => harness::execute(command).await?,
         Commands::Session { command } => handle_session_command(Box::new(command)).await?,
@@ -2447,11 +2446,11 @@ async fn handle_session_io_command(
             .await?;
         }
         Commands::Page { command } => page_cli::handle_page_command(command).await?,
+        Commands::Update(arguments) => update::run(&arguments)?,
         Commands::Run(_)
         | Commands::Onboard { .. }
         | Commands::Settings { .. }
         | Commands::ArtifactId
-        | Commands::Update(_)
         | Commands::Server { .. }
         | Commands::Harness { .. }
         | Commands::Session { .. }

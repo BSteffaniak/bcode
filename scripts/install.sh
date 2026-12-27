@@ -107,8 +107,10 @@ linked() {
     printf '%s\n' "${link%/bcode}" | only_versions
 }
 
+# Whether a program starts, whatever the configuration here is: Bcode reads it even for this.
 runs() {
-    [ "$("$1/bcode" --version </dev/null 2>"$new/output")" = "bcode $2" ]
+    [ "$(cd "$new" && env -i HOME="$new" PATH="$PATH" "$1/bcode" --version \
+        </dev/null 2>"$new/output")" = "bcode $2" ]
 }
 
 # point <link> <target>: `mv` replaces the link in one step, since it leads to a file.

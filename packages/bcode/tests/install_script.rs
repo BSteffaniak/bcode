@@ -115,7 +115,9 @@ impl World {
         for tag in tags {
             self.script(
                 "build/bcode",
-                "echo \"bcode $(cat \"$(dirname \"$(readlink -f \"$0\")\")/data/version\")\"",
+                // As Bcode does, fail on a configuration that cannot be read.
+                "[ ! -e \"$XDG_CONFIG_HOME/bcode/bcode.toml\" ] || exit 1\n\
+                 echo \"bcode $(cat \"$(dirname \"$(readlink -f \"$0\")\")/data/version\")\"",
             );
             std::fs::create_dir_all(self.path("build/data")).unwrap();
             std::fs::write(self.path("build/data/version"), tag).unwrap();
