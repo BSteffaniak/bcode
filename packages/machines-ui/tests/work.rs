@@ -121,6 +121,37 @@ fn what_is_not_signed_in_shows_why_and_is_passed_over() {
 }
 
 #[test]
+fn a_provider_without_a_sign_in_gets_it_and_the_form_waits() {
+    let signed_out = |fleet: &mut Fleet| {
+        fleet.providers.remove(0);
+        fleet.providers[0].lacks_sign_in = true;
+    };
+    let mut before = fleet(Vec::new());
+    signed_out(&mut before);
+    let mut after = before.clone();
+    after.providers[0].state = ProviderState::Ready;
+    after.providers[0].lacks_sign_in = false;
+    let host = FakeHost::new();
+    host.choices.lock().unwrap().usual_provider = Some("github".to_owned());
+    let mut panel = Panel::new(host, WIDE);
+    panel.show(before);
+    panel.keys("c");
+    panel.paste("Fix the cart");
+    assert!(panel.text().contains("sign in first"), "{}", panel.text());
+    panel.keys("enter");
+    assert_eq!(opened(&panel), ["github"]);
+    assert!(panel.commands().is_empty(), "nothing is made without it");
+    assert!(panel.ui.has_dialog());
+    panel.show(after);
+    assert!(!panel.text().contains("sign in first"), "{}", panel.text());
+    panel.pause();
+    panel.keys("enter");
+    let new = new(&mut panel);
+    assert_eq!(new.provider.as_deref(), Some("github"));
+    assert_eq!(new.task.unwrap().text, "Fix the cart");
+}
+
+#[test]
 fn where_nothing_can_be_made_no_form_opens() {
     let mut fleet = fleet(Vec::new());
     fleet.providers.remove(0);

@@ -173,7 +173,7 @@ async fn exactly<'a, 'b>(
 ) -> Result<Looked<'b, 'a>, String> {
     let name = named.name;
     let of = named.provider.ok_or("name its provider too")?;
-    let provider = providers.named(of).await?;
+    let provider = providers.wanted(of).await?;
     if let Some(problem) = provider.problem() {
         return Err(problem);
     }
@@ -198,7 +198,7 @@ async fn look_up_with<'a, 'b>(
         return Ok(Looked::Found(provider, machine));
     }
     let asked = match named.provider {
-        Some(id) => vec![providers.named(id).await?],
+        Some(id) => vec![providers.wanted(id).await?],
         None => providers.all().await,
     };
     let mut answers = Answers {
@@ -206,6 +206,17 @@ async fn look_up_with<'a, 'b>(
         ..ask(asked, providers.list_limit).await
     };
     let Some((provider, machine)) = answers.take(named.name)? else {
+        for known in records {
+            let Some(plugin) = &known.plugin else {
+                continue;
+            };
+            if let Some(provider) = providers.of(plugin).await
+                && !providers.signed_in(provider).await?.lacks_sign_in
+                && provider.lacks_sign_in
+            {
+                return Box::pin(look_up_with(providers, named, purpose, records)).await;
+            }
+        }
         return Ok(Looked::Missing(answers));
     };
     if named.provider.is_none()
@@ -262,7 +273,14 @@ async fn recorded<'a, 'b>(
 ) -> Result<Option<(&'b Provider<'a>, Machine)>, String> {
     let asked = records.iter().map(async |known| {
         // One that was disabled has no machines here.
-        let provider = providers.of(known.plugin.as_deref()?).await?;
+        let mut provider = providers.of(known.plugin.as_deref()?).await?;
+        // One that is no longer used only matters when no other has the machine.
+        if !provider.info.not_set_up {
+            match providers.signed_in(provider).await {
+                Ok(now) => provider = now,
+                Err(problem) => return Some(Err((provider, problem))),
+            }
+        }
         let answer = match provider.problem() {
             Some(problem) => Err(problem),
             None if !known.is_of(provider) => return None,

@@ -62,6 +62,12 @@ description  = "boat.dev machines that are made at most once"
 interface_id = "machine-attempts/v1"
 name         = "boat.dev Attempts"
 
+[[services]]
+class        = "service"
+description  = "Whether a sign-in at boat.dev is missing"
+interface_id = "machine-sign-in/v1"
+name         = "boat.dev Sign-in"
+
 [concurrency]
 max  = 8
 type = "limited"

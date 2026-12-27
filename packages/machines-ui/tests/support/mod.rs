@@ -619,6 +619,7 @@ pub fn providers() -> Vec<ProviderStatus> {
             id: "boat".to_owned(),
             name: "boat.dev".to_owned(),
             state: ProviderState::Ready,
+            lacks_sign_in: false,
             abilities: Abilities::default(),
             existing: false,
             allowance: Some(Allowance {
@@ -633,6 +634,7 @@ pub fn providers() -> Vec<ProviderStatus> {
             id: "github".to_owned(),
             name: "GitHub Actions".to_owned(),
             state: ProviderState::NotSetUp("run `gh auth login`".to_owned()),
+            lacks_sign_in: false,
             abilities: Abilities::default(),
             existing: false,
             allowance: None,
@@ -641,6 +643,7 @@ pub fn providers() -> Vec<ProviderStatus> {
             id: "ssh".to_owned(),
             name: "Your computers".to_owned(),
             state: ProviderState::Ready,
+            lacks_sign_in: false,
             abilities: computers(),
             existing: true,
             allowance: None,

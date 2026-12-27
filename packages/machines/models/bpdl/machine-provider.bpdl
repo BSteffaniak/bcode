@@ -317,6 +317,22 @@ interface machine-account {
     command sign-out() -> signed-out;
 }
 
+/// Whether a sign-in is all that is missing.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-sign-in {
+    /// How the account is.
+    record sign-in-state {
+        /// Whether the provider cannot be used only because nobody is signed in, so that `sign-in` of
+        /// `machine-account` solves the problem that `describe` tells.
+        missing: bool,
+    }
+
+    /// Whether a sign-in is missing. It is only asked when `describe` tells a problem, and as
+    /// little as that.
+    command state() -> sign-in-state;
+}
+
 /// What can be done to one machine besides turning it on and off.
 @capability(MACHINES)
 @interface-version(1)

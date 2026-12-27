@@ -49,6 +49,7 @@ fn provider(known: &Known) -> ProviderStatus {
         id: info.provider_id.clone(),
         name: info.display_name.clone(),
         state,
+        lacks_sign_in: known.lacks_sign_in,
         existing: info.existing,
         allowance: known.allowance.as_ref().map(|allowance| Allowance {
             left: allowance.left,
@@ -379,6 +380,7 @@ mod tests {
                     actions: Vec::new(),
                 },
                 undeclared: Some("it broke\u{1b}[2J".to_owned()),
+                lacks_sign_in: false,
                 problem: None,
                 allowance: None,
             }],

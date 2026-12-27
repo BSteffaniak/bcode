@@ -126,7 +126,7 @@ impl MachinesUi {
         }
         let making = |one: &&ProviderStatus| one.abilities.refusal(Ability::Create).is_none();
         if (self.fleet.providers.iter().filter(making))
-            .any(|provider| provider.state == ProviderState::Ready)
+            .any(|provider| provider.state == ProviderState::Ready || provider.lacks_sign_in)
         {
             return None;
         }

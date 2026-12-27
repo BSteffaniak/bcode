@@ -154,7 +154,8 @@ close the question. What loses nothing is done without a question.
 
 What can be done with a machine is what its provider [declares](#services), with its sizes, places,
 limits and actions of its own, and the list of every action tells why something is not possible there.
-That list also signs in to a provider and out, and checks whether everything works.
+That list also signs in to a provider and out, and checks whether everything works. A provider that only
+lacks a sign-in can be chosen for a new machine: the panel signs in first, and the form waits as it is.
 
 It looks like the rest of Bcode, in the theme you chose, and follows a change of it. Keys are bound as
 [elsewhere](../../docs/tui-keybindings.md), in the scopes `machines.answer`, `machines.machine`,
@@ -301,6 +302,11 @@ bcode machine logout boat                # asks first
 bcode machine action                     # what only one service can do
 bcode machine action publish-port web port=8080
 ```
+
+You need no `login` first. When you name a provider, a target, or a machine that is there, and only the sign-in
+is missing, the command says so, signs in and goes on: `bcode machine create work --provider boat` works from
+nothing. A provider that you did not name is not signed in to. Without a terminal, as in a script, the command
+fails at once and names the `login` to use.
 
 `action` lists what providers declare as their own, with what it takes as `NAME=VALUE`. When an action
 loses something, it asks first. A machine that an action turned on is treated as after `start`.

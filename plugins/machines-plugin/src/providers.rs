@@ -3,6 +3,7 @@ use crate::{
     channel::Channels,
     cli::{printable, printable_lines, status},
     placement::starts::{Attempt, Clock, Starts},
+    service,
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
@@ -13,7 +14,8 @@ use bcode_machine_models::{
     SignInRequest, SizeList, SizesRequest, Snapshot, SnapshotCreateRequest, SnapshotRequest,
     SnapshotSaveRequest, account::client as account_api, actions::client as actions_api,
     allowances, attempts, care::client as care_api, contract, contract::client as api, credential,
-    offers, offers::client as offers_api, room, sizes, sleep, snapshots::client as snapshots_api,
+    offers, offers::client as offers_api, room, sign_in, sizes, sleep,
+    snapshots::client as snapshots_api,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
@@ -65,7 +67,7 @@ impl Host for BcodeClient {
 /// and requests to its service.
 pub struct Providers<'a> {
     host: &'a dyn Host,
-    plugins: Vec<(Plugin, OnceCell<Provider<'a>>)>,
+    plugins: Vec<(Plugin, Asked<'a>)>,
     /// The plugins that serve kinds of credentials.
     credentials: Vec<String>,
     /// How long one may take to list its machines.
@@ -74,6 +76,28 @@ pub struct Providers<'a> {
     channels: BTreeMap<String, Arc<Channels>>,
     /// The identifier of the one machine that a name may stand for, whatever is called so now.
     only: Mutex<Option<String>>,
+    /// Whether somebody is there who can sign in when only that is missing.
+    pub lets_sign_in: bool,
+    /// Why a sign-in failed, by plugin. It is tried once, and one at a time has the terminal.
+    failed: tokio::sync::Mutex<BTreeMap<String, String>>,
+}
+
+/// What a plugin told about itself.
+#[derive(Default)]
+struct Asked<'a> {
+    first: OnceCell<Provider<'a>>,
+    /// After somebody signed in, which is told apart as the first may be in use.
+    signed_in: OnceCell<Provider<'a>>,
+}
+
+impl<'a> Asked<'a> {
+    fn now(&self) -> &OnceCell<Provider<'a>> {
+        if self.signed_in.initialized() {
+            &self.signed_in
+        } else {
+            &self.first
+        }
+    }
 }
 
 /// A plugin's identifier, with the interfaces that it serves.
@@ -87,7 +111,7 @@ impl<'a> Providers<'a> {
                 credentials.push(plugin_id.clone());
             }
             if serves.contains(contract::INTERFACE_ID_STR) {
-                of_machines.push(((plugin_id, serves), OnceCell::new()));
+                of_machines.push(((plugin_id, serves), Asked::default()));
             }
         }
         Self {
@@ -97,6 +121,8 @@ impl<'a> Providers<'a> {
             list_limit: LIST_LIMIT,
             channels: BTreeMap::new(),
             only: Mutex::default(),
+            lets_sign_in: false,
+            failed: tokio::sync::Mutex::default(),
         }
     }
 
@@ -129,10 +155,10 @@ impl<'a> Providers<'a> {
 
     /// Forget what providers told that had a problem. It may be solved by now.
     pub fn ask_again(&mut self) {
-        for (_, provider) in &mut self.plugins {
+        for (_, asked) in &mut self.plugins {
             let failed = |one: &Provider<'_>| one.problem().is_some() || one.undeclared.is_some();
-            if provider.get().is_some_and(failed) {
-                drop(provider.take());
+            if asked.now().get().is_some_and(failed) {
+                *asked = Asked::default();
             }
         }
     }
@@ -155,13 +181,46 @@ impl<'a> Providers<'a> {
     /// Every provider, whether or not it can be used now.
     pub async fn all(&self) -> Vec<&Provider<'a>> {
         let plugins = self.plugins.iter();
-        join_all(plugins.map(|(plugin, provider)| self.described(plugin, provider))).await
+        join_all(plugins.map(|(plugin, asked)| self.described(plugin, asked.now()))).await
     }
 
     /// The provider of a plugin, unless that is not enabled.
     pub async fn of(&self, plugin_id: &str) -> Option<&Provider<'a>> {
-        let (plugin, provider) = (self.plugins.iter()).find(|((id, _), _)| id == plugin_id)?;
-        Some(self.described(plugin, provider).await)
+        let (plugin, asked) = (self.plugins.iter()).find(|((id, _), _)| id == plugin_id)?;
+        Some(self.described(plugin, asked.now()).await)
+    }
+
+    /// The provider that the user named to use it. When only a sign-in is missing, that comes first.
+    pub async fn wanted(&self, id: &str) -> Result<&Provider<'a>, String> {
+        self.signed_in(self.named(id).await?).await
+    }
+
+    /// This provider, after a sign-in when only that is missing and somebody can do it.
+    ///
+    /// # Errors
+    /// Nobody was signed in.
+    pub async fn signed_in<'b>(
+        &'b self,
+        provider: &'b Provider<'a>,
+    ) -> Result<&'b Provider<'a>, String> {
+        let plugin_id = &provider.plugin_id;
+        let entry = (self.plugins.iter()).find(|((id, _), _)| id == plugin_id);
+        let Some((plugin, asked)) = entry.filter(|_| self.lets_sign_in && provider.lacks_sign_in)
+        else {
+            return Ok(provider);
+        };
+        let mut failed = self.failed.lock().await;
+        if let Some(problem) = failed.get(plugin_id) {
+            return Err(problem.clone());
+        }
+        if !asked.signed_in.initialized()
+            && let Err(problem) = service::sign_in_first(provider).await
+        {
+            failed.insert(plugin_id.clone(), problem.clone());
+            drop(failed);
+            return Err(problem);
+        }
+        Ok(self.described(plugin, &asked.signed_in).await)
     }
 
     /// The provider that the user named. Its plugin's identifier will do, as when it cannot tell
@@ -207,7 +266,7 @@ impl<'a> Providers<'a> {
         let describe = async || {
             let info = in_time(call::<api::DescribeEndpoint>(self.host, plugin_id, &()));
             let (info, offers) = join(info, declare()).await;
-            Provider {
+            let mut provider = Provider {
                 serves: serves.clone(),
                 undeclared: offers.as_ref().err().map(|error| error.message.clone()),
                 offers: offers.unwrap_or(NOTHING),
@@ -235,7 +294,10 @@ impl<'a> Providers<'a> {
                 channels: self.channels.get(plugin_id).cloned().unwrap_or_default(),
                 asleep: Mutex::default(),
                 agreed: Mutex::default(),
-            }
+                lacks_sign_in: false,
+            };
+            provider.see_sign_in().await;
+            provider
         };
         provider.get_or_init(describe).await
     }
@@ -283,6 +345,8 @@ pub struct Provider<'a> {
     /// Why it could not say what it offers.
     pub undeclared: Option<String>,
     pub channels: Arc<Channels>,
+    /// Whether it could be used after a sign-in, which it offers.
+    pub lacks_sign_in: bool,
     /// Those of its machines that slept when it was last asked about any.
     asleep: Mutex<BTreeSet<String>>,
     /// What may lose something, and the user agreed to.
@@ -318,6 +382,28 @@ impl Provider<'_> {
             .problem
             .as_deref()
             .map(|problem| self.says(problem))
+    }
+
+    /// Learn whether its problem is only that nobody is signed in, and say how to do that.
+    async fn see_sign_in(&mut self) {
+        let can = self.serves.contains(sign_in::INTERFACE_ID_STR);
+        let Some(problem) = &mut self.info.problem else {
+            return;
+        };
+        if !can || self.undeclared.is_some() {
+            return;
+        }
+        let state = call::<sign_in::client::StateEndpoint>(self.host, &self.plugin_id, &());
+        if !in_time(state).await.is_ok_and(|state| state.missing) {
+            return;
+        }
+        let command = format!("bcode machine login {}", self.info.provider_id);
+        if !problem.contains(&command) {
+            problem.push_str("; sign in with `");
+            problem.push_str(&command);
+            problem.push('`');
+        }
+        self.lacks_sign_in = self.offered().can(Ability::SignIn);
     }
 
     /// Whether its machines may sleep.
@@ -822,6 +908,10 @@ pub async fn choose<'a, 'b>(
     named: Option<&str>,
     existing: bool,
 ) -> Result<&'b Provider<'a>, String> {
+    let named_one = |one: &&&Provider<'_>| Some(&*one.info.provider_id) == named;
+    if let Some(provider) = providers.all().await.iter().find(named_one) {
+        providers.signed_in(provider).await?;
+    }
     let providers = providers.all().await;
     let infos: Vec<_> = providers.iter().map(|provider| &provider.info).collect();
     choose_index(&infos, named, existing).map(|index| providers[index])

@@ -224,7 +224,14 @@ pub async fn places(
         Chosen::Only
     };
     if let Some(name) = target {
-        return of_target(config, &name, chosen);
+        let places = of_target(config, &name, chosen)?;
+        // It names one provider. One that is not there is told about with its target.
+        if let Some(id) = &places.provider
+            && let Ok(provider) = providers.named(id).await
+        {
+            providers.signed_in(provider).await?;
+        }
+        return Ok(places);
     }
     if provider.is_some() {
         let named = providers::choose(providers, provider.as_deref(), false).await?;

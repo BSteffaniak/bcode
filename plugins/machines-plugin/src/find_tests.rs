@@ -4,15 +4,15 @@ use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, ActionResult, AttemptResult, KeptMachine, KeptMachines,
     MachineAbility, MachineAllowance, MachineAmount, MachineCommand, MachineCreateRequest,
     MachineDeleted, MachineList, MachineLog, MachineProviderInfo, MachineState, MachineUsage,
-    Offers, Refused, RenameRequest, Room, SignedOut, SizeList, SleepingMachines, Snapshot,
-    SnapshotCreateRequest, SnapshotList, SnapshotSaveRequest, SnapshotState, account, actions,
-    allowances, attempts, care, contract, contract::client as api, offers, room, sizes, sleep,
-    snapshots,
+    Offers, Refused, RenameRequest, Room, SignInState, SignedOut, SizeList, SleepingMachines,
+    Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotSaveRequest, SnapshotState, account,
+    actions, allowances, attempts, care, contract, contract::client as api, offers, room, sign_in,
+    sizes, sleep, snapshots,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
 use futures_util::future::BoxFuture;
-use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Duration};
 
 /// Whether it makes a machine at most once with each attempt.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -35,6 +35,8 @@ pub struct Fake {
     pub fails_for: Option<&'static str>,
     /// It says that it was never set up, or no longer is.
     pub not_set_up: bool,
+    /// Nobody is signed in until this file is there, and whether its sign-in then makes it.
+    pub signed_out: Option<(PathBuf, bool)>,
     /// Why its list is not whole.
     pub problems: Vec<String>,
     /// How its machines are reached.
@@ -74,6 +76,25 @@ pub struct Fake {
 }
 
 impl Fake {
+    fn info(&self, id: &str) -> MachineProviderInfo {
+        MachineProviderInfo {
+            provider_id: id.to_owned(),
+            display_name: id.to_uppercase(),
+            problem: match &self.signed_out {
+                Some(_) => (self.is_signed_out()).then(|| "nobody is there".to_owned()),
+                None => self.not_set_up.then(|| "install it".to_owned()),
+            },
+            not_set_up: self.not_set_up && (self.signed_out.is_none() || self.is_signed_out()),
+            existing: false,
+            no_copies: false,
+            disposable: self.disposable,
+        }
+    }
+
+    fn is_signed_out(&self) -> bool {
+        (self.signed_out.as_ref()).is_some_and(|(file, _)| !file.exists())
+    }
+
     /// It serves every interface and declares that it can do these.
     pub fn offering(mut self, abilities: &[Ability]) -> Self {
         let told = MachineAbility {
@@ -100,9 +121,10 @@ impl Fake {
 }
 
 /// The interfaces beside the first, with their identities.
-const OPTIONAL: [(&str, &[u8]); 10] = [
+const OPTIONAL: [(&str, &[u8]); 11] = [
     (allowances::INTERFACE_ID_STR, allowances::SERVICE_CONTRACT),
     (sleep::INTERFACE_ID_STR, sleep::SERVICE_CONTRACT),
+    (sign_in::INTERFACE_ID_STR, sign_in::SERVICE_CONTRACT),
     (offers::INTERFACE_ID_STR, offers::SERVICE_CONTRACT),
     (account::INTERFACE_ID_STR, account::SERVICE_CONTRACT),
     (care::INTERFACE_ID_STR, care::SERVICE_CONTRACT),
@@ -117,6 +139,8 @@ const OPTIONAL: [(&str, &[u8]); 10] = [
 #[derive(Default)]
 pub struct Fakes {
     pub plugins: BTreeMap<&'static str, Fake>,
+    /// Whether somebody is there who can sign in.
+    pub somebody: bool,
     asked: Mutex<Vec<String>>,
     /// What was changed, in the order in which it was asked for.
     changes: Mutex<Vec<String>>,
@@ -147,6 +171,7 @@ impl Fakes {
                 .into_iter()
                 .map(|(id, fake)| (id, Fake { id, ..fake })))
             .collect(),
+            somebody: false,
             asked: Mutex::default(),
             changes: Mutex::default(),
             states: Mutex::default(),
@@ -246,6 +271,7 @@ impl Fakes {
             let serves = OPTIONAL.iter().filter(|(interface, _)| match *interface {
                 allowances::INTERFACE_ID_STR => fake.allowance.is_some(),
                 sleep::INTERFACE_ID_STR => !fake.asleep.is_empty(),
+                sign_in::INTERFACE_ID_STR => fake.signed_out.is_some(),
                 offers::INTERFACE_ID_STR if fake.undeclared => true,
                 sizes::INTERFACE_ID_STR => fake.sizes.is_some(),
                 room::INTERFACE_ID_STR => fake.room.is_some(),
@@ -256,7 +282,9 @@ impl Fakes {
             let serves = std::iter::once(contract::INTERFACE_ID_STR).chain(serves);
             (format!("plugin.{id}"), serves.map(str::to_owned).collect())
         });
-        Providers::new(self, plugins)
+        let mut providers = Providers::new(self, plugins);
+        providers.lets_sign_in = self.somebody;
+        providers
     }
 
     pub fn asked(&self) -> Vec<String> {
@@ -287,15 +315,10 @@ impl Fakes {
             return self.answer_more(fake, &request.operation, body);
         }
         let payload = match &*request.operation {
-            "describe" => encode_service_message(&MachineProviderInfo {
-                provider_id: id.to_owned(),
-                display_name: id.to_uppercase(),
-                problem: fake.not_set_up.then(|| "install it".to_owned()),
-                not_set_up: fake.not_set_up,
-                existing: false,
-                no_copies: false,
-                disposable: fake.disposable,
-            }),
+            "describe" => encode_service_message(&fake.info(id)),
+            _ if fake.is_signed_out() => {
+                return ServiceResponse::error("failed", "nobody is there".to_owned());
+            }
             "list-machines" => encode_service_message(&MachineList {
                 machines: self.machines(fake),
                 problems: fake.problems.clone(),
@@ -386,6 +409,26 @@ fn said<T: serde::Serialize>(answer: &T) -> ServiceResponse {
 }
 
 impl Fakes {
+    fn answer_sign_in(&self, fake: &Fake, operation: &str) -> ServiceResponse {
+        if operation == "state" {
+            return said(&SignInState {
+                missing: fake.is_signed_out(),
+            });
+        }
+        if fake.signed_out.is_some() {
+            (self.changes.lock().expect("changes")).push("sign in".to_owned());
+        }
+        let does = match &fake.signed_out {
+            Some((file, true)) => format!("echo hello; touch '{}'", file.display()),
+            Some((_, false)) => "exit 1".to_owned(),
+            None => "exit 0".to_owned(),
+        };
+        said(&MachineCommand {
+            program: "sh".to_owned(),
+            args: vec!["-c".to_owned(), does],
+        })
+    }
+
     fn answer_snapshots(&self, operation: &str, body: &[u8]) -> ServiceResponse {
         let change = |what: String| self.changes.lock().expect("changes").push(what);
         match operation {
@@ -450,10 +493,7 @@ impl Fakes {
                 account: Some("somebody".to_owned()),
                 problems: fake.problems.clone(),
             }),
-            "sign-in" => said(&MachineCommand {
-                program: "sh".to_owned(),
-                args: vec!["-c".to_owned(), "exit 0".to_owned()],
-            }),
+            "sign-in" | "state" => self.answer_sign_in(fake, operation),
             "sign-out" => {
                 change("sign out".to_owned());
                 said(&SignedOut { note: None })

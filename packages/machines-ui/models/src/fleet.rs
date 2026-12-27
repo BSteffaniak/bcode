@@ -73,6 +73,9 @@ pub struct ProviderStatus {
     pub name: String,
     /// Whether it can be used.
     pub state: ProviderState,
+    /// It cannot be used only because nobody is signed in, and a sign-in is offered.
+    #[serde(default)]
+    pub lacks_sign_in: bool,
     /// Its machines are computers that the user already had, so it creates none.
     pub existing: bool,
     /// What is left there, where it tells that.

@@ -49,6 +49,7 @@ pub use bpdl::machine_provider::{
     MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
 };
 pub use bpdl::machine_room::{OtherUse, Pool, Room, RoomRequest};
+pub use bpdl::machine_sign_in::SignInState;
 pub use bpdl::machine_sizes::{Price, Rate, Size, SizeList, SizesRequest};
 pub use bpdl::machine_sleep::SleepingMachines;
 pub use bpdl::machine_snapshots::{
@@ -58,8 +59,8 @@ pub use bpdl::machine_snapshots::{
 pub use bpdl::{
     machine_account as account, machine_actions as actions, machine_allowances as allowances,
     machine_attempts as attempts, machine_care as care, machine_offers as offers,
-    machine_room as room, machine_sizes as sizes, machine_sleep as sleep,
-    machine_snapshots as snapshots,
+    machine_room as room, machine_sign_in as sign_in, machine_sizes as sizes,
+    machine_sleep as sleep, machine_snapshots as snapshots,
 };
 
 /// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.
@@ -143,6 +144,11 @@ mod tests {
                 "machine-actions",
                 crate::actions::SERVICE_CONTRACT,
                 "4dbda4c3bda65a37bccbd6f07eacf6c961524da979fcf6a7e8c31c1caece12f8",
+            ),
+            (
+                "machine-sign-in",
+                crate::sign_in::SERVICE_CONTRACT,
+                "140d2084cbe4003d11c58527dcaf49151478c454c4d99042e3dc0efed1f79708",
             ),
             (
                 "machine-sizes",

@@ -56,6 +56,12 @@ description  = "GitHub machines that are made at most once"
 interface_id = "machine-attempts/v1"
 name         = "GitHub Attempts"
 
+[[services]]
+class        = "service"
+description  = "Whether a sign-in at GitHub is missing"
+interface_id = "machine-sign-in/v1"
+name         = "GitHub Sign-in"
+
 [concurrency]
 max  = 8
 type = "limited"

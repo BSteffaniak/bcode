@@ -578,6 +578,7 @@ esac"#;
             .with_snapshots(&plugin)
             .with_actions(&plugin)
             .with_allowances(&plugin)
+            .with_sign_in(&plugin)
             .with_sizes(&plugin)
             .with_room(&plugin)
             .with_attempts(&plugin);
