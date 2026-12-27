@@ -23,8 +23,8 @@ pub struct DiscoveryOptions {
 
 /// Discover live Bedrock models across the provided regions.
 ///
-/// Price-list failures are best-effort by default. Use [`discover_with_options`] when a generated
-/// artifact must contain pricing.
+/// Price-list failures are best-effort by default, with a warning on stderr. Use
+/// [`discover_with_options`] when a generated artifact must contain pricing.
 ///
 /// # Errors
 ///
@@ -69,22 +69,26 @@ async fn discover_region(
         .load()
         .await;
     let client = Client::new(&config);
-    let pricing_result = crate::bedrock_pricing::fetch_region(region).await;
-    let pricing = match pricing_result {
+    let pricing = match crate::bedrock_pricing::fetch_region(region).await {
         Ok(pricing) => pricing,
-        Err(error) if options.require_pricing => {
-            return Err(Error::Provider(format!(
-                "bedrock pricing fetch {region}: {error}"
-            )));
+        Err(error) => {
+            let message = format!("bedrock pricing fetch {region}: {}", with_causes(&*error));
+            if options.require_pricing {
+                return Err(Error::Provider(message));
+            }
+            eprintln!("warning: {message}; this region adds no prices");
+            BTreeMap::new()
         }
-        Err(_) => BTreeMap::new(),
     };
     let output = client
         .list_foundation_models()
         .send()
         .await
         .map_err(|error| {
-            Error::Provider(format!("bedrock list_foundation_models {region}: {error}"))
+            Error::Provider(format!(
+                "bedrock list_foundation_models {region}: {}",
+                with_causes(&error)
+            ))
         })?;
 
     let pricing_matched = output.model_summaries().iter().any(|summary| {
@@ -104,6 +108,21 @@ async fn discover_region(
         )));
     }
     Ok(())
+}
+
+/// The message of `error` and those of its causes, which AWS and HTTP errors leave out.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        let text = error.to_string();
+        if !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        cause = error.source();
+    }
+    message
 }
 
 fn merge_summary(
@@ -330,6 +349,24 @@ fn debug_strings<T: std::fmt::Debug>(values: &[T]) -> Vec<String> {
 mod tests {
     use super::*;
     use bcode_model_catalog_models::{CatalogPricing, CatalogPricingUnit};
+
+    #[test]
+    fn a_refused_call_tells_its_cause() {
+        use aws_sdk_bedrock::error::{ErrorMetadata, SdkError};
+        use aws_sdk_bedrock::operation::list_foundation_models::ListFoundationModelsError;
+
+        let cause = ListFoundationModelsError::generic(
+            ErrorMetadata::builder()
+                .code("AccessDeniedException")
+                .message("not authorized to perform bedrock:ListFoundationModels")
+                .build(),
+        );
+        let error = SdkError::service_error(cause, ());
+        assert_eq!(error.to_string(), "service error");
+        let message = with_causes(&error);
+        assert!(message.contains("AccessDeniedException"), "{message}");
+        assert!(message.contains("not authorized"), "{message}");
+    }
 
     #[test]
     fn matches_normalized_display_name_and_serializes_pricing() {
