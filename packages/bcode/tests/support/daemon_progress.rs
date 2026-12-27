@@ -4,7 +4,7 @@
 //! Shared by the integration targets that start their own daemon; each includes
 //! it with `#[path = "support/daemon_progress.rs"] mod daemon_progress;`.
 
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 use std::time::{Duration, Instant};
 
 /// A long-running process a test started: a foreground daemon or a watcher.
@@ -152,10 +152,10 @@ pub fn process_cpu_reading(pid: u32) -> Option<String> {
     #[cfg(not(target_os = "linux"))]
     {
         // Cumulative user and system time, in hundredths of a second on macOS.
-        let output = Command::new("ps")
+        let output = std::process::Command::new("ps")
             .args(["-o", "time=", "-p", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .output()
             .ok()?;
         output
