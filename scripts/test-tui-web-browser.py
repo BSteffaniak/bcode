@@ -80,6 +80,7 @@ def main():
     root = Path(__file__).resolve().parent.parent
     assets["/smoke.html"] = (root / "packages/tui-web/tests/chromium-smoke.html").read_bytes()
     assets["/semantics.html"] = (root / "packages/tui-web/tests/committed-semantics.html").read_bytes()
+    assets["/typing.html"] = (root / "packages/tui-web/tests/typing.html").read_bytes()
     spec = importlib.util.spec_from_file_location('production_browser_runner', root / 'scripts/test-tui-web-e2e.py')
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
@@ -92,7 +93,7 @@ def main():
                        f"--user-data-dir={profile}"]
             if args.no_sandbox:
                 command.append("--no-sandbox")
-            for fixture in ('smoke.html', 'semantics.html'):
+            for fixture in ('smoke.html', 'semantics.html', 'typing.html'):
                 dom = runner.browser_dom(command, f'http://127.0.0.1:{server.server_port}/{fixture}')
                 match = re.search(r'<pre id="result">([^<]*)</pre>', dom)
                 message = html.unescape(match[1]) if match else 'browser did not report a result'

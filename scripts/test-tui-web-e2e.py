@@ -187,6 +187,25 @@ def stop_browser_group(process, close_over_cdp=None):
     process.wait(timeout=10)
 
 
+def press_keys(call, session, keys):
+    """Dispatch trusted key presses; an editing command is what the browser would run for them."""
+    for press in keys:
+        key = press["key"]
+        event = {
+            "key": key,
+            "code": f"Key{key.upper()}" if len(key) == 1 and key.isalpha() else key,
+            "windowsVirtualKeyCode": ord(key.upper()) if len(key) == 1 else 39 if key == "ArrowRight" else 0,
+            "modifiers": 2 * bool(press.get("ctrl")) + 8 * bool(press.get("shift")),
+        }
+        down = dict(event, type="rawKeyDown")
+        if press.get("command"):
+            down["commands"] = [press["command"]]
+        elif len(key) == 1 and not press.get("ctrl"):
+            down.update(type="keyDown", text=key)
+        call("Input.dispatchKeyEvent", down, session)
+        call("Input.dispatchKeyEvent", dict(event, type="keyUp"), session)
+
+
 def browser_dom(command, url, evidence_dir=None, on_checkpoint=None):
     """Drive real Chromium over its private CDP pipe using wall-clock deadlines."""
     command_read, command_write = os.pipe()
@@ -317,6 +336,16 @@ def browser_dom(command, url, evidence_dir=None, on_checkpoint=None):
                                 }, session)
                         call('Runtime.evaluate', {
                             'expression': f'globalThis.__bcodeAcceptanceAcknowledged = {json.dumps(label)}',
+                        }, session)
+                    pressed = call("Runtime.evaluate", {
+                        "expression": "globalThis.__bcodeTrustedInput",
+                        "returnByValue": True,
+                    }, session).get("result", {}).get("value")
+                    if isinstance(pressed, dict) and pressed["id"] not in captured:
+                        captured.add(pressed["id"])
+                        press_keys(call, session, pressed["keys"])
+                        call("Runtime.evaluate", {
+                            "expression": f"globalThis.__bcodeTrustedInputDone = {json.dumps(pressed['id'])}",
                         }, session)
                     result = call("Runtime.evaluate", {
                         "expression": "document.querySelector('#result')?.textContent",

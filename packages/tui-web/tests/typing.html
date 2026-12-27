@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Typing while the assistant answers</title>
+<textarea id="clipboard"></textarea>
+<div id="host" style="position:relative;width:720px;height:360px"><canvas id="canvas" style="width:720px;height:360px"></canvas></div>
+<pre id="result">pending</pre>
+<script type="module">
+// The real WASM, bridge and host adapter against a stub backend whose snapshots are slow and whose
+// live feed never rests. scripts/test-tui-web-browser.py presses the keys: only trusted input
+// makes the browser paste, copy or reload.
+const result = document.getElementById('result');
+const session = '00000000-0000-4000-8000-000000000001', epoch = '00000000-0000-4000-8000-000000000002';
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const assert = (condition, message) => { if (!condition) throw new Error(message); };
+let presses = 0;
+/** Have the runner press `keys` one after another: `{key, ctrl?, command?}`. */
+async function press(keys) {
+  const id = ++presses;
+  globalThis.__bcodeTrustedInput = { id, keys };
+  for (let wait = 0; globalThis.__bcodeTrustedInputDone !== id; wait++) {
+    assert(wait < 1500, 'the runner pressed no keys');
+    await sleep(10);
+  }
+}
+const type = text => press(Array.from(text, key => ({ key })));
+let host;
+try {
+  const bundle = new URL('./bundle/', location.href);
+  const wasm = await import(new URL('bcode_tui_web.js', bundle));
+  const { mountInteractiveSurface } = await import(new URL('interactive-surface.js', bundle));
+  const { mountBrowserSession } = await import(new URL('browser-session.js', bundle));
+  await wasm.default();
+
+  const stroke = key => [{ key, ctrl: true, alt: false, shift: false, meta: false }];
+  const policy = { schema_version: 1, revision: 'typing', styles: {}, bindings: [
+    // As the native defaults: a command that only a terminal has, and one that works here too.
+    { scope: 'chat', chord: stroke('v'), binding: { type: 'host', action: 'clipboard.pasteImage' } },
+    { scope: 'chat', chord: stroke('a'), binding: { type: 'editor', command: { Move: 'LineStart' } } },
+    { scope: 'chat', chord: [{ ...stroke('ArrowRight')[0], ctrl: false, shift: true }], binding: { type: 'selection', motion: 'Right' } },
+  ] };
+  const envelope = (revision, version) => ({ schema_version: 1, epoch, revision, policy, snapshot: {
+    schema_version: version, revision: 0, session_id: session, title: null, working_directory: null, latest_sequence: null,
+    transcript: { revision: 0, items: [], source_start_sequence: null, source_end_sequence: null, has_older_history: false, has_newer_history: false },
+    tools: {}, permissions: [], runtime_work: [],
+    composer: { draft: '', can_submit: false, disabled_reason: null },
+    thinking: { visible: true, active_text: null, streaming: false }, interactions: [],
+  } });
+  // The surface accepts one version of the snapshot, which this fixture does not have to follow.
+  let version = 0, refused;
+  for (let candidate = 1; candidate < 256 && !version; candidate++) {
+    const probe = new wasm.BrowserSession(session, 'canvas', 1, 1, 9, 18);
+    try { probe.accept_snapshot(JSON.stringify(envelope(1, candidate))); version = candidate; } catch (error) { refused = error; }
+    probe.dispose(); probe.free();
+  }
+  assert(version, `no snapshot accepted: ${refused}`);
+
+  let revision = 0, batches = 0, sequence = 0, streaming = false, snapshots = 0, waiting = 0;
+  async function fetch(url, { body }) {
+    const reply = value => new Response(JSON.stringify(value));
+    if (url.pathname.endsWith('/live')) {
+      const events = [];
+      if (batches++ > 0) {
+        do await sleep(15); while (!streaming);
+        events.push({ type: 'durable', event: { schema_version: 1, sequence: ++sequence, timestamp_ms: sequence, session_id: session,
+          kind: { assistant_message: { text: `streamed ${sequence}` } } } });
+      }
+      return reply({ schema_version: 1, continuity: batches === 1 ? 'start' : 'continuous', events, more: false,
+        cursor: { epoch, offset: sequence } });
+    }
+    if (url.pathname.endsWith('/history-page')) return reply({ schema_version: 1, page: { session_id: session, events: [], has_more: false } });
+    assert(body === undefined, `unexpected request ${url.pathname}`);
+    snapshots++;
+    if (snapshots > 1) { waiting++; await sleep(1500); waiting--; }
+    return reply(envelope(++revision, version));
+  }
+
+  const recoveryState = {}, errors = [], left = [];
+  // Whether a key was left to the browser. Prevented here, so that nothing reloads the fixture.
+  window.addEventListener('keydown', event => {
+    if (event.defaultPrevented || !event.ctrlKey) return;
+    left.push(event.key);
+    if (!['v', 'c', 'x'].includes(event.key)) event.preventDefault();
+  });
+  host = await mountBrowserSession({
+    wasm, mountInteractiveSurface, container: document.getElementById('host'), canvas: document.getElementById('canvas'),
+    sessionId: session, token: 'fixture', fetch, pollMs: 250, recoveryState, onError: message => errors.push(message),
+  });
+  const draft = () => JSON.parse(recoveryState.value).editor.text;
+  async function drafted(expected, message) {
+    for (let wait = 0; draft() !== expected && wait < 100; wait++) await sleep(20);
+    assert(draft() === expected, `${message}: expected ${JSON.stringify(expected)}, the composer has ${JSON.stringify(draft())}`);
+  }
+  const clipboard = document.getElementById('clipboard');
+  clipboard.value = '[pasted]';
+  clipboard.select();
+  await press([{ key: 'c', ctrl: true, command: 'copy' }]);
+  left.length = 0;
+  host.focus();
+
+  // During a slow refresh.
+  while (waiting === 0) await sleep(10);
+  await type('slow ');
+  await press([{ key: 'v', ctrl: true, command: 'paste' }]);
+  await type(' refresh');
+  assert(waiting > 0, 'the refresh ended before the typing');
+  await drafted('slow [pasted] refresh', 'during a slow refresh');
+  while (waiting > 0) await sleep(10);
+  await sleep(100);
+
+  // During a stream, across several refreshes.
+  streaming = true;
+  let expected = 'slow [pasted] refresh';
+  const from = snapshots, first = sequence;
+  for (let round = 0; round < 8 || snapshots < from + 2; round++) {
+    await type(` word ${round} `);
+    await press([{ key: 'v', ctrl: true, command: 'paste' }]);
+    expected += ` word ${round} [pasted]`;
+    await sleep(200);
+  }
+  await drafted(expected, 'during a stream');
+  assert(sequence - first > 20, 'the stream rested');
+  streaming = false;
+
+  // Keys without a supported command stay with the browser, the others do not.
+  assert(left.length > 0 && left.every(key => key === 'v'), `left to the browser: ${left}`);
+  left.length = 0;
+  await press(['r', 'l', 'a'].map(key => ({ key, ctrl: true })));
+  assert(left.join('') === 'rl', `left to the browser: ${left}`);
+  const cut = [{ key: 'x', ctrl: true, command: 'cut' }], copy = [{ key: 'c', ctrl: true, command: 'copy' }];
+  const paste = [{ key: 'v', ctrl: true, command: 'paste' }];
+  // The commands take what the last frame shows as selected.
+  const select = async () => { await press([{ key: 'ArrowRight', shift: true }]); await sleep(200); };
+  await select();
+  await press(cut);
+  await drafted(expected.slice(1), 'after a cut');
+  await press(paste);
+  await drafted(expected, 'after pasting the cut text');
+  await select();
+  await press(copy);
+  await press([{ key: 'a', ctrl: true }, ...paste]);
+  expected = expected[1] + expected;
+  await drafted(expected, 'after pasting the copied text at the start');
+  assert(errors.length === 0, `reported: ${errors[0]}`);
+
+  // A draft has a limit, and reaching it stops nothing.
+  const large = 'x'.repeat(40000);
+  clipboard.value = large;
+  clipboard.focus();
+  clipboard.select();
+  await press(copy);
+  host.focus();
+  await press([...paste, ...paste]);
+  await type('!');
+  expected = `${expected[0]}${large}!${expected.slice(1)}`;
+  await drafted(expected, 'after two large pastes');
+  assert(errors.length === 1 && errors[0].includes('64 KiB'), `reported: ${JSON.stringify(errors)}`);
+  const refreshed = snapshots;
+  for (let wait = 0; snapshots < refreshed + 2 && wait < 500; wait++) await sleep(10);
+  assert(snapshots >= refreshed + 2, 'the session stopped refreshing');
+  result.textContent = 'PASS typing, paste, copy and cut during slow refreshes and a stream; only bound keys captured';
+} catch (error) {
+  result.textContent = `FAIL ${error?.message ?? String(error)}`;
+} finally { await host?.dispose(); }
+</script></html>
