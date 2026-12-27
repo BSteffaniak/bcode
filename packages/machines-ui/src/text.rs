@@ -40,19 +40,25 @@ pub fn hours(hours: f64) -> String {
     }
 }
 
-/// What is left at a provider and how long it lasts: `100h left, lasts 10h`. Hours of use stay
-/// hours: they are used up faster than time passes when several machines run.
+/// What is left at a provider: `100h left`. Hours of use stay hours: they are used up faster than
+/// time passes when several machines run.
+#[must_use]
+pub fn left(allowance: &Allowance) -> String {
+    match &*allowance.unit {
+        "hours" if allowance.left < 10.0 => format!("{} left", hours(allowance.left)),
+        "hours" => format!("{:.0}h left", allowance.left),
+        unit => format!("{:.2} {unit} left", allowance.left),
+    }
+}
+
+/// The same with how long it lasts at the present use: `100h left, lasts 10h`.
 #[must_use]
 pub fn allowance(allowance: &Allowance) -> String {
-    let left = match &*allowance.unit {
-        "hours" if allowance.left < 10.0 => hours(allowance.left),
-        "hours" => format!("{:.0}h", allowance.left),
-        unit => format!("{:.2} {unit}", allowance.left),
-    };
-    allowance.lasts.map_or_else(
-        || format!("{left} left"),
-        |lasts| format!("{left} left, lasts {}", hours(lasts)),
-    )
+    let left = left(allowance);
+    match allowance.lasts {
+        Some(lasts) => format!("{left}, lasts {}", hours(lasts)),
+        None => left,
+    }
 }
 
 /// How much of an allowance is used now: `5 hours an hour`.

@@ -130,7 +130,7 @@ actions! {
     Interrupt => Machine, "interrupt", "Interrupt the agent", ["i"];
     Task => Machine, "task", "Give a new task…", ["t"];
     Shell => Machine, "shell", "Open a shell", ["s"];
-    Create => Machine, "create", "Create a machine…", ["c"];
+    Create => Machine, "create", "Start work on a new machine…", ["c"];
     Extend => Machine, "extend", "Extend the time left…", ["e"];
     Stop => Machine, "stop", "Stop", ["x"];
     Start => Machine, "start", "Start…", ["shift+s"];

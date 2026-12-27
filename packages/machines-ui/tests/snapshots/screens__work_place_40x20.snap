@@ -1,0 +1,24 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1
+ ╭ Start work at boat.dev · small ────╮…
+ │  price not known · ends by itself  │┃
+ │  after 2h                          │┃
+ │  ┌──────────────────────────────┐┃ │┃
+ │  │ Empty: makes a machine, and  │┃ │┃
+ │  └──────────────────────────────┘│ │┃
+ │  Where                           │ │┃
+ │  A new machine                   │ │┃
+ │    boat.dev · as configured      │ │┃
+ │      38h left                    │ │┃
+ │    boat.dev · default, 4         │ │┃
+ │    processors, 8 GB              │ ││
+ │  › boat.dev · small, 2           │ ││
+ │    processors, 4 GB, at half the │ ││
+ │    rate                          │ ││
+ │                                    ││
+ │   Start   Leave                    ││
+ ╰────────────────────────────────────╯│
+⏎ start · tab next field · esc leave · …

@@ -1,0 +1,28 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+ Machines ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1                            ● live
+ b╭ Start work on cart ──────────────────────────────────────────────────────╮a…
+  │  price not known · ends in 3h                                            │k
+ n│  What is to be done?                                                   ┃ │
+  │  ┌────────────────────────────────────────────────────────────────────┐┃ │
+  │  │ Empty: Bcode opens there                                           │┃ │
+  │  └────────────────────────────────────────────────────────────────────┘┃ │
+  │  Where                                                                 ┃ │
+  │  A new machine                                                         ┃ │
+  │    boat.dev · as configured                                    38h left┃ │
+  │    boat.dev · default, 4 processors, 8 GB                              ┃ │
+  │    boat.dev · small, 2 processors, 4 GB, at half the rate              ┃ │
+  │    boat.dev · large, 8 processors, 16 GB, at twice the rate, on larger ┃ │
+ w│    plans                                                               │ │
+  │    boat.dev · xlarge, 16 processors, 32 GB, at 5.6 times the rate, on  │ │%
+  │    the largest plans                                                   │ │
+ a│    GitHub Actions · as configured                       price not known│ │
+  │    GitHub Actions · ubuntu-24.04, Linux, the usual one                 │ │
+  │    GitHub Actions · ubuntu-24.04-arm, Linux on ARM                     │ │
+  │    GitHub Actions · macos-15, macOS on Apple silicon                   │ │
+  │                                                                          │
+  │   Start   Leave                                                          │
+  ╰──────────────────────────────────────────────────────────────────────────╯
+⏎ start · tab next field · esc leave · shift+⏎ new line

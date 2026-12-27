@@ -434,12 +434,24 @@ pub struct Sample {
 }
 
 /// What can be chosen for new machines and tasks.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Choices {
     /// Kinds of machines.
     pub profiles: Vec<Choice>,
     /// The kind that is used when none is named.
     pub usual_profile: Option<String>,
+    /// The provider of new machines when none is named, by its identifier.
+    #[serde(default)]
+    pub usual_provider: Option<String>,
+    /// The provider that was chosen last, where the settings name none.
+    #[serde(default)]
+    pub last_provider: Option<String>,
+    /// What the settings say about new machines, for each kind at each provider.
+    #[serde(default)]
+    pub configured: Vec<Configured>,
+    /// The project that the user is in, after which new machines are called.
+    #[serde(default)]
+    pub project: Option<String>,
     /// What can be added to a machine.
     pub layers: Vec<Choice>,
     /// Harnesses for tasks.
@@ -447,6 +459,21 @@ pub struct Choices {
     /// Copies of disks that providers keep.
     #[serde(default)]
     pub snapshots: Vec<Snapshot>,
+}
+
+/// What the settings say about a new machine of one kind at one provider.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Configured {
+    /// Its kind, if it is of any.
+    pub profile: Option<String>,
+    /// The identifier of the provider.
+    pub provider: String,
+    /// Its size, unless that is the usual one of the provider.
+    pub size: Option<String>,
+    /// Hours until it stops by itself.
+    pub hours: f64,
+    /// Whether the provider has to be named, because the settings mean another one or none.
+    pub named: bool,
 }
 
 /// A copy of a disk that a provider keeps.

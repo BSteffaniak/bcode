@@ -4,6 +4,8 @@ mod ask;
 mod care;
 mod forms;
 mod input;
+mod start;
+use start::Begun;
 
 use std::{
     cell::{Cell, RefCell},
@@ -38,7 +40,7 @@ use bmux_tui_components::{
 use crate::{
     answer::Draft,
     form::{text_state, typed},
-    host::{HostError, MachinesHost},
+    host::{HostError, MachinesHost, Outcome},
     keymap::{Action, Keymap},
     live::Live,
     modal::{Modal, PAUSE},
@@ -171,9 +173,8 @@ pub struct Toast {
 /// Something that a task of the host brought.
 pub enum Completion {
     Step(u64, String),
-    Done(u64, Result<Option<String>, HostError>),
+    Done(u64, Result<Outcome, HostError>),
     Returned(Result<Option<String>, HostError>),
-    Choices(Result<Choices, HostError>),
     /// For the question of this number.
     Losses(u64, MachineKey, Result<Replaced, HostError>),
     Notes(MachineKey, Result<Notes, HostError>),
@@ -222,7 +223,10 @@ pub struct MachinesUi {
     answered: BTreeSet<String>,
     pub(crate) conversation: Live<Conversation>,
     followed: Option<SessionKey>,
+    /// What can be chosen now, or why that is not known. Without it, it is still being read.
     pub(crate) choices: Option<Result<Choices, String>>,
+    /// Brings it, again when something changed.
+    choices_feed: Live<Choices>,
 
     pub(crate) grouping: Grouping,
     pub(crate) filter: RefCell<TextInputState>,
@@ -256,6 +260,13 @@ pub struct MachinesUi {
     /// Texts that were begun for other agents.
     drafts: BTreeMap<SessionKey, String>,
     pub(crate) operations: Vec<Operation>,
+    /// Work that was described and not started, for when the form is opened again. The last one
+    /// comes first.
+    begun: Vec<Begun>,
+    /// What the open form began with, and then what waits for the answer to a question.
+    work: Option<Begun>,
+    /// The session that is shown since the last frame because it got a task.
+    led: Option<String>,
     next_operation: u64,
     /// How many questions there were.
     questions: u64,
@@ -349,7 +360,7 @@ impl MachinesUi {
             .collect();
         let mut live = Live::default();
         live.subscribe(host.subscribe_fleet());
-        let ui = Self {
+        let mut ui = Self {
             styles: Styles::new(&host.theme()),
             theme_generation: host.theme_generation(),
             keymap,
@@ -360,6 +371,7 @@ impl MachinesUi {
             conversation: Live::default(),
             followed: None,
             choices: None,
+            choices_feed: Live::default(),
             grouping: Grouping::default(),
             filter: text_state(""),
             only: None,
@@ -381,6 +393,9 @@ impl MachinesUi {
             whole: None,
             drafts: BTreeMap::new(),
             operations: Vec::new(),
+            begun: Vec::new(),
+            work: None,
+            led: None,
             next_operation: 0,
             questions: 0,
             before: None,
@@ -554,9 +569,11 @@ impl MachinesUi {
     pub fn poll(&mut self, now: Instant) -> bool {
         let machines = self.live.poll();
         let conversation = self.conversation.poll();
+        let choices = self.choices_feed.poll();
         self.arrived.extend(self.completions.1.try_iter());
         machines
             || conversation
+            || choices
             || !self.arrived.is_empty()
             || self.toast.as_ref().is_some_and(|toast| toast.until <= now)
             || self.host.theme_generation() != self.theme_generation
@@ -566,13 +583,20 @@ impl MachinesUi {
     fn take_in(&mut self, now: Instant) {
         self.poll(now);
         let before = self.shown_before();
-        if self.live.take() {
+        // Both in one go: an open form shows machines and choices.
+        let choices = self.take_choices();
+        let machines = self.live.take();
+        if machines {
             self.take_fleet(now);
+        }
+        if choices || machines {
+            self.renew_work();
         }
         self.conversation.take();
         for completion in std::mem::take(&mut self.arrived) {
             self.complete(completion, now);
         }
+        self.finish_listed(now);
         if self.toast.as_ref().is_some_and(|toast| toast.until <= now) {
             self.toast = None;
         }
@@ -582,8 +606,27 @@ impl MachinesUi {
             } else {
                 self.selection_changed();
             }
-            self.tell_moved(&before, now);
+            if self.led.take().is_some() {
+                // The next keys may be meant for the agent that was shown before.
+                self.moved = Some(now);
+            } else {
+                self.tell_moved(&before, now);
+            }
         }
+    }
+
+    /// Take in what can be chosen now. Returns whether anything came.
+    fn take_choices(&mut self) -> bool {
+        let fresh = self.choices_feed.take();
+        if fresh {
+            self.choices = self.choices_feed.snapshot().cloned().map(Ok);
+        } else if let crate::live::Phase::Failed(why) = self.choices_feed.phase()
+            && !matches!(&self.choices, Some(Err(before)) if before == why)
+        {
+            self.choices = Some(Err(why.to_owned()));
+            return true;
+        }
+        fresh
     }
 
     /// What is selected now. One that went away while a dialog or a text kept the selection is still

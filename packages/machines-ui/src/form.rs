@@ -1,7 +1,10 @@
 //! Fields to fill in.
-use std::{cell::RefCell, collections::BTreeSet};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+};
 
-use bcode_machines_ui_models::Choice;
+use bcode_machines_ui_models::{Choice, Configured, MachineKey};
 use bmux_text_edit::TextEditBuffer;
 use bmux_tui_components::{
     selectable_list::SelectableListState,
@@ -20,6 +23,37 @@ pub fn text_state(text: &str) -> RefCell<TextInputState> {
 /// What was typed.
 pub fn typed(input: &RefCell<TextInputState>) -> String {
     input.borrow().buffer().text().to_owned()
+}
+
+/// Where work can go.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Place {
+    /// To a new machine, of the usual size unless one is named.
+    New {
+        provider: String,
+        size: Option<String>,
+    },
+    /// To a machine that is there.
+    On(MachineKey),
+}
+
+/// A place with what there is to know before it is chosen.
+#[derive(Clone, Debug)]
+pub struct Spot {
+    pub place: Place,
+    /// What stands above the first of its kind.
+    pub group: &'static str,
+    /// What it is called in a few words.
+    pub name: String,
+    pub label: String,
+    /// How much is left there.
+    pub room: Option<String>,
+    /// Why it cannot be chosen.
+    pub refusal: Option<String>,
+    /// What it costs and when it ends, as far as that does not depend on the other fields.
+    pub terms: String,
+    /// What the settings say about a new machine there, for each kind of machine.
+    pub configured: Vec<Configured>,
 }
 
 /// How a field is filled in.
@@ -41,6 +75,13 @@ pub enum Control {
         chosen: RefCell<BTreeSet<usize>>,
         cursor: RefCell<SelectableListState>,
     },
+    /// One place of a list below each other.
+    Places {
+        spots: Vec<Spot>,
+        chosen: Cell<Option<usize>>,
+    },
+    /// Shows the fields after it, or not.
+    Fold(Cell<bool>),
 }
 
 #[derive(Debug)]
@@ -51,21 +92,129 @@ pub struct Field {
     pub required: bool,
     pub control: Control,
     pub error: Option<String>,
+    /// It is not shown and cannot be reached.
+    pub hidden: bool,
 }
 
 impl Field {
-    pub fn text(id: impl Into<String>, label: impl Into<String>, text: &str, rows: u16) -> Self {
+    fn new(id: impl Into<String>, label: impl Into<String>, control: Control) -> Self {
         Self {
             id: id.into(),
             label: label.into(),
             help: String::new(),
             required: false,
-            control: Control::Text {
+            control,
+            error: None,
+            hidden: false,
+        }
+    }
+
+    /// One of these places.
+    pub fn places(id: &str, label: &str, spots: Vec<Spot>, chosen: Option<usize>) -> Self {
+        let chosen = Cell::new(chosen);
+        Self::new(id, label, Control::Places { spots, chosen })
+    }
+
+    /// What shows the fields after it.
+    pub fn fold(id: &str, label: &str) -> Self {
+        Self::new(id, label, Control::Fold(Cell::new(false)))
+    }
+
+    /// The place that is chosen, with what is known of it.
+    pub fn spot(&self) -> Option<&Spot> {
+        match &self.control {
+            Control::Places { spots, chosen } => spots.get(chosen.get()?),
+            _ => None,
+        }
+    }
+
+    /// The place that is chosen.
+    pub fn place(&self) -> Option<&Place> {
+        Some(&self.spot()?.place)
+    }
+
+    /// Take over what was typed and chosen in an earlier one, whose options may have been others.
+    /// Places are not taken over.
+    pub fn take_over(&mut self, before: Self) {
+        self.error = before.error;
+        match (&mut self.control, before.control) {
+            (Control::Text { input, .. }, Control::Text { input: typed, .. }) => *input = typed,
+            (Control::Fold(open), Control::Fold(was)) => *open = was,
+            (
+                Control::Pick { options, state },
+                Control::Pick {
+                    options: old,
+                    state: chosen,
+                },
+            ) => {
+                let at = chosen.borrow().selected();
+                let Some(chosen) = at.and_then(|at| old.into_iter().nth(at)) else {
+                    return;
+                };
+                // One that is gone stays chosen, so that nothing else is taken in its place.
+                let same = options.iter().position(|one| one.value == chosen.value);
+                let at = same.unwrap_or_else(|| {
+                    options.push(chosen);
+                    options.len() - 1
+                });
+                state.borrow_mut().set_selected(Some(at));
+            }
+            _ => {}
+        }
+    }
+
+    /// Choose this place, if it can be.
+    pub fn choose(&self, at: usize) {
+        if let Control::Places { spots, chosen } = &self.control
+            && spots.get(at).is_some_and(|spot| spot.refusal.is_none())
+        {
+            chosen.set(Some(at));
+        }
+    }
+
+    /// Choose the next place that can be, or the one before, if there is any.
+    fn step_place(&self, forward: bool) {
+        let Control::Places { spots, chosen } = &self.control else {
+            return;
+        };
+        let can = |at: &usize| spots[*at].refusal.is_none();
+        let next = match (chosen.get(), forward) {
+            (None, _) => (0..spots.len()).find(can),
+            (Some(at), true) => (at + 1..spots.len()).find(can),
+            (Some(at), false) => (0..at).rev().find(can),
+        };
+        if next.is_some() {
+            chosen.set(next);
+        }
+    }
+
+    /// Whether the fields after it are shown.
+    pub const fn is_open(&self) -> bool {
+        matches!(&self.control, Control::Fold(open) if open.get())
+    }
+
+    /// Whether it hides the fields after it.
+    pub const fn is_closed(&self) -> bool {
+        matches!(&self.control, Control::Fold(open) if !open.get())
+    }
+
+    /// What is chosen or typed, as it is shown.
+    pub fn shown(&self) -> Option<String> {
+        if let Control::Pick { options, state } = &self.control {
+            return Some(options.get(state.borrow().selected()?)?.label.clone());
+        }
+        self.value()
+    }
+
+    pub fn text(id: impl Into<String>, label: impl Into<String>, text: &str, rows: u16) -> Self {
+        Self::new(
+            id,
+            label,
+            Control::Text {
                 input: Box::new(text_state(text)),
                 rows,
             },
-            error: None,
-        }
+        )
     }
 
     /// One of the options, at first the one with this value or else the first.
@@ -79,32 +228,26 @@ impl Field {
             .iter()
             .position(|option| Some(&*option.value) == value)
             .unwrap_or(0);
-        Self {
-            id: id.into(),
-            label: label.into(),
-            help: String::new(),
-            required: false,
-            control: Control::Pick {
+        Self::new(
+            id,
+            label,
+            Control::Pick {
                 options,
                 state: RefCell::new(TabBarState::new(Some(selected))),
             },
-            error: None,
-        }
+        )
     }
 
     pub fn many(id: impl Into<String>, label: impl Into<String>, options: Vec<Choice>) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            help: String::new(),
-            required: false,
-            control: Control::Many {
+        Self::new(
+            id,
+            label,
+            Control::Many {
                 options,
                 chosen: RefCell::default(),
                 cursor: RefCell::new(SelectableListState::new(Some(0))),
             },
-            error: None,
-        }
+        )
     }
 
     pub fn help(mut self, help: impl Into<String>) -> Self {
@@ -124,7 +267,7 @@ impl Field {
             Control::Pick { options, state } => {
                 options.get(state.borrow().selected()?)?.value.clone()
             }
-            Control::Many { .. } => return None,
+            Control::Many { .. } | Control::Places { .. } | Control::Fold(_) => return None,
         };
         (!value.is_empty()).then_some(value)
     }
@@ -160,6 +303,8 @@ impl Field {
     pub fn step(&self, forward: bool) {
         match &self.control {
             Control::Text { .. } => {}
+            Control::Places { .. } => self.step_place(forward),
+            Control::Fold(open) => open.set(forward),
             Control::Pick { options, state } => {
                 let mut state = state.borrow_mut();
                 let next = moved(state.selected(), options.len(), forward);
@@ -179,6 +324,9 @@ impl Field {
     pub fn toggle(&self) {
         if matches!(self.control, Control::Pick { .. }) {
             self.step(true);
+        }
+        if let Control::Fold(open) = &self.control {
+            open.set(!open.get());
         }
         if let Control::Many { chosen, cursor, .. } = &self.control
             && let Some(index) = cursor.borrow().selected()
@@ -219,7 +367,12 @@ impl<P> Form<P> {
     }
 
     pub fn move_focus(&mut self, forward: bool) {
-        self.focus = moved(Some(self.focus), self.fields.len() + 1, forward).unwrap_or(0);
+        for _ in 0..=self.fields.len() {
+            self.focus = moved(Some(self.focus), self.fields.len() + 1, forward).unwrap_or(0);
+            if self.focused().is_none_or(|field| !field.hidden) {
+                return;
+            }
+        }
     }
 
     pub fn field(&self, id: &str) -> Option<&Field> {
@@ -249,6 +402,12 @@ impl<P> Form<P> {
         if let Some(index) = self.fields.iter().position(|field| field.id == id) {
             self.fields[index].error = Some(error.into());
             self.focus = index;
+            // It may be behind this one.
+            for field in &self.fields[..index] {
+                if let Control::Fold(open) = &field.control {
+                    open.set(true);
+                }
+            }
         }
     }
 

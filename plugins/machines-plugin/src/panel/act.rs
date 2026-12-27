@@ -11,7 +11,7 @@ use super::{
 use crate::setup::{self, quote};
 use bcode_machine_models::Ability;
 use bcode_machines_ui::{
-    Cancel, Progress,
+    Cancel, Outcome, Progress,
     models::{
         Answer, Command, Direction, Disk, MachineKey, NewMachine, NewTask, QuestionAnswer,
         SessionKey,
@@ -35,14 +35,14 @@ pub fn title(watch: &Watch, command: &Command) -> String {
     format!("{}{with}", command.progress())
 }
 
-/// Do it until it is cancelled. Returns what there is to say about the result.
+/// Do it until it is cancelled. Returns what came of it.
 pub async fn carry_out(
     watch: &Watch,
     work: &Work,
     command: Command,
     progress: &Progress,
     cancel: Cancel,
-) -> Result<Option<String>, String> {
+) -> Result<Outcome, String> {
     let machine = command.machine().cloned();
     if let Some(machine) = &machine {
         watch.attend(machine);
@@ -51,7 +51,7 @@ pub async fn carry_out(
         lasting(watch, work, &command, progress, cancel).await
     } else {
         tokio::select! {
-            done = short(watch, command) => done,
+            done = short(watch, command) => done.map(|text| Outcome { text, session: None }),
             () = cancel.told() => Err(work::CANCELLED.to_owned()),
         }
     };
@@ -81,20 +81,34 @@ async fn lasting(
     command: &Command,
     progress: &Progress,
     cancel: Cancel,
-) -> Result<Option<String>, String> {
+) -> Result<Outcome, String> {
     let called = command.machine().map(|key| watch.called(key)).transpose()?;
     let (mut words, input) = arguments(command, called.as_ref().map_or("", |one| &one.name))?;
     // It may have been replaced since the panel showed it.
     words.splice(0..0, called.map(|one| one.only));
     // The others have only done what was asked for.
     let (command, _) = command.clone().plain();
-    let tells = matches!(command, Command::Own { .. } | Command::Revoke { .. });
+    let starts = matches!(command, Command::Create(_) | Command::Task { .. });
+    let tells = starts || matches!(command, Command::Own { .. } | Command::Revoke { .. });
     let told = work::run(program(&words)?, &input, tells, work, progress, cancel).await?;
     if matches!(command, Command::Revoke { .. }) {
         // It names the machines that still have a copy, and is shown whole.
-        return Ok(Some(talk::plain(&told).trim().to_owned()).filter(|told| !told.is_empty()));
+        let text = talk::plain(&told).trim().to_owned();
+        return Ok(Outcome {
+            text: Some(text).filter(|told| !told.is_empty()),
+            session: None,
+        });
     }
-    Ok(said(&own_words(watch, &command, &told)))
+    if starts {
+        return Ok(Outcome {
+            text: None,
+            session: begun(&told),
+        });
+    }
+    Ok(Outcome {
+        text: said(&own_words(watch, &command, &told)),
+        session: None,
+    })
 }
 
 async fn short(watch: &Watch, command: Command) -> Result<Option<String>, String> {
@@ -162,6 +176,17 @@ fn own_words(watch: &Watch, command: &Command, told: &str) -> String {
         .map(|line| line.strip_prefix(&*whose).unwrap_or(line))
         .collect();
     lines.join(" ")
+}
+
+/// The session that has the task, from the command that a start prints to look at it.
+fn begun(told: &str) -> Option<String> {
+    let mut lines = told.lines().rev();
+    let (_, session) = lines.find_map(|line| {
+        let open = line.strip_prefix("bcode machine open ")?;
+        open.rsplit_once(" --session ")
+    })?;
+    let session: bcode_session_models::SessionId = session.trim().parse().ok()?;
+    Some(session.to_string())
 }
 
 /// What a provider says about the result, when it says something.
@@ -419,6 +444,22 @@ mod tests {
         MachineKey {
             provider: "some".to_owned(),
             id: "1".to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_session_is_found_in_what_a_start_prints() {
+        let session = bcode_session_models::SessionId::new().to_string();
+        let open = format!("bcode machine open web --session {session}");
+        assert_eq!(begun(&format!("web\n{open}\n")), Some(session.clone()));
+        assert_eq!(begun(&format!("{open}\nsomething after it")), Some(session));
+        for told in [
+            "",
+            "web\n",
+            "bcode machine open web",
+            "bcode machine open web --session x",
+        ] {
+            assert_eq!(begun(told), None, "{told}");
         }
     }
 

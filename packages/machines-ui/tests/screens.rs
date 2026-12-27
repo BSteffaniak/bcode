@@ -1,7 +1,7 @@
 //! What the panel looks like, as text.
 mod support;
 
-use bcode_machines_ui::models::{Doing, Fleet, MachineStatus, ProviderState};
+use bcode_machines_ui::models::{Choice, Doing, Fleet, MachineStatus, ProviderState};
 use support::{FakeHost, Panel, agent, fleet, machine, many, permission, talk};
 
 fn screen(panel: &mut Panel) -> String {
@@ -178,4 +178,49 @@ fn questions_with_options() {
     panel.pause();
     panel.keys("1 3");
     insta::assert_snapshot!("question_several", screen(&mut panel));
+}
+
+/// The sizes that boat.dev and GitHub declare, where both can be used.
+fn with_real_sizes() -> Fleet {
+    let mut fleet = many();
+    let choice = |(value, about): (&str, &str)| Choice::plain(value).about(about);
+    fleet.providers[0].abilities.sizes = [
+        ("default", "4 processors, 8 GB"),
+        ("small", "2 processors, 4 GB, at half the rate"),
+        (
+            "large",
+            "8 processors, 16 GB, at twice the rate, on larger plans",
+        ),
+        (
+            "xlarge",
+            "16 processors, 32 GB, at 5.6 times the rate, on the largest plans",
+        ),
+    ]
+    .map(choice)
+    .to_vec();
+    fleet.providers[1].state = ProviderState::Ready;
+    fleet.providers[1].abilities.sizes = [
+        ("ubuntu-24.04", "Linux, the usual one"),
+        ("ubuntu-24.04-arm", "Linux on ARM"),
+        ("macos-15", "macOS on Apple silicon"),
+    ]
+    .map(choice)
+    .to_vec();
+    fleet
+}
+
+#[test]
+fn starting_work_where_there_is_much_to_choose_from() {
+    for (width, height) in [(80, 24), (40, 20)] {
+        for (name, keys) in [
+            ("none", "c"),
+            ("machine", "t"),
+            ("place", "c tab down down down"),
+            ("more", "t tab tab"),
+        ] {
+            let mut panel = Panel::with(with_real_sizes(), (width, height));
+            panel.keys(keys);
+            insta::assert_snapshot!(format!("work_{name}_{width}x{height}"), screen(&mut panel));
+        }
+    }
 }

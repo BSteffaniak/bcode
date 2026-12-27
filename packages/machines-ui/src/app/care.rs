@@ -23,6 +23,7 @@ const ENDED: &str = "ended";
 
 /// Say what can be done with the credential that is chosen now, which its kind decides.
 pub(super) fn suit_deeds(form: &mut Form<Purpose>) {
+    super::start::suit_work(form);
     let Purpose::Credentials(credentials) = &form.purpose else {
         return;
     };

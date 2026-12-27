@@ -8,12 +8,12 @@ use std::{
 
 use bcode_machines_ui::{
     Cancel, ComponentTheme, Feed, FeedEvent, FeedState, HostError, HostFuture, HostTask,
-    MachinesHost, MachinesUi, Progress, Response,
+    MachinesHost, MachinesUi, Outcome, Progress, Response,
     models::{
         Abilities, Ability, AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Choices,
-        Command, Conversation, Credential, Doing, Ending, Entry, Fleet, Life, MachineKey,
-        MachineStatus, Notes, ProviderState, ProviderStatus, Question, Reach, Replaced, Sample,
-        SessionKey, Snapshot, Speaker, Usage,
+        Command, Configured, Conversation, Credential, Doing, Ending, Entry, Fleet, Life,
+        MachineKey, MachineStatus, Notes, ProviderState, ProviderStatus, Question, Reach, Replaced,
+        Sample, SessionKey, Snapshot, Speaker, Usage,
     },
 };
 use bmux_keyboard::parse_key_stroke;
@@ -35,7 +35,7 @@ type Lost = Result<Vec<String>, HostError>;
 pub struct Given {
     pub command: Command,
     pub progress: Progress,
-    pub done: oneshot::Sender<Result<Option<String>, HostError>>,
+    pub done: oneshot::Sender<Result<Outcome, HostError>>,
 }
 
 pub struct FakeHost {
@@ -45,6 +45,9 @@ pub struct FakeHost {
     pub given: Mutex<Vec<Given>>,
     pub opened: Mutex<Vec<String>>,
     pub choices: Mutex<Choices>,
+    pub chosen_from: Results<Choices>,
+    /// The settings are not read yet.
+    pub reading: bool,
     pub losses: Mutex<Lost>,
     /// Tells the losses of the next look, when it is there.
     pub withheld: Mutex<Option<oneshot::Receiver<Lost>>>,
@@ -53,6 +56,8 @@ pub struct FakeHost {
     pub notes: Mutex<Result<Notes, HostError>>,
     pub credentials: Mutex<Result<Vec<Credential>, HostError>>,
     pub offline: bool,
+    /// Whether there is a place beside the panel where a session can open.
+    pub can_open: bool,
     pub theme: Mutex<(ComponentTheme, u64)>,
     runtime: tokio::runtime::Runtime,
 }
@@ -66,6 +71,8 @@ impl FakeHost {
             given: Mutex::default(),
             opened: Mutex::default(),
             choices: Mutex::new(choices()),
+            chosen_from: Mutex::default(),
+            reading: false,
             losses: Mutex::new(Ok(vec!["shop: 2 commits not pushed".to_owned()])),
             withheld: Mutex::default(),
             replaced: Mutex::new(Ok(Replaced::default())),
@@ -79,6 +86,7 @@ impl FakeHost {
             })),
             credentials: Mutex::new(Ok(credentials())),
             offline: false,
+            can_open: true,
             theme: Mutex::new((ComponentTheme::default(), 0)),
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -119,9 +127,15 @@ impl MachinesHost for FakeHost {
 
     fn refresh(&self, _everything: bool) {}
 
-    fn choices(&self) -> HostFuture<Choices> {
-        let choices = self.choices.lock().unwrap().clone();
-        Box::pin(async move { Ok(choices) })
+    fn subscribe_choices(&self) -> Result<Feed<Choices>, HostError> {
+        let (sender, feed) = Feed::channel();
+        if !self.reading {
+            let choices = self.choices.lock().unwrap().clone();
+            let sent = sender.try_send(FeedEvent::Snapshot(everywhere(choices)));
+            sent.expect("the feed has room");
+        }
+        self.chosen_from.lock().unwrap().push(sender);
+        Ok(feed)
     }
 
     fn losses(&self, _machine: MachineKey, _ending: Ending) -> HostFuture<Vec<String>> {
@@ -145,7 +159,7 @@ impl MachinesHost for FakeHost {
         command: Command,
         progress: Progress,
         cancel: Cancel,
-    ) -> HostFuture<Option<String>> {
+    ) -> HostFuture<Outcome> {
         let (done, result) = oneshot::channel();
         self.given.lock().unwrap().push(Given {
             command,
@@ -160,6 +174,10 @@ impl MachinesHost for FakeHost {
                 () = cancel.told() => Err(HostError::failed("it was cancelled")),
             }
         })
+    }
+
+    fn can_open(&self) -> bool {
+        self.can_open
     }
 
     fn open_session(&self, session: SessionKey) -> HostFuture<Option<String>> {
@@ -184,6 +202,14 @@ impl MachinesHost for FakeHost {
 
     fn sign_in(&self, provider: String) -> HostFuture<Option<String>> {
         self.opened.lock().unwrap().push(provider);
+        Box::pin(async { Ok(None) })
+    }
+
+    fn open_machine(&self, machine: MachineKey) -> HostFuture<Option<String>> {
+        self.opened
+            .lock()
+            .unwrap()
+            .push(format!("machine {}", machine.id));
         Box::pin(async { Ok(None) })
     }
 
@@ -258,6 +284,18 @@ impl Panel {
         for sender in &*self.host.fleet.lock().unwrap() {
             sender.try_send(event.clone()).expect("the feed has room");
         }
+        self.settle();
+    }
+
+    /// Something about what can be chosen arrives.
+    pub fn tell_choices(&mut self, event: FeedEvent<Choices>) {
+        let event = match event {
+            FeedEvent::Snapshot(choices) => FeedEvent::Snapshot(everywhere(choices)),
+            state => state,
+        };
+        let sender = self.host.chosen_from.lock().unwrap().last().cloned();
+        let sender = sender.expect("the choices are followed");
+        sender.try_send(event).expect("the feed has room");
         self.settle();
     }
 
@@ -381,10 +419,36 @@ impl Panel {
     }
 }
 
+/// The same with what the settings say, where a test does not: two hours everywhere.
+fn everywhere(mut choices: Choices) -> Choices {
+    if choices.configured.is_empty() {
+        let profiles: Vec<_> = (choices.profiles.iter())
+            .map(|one| Some(one.value.clone()))
+            .chain([None])
+            .collect();
+        for profile in profiles {
+            for provider in ["boat", "github"] {
+                choices.configured.push(Configured {
+                    profile: profile.clone(),
+                    provider: provider.to_owned(),
+                    size: None,
+                    hours: 2.0,
+                    named: true,
+                });
+            }
+        }
+    }
+    choices
+}
+
 pub fn choices() -> Choices {
     Choices {
         profiles: vec![Choice::plain("rust"), Choice::plain("web")],
         usual_profile: Some("rust".to_owned()),
+        usual_provider: None,
+        last_provider: None,
+        configured: Vec::new(),
+        project: Some("shop".to_owned()),
         layers: ["docker", "rust", "node"]
             .map(|layer| Choice::plain(layer).about(format!("installs {layer}")))
             .to_vec(),

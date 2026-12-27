@@ -2,8 +2,8 @@
 use std::{cell::Cell, collections::BTreeMap, time::Instant};
 
 use bcode_machines_ui_models::{
-    Abilities, Ability, Choice, Choices, Command, Direction, Disk, Fleet, MachineKey, NewMachine,
-    NewTask, ProviderState, ProviderStatus,
+    Ability, Choice, Choices, Command, Direction, Fleet, MachineKey, NewTask, ProviderState,
+    ProviderStatus,
 };
 
 use super::{MachinesUi, Response, care::HERE};
@@ -15,23 +15,18 @@ use crate::{
 };
 
 /// The option that chooses nothing.
-fn nothing(label: &str) -> Choice {
+pub(super) fn nothing(label: &str) -> Choice {
     Choice {
         label: label.to_owned(),
         ..Choice::default()
     }
 }
 
-fn task_fields(choices: &Choices, required: bool) -> Vec<Field> {
+pub(super) fn task_fields(choices: &Choices) -> Vec<Field> {
     let mut harnesses = vec![nothing("as configured")];
     harnesses.extend(choices.harnesses.iter().cloned());
-    let text = Field::text("task", "Task", "", 6);
     vec![
-        if required {
-            text.required()
-        } else {
-            text.help("May be left empty")
-        },
+        Field::text("task", "Task", "", 6).required(),
         Field::pick("harness", "Harness", harnesses, None),
         Field::text("model", "Model", "", 1).help("Empty: as configured"),
         Field::text("directory", "Directory", "", 1)
@@ -39,19 +34,7 @@ fn task_fields(choices: &Choices, required: bool) -> Vec<Field> {
     ]
 }
 
-/// The disk that a value of [`MachinesUi::disks`] means, and its provider.
-fn disk(value: &str) -> Option<(String, Disk)> {
-    let (kind, named) = value.split_once(':')?;
-    let (owner, _) = named.split_once('/')?;
-    let disk = if kind == "snapshot" {
-        Disk::Snapshot(named.to_owned())
-    } else {
-        Disk::Machine(named.to_owned())
-    };
-    Some((owner.to_owned(), disk))
-}
-
-/// What a form asks for, once everything in it is right. New machines and declared actions need
+/// What a form asks for, once everything in it is right. Starting work and declared actions need
 /// more than the form.
 fn commands(form: &Form<Purpose>, hours: Option<f64>, task: &NewTask) -> Vec<Command> {
     let value = |id: &str| form.value(id).unwrap_or_default();
@@ -90,15 +73,15 @@ fn commands(form: &Form<Purpose>, hours: Option<f64>, task: &NewTask) -> Vec<Com
             machine: machine.clone(),
             name: value("name"),
         }],
-        Purpose::Create | Purpose::Own(_) | Purpose::DeleteSnapshot | Purpose::Credentials(_) => {
+        Purpose::Work | Purpose::Own(_) | Purpose::DeleteSnapshot | Purpose::Credentials(_) => {
             Vec::new()
         }
     }
 }
 
-const NAMES: &str = "up to 64 letters and digits, with - _ . inside";
+pub(super) const NAMES: &str = "up to 64 letters and digits, with - _ . inside";
 
-fn is_name(name: &str) -> bool {
+pub(super) fn is_name(name: &str) -> bool {
     let fits = |letter: char| letter.is_ascii_alphanumeric() || "-_.".contains(letter);
     name.len() <= 64
         && name.starts_with(|first: char| first.is_ascii_alphanumeric())
@@ -122,19 +105,16 @@ impl MachinesUi {
         let choices = self.choices_now();
         let names = |keys: &[MachineKey]| self.names(keys);
         let form = match action {
-            Action::Create => Form {
-                title: "Create a machine".to_owned(),
-                purpose: Purpose::Create,
-                fields: self.creation_fields(&choices),
-                focus: 0,
-                button: "Create".to_owned(),
-            },
+            Action::Create => return self.open_work(None, &choices),
             Action::Task => {
                 let keys = self.those(Self::can_use);
+                if let [key] = &keys[..] {
+                    return self.open_work(Some(key), &choices);
+                }
                 Form {
                     title: format!("New task for {}", names(&keys)),
                     purpose: Purpose::Task(keys),
-                    fields: task_fields(&choices, true),
+                    fields: task_fields(&choices),
                     focus: 0,
                     button: "Give the task".to_owned(),
                 }
@@ -211,7 +191,7 @@ impl MachinesUi {
     }
 
     /// What can be chosen, as far as it is known, with the harnesses that agents have now.
-    fn choices_now(&self) -> Choices {
+    pub(super) fn choices_now(&self) -> Choices {
         let mut choices = match &self.choices {
             Some(Ok(choices)) => choices.clone(),
             _ => Choices::default(),
@@ -226,121 +206,6 @@ impl MachinesUi {
         choices
     }
 
-    /// The disks that a new machine can begin with. The value tells the kind, the provider and the
-    /// name.
-    fn disks(&self, choices: &Choices) -> Vec<Choice> {
-        let choice = |kind: &str, provider: &str, name: &str, label: String| Choice {
-            value: format!("{kind}:{provider}/{name}"),
-            label,
-            about: None,
-        };
-        let kept = choices.snapshots.iter().filter(|one| one.ready).map(|one| {
-            let label = format!("snapshot {}", one.name);
-            choice("snapshot", &one.provider, &one.name, label)
-        });
-        let machines = self.fleet.machines.iter().filter(|one| {
-            let refuses = |ability| self.fleet.refusal(&one.key, ability).is_some();
-            !one.existing && !refuses(Ability::Copy) && !refuses(Ability::Create)
-        });
-        let copied = machines.map(|one| {
-            let label = format!("copy of {}", one.name);
-            choice("machine", &one.key.provider, &one.name, label)
-        });
-        kept.chain(copied).collect()
-    }
-
-    fn creation_fields(&self, choices: &Choices) -> Vec<Field> {
-        let mut fields = vec![
-            Field::text("name", "Name", "", 1)
-                .required()
-                .help("What you call it"),
-        ];
-        if !choices.profiles.is_empty() {
-            let mut profiles = choices.profiles.clone();
-            if choices.usual_profile.is_none() {
-                profiles.insert(0, nothing("none"));
-            }
-            fields.push(Field::pick(
-                "profile",
-                "Profile",
-                profiles,
-                choices.usual_profile.as_deref(),
-            ));
-        }
-        let mut providers: Vec<_> = self
-            .making()
-            .map(|one| Choice {
-                value: one.id.clone(),
-                label: one.name.clone(),
-                about: None,
-            })
-            .collect();
-        if providers.len() < 2 {
-            providers.clear();
-        }
-        for (id, label, mut options) in [
-            ("provider", "Provider", providers),
-            ("size", "Size", self.declared(|one| &one.sizes)),
-            ("place", "Place", self.declared(|one| &one.places)),
-            ("disk", "Disk", self.disks(choices)),
-        ] {
-            if !options.is_empty() {
-                options.insert(0, nothing("as configured"));
-                fields.push(Field::pick(id, label, options, None));
-            }
-        }
-        fields.push(
-            Field::text("hours", "Hours", "", 1)
-                .help("Until it stops by itself. Empty: as configured, else 2"),
-        );
-        fields.extend(task_fields(choices, false));
-        fields
-    }
-
-    /// The machine that the open form describes, or the field that is wrong and why.
-    fn described(
-        fleet: &Fleet,
-        form: &Form<Purpose>,
-        hours: Option<f64>,
-        task: Option<NewTask>,
-    ) -> Result<NewMachine, (&'static str, String)> {
-        let name = new_name(fleet, form).map_err(|error| ("name", error))?;
-        let mut provider = form.value("provider");
-        let disk = form.value("disk").and_then(|value| disk(&value));
-        if let Some((owner, _)) = &disk {
-            if provider.as_ref().is_some_and(|one| one != owner) {
-                let owner = fleet.provider(owner).map_or(owner, |one| &one.name);
-                return Err(("disk", format!("that disk is at {owner}")));
-            }
-            provider = Some(owner.clone());
-        }
-        let chosen = provider.as_ref().and_then(|id| fleet.provider(id));
-        let (size, place) = (form.value("size"), form.value("place"));
-        if let Some(chosen) = chosen {
-            for (id, value, has) in [
-                ("size", &size, &chosen.abilities.sizes),
-                ("place", &place, &chosen.abilities.places),
-            ] {
-                if value
-                    .as_ref()
-                    .is_some_and(|value| has.iter().all(|one| one.value != *value))
-                {
-                    return Err((id, format!("{} does not have it", chosen.name)));
-                }
-            }
-        }
-        Ok(NewMachine {
-            name,
-            profile: form.value("profile"),
-            provider,
-            size,
-            place,
-            disk: disk.map(|(_, disk)| disk),
-            hours,
-            task,
-        })
-    }
-
     /// Do what the open form is for, or show what is wrong in it.
     pub(crate) fn submit(&mut self, now: Instant) {
         let Some(Modal::Form(form, _)) = &mut self.modal else {
@@ -348,6 +213,9 @@ impl MachinesUi {
         };
         if !form.check() {
             return;
+        }
+        if form.purpose == Purpose::Work {
+            return self.submit_work(now);
         }
         let hours = match form.hours("hours") {
             Ok(hours) => hours,
@@ -402,14 +270,7 @@ impl MachinesUi {
             model: form.value("model"),
             directory: form.value("directory"),
         });
-        let commands = if form.purpose == Purpose::Create {
-            match Self::described(&self.fleet, form, hours, task) {
-                Ok(new) => vec![Command::Create(new)],
-                Err((id, error)) => return form.refuse(id, error),
-            }
-        } else {
-            commands(form, hours, &task.unwrap_or_default())
-        };
+        let commands = commands(form, hours, &task.unwrap_or_default());
         if let Purpose::Files(keys) = &form.purpose {
             let keys = keys.clone();
             let way = match commands.first() {
@@ -428,29 +289,10 @@ impl MachinesUi {
     }
 
     /// The providers that can make a machine now.
-    fn making(&self) -> impl Iterator<Item = &ProviderStatus> {
+    pub(super) fn making(&self) -> impl Iterator<Item = &ProviderStatus> {
         (self.fleet.providers.iter())
             .filter(|one| one.state == ProviderState::Ready)
             .filter(|one| one.abilities.refusal(Ability::Create).is_none())
-    }
-
-    /// What the providers that can make a machine have to choose from. Where there are several, each
-    /// choice tells whose it is.
-    fn declared(&self, all: fn(&Abilities) -> &Vec<Choice>) -> Vec<Choice> {
-        let making: Vec<_> = self.making().collect();
-        making
-            .iter()
-            .flat_map(|provider| {
-                all(&provider.abilities).iter().map(|choice| Choice {
-                    label: if making.len() > 1 {
-                        format!("{} ({})", choice.label, provider.name)
-                    } else {
-                        choice.label.clone()
-                    },
-                    ..choice.clone()
-                })
-            })
-            .collect()
     }
 
     /// Ask for what a declared action needs, then do it.

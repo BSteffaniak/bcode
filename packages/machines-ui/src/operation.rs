@@ -1,6 +1,7 @@
 //! Things that are being done.
 use std::time::Instant;
 
+use crate::host::Outcome;
 use bcode_machines_ui_models::{Command, MachineKey, MachineStatus};
 use tokio::sync::oneshot;
 
@@ -19,11 +20,29 @@ pub struct Operation {
     pub failure: Option<String>,
     /// Cancels the command, once.
     pub cancel: Option<oneshot::Sender<()>>,
+    /// Whether the user is led into what comes of it.
+    pub enters: bool,
+    /// What came of it and when, while its new machine or its session is not listed yet.
+    pub outcome: Option<(Outcome, Instant)>,
 }
 
 impl Operation {
     pub const fn runs(&self) -> bool {
         self.failure.is_none()
+    }
+
+    /// Whether something still happens. What is only not listed yet has happened.
+    pub const fn is_under_way(&self) -> bool {
+        self.runs() && self.outcome.is_none()
+    }
+
+    /// What an agent was asked to do by it.
+    pub fn task(&self) -> Option<&str> {
+        match &self.command {
+            Command::Create(new) => new.task.as_ref().map(|task| &*task.text),
+            Command::Task { task, .. } => Some(&task.text),
+            _ => None,
+        }
     }
 
     /// Whether it was cancelled and is about to end.

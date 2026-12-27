@@ -4,11 +4,10 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_machines_ui::{
-    FeedEvent, Focus, HostError,
+    FeedEvent, Focus, HostError, Outcome,
     models::{
-        Abilities, Ability, Answer, Ask, AskKind, Choice, Command, Conversation, Direction, Disk,
-        Doing, Entry, Fleet, Life, MachineStatus, OwnAction, Parameter, QuestionAnswer, Replaced,
-        Speaker,
+        Abilities, Ability, Answer, Ask, AskKind, Choice, Command, Conversation, Direction, Doing,
+        Entry, Fleet, Life, MachineStatus, OwnAction, Parameter, QuestionAnswer, Replaced, Speaker,
     },
 };
 use bmux_tui::{
@@ -374,30 +373,6 @@ fn stopping_asks_first_only_where_something_may_be_lost() {
     ));
 }
 
-#[test]
-fn a_form_refuses_what_cannot_work_and_makes_a_machine_with_a_task() {
-    let mut panel = Panel::with(three(), WIDE);
-    panel.keys("c");
-    panel.paste("two");
-    // The button is after the last field.
-    panel.keys("shift+tab enter");
-    assert!(panel.commands().is_empty());
-    assert!(panel.text().contains("there is one of this name"));
-    // The field that is wrong has the keyboard.
-    panel.paste("-and-a-half");
-    panel.pause();
-    panel.click("Task");
-    panel.paste("Fix the cart");
-    panel.click_last("Create");
-    let commands = panel.commands();
-    let [Command::Create(new)] = &commands[..] else {
-        panic!("{commands:?}\n{}", panel.text());
-    };
-    assert_eq!(new.name, "two-and-a-half");
-    assert_eq!(new.task.as_ref().unwrap().text, "Fix the cart");
-    assert!(panel.text().contains("two-and-a-half"), "it has a row");
-}
-
 fn every(panel: &mut Panel) -> Vec<Vec<String>> {
     let sizes = [
         (0, 0),
@@ -603,6 +578,10 @@ fn whatever_a_provider_says_is_lost_is_asked_for() {
         panel.pause();
         panel.keys("enter");
         assert!(!panel.ui.has_dialog() && panel.commands().is_empty());
+        if keys.starts_with('c') {
+            panel.keys("c");
+            assert!(panel.text().contains("│ new "), "what was written is kept");
+        }
     }
     let mut panel = Panel::with(fleet, WIDE);
     panel.keys("e");
@@ -648,18 +627,6 @@ fn a_long_reason_hides_neither_the_action_nor_its_key() {
     let line = lines.iter().find(|line| line.contains("its machines"));
     let line = line.unwrap_or_else(|| panic!("no reason in\n{}", lines.join("\n")));
     assert!(line.contains(" Stop ") && line.contains(" x "), "{line}");
-}
-
-#[test]
-fn sizes_are_offered_where_they_are_declared() {
-    let mut panel = Panel::with(special(), WIDE);
-    panel.keys("c");
-    let text = panel.text();
-    assert!(text.contains("Size") && text.contains("large"), "{text}");
-    assert!(!text.contains("Place"), "{text}");
-    let mut panel = Panel::with(three(), WIDE);
-    panel.keys("c");
-    assert!(!panel.text().contains("Size"));
 }
 
 #[test]
@@ -744,22 +711,6 @@ fn one_that_does_not_answer_is_brought_back_after_a_question() {
 }
 
 #[test]
-fn a_new_machine_begins_with_a_snapshot_or_the_disk_of_another() {
-    let mut panel = Panel::with(three(), (140, 60));
-    panel.keys("c");
-    panel.paste("next");
-    panel.keys("tab tab right");
-    assert!(panel.text().contains("‹ snapshot base ›"));
-    panel.keys("enter");
-    let commands = panel.commands();
-    let [Command::Create(new)] = &commands[..] else {
-        panic!("{commands:?}");
-    };
-    assert_eq!(new.disk, Some(Disk::Snapshot("boat/base".to_owned())));
-    assert_eq!(new.provider.as_deref(), Some("boat"));
-}
-
-#[test]
 fn a_credential_is_only_revoked_after_a_question_and_replaced_in_the_terminal() {
     let mut panel = Panel::with(three(), WIDE);
     let revoke = |done| Command::Revoke {
@@ -821,8 +772,12 @@ fn the_result_of_a_revocation_is_shown_whole() {
     let mut panel = Panel::with(three(), WIDE);
     let machines: Vec<_> = (0..60).map(|number| format!("machine{number}")).collect();
     let left = format!("A copy is left on {}.", machines.join(", "));
+    let told = Outcome {
+        text: Some(format!("It is revoked.\n{left}")),
+        session: None,
+    };
     for (result, says) in [
-        (Ok(Some(format!("It is revoked.\n{left}"))), "revoked"),
+        (Ok(told), "revoked"),
         (Err(HostError::failed(left.clone())), "A copy"),
     ] {
         panel.keys("shift+t");

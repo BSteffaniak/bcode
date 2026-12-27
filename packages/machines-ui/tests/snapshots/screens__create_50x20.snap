@@ -3,22 +3,22 @@ source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
 ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1        ● live
- ╭ Create a machine ────────────────────────────╮…
- │  Name *                                    ┃ │┃
+ ╭ Start work at boat.dev ──────────────────────╮…
+ │  price not known · ends by itself after 2h   │┃
+ │  What is to be done?                       ┃ │┃
  │  ┌────────────────────────────────────────┐┃ │┃
- │  │ What you call it                       │┃ │┃
+ │  │ Empty: makes a machine, and Bcode open │┃ │┃
  │  └────────────────────────────────────────┘┃ │┃
- │  Profile                                   ┃ │┃
- │   rust   web                               ┃ │┃
- │  Disk                                      ┃ │┃
- │  ‹ as configured ›  1 of 11                │ │┃
- │  Hours                                     │ │┃
- │  ┌────────────────────────────────────────┐│ │┃
- │  │ Until it stops by itself. Empty: as co ││ ││
- │  └────────────────────────────────────────┘│ ││
- │  Task                                      │ ││
- │  ┌────────────────────────────────────────┐│ ││
+ │  Where                                     ┃ │┃
+ │  A new machine                             ┃ │┃
+ │  › boat.dev                        38h left┃ │┃
+ │    GitHub Actions       run `gh auth login`│ │┃
+ │  A machine that you have                   │ │┃
+ │    login · boat.dev, idle           3h left│ ││
+ │    tower · Your computers, idle            │ ││
+ │    cart · boat.dev, an agent works there   │ ││
+ │      3h left                               │ ││
  │                                              ││
- │   Create   Leave                             ││
+ │   Start   Leave                              ││
  ╰──────────────────────────────────────────────╯│
-⏎ confirm · tab next field · esc leave
+⏎ start · tab next field · esc leave · shift+⏎ ne…
