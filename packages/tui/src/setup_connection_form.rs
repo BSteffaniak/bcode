@@ -104,6 +104,27 @@ impl ConnectionForm {
         form
     }
 
+    /// Go on to the sign-in methods of the provider with the ID or display name `provider`. The
+    /// choice of providers stays open and says so when there is none.
+    pub fn choose_provider(&mut self, provider: &str) {
+        // Without providers the status already says why there are none.
+        if self.providers.is_empty() {
+            return;
+        }
+        let position = self.providers.iter().position(|known| {
+            known.provider_id.eq_ignore_ascii_case(provider)
+                || known.display_name.eq_ignore_ascii_case(provider)
+        });
+        if let Some(position) = position {
+            self.selected = position;
+            self.select_choice();
+        } else {
+            self.status = format!(
+                "There is no enabled provider '{provider}'. Choose a provider to connect. Cancel returns."
+            );
+        }
+    }
+
     /// Return references only after credential persistence and publication succeed.
     pub fn completion(&mut self) -> Option<(String, String)> {
         if let Some(device) = &mut self.device {
@@ -1115,6 +1136,33 @@ mod tests {
         );
         assert_eq!(form.picker, None);
         assert!(form.completion().is_some());
+    }
+
+    #[test]
+    fn a_named_provider_is_chosen_and_an_unknown_one_is_reported() {
+        let provider =
+            |id: &str, name: &str| bcode_provider_auth_models::AuthProviderContribution {
+                schema_version: 1,
+                provider_id: id.to_owned(),
+                display_name: name.to_owned(),
+                methods: Vec::new(),
+                external_sources: Vec::new(),
+            };
+        let form = |named: &str| {
+            let mut form = ConnectionForm::new(false);
+            form.providers = vec![provider("first", "First"), provider("exa", "Exa Search")];
+            form.choose_provider(named);
+            form
+        };
+        for named in ["exa", "exa search"] {
+            let form = form(named);
+            assert_eq!(form.fields[0].buffer().text(), "exa");
+            assert_eq!(form.picker, Some(true), "its sign-in methods come next");
+        }
+        let form = form("nobody");
+        assert_eq!(form.picker, Some(false), "the choice of providers stays");
+        assert_eq!(form.fields[0].buffer().text(), "");
+        assert!(form.status.contains("nobody"));
     }
 
     #[test]
