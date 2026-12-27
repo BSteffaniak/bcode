@@ -387,11 +387,16 @@ repeats your `setup` script. It asks in the same way, as do `add` and `prepare`.
 from an older Bcode cannot tell which were changed, so that you may be asked once about files that only
 differ from yours.
 
+Settings that only the command which created a machine was given, as with `BCODE_CONFIG_TOML`, stay with that
+machine and with the one that goes on with its work. For a machine that an earlier version created, nobody
+noted them: there, `sync` names the settings that would go away and asks once, and `open` sends none of the
+configuration until then.
+
 New sessions there use what was sent. For that, Bcode on the machine is restarted when it has nothing
-to do. While an agent works, it is left alone and you are told which session is in the way: new
-sessions then have the new settings, except for environment variables. If the set of plugins changed,
-they only start when the work is done, without anything else to do. For changed environment variables,
-repeat `sync` then.
+to do. While sessions there are not finished, it is left alone and you are told which: their agents use a new
+sign-in from their next message on, and new sessions have the new settings, except for environment variables.
+If the set of plugins changed, they only start when the others are finished, without anything else to do. For
+changed environment variables, repeat `sync` then.
 
 ### Instructions
 
@@ -437,8 +442,8 @@ own. It can work on your repositories and their workflows. A token piped in is s
 example one limited to some repositories. Addresses such as `git@github.com:me/web` work there as
 well.
 
-`bcode machine credentials` shows which machines have it, `credentials replace github` gives them another
-one, and `credentials revoke github` ends it. `github-login --forget` only deletes the copy here: it stays
+`bcode machine credentials` shows which machines have it. After another `github-login` you are asked whether
+they get the new one. `credentials replace github` gives them another one and ends the old one, and `credentials revoke github` ends it. `github-login --forget` only deletes the copy here: it stays
 valid, and machines keep it until your settings are sent to them again. See
 [Credentials of machines](../../docs/machine-credentials.md).
 
@@ -508,8 +513,8 @@ agent = { model = "sonnet" }
 * The tool must be installed and signed in there. On a new machine it may answer slowly at first, so
   Bcode tries for some minutes, but never gives a task twice. When a task cannot begin, the machine
   stays, and you are told how to give the task later, and whether an agent may have it already.
-* `bcode machine sessions` shows which sessions are `working` and which `waits for you`. Open one to
-  answer it.
+* `bcode machine sessions` shows which sessions are `working`, which are at a usage limit and until when,
+  and which `waits for you`. Open one to answer it.
 * What the agent should do besides the task, such as how to hand in its work, belongs in your
   [instructions](#instructions).
 
@@ -733,6 +738,9 @@ All but `provider` and `store` can also be set in `providers.NAME`, and all but 
 when a profile or `--provider` names another one, or names one while there is no general one.
 The `size` and `project` of a profile belong to its provider in the same way.
 
+A setting that this Bcode does not know is refused, because it may be a typing mistake; a newer Bcode may
+have it. Commands that use no settings, such as `list`, `status`, `stop` and `claude-token`, say so and go on.
+
 With a [broker](../auth-broker-plugin/README.md), `create` gives each machine its own identity and
 connects Claude Code, Codex and Git to it, so there is nothing to sign in to. The machine holds no
 lasting credential. The broker lists it under its provider's identifier, as in
@@ -753,12 +761,16 @@ is saved without running `claude`. From then on `create` and `setup` put it
 in Claude Code's settings on each machine, and Claude Code is signed in there, in Bcode and outside
 it. The token lasts a year and any number of machines can use it at once.
 
+You are told whether the token can be used now, or until when its account is used up. When machines have an
+older one, you are asked whether they get the new one; `--yes` gives it to them without a question.
+
 * Without a choice, a saved token comes before the broker's `claude` credential. Codex and Git still
   use the broker. `claude` in the configuration, or `--claude` for one machine, decides otherwise.
 * The machine holds the token itself, so every agent and program there can read it and use your
   plan. Deleting the machine does not end the token.
-* `bcode machine credentials` shows which machines have it. `credentials replace claude` gives them
-  another one, and `credentials revoke claude` leads you through ending it. See
+* `bcode machine credentials` shows which machines have it, and with `--check` whether it can be used now.
+  `credentials give claude` gives the saved one to machines with an older one, `credentials replace claude`
+  makes another one and ends the old one, and `credentials revoke claude` leads you through ending it. See
   [Credentials of machines](../../docs/machine-credentials.md).
 * `claude-token --forget` deletes the saved copy only: the token stays valid, and machines keep it.
   Repeat `setup` with `--claude none` to take it off a machine.

@@ -34,7 +34,27 @@ ways to give them one for GitHub:
 * `github = "host"` in the [settings](../plugins/machines-plugin/README.md#github) gives them this computer's own.
 
 For Claude, `bcode machine claude-token` makes another one. `bcode machine sync --all` then gives it to your
-machines.
+machines, which have none any more.
+
+## Changing to another one
+
+```text
+bcode machine claude-token
+```
+
+This saves another one, as when the account of the first has used up its week. It is tested, and you are told
+whose it is, where the service tells that, and whether it can be used now or from when on. A token of
+`claude setup-token` tells nobody whose it is: compare the fingerprint in the list. Then the machines that have
+an older one are named, and you are asked whether they get the new one.
+
+* `--yes` gives it to them without a question, unless it cannot be used now.
+* Without a terminal, as when the token is piped in, nothing is asked. The command that gives it is shown.
+* `github-login` does the same for GitHub.
+
+`bcode machine credentials give claude` gives the one that is in use at any time later. It says of each machine
+whether it has it now, could not be reached, or is stopped and gets it when it starts. When some did not get
+it, the same command goes on. Sign-ins that did not come from here stay as they are. Agents that run use the new
+one from their next message on. Nothing is ended by this: `replace` and `revoke` do that.
 
 A token that was used by somebody else may have made more access for them. Look at the security log and
 the keys of the account too.
@@ -81,6 +101,9 @@ running machines are asked what they have. For the others, what they got last is
 "may have it" stands where nobody noted that, as for machines that were set up by an earlier version.
 `--json` prints the same for programs.
 
+`--check` also asks the services whether each can be used now, such as `used up until 2026-12-29 15:00 UTC`.
+Claude Code tells that only by answering a question, which uses a little of your plan.
+
 | State | |
 | --- | --- |
 | in use | new machines get it |
@@ -109,8 +132,8 @@ do not hold up the end of the old one.
 
 It can be stopped anywhere. The same command goes on from there, without another sign-in. When a machine
 cannot be reached, or the new one does not work there, the old one stays valid and the command says which
-machines still need it. An agent that works meanwhile keeps the old one until it ends, so the question
-names those.
+machines still need it. One that is used up does not take the place of the old one either. An agent that works
+meanwhile uses the new one from its next message on, so the question names those.
 
 ## Forgetting one
 
