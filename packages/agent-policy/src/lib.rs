@@ -501,10 +501,10 @@ fn evaluate_after_path(
         ToolPolicyOperation::Command { .. } => evaluate_shell(config, own_tools, request, cwd),
         ToolPolicyOperation::Web { .. } => evaluate_web_url(config, request),
         ToolPolicyOperation::Write { category, .. } => {
-            evaluate_filesystem_path(config, request, write_path_rules(config, category), cwd)
+            evaluate_filesystem_path(config, request, &write_path_rules(config, category), cwd)
         }
         ToolPolicyOperation::Read { .. } => {
-            evaluate_filesystem_path(config, request, &config.permission.read, cwd)
+            evaluate_filesystem_path(config, request, &[&config.permission.read], cwd)
         }
         ToolPolicyOperation::ReadOnly | ToolPolicyOperation::Mutating => {
             let mut result = if matches!(request.operation, ToolPolicyOperation::ReadOnly) {
@@ -518,10 +518,16 @@ fn evaluate_after_path(
     }
 }
 
-fn write_path_rules<'a>(config: &'a AgentConfig, category: &str) -> &'a BTreeMap<String, Action> {
+fn write_path_rules<'a>(
+    config: &'a AgentConfig,
+    category: &str,
+) -> Vec<&'a BTreeMap<String, Action>> {
     match category {
-        "edit" => &config.permission.edit,
-        _ => &config.permission.write,
+        "edit" => vec![&config.permission.edit],
+        bcode_agent_profile::WRITE_AND_EDIT_CATEGORY => {
+            vec![&config.permission.write, &config.permission.edit]
+        }
+        _ => vec![&config.permission.write],
     }
 }
 
@@ -642,10 +648,12 @@ fn evaluate_mutating_fallback(
     }
 }
 
+/// Judge each path by every table of rules in `tables`. The strictest of the rules that match
+/// decides.
 fn evaluate_filesystem_path(
     config: &AgentConfig,
     request: &EvaluateToolCallRequest,
-    rules: &BTreeMap<String, Action>,
+    tables: &[&BTreeMap<String, Action>],
     cwd: &Path,
 ) -> PolicyEvaluation {
     let without_rule = || match request.operation {
@@ -674,13 +682,25 @@ fn evaluate_filesystem_path(
         evaluation(decision, reason, Some(pattern.to_owned()), part)
     };
     let mut places = Places::new(cwd);
-    let rules = places.compile(rules);
+    let tables = tables
+        .iter()
+        .map(|rules| places.compile(rules))
+        .collect::<Vec<_>>();
     candidate_paths(request)
         .iter()
         .flat_map(|path| {
             let place = places.find(path);
-            rules
-                .judge(&mut places, &place)
+            tables
+                .iter()
+                .map(|rules| rules.judge(&mut places, &place))
+                .reduce(|judgements, others| {
+                    judgements
+                        .into_iter()
+                        .zip(others)
+                        .map(|(judgement, other)| judgement.stricter(other))
+                        .collect()
+                })
+                .unwrap_or_default()
                 .into_iter()
                 .filter_map(|judgement| {
                     judgement.rule.map_or_else(
@@ -5428,6 +5448,52 @@ mod tests {
         );
 
         assert_eq!(result.response.decision, AgentDecision::Deny);
+    }
+
+    #[test]
+    fn a_write_that_both_tables_judge_follows_the_stricter_rule() {
+        let rules = |rules: &[(&str, Action)]| {
+            rules
+                .iter()
+                .map(|(pattern, action)| ((*pattern).to_string(), *action))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let config = AgentConfig {
+            accent: None,
+            tools: BTreeMap::from([("filesystem.write".to_string(), true)]),
+            permission: PermissionConfig {
+                write: rules(&[
+                    ("a/**", Action::Allow),
+                    ("no-write/**", Action::Deny),
+                    ("no-edit/exact", Action::Allow),
+                ]),
+                edit: rules(&[
+                    ("b/**", Action::Allow),
+                    ("a/asks", Action::Ask),
+                    ("no-edit/**", Action::Deny),
+                    ("no-write/exact", Action::Allow),
+                ]),
+                ..PermissionConfig::default()
+            },
+        };
+        for (path, decision) in [
+            ("a/x", AgentDecision::Allow),
+            ("b/x", AgentDecision::Allow),
+            ("a/asks", AgentDecision::Ask),
+            ("no-write/exact", AgentDecision::Deny),
+            ("no-edit/exact", AgentDecision::Deny),
+            // No rule matches, so the enabled tool asks.
+            ("other", AgentDecision::Ask),
+        ] {
+            let mut request = path_request("filesystem.write", path);
+            request.operation = ToolPolicyOperation::Write {
+                paths: vec![path.to_string()],
+                category: bcode_agent_profile::WRITE_AND_EDIT_CATEGORY.to_string(),
+            };
+            let response =
+                evaluate_tool_call(&config, &request, Path::new("/tmp/project")).response;
+            assert_eq!(response.decision, decision, "{path}");
+        }
     }
 
     #[test]

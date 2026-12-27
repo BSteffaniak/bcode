@@ -187,6 +187,8 @@ For example, add this under `[agent.plan.permission.command_patterns]` to allow 
 * `read` — path globs for read-only filesystem tools (`filesystem.read`, `filesystem.list`, `filesystem.find`, `filesystem.grep`, `filesystem.stat`, `filesystem.exists`).
 * `write` — path globs for `filesystem.write`.
 * `edit` — path globs for `filesystem.edit`.
+
+  Native agents' tools follow them too: one that changes a file follows `edit`, and one that writes a whole file (`Write` of Claude Code) follows both, where the stricter matching rule decides. Where no rule matches, the agent needs Bcode's tool of that name to be enabled.
 * `external_directory` — a single action governing any tool argument that names a place outside the session working directory, by its text or [through a symbolic link](#the-place-that-a-path-names). This short-circuits before path-category matching: if a write path resolves outside `cwd` and `external_directory = "deny"`, the call is denied even when a more permissive `write` rule would match. With `"ask"`, a call that a path rule denies is still denied.
 
 ## Generic tool overrides

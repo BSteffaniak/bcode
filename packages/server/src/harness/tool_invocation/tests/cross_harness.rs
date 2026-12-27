@@ -988,3 +988,93 @@ async fn native_calls_that_ask_nobody_still_meet_the_deny_rules() {
     assert!(bypassed.iter().all(|(decision, _)| *decision == Pass));
     drop(state);
 }
+
+/// The file tools of Claude Code, each for the file `path`.
+fn file_changes(path: &str) -> [(&'static str, serde_json::Value); 4] {
+    [
+        ("Write", serde_json::json!({ "file_path": path })),
+        ("Edit", serde_json::json!({ "file_path": path })),
+        ("MultiEdit", serde_json::json!({ "file_path": path })),
+        ("NotebookEdit", serde_json::json!({ "notebook_path": path })),
+    ]
+}
+
+#[tokio::test]
+async fn native_file_changes_without_a_rule_follow_the_tools_of_the_agent() {
+    use HarnessNativeVerdictKind::{Deny, Pass};
+    let (_root, state, session) = approvals_fixture().await;
+    let changes = file_changes("src/lib.rs");
+    let decisions = async |rules: &str, calls: &[(&str, serde_json::Value)]| {
+        configure_rules(&state, session, rules).await;
+        judged(&state, session, calls)
+            .await
+            .into_iter()
+            .map(|(decision, _)| decision)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(decisions("", &changes).await, [Pass; 4]);
+    let no_edits = "[agent.build.tools]\n\"filesystem.edit\" = false\n";
+    assert_eq!(
+        decisions(no_edits, &changes).await,
+        [Pass, Deny, Deny, Deny]
+    );
+    let no_writes = "[agent.build.tools]\n\"filesystem.write\" = false\n";
+    assert_eq!(
+        decisions(no_writes, &changes).await,
+        [Deny, Pass, Pass, Pass]
+    );
+    // A fetch that no `web` rule matches is no denial either.
+    let fetch = [("WebFetch", serde_json::json!({ "url": "https://x.test/" }))];
+    let other_web = "[agent.build.permission]\nweb = { \"https://y.test/*\" = \"allow\" }\n";
+    assert_eq!(decisions(other_web, &fetch).await, [Pass]);
+
+    state
+        .sessions
+        .append_agent_changed(session, "plan".to_owned())
+        .await
+        .expect("switch to plan");
+    configure_rules(&state, session, "").await;
+    for (decision, reason) in judged(&state, session, &changes).await {
+        assert_eq!(decision, Deny);
+        assert!(reason.is_some_and(|reason| reason.contains("plan agent")));
+    }
+    drop(state);
+}
+
+#[tokio::test]
+async fn a_native_write_meets_the_write_rules_and_the_edit_rules() {
+    use HarnessNativeVerdictKind::{Deny, Pass};
+    let (_root, state, session) = approvals_fixture().await;
+    let rules = "[agent.build.permission]\nwrite = { \"**/no-write\" = \"deny\" }\n\
+                 edit = { \"**\" = \"allow\", \"**/no-edit\" = \"deny\" }\n";
+    configure_rules(&state, session, rules).await;
+    for (path, expected) in [
+        ("src/no-write", [Deny, Pass, Pass, Pass]),
+        ("src/no-edit", [Deny; 4]),
+        ("src/other", [Pass; 4]),
+    ] {
+        let verdicts = judged(&state, session, &file_changes(path)).await;
+        let decisions: Vec<_> = verdicts.iter().map(|(decision, _)| *decision).collect();
+        assert_eq!(decisions, expected, "{path}");
+    }
+
+    // An approval that Claude Code asks for is decided by the same rules.
+    let request = |id: &str, path: &str| {
+        let input = serde_json::json!({ "file_path": path }).to_string();
+        let kind = HarnessInteractionKind::Approval;
+        native_request(session, id, kind, Some("Write"), &input)
+    };
+    let page = [
+        request("no-write", "src/no-write"),
+        request("other", "src/other"),
+    ];
+    let decided = decide_page(&state, session, CLAUDE_PLUGIN_ID, &page, &[]).await;
+    assert_eq!(
+        decided
+            .iter()
+            .map(|decision| (decision.request_id.as_str(), decision.approved))
+            .collect::<Vec<_>>(),
+        [("no-write", false), ("other", true)]
+    );
+    drop(state);
+}

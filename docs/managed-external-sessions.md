@@ -201,7 +201,7 @@ A native conversation uses the same Bcode agents as any conversation:
 * A read-only agent runs as the native agent's plan permission mode; any other agent runs in its
   default mode.
 * Harness plugins declare how their native tools map onto Bcode's tool policy
-  (`[[native_tools]]`: a shell command, reads or writes of paths, a web fetch). For each native
+  (`[[native_tools]]`: a shell command, reads, writes or edits of paths, a web fetch). For each native
   approval the daemon evaluates that operation under the conversation's agent **before** the
   page that raised it is committed, and commits its decision with the page
   (`host_decisions`, event schema 61 / writer 30). An allowed or denied approval is therefore

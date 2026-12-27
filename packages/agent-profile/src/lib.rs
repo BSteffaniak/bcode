@@ -54,6 +54,10 @@ pub const TOOL_POLICY_AUTHORIZATION_SCHEMA_VERSION: u32 = 3;
 /// Action for invoking a tool under the standard agent policy authorization fact.
 pub const TOOL_POLICY_AUTHORIZATION_ACTION_INVOKE: &str = "invoke";
 
+/// The [`ToolPolicyOperation::Write`] category that the write rules and the edit rules judge
+/// together. The stricter of the rules that match a path decides.
+pub const WRITE_AND_EDIT_CATEGORY: &str = "write_and_edit";
+
 /// Tool-owner-produced agent policy operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolPolicyOperation {
@@ -76,8 +80,8 @@ pub enum ToolPolicyOperation {
     /// Evaluate write/edit policy for owner-extracted paths.
     Write {
         paths: Vec<String>,
-        /// Selects the rules that apply: `edit` for the edit rules, any other value for the write
-        /// rules.
+        /// Selects the rules that apply: `edit` for the edit rules, [`WRITE_AND_EDIT_CATEGORY`] for
+        /// both the write and the edit rules, any other value for the write rules.
         category: String,
     },
     /// Literal, non-shell process execution. The executable has its own `process.<name>`

@@ -60,8 +60,12 @@ pub fn policy_operation(
         }
         NativeToolOperation::Read if values.is_empty() => ToolPolicyOperation::ReadOnly,
         NativeToolOperation::Read => ToolPolicyOperation::Read { paths: values },
-        NativeToolOperation::Write if values.is_empty() => return None,
+        NativeToolOperation::Write | NativeToolOperation::Edit if values.is_empty() => return None,
         NativeToolOperation::Write => ToolPolicyOperation::Write {
+            paths: values,
+            category: bcode_agent_profile::WRITE_AND_EDIT_CATEGORY.to_owned(),
+        },
+        NativeToolOperation::Edit => ToolPolicyOperation::Write {
             paths: values,
             category: "edit".to_owned(),
         },
@@ -70,6 +74,19 @@ pub fn policy_operation(
         },
         NativeToolOperation::ReadOnly => ToolPolicyOperation::ReadOnly,
     })
+}
+
+/// Bcode's own tool for `operation`. Whether the agent has it decides whether it may use the native
+/// tool where no rule matches.
+fn bcode_tool(operation: &ToolPolicyOperation) -> Option<&'static str> {
+    match operation {
+        ToolPolicyOperation::Write { category, .. } if category == "edit" => {
+            Some("filesystem.edit")
+        }
+        ToolPolicyOperation::Write { .. } => Some("filesystem.write"),
+        ToolPolicyOperation::Web { .. } => Some("web.fetch"),
+        _ => None,
+    }
 }
 
 /// The whole input of the tool that `approval` asks for: the one its page carries when the preview
@@ -352,8 +369,11 @@ async fn evaluate(
         agent_id: agent_id.clone(),
         tool_name: tool_name.to_owned(),
         requires_permission: !matches!(operation, ToolPolicyOperation::ReadOnly),
+        aliases: bcode_tool(&operation)
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
         operation,
-        aliases: Vec::new(),
         claimed: false,
         policy_profile: None,
         cwd,
@@ -549,6 +569,16 @@ mod tests {
             policy_operation(
                 &declaration(NativeToolOperation::Write, &["file_path"]),
                 &serde_json::json!({"file_path": "/repo/src/lib.rs", "content": "x"}),
+            ),
+            Some(ToolPolicyOperation::Write {
+                paths: vec!["/repo/src/lib.rs".into()],
+                category: bcode_agent_profile::WRITE_AND_EDIT_CATEGORY.into(),
+            })
+        );
+        assert_eq!(
+            policy_operation(
+                &declaration(NativeToolOperation::Edit, &["file_path"]),
+                &serde_json::json!({"file_path": "/repo/src/lib.rs"}),
             ),
             Some(ToolPolicyOperation::Write {
                 paths: vec!["/repo/src/lib.rs".into()],

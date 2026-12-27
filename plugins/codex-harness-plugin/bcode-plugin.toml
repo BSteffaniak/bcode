@@ -72,7 +72,7 @@ tool_name = "shell"
 
 [[native_tools]]
 fields    = ["path"]
-operation = "write"
+operation = "edit"
 tool_name = "apply_patch"
 
 [[native_tools]]

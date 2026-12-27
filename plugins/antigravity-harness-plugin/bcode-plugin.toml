@@ -168,7 +168,7 @@ tool_name = "write_file"
 
 [[native_tools]]
 fields    = ["Path", "path", "file_path"]
-operation = "write"
+operation = "edit"
 tool_name = "edit_file"
 
 [[native_tools]]
@@ -207,17 +207,17 @@ tool_name = "search"
 
 [[native_tools]]
 fields    = ["Path", "path", "file_path"]
-operation = "write"
+operation = "edit"
 tool_name = "edit"
 
 [[native_tools]]
 fields    = ["Path", "path", "file_path"]
-operation = "write"
+operation = "edit"
 tool_name = "delete"
 
 [[native_tools]]
 fields    = ["Path", "path", "file_path"]
-operation = "write"
+operation = "edit"
 tool_name = "move"
 
 [[native_tools]]

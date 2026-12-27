@@ -449,8 +449,11 @@ pub enum NativeToolOperation {
     Command,
     /// Reads the paths in its fields.
     Read,
-    /// Writes or edits the paths in its fields.
+    /// Writes whole files at the paths in its fields, new ones or in place of others. Judged as
+    /// `filesystem.write`, by the `write` rules and by the `edit` rules.
     Write,
+    /// Changes the paths in its fields. Judged as `filesystem.edit`, by the `edit` rules.
+    Edit,
     /// Fetches the URL in its first field.
     Web,
     /// Reads nothing outside the conversation and changes nothing.

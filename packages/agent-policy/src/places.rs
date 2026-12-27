@@ -291,6 +291,18 @@ pub struct Judgement<'r> {
 }
 
 impl Judgement<'_> {
+    /// The stricter rule of two tables for the same reading of a path. One without a rule says
+    /// nothing.
+    pub const fn stricter(self, other: Self) -> Self {
+        match (self.rule, other.rule) {
+            (Some((_, one)), Some((_, two))) if action_precedence(two) > action_precedence(one) => {
+                other
+            }
+            (None, Some(_)) => other,
+            _ => self,
+        }
+    }
+
     /// The action, where `fallback` applies to a name without a rule. The target of a link only
     /// adds what a rule says about it.
     pub fn action(&self, fallback: Action) -> Option<Action> {

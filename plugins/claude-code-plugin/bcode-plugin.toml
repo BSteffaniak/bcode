@@ -150,17 +150,17 @@ tool_name = "Write"
 
 [[native_tools]]
 fields    = ["file_path"]
-operation = "write"
+operation = "edit"
 tool_name = "Edit"
 
 [[native_tools]]
 fields    = ["file_path"]
-operation = "write"
+operation = "edit"
 tool_name = "MultiEdit"
 
 [[native_tools]]
 fields    = ["notebook_path"]
-operation = "write"
+operation = "edit"
 tool_name = "NotebookEdit"
 
 [[native_tools]]
