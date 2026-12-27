@@ -90,7 +90,8 @@ pub enum ProviderCheck {
 /// Forwarding to or introspecting an `OpenAI` Codex provider refreshes an
 /// expiring access token and writes the new credentials to the sshenv vault.
 /// Concurrent refreshes are not coordinated, so one can fail with
-/// [`ProviderError::Auth`].
+/// [`ProviderError::Auth`]. Dropping a call before it ends, as a timeout around
+/// it does, can lose the new refresh token, so that a new login is needed.
 #[derive(Debug, Clone)]
 pub struct ProviderClient {
     http: reqwest::Client,
