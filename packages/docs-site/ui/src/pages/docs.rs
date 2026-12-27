@@ -207,8 +207,7 @@ fn tools_config_examples() -> String {
         "### Shell Environment Example\n\n\
          ```toml\n\
          [tools.shell]\n\
-         max_output_bytes = 10485760\n\
-         inline_output_bytes = 16384\n\
+         remove_env = [\"DEPLOY_TOKEN\"]\n\
 \n\
          [tools.shell.env]\n\
          mode = \"auto\"\n\
