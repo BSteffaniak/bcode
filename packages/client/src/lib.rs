@@ -2027,6 +2027,8 @@ const CLIENT_RUNTIME_ENV_VARS: &[&str] = &[
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AWS_BEARER_TOKEN_BEDROCK",
+    "BCODE_AUTH_BROKER_TOKEN",
+    "BCODE_AUTH_BROKER_EXPIRES_AT",
 ];
 
 fn resolve_caller_path(path: Option<std::path::PathBuf>) -> std::path::PathBuf {
@@ -2112,8 +2114,17 @@ mod startup_environment_tests {
             "OPENAI_API_KEY" => Some("fake-test-key".to_owned()),
             "BCODE_OPENAI_BASE_URL" => Some("https://example.invalid/v1".to_owned()),
             "AWS_SESSION_TOKEN" => Some(" ".to_owned()),
+            "BCODE_AUTH_BROKER_TOKEN" => Some("fake-lease".to_owned()),
+            "BCODE_AUTH_BROKER_EXPIRES_AT" => Some("4102444800".to_owned()),
             _ => None,
         });
+        // The broker's provider refuses a lease without its end.
+        for (name, value) in [
+            ("BCODE_AUTH_BROKER_TOKEN", "fake-lease"),
+            ("BCODE_AUTH_BROKER_EXPIRES_AT", "4102444800"),
+        ] {
+            assert_eq!(env.get(name).map(String::as_str), Some(value));
+        }
         assert_eq!(
             env.get("OPENAI_API_KEY").map(String::as_str),
             Some("fake-test-key")
