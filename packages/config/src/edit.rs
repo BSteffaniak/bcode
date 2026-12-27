@@ -1,5 +1,7 @@
 //! Explicit, reviewed configuration edits preserving unrelated TOML and comments.
 
+mod comments;
+
 use crate::{BcodeConfig, ConfigError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -72,6 +74,12 @@ impl ConfigEdit {
             original: Some(self.updated.clone()),
             updated: original.clone(),
         })
+    }
+
+    /// Whether the file still has the text that this edit starts from.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        read_optional(&self.path).is_ok_and(|text| text == self.original)
     }
 
     fn check_unchanged(&self, path: &Path) -> Result<(), ConfigError> {
@@ -243,15 +251,43 @@ impl ConfigDocument {
         self.set(keys, &toml::Value::String(value.to_owned()))
     }
 
-    /// Remove the value or table at `keys` when it is present.
+    /// Remove the value or table at `keys` when it is present. Comments above it stay in the file:
+    /// above the next value of the same table, above the next table, or at the end.
     ///
     /// # Errors
     /// Returns an error when a parent is not a table.
     pub(crate) fn remove(&mut self, keys: &[&str]) -> Result<(), ConfigError> {
-        if self.contains(keys) {
-            let (key, table) = self.parent(keys)?;
-            table.remove(key);
+        if !self.contains(keys) {
+            return Ok(());
         }
+        let (key, table) = self.parent(keys)?;
+        let (above, header) = match (table.key(key), table.get(key)) {
+            (Some(key), Some(item)) => comments::above(key, item),
+            _ => (String::new(), None),
+        };
+        let next = table
+            .iter()
+            .skip_while(|(name, _)| *name != key)
+            .skip(1)
+            .find(|(_, item)| header.is_none() && item.is_value())
+            .map(|(name, _)| name.to_owned());
+        table.remove(key);
+        if above.is_empty() {
+            return Ok(());
+        }
+        if let Some(mut next) = next.and_then(|next| table.key_mut(&next)) {
+            let prefix = comments::with(&above, next.leaf_decor().prefix());
+            next.leaf_decor_mut().set_prefix(prefix);
+            return Ok(());
+        }
+        let after = header.or_else(|| {
+            keys[..keys.len() - 1]
+                .iter()
+                .try_fold(self.document.as_item(), |item, key| item.get(key))?
+                .as_table()?
+                .position()
+        });
+        comments::put_back(&mut self.document, &above, after);
         Ok(())
     }
 
@@ -1144,6 +1180,62 @@ mod tests {
     }
 
     #[test]
+    fn comments_above_a_removed_entry_stay_in_the_file() {
+        const TOOL: &str = "[execution.default_selection] # tool\nmodel_id = 'tool'\n\
+                            # of the tool\nroute = { kind = 'x' }\n";
+        const HEADING: &str = "\n# == Tools ==\n\n# [tui]\n# mouse = true\n";
+        let removed = |text: &str| {
+            edited(text, |document| {
+                document
+                    .remove(&["execution", "default_selection"])
+                    .unwrap();
+            })
+        };
+        for (before, after) in [
+            // Above the next table, whichever table it is.
+            (
+                format!("[model]\nprofile = 'a'\n{HEADING}{TOOL}\n# next\n[page]\n"),
+                format!("[model]\nprofile = 'a'\n{HEADING}\n# next\n[page]\n"),
+            ),
+            (
+                format!("[page]\n{HEADING}{TOOL}[[plugins.x]]\na = 1\n[model]\n"),
+                format!("[page]\n{HEADING}[[plugins.x]]\na = 1\n[model]\n"),
+            ),
+            // At the end of the file, before what is there already.
+            (
+                format!("[page]\n{HEADING}{TOOL}# last\n"),
+                format!("[page]\n{HEADING}# last\n"),
+            ),
+            (format!("# top\n{TOOL}"), "# top\n".to_owned()),
+            // A table below it can have comments too.
+            (
+                format!("[page]\n{TOOL}\n# old\n[execution.default_selection.y]\n[model]\n"),
+                "[page]\n\n# old\n[model]\n".to_owned(),
+            ),
+            // Without a table of its own.
+            (
+                "[execution]\n# why\ndefault_selection = { a = 1 }\nb = 2\n[page]\n".to_owned(),
+                "[execution]\n# why\nb = 2\n[page]\n".to_owned(),
+            ),
+            (
+                "[page]\n[execution]\n# why\ndefault_selection.a = 1\n[model]\n".to_owned(),
+                "[page]\n[execution]\n# why\n[model]\n".to_owned(),
+            ),
+            (
+                format!("[page]\r\n\r\n# old\r\n{}", TOOL.replace('\n', "\r\n")),
+                "[page]\r\n\r\n# old\r\n".to_owned(),
+            ),
+            // Nothing to keep.
+            (
+                format!("[page]\n\n{TOOL}\n[model]\n"),
+                "[page]\n\n[model]\n".to_owned(),
+            ),
+        ] {
+            assert_eq!(removed(&before), after, "from:\n{before}");
+        }
+    }
+
+    #[test]
     fn an_undone_edit_leaves_the_exact_text_unless_the_file_changed() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("bcode.toml");
@@ -1153,7 +1245,9 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             let edit = plan_execution_preference(path.clone(), None).unwrap();
             let undo = edit.undo().unwrap();
+            assert!(!undo.is_current());
             edit.apply().unwrap();
+            assert!(undo.is_current());
             assert!(!std::fs::read_to_string(&path).unwrap().contains("tool"));
             if let Some(later) = later {
                 std::fs::write(&path, later).unwrap();
