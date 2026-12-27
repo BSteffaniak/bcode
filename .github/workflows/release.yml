@@ -476,3 +476,51 @@ jobs:
           name: Bcode ${{ inputs.version }}
           files: target/dist/*
           fail_on_unmatched_files: true
+
+  # Only after a release was published, and only once a tap is configured.
+  homebrew:
+    name: Update the Homebrew tap
+    needs: publish
+    if: vars.HOMEBREW_TAP != ''
+    runs-on: ubuntu-latest
+    # Two releases at once must not push over each other.
+    concurrency:
+      group: homebrew-tap
+      cancel-in-progress: false
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Checkout the tap
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.HOMEBREW_TAP }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: bcode-${{ inputs.commit_sha }}-*
+          path: target/dist
+          merge-multiple: true
+
+      - name: Write and push the formulas
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASES: ${{ github.server_url }}/${{ github.repository }}/releases
+        run: |
+          set -euo pipefail
+          scripts/homebrew-formula.sh "$RELEASE_VERSION" target/dist tap "$RELEASES"
+          cd tap
+          git add Formula
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit --message "Bcode $RELEASE_VERSION"
+          git push
