@@ -134,8 +134,8 @@ invocations from provider acceptance, and unavailable token usage remains unknow
 No raw source, prompts or credentials are included in these measurements.
 
 Adaptive scene/transcript sampling improves visual evidence, but sampled frames do not
-prove complete visual coverage or motion understanding. Reading notes preserve inspection
-limitations. Audits and evidence references are safeguards, not a guarantee of factual or
+prove complete visual coverage or motion understanding. The recap does not list inspection
+limitations; a `--diagnostic-report` only counts them. Audits and evidence references are safeguards, not a guarantee of factual or
 semantic completeness. Intermediate analysis is retained in explicit private generation
 checkpoints for recovery; it is never included implicitly in public diagnostics.
 Existing documents remain readable without conversion.
