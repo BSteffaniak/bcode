@@ -1343,6 +1343,17 @@ interface model-provider {
         @default remediation: string?,
     }
 
+    /// Cooldowns of an auth pool for failures without a reset time, by kind of failure.
+    @strict
+    record provider-auth-pool-quota {
+        /// Cooldown after a quota failure that is neither a rate limit nor weekly.
+        @default unknown_cooldown: string?,
+        /// Cooldown after a rate-limit failure.
+        @default rate_limit_cooldown: string?,
+        /// Cooldown after a weekly quota failure.
+        @default weekly_cooldown: string?,
+    }
+
     /// Auth pool routing settings resolved from declarative configuration.
     @strict
     record provider-auth-pool-routing {
@@ -1360,6 +1371,8 @@ interface model-provider {
         @default priming_fallback_reprime_after: string?,
         /// Required provider usage windows grouped by meter id.
         @default priming_required_windows: map<string, list<string>>,
+        /// How long a refused account rests when the provider gave no reset time.
+        @default @boxed quota: provider-auth-pool-quota?,
     }
 
     /// Location where a credential can be updated after refresh/login.

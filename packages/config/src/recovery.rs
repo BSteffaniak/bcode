@@ -959,6 +959,20 @@ fn replay_layer(
         read_bounded_source(&target, remaining).map_err(pool_source_error)
     })
     .map_err(|_| ConfigRecoveryError::InvalidSource)?;
+    // As when the sources were loaded, or the replay would not match.
+    let in_cwd = |path: &PathBuf| sources.cwd.join(path);
+    let discovered: Vec<PathBuf> = sources.discovered_paths.iter().map(in_cwd).collect();
+    let chosen: Vec<PathBuf> = [
+        &sources.exclusive_config_path,
+        &sources.base_config_path,
+        &sources.env_config_path,
+        &sources.cli_config_path,
+    ]
+    .into_iter()
+    .flatten()
+    .map(in_cwd)
+    .collect();
+    crate::repository_files::restrict(&mut layer, &logical, &discovered, &chosen);
     Ok(layer)
 }
 
@@ -2383,6 +2397,38 @@ mod tests {
         assert_eq!(dropped, serde_json::json!({"map": {"a": 1}}));
         let mut equal = default.clone();
         assert!(prune_defaults(&mut equal, &default));
+    }
+
+    #[test]
+    fn what_a_repository_cannot_set_is_left_out_of_loading_and_replay_alike() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("bcode.toml"),
+            "[auth.pools.work]\nprofiles=['one']\nquota={weekly_cooldown='9d'}\n",
+        )
+        .unwrap();
+        let source = sources(dir.path(), &["bcode.toml", ".bcode/bcode.toml"]);
+        let replayed = replay(&source, &RecoveryRoots::Within(vec![dir.path().to_owned()]))
+            .unwrap()
+            .0;
+        assert_eq!(replayed.auth.pools["work"].profiles, vec!["one"]);
+        assert_eq!(
+            replayed.auth.pools["work"].quota,
+            crate::AuthPoolQuotaConfig::default()
+        );
+        let loaded = crate::load_config_from_paths_with_overrides_and_environment(
+            &source.discovered_paths,
+            &ConfigLoadOverrides::default(),
+            &crate::ConfigEnvironmentSnapshot::new(
+                std::collections::BTreeMap::new(),
+                dir.path().to_owned(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            execution_fingerprint(&replayed).unwrap(),
+            execution_fingerprint(&loaded).unwrap()
+        );
     }
 
     #[test]

@@ -53,6 +53,7 @@ pub mod page;
 pub mod permissions;
 /// Verified declarative configuration restart recovery.
 pub mod recovery;
+mod repository_files;
 pub mod shared_pools;
 pub use milestones::MilestonesConfig;
 pub use notifications::NotificationsConfig;
@@ -4518,17 +4519,22 @@ fn default_priming_fallback_reprime_after() -> Option<String> {
     Some("7d".to_string())
 }
 
-/// Provider-specific quota/cooldown policy hints for an auth pool.
+/// How long an auth pool rests a member whose provider refuses it without naming a reset time.
+///
+/// Each value is a text: a whole number with the unit `s`, `m`, `h` or `d`, or one without a unit
+/// for seconds, such as `"1800"`. At most 30 days apply. A reset time given by the provider always
+/// takes precedence. Ignored in the `bcode.toml` files of a repository, since all projects share
+/// the accounts' cooldowns.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "quota")]
 pub struct AuthPoolQuotaConfig {
-    /// Intended cooldown for unknown quota failures. Currently has no effect.
+    /// Cooldown after a quota failure that is neither a rate limit nor weekly. Defaults to `5h`.
     #[serde(default)]
     pub unknown_cooldown: Option<String>,
-    /// Intended cooldown for rate-limit failures. Currently has no effect.
+    /// Cooldown after a rate-limit failure. Defaults to `5h`.
     #[serde(default)]
     pub rate_limit_cooldown: Option<String>,
-    /// Intended cooldown for weekly quota failures. Currently has no effect.
+    /// Cooldown after a weekly quota failure. Defaults to `7d`.
     #[serde(default)]
     pub weekly_cooldown: Option<String>,
 }
@@ -8796,8 +8802,16 @@ fn merged_raw_config_value_with_overrides(
     overrides: &ConfigLoadOverrides,
 ) -> Result<toml::Value, ConfigError> {
     // File-relative shared pool references are product policy applied per file.
+    let chosen = [
+        &overrides.exclusive_config_path,
+        &overrides.base_config_path,
+        &overrides.env_config_path,
+        &overrides.cli_config_path,
+    ];
     bcode_config_layers::load_raw_layers(paths, overrides, |path, value| {
-        shared_pools::expand(value, path)
+        shared_pools::expand(value, path)?;
+        repository_files::restrict(value, path, paths, chosen.into_iter().flatten());
+        Ok(())
     })
     .map(|raw| raw.value)
 }
