@@ -1,4 +1,4 @@
-# Gets Bcode for the workflows that answer to what happens, as the artifact `bcode`.
+# Gets Bcode for the workflows of the agents, as the artifact `bcode`.
 name: Bcode for agents
 
 on:
@@ -10,7 +10,7 @@ on:
         required: true
     outputs:
       digest:
-        description: SHA-256 of bcode.tar.gz in the artifact, which jobs after a `check` have to compare
+        description: SHA-256 of bcode.tar.gz in the artifact, which install-agents-bcode compares
         value: ${{ jobs.bcode.outputs.digest }}
 
 permissions:
@@ -84,8 +84,12 @@ jobs:
         run: bash -euo pipefail -c "$BUILD"
       - name: Build
         if: steps.choose.outputs.build == 'true' && steps.cache.outputs.trusted == 'true'
-        uses: BSteffaniak/cache-artifact@master
+        # A fixed commit, because the next lines depend on how it works.
+        uses: BSteffaniak/cache-artifact@d6e8db732a6386ed62cfc72146d012d4ff634e53
         with:
+          # Without a token it does not look for a build among the run's artifacts. When all jobs are
+          # run again, that could be one which code of an agent left there before.
+          github-token: ""
           directory: ${{ runner.temp }}/source
           command: ${{ env.BUILD }}
           output-path: bin/bcode
@@ -117,4 +121,6 @@ jobs:
         with:
           name: bcode
           path: bcode.tar.gz
+          # When all jobs are run again, the one from before is still there.
+          overwrite: true
           retention-days: 1

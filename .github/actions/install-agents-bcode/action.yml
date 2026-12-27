@@ -1,0 +1,26 @@
+name: Install Bcode for agents
+description: >-
+  Puts the Bcode that agents-bcode.yml built for this run on the PATH, if it is still the same. A job
+  that runs what an agent wrote could have put another program into the run's artifact.
+inputs:
+  digest:
+    description: The output `digest` of agents-bcode.yml
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: bcode
+        path: ${{ runner.temp }}/bcode
+    - name: Compare and unpack
+      shell: bash
+      env:
+        DIGEST: ${{ inputs.digest }}
+      run: |
+        if ! echo "$DIGEST  $RUNNER_TEMP/bcode/bcode.tar.gz" | sha256sum --check --strict; then
+          echo "::error::This is not the Bcode that was built for this run, so nothing of it is run"
+          exit 1
+        fi
+        tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+        echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"

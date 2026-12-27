@@ -66,14 +66,9 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: $/.github/actions/install-agents-bcode
         with:
-          name: bcode
-          path: ${{ runner.temp }}/bcode
-      - name: Install Bcode
-        run: |
-          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
-          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+          digest: ${{ needs.bcode.outputs.digest }}
       - uses: actions/create-github-app-token@v3
         id: app
         if: env.HAS_APP == 'true'
@@ -105,7 +100,7 @@ jobs:
   # The agent runs here. This job can change nothing on GitHub.
   agent:
     name: Review
-    needs: admit
+    needs: [bcode, admit]
     if: needs.admit.outputs.go == 'true'
     # Not on the whole workflow, where a stranger's comment could end the review.
     concurrency:
@@ -124,14 +119,9 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/download-artifact@v8
+      - uses: $/.github/actions/install-agents-bcode
         with:
-          name: bcode
-          path: ${{ runner.temp }}/bcode
-      - name: Install Bcode
-        run: |
-          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
-          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+          digest: ${{ needs.bcode.outputs.digest }}
       - name: Install Claude Code
         run: npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
       - name: Collect
@@ -164,7 +154,7 @@ jobs:
   # What the agent found is text of a stranger here.
   post:
     name: Post
-    needs: [admit, agent]
+    needs: [bcode, admit, agent]
     if: always() && needs.admit.outputs.go == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -178,14 +168,9 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: $/.github/actions/install-agents-bcode
         with:
-          name: bcode
-          path: ${{ runner.temp }}/bcode
-      - name: Install Bcode
-        run: |
-          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
-          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+          digest: ${{ needs.bcode.outputs.digest }}
       - uses: actions/download-artifact@v8
         # Without a result it says that there is none.
         continue-on-error: true

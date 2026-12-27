@@ -1,0 +1,6 @@
+# What GitHub has and actionlint 1.7.12 does not know yet.
+paths:
+  .github/workflows/*.yml:
+    ignore:
+      # An action of the workflow's own repository and commit, also when another repository calls it.
+      - '^specifying action "\$/\.github/actions/[a-z-]+" in invalid format because ref is missing'
