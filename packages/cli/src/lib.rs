@@ -2145,12 +2145,7 @@ fn print_onboarding_preview(
     shell.show_selection(config);
     let readiness = bcode_settings::setup_readiness_report(shell.sections(), &[]);
     println!("Bcode setup\n");
-    println!(
-        "{}",
-        shell
-            .render_model(&store.health(), Some(readiness))
-            .snapshot_text()
-    );
+    println!("{}", shell.preview_text(&store.health(), &readiness));
     println!("Automatic credential discovery: {discovery_enabled}");
     if let Some(provider) = &options.provider {
         println!("Preview only: setup would open at connecting the provider '{provider}'.");

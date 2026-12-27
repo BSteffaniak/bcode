@@ -35,7 +35,7 @@ The composer recipe owns its editor child, and interactive surface clipping uses
 translation rather than copying scratch-buffer cells.
 
 Picker filtering and command activation remain Bcode-owned. Generic selectable-list and scroll-view
-state provide viewport mechanics. The setup board retains domain-specific drag-to-pan gestures.
+state provide viewport mechanics.
 Component-owned optional dependencies remain feature-gated; consumers select the controls they use,
 including `scroll-view`, `selectable-list`, and `text-input`.
 

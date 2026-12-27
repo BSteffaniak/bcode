@@ -152,86 +152,6 @@ impl SettingsStore {
             .map(Option::unwrap_or_default)
     }
 
-    /// Persist onboarding draft setup choices.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when draft state cannot be written.
-    pub fn save_onboarding_draft_setup(
-        &self,
-        draft: &OnboardingDraftSetup,
-        saved_at_ms: u64,
-    ) -> SettingsResult<()> {
-        self.put_control_state(
-            "onboarding.draft_setup",
-            &serde_json::to_value(draft)?,
-            saved_at_ms,
-        )
-    }
-
-    /// Toggle a draft provider selection.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when draft state cannot be read or written.
-    pub fn toggle_draft_provider(
-        &self,
-        provider: &str,
-        at_ms: u64,
-    ) -> SettingsResult<OnboardingDraftSetup> {
-        let mut draft = self.onboarding_draft_setup()?;
-        draft.toggle_provider(provider);
-        self.save_onboarding_draft_setup(&draft, at_ms)?;
-        Ok(draft)
-    }
-
-    /// Toggle a draft auth profile selection.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when draft state cannot be read or written.
-    pub fn toggle_draft_auth_profile(
-        &self,
-        profile: &str,
-        at_ms: u64,
-    ) -> SettingsResult<OnboardingDraftSetup> {
-        let mut draft = self.onboarding_draft_setup()?;
-        draft.toggle_auth_profile(profile);
-        self.save_onboarding_draft_setup(&draft, at_ms)?;
-        Ok(draft)
-    }
-
-    /// Select a draft model profile.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when draft state cannot be read or written.
-    pub fn select_draft_model_profile(
-        &self,
-        profile: &str,
-        at_ms: u64,
-    ) -> SettingsResult<OnboardingDraftSetup> {
-        let mut draft = self.onboarding_draft_setup()?;
-        draft.set_model_profile(profile);
-        self.save_onboarding_draft_setup(&draft, at_ms)?;
-        Ok(draft)
-    }
-
-    /// Cycle the draft permission preset.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when draft state cannot be read or written.
-    pub fn cycle_draft_permission_preset(
-        &self,
-        at_ms: u64,
-    ) -> SettingsResult<OnboardingDraftSetup> {
-        let mut draft = self.onboarding_draft_setup()?;
-        draft.cycle_permission_preset();
-        self.save_onboarding_draft_setup(&draft, at_ms)?;
-        Ok(draft)
-    }
-
     /// Return the persisted setup readiness report if one exists.
     ///
     /// # Errors
@@ -241,97 +161,6 @@ impl SettingsStore {
         self.control_state("setup.readiness_report")?
             .map(|value| serde_json::from_value(value.value).map_err(Into::into))
             .transpose()
-    }
-
-    /// Summarize actual config/auth state after setup apply.
-    ///
-    /// The choices in the onboarding draft are not compared with it. Cached
-    /// credential detections are not read, so the secure-import reconciliation
-    /// in the result is always empty.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when draft state cannot be read or decoded.
-    pub fn reconcile_setup_apply(
-        &self,
-        config: &bcode_config::BcodeConfig,
-    ) -> SettingsResult<SetupApplyReconciliation> {
-        self.reconcile_setup_apply_with_discovery(config, false)
-    }
-
-    /// Reconcile setup without reading cached credential discoveries when disabled.
-    ///
-    /// # Errors
-    /// Returns an error when setup state cannot be read.
-    pub fn reconcile_setup_apply_with_discovery(
-        &self,
-        config: &bcode_config::BcodeConfig,
-        discovery_enabled: bool,
-    ) -> SettingsResult<SetupApplyReconciliation> {
-        let draft = self.onboarding_draft_setup()?;
-        let detection_entries = if discovery_enabled {
-            self.detection_cache_entries()?
-        } else {
-            Vec::new()
-        };
-        let secure_import_plans = secure_import_plans_from_detection(&detection_entries);
-        let auth_detection = detect_auth_security_from_config(config);
-        Ok(SetupApplyReconciliation {
-            draft_present: draft != OnboardingDraftSetup::default(),
-            config_summary: SetupConfigSummary::from_config(config),
-            secure_import_reconciliation: reconcile_secure_import_plans(
-                &secure_import_plans,
-                &auth_detection,
-            ),
-        })
-    }
-
-    /// Record a generated setup plan as applied in control state.
-    ///
-    /// Mutating actions are only recorded; this method does not change user
-    /// configuration. Non-mutating and launch actions are skipped. Secret
-    /// import plans are still explicit preview objects and must be applied by
-    /// the secure auth domain so this method never handles raw secret values.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when control-state updates cannot be persisted.
-    pub fn apply_setup_plan(
-        &self,
-        plan: &SetupPlanReview,
-        applied_at_ms: u64,
-    ) -> SettingsResult<AppliedSetupPlan> {
-        let mut applied_actions = Vec::new();
-        let mut skipped_actions = Vec::new();
-        for action in &plan.actions {
-            if action.kind == "launch" {
-                skipped_actions.push(action.clone());
-                continue;
-            }
-            if action.mutating {
-                self.put_control_state(
-                    &format!("setup.applied.{}", action.kind),
-                    &json!({
-                        "section_id": action.section_id.as_str(),
-                        "applied_at_ms": applied_at_ms,
-                    }),
-                    applied_at_ms,
-                )?;
-                applied_actions.push(action.clone());
-            } else {
-                skipped_actions.push(action.clone());
-            }
-        }
-        let result = AppliedSetupPlan {
-            applied_actions,
-            skipped_actions,
-        };
-        self.put_control_state(
-            "setup.last_applied_plan",
-            &serde_json::to_value(&result)?,
-            applied_at_ms,
-        )?;
-        Ok(result)
     }
 
     /// Return the current settings/onboarding experience mode.
@@ -568,27 +397,6 @@ impl SettingsStore {
             visited_at_ms: Some(skipped_at_ms),
             completed_at_ms: None,
             skipped_at_ms: Some(skipped_at_ms),
-            dismissed: false,
-        })
-    }
-
-    /// Mark an onboarding section complete.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when section state cannot be written.
-    pub fn complete_onboarding_section(
-        &self,
-        section_id: SetupSectionId,
-        completed_at_ms: u64,
-    ) -> SettingsResult<()> {
-        self.save_onboarding_section(&OnboardingSection {
-            section_id: section_id.as_str().to_owned(),
-            status: SetupSectionStatus::Complete.as_str().to_owned(),
-            visited: true,
-            visited_at_ms: Some(completed_at_ms),
-            completed_at_ms: Some(completed_at_ms),
-            skipped_at_ms: None,
             dismissed: false,
         })
     }
@@ -1740,36 +1548,6 @@ pub fn secure_credential_story_panel(
     }
 }
 
-/// Post-import reconciliation summary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecureImportReconciliation {
-    /// Plans that now have matching configured sshenv auth profiles.
-    pub imported_profiles: BTreeSet<String>,
-    /// Plans that still need secure auth config.
-    pub pending_profiles: BTreeSet<String>,
-}
-
-/// Reconcile secure-import plans against current config/auth state.
-#[must_use]
-pub fn reconcile_secure_import_plans(
-    plans: &[SecureCredentialImportPlan],
-    auth_detection: &AuthSecurityDetection,
-) -> SecureImportReconciliation {
-    let mut imported_profiles = BTreeSet::new();
-    let mut pending_profiles = BTreeSet::new();
-    for plan in plans {
-        if auth_detection.sshenv_profiles.contains(&plan.auth_profile) {
-            imported_profiles.insert(plan.auth_profile.clone());
-        } else {
-            pending_profiles.insert(plan.auth_profile.clone());
-        }
-    }
-    SecureImportReconciliation {
-        imported_profiles,
-        pending_profiles,
-    }
-}
-
 /// Provider/auth setup card view model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderAuthSetupCard {
@@ -1996,21 +1774,6 @@ pub fn plugin_setup_card(
     }
 }
 
-/// Setup plan action generated before mutating configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetupPlanAction {
-    /// Related setup-map section.
-    pub section_id: SetupSectionId,
-    /// Stable action kind.
-    pub kind: String,
-    /// User-facing action title.
-    pub title: String,
-    /// User-facing action explanation.
-    pub body: String,
-    /// Whether this action mutates user config/state when applied.
-    pub mutating: bool,
-}
-
 /// Onboarding startup command classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2106,143 +1869,6 @@ pub struct OnboardingDraftSetup {
     pub session_import_reviewed: bool,
     /// Whether plugin setup has been reviewed.
     pub plugins_reviewed: bool,
-}
-
-impl OnboardingDraftSetup {
-    /// Toggle a provider selection.
-    pub fn toggle_provider(&mut self, provider: &str) {
-        if !self.providers.remove(provider) {
-            self.providers.insert(provider.to_owned());
-        }
-    }
-
-    /// Toggle an auth profile/subscription selection.
-    pub fn toggle_auth_profile(&mut self, profile: &str) {
-        if !self.auth_profiles.remove(profile) {
-            self.auth_profiles.insert(profile.to_owned());
-        }
-    }
-
-    /// Set the selected default model profile.
-    pub fn set_model_profile(&mut self, profile: &str) {
-        self.model_profile = Some(profile.to_owned());
-    }
-
-    /// Cycle the deterministic onboarding permission preset.
-    pub fn cycle_permission_preset(&mut self) {
-        let next = if self.permission_preset.is_none()
-            || self.permission_preset.as_deref() == Some("autonomous")
-        {
-            "cautious"
-        } else if self.permission_preset.as_deref() == Some("balanced") {
-            "autonomous"
-        } else {
-            "balanced"
-        };
-        self.permission_preset = Some(next.to_owned());
-    }
-}
-
-/// Reconciliation result after setup apply.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetupApplyReconciliation {
-    /// Whether the stored draft contains any choices.
-    pub draft_present: bool,
-    /// Config summary after apply.
-    pub config_summary: SetupConfigSummary,
-    /// Secure import reconciliation based on actual auth config.
-    pub secure_import_reconciliation: SecureImportReconciliation,
-}
-
-/// Generate setup-plan review actions from draft choices and secure import plans.
-///
-/// `launch_ready` only requires a configured or drafted provider; model and authentication are
-/// not checked.
-#[must_use]
-pub fn generate_setup_plan_from_draft(
-    draft: &OnboardingDraftSetup,
-    secure_import_plans: &[SecureCredentialImportPlan],
-    config_summary: &SetupConfigSummary,
-) -> SetupPlanReview {
-    let mut actions = Vec::new();
-    for provider in &draft.providers {
-        actions.push(SetupPlanAction {
-            section_id: SetupSectionId::Providers,
-            kind: format!("provider:{provider}"),
-            title: format!("Configure provider {provider}"),
-            body: "Persist provider selection through config/domain services when applying setup."
-                .to_owned(),
-            mutating: true,
-        });
-    }
-    for profile in &draft.auth_profiles {
-        actions.push(SetupPlanAction {
-            section_id: SetupSectionId::SecureVault,
-            kind: format!("auth-profile:{profile}"),
-            title: format!("Configure auth profile {profile}"),
-            body: "Persist secure auth profile references without storing raw secret values."
-                .to_owned(),
-            mutating: true,
-        });
-    }
-    if let Some(profile) = &draft.model_profile {
-        actions.push(SetupPlanAction {
-            section_id: SetupSectionId::Models,
-            kind: format!("model-profile:{profile}"),
-            title: format!("Select model profile {profile}"),
-            body: "Persist model profile/default through TOML-backed config APIs.".to_owned(),
-            mutating: true,
-        });
-    }
-    if let Some(preset) = &draft.permission_preset {
-        actions.push(SetupPlanAction {
-            section_id: SetupSectionId::Permissions,
-            kind: format!("permission-preset:{preset}"),
-            title: format!("Use {preset} permission preset"),
-            body: "Persist the selected permission behavior through permission/config services."
-                .to_owned(),
-            mutating: true,
-        });
-    }
-    if draft.session_import_reviewed {
-        actions.push(SetupPlanAction {
-            section_id: SetupSectionId::Imports,
-            kind: "session-import-reviewed".to_owned(),
-            title: "Record session import review".to_owned(),
-            body:
-                "Record that import sources were reviewed without replaying or repairing sessions."
-                    .to_owned(),
-            mutating: true,
-        });
-    }
-    if draft.plugins_reviewed {
-        actions.push(SetupPlanAction {
-            section_id: SetupSectionId::Plugins,
-            kind: "plugins-reviewed".to_owned(),
-            title: "Record plugin review".to_owned(),
-            body: "Record plugin review while leaving canonical plugin state in config/plugin services."
-                .to_owned(),
-            mutating: true,
-        });
-    }
-    for plan in secure_import_plans {
-        actions.push(SetupPlanAction {
-            section_id: SetupSectionId::SecureVault,
-            kind: format!("secure-import-preview:{}", plan.auth_profile),
-            title: format!("Securely import {}", plan.env_var),
-            body: "Preview secure import into sshenv; raw secret values are never stored here."
-                .to_owned(),
-            mutating: false,
-        });
-    }
-    let launch_ready = config_summary
-        .capabilities
-        .contains(&SetupConfigCapability::ProviderSelection)
-        || !draft.providers.is_empty();
-    SetupPlanReview {
-        actions,
-        launch_ready,
-    }
 }
 
 /// Deterministic onboarding question.
@@ -2625,38 +2251,6 @@ pub fn setup_readiness_report(
     }
 }
 
-/// Final setup plan review model.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetupPlanReview {
-    /// Actions to show before apply/launch.
-    pub actions: Vec<SetupPlanAction>,
-    /// Whether launch is available without more required setup.
-    pub launch_ready: bool,
-}
-
-impl SetupPlanReview {
-    /// Return a launch/start-session action when setup is ready enough.
-    #[must_use]
-    pub fn launch_action(&self) -> Option<SetupPlanAction> {
-        self.launch_ready.then(|| SetupPlanAction {
-            section_id: SetupSectionId::Launch,
-            kind: "launch".to_owned(),
-            title: "Launch Bcode".to_owned(),
-            body: "Your setup is ready enough to start using Bcode.".to_owned(),
-            mutating: false,
-        })
-    }
-}
-
-/// Result of recording a setup plan with [`SettingsStore::apply_setup_plan`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppliedSetupPlan {
-    /// Mutating actions that were recorded as applied, but not carried out.
-    pub applied_actions: Vec<SetupPlanAction>,
-    /// Skipped non-mutating actions such as launch prompts.
-    pub skipped_actions: Vec<SetupPlanAction>,
-}
-
 /// Onboarding/settings shell mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2674,45 +2268,6 @@ pub fn settings_experience_mode(progress: Option<&OnboardingProgress>) -> Settin
         SettingsExperienceMode::ControlCenter
     } else {
         SettingsExperienceMode::FirstRunOnboarding
-    }
-}
-
-/// Generate a conservative setup plan from the reconciled setup state and recommendations.
-///
-/// `launch_ready` only requires that no section is blocked, as in [`setup_readiness_report`].
-#[must_use]
-pub fn generate_setup_plan(
-    sections: &[ReconciledSetupSection],
-    recommendations: &[SetupRecommendation],
-) -> SetupPlanReview {
-    let blocked = sections
-        .iter()
-        .any(|section| section.status == SetupSectionStatus::Blocked);
-    let readiness = setup_readiness_report(sections, recommendations);
-    let mut actions = recommendations
-        .iter()
-        .filter(|recommendation| recommendation.dismissed_at_ms.is_none())
-        .map(|recommendation| SetupPlanAction {
-            section_id: setup_section_id_from_str(&recommendation.section_id)
-                .unwrap_or(SetupSectionId::Welcome),
-            kind: recommendation.kind.clone(),
-            title: recommendation.title.clone(),
-            body: recommendation.body.clone(),
-            mutating: true,
-        })
-        .collect::<Vec<_>>();
-    if !blocked && actions.is_empty() {
-        actions.push(SetupPlanAction {
-            section_id: SetupSectionId::Launch,
-            kind: "launch".to_owned(),
-            title: "Launch Bcode".to_owned(),
-            body: "Your setup is ready enough to start using Bcode.".to_owned(),
-            mutating: false,
-        });
-    }
-    SetupPlanReview {
-        actions,
-        launch_ready: !blocked && readiness.launch_ready,
     }
 }
 
@@ -3686,65 +3241,6 @@ mod tests {
     }
 
     #[test]
-    fn setup_plan_from_draft_applies_and_reconciles_state() {
-        let temp = tempfile::tempdir().expect("temp dir should be created");
-        let store = SettingsStore::from_settings_db_path(temp.path().join("settings.db"));
-        let draft = OnboardingDraftSetup {
-            providers: BTreeSet::from(["openai-compatible".to_owned()]),
-            auth_profiles: BTreeSet::from(["default".to_owned()]),
-            model_profile: Some("default".to_owned()),
-            permission_preset: Some("balanced".to_owned()),
-            session_import_reviewed: true,
-            plugins_reviewed: true,
-        };
-        let config = bcode_config::BcodeConfig::default();
-        let plan =
-            generate_setup_plan_from_draft(&draft, &[], &SetupConfigSummary::from_config(&config));
-        let applied = store
-            .apply_setup_plan(&plan, 900)
-            .expect("plan should apply");
-        let reconciliation = store
-            .reconcile_setup_apply(&config)
-            .expect("reconciliation should load");
-
-        assert!(plan.launch_ready);
-        assert_eq!(applied.applied_actions.len(), plan.actions.len());
-        assert!(!reconciliation.draft_present);
-        assert!(
-            store
-                .control_state("setup.last_applied_plan")
-                .expect("control state should load")
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn onboarding_draft_setup_persists_provider_auth_model_and_permissions() {
-        let temp = tempfile::tempdir().expect("temp dir should be created");
-        let store = SettingsStore::from_settings_db_path(temp.path().join("settings.db"));
-
-        let draft = store
-            .toggle_draft_provider("openai-compatible", 10)
-            .expect("provider should toggle");
-        assert!(draft.providers.contains("openai-compatible"));
-        let draft = store
-            .toggle_draft_auth_profile("default", 11)
-            .expect("auth profile should toggle");
-        assert!(draft.auth_profiles.contains("default"));
-        let draft = store
-            .select_draft_model_profile("default", 12)
-            .expect("model profile should persist");
-        assert_eq!(draft.model_profile.as_deref(), Some("default"));
-        let draft = store
-            .cycle_draft_permission_preset(13)
-            .expect("permission preset should cycle");
-        assert_eq!(draft.permission_preset.as_deref(), Some("cautious"));
-
-        let reloaded = store.onboarding_draft_setup().expect("draft should reload");
-        assert_eq!(reloaded, draft);
-    }
-
-    #[test]
     fn secure_credential_story_panel_never_contains_secret_values() {
         let entries = vec![DetectionCacheEntry {
             detector: "environment".to_owned(),
@@ -3773,23 +3269,14 @@ mod tests {
     }
 
     #[test]
-    fn secure_import_plans_never_include_secret_values_and_reconcile_post_import() {
+    fn secure_import_plans_never_include_secret_values() {
         let vars = BTreeMap::from([("OPENAI_API_KEY".to_owned(), "sk-secret-value".to_owned())]);
         let snapshot = detect_setup_environment_from_vars(&vars, 950);
         let plans = secure_import_plans_from_detection(&snapshot.entries);
         let encoded = serde_json::to_string(&plans).expect("plans should encode");
-        let auth_detection = AuthSecurityDetection {
-            sshenv_available: true,
-            device_seal_requested: true,
-            sshenv_profiles: BTreeSet::from(["openai".to_owned()]),
-        };
-        let reconciliation = reconcile_secure_import_plans(&plans, &auth_detection);
-
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].env_var, "OPENAI_API_KEY");
         assert!(!encoded.contains("sk-secret-value"));
-        assert!(reconciliation.imported_profiles.contains("openai"));
-        assert!(reconciliation.pending_profiles.is_empty());
     }
 
     #[test]
@@ -3828,7 +3315,7 @@ mod tests {
     }
 
     #[test]
-    fn section_completion_skip_and_recommendation_dismissal_persist() {
+    fn section_skip_and_recommendation_dismissal_persist() {
         let temp = tempfile::tempdir().expect("temp dir should be created");
         let store = SettingsStore::from_settings_db_path(temp.path().join("settings.db"));
         let recommendation = SetupRecommendation {
@@ -3844,9 +3331,6 @@ mod tests {
         };
 
         store
-            .complete_onboarding_section(SetupSectionId::Models, 901)
-            .expect("section completion should persist");
-        store
             .skip_onboarding_section(SetupSectionId::Imports, 902)
             .expect("section skip should persist");
         store
@@ -3859,51 +3343,10 @@ mod tests {
 
         let sections = store.onboarding_sections().expect("sections should load");
         assert!(sections.iter().any(|section| {
-            section.section_id == "models"
-                && section.status == SetupSectionStatus::Complete.as_str()
-        }));
-        assert!(sections.iter().any(|section| {
             section.section_id == "imports"
                 && section.status == SetupSectionStatus::Skipped.as_str()
         }));
         assert_eq!(dismissed.dismissed_at_ms, Some(903));
-    }
-
-    #[test]
-    fn setup_plan_apply_records_mutating_actions_and_skips_launch() {
-        let temp = tempfile::tempdir().expect("temp dir should be created");
-        let store = SettingsStore::from_settings_db_path(temp.path().join("settings.db"));
-        let plan = SetupPlanReview {
-            actions: vec![
-                SetupPlanAction {
-                    section_id: SetupSectionId::SecureVault,
-                    kind: "secure_env_secret".to_owned(),
-                    title: "Secure detected key".to_owned(),
-                    body: "Move it to secure storage.".to_owned(),
-                    mutating: true,
-                },
-                SetupPlanAction {
-                    section_id: SetupSectionId::Launch,
-                    kind: "launch".to_owned(),
-                    title: "Launch Bcode".to_owned(),
-                    body: "Start using Bcode.".to_owned(),
-                    mutating: false,
-                },
-            ],
-            launch_ready: true,
-        };
-
-        let applied = store
-            .apply_setup_plan(&plan, 1_000)
-            .expect("plan should apply");
-        let state = store
-            .control_state("setup.applied.secure_env_secret")
-            .expect("control state should load")
-            .expect("control state should exist");
-
-        assert_eq!(applied.applied_actions.len(), 1);
-        assert_eq!(applied.skipped_actions.len(), 1);
-        assert_eq!(state.value["section_id"], "secure_vault");
     }
 
     #[test]
@@ -3992,47 +3435,6 @@ mod tests {
                 .expect("report should exist"),
             report
         );
-    }
-
-    #[test]
-    fn setup_plan_review_exposes_launch_action() {
-        let plan = SetupPlanReview {
-            actions: Vec::new(),
-            launch_ready: true,
-        };
-
-        let action = plan.launch_action().expect("launch action should exist");
-
-        assert_eq!(action.kind, "launch");
-        assert!(!action.mutating);
-    }
-
-    #[test]
-    fn setup_plan_review_uses_recommendations_and_launch_state() {
-        let blocked_sections = vec![ReconciledSetupSection {
-            section_id: SetupSectionId::SecureVault,
-            status: SetupSectionStatus::Blocked,
-            visited: true,
-        }];
-        let recommendation = SetupRecommendation {
-            recommendation_id: "secure-openai-env".to_owned(),
-            section_id: SetupSectionId::SecureVault.as_str().to_owned(),
-            kind: "secure_env_secret".to_owned(),
-            status: SetupSectionStatus::Recommended.as_str().to_owned(),
-            priority: 100,
-            title: "Secure detected OpenAI key".to_owned(),
-            body: "Move this detected key into secure storage.".to_owned(),
-            created_at_ms: 800,
-            dismissed_at_ms: None,
-        };
-
-        let blocked_plan = generate_setup_plan(&blocked_sections, &[recommendation]);
-        assert!(!blocked_plan.launch_ready);
-        assert_eq!(blocked_plan.actions[0].kind, "secure_env_secret");
-
-        let launch_plan = generate_setup_plan(&[], &[]);
-        assert!(launch_plan.launch_ready);
-        assert_eq!(launch_plan.actions[0].kind, "launch");
     }
 
     #[test]

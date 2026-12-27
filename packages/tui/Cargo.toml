@@ -52,7 +52,6 @@ bcode_tui_components = { workspace = true, features = [
     "permission",
     "plugin-visual",
     "session-ui",
-    "setup",
     "source-viewer",
     "transcript",
 ] }
@@ -121,7 +120,6 @@ bcode_filesystem_plugin = { workspace = true, features = ["tui"] }
 bcode_git_plugin        = { workspace = true, features = ["tui"] }
 bcode_hello_plugin      = { workspace = true }
 bcode_model_catalog     = { workspace = true }
-bcode_openai_compatible_provider_plugin = { workspace = true }
 bcode_page_plugin       = { workspace = true }
 bcode_question_plugin   = { workspace = true, features = ["tui"] }
 bcode_server            = { workspace = true }

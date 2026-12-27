@@ -28,8 +28,6 @@ pub mod permission;
 pub mod plugin_visual;
 #[cfg(feature = "session-ui")]
 pub mod session_ui;
-#[cfg(feature = "setup")]
-pub mod setup;
 #[cfg(feature = "source-preview")]
 pub mod source_preview;
 #[cfg(feature = "source-viewer")]

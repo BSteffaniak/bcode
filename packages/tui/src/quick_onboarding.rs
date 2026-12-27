@@ -50,7 +50,7 @@ pub enum QuickOnboardingOutcome {
         /// Enrolled authentication profile reference.
         profile: String,
     },
-    /// Open the existing advanced setup board.
+    /// Open the setup with all its steps.
     Advanced,
     /// Close without selecting or enrolling.
     Close,

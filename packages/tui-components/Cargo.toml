@@ -44,7 +44,6 @@ all = [
     "permission",
     "plugin-visual",
     "session-ui",
-    "setup",
     "source-preview",
     "source-viewer",
     "terminal-viewer",
@@ -83,7 +82,6 @@ session-ui = [
     "dep:bmux_keyboard",
     "dep:bmux_text_edit",
 ]
-setup = []
 source-preview = ["source-viewer", "dep:unicode-width"]
 source-viewer = ["bmux_tui_components/source-viewer"]
 syntax = [
