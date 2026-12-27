@@ -254,15 +254,17 @@ bcode cancel ID            # do not go on; so do Esc and /stop in the terminal
 * **Other daemons**, as of a newer build beside an older one, show the same waits, and cancelling
   there works too. When a session got a message through another daemon, its history tells: the wait
   is dropped and the agent is not asked.
-* **All at once.** `go-on --all` tells every agent that a limit stopped to go on, whether its session
-  waits, gave up, or does not go on by itself. It keeps them apart too, so many agents take some
-  minutes, and tells which have the message, and why others do not. One that went on meanwhile, or
-  whose wait somebody cancelled meanwhile, gets no message; with `--json`, `went_on` tells which it
-  was. `--text TEXT` or `--stdin` replaces what they are told. An agent that ended normally, whose
-  wait you cancelled or that got a message since is left alone. `bcode machine go-on` does this on
-  [machines](../plugins/machines-plugin/README.md#usage-limits). Agents that were stopped before Bcode
-  recorded limits are not known to it; send them a message. One that did not go on is forgotten a
-  week after the reset, or when you `bcode cancel` it.
+* **All at once.** `go-on --all` tells every agent that a limit stopped to go on, whether its
+  session waits, gave up, or does not go on by itself. It keeps them apart too, so many agents take
+  some minutes, and tells which have the message, and why others do not. One that went on meanwhile,
+  or whose wait somebody cancelled meanwhile, gets no message; with `--json`, `went_on` tells which
+  it was. `--text TEXT` or `--stdin` replaces what they are told. Each such text arrives, or the
+  command says that it was not sent, with `text_sent` in `--json`. When a message to go on is queued
+  already, another one is queued only for a text that is new, and the daemon sends none of its own.
+  An agent that ended normally, whose wait you cancelled or that got a message since is left alone.
+  `bcode machine go-on` does this on [machines](../plugins/machines-plugin/README.md#usage-limits).
+  Agents that were stopped before Bcode recorded limits are not known to it; send them a message.
+  One that did not go on is forgotten a week after the reset, or when you `bcode cancel` it.
 * **Child sessions do not wait.** The turn's outcome goes to the parent, which decides what to do.
 
 To leave going on to you, set this. It counts from the next start of the daemon:

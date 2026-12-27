@@ -343,6 +343,10 @@ struct OneWentOn {
     went_on: bool,
     #[serde(default)]
     problem: Option<String>,
+    /// Whether it got the text that the user gave. Nothing when there was none, or from an older
+    /// Bcode.
+    #[serde(default)]
+    text_sent: Option<bool>,
 }
 
 const fn yes() -> bool {
@@ -381,6 +385,15 @@ fn went_on(output: &str) -> Option<Result<String, String>> {
         1 => "one agent goes on".to_owned(),
         count => format!("{count} agents go on"),
     };
+    let without_text = (answer.sessions.iter())
+        .filter(|one| one.went_on && one.text_sent == Some(false))
+        .map(|one| {
+            let id = printable(&one.session_id);
+            format!(
+                "\n{id}: went on meanwhile, without your message; send it with `bcode machine send`"
+            )
+        });
+    let words = words + &without_text.collect::<String>();
     Some(if problems.is_empty() {
         Ok(words)
     } else {

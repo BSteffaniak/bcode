@@ -839,12 +839,12 @@ bcode machine go-on --all                        # every agent that a limit stop
 bcode machine go-on 'bm*' --text "Go on. The branch was renamed to web."
 ```
 
-It tells for each machine how many agents go on, and why others do not. Agents that ended normally, and
-those whose wait somebody cancelled, are left alone. The agents of one sign-in on a machine start 15
-seconds apart. A machine that is off for the limit is started first, for its usual number of hours, unless
-you stop it meanwhile. In the control panel it is `shift+u`, for the selected machine or the marked ones.
-The machines need a Bcode that knows `bcode session go-on --all`; an older one is reported. Going on
-before the reset can spend paid extra usage, if the account allows that.
+It tells for each machine how many agents go on, why others do not, and which of them went on without your
+text. Agents that ended normally, and those whose wait somebody cancelled, are left alone. The agents of
+one sign-in on a machine start 15 seconds apart. A machine that is off for the limit is started first, for
+its usual number of hours, unless you stop it meanwhile. In the control panel it is `shift+u`, for the
+selected machine or the marked ones. The machines need a Bcode that knows `bcode session go-on --all`; an
+older one is reported. Going on before the reset can spend paid extra usage, if the account allows that.
 
 `bcode machine status` shows until when such a machine is off, and `bcode machine wait` waits on.
 

@@ -204,6 +204,14 @@ fn it_is_told_which_agents_go_on_and_why_others_do_not() {
         told(&[good.clone(), cancelled.to_owned()]),
         Ok("one agent goes on".to_owned())
     );
+    // One was faster than the text that the user gave.
+    let without = r#"{"session_id":"w","went_on":true,"problem":null,"text_sent":false}"#;
+    let told_without = told(&[good.clone(), without.to_owned()]).expect("they go on");
+    assert!(
+        told_without.starts_with("2 agents go on\nw: ")
+            && told_without.contains("without your message"),
+        "{told_without}"
+    );
     let failed = ended(&list(&[good, session("\"its tool is not signed in\"")]), 1);
     assert_eq!(
         failed,

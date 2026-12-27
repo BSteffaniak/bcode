@@ -858,6 +858,7 @@ pub async fn go_on(options: GoOnOptions) -> Result<(), CliError> {
     if text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err(failed("there is no text to send"));
     }
+    let has_text = text.is_some();
     let text = text.as_deref().unwrap_or(bcode_server::GO_ON);
     let limited = limited_sessions(options.session_id).await?;
     if let (Some(session_id), true) = (options.session_id, limited.is_empty()) {
@@ -878,18 +879,20 @@ pub async fn go_on(options: GoOnOptions) -> Result<(), CliError> {
         let went_on = matches!(told, Ok(GoesOn::Has | GoesOn::Queued | GoesOn::ByItself));
         let problem = told.as_ref().err().map(ToString::to_string);
         failures += usize::from(problem.is_some());
+        // Of a failure the problem tells.
+        let text_sent = (told.as_ref().ok())
+            .filter(|_| has_text)
+            .map(|told| matches!(told, GoesOn::Has | GoesOn::Queued));
         if !options.json {
-            let words = match &told {
-                Ok(GoesOn::Has) => "goes on",
-                Ok(GoesOn::Queued) => "goes on as soon as its agent can take a message",
-                Ok(GoesOn::ByItself) => "went on meanwhile",
-                Ok(GoesOn::Cancelled) => "stays stopped, as its wait was cancelled meanwhile",
-                Err(_) => problem.as_deref().unwrap_or_default(),
-            };
+            let words = told.map_or_else(
+                |error| error.to_string(),
+                |told| told.words(session_id, has_text),
+            );
             println!("{session_id}  {words}");
         }
         sessions.push(serde_json::json!({
             "session_id": session_id, "went_on": went_on, "queued": queued, "problem": problem,
+            "text_sent": text_sent,
         }));
     }
     if options.json {
@@ -913,6 +916,21 @@ enum GoesOn {
     ByItself,
     /// Somebody cancelled its wait, so that it gets no message.
     Cancelled,
+}
+
+impl GoesOn {
+    /// What to say of `session_id`, for which the user may have given a text.
+    fn words(&self, session_id: SessionId, has_text: bool) -> String {
+        match self {
+            Self::Has => "goes on".to_owned(),
+            Self::Queued => "goes on as soon as its agent can take a message".to_owned(),
+            Self::ByItself if has_text => format!(
+                "went on meanwhile, without your message; send it with `bcode send {session_id}`"
+            ),
+            Self::ByItself => "went on meanwhile".to_owned(),
+            Self::Cancelled => "stays stopped, as its wait was cancelled meanwhile".to_owned(),
+        }
+    }
 }
 
 /// The sessions that a usage limit stopped, or only `session_id`.
@@ -1406,6 +1424,18 @@ mod tests {
             Err(bcode_client::ClientError::Server { code, .. })
                 if code == "managed_session_stale_owner"
         ));
+    }
+
+    #[test]
+    fn a_text_that_was_not_sent_is_told() {
+        let session = SessionId::new();
+        let said = GoesOn::ByItself.words(session, true);
+        assert!(
+            said.contains("without your message")
+                && said.contains(&format!("bcode send {session}")),
+            "{said}"
+        );
+        assert_eq!(GoesOn::ByItself.words(session, false), "went on meanwhile");
     }
 
     #[test]
