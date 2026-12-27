@@ -45,7 +45,8 @@ pub const FEEDBACK_AGENT_PROTOCOL_VERSION: u32 = 4;
 /// Feedback items gain `reporter`, `fingerprint`,
 /// `occurrence_summary`, `merged_into`, `suspected_regression` and `occurrences`, and may have
 /// the `merged` status, which earlier versions cannot decode: sessions negotiated below this
-/// version never receive merged items or statuses they do not know.
+/// version never receive statuses they do not know. Lists leave items with such a status out,
+/// reading one fails, and a request that changed one returns it as `dismissed`.
 pub const FEEDBACK_REPORT_PROTOCOL_VERSION: u32 = 5;
 
 /// First protocol version with [`ToolPolicy::HostConfirmed`]; an application must not
@@ -577,7 +578,8 @@ pub enum BridgeResponse {
     Imported {
         /// The session.
         session: SessionSummary,
-        /// What the import could not carry over.
+        /// What the import could not carry over; not repeated when identical content is imported
+        /// again.
         warnings: Vec<String>,
     },
     /// A command line.
