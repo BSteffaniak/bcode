@@ -57,7 +57,7 @@ pub struct WorktreeListResponse {
     pub repo_root: PathBuf,
     /// Current worktree path for the discovery cwd.
     pub current_worktree: PathBuf,
-    /// Registered worktrees.
+    /// Registered worktrees whose directory still exists.
     pub worktrees: Vec<WorktreeInfo>,
 }
 
