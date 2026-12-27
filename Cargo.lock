@@ -1532,6 +1532,8 @@ dependencies = [
  "bcode_xray_plugin",
  "bmux_plugin_runtime",
  "bmux_plugin_sdk",
+ "bmux_pty",
+ "bmux_terminal_grid",
  "futures 0.3.34",
  "hex",
  "jsonschema",
