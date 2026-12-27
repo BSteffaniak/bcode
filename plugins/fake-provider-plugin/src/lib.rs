@@ -9,6 +9,7 @@ mod diagnostics;
 mod xray_tests;
 
 mod artifact_references;
+pub mod auth;
 mod compaction_control;
 mod compaction_fixture;
 mod judgement;
@@ -30,6 +31,7 @@ use bcode_model::{
 };
 use bcode_model_provider_runtime::ProviderOutputPositionAllocator;
 use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError, PluginError, activation};
+use bcode_provider_auth_models::auth_contract;
 use bmux_plugin_sdk::ServiceCancellation;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
@@ -263,6 +265,7 @@ impl Plugin for FakeProviderPlugin {
         d.provide::<dyn ModelProvider>()
             .provide::<dyn provider_contract::v1::JudgementModelProvider>()
             .provide::<dyn verification_contract::v1::JudgementVerification>()
+            .provide::<dyn auth_contract::v1::Auth>()
             .extend::<activation::point::Point>();
     }
 
@@ -3455,10 +3458,17 @@ impl ModelProvider for FakeProviderPlugin {
         std::future::ready(Ok(native_web_search(&request)))
     }
 
+    fn startup_model_choices(
+        &self,
+        _cx: &Call,
+        request: bcode_model::StartupRecommendationRequest,
+    ) -> impl Future<Output = author::Result<bcode_model::StartupModelChoicesResponse>> + Send {
+        std::future::ready(Ok(auth::startup_model_choices(&request)))
+    }
+
     bcode_plugin_sdk::unsupported_model_operations!(
         startup_readiness,
         startup_recommendation,
-        startup_model_choices,
         history_capabilities,
         list_history_page,
         load_history_snapshot,
@@ -3487,6 +3497,10 @@ bcode_plugin_sdk::declared_plugin!(
         (
             verification_contract::SERVICE_DESCRIPTOR,
             bcode_model::judgement_bpdl::SERVICE_PACKAGES
+        ),
+        (
+            auth_contract::SERVICE_DESCRIPTOR,
+            bcode_provider_auth_models::auth_bpdl::SERVICE_PACKAGES
         ),
     ],
 );

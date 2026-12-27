@@ -18,6 +18,12 @@ description  = "Deterministic judgement credential verification for contract tes
 interface_id = "judgement-verification/v1"
 name         = "Fake Judgement Verification"
 
+[[services]]
+class        = "service"
+description  = "Offline sign-in that accepts or refuses a pasted token, for tests"
+interface_id = "auth/v1"
+name         = "Fake Authentication"
+
 [concurrency]
 type = "concurrent"
 
