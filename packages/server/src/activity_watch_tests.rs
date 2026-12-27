@@ -1044,6 +1044,67 @@ async fn glance_batch_reads_derived_state_and_isolates_missing_sessions() {
 }
 
 #[tokio::test]
+async fn a_glance_tells_whether_an_external_agent_goes_on_after_its_limit() {
+    use bcode_harness_models as harness;
+    use bcode_session_models::SessionGlanceOutcome;
+    let (state, id, _owner) = fixture().await;
+    let outcome = || async {
+        let batch = crate::session_glance::glance_batch(&state, &[id]).await;
+        let glance = batch.entries[0].glance.as_ref().unwrap();
+        glance.work.outcome.clone()
+    };
+    let limit = harness::HarnessObservation {
+        observation_id: "limit".into(),
+        session_id: id.to_string(),
+        generation: 1,
+        native_correlations: Vec::new(),
+        completeness: harness::HarnessCompleteness::Complete,
+        kind: harness::HarnessUsageLimit {
+            resets_at_ms: Some(5_000_000),
+            window: None,
+        }
+        .observation(),
+    };
+    let sign_in = harness::HarnessAuthBinding {
+        provider_id: "fake".into(),
+        profile: "a".into(),
+        credential_namespace: "/fake".into(),
+        custody: harness::HarnessAuthCustody::NativeManaged,
+    };
+    assert_eq!(outcome().await, None);
+    for goes_on in [true, false] {
+        state.usage_limits.configure(None, goes_on, true);
+        let page = std::slice::from_ref(&limit);
+        (state.usage_limits).observed(id, &sign_in, page, None, 1_000_000);
+        let waits = SessionGlanceOutcome::UsageLimit {
+            reason: None,
+            until_ms: Some(5_000_000),
+            goes_on,
+        };
+        assert_eq!(outcome().await, Some(waits));
+        // Its history told why the turn ended, which stays.
+        let wait = state.usage_limits.waiting(id).unwrap();
+        let reason = Some("weekly limit".to_owned());
+        let before = SessionGlanceOutcome::UsageLimit {
+            reason: reason.clone(),
+            until_ms: None,
+            goes_on: false,
+        };
+        assert_eq!(
+            crate::session_glance::limited(Some(before), &wait),
+            SessionGlanceOutcome::UsageLimit {
+                reason,
+                until_ms: Some(5_000_000),
+                goes_on,
+            }
+        );
+        assert!(state.usage_limits.cancel(id));
+        assert_eq!(outcome().await, None);
+        state.usage_limits.forget(id);
+    }
+}
+
+#[tokio::test]
 async fn glance_watch_scope_pushes_committed_previews() {
     let (state, id, owner) = fixture().await;
     let handle = state

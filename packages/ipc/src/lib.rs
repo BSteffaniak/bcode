@@ -176,7 +176,9 @@ const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
 /// Version 79 adds listing, reading, stopping and leaving behind a session's background jobs.
 /// Version 80 adds the session whose skills are listed or described.
 /// Version 81 adds structured generations that name their model.
-pub const CURRENT_PROTOCOL_VERSION: u16 = 81;
+/// Version 82 adds sessions that wait for a usage limit to activity, and the operations that list
+/// them, let them go on and cancel their wait.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 82;
 
 /// Durable session-storage writer epoch expected by this IPC build.
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
@@ -4234,7 +4236,8 @@ mod tests {
             panic!("typed discovery response");
         };
         assert_eq!(actual, page);
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 81);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 82);
+        assert_ne!(ProtocolVersion(81), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(80), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(79), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(78), ProtocolVersion::current());

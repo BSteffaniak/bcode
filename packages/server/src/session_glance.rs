@@ -9,7 +9,7 @@ use crate::ServerState;
 use bcode_session_models::{
     MAX_SESSION_GLANCE_CHILD_PROBE, SessionActivityCoverage, SessionActivityState,
     SessionChildQuery, SessionGlance, SessionGlanceChildren, SessionGlanceEntry,
-    SessionGlanceModel, SessionId, SessionProgressObservation,
+    SessionGlanceModel, SessionGlanceOutcome, SessionId, SessionProgressObservation,
     application::SessionApplicationFailure as Failure,
 };
 
@@ -110,6 +110,10 @@ pub async fn glance(state: &ServerState, session_id: SessionId) -> Result<Sessio
     if let Some(limit) = limit {
         work.outcome = Some(limit);
     }
+    // An external agent that waits for its reset. Its history only tells that the limit ended a turn.
+    if let Some(wait) = state.usage_limits.waiting(session_id) {
+        work.outcome = Some(limited(work.outcome.take(), &wait));
+    }
     let (model, usage, preview) = projection.map_or((None, None, None), |projection| {
         let model = projection.model_id.map(|model_id| SessionGlanceModel {
             display_name: state.startup_config.model_selection_display_name(
@@ -164,5 +168,24 @@ pub async fn glance_batch(
     bcode_session_models::SessionGlanceBatch {
         entries: glance_entries(state, ids).await,
         observed_at_ms: crate::current_time_ms(),
+    }
+}
+
+/// What is told of a session that waits as `wait` says, instead of the `outcome` of its last turn.
+pub fn limited(
+    outcome: Option<SessionGlanceOutcome>,
+    wait: &crate::usage_limits::LimitWait,
+) -> SessionGlanceOutcome {
+    let reason = match outcome {
+        Some(
+            SessionGlanceOutcome::UsageLimit { reason, .. }
+            | SessionGlanceOutcome::Failed { reason },
+        ) => reason,
+        _ => None,
+    };
+    SessionGlanceOutcome::UsageLimit {
+        reason,
+        until_ms: wait.resets_at_ms,
+        goes_on: wait.continues_at_ms.is_some(),
     }
 }
