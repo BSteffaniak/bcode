@@ -76,7 +76,9 @@ pub struct QuestionSnapshot {
     /// Selected option indices for unambiguous renderer presentation.
     #[serde(default)]
     pub selected_option_indices: Vec<Vec<usize>>,
-    /// Current validation error, when submission is not yet valid.
+    /// Current validation error, from a refused submission or an oversized custom answer.
+    ///
+    /// An oversized answer does not block submission, which then uses the last accepted text.
     #[serde(default)]
     pub validation_error: Option<String>,
     /// Current focus target.
