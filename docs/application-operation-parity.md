@@ -25,7 +25,7 @@ This describes returned-error classification, not complete command parity: signa
 
 ## Local plugin CLI behavior and evidence
 
-`plugin list` and local `plugin services` inspect selected manifests without loading native libraries. `plugin check` loads selected native plugins and executes activation/deactivation callbacks; it is not a read-only manifest validator. Local `invoke`, `call`, and `publish` use a local plugin host. With `--daemon`, services/invoke/call/publish instead target the running host; combining `--daemon` with local `--root` is rejected rather than silently ignoring the roots.
+`plugin list` and local `plugin services` inspect selected manifests without loading native libraries. `plugin check` loads selected native plugins and executes activation/deactivation callbacks; it is not a read-only manifest validator. After the backends it does the same with each installed frontend, prints one result for each, and exits with status 1 if one does not load or its contracts do not fit; a problem of a frontend never hides another result. Local `invoke`, `call`, and `publish` use a local plugin host. With `--daemon`, services/invoke/call/publish instead target the running host; combining `--daemon` with local `--root` is rejected rather than silently ignoring the roots.
 
 Explicitly disabled plugins are excluded even when also listed as enabled. Current process tests verify that a disabled plugin with a missing library does not break list/services/check/publish, and that direct invocation by ID or interface fails without a success receipt. A selected plugin with a missing library remains discoverable, but check/invoke/call/publish fail with a native-library-load diagnostic and empty stdout.
 

@@ -75,8 +75,8 @@ variable:
   `BCODE_WORKTREE_BACKEND_ARTIFACT`, `BCODE_METRICS_BACKEND_ARTIFACT`: those plugins'
   backends, for the CLI process tests
 
-Each backend is also installed, as BMUX publishes plugins, in a discovery root of
-its own, published as the matching `BCODE_*_BACKEND_PLUGIN_ROOT`. Tests discover
+Each artifact is also installed, as BMUX publishes plugins, in a discovery root of
+its own, published as the matching `BCODE_*_PLUGIN_ROOT`. Tests discover
 that root (or link its plugin directory into theirs) rather than copying the
 library, so every test process loads the same file.
 

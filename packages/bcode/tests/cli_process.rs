@@ -3356,16 +3356,30 @@ fn plugin_discovery_fixture_with(root: &std::path::Path, declaration: &str) {
         "[plugins]\nenabled = [\"test.discovery\"]\n",
     )
     .unwrap();
-    let directory = root.join(discovery_artifact_dir(declaration));
+    install_discovery_artifact(root, declaration, "backend", '0');
+}
+
+/// Install `declaration` as an artifact of `component` whose library digest repeats `digit`.
+fn install_discovery_artifact(
+    root: &std::path::Path,
+    declaration: &str,
+    component: &str,
+    digit: char,
+) {
+    let digest = digit.to_string().repeat(64);
+    let directory = root.join(format!(
+        "test-plugins/test.discovery/{component}/{digest}-{}",
+        sha256_hex(declaration.as_bytes())
+    ));
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(directory.join("plugin.toml"), declaration).unwrap();
     std::fs::write(directory.join(DISCOVERY_FIXTURE_LIBRARY), b"not a library").unwrap();
     let receipt = serde_json::json!({
         "schema_version": 1,
         "plugin_id": "test.discovery",
-        "component": "backend",
+        "component": component,
         "artifact_id": "discovery-fixture",
-        "sha256": "0".repeat(64),
+        "sha256": digest,
         "declaration_sha256": sha256_hex(declaration.as_bytes()),
         "library": DISCOVERY_FIXTURE_LIBRARY,
         "declaration": "plugin.toml",
@@ -3375,7 +3389,7 @@ fn plugin_discovery_fixture_with(root: &std::path::Path, declaration: &str) {
             "metadata": {
                 "plugin_id": "test.discovery",
                 "version": "0.0.1",
-                "roles": ["backend"],
+                "roles": [component],
                 "required_capabilities": [],
                 "manifest_toml": declaration,
             },
@@ -4045,6 +4059,38 @@ fn plugin_service_help_discloses_failure_and_retry_semantics() {
             text.contains("does not imply rollback or that retrying is safe"),
             "{text}"
         );
+    }
+}
+
+#[test]
+fn plugin_check_reports_backends_despite_two_frontends_of_one_plugin() {
+    for json in [false, true] {
+        let mut args = vec!["plugin", "check", "--root", "test-plugins"];
+        if json {
+            args.push("--json");
+        }
+        let output = run_cli_with_fixture(&args, false, Stdio::piped(), |root| {
+            metrics_plugin_fixture(root);
+            // Discovery refuses two frontends of one plugin.
+            for digit in ['0', '1'] {
+                install_discovery_artifact(root, DISCOVERY_FIXTURE_DECLARATION, "frontend", digit);
+            }
+        });
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+        assert!(stdout.contains("bcode.metrics"), "{stdout}{stderr}");
+        assert!(
+            stderr.contains("plugin frontends have 1 problem"),
+            "{stderr}"
+        );
+        if json {
+            let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(rows[0]["status"], "ok");
+            assert_eq!(rows[1]["status"], "frontend_failed");
+        } else {
+            assert!(stdout.contains("\tFRONTEND FAILED\t"), "{stdout}");
+        }
     }
 }
 

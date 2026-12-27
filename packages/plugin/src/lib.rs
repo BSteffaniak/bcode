@@ -2172,14 +2172,31 @@ pub fn discover_plugins() -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
 pub fn discover_plugins_in_roots(
     roots: &[PathBuf],
 ) -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
+    discover_components_in_roots(roots, bmux_plugin_sdk::definition::ComponentRole::Backend)
+}
+
+/// Discover the frontend artifacts BMUX's packager installed in each root
+/// (`<root>/<plugin id>/frontend/<digests>/`), resolved as [`discover_plugins_in_roots`]
+/// resolves backends.
+///
+/// # Errors
+///
+/// Returns the errors of [`discover_plugins_in_roots`], for frontend artifacts.
+pub fn discover_frontends_in_roots(
+    roots: &[PathBuf],
+) -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
+    discover_components_in_roots(roots, bmux_plugin_sdk::definition::ComponentRole::Frontend)
+}
+
+fn discover_components_in_roots(
+    roots: &[PathBuf],
+    role: bmux_plugin_sdk::definition::ComponentRole,
+) -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
     let mut plugins = Vec::new();
     // Each registered plugin's library and declaration digests and artifact directory.
     let mut registered = BTreeMap::<String, (String, String, PathBuf)>::new();
     for root in roots {
-        let installed = bmux_plugin::discover_installed_components(
-            root,
-            bmux_plugin_sdk::definition::ComponentRole::Backend,
-        )?;
+        let installed = bmux_plugin::discover_installed_components(root, role)?;
         for artifact in installed.into_values() {
             if let Some((library, declaration, first)) = registered.get(&artifact.plugin_id) {
                 if *library == artifact.library_sha256
@@ -6547,6 +6564,23 @@ pub fn load_registered_plugin_with_config(
         backend: LoadedPluginBackend::SharedNative(Arc::new(instance)),
         config,
     })
+}
+
+/// Load a discovered native frontend artifact with caller-owned runtime authority.
+///
+/// # Errors
+/// Returns an error for missing authority, incompatible metadata or loading failure.
+pub fn load_registered_frontend_with_config(
+    plugin: &RegisteredPlugin,
+    config: ResolvedPluginConfig,
+) -> Result<LoadedPlugin, PluginLoadError> {
+    let library_path = check_registered_plugin_before_load(plugin)?;
+    load_native_component_with_config(
+        plugin.manifest.clone(),
+        &library_path,
+        config,
+        bcode_plugin_sdk::definition::ComponentRole::Frontend,
+    )
 }
 
 /// Load a shared definition with explicit serving runtime and activation authority.

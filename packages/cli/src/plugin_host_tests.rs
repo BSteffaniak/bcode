@@ -96,6 +96,92 @@ fn plugin_check_activates_each_selected_discovered_plugin() {
     assert_eq!(checked, ["example.hello"]);
 }
 
+/// The packaged hello frontend's installed plugin root.
+fn hello_frontend_root() -> PathBuf {
+    PathBuf::from(std::env::var_os("BCODE_HELLO_FRONTEND_PLUGIN_ROOT").expect(
+        "BCODE_HELLO_FRONTEND_PLUGIN_ROOT selects the installed hello frontend; package it with `python3 scripts/package-plugin-fixtures.py` (cargo nextest runs it)",
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_check_lists_an_installed_frontend_that_fits() {
+    let root = hello_frontend_root();
+    // Backend discovery, which decides what the daemon loads, does not see it.
+    assert_eq!(discovered_hello(&root), []);
+    let selection = plugin_selection_for_config(&hello_config());
+    let checks = check_installed_frontends(&selection, &[root]).await;
+    assert_eq!(checks, [FrontendCheck::Fits("example.hello".to_owned())]);
+    assert_eq!(checks[0].line(), "example.hello\tFRONTEND OK");
+    assert_eq!(
+        checks[0].json(),
+        serde_json::json!({
+            "plugin_id": "example.hello", "component": "frontend", "status": "ok",
+        })
+    );
+    assert!(frontend_checks_result(&checks).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_check_goes_on_after_a_frontend_that_does_not_load() {
+    use bcode_plugin_sdk::definition::FrontendLeftOutReason;
+    let fits = bcode_plugin::discover_frontends_in_roots(&[hello_frontend_root()])
+        .unwrap()
+        .remove(0);
+    let mut broken = fits.clone();
+    broken.manifest.id = "example.broken".to_owned();
+    broken.library_path = Some(hello_frontend_root().join("missing-library"));
+    let mut config = hello_config();
+    config.plugins.enabled.insert("example.broken".to_owned());
+    let checks =
+        check_selected_frontends(&plugin_selection_for_config(&config), vec![broken, fits]).await;
+    let [FrontendCheck::LeftOut(left_out), FrontendCheck::Fits(fits)] = checks.as_slice() else {
+        panic!("one result per frontend: {checks:?}")
+    };
+    assert_eq!(left_out.plugin_id, "example.broken");
+    assert!(matches!(
+        left_out.reason,
+        FrontendLeftOutReason::LoadFailed { .. }
+    ));
+    assert_eq!(fits, "example.hello");
+    assert_eq!(checks[0].json()["status"], "frontend_failed");
+    assert!(matches!(
+        frontend_checks_result(&checks),
+        Err(CliError::PluginFrontendsUnusable(1))
+    ));
+}
+
+#[test]
+fn plugin_check_reports_the_versions_of_a_left_out_frontend() {
+    use bcode_plugin_sdk::definition::{FrontendLeftOutReason, LeftOutFrontend};
+    let left_out = LeftOutFrontend {
+        plugin_id: "example.hello".to_owned(),
+        reason: FrontendLeftOutReason::ContractVersion {
+            contract: "tui-frontend".to_owned(),
+            built_for: 6,
+            required: 7,
+        },
+    };
+    let message = left_out.to_string();
+    let check = FrontendCheck::LeftOut(left_out);
+    assert_eq!(
+        check.json(),
+        serde_json::json!({
+            "plugin_id": "example.hello",
+            "component": "frontend",
+            "status": "frontend_left_out",
+            "contract": "tui-frontend",
+            "built_for": 6,
+            "required": 7,
+            "message": message,
+        })
+    );
+    assert_eq!(
+        check.line(),
+        format!("example.hello\tFRONTEND LEFT OUT\t{message}")
+    );
+    assert!(frontend_checks_result(&[check]).is_err());
+}
+
 #[test]
 fn local_plugin_publish_delivers_to_activated_discovered_plugins() {
     let root = hello_backend_root();

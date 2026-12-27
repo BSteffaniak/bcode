@@ -7,7 +7,7 @@ feature and `--cfg bmux_plugin_dylib`, in its own `target/plugin-dylib`
 directory. Every artifact is copied to `target/plugin-fixtures/<fixture>/`
 because several fixtures share one crate (and so one Cargo output name), and
 its absolute path is published under the environment variable the tests read.
-Backends are also installed in BMUX's packaged layout under
+They are also installed in BMUX's packaged layout under
 `target/plugin-fixtures/roots/<fixture>/`, published as `BCODE_*_PLUGIN_ROOT`.
 
     python3 scripts/package-plugin-fixtures.py              # build, print the report
@@ -108,14 +108,13 @@ def main() -> None:
         shutil.copy2(library, staged)
         os.replace(staged, destination)
         environment[variable] = str(destination)
-        if component == "backend":
-            # Also install it as BMUX's packager publishes plugins, in a root of its
-            # own that tests discover (or link plugin directories from) instead of
-            # copying the library: every test then loads one file, which the
-            # system inspects once rather than on each fresh copy.
-            plugin_root = destination_root / "roots" / name
-            packaging["install_replacing"](shared, library, plugin_root, component, f"bcode-fixture-{name}")
-            environment[variable.removesuffix("_ARTIFACT") + "_PLUGIN_ROOT"] = str(plugin_root)
+        # Also install it as BMUX's packager publishes plugins, in a root of its
+        # own that tests discover (or link plugin directories from) instead of
+        # copying the library: every test then loads one file, which the
+        # system inspects once rather than on each fresh copy.
+        plugin_root = destination_root / "roots" / name
+        packaging["install_replacing"](shared, library, plugin_root, component, f"bcode-fixture-{name}")
+        environment[variable.removesuffix("_ARTIFACT") + "_PLUGIN_ROOT"] = str(plugin_root)
     report = {"schema_version": 1, "environment": environment}
     (destination_root / "artifacts.json").write_text(json.dumps(report, indent=2) + "\n")
     if args.nextest_env:
