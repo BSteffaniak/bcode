@@ -58,7 +58,7 @@ pub enum RemoveRefusal {
     /// Files would be lost, or this could not be ruled out.
     #[error("the worktree has uncommitted, ignored or unverifiable work; use force to remove it")]
     UncommittedWork,
-    /// No branch or tag contains the checked-out commit.
+    /// No branch or tag contains the checked-out commit, or this could not be established.
     #[error(
         "HEAD is not verifiably retained by a branch or tag; retain the contribution before \
          removal, or explicitly use force"
