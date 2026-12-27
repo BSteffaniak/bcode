@@ -319,24 +319,30 @@ async fn ready(
             if let Some(backend) = backend.as_deref_mut()
                 && let Some(status) = backend.0.try_wait()?
             {
-                return Err(
-                    format!("isolated backend exited before it was ready: {status}").into(),
-                );
+                let last_error = last_attempt(last_error.as_ref());
+                return Err(format!(
+                    "isolated backend exited before it was ready: {status}; last attempt: {last_error}"
+                )
+                .into());
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await;
     answered.unwrap_or_else(|_| {
-        let last_error = last_error.map_or_else(
-            || "the first attempt was still waiting".to_owned(),
-            |error| error.to_string(),
-        );
+        let last_error = last_attempt(last_error.as_ref());
         Err(
             format!("isolated backend not ready within {limit:?}; last attempt: {last_error}")
                 .into(),
         )
     })
+}
+
+fn last_attempt(error: Option<&bcode_client::ClientError>) -> String {
+    error.map_or_else(
+        || "the first attempt was still waiting".to_owned(),
+        ToString::to_string,
+    )
 }
 
 async fn history(client: &BcodeClient, session: SessionId) -> TestResult<Vec<SessionEvent>> {

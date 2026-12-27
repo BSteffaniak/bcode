@@ -39,6 +39,9 @@ async fn waits_through_attempts_that_a_starting_daemon_leaves_unanswered() -> Te
     let shutdown = bcode_agent_runtime::CancellationToken::new();
     let server = async {
         tokio::time::sleep(silence).await;
+        // Every attempt so far still waits in the queue of the listener.
+        silent.set_nonblocking(true)?;
+        let unanswered = std::iter::from_fn(|| silent.accept().ok()).count();
         drop(silent);
         std::fs::remove_file(&socket)?;
         bcode_server::run_embedded_with_locations_and_shutdown(
@@ -51,7 +54,7 @@ async fn waits_through_attempts_that_a_starting_daemon_leaves_unanswered() -> Te
             Some(locations(directory.path())?),
         )
         .await?;
-        TestResult::Ok(())
+        TestResult::Ok(unanswered)
     };
     let wait = async {
         let started = Instant::now();
@@ -60,10 +63,11 @@ async fn waits_through_attempts_that_a_starting_daemon_leaves_unanswered() -> Te
         result.map(|()| started.elapsed())
     };
     let (server_result, waited) = tokio::join!(server, wait);
-    server_result?;
+    let unanswered = server_result?;
+    require(waited? >= silence, "nothing answered before the server ran")?;
     require(
-        waited? >= silence,
-        "the wait must outlast several unanswered attempts",
+        unanswered >= 2,
+        &format!("the wait must outlast several unanswered attempts, not {unanswered}"),
     )
 }
 
@@ -93,7 +97,7 @@ async fn stops_waiting_for_a_backend_that_exited() -> TestResult<()> {
         .expect_err("the backend is gone")
         .to_string();
     require(
-        error.contains("exited before it was ready"),
-        &format!("the error must report the exit: {error}"),
+        error.contains("exited before it was ready") && error.contains("; last attempt: "),
+        &format!("the error must report the exit and the last attempt: {error}"),
     )
 }
