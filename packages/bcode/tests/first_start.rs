@@ -109,7 +109,7 @@ impl Home {
     fn assert_no_secret_in_files(&self) {
         let mut files = Vec::new();
         collect(self.root.path(), &mut files);
-        assert!(!files.is_empty());
+        assert_ne!(files.len(), 0);
         for file in files {
             let content = std::fs::read(&file).unwrap_or_default();
             assert_no_secret(&content, &file.display().to_string());
@@ -203,14 +203,14 @@ impl Screen {
             self.read(Duration::from_millis(50));
         }
         assert!(
-            self.exit.is_some_and(|exit| exit.success()),
+            self.exit.is_some_and(bmux_pty::PtyExit::success),
             "{}",
             self.text()
         );
         self.see(text);
     }
 
-    fn keys(&mut self, keys: &str) {
+    fn keys(&self, keys: &str) {
         self.process.writer().unwrap().write(keys).unwrap();
     }
 }
