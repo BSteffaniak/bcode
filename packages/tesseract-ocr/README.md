@@ -84,7 +84,7 @@ Environment variables:
 
 - `BCODE_TESSERACT_ARTIFACT_CACHE`: override archive/tessdata cache directory.
 - `BCODE_TESSERACT_SOURCE_CACHE`: override extracted source cache directory.
-- `BCODE_TESSERACT_OFFLINE=1`: require all artifacts to already be cached.
+- `BCODE_TESSERACT_OFFLINE=1`: require all artifacts to already be cached (`0`, `false`, `no` and `off` allow downloads).
 - `BCODE_TESSDATA_PREFIX`: use external tessdata instead of bundled tessdata. Set at build time, for
   linked builds only; dynamic runtimes built with it have no tessdata and fail to load.
 

@@ -737,6 +737,8 @@ mod bundled {
         );
 
         let leptonica_install = cmake::Config::new(leptonica_source)
+            // A preprocessor define, as in the static build.
+            .cflag("-DNO_CONSOLE_IO")
             .define("leptonica_INSTALL_CMAKE_DIR", "lib/cmake/leptonica")
             .out_dir(out_dir().join(format!("leptonica-build-{}", tesseract.leptonica)))
             .define("CMAKE_POLICY_VERSION_MINIMUM", "3.5")
@@ -751,7 +753,6 @@ mod bundled {
             .define("ENABLE_WEBP", "OFF")
             .define("ENABLE_OPENJPEG", "OFF")
             .define("ENABLE_GIF", "OFF")
-            .define("NO_CONSOLE_IO", "ON")
             .define("SW_BUILD", "OFF")
             .define("HAVE_LIBZ", "0")
             .define("CMAKE_INSTALL_RPATH", runtime_rpath())
@@ -1145,7 +1146,8 @@ mod bundled {
         if let Some(bytes) = read_valid_cached_artifact(&cache_path, expected_sha256) {
             return bytes;
         }
-        if env::var_os("BCODE_TESSERACT_OFFLINE").is_some() {
+        let offline = env::var("BCODE_TESSERACT_OFFLINE").unwrap_or_default();
+        if !matches!(offline.as_str(), "" | "0" | "false" | "no" | "off") {
             panic!(
                 "artifact {url} is not in cache {} and BCODE_TESSERACT_OFFLINE is set",
                 cache_path.display()
