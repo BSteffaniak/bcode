@@ -1,0 +1,22 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Loopback MCP server that hands Bcode tools to a native agent CLI"
+edition     = { workspace = true }
+keywords    = ["bcode", "harness", "mcp"]
+license     = { workspace = true }
+name        = "bcode_harness_mcp_bridge"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_harness_models = { workspace = true }
+bcode_plugin_sdk     = { workspace = true }
+serde_json           = { workspace = true }
+uuid                 = { workspace = true, features = ["v4"] }
+zeroize              = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = []

@@ -15,9 +15,9 @@ mod retention;
 pub mod session;
 mod subagents;
 mod terminal_auth;
-pub mod tool_bridge;
 pub mod transport;
 
+use bcode_harness_mcp_bridge::Queue as ToolQueue;
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessAuthStep, HarnessCandidatesRequest, HarnessCandidatesResponse,
     HarnessCapabilities, HarnessCapability, HarnessConfigureRequest, HarnessControlRequest,
@@ -127,7 +127,7 @@ pub(crate) struct PluginState {
     /// `(executable, config_namespace, working_directory)`. The next open there continues one.
     unused_sessions: BTreeMap<(String, String, String), String>,
     /// Per-session ephemeral host-issued managed-tool queues (`harness-tool-queue/v1`).
-    tool_queues: BTreeMap<String, Arc<Mutex<tool_bridge::Queue>>>,
+    tool_queues: BTreeMap<String, Arc<Mutex<ToolQueue>>>,
 }
 
 /// What an open request needs after the state lock is released.
@@ -135,11 +135,7 @@ enum OpenPlan {
     /// The exact open already completed.
     Existing(HarnessSessionBinding, Option<String>),
     /// Launch the native session, then call [`PluginState::finish_open`].
-    Spawn(
-        Launch,
-        HarnessSessionBinding,
-        Option<Arc<Mutex<tool_bridge::Queue>>>,
-    ),
+    Spawn(Launch, HarnessSessionBinding, Option<Arc<Mutex<ToolQueue>>>),
 }
 
 /// The synchronous owner of the native Antigravity processes.
@@ -1212,7 +1208,7 @@ impl PluginState {
         session_id: &str,
         generation: u64,
         bridged_tools: &[bcode_harness_models::ManagedToolAdvertisement],
-    ) -> Arc<Mutex<tool_bridge::Queue>> {
+    ) -> Arc<Mutex<ToolQueue>> {
         if let Some(existing) = self.tool_queues.get(session_id)
             && let Ok(mut guard) = existing.lock()
         {
@@ -1225,9 +1221,7 @@ impl PluginState {
             }
             guard.shutdown();
         }
-        let queue = Arc::new(Mutex::new(tool_bridge::Queue::with_advertisements(
-            bridged_tools,
-        )));
+        let queue = Arc::new(Mutex::new(ToolQueue::with_advertisements(bridged_tools)));
         self.tool_queues
             .insert(session_id.to_owned(), Arc::clone(&queue));
         queue
@@ -1739,6 +1733,57 @@ mod tests {
         );
         assert!(manifest_toml.contains("bridge_tool_prefix = \"mcp__bcode-tools__\""));
         assert!(manifest_toml.contains("shell.run"));
+    }
+
+    #[test]
+    fn a_held_drain_answers_once_a_call_is_queued_or_the_binding_is_revoked() {
+        use bcode_harness_mcp_bridge::McpBridgeServer;
+        use bcode_harness_models::ManagedToolQueueScope;
+        use bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue as _;
+        use std::io::Write as _;
+        let scope = || ManagedToolQueueScope {
+            session_id: "session-1".into(),
+            generation: 1,
+            bridge_id: "bridge-1".into(),
+        };
+        let plugin = AntigravityHarnessPlugin::default();
+        let cx = Call::detached();
+        let drain = || ManagedToolQueueRequest::Drain {
+            scope: scope(),
+            wait_millis: bcode_harness_models::MAX_MANAGED_TOOL_DRAIN_WAIT_MILLIS,
+        };
+        futures::executor::block_on(async {
+            let bind = ManagedToolQueueRequest::Bind { scope: scope() };
+            assert_eq!(
+                plugin.bind(&cx, bind).await.unwrap(),
+                ManagedToolQueueResponse::Bound
+            );
+            let queue = Arc::clone(&plugin.harness.lock().unwrap().tool_queues["session-1"]);
+            let bridge = McpBridgeServer::start(queue).unwrap();
+            let call = async {
+                let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ocr_extract","arguments":{"path":"a.png"}}}"#;
+                let mut client = std::net::TcpStream::connect(bridge.addr()).unwrap();
+                write!(
+                    client,
+                    "POST /mcp HTTP/1.1\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n{body}",
+                    bridge.authorization(),
+                    body.len()
+                )
+                .unwrap();
+                client
+            };
+            let (drained, _client) = futures::join!(plugin.drain(&cx, drain()), call);
+            let ManagedToolQueueResponse::Requests { requests } = drained.unwrap() else {
+                panic!("a queued call must be drained");
+            };
+            assert_eq!(requests.len(), 1);
+
+            let revoke = ManagedToolQueueRequest::Revoke { scope: scope() };
+            let (drained, revoked) =
+                futures::join!(plugin.drain(&cx, drain()), plugin.revoke(&cx, revoke));
+            assert_eq!(revoked.unwrap(), ManagedToolQueueResponse::Revoked);
+            assert_eq!(drained.unwrap(), ManagedToolQueueResponse::Rejected);
+        });
     }
 
     #[test]

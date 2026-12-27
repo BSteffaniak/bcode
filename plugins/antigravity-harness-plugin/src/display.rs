@@ -12,6 +12,8 @@ use bcode_harness_models::{
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 
+/// Canonical tool prefix matching `[managed_tools].bridge_tool_prefix` in `bcode-plugin.toml`.
+const BRIDGE_TOOL_PREFIX: &str = "mcp__bcode-tools__";
 const TRUNCATED_SUFFIX: &str = "\n… [truncated]";
 /// Total live text retained between two observe pages.
 const MAX_LIVE_BYTES: usize = 256 * 1024;
@@ -519,22 +521,23 @@ fn explicit_tool_name(tool_call: &Value) -> Option<String> {
 
 fn normalize_bridged_mcp_tool_name(tool_call: &Value, raw_name: String) -> String {
     const ALT_PREFIXES: [&str; 3] = ["mcp_bcode-tools_", "mcp_bcode_tools_", "mcp__bcode_tools__"];
-    if raw_name.starts_with(crate::tool_bridge::BRIDGE_TOOL_PREFIX) {
+    if raw_name.starts_with(BRIDGE_TOOL_PREFIX) {
         return raw_name;
     }
     for prefix in ALT_PREFIXES {
         if let Some(suffix) = raw_name.strip_prefix(prefix)
             && !suffix.is_empty()
         {
-            let normalized = format!("{}{suffix}", crate::tool_bridge::BRIDGE_TOOL_PREFIX);
+            let normalized = format!("{BRIDGE_TOOL_PREFIX}{suffix}");
             if normalized.len() <= MAX_HARNESS_ID_BYTES {
                 return normalized;
             }
             return raw_name;
         }
     }
-    if explicit_mcp_server_name(tool_call).as_deref() == Some(crate::tool_bridge::SERVER_NAME) {
-        let normalized = format!("{}{raw_name}", crate::tool_bridge::BRIDGE_TOOL_PREFIX);
+    if explicit_mcp_server_name(tool_call).as_deref() == Some(bcode_harness_mcp_bridge::SERVER_NAME)
+    {
+        let normalized = format!("{BRIDGE_TOOL_PREFIX}{raw_name}");
         if normalized.len() <= MAX_HARNESS_ID_BYTES {
             return normalized;
         }

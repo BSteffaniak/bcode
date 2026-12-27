@@ -9,8 +9,8 @@ use crate::display::{
 use crate::language_server::WaitingApproval;
 use crate::retention::Retention;
 use crate::subagents::{SubagentBridge, SubagentView};
-use crate::tool_bridge::{McpBridgeServer, Queue as ToolQueue};
 use crate::transport::{AcpError, AcpServer, InboundEvent, Launch, PendingCall, Readiness, Wake};
+use bcode_harness_mcp_bridge::{McpBridgeServer, Queue as ToolQueue, SERVER_NAME};
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAttemptIdentity, HarnessAttention,
     HarnessChoice, HarnessCompleteness, HarnessConnectivity, HarnessContinuation,
@@ -204,7 +204,7 @@ impl AcpSession {
         };
         let mcp_servers: Vec<Value> = mcp_bridge
             .as_ref()
-            .map(McpBridgeServer::mcp_server_config)
+            .map(mcp_server_entry)
             .into_iter()
             .collect();
         let (open_result, native_session_id) = Self::open_native(
@@ -1424,6 +1424,16 @@ impl AcpSession {
             self.staged.push_back(observation);
         }
     }
+}
+
+/// ACP `mcpServers` entry of the tool bridge.
+fn mcp_server_entry(bridge: &McpBridgeServer) -> Value {
+    json!({
+        "type": "http",
+        "name": SERVER_NAME,
+        "url": bridge.url(),
+        "headers": [{ "name": "Authorization", "value": bridge.authorization() }],
+    })
 }
 
 fn parse_available_modes(open_result: &Value) -> Option<BTreeSet<String>> {

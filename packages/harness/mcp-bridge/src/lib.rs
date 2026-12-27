@@ -1,3 +1,7 @@
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+#![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
+#![allow(clippy::multiple_crate_versions)]
+
 //! Ephemeral loopback Streamable HTTP MCP bridge for host-authorized ordinary Bcode tools.
 //!
 //! Never calls back into the daemon synchronously: incoming MCP `tools/list` (when bound) and
@@ -7,9 +11,9 @@
 //! time limit: it waits until the turn ends or the client gives the call up, and the host is then
 //! told to cancel it, which closes the form.
 //!
-//! During `session/new` / `session/resume` (before the host's first `Submit` binds a live queue
-//! scope), `tools/list` immediately serves the non-authoritative `bridged_tools` advertisements
-//! from `HarnessOpenRequest` so `agy` registers every bridged Bcode tool on the session.
+//! While a native session opens (before the host's first `Submit` binds a live queue scope),
+//! `tools/list` immediately serves the non-authoritative `bridged_tools` advertisements from
+//! `HarnessOpenRequest` so the native agent registers every bridged Bcode tool on the session.
 //! `tools/call` always fails closed whenever no live host queue scope is bound.
 
 use bcode_harness_models::{
@@ -28,10 +32,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-/// MCP server identity advertised to `agy acp`; the name alone grants no authority.
+/// MCP server identity advertised to the native agent; the name alone grants no authority.
 pub const SERVER_NAME: &str = "bcode-tools";
-/// Canonical tool prefix matching `[managed_tools].bridge_tool_prefix` in `bcode-plugin.toml`.
-pub const BRIDGE_TOOL_PREFIX: &str = "mcp__bcode-tools__";
 /// Exact HTTP path served by the local loopback MCP bridge.
 const MCP_PATH: &str = "/mcp";
 /// Maximum total HTTP request header block size (16 KiB).
@@ -151,7 +153,7 @@ impl Default for CallLimit {
     }
 }
 
-/// Ephemeral bounded host/adapter managed-tool queue for one Antigravity session.
+/// Ephemeral bounded host/adapter managed-tool queue for one native session.
 #[derive(Default)]
 pub struct Queue {
     initial_advertisements: Vec<ManagedToolAdvertisement>,
@@ -671,7 +673,7 @@ impl Queue {
     }
 }
 
-/// Ephemeral loopback Streamable HTTP MCP server bound to one Antigravity session's [`Queue`].
+/// Ephemeral loopback Streamable HTTP MCP server bound to one native session's [`Queue`].
 /// Dropping it shuts down the queue and stops listening.
 pub struct McpBridgeServer {
     addr: SocketAddr,
@@ -697,7 +699,7 @@ impl McpBridgeServer {
         let accept_token = Arc::clone(&token);
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_thread = thread::Builder::new()
-            .name(format!("agy-mcp-bridge-{}", addr.port()))
+            .name(format!("bcode-mcp-{}", addr.port()))
             .spawn(move || {
                 accept_loop(
                     &listener,
@@ -736,20 +738,10 @@ impl McpBridgeServer {
         format!("http://127.0.0.1:{}{MCP_PATH}", self.addr.port())
     }
 
-    /// ACP `mcpServers` entry JSON (`type: "http"`, `name: "bcode-tools"`, `url`, `headers`).
+    /// Value of the `Authorization` header that every request of the client must carry.
     #[must_use]
-    pub fn mcp_server_config(&self) -> Value {
-        json!({
-            "type": "http",
-            "name": SERVER_NAME,
-            "url": self.url(),
-            "headers": [
-                {
-                    "name": "Authorization",
-                    "value": format!("Bearer {}", self.token.as_str()),
-                }
-            ],
-        })
+    pub fn authorization(&self) -> String {
+        format!("Bearer {}", self.token.as_str())
     }
 }
 
@@ -833,7 +825,7 @@ fn accept_loop(
         let handler_token = Arc::clone(token);
         let handler_shutdown = Arc::clone(shutdown);
         let _ = thread::Builder::new()
-            .name("agy-mcp-conn".to_owned())
+            .name("bcode-mcp-conn".to_owned())
             .spawn(move || {
                 let _permit = permit;
                 handle_connection(stream, &handler_queue, &handler_token, &handler_shutdown);
@@ -1431,42 +1423,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_held_drain_answers_once_a_call_is_queued_or_the_binding_is_revoked() {
-        use bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue as _;
-        use bcode_harness_models::{ManagedToolQueueRequest, ManagedToolQueueResponse};
-        use bmux_plugin_sdk::author::Call;
-        let plugin = crate::AntigravityHarnessPlugin::default();
-        let cx = Call::detached();
-        let drain = || ManagedToolQueueRequest::Drain {
-            scope: scope(),
-            wait_millis: bcode_harness_models::MAX_MANAGED_TOOL_DRAIN_WAIT_MILLIS,
-        };
-        futures::executor::block_on(async {
-            let bind = ManagedToolQueueRequest::Bind { scope: scope() };
-            assert_eq!(
-                plugin.bind(&cx, bind).await.unwrap(),
-                ManagedToolQueueResponse::Bound
-            );
-            let call = async {
-                let queue = Arc::clone(&plugin.harness.lock().unwrap().tool_queues["session-1"]);
-                let params = json!({"name": "ocr_extract", "arguments": {"path": "a.png"}});
-                queue.lock().unwrap().enqueue_tools_call(json!(1), &params)
-            };
-            let (drained, _action) = futures::join!(plugin.drain(&cx, drain()), call);
-            let ManagedToolQueueResponse::Requests { requests } = drained.unwrap() else {
-                panic!("a queued call must be drained");
-            };
-            assert_eq!(requests.len(), 1);
-
-            let revoke = ManagedToolQueueRequest::Revoke { scope: scope() };
-            let (drained, revoked) =
-                futures::join!(plugin.drain(&cx, drain()), plugin.revoke(&cx, revoke));
-            assert_eq!(revoked.unwrap(), ManagedToolQueueResponse::Revoked);
-            assert_eq!(drained.unwrap(), ManagedToolQueueResponse::Rejected);
-        });
-    }
-
     fn raw_http_request(
         addr: SocketAddr,
         method: &str,
@@ -1511,18 +1467,11 @@ mod tests {
         (status, raw[split + 4..].to_vec())
     }
 
-    fn auth_from_config(config: &Value) -> String {
-        config["headers"][0]["value"]
-            .as_str()
-            .expect("auth header")
-            .to_owned()
-    }
-
     #[test]
     fn http_auth_path_method_and_json_validation_fail_closed() {
         let queue = Arc::new(Mutex::new(Queue::with_advertisements(&[ocr_ad()])));
         let server = McpBridgeServer::start(queue).expect("start server");
-        let auth = auth_from_config(&server.mcp_server_config());
+        let auth = server.authorization();
         let addr = server.addr();
 
         // Missing / wrong token -> 401
@@ -1589,7 +1538,7 @@ mod tests {
     fn unbound_handshake_serves_advertisements_and_fails_calls_closed() {
         let queue = Arc::new(Mutex::new(Queue::with_advertisements(&[ocr_ad()])));
         let server = McpBridgeServer::start(Arc::clone(&queue)).expect("start server");
-        let auth = auth_from_config(&server.mcp_server_config());
+        let auth = server.authorization();
         let addr = server.addr();
 
         // 1. server/discover
@@ -1665,7 +1614,7 @@ mod tests {
     fn bound_tool_call_completes_two_phase_prepare_invoke_and_maps_dot_names() {
         let queue = Arc::new(Mutex::new(Queue::with_advertisements(&[ocr_ad()])));
         let server = McpBridgeServer::start(Arc::clone(&queue)).expect("start server");
-        let auth = auth_from_config(&server.mcp_server_config());
+        let auth = server.authorization();
         let addr = server.addr();
 
         assert!(queue.lock().expect("lock").bind(scope()));
@@ -1761,7 +1710,7 @@ mod tests {
     fn revoke_unblocks_pending_http_call_and_drop_closes_listener() {
         let queue = Arc::new(Mutex::new(Queue::with_advertisements(&[ocr_ad()])));
         let server = McpBridgeServer::start(Arc::clone(&queue)).expect("start server");
-        let auth = auth_from_config(&server.mcp_server_config());
+        let auth = server.authorization();
         let addr = server.addr();
 
         assert!(queue.lock().expect("lock").bind(scope()));
@@ -1800,7 +1749,7 @@ mod tests {
     fn bound_tools_list_queries_live_catalog_and_maps_new_dot_names() {
         let queue = Arc::new(Mutex::new(Queue::with_advertisements(&[ocr_ad()])));
         let server = McpBridgeServer::start(Arc::clone(&queue)).expect("start server");
-        let auth = auth_from_config(&server.mcp_server_config());
+        let auth = server.authorization();
         let addr = server.addr();
 
         assert!(queue.lock().expect("lock").bind(scope()));
@@ -1897,7 +1846,7 @@ mod tests {
     fn a_tool_refusal_reaches_the_agent_as_an_error_result_with_its_text() {
         let queue = Arc::new(Mutex::new(Queue::with_advertisements(&[ocr_ad()])));
         let server = McpBridgeServer::start(Arc::clone(&queue)).expect("start server");
-        let auth = auth_from_config(&server.mcp_server_config());
+        let auth = server.authorization();
         let addr = server.addr();
         assert!(queue.lock().expect("lock").bind(scope()));
         let client_thread = thread::spawn(move || {
@@ -2028,7 +1977,7 @@ mod tests {
         assert!(queue.bind(scope()));
         let queue = Arc::new(Mutex::new(queue));
         let server = McpBridgeServer::start(Arc::clone(&queue)).expect("start server");
-        let auth = auth_from_config(&server.mcp_server_config());
+        let auth = server.authorization();
         let addr = server.addr();
 
         let client = thread::spawn({
@@ -2070,7 +2019,7 @@ mod tests {
     fn a_question_is_cancelled_at_the_host_when_its_call_ends() {
         let queue = Arc::new(Mutex::new(Queue::with_advertisements(&[question_ad()])));
         let server = McpBridgeServer::start(Arc::clone(&queue)).expect("start server");
-        let auth = auth_from_config(&server.mcp_server_config());
+        let auth = server.authorization();
         assert!(queue.lock().expect("lock").bind(scope()));
         let ask = || send_only(server.addr(), &auth, QUESTION_CALL);
 
@@ -2233,7 +2182,7 @@ mod tests {
     fn denial_and_stale_scope_never_queue_invoke() {
         let queue = Arc::new(Mutex::new(Queue::with_advertisements(&[ocr_ad()])));
         let server = McpBridgeServer::start(Arc::clone(&queue)).expect("start server");
-        let auth = auth_from_config(&server.mcp_server_config());
+        let auth = server.authorization();
         let addr = server.addr();
 
         assert!(queue.lock().expect("lock").bind(scope()));

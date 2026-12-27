@@ -4,10 +4,10 @@
 use bcode_antigravity_harness_plugin::AntigravityHarness;
 use bcode_antigravity_harness_plugin::auth;
 use bcode_antigravity_harness_plugin::session::AcpSession;
-use bcode_antigravity_harness_plugin::tool_bridge::Queue as ToolQueue;
 use bcode_antigravity_harness_plugin::transport::{
     AcpError, Clock, Launch, Readiness, probe_version, run_bounded_cli, run_models,
 };
+use bcode_harness_mcp_bridge::Queue as ToolQueue;
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAuthBinding, HarnessAuthCustody,
     HarnessCompleteness, HarnessConfigureRequest, HarnessConnectivity, HarnessControlRequest,
