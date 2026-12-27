@@ -2,7 +2,7 @@
 use crate::CliError;
 use bcode_client::ManagedSessionClient;
 use bcode_harness_models::{
-    HARNESS_SCHEMA_VERSION, HarnessInstance, HarnessInstanceCatalog,
+    HARNESS_SCHEMA_VERSION, HarnessConfigurationFailure, HarnessInstance, HarnessInstanceCatalog,
     HarnessInstanceSelection as Selection, HarnessOpenRequest, HarnessPreparedInstance,
     HarnessRequest, HarnessRequestKind,
 };
@@ -122,16 +122,45 @@ fn start_frame(call: &ManagedSessionCall) -> Result<Vec<u8>, CliError> {
         .map_err(|_| invalid("invalid managed open envelope"))
 }
 
-/// The failure every configured-instance refusal reports; the plugin's reason is not detailed.
-fn unavailable() -> CliError {
-    invalid("configured managed instances unavailable; inspect enabled harness configuration")
+/// Why the plugin refused `selection`, or the whole catalog when `None`. The plugin's refusal is a
+/// fixed category, so the message carries nothing of the configuration's content.
+fn unavailable(selection: Option<&Selection>, failure: HarnessConfigurationFailure) -> CliError {
+    let subject = match selection {
+        Some(Selection::Instance { instance_id }) => {
+            format!("managed instance {instance_id:?} is unavailable")
+        }
+        Some(Selection::Default) => "the default managed instance is unavailable".to_owned(),
+        None => "configured managed instances are unavailable".to_owned(),
+    };
+    let reason = match (failure, selection) {
+        (HarnessConfigurationFailure::Disabled, _) => {
+            "external agents are disabled or not configured in [plugins.config.\"bcode.harness\"]"
+        }
+        (HarnessConfigurationFailure::InvalidConfiguration, _) => {
+            "the settings in [plugins.config.\"bcode.harness\"] are invalid"
+        }
+        (HarnessConfigurationFailure::InstanceUnavailable, Some(Selection::Default)) => {
+            "no default_instance is configured"
+        }
+        (HarnessConfigurationFailure::InstanceUnavailable, _) => {
+            "it is not configured or not enabled; `bcode harness list` shows the enabled instances"
+        }
+        (HarnessConfigurationFailure::InvalidRequest, _) => "the request is invalid",
+        (HarnessConfigurationFailure::InstanceConflict, _) => {
+            "it conflicts with an instance that is already configured"
+        }
+        (HarnessConfigurationFailure::CandidateUnavailable, _) => {
+            "its native agent is not available"
+        }
+    };
+    CliError::InvalidArguments(format!("{subject}: {reason}"))
 }
 
 pub(super) async fn list() -> Result<(), CliError> {
     let catalog: HarnessInstanceCatalog = ManagedSessionClient::default_endpoint()
         .configured_instances()
         .await?
-        .map_err(|_| unavailable())?;
+        .map_err(|failure| unavailable(None, failure))?;
     for (reference, instance) in &catalog.instances {
         if reference != &instance.instance_id || instance.validate().is_err() {
             return Err(invalid("invalid managed instance catalog"));
@@ -169,7 +198,7 @@ pub(super) async fn open(options: OpenOptions) -> Result<(), CliError> {
     let prepared = client
         .prepare_configured_instance(selection.clone())
         .await?
-        .map_err(|_| unavailable())?;
+        .map_err(|failure| unavailable(Some(&selection), failure))?;
     verify_prepared(&selection, &prepared)?;
     let call = options.build_call(prepared.instance)?;
     let frame = start_frame(&call)?;

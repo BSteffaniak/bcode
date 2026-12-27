@@ -159,6 +159,41 @@ fn generated_ids_are_exact_and_never_resume_or_self_parent() {
 }
 
 #[test]
+fn a_refused_selection_is_named_with_its_reason() {
+    use HarnessConfigurationFailure as Failure;
+    let instance = Selection::Instance {
+        instance_id: "claude".into(),
+    };
+    for (selection, failure, expected) in [
+        (
+            Some(&instance),
+            Failure::InstanceUnavailable,
+            ["\"claude\"", "not configured or not enabled"],
+        ),
+        (
+            Some(&instance),
+            Failure::Disabled,
+            ["\"claude\"", "disabled or not configured"],
+        ),
+        (
+            Some(&Selection::Default),
+            Failure::InstanceUnavailable,
+            ["default managed instance", "no default_instance"],
+        ),
+        (
+            None,
+            Failure::InvalidConfiguration,
+            ["configured managed instances", "settings"],
+        ),
+    ] {
+        let message = unavailable(selection, failure).to_string();
+        for part in expected {
+            assert!(message.contains(part), "{part:?} is missing in {message:?}");
+        }
+    }
+}
+
+#[test]
 fn preparation_must_echo_selection_and_exact_reference() {
     let selection = Selection::Instance {
         instance_id: "primary".into(),
