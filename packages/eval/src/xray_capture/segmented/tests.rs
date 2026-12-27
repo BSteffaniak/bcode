@@ -180,7 +180,7 @@ fn incomplete_capture_does_not_change_the_independent_task_judge() {
             directory.path(),
             directory.path(),
             directory.path(),
-            "",
+            &crate::WorkspaceDiff::default(),
             &measurements,
             "single",
         )
@@ -194,7 +194,7 @@ fn incomplete_capture_does_not_change_the_independent_task_judge() {
             directory.path(),
             directory.path(),
             directory.path(),
-            "",
+            &crate::WorkspaceDiff::default(),
             &measurements,
             "single",
         )

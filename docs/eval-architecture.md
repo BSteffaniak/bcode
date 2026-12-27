@@ -225,10 +225,24 @@ directory already holds files is refused: remove the directory or choose another
 ```
 
 `diff.patch` holds only changes inside the workspace. For a workspace that is a git repository, such
-as one copied from a fixture, it is the output of `git diff`, which does not list untracked files. For
-any other workspace below the run's directory it lists every file with its contents, even when the
-output root lies inside a repository. A fixture used in place is compared with the repository that
-holds it, limited to the fixture's directory.
+as one copied from a fixture, it is the output of `git diff`, which does not list untracked files. Any
+other workspace below the run's directory has nothing to compare with, even when the output root lies
+inside a repository. Its files are listed with their contents, sorted by name in each directory:
+
+* At most 64 KiB of a file and 1 MiB in total are listed. A `[truncated: ...]` line says what is
+  missing.
+* A binary file is only named, and so is a symbolic link, with its target. An entry that cannot be
+  read is noted. `.git` is left out.
+* When the contents of a file are left out, the repetition gets a warning. An `exact_diff` judge then
+  breaks, and so does a `regex` judge of the diff that finds no match, because neither can tell
+  (`grader_error`). Judge large or binary results with a `command` or `file_snapshot`.
+* `diff_files_changed` counts all files and links, also those that are not listed. `diff_bytes`
+  includes the size of contents that are left out. `diff_additions` and `diff_deletions` are 0.
+
+A fixture used in place is compared with the repository that holds it, limited to the fixture's
+directory, or listed when no repository holds it. The state before the run is not recorded: edits
+that were not committed before it, by the author or by an earlier repetition, count as changes of the
+run. Commit or stash them first, or use `temp_copy`.
 
 The layout is intentionally database-free so failures are inspectable with ordinary tools.
 

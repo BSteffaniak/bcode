@@ -15,7 +15,7 @@ use bcode_eval_models::{
 use bcode_plugin_sdk::path::display_from_current_dir;
 
 use super::{
-    EvalError, append_observation, diff_stats, execute_variant, git_diff, prepare_workspace,
+    EvalError, WorkspaceDiff, append_observation, execute_variant, git_diff, prepare_workspace,
     progress, relative_artifact, remaining_execution_budget, run_judge, unix_ms, write_json,
 };
 
@@ -202,13 +202,20 @@ fn evaluate(
     };
     if let Some(diff) = &diff {
         let diff_path = rep_dir.join("diff.patch");
-        fs::write(&diff_path, diff)?;
-        measurements.insert("diff_bytes".into(), diff.len() as f64);
-        let stats = diff_stats(diff);
+        fs::write(&diff_path, &diff.text)?;
+        measurements.insert("diff_bytes".into(), diff.bytes() as f64);
+        let stats = &diff.stats;
         measurements.insert("diff_files_changed".into(), stats.files_changed as f64);
         measurements.insert("diff_additions".into(), stats.additions as f64);
         measurements.insert("diff_deletions".into(), stats.deletions as f64);
         artifacts.push(relative_artifact(context.output_dir, "diff", &diff_path));
+        if diff.incomplete {
+            diagnostics.push(EvalDiagnostic {
+                severity: EvalDiagnosticSeverity::Warning,
+                message: "the listing of the workspace leaves out contents; a judge of the diff that depends on them breaks"
+                    .into(),
+            });
+        }
     }
 
     let mut judges = Vec::new();
@@ -297,7 +304,7 @@ struct JudgedRepetition<'a> {
     suite_dir: &'a Path,
     rep_dir: &'a Path,
     workspace: &'a Path,
-    diff: &'a str,
+    diff: &'a WorkspaceDiff,
     measurements: &'a EvalMeasurementSet,
     variant_id: &'a str,
 }

@@ -32,6 +32,7 @@ pub mod quality;
 mod repetition;
 mod schedule;
 mod sdk;
+mod snapshot;
 mod statistics;
 
 /// Explicitly export and validate a bounded retained event window's context observations.
@@ -97,10 +98,10 @@ use bcode_plugin_sdk::path::display_from_current_dir;
 use regex::Regex;
 use repetition::{ExecutionOutput, RunContext};
 use serde::Serialize;
+use snapshot::WorkspaceDiff;
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -2478,7 +2479,7 @@ fn run_judge(
     suite_dir: &Path,
     rep_dir: &Path,
     workspace: &Path,
-    diff: &str,
+    diff: &WorkspaceDiff,
     measurements: &EvalMeasurementSet,
     variant_id: &str,
 ) -> Result<EvalJudgeResult, EvalError> {
@@ -2490,8 +2491,9 @@ fn run_judge(
             required,
         } => {
             let expected = read_suite_file(suite_dir, expected_patch)?;
+            diff.require_complete()?;
             let passed = normalize_patch_for_compare(&String::from_utf8_lossy(&expected))
-                == normalize_patch_for_compare(diff);
+                == normalize_patch_for_compare(&diff.text);
             EvalJudgeResult {
                 kind: "exact_diff".into(),
                 passed,
@@ -2596,8 +2598,11 @@ fn run_judge(
             should_match,
             required,
         } => {
-            let haystack = regex_target(*target, rep_dir, diff)?;
+            let haystack = regex_target(*target, rep_dir, &diff.text)?;
             let matched = Regex::new(pattern)?.is_match(&haystack);
+            if !matched && *target == EvalRegexTarget::Diff {
+                diff.require_complete()?;
+            }
             let passed = matched == *should_match;
             EvalJudgeResult {
                 kind: "regex".into(),
@@ -4431,11 +4436,11 @@ fn initialize_workspace_git(workspace: &Path, rep_dir: &Path) {
 /// A workspace below `rep_dir` belongs to the run alone. Unless it is a repository itself, its whole
 /// contents are the change: a repository around the output directory has nothing to do with it. A
 /// fixture that is used in place is compared with the repository that holds it.
-fn git_diff(workspace: &Path, rep_dir: &Path) -> Result<String, EvalError> {
+fn git_diff(workspace: &Path, rep_dir: &Path) -> Result<WorkspaceDiff, EvalError> {
     let isolated = workspace.starts_with(rep_dir);
     let budget = remaining_execution_budget(true);
     if isolated && !workspace.join(".git").exists() && budget.is_none_or(|left| !left.is_zero()) {
-        return directory_diff_snapshot(workspace);
+        return WorkspaceDiff::list(workspace);
     }
     let mut command = workspace_git(workspace);
     command.args(["diff", "--no-ext-diff", "--", "."]);
@@ -4447,48 +4452,16 @@ fn git_diff(workspace: &Path, rep_dir: &Path) -> Result<String, EvalError> {
         let (code, expired, stdout, _) =
             process::bounded_command(command, Duration::from_secs(15), rep_dir, "git-diff")?;
         if code == Some(0) && !expired {
-            return Ok(String::from_utf8_lossy(&stdout).into_owned());
+            return Ok(WorkspaceDiff::from_git(&stdout));
         }
         return Err(EvalError::Validation(
             "budgeted diff unavailable; artifacts retained".into(),
         ));
     }
     match command.output() {
-        Ok(output) if output.status.success() => {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        }
-        _ => directory_diff_snapshot(workspace),
+        Ok(output) if output.status.success() => Ok(WorkspaceDiff::from_git(&output.stdout)),
+        _ => WorkspaceDiff::list(workspace),
     }
-}
-
-fn directory_diff_snapshot(workspace: &Path) -> Result<String, EvalError> {
-    let mut text = String::new();
-    collect_file_snapshot(workspace, workspace, &mut text)?;
-    Ok(text)
-}
-
-fn collect_file_snapshot(root: &Path, current: &Path, text: &mut String) -> Result<(), EvalError> {
-    for entry in fs::read_dir(current)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.file_name() == Some(OsStr::new(".git")) {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            collect_file_snapshot(root, &path, text)?;
-        } else if entry.file_type()?.is_file() {
-            let relative = path.strip_prefix(root).unwrap_or(&path);
-            text.push_str(&format!("--- {}\n", display_from_current_dir(relative)));
-            let mut file = File::open(&path)?;
-            let mut contents = String::new();
-            let _ = file.read_to_string(&mut contents);
-            text.push_str(&contents);
-            if !contents.ends_with('\n') {
-                text.push('\n');
-            }
-        }
-    }
-    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -6369,12 +6342,30 @@ required = false
         };
         let temp = std::env::temp_dir();
         let empty = EvalMeasurementSet::new();
-        let skipped = run_judge(&judge, &temp, &temp, &temp, "", &empty, "control").expect("judge");
+        let skipped = run_judge(
+            &judge,
+            &temp,
+            &temp,
+            &temp,
+            &WorkspaceDiff::default(),
+            &empty,
+            "control",
+        )
+        .expect("judge");
         assert!(skipped.passed);
         assert!(!skipped.required);
         assert!(skipped.score.is_none());
 
-        let applied = run_judge(&judge, &temp, &temp, &temp, "", &empty, "cached").expect("judge");
+        let applied = run_judge(
+            &judge,
+            &temp,
+            &temp,
+            &temp,
+            &WorkspaceDiff::default(),
+            &empty,
+            "cached",
+        )
+        .expect("judge");
         assert!(!applied.passed);
         assert!(applied.required);
     }

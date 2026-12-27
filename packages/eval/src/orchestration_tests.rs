@@ -25,7 +25,7 @@ fn judge_passes(judge: &EvalJudgeConfig, suite: &Path, root: &Path, workspace: &
         suite,
         root,
         workspace,
-        "",
+        &super::WorkspaceDiff::default(),
         &EvalMeasurementSet::new(),
         "continue",
     )

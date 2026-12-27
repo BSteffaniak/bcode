@@ -544,7 +544,9 @@ pub enum EvalJudgeConfig {
     /// Compare git diff against an expected patch.
     ///
     /// New untracked files are absent from `git diff`. For a workspace outside git, such as that of
-    /// [`EvalIsolation::EmptyTemp`], the diff lists every file with its contents instead.
+    /// [`EvalIsolation::EmptyTemp`], the diff lists the files with their contents instead: at most
+    /// 64 KiB of a file and 1 MiB in total, and only the names of binary files. When contents are
+    /// left out, this judge breaks, and so does a [`Self::Regex`] of the diff that finds no match.
     ExactDiff {
         /// Expected patch path relative to suite directory.
         expected_patch: PathBuf,

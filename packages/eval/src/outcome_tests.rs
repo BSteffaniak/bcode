@@ -698,6 +698,81 @@ fn a_run_stores_only_changes_inside_its_workspace() {
 }
 
 #[test]
+fn the_files_of_a_workspace_without_repository_count_as_changed() {
+    let fixture = Fixture::new();
+    let command = "echo '+ one' > one.txt; mkdir sub; echo two > sub/two.txt";
+    let run = fixture.run_manifest(
+        "listed",
+        &format!("{HEADER}{}", command_suite(command, "")).replace("temp_copy", "empty_temp"),
+    );
+    assert_eq!(
+        stored_diff(&fixture, "listed"),
+        "--- one.txt\n+ one\n--- sub/two.txt\ntwo\n"
+    );
+    let measured = &only(&run).measurements;
+    assert_eq!(measured.get("diff_files_changed"), Some(&2.0));
+    assert_eq!(measured.get("diff_additions"), Some(&0.0));
+    assert_eq!(only(&run).diagnostics, []);
+
+    let command = "head -c 100000 /dev/zero | tr '\\0' x > long.txt";
+    let run = fixture.run_manifest(
+        "truncated",
+        &format!("{HEADER}{}", command_suite(command, "")).replace("temp_copy", "empty_temp"),
+    );
+    assert!(stored_diff(&fixture, "truncated").contains("[truncated: 65536 of 100000 bytes"));
+    let repetition = only(&run);
+    assert!(
+        repetition.diagnostics[0]
+            .message
+            .contains("leaves out contents")
+    );
+    // The judge that every pattern satisfies found its match, and the size is the real one.
+    assert_eq!(repetition.effective_outcome(), Passed);
+    assert!(repetition.measurements["diff_bytes"] > 100_000.0);
+}
+
+#[test]
+fn a_judge_of_the_diff_breaks_when_what_it_looks_for_may_be_left_out() {
+    let fixture = Fixture::new();
+    fixture.write("expected.patch", "--- long.txt\nother\n");
+    let regex = |pattern: &str, should_match: bool| {
+        format!(
+            "[[cases.judges]]\ntype = \"regex\"\ntarget = \"diff\"\npattern = \"{pattern}\"\nshould_match = {should_match}\n"
+        )
+    };
+    let exact = "[[cases.judges]]\ntype = \"exact_diff\"\nexpected_patch = \"expected.patch\"\n";
+    let long = "echo shown > long.txt; head -c 100000 /dev/zero | tr '\\0' x >> long.txt; echo forbidden >> long.txt";
+    let binary = "printf 'shown\\0forbidden' > file.bin; echo shown > text.txt";
+    for (index, (command, judge, expected)) in [
+        (long, regex("forbidden", false), GraderError),
+        (long, regex("forbidden", true), GraderError),
+        (long, regex("shown", false), Failed),
+        (long, regex("shown", true), Passed),
+        (long, exact.to_owned(), GraderError),
+        (binary, regex("forbidden", false), GraderError),
+        (binary, regex("shown", true), Passed),
+        ("echo fine > a.txt", regex("forbidden", false), Passed),
+        ("echo fine > a.txt", exact.to_owned(), Failed),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let manifest = format!("{HEADER}{}", command_suite(command, &judge));
+        let id = format!("cut-{index}");
+        let run = fixture.run_manifest(&id, &manifest.replace("temp_copy", "empty_temp"));
+        assert_eq!(
+            only(&run).effective_outcome(),
+            expected,
+            "{command}: {judge}"
+        );
+        if expected == GraderError {
+            let summary = fs::read_to_string(fixture.run_dir(&id).join("summary.md")).unwrap();
+            assert!(summary.contains("leaves out contents"), "{summary}");
+        }
+    }
+}
+
+#[test]
 fn commands_do_not_find_a_repository_around_the_output_directory() {
     let fixture = Fixture::new();
     make_dirty_repository(&fixture);
