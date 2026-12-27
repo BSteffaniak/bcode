@@ -172,3 +172,29 @@ async fn a_long_session_takes_every_change_of_its_settings() {
         Err(HarnessFailure::Uncertain)
     );
 }
+
+#[tokio::test]
+async fn a_session_full_of_open_controls_can_still_be_closed() {
+    let mut session = Session::open("configure").await;
+    let controls = &mut session.state.processes.get_mut(SESSION).unwrap().controls;
+    for number in 0..MAX_RETAINED_MUTATIONS {
+        assert!(controls.begin(&format!("open-{number}"), ()));
+    }
+    assert_eq!(
+        session.change_mode(1).await,
+        Err(HarnessFailure::Unavailable)
+    );
+    let close = HarnessControlRequest {
+        target: session.target.clone(),
+        mutation_id: "close".into(),
+        expected_submission_id: None,
+    };
+    let closed = session.state.control(&session.instance, &close, true).await;
+    assert_eq!(
+        closed,
+        Ok(HarnessServiceResponseKind::Acknowledged {
+            mutation_id: "close".into()
+        })
+    );
+    assert!(session.state.processes[SESSION].closed);
+}
