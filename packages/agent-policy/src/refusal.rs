@@ -163,11 +163,20 @@ fn incomplete(analysis: &ShellAnalysis, reason: &ShellIncompleteReason) -> Strin
 fn explain(construct: &str) -> Option<&'static str> {
     Some(match construct {
         "function_definition" => {
-            "it defines a shell function; write the commands in place, or in a loop"
+            "it defines a shell function with an unusual name, or that of `pwd`, `mktemp` or \
+             `seq`; give it another name, of letters, digits and `_`"
+        }
+        "exported_function" => {
+            "it hands a shell function to another program in a variable; write the commands in \
+             place"
         }
         "subshells_as_arithmetic" => {
             "it has commands between `((` and `))`, which Bash reads as arithmetic; put a space \
              between the parentheses"
+        }
+        "script_from_outer_input" => {
+            "a shell can read its script from the here-document of a group, a function or `exec`; \
+             give the here-document to the shell itself"
         }
         "time_separator" => "it has `--` after `time`; leave the `--` out",
         "arithmetic" => {

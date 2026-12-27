@@ -140,7 +140,7 @@ fn a_command_that_cannot_be_judged_is_refused_for_certain_and_says_what() {
         ("for f in $(ls); do $f; done", "known only when it runs"),
         ("eval \"$SCRIPT\"", "shell source"),
         ("env MODE=$(ls) ls", "double quotes"),
-        ("f() { ls; }; f", "shell function"),
+        ("pwd() { ls; }; pwd", "shell function"),
         ("printf 'open", "cannot check"),
         ("git $VERB", "`git <options>* push ...`"),
         ("echo x > \"$FILE\"", "the file of a redirection"),

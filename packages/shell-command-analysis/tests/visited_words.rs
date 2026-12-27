@@ -565,6 +565,71 @@ fn parentheses_that_are_no_arithmetic_hold_commands() {
 }
 
 #[test]
+fn a_function_is_judged_by_its_body_and_its_calls() {
+    for (source, expected) in [
+        ("f() { touch x; }; f y", &["touch x", "f y"][..]),
+        ("function f { touch x; }", &["touch x"]),
+        ("function f-1() (touch x); f-1", &["touch x", "f-1"]),
+        ("f() if ls; then touch x; fi", &["ls", "touch x"]),
+        ("f() { ls; } > \"$(touch x)\"; f", &["ls", "touch x", "f"]),
+        ("bash -c 'f() { touch x; }'", &["touch x"]),
+    ] {
+        let analysis = analysis(source);
+        assert!(
+            analysis.completeness.is_complete(),
+            "{source}: {analysis:?}"
+        );
+        for command in expected {
+            assert!(commands(&analysis).contains(command), "{source}: {command}");
+        }
+    }
+    for source in [
+        // What a call hands to the function is not known in its body.
+        "f() { \"$@\"; }; f touch x",
+        "f() { $1; }; f 'touch x'",
+        "f() { bash -c \"$1\"; }; f 'touch x'",
+        "f() { bash -c \"ls $1\"; }; f '; touch x'",
+        "f() { local y=$1; bash -c \"ls $y\"; }; f '; touch x'",
+        "f() { local y; y=$1; bash -c \"ls $y\"; }; f '; touch x'",
+        "f() { for y; do bash -c \"ls $y\"; done; }; f '; touch x'",
+        "f() { ls $(($1)); }; f 'a[$(touch x)]'",
+        "f() { trap \"$1\" EXIT; }; f 'touch x'",
+        // The result of these is taken as known.
+        "pwd() { ls '; touch x'; }; y=$(pwd); bash -c \"ls $y\"",
+        "mktemp() { ls; }",
+        "seq() { ls; }",
+        "f/g() { ls; }",
+        "env 'BASH_FUNC_f%%=() { touch x; }' bash -c f",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
+}
+
+#[test]
+fn a_shell_does_not_read_the_text_of_an_outer_command_unseen() {
+    let input = "<<'EOF'\ntouch x\nEOF\n";
+    for source in [
+        format!("{{ sh; }} {input}"),
+        format!("(ls; bash -s) {input}"),
+        format!("while ls; do bash; done {input}"),
+        format!("f() {{ sh; }}; f {input}"),
+        format!("f() {{ sh; }} {input}f"),
+        format!("exec {input}bash"),
+        "f() { bash -c sh; }; f <<< 'touch x'".to_owned(),
+    ] {
+        assert!(!is_complete(&source), "{source}");
+    }
+    for source in [
+        format!("{{ sh script.sh; }} {input}"),
+        format!("f() {{ ls; }}; f {input}"),
+        format!("sh; f() {{ ls; }}; ls {input}"),
+        "{ sh; } < file".to_owned(),
+    ] {
+        assert!(is_complete(&source), "{source}");
+    }
+}
+
+#[test]
 fn a_separator_after_time_leaves_the_analysis_incomplete() {
     for source in [
         "time -- touch x",

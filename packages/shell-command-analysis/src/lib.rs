@@ -23,6 +23,7 @@ use bcode_shell_command_analysis_models::{
 use brush_parser::ast::{self, SourceLocation};
 use brush_parser::word::{WordPiece, WordPieceWithSource};
 use brush_parser::{Parser, ParserOptions, SourceSpan};
+use std::collections::BTreeSet;
 use std::io::Cursor;
 
 /// Analyze one complete shell program.
@@ -33,7 +34,8 @@ use std::io::Cursor;
 /// arithmetic, and the operands of parameter expansions. So are the scripts that a command hands
 /// to a shell, also behind a launcher such as `env`: after `sh -c`, in a here-document or
 /// here-string that is the standard input of a shell, and those of `trap` and `mapfile -C`. The
-/// commands found there are extracted like any other. What is not visited is an error or makes the
+/// commands found there are extracted like any other, and so are those of a function, where it is
+/// defined; a call of it is a command with its name. What is not visited is an error or makes the
 /// result [incomplete](ShellAnalysisCompleteness::Incomplete).
 ///
 /// Some things depend on values that are known only at runtime, and are taken as harmless:
@@ -92,6 +94,9 @@ pub fn analyze(
     if adapter.evaluates_values && adapter.evaluable_text.runs_commands() {
         adapter.mark_unsupported("substitution_in_subscript_text", None);
     }
+    if adapter.shell_input.can_be_script() {
+        adapter.mark_unsupported("script_from_outer_input", None);
+    }
     Ok(adapter.finish())
 }
 
@@ -140,6 +145,32 @@ const fn error(
     }
 }
 
+/// Which commands could read a script from the here-document or here-string of another one.
+#[derive(Default)]
+struct ShellInput {
+    /// Whether a shell reads the input that it inherits.
+    is_read: bool,
+    /// Whether a group or a loop has such an input, or the program itself by `exec`.
+    of_group: bool,
+    /// The names of the functions.
+    functions: BTreeSet<String>,
+    /// The names of the commands with such an input.
+    of_commands: BTreeSet<String>,
+}
+
+impl ShellInput {
+    fn append(&mut self, other: &mut Self) {
+        self.is_read |= other.is_read;
+        self.of_group |= other.of_group;
+        self.functions.append(&mut other.functions);
+        self.of_commands.append(&mut other.of_commands);
+    }
+
+    fn can_be_script(&self) -> bool {
+        self.is_read && (self.of_group || !self.functions.is_disjoint(&self.of_commands))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WalkContext {
     relation: ShellCommandRelation,
@@ -172,6 +203,7 @@ struct Adapter<'a> {
     evaluates_values: bool,
     /// The text that would run a command when it is evaluated as arithmetic.
     evaluable_text: literal::EvaluableText,
+    shell_input: ShellInput,
     char_to_byte: Vec<usize>,
     commands: Vec<ShellCommand>,
     redirections: Vec<ShellRedirection>,
@@ -198,6 +230,7 @@ impl<'a> Adapter<'a> {
             outer,
             evaluates_values: false,
             evaluable_text: literal::EvaluableText::default(),
+            shell_input: ShellInput::default(),
             char_to_byte,
             commands: Vec::new(),
             redirections: Vec::new(),
@@ -348,7 +381,7 @@ impl<'a> Adapter<'a> {
                 Ok(())
             }
             ast::Command::Function(function) => {
-                self.mark_unsupported("function_definition", function.location().as_ref());
+                self.function_name(function);
                 self.compound_command(&function.body.0, context, depth.saturating_add(1))?;
                 if let Some(redirects) = &function.body.1 {
                     self.redirections_of_group(redirects, context, depth)?;
@@ -462,6 +495,7 @@ impl<'a> Adapter<'a> {
     /// Note what one command does to the certainty of the analysis.
     fn note_command(
         &mut self,
+        command: &ast::SimpleCommand,
         executable: &ast::Word,
         executable_word: &ShellWord,
         arguments: &[ShellWord],
@@ -490,6 +524,18 @@ impl<'a> Adapter<'a> {
             .filter_map(static_word_value)
             .collect::<Vec<_>>();
         self.builtin(&words);
+        let has_input = command
+            .prefix
+            .iter()
+            .flat_map(|prefix| &prefix.0)
+            .chain(command.suffix.iter().flat_map(|suffix| &suffix.0))
+            .any(|item| {
+                matches!(item, ast::CommandPrefixOrSuffixItem::IoRedirect(redirect) if is_text_input(redirect))
+            });
+        if has_input && let Some(name) = executable_value {
+            self.shell_input.of_group |= name == "exec";
+            self.shell_input.of_commands.insert(name.to_owned());
+        }
     }
 
     /// The redirections of a group, a loop or a function.
@@ -500,10 +546,26 @@ impl<'a> Adapter<'a> {
         depth: u16,
     ) -> Result<(), ShellAnalysisError> {
         for redirect in &redirects.0 {
+            self.shell_input.of_group |= is_text_input(redirect);
             self.redirection(redirect, None, depth)?;
             self.redirection_expansions(redirect, None, context, depth)?;
         }
         Ok(())
+    }
+
+    /// Note a function whose name is unusual, or that of a command whose result is taken as known.
+    /// Any other needs no note: its commands are visited where it is defined, with the values of
+    /// `$1` and `$@` as unknown, and a call is a command with its name.
+    fn function_name(&mut self, function: &ast::FunctionDefinition) {
+        let name = function.fname.value.as_str();
+        self.shell_input.functions.insert(name.to_owned());
+        let is_plain = name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte));
+        if !is_plain || template::KNOWN_COMMANDS.contains(&name) {
+            self.mark_unsupported("function_definition", function.location().as_ref());
+        }
     }
 
     /// Note a definition of an alias. `alias` alone, or with names, only prints.
@@ -580,7 +642,7 @@ impl<'a> Adapter<'a> {
         let source = self.source_slice(span)?.trim().to_owned();
         let executable_word = self.word(executable)?;
         self.env_assignments(command, &executable_word, &mut arguments)?;
-        self.note_command(executable, &executable_word, &arguments);
+        self.note_command(command, executable, &executable_word, &arguments);
         let command_context = ShellCommandContext {
             pipeline,
             conditional: context.conditional,
@@ -1161,6 +1223,14 @@ const fn process_target(redirect: &ast::IoRedirect) -> Option<&ast::SubshellComm
         }
         _ => None,
     }
+}
+
+/// Whether a redirection hands text of the program to a command.
+const fn is_text_input(redirect: &ast::IoRedirect) -> bool {
+    matches!(
+        redirect,
+        ast::IoRedirect::HereDocument(..) | ast::IoRedirect::HereString(..)
+    )
 }
 
 /// The word that a program receives for `<(command)`: the path of a file for its output.

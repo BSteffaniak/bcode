@@ -46,6 +46,9 @@ const SET_BY_SHELL_PREFIXES: &[&str] = &["BASH_", "COMP_", "READLINE_"];
 /// Substitutions whose result is a path.
 const PATH_COMMANDS: &[&str] = &["pwd", "mktemp"];
 
+/// Commands whose result is taken as known, so that no function may have their names.
+pub const KNOWN_COMMANDS: &[&str] = &["pwd", "mktemp", "seq"];
+
 /// Largest program, in bytes, that is searched for what sets a variable.
 const MAX_PROGRAM: usize = 64 * 1024;
 

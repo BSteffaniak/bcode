@@ -137,6 +137,10 @@ impl Adapter<'_> {
         self.evaluates_values |= words.iter().any(|word| EVALUATING_BUILTINS.contains(word))
             || (words.iter().any(|word| NAMING_BUILTINS.contains(word))
                 && words.iter().any(|word| word.starts_with("-v")));
+        // The environment hands functions to Bash in this form.
+        if words.iter().any(|word| word.contains("=() {")) {
+            self.mark_unsupported("exported_function", None);
+        }
         let sets_expanded_variable = (words.iter().any(|word| DECLARING_COMMANDS.contains(word))
             && words.iter().any(|word| {
                 word.split_once('=').is_some_and(|(name, value)| {
@@ -381,6 +385,7 @@ impl Adapter<'_> {
                 nested_shell::Script::Unknown => (None, nested_shell::Language::Same),
                 nested_shell::Script::Input(language) => {
                     let Some(source) = self.input_script(command)? else {
+                        self.shell_input.is_read = true;
                         continue;
                     };
                     (source, language)
@@ -589,6 +594,7 @@ impl Adapter<'_> {
             self.incomplete.append(&mut adapter.incomplete);
             self.evaluates_values |= adapter.evaluates_values;
             self.evaluable_text.append(&adapter.evaluable_text);
+            self.shell_input.append(&mut adapter.shell_input);
             adapter.finish()
         };
         let before = self.commands.len();

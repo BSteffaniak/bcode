@@ -205,8 +205,14 @@ fn ordinary_shell_forms_are_allowed_where_everything_else_is() {
 fn a_refusal_names_the_construct_and_an_accepted_form() {
     let config = open();
     for (source, construct, accepted) in [
-        ("f() { ls; }; f", "shell function", "in place"),
+        ("pwd() { ls; }; pwd", "shell function", "another name"),
         ("time -- ls", "`--` after `time`", "leave"),
+        (
+            "env 'BASH_FUNC_f%%=() { ls; }' bash -c f",
+            "shell function",
+            "in place",
+        ),
+        ("{ sh; } <<< ls", "here-document", "to the shell itself"),
         ("ls $((y['1']))", "arithmetic", "only numbers, names"),
         ("bash -c \"$(cat x)\"", "shell source", "single quotes"),
         ("bash \"$1\" y", "shell source", "`--` before"),
@@ -480,6 +486,30 @@ fn a_denied_command_is_denied_beside_parts_that_are_not_understood() {
     // The rule for everything else names no command.
     let response = evaluate(&plan(), "$tool; make x");
     assert!(response.uncertain, "{response:?}");
+}
+
+#[test]
+fn a_function_needs_an_allow_for_its_body_and_its_name() {
+    let config = plan_with(&["f", "f *"]);
+    assert_eq!(decision(&config, "f() { ls; }; f a"), AgentDecision::Allow);
+    for source in [
+        "f() { make x; }; f",
+        "f() { ls; }; g",
+        "g() { ls; }; g",
+        "f() { ls \"$(make x)\"; }; f",
+        "f() { ls; } < \"$(make x)\"",
+    ] {
+        assert_eq!(decision(&config, source), AgentDecision::Deny, "{source}");
+    }
+    let open = open();
+    for source in ["f() { git push; }; f", "f() { git push; }"] {
+        let response = evaluate(&open, source);
+        assert_eq!(response.decision, AgentDecision::Deny, "{source}");
+        assert!(!response.uncertain, "{source}");
+    }
+    let possible = evaluate(&open, "f() { git \"$1\"; }; f push");
+    assert_eq!(possible.decision, AgentDecision::Deny);
+    assert!(possible.uncertain);
 }
 
 #[test]

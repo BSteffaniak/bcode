@@ -324,14 +324,18 @@ On Unix, `shell.run` is analyzed as one complete Bash program before authorizati
 
 The analysis visits every word that the shell expands: arguments, assignment values, loop values, `case` subjects and patterns, the operands of `[[ … ]]`, redirection targets, heredoc bodies with an unquoted delimiter, arithmetic, process substitutions, and the operands of `${…}`, also with a process substitution as in `${name:-<(command)}`. `$((command); other)` and `((command) )` are commands and no arithmetic, as in Bash. A command found there needs an `allow` like any other. `$'…'` is decoded, and a brace list such as `{a,b}` counts as several unknown words. A program that runs no command, such as `[[ -f file ]]`, is matched as a whole.
 
+The commands of a function are judged where it is defined, whether or not the program calls it, with `$1`, `$@` and the like as unknown values. A call is a command with the name of the function, so an agent that may run only listed commands needs an `allow` for that name too. A function such as `run() { "$@"; }` runs a program that is known only at runtime, so it fails closed.
+
 The scripts that a command hands to a shell are judged too: the one after `-c`, a heredoc or here-string that is the standard input of a shell, and those of `trap` and `mapfile -C`. This holds for `sh`, `bash`, `rbash`, `dash`, `ash`, `ksh` and `mksh`, also behind `env`, `command`, `exec`, `builtin`, `time` or `busybox`. Both the shell command itself and each command of its script need an `allow`. `bash` scripts are read as Bash, the others as POSIX `sh`.
 
 A program with a part that the analysis cannot judge fails closed. When it also contains a command that a rule denies by more than `*`, it is denied for certain, with that rule as the reason. Otherwise the refusal names the part and an accepted form:
 
 | Not judged | Write instead |
 |---|---|
-| `f() { …; }` | The commands in place, or a loop. |
+| A function named `pwd`, `mktemp` or `seq`, or with other characters than letters, digits and `_-.:` | Another name. |
+| `env 'BASH_FUNC_f%%=() { …; }' command` | The commands in place. |
 | `time -- command` | `time command` |
+| A shell without a script in a program that gives a heredoc or here-string to a group, a loop, a function or `exec`, as in `{ sh; } <<EOF` | `sh <<EOF` |
 | `eval`, `source`, a script or a program name that is known only at runtime | The command itself. For a script, single quotes with the values as arguments: `bash -c 'ls "$1"' name "$value"`. |
 | `sh "$file" argument`, where the program can set `$file` to `-c` or to something unknown | `sh -- "$file" argument` |
 | `env NAME=$value command`, where the program can set `$value` to several words | `env NAME="$value" command` |
@@ -352,7 +356,7 @@ The same search tells that the value in `env NAME=$value command` stays one word
 Some things stay outside of the analysis:
 
 * **Values at runtime.** Arithmetic evaluates the value of a variable, so a value that a program reads from a file or a command, and that has the form `name[$(command)]`, runs that command. A variable from the environment in a double-quoted script becomes part of the script; one in `env NAME=$value command` can add words, and one in `bash "$file" argument` can be an option. Do not evaluate input that you do not trust.
-* **Scripts from elsewhere.** Script files, `… | sh`, `sh < file` and a heredoc for a group such as `{ sh; } <<EOF` are not read. A rule for the shell command decides.
+* **Scripts from elsewhere.** Script files, `… | sh` and `sh < file` are not read. A rule for the shell command decides.
 * **Programs that run others.** `find -exec`, `xargs`, `timeout`, `nohup`, `sudo` and interpreters such as `python -c` are matched as written.
 * **A `)` without a partner in a substitution.** The parser ends `$(…)` there, so `$(cat <<'EOF' … EOF)` with text such as `1) fix`, or a `case` in a substitution, makes the program fail closed. Use a file or standard input, as in `git commit -F -`, and write the patterns of `case` as `(pattern)`.
 
