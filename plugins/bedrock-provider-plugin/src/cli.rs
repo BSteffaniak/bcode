@@ -31,7 +31,7 @@ enum ConfigureCommand {
         region: Option<String>,
         #[arg(long)]
         endpoint_url: Option<String>,
-        #[arg(long, default_value = "anthropic.claude-sonnet-4-5-20250929-v1:0")]
+        #[arg(long, default_value = "global.anthropic.claude-opus-5-6")]
         model: String,
         #[arg(long = "model-id")]
         model_ids: Vec<String>,

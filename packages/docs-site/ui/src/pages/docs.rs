@@ -120,7 +120,7 @@ fn model_config_examples() -> String {
          ```toml\n\
          [model.profiles.bedrock]\n\
          provider_plugin_id = \"bcode.bedrock\"\n\
-         model_id = \"anthropic.claude-sonnet-4-5-20250929-v1:0\"\n\
+         model_id = \"global.anthropic.claude-opus-5-6\"\n\
          auth_profile = \"aws\"\n\
          ```\n",
     )

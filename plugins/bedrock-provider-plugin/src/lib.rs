@@ -5771,15 +5771,68 @@ fn filtered_discovery(
             model
         })
         .collect::<Vec<_>>();
-    let default_model_id = models
-        .iter()
-        .find(|model| model.visibility == bcode_model::ModelVisibility::Visible)
-        .or_else(|| models.first())
-        .map(|model| model.model_id.clone());
+    let default_model_id = discovered_default(&models).map(str::to_owned);
     ModelDiscovery {
         models,
         default_model_id,
     }
+}
+
+/// The model to use when none is configured: the first of the catalog's preferred models that this
+/// account and region offer, else the first that can be selected.
+fn discovered_default(models: &[ModelInfo]) -> Option<&str> {
+    let visible = || {
+        models
+            .iter()
+            .filter(|model| model.visibility == bcode_model::ModelVisibility::Visible)
+            .map(|model| model.model_id.as_str())
+    };
+    preferred_model_ids()
+        .iter()
+        .find_map(|preferred| visible().find(|id| serves_model(id, preferred)))
+        .or_else(|| visible().next())
+        .or_else(|| models.first().map(|model| model.model_id.as_str()))
+}
+
+/// The catalog's default model for Bedrock and its fallbacks, best first.
+fn preferred_model_ids() -> &'static [String] {
+    static IDS: OnceLock<Vec<String>> = OnceLock::new();
+    IDS.get_or_init(|| {
+        let catalog = bcode_model_catalog::load_embedded_catalog()
+            .inspect_err(|error| {
+                tracing::warn!(
+                    target: "bcode_bedrock::discovery",
+                    %error,
+                    "Bedrock's preferred models are unknown"
+                );
+            })
+            .ok();
+        catalog
+            .and_then(|mut catalog| catalog.providers.remove(CATALOG_PROVIDER_ID))
+            .map_or_default(|provider| {
+                provider
+                    .default_model_id
+                    .into_iter()
+                    .chain(provider.fallback_model_ids)
+                    .collect()
+            })
+    })
+}
+
+/// Whether a Bedrock model or inference profile ID, such as `us.anthropic.claude-opus-5-6-v1:0`,
+/// serves the model with the given ID.
+fn serves_model(id: &str, model_id: &str) -> bool {
+    let is_version = |part: &str| {
+        part.starts_with('v') || (part.len() == 8 && part.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    id.strip_prefix(model_id)
+        .or_else(|| id.split_once('.')?.1.strip_prefix(model_id))
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix('-')
+                    .is_some_and(|rest| rest.split('-').all(is_version))
+        })
 }
 
 fn store_discovery(
@@ -6175,14 +6228,10 @@ async fn discover_models(settings: &Settings) -> Result<ModelDiscovery, Provider
             .then_with(|| right.date_key.cmp(&left.date_key))
             .then_with(|| left.model_id.cmp(&right.model_id))
     });
-    let default_model_id = candidates
-        .iter()
-        .find(|candidate| candidate.visibility == bcode_model::ModelVisibility::Visible)
-        .map(|candidate| candidate.model_id.clone());
-    let models: Vec<ModelInfo> = candidates
+    let mut models: Vec<ModelInfo> = candidates
         .into_iter()
         .map(|candidate| ModelInfo {
-            is_default: default_model_id.as_deref() == Some(candidate.model_id.as_str()),
+            is_default: false,
             model_id: candidate.model_id,
             display_name: candidate.display_name,
             context_window: None,
@@ -6198,6 +6247,10 @@ async fn discover_models(settings: &Settings) -> Result<ModelDiscovery, Provider
             visibility: candidate.visibility,
         })
         .collect();
+    let default_model_id = discovered_default(&models).map(str::to_owned);
+    for model in &mut models {
+        model.is_default = default_model_id.as_deref() == Some(model.model_id.as_str());
+    }
     Ok(ModelDiscovery {
         models,
         default_model_id,
@@ -7452,6 +7505,62 @@ fn is_context_length_error(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_a_configured_model_the_catalogs_flagship_is_the_default() {
+        let models = |ids: &[&str]| {
+            model_infos_from_ids(
+                &ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                None,
+            )
+        };
+        let newest_first = models(&[
+            "us.anthropic.claude-haiku-5-5",
+            "us.anthropic.claude-opus-5",
+            "us.anthropic.claude-opus-5-6",
+            "amazon.nova-micro-v1:0",
+        ]);
+        assert_eq!(
+            discovered_default(&newest_first),
+            Some("us.anthropic.claude-opus-5-6")
+        );
+        // An account without the flagship gets the best that it has.
+        assert_eq!(
+            discovered_default(&models(&[
+                "us.anthropic.claude-haiku-5-5",
+                "us.anthropic.claude-opus-5"
+            ])),
+            Some("us.anthropic.claude-opus-5")
+        );
+        assert_eq!(
+            discovered_default(&models(&["some.new-model", "amazon.nova-micro-v1:0"])),
+            Some("some.new-model")
+        );
+        // A profile must be what can be selected.
+        let mut hidden = models(&["anthropic.claude-opus-5-6", "us.anthropic.claude-opus-5-6"]);
+        hidden[0].visibility = bcode_model::ModelVisibility::Unsupported {
+            reason: "only through a profile".to_string(),
+        };
+        assert_eq!(
+            discovered_default(&hidden),
+            Some("us.anthropic.claude-opus-5-6")
+        );
+    }
+
+    #[test]
+    fn a_version_suffix_names_the_same_model_and_a_later_generation_does_not() {
+        for id in [
+            "anthropic.claude-opus-5",
+            "eu.anthropic.claude-opus-5",
+            "us.anthropic.claude-opus-5-v1:0",
+            "us.anthropic.claude-opus-5-20260101-v1:0",
+        ] {
+            assert!(serves_model(id, "anthropic.claude-opus-5"), "{id}");
+        }
+        for id in ["us.anthropic.claude-opus-5-6", "xanthropic.claude-opus-5"] {
+            assert!(!serves_model(id, "anthropic.claude-opus-5"), "{id}");
+        }
+    }
 
     #[test]
     fn openai_model_tool_schemas_require_every_argument_and_let_optionals_be_null() {

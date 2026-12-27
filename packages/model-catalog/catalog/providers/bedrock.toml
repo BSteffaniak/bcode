@@ -2,6 +2,19 @@ provider_id = "bedrock"
 display_name = "Amazon Bedrock"
 kind = "bedrock"
 website_url = "https://aws.amazon.com/bedrock/"
+# Without a configured model, the first of these that the account and region offer is the default.
+default_model_id = "anthropic.claude-opus-5-6"
+fallback_model_ids = [
+  "anthropic.claude-opus-5-5",
+  "anthropic.claude-opus-5",
+  "anthropic.claude-fable-5-2",
+  "anthropic.claude-fable-5-1",
+  "anthropic.claude-sonnet-5-6",
+  "anthropic.claude-sonnet-5-5",
+  "anthropic.claude-sonnet-5",
+  "anthropic.claude-opus-4-8",
+  "anthropic.claude-opus-4-7",
+]
 
 [defaults]
 context_window = 128000
