@@ -15,9 +15,11 @@ pub(super) async fn does_with(
     words: &[&str],
 ) -> Result<(), String> {
     let words = std::iter::once("machine").chain(words.iter().copied());
-    let command = Cli::try_parse_from(words).expect("command").command;
+    let cli = Cli::try_parse_from(words).expect("command");
     let client = BcodeClient::default_endpoint_without_runtime_context();
-    run_with(&client, &fakes.providers(), settings, command).await
+    let providers = fakes.providers();
+    providers.mean_only(cli.machine_id);
+    run_with(&client, &providers, settings, cli.command).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -181,4 +183,49 @@ async fn deleting_one_that_is_off_tells_what_was_last_known() {
         let error = does(&fakes, &["delete", name]).await.expect_err("asks");
         assert!(error.contains(told), "{error}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_for_one_machine_is_done_to_no_other() {
+    let mut fleet = Fleet::new(["bm1", "bm2", "web"]);
+    // Its name reads like a pattern, and there are two of the other.
+    fleet.fake.machines[0].name = "*".to_owned();
+    fleet.fake.machines[1].name = "web".to_owned();
+    let fakes = fleet.fakes();
+    let to = async |id: &str, words: &[&str]| {
+        let id = format!("--machine-id={id}");
+        let words: Vec<_> = std::iter::once(&*id).chain(words.iter().copied()).collect();
+        does(&fakes, &words).await
+    };
+    assert_eq!(to("bm2", &["stop", "--yes", "one/web"]).await, Ok(()));
+    assert_eq!(fakes.changes(), ["stop bm2"]);
+    assert_eq!(to("bm1", &["delete", "--yes", "one/any"]).await, Ok(()));
+    let changes = fakes.changes();
+    assert_eq!(changes, ["delete bm1"]);
+
+    // It was replaced by one of the same name, or has ended with work that it saved.
+    let work = Work {
+        provider: "one".to_owned(),
+        machine: "old".to_owned(),
+        name: "web".to_owned(),
+        ..Work::default()
+    };
+    let record = Record {
+        work: Some(work.clone()),
+        ..Record::default()
+    };
+    record::save_for(&work, &record).expect("record");
+    for words in [
+        &["delete", "--yes", "one/web"][..],
+        &["extend", "--hours=1", "one/web"],
+        &["shell", "one/web"],
+        &["copy", "one/web:a", "b"],
+    ] {
+        let error = to("old", words).await.expect_err("gone");
+        assert!(error.contains("is not there any more"), "{error}");
+    }
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+    let known = record::with_work().into_iter();
+    assert_eq!(known.filter(|(it, _)| it.machine == "old").count(), 1);
+    record::forget("one", "old").expect("forgotten");
 }

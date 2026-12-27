@@ -150,7 +150,10 @@ pub async fn look_up<'a, 'b>(
     purpose: Purpose,
 ) -> Result<Looked<'b, 'a>, String> {
     let named = Named::new(name);
-    let looked = look_up_with(providers, named, purpose, &record::named(named)).await?;
+    let looked = match providers.only() {
+        Some(id) => exactly(providers, named, &id).await?,
+        None => look_up_with(providers, named, purpose, &record::named(named)).await?,
+    };
     if let Looked::Found(provider, machine) = &looked
         && let Some(record) = record::load(&provider.info.provider_id, machine)
         && (record.plugin.is_none() || record.name.as_deref() != Some(&*machine.name))
@@ -159,6 +162,27 @@ pub async fn look_up<'a, 'b>(
         let _ = record::save(provider, machine, &record);
     }
     Ok(looked)
+}
+
+/// The machine of this identifier, whatever it is called by now. Neither another one of its name nor
+/// the work that it left behind is meant.
+async fn exactly<'a, 'b>(
+    providers: &'b Providers<'a>,
+    named: Named<'_>,
+    id: &str,
+) -> Result<Looked<'b, 'a>, String> {
+    let name = named.name;
+    let of = named.provider.ok_or("name its provider too")?;
+    let provider = providers.named(of).await?;
+    if let Some(problem) = provider.problem() {
+        return Err(problem);
+    }
+    let machine = provider.look_up(id).await?.ok_or_else(|| {
+        format!(
+            "{name} is not there any more. Nothing was done, also to no other machine of that name"
+        )
+    })?;
+    Ok(Looked::Found(provider, machine))
 }
 
 async fn look_up_with<'a, 'b>(

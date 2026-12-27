@@ -509,6 +509,7 @@ pub async fn follow(
             // Forgotten once the new one has everything.
             None => {
                 // It stays with its provider, and others may have one of the same name.
+                providers.mean_only(None);
                 let (owner, new) = find(providers, &format!("{id}/{}", machine.name)).await?;
                 if new.id == machine.id {
                     return Ok(None);

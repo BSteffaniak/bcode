@@ -49,6 +49,10 @@ const SESSIONS_LIMIT: Duration = Duration::from_mins(1);
 #[derive(Debug, Parser)]
 #[command(name = "machine", about = "Run Bcode on remote machines")]
 struct Cli {
+    /// Do this with the machine of this identifier alone, and fail when it is gone. The names must
+    /// follow its provider, as in `boat/web`. For programs that showed the machine before.
+    #[arg(long, value_name = "ID", hide = true)]
+    machine_id: Option<String>,
     #[command(subcommand)]
     command: Operation,
 }
@@ -465,7 +469,7 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let cli = Cli::from_arg_matches(&matches).map_err(|error| error.to_string())?;
         // Much of what goes wrong is told in the words of a machine or a service.
-        let exit_code = Box::pin(run(cli.command))
+        let exit_code = Box::pin(run(cli.command, cli.machine_id))
             .await
             .map_err(|error| printable_lines(&error))?;
         Ok(StaticCliOutcome {
@@ -476,7 +480,7 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
 }
 
 /// Returns the exit status.
-async fn run(command: Operation) -> Result<u8, String> {
+async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> {
     let done = match command {
         Operation::ClaudeToken { forget: true } => Some(claude::forget_token()),
         Operation::ClaudeToken { forget: false } => Some(claude::save_token().await),
@@ -496,6 +500,7 @@ async fn run(command: Operation) -> Result<u8, String> {
     let patience = client.request_timeout().max(PROVIDER_LIMIT);
     let client = client.with_request_timeout(patience);
     let providers = providers::enabled(&client).await?;
+    providers.mean_only(machine);
     if let Operation::Wait(arguments) = command {
         return overview::wait(&providers, arguments).await;
     }

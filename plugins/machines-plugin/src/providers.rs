@@ -67,6 +67,8 @@ pub struct Providers<'a> {
     plugins: Vec<(Plugin, OnceCell<Provider<'a>>)>,
     /// How long one may take to list its machines.
     pub list_limit: Duration,
+    /// The identifier of the one machine that a name may stand for, whatever is called so now.
+    only: Mutex<Option<String>>,
 }
 
 /// A plugin's identifier, with the interfaces that it serves.
@@ -82,6 +84,7 @@ impl<'a> Providers<'a> {
             host,
             plugins,
             list_limit: LIST_LIMIT,
+            only: Mutex::default(),
         }
     }
 
@@ -92,6 +95,18 @@ impl<'a> Providers<'a> {
             list_limit: self.list_limit,
             ..Self::new(self.host, plugins)
         }
+    }
+
+    /// From now on, a name with its provider stands for the machine of this identifier alone, or for
+    /// what is called so again.
+    pub fn mean_only(&self, id: Option<String>) {
+        *self.only.lock().unwrap_or_else(PoisonError::into_inner) = id;
+    }
+
+    /// The identifier of the only machine that may be meant.
+    pub fn only(&self) -> Option<String> {
+        let only = self.only.lock().unwrap_or_else(PoisonError::into_inner);
+        only.clone()
     }
 
     /// Forget what providers told that had a problem. It may be solved by now.
