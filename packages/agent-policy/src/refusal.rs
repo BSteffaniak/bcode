@@ -141,6 +141,11 @@ fn explain(construct: &str) -> Option<&'static str> {
         "function_definition" => {
             "it defines a shell function; write the commands in place, or in a loop"
         }
+        "subshells_as_arithmetic" => {
+            "it has commands between `((` and `))`, which Bash reads as arithmetic; put a space \
+             between the parentheses"
+        }
+        "time_separator" => "it has `--` after `time`; leave the `--` out",
         "arithmetic" => {
             "an arithmetic expression or a subscript has quotes, backslashes, backquotes or \
              unbalanced parentheses; use only numbers, names, operators and `$(...)` in it"

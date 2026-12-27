@@ -1,6 +1,8 @@
 //! Visits the commands inside the words that a shell expands.
 
-use super::{Adapter, WalkContext, argument_shape, error, literal, nested_shell, parse};
+use super::{
+    Adapter, WalkContext, argument_shape, error, literal, nested_shell, parse, word_pieces,
+};
 use argument_shape::Part;
 use bcode_shell_command_analysis_models::{
     ShellAnalysis, ShellAnalysisError, ShellAnalysisErrorKind, ShellAnalysisLimitKind,
@@ -8,7 +10,7 @@ use bcode_shell_command_analysis_models::{
     ShellIncompleteReason, ShellWord,
 };
 use brush_parser::ast;
-use brush_parser::word::{self, WordPiece, WordPieceWithSource};
+use brush_parser::word::{WordPiece, WordPieceWithSource};
 use brush_parser::{ParserOptions, tokenize_str};
 
 /// Builtins that evaluate an argument, or a value that they read, as arithmetic.
@@ -127,7 +129,7 @@ impl Adapter<'_> {
 
     /// Note text that reaches a variable or a program as it is written.
     fn literal_text(&mut self, text: &str) {
-        self.has_evaluable_text |= literal::has_subscript_with_substitution(text);
+        self.evaluable_text.add(text);
     }
 
     /// Note whether a simple command evaluates arguments or values as arithmetic.
@@ -194,17 +196,13 @@ impl Adapter<'_> {
         }
     }
 
-    fn pieces(
+    pub(super) fn pieces(
         &self,
         text: &str,
         quoted: bool,
     ) -> Result<Vec<WordPieceWithSource>, ShellAnalysisError> {
-        if quoted {
-            word::parse_heredoc(text, &self.options)
-        } else {
-            word::parse(text, &self.options)
-        }
-        .map_err(|word_error| self.parser_error(&word_error.to_string()))
+        word_pieces::parse(text, quoted, &self.options)
+            .map_err(|message| self.parser_error(&message))
     }
 
     fn parser_error(&self, message: &str) -> ShellAnalysisError {
@@ -381,10 +379,12 @@ impl Adapter<'_> {
                     (source, language)
                 }
                 nested_shell::Script::Unknown => (None, nested_shell::Language::Same),
-                nested_shell::Script::Input(language) => match self.input_script(command)? {
-                    Some(source) => (source, language),
-                    None => continue,
-                },
+                nested_shell::Script::Input(language) => {
+                    let Some(source) = self.input_script(command)? else {
+                        continue;
+                    };
+                    (source, language)
+                }
             };
             self.shell_script(source, language, executable, id, context, depth)?;
         }
@@ -541,8 +541,8 @@ impl Adapter<'_> {
         Ok(())
     }
 
-    /// Analyze the source of a substitution or of a nested shell, and add what it contains.
-    fn script(
+    /// Analyze the source of a substitution, a subshell or a nested shell, and add what it contains.
+    pub(super) fn script(
         &mut self,
         source: String,
         options: ParserOptions,
@@ -572,9 +572,9 @@ impl Adapter<'_> {
         let context = WalkContext {
             relation,
             parent_id,
-            substitution_depth: context
-                .substitution_depth
-                .saturating_add(u16::from(relation != ShellCommandRelation::NestedShell)),
+            substitution_depth: context.substitution_depth.saturating_add(u16::from(
+                relation == ShellCommandRelation::CommandSubstitution,
+            )),
             ..context
         };
         for list in &program.complete_commands {
@@ -588,7 +588,7 @@ impl Adapter<'_> {
         } = {
             self.incomplete.append(&mut adapter.incomplete);
             self.evaluates_values |= adapter.evaluates_values;
-            self.has_evaluable_text |= adapter.has_evaluable_text;
+            self.evaluable_text.append(&adapter.evaluable_text);
             adapter.finish()
         };
         let before = self.commands.len();

@@ -10,6 +10,7 @@ mod literal;
 mod nested_shell;
 mod nesting;
 mod template;
+mod word_pieces;
 
 use bcode_shell_command_analysis_models::{
     SHELL_ANALYSIS_SCHEMA_VERSION, ShellAnalysis, ShellAnalysisCompleteness,
@@ -20,7 +21,7 @@ use bcode_shell_command_analysis_models::{
     ShellRedirection, ShellRedirectionKind, ShellSourceSpan, ShellWord,
 };
 use brush_parser::ast::{self, SourceLocation};
-use brush_parser::word::{self, WordPiece};
+use brush_parser::word::{WordPiece, WordPieceWithSource};
 use brush_parser::{Parser, ParserOptions, SourceSpan};
 use std::io::Cursor;
 
@@ -88,7 +89,7 @@ pub fn analyze(
     let outer = template::Program::new(&request.source);
     let mut adapter = Adapter::new(request, options, &outer);
     adapter.program(&program)?;
-    if adapter.evaluates_values && adapter.has_evaluable_text {
+    if adapter.evaluates_values && adapter.evaluable_text.runs_commands() {
         adapter.mark_unsupported("substitution_in_subscript_text", None);
     }
     Ok(adapter.finish())
@@ -169,8 +170,8 @@ struct Adapter<'a> {
     outer: &'a template::Program,
     /// Whether something evaluates the values of variables or arguments as arithmetic.
     evaluates_values: bool,
-    /// Whether some text would run a command when it is evaluated as arithmetic.
-    has_evaluable_text: bool,
+    /// The text that would run a command when it is evaluated as arithmetic.
+    evaluable_text: literal::EvaluableText,
     char_to_byte: Vec<usize>,
     commands: Vec<ShellCommand>,
     redirections: Vec<ShellRedirection>,
@@ -196,7 +197,7 @@ impl<'a> Adapter<'a> {
             options,
             outer,
             evaluates_values: false,
-            has_evaluable_text: false,
+            evaluable_text: literal::EvaluableText::default(),
             char_to_byte,
             commands: Vec::new(),
             redirections: Vec::new(),
@@ -342,10 +343,7 @@ impl<'a> Adapter<'a> {
             ast::Command::Compound(compound, redirects) => {
                 self.compound_command(compound, context, depth.saturating_add(1))?;
                 if let Some(redirects) = redirects {
-                    for redirect in &redirects.0 {
-                        self.redirection(redirect, None, depth)?;
-                        self.redirection_expansions(redirect, None, context, depth)?;
-                    }
+                    self.redirections_of_group(redirects, context, depth)?;
                 }
                 Ok(())
             }
@@ -353,19 +351,14 @@ impl<'a> Adapter<'a> {
                 self.mark_unsupported("function_definition", function.location().as_ref());
                 self.compound_command(&function.body.0, context, depth.saturating_add(1))?;
                 if let Some(redirects) = &function.body.1 {
-                    for redirect in &redirects.0 {
-                        self.redirection(redirect, None, depth)?;
-                    }
+                    self.redirections_of_group(redirects, context, depth)?;
                 }
                 Ok(())
             }
             ast::Command::ExtendedTest(test, redirects) => {
                 self.extended_test(&test.expr, context, depth)?;
                 if let Some(redirects) = redirects {
-                    for redirect in &redirects.0 {
-                        self.redirection(redirect, None, depth)?;
-                        self.redirection_expansions(redirect, None, context, depth)?;
-                    }
+                    self.redirections_of_group(redirects, context, depth)?;
                 }
                 Ok(())
             }
@@ -380,7 +373,16 @@ impl<'a> Adapter<'a> {
     ) -> Result<(), ShellAnalysisError> {
         match command {
             ast::CompoundCommand::Arithmetic(command) => {
-                self.arithmetic(&command.expr.value, None, context, depth)?;
+                let source = self.source_slice(self.owned_span(&command.loc)?)?;
+                if word_pieces::is_arithmetic_command(source) {
+                    self.arithmetic(&command.expr.value, None, context, depth)?;
+                } else {
+                    // With space between two of the parentheses, they are subshells.
+                    let commands = source[1..source.len() - 1].to_owned();
+                    let relation = ShellCommandRelation::Nested;
+                    let options = self.options.clone();
+                    self.script(commands, options, relation, None, context, depth)?;
+                }
             }
             ast::CompoundCommand::ArithmeticForClause(command) => {
                 for expression in [&command.initializer, &command.condition, &command.updater]
@@ -398,6 +400,10 @@ impl<'a> Adapter<'a> {
                 self.compound_list(&command.list, context, depth)?;
             }
             ast::CompoundCommand::Subshell(command) => {
+                let source = self.source_slice(self.owned_span(&command.loc)?)?;
+                if word_pieces::is_arithmetic_command(source) {
+                    self.mark_unsupported("subshells_as_arithmetic", Some(&command.loc));
+                }
                 context.relation = ShellCommandRelation::Nested;
                 self.compound_list(&command.list, context, depth)?;
             }
@@ -449,6 +455,53 @@ impl<'a> Adapter<'a> {
                 context.background = true;
                 self.command(&command.body, context, None, depth)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Note what one command does to the certainty of the analysis.
+    fn note_command(
+        &mut self,
+        executable: &ast::Word,
+        executable_word: &ShellWord,
+        arguments: &[ShellWord],
+    ) {
+        let executable_dynamic = matches!(executable_word, ShellWord::Dynamic { .. });
+        if executable_dynamic {
+            self.incomplete
+                .push(ShellIncompleteReason::DynamicExecutable {
+                    span: executable_word.span(),
+                });
+        }
+        let executable_value = static_word_value(executable_word);
+        if matches!(executable_value, Some("eval" | "." | "source")) {
+            self.incomplete
+                .push(ShellIncompleteReason::DynamicShellSource {
+                    span: executable_word.span(),
+                });
+        }
+        // Bash takes `--` after `time` for the end of its options, and the parser for a command.
+        if executable_value == Some("--") {
+            self.mark_unsupported("time_separator", executable.loc.as_ref());
+        }
+        self.alias(executable, executable_word, arguments);
+        let words = std::iter::once(executable_word)
+            .chain(arguments)
+            .filter_map(static_word_value)
+            .collect::<Vec<_>>();
+        self.builtin(&words);
+    }
+
+    /// The redirections of a group, a loop or a function.
+    fn redirections_of_group(
+        &mut self,
+        redirects: &ast::RedirectList,
+        context: WalkContext,
+        depth: u16,
+    ) -> Result<(), ShellAnalysisError> {
+        for redirect in &redirects.0 {
+            self.redirection(redirect, None, depth)?;
+            self.redirection_expansions(redirect, None, context, depth)?;
         }
         Ok(())
     }
@@ -527,26 +580,7 @@ impl<'a> Adapter<'a> {
         let source = self.source_slice(span)?.trim().to_owned();
         let executable_word = self.word(executable)?;
         self.env_assignments(command, &executable_word, &mut arguments)?;
-        let executable_dynamic = matches!(executable_word, ShellWord::Dynamic { .. });
-        if executable_dynamic {
-            self.incomplete
-                .push(ShellIncompleteReason::DynamicExecutable {
-                    span: executable_word.span(),
-                });
-        }
-        let executable_value = static_word_value(&executable_word);
-        if matches!(executable_value, Some("eval" | "." | "source")) {
-            self.incomplete
-                .push(ShellIncompleteReason::DynamicShellSource {
-                    span: executable_word.span(),
-                });
-        }
-        self.alias(executable, &executable_word, &arguments);
-        let words = std::iter::once(&executable_word)
-            .chain(&arguments)
-            .filter_map(static_word_value)
-            .collect::<Vec<_>>();
-        self.builtin(&words);
+        self.note_command(executable, &executable_word, &arguments);
         let command_context = ShellCommandContext {
             pipeline,
             conditional: context.conditional,
@@ -555,7 +589,7 @@ impl<'a> Adapter<'a> {
             substitution_depth: context.substitution_depth,
         };
         let match_candidates =
-            command_match_candidates(&source, executable_value, &arguments, &assignments);
+            command_match_candidates(&source, &executable_word, &arguments, &assignments);
         self.commands.push(ShellCommand {
             id,
             parent_id: context.parent_id,
@@ -766,13 +800,7 @@ impl<'a> Adapter<'a> {
             .map(|span| self.owned_span(span))
             .transpose()?
             .unwrap_or_default();
-        let pieces = word::parse(&word.value, &self.options).map_err(|word_error| {
-            error(
-                self.request.dialect,
-                ShellAnalysisErrorKind::Parser,
-                word_error.to_string(),
-            )
-        })?;
+        let pieces = self.pieces(&word.value, false)?;
         if let Some(value) = literal::value(&pieces, false) {
             return Ok(ShellWord::Static { value, span });
         }
@@ -982,7 +1010,7 @@ impl<'a> Adapter<'a> {
 
 fn command_match_candidates(
     source: &str,
-    executable: Option<&str>,
+    executable: &ShellWord,
     arguments: &[ShellWord],
     assignments: &[ShellAssignment],
 ) -> Vec<ShellCommandMatchCandidate> {
@@ -991,7 +1019,7 @@ fn command_match_candidates(
         kind: ShellCommandMatchCandidateKind::Original,
         transformation: None,
     }];
-    let Some(executable) = executable else {
+    let Some(executable) = static_word_value(executable) else {
         return candidates;
     };
     // An assignment prefix can change execution semantics; do not silently drop it.
@@ -1095,10 +1123,7 @@ fn extend_owned_bounds(
     }
 }
 
-fn collect_expansions(
-    pieces: &[word::WordPieceWithSource],
-    expansions: &mut Vec<ShellExpansionKind>,
-) {
+fn collect_expansions(pieces: &[WordPieceWithSource], expansions: &mut Vec<ShellExpansionKind>) {
     for piece in pieces {
         match &piece.piece {
             WordPiece::Text(_) | WordPiece::SingleQuotedText(_) | WordPiece::EscapeSequence(_) => {}
@@ -1264,14 +1289,6 @@ mod tests {
             );
             assert!(analysis.completeness.is_complete(), "{source}");
         }
-    }
-
-    #[test]
-    fn a_function_definition_is_incomplete() {
-        let analysis =
-            analyze(&ShellAnalysisRequest::posix("name() { printf function; }")).unwrap();
-        assert_eq!(analysis.commands[0].source, "printf function");
-        assert!(!analysis.completeness.is_complete());
     }
 
     #[test]

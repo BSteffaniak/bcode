@@ -206,6 +206,7 @@ fn a_refusal_names_the_construct_and_an_accepted_form() {
     let config = open();
     for (source, construct, accepted) in [
         ("f() { ls; }; f", "shell function", "in place"),
+        ("time -- ls", "`--` after `time`", "leave"),
         ("ls $((y['1']))", "arithmetic", "only numbers, names"),
         ("bash -c \"$(cat x)\"", "shell source", "single quotes"),
         ("bash \"$1\" y", "shell source", "`--` before"),
@@ -437,4 +438,46 @@ fn a_nested_command_that_asks_offers_its_own_rule() {
         response.shell.unwrap().remember_patterns,
         ["make xy", "make *"]
     );
+}
+
+#[test]
+fn a_deny_holds_behind_the_options_of_time() {
+    let config = open();
+    for options in [
+        "-af FORMAT",
+        "-fFORMAT",
+        "-ao out",
+        "-apo out",
+        "-oout",
+        "-vq",
+        "--form FORMAT",
+        "--format=FORMAT --append",
+        "--",
+    ] {
+        for time in ["/usr/bin/time", "\\time", "command time", "env time"] {
+            let source = format!("{time} {options} git push");
+            let response = evaluate(&config, &source);
+            assert_eq!(response.decision, AgentDecision::Deny, "{source}");
+            assert!(!response.uncertain, "{source}: {:?}", response.reason);
+            let source = format!("{time} {options} ls");
+            assert_eq!(decision(&config, &source), AgentDecision::Allow, "{source}");
+        }
+    }
+    // These only print, and with those the command that runs is not certain.
+    for options in ["-V", "--version", "--help"] {
+        let source = format!("\\time {options} git push");
+        assert_eq!(decision(&config, &source), AgentDecision::Allow, "{source}");
+    }
+    for options in [
+        "-x",
+        "-ax",
+        "--ver",
+        "--append=x",
+        "-af \"$format\"",
+        "\"$option\"",
+    ] {
+        let response = evaluate(&config, &format!("\\time {options} ls"));
+        assert_eq!(response.decision, AgentDecision::Deny, "{options}");
+        assert!(response.uncertain, "{options}");
+    }
 }

@@ -175,14 +175,62 @@ pub fn has_substitution(text: &str) -> bool {
         .any(|(index, _)| starts_substitution(&text[index..]))
 }
 
+/// Text of a program that runs a command when arithmetic reads it from a variable.
+#[derive(Default)]
+pub struct EvaluableText {
+    /// Some text is a subscript with a substitution.
+    complete: bool,
+    /// Some text has a substitution, and
+    substitution: bool,
+    /// some text has a subscript that another one can fill.
+    open_subscript: bool,
+}
+
+impl EvaluableText {
+    pub fn add(&mut self, text: &str) {
+        self.complete |= has_subscript_with_substitution(text);
+        self.substitution |= has_substitution(text);
+        self.open_subscript |= has_open_subscript(text);
+    }
+
+    pub const fn append(&mut self, other: &Self) {
+        self.complete |= other.complete;
+        self.substitution |= other.substitution;
+        self.open_subscript |= other.open_subscript;
+    }
+
+    pub const fn runs_commands(&self) -> bool {
+        self.complete || (self.substitution && self.open_subscript)
+    }
+}
+
+/// Whether text has a subscript with an expansion in it or without an end, as `name[$other]` and
+/// `name[`.
+fn has_open_subscript(text: &str) -> bool {
+    text.match_indices('[').any(|(start, _)| {
+        follows_name(&text[..start])
+            && text[start + 1..]
+                .chars()
+                .take(MAX_SUBSCRIPT)
+                .take_while(|character| *character != ']')
+                .any(|character| character == EXPANSION)
+            || (follows_name(&text[..start]) && !text[start + 1..].contains(']'))
+    })
+}
+
+/// Whether the text before a `[` can end in the name of an array.
+fn follows_name(text: &str) -> bool {
+    text.chars()
+        .next_back()
+        .is_some_and(|name| name == '_' || name == EXPANSION || name.is_ascii_alphanumeric())
+}
+
 /// Whether text that the shell does not expand here holds an array subscript with a substitution,
 /// such as `name[$(command)]`. Arithmetic that reads the text from a variable runs the command.
-pub fn has_subscript_with_substitution(text: &str) -> bool {
+/// At the beginning, the name can come from another text.
+fn has_subscript_with_substitution(text: &str) -> bool {
     text.match_indices('[').any(|(start, _)| {
-        text[..start]
-            .chars()
-            .next_back()
-            .is_some_and(|name| name == '_' || name == EXPANSION || name.is_ascii_alphanumeric())
+        (start == 0 || follows_name(&text[..start]))
             && subscript_has_substitution(&text[start + 1..])
     })
 }
@@ -233,17 +281,41 @@ mod tests {
 
     #[test]
     fn substitutions_in_subscripts_are_found_in_text() {
-        for text in ["a[$(ls)]", "x a[b[1] + `ls`]", "a[${ ls; }]", "\0[$(ls)]"] {
+        for text in [
+            "a[$(ls)]",
+            "x a[b[1] + `ls`]",
+            "a[${ ls; }]",
+            "\0[$(ls)]",
+            "[$(ls)]",
+        ] {
             assert!(has_subscript_with_substitution(text), "{text}");
         }
         for text in [
-            "[$(date)] start",
+            "at [$(date)] start",
             "a[1] $(ls)",
             "a[$((1))]",
             "a[$i]",
             "use list[i] and `ls`",
         ] {
             assert!(!has_subscript_with_substitution(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_subscript_can_be_put_together_from_several_texts() {
+        for texts in [&["a[", "$(ls)", "]"][..], &["`ls`", "x a[1 + \0]"]] {
+            let mut evaluable = EvaluableText::default();
+            for text in texts {
+                evaluable.add(text);
+            }
+            assert!(evaluable.runs_commands(), "{texts:?}");
+        }
+        for texts in [&["a[1]", "$(ls)"][..], &["a[\0]", "ls"], &["[a", "$(ls)"]] {
+            let mut evaluable = EvaluableText::default();
+            for text in texts {
+                evaluable.add(text);
+            }
+            assert!(!evaluable.runs_commands(), "{texts:?}");
         }
     }
 }

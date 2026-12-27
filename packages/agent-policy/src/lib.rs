@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Version of shell matching semantics included in pinned policy identities.
-pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 8;
+pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 9;
 
 /// Compiled command permission rule.
 #[derive(Debug, Clone, PartialEq, Eq)]

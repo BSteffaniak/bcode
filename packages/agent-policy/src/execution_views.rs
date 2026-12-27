@@ -18,6 +18,56 @@ fn basename(value: &str) -> &str {
     value.rsplit('/').next().unwrap_or(value)
 }
 
+/// What an option of the program `time` does with the words after it.
+#[derive(Clone, Copy)]
+enum TimeOption {
+    /// The next word is another option or the command.
+    Alone,
+    /// The next word is the value of the option.
+    TakesNext,
+    /// Nothing runs.
+    Prints,
+}
+
+/// Its long options, which can be shortened as long as only one begins that way.
+const TIME_OPTIONS: &[(&str, TimeOption)] = &[
+    ("append", TimeOption::Alone),
+    ("format", TimeOption::TakesNext),
+    ("help", TimeOption::Prints),
+    ("output", TimeOption::TakesNext),
+    ("portability", TimeOption::Alone),
+    ("quiet", TimeOption::Alone),
+    ("verbose", TimeOption::Alone),
+    ("version", TimeOption::Prints),
+];
+
+fn time_option(option: &str) -> Option<TimeOption> {
+    if let Some(long) = option.strip_prefix("--") {
+        let (name, has_value) = long
+            .split_once('=')
+            .map_or((long, false), |(name, _)| (name, true));
+        let mut options = TIME_OPTIONS
+            .iter()
+            .filter(|(option, _)| option.starts_with(name));
+        return match (options.next()?.1, options.next(), has_value) {
+            (TimeOption::TakesNext, None, true) => Some(TimeOption::Alone),
+            (kind, None, false) => Some(kind),
+            _ => None,
+        };
+    }
+    for (index, letter) in option.char_indices().skip(1) {
+        match letter {
+            'a' | 'p' | 'q' | 'v' => {}
+            // The rest of the word is the value, if there is one.
+            'f' | 'o' if index + 1 < option.len() => return Some(TimeOption::Alone),
+            'f' | 'o' => return Some(TimeOption::TakesNext),
+            'V' => return Some(TimeOption::Prints),
+            _ => return None,
+        }
+    }
+    Some(TimeOption::Alone)
+}
+
 /// Resolve only reviewed launcher syntax. Unknown/dynamic launcher options must
 /// not turn a configured denial into an allow. Also tells whether all assignments of the
 /// launcher are inert.
@@ -69,31 +119,19 @@ fn launched_word(
             }
             // Not the keyword, which the analysis reads, but the program or a quoted word.
             "time" => {
-                if matches!(
-                    value,
-                    "-p" | "-v"
-                        | "-a"
-                        | "-q"
-                        | "--portability"
-                        | "--verbose"
-                        | "--append"
-                        | "--quiet"
-                ) || value.starts_with("--output=")
-                    || value.starts_with("--format=")
-                {
+                if value.len() > 1 && value.starts_with('-') {
                     index += 1;
-                    continue;
-                }
-                if matches!(value, "-o" | "-f" | "--output" | "--format") {
-                    index += 1;
-                    if arguments.get(index).and_then(literal).is_none() {
-                        return Err("time option requires a static value".to_owned());
+                    match time_option(value).ok_or("unsupported time launcher option")? {
+                        TimeOption::Alone => {}
+                        TimeOption::Prints => return Ok(None),
+                        TimeOption::TakesNext => {
+                            if arguments.get(index).and_then(literal).is_none() {
+                                return Err("time option requires a static value".to_owned());
+                            }
+                            index += 1;
+                        }
                     }
-                    index += 1;
                     continue;
-                }
-                if value.starts_with('-') {
-                    return Err("unsupported time launcher option".to_owned());
                 }
             }
             "builtin" => {}

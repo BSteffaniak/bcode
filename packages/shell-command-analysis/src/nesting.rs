@@ -5,7 +5,7 @@
 
 use brush_parser::{ParserOptions, Token, tokenize_str_with_options};
 
-/// Deepest nesting of `$(…)`, `` `…` `` and `$((…))`.
+/// Deepest nesting of `$(…)`, `` `…` ``, `$((…))`, `<(…)` and `>(…)`.
 pub const MAX_SUBSTITUTIONS: usize = 12;
 
 /// Deepest nesting of parentheses, braces, double quotes and backquotes, and of compound commands
@@ -61,7 +61,7 @@ fn ignoring_quotes(source: &str) -> (usize, usize) {
         match byte {
             b'(' => {
                 brackets += 1;
-                substitutions += usize::from(previous == b'$');
+                substitutions += usize::from(matches!(previous, b'$' | b'<' | b'>'));
             }
             b'{' => brackets += 1,
             b')' => {
@@ -100,6 +100,9 @@ fn following_quotes(source: &str) -> (usize, usize) {
                 None
             }
             b'(' if dollar => Some(Frame::Substitution),
+            b'(' if !quoted && index > 0 && matches!(bytes[index - 1], b'<' | b'>') => {
+                Some(Frame::Substitution)
+            }
             b'(' if !quoted => Some(Frame::Parenthesis),
             b'{' if dollar || !quoted => Some(Frame::Brace),
             b'"' if !quoted => Some(Frame::DoubleQuote),

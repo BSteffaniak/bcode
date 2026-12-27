@@ -4,7 +4,8 @@
 
 use bcode_shell_command_analysis::analyze;
 use bcode_shell_command_analysis_models::{
-    ShellAnalysis, ShellAnalysisRequest, ShellCommandRelation, ShellRedirectionKind, ShellWord,
+    ShellAnalysis, ShellAnalysisRequest, ShellArgumentShape, ShellCommandRelation,
+    ShellRedirectionKind, ShellWord,
 };
 
 fn analysis(source: &str) -> ShellAnalysis {
@@ -135,6 +136,10 @@ fn text_that_arithmetic_would_run_leaves_the_analysis_incomplete() {
         "y=$'a[\\x24(touch x)]'; ls $((y))".to_owned(),
         "y='a[`touch x`]'; ls $((y))".to_owned(),
         "y='a[${ touch x; }]'; ls $((y))".to_owned(),
+        // Put together from several texts.
+        "y='[$(touch x)]'; y=a$y; ls $((y))".to_owned(),
+        "y='$(touch x)'; y=\"a[$y]\"; ls $((y))".to_owned(),
+        "y='a['; y+='$(touch x)'; y+=']'; ls $((y))".to_owned(),
     ] {
         assert!(!is_complete(&source), "{source}");
     }
@@ -143,6 +148,7 @@ fn text_that_arithmetic_would_run_leaves_the_analysis_incomplete() {
         format!("ls {text}"),
         "ls \"y[$(ls)]\" $((y))".to_owned(),
         "ls 'see `list[i]` and `x`' $((y))".to_owned(),
+        "ls 'use $(x)' \"list[1]\" $((y))".to_owned(),
     ] {
         assert!(is_complete(&source), "{source}");
     }
@@ -480,4 +486,92 @@ fn deeply_nested_scripts_and_operands_reach_a_limit() {
     assert!(!limited(&script));
     assert!(!limited(&format!("ls {word}")));
     assert!(!limited("sh -c 'sh -c \"sh -c \\\"sh -c ls\\\"\"'"));
+}
+
+#[test]
+fn process_substitutions_in_operands_are_extracted() {
+    for source in [
+        "ls ${y:-<(touch x)}",
+        "ls ${y:=a <(touch x) b}",
+        "ls ${y:+>(touch x)}",
+        "ls ${y#<(touch x)} ${y^<(touch x)}",
+        "ls ${y/a/<(touch x)}",
+        "ls ${y:-$<(touch x)}",
+        "ls ${y:-${z:-<(touch x)}}",
+        "ls \"$(ls ${y:-<(touch x)})\"",
+        "y=${z:-<(touch x)}",
+        "[[ -n ${y:-<(touch x)} ]]",
+        "for item in ${y:-<(touch x)}; do ls; done",
+        // Quotes around the expansion do not reach into a pattern or a replacement.
+        "ls \"${y#<(touch x)}\"",
+        "ls \"${y/a/<(touch x)}\"",
+        "ls <<EOF\n${y%<(touch x)}\nEOF\n",
+    ] {
+        let analysis = analysis(source);
+        assert!(analysis.completeness.is_complete(), "{source}");
+        assert!(commands(&analysis).contains(&"touch x"), "{source}");
+    }
+    for source in [
+        "ls \"${y:-<(touch x)}\"",
+        "ls ${y:-\"<(touch x)\"} ${y:-\\<(touch x)} ${y:-'<(touch x)'}",
+        "ls <<EOF\n${y:-<(touch x)}\nEOF\n",
+        "ls ${y:-<} ${y#>}",
+    ] {
+        let analysis = analysis(source);
+        assert!(analysis.completeness.is_complete(), "{source}");
+        assert!(!commands(&analysis).contains(&"touch x"), "{source}");
+    }
+    assert!(!is_complete("ls ${y:-<(touch x}"));
+}
+
+#[test]
+fn parentheses_that_are_no_arithmetic_hold_commands() {
+    for source in [
+        "y=\"$((touch x) ; ls b ))\"",
+        "y=$((touch x) )",
+        "y=$((touch x) || (ls b))",
+        "ls <<EOF\n$((touch x); ls ))\nEOF\n",
+        "ls \"$((touch x); ls ')' )\"",
+        "((touch x) )",
+        "( (touch x) )",
+        "((touch x) ) && ls",
+        "((touch x); (ls))",
+    ] {
+        let analysis = analysis(source);
+        assert!(analysis.completeness.is_complete(), "{source}");
+        assert!(commands(&analysis).contains(&"touch x"), "{source}");
+    }
+    // Bash takes these for arithmetic, which also expands what is in single quotes.
+    for source in ["((ls; ls '$(touch x)'))", "(((ls '$(touch x)'); ls)); ls)"] {
+        assert!(!is_complete(source), "{source}");
+    }
+    // Without quotes, the output can be any number of words.
+    let analysis = analysis("ls $((touch x); (ls))");
+    assert!(matches!(
+        &analysis.commands[0].arguments[0],
+        ShellWord::Dynamic { shape, .. } if *shape == ShellArgumentShape::Many
+    ));
+    for source in [
+        "ls $(( (1 + 2) * (3) ))",
+        "(((1 + 2) * (3)))",
+        "ls $((1)+(2))",
+    ] {
+        let words = analyze(&ShellAnalysisRequest::posix(source));
+        assert!(
+            words.is_err() || !commands(&words.unwrap()).contains(&"1 + 2"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_separator_after_time_leaves_the_analysis_incomplete() {
+    for source in [
+        "time -- touch x",
+        "time -p -- touch x",
+        "if time -- ls; then ls; fi",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
+    assert!(is_complete("time -p touch x; ls -- y"));
 }

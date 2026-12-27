@@ -322,7 +322,7 @@ In the SDK the agent's permission policy answers (`PermissionPolicy::readable_pa
 
 On Unix, `shell.run` is analyzed as one complete Bash program before authorization, as `bash` runs it. Quotes, escapes, heredoc bodies, assignment prefixes, pipelines, lists, newlines, background execution, groups, loops, conditionals, subshells, and command substitutions are interpreted as shell syntax rather than split as plain text. Every executable leaf is evaluated independently, including leaves nested in control flow and substitutions. The aggregate decision is `deny > ask > allow`, so an allowed preamble or sibling can never hide a denied command.
 
-The analysis visits every word that the shell expands: arguments, assignment values, loop values, `case` subjects and patterns, the operands of `[[ … ]]`, redirection targets, heredoc bodies with an unquoted delimiter, arithmetic, process substitutions, and the operands of `${…}`. A command found there needs an `allow` like any other. `$'…'` is decoded, and a brace list such as `{a,b}` counts as several unknown words. A program that runs no command, such as `[[ -f file ]]`, is matched as a whole.
+The analysis visits every word that the shell expands: arguments, assignment values, loop values, `case` subjects and patterns, the operands of `[[ … ]]`, redirection targets, heredoc bodies with an unquoted delimiter, arithmetic, process substitutions, and the operands of `${…}`, also with a process substitution as in `${name:-<(command)}`. `$((command); other)` and `((command) )` are commands and no arithmetic, as in Bash. A command found there needs an `allow` like any other. `$'…'` is decoded, and a brace list such as `{a,b}` counts as several unknown words. A program that runs no command, such as `[[ -f file ]]`, is matched as a whole.
 
 The scripts that a command hands to a shell are judged too: the one after `-c`, a heredoc or here-string that is the standard input of a shell, and those of `trap` and `mapfile -C`. This holds for `sh`, `bash`, `rbash`, `dash`, `ash`, `ksh` and `mksh`, also behind `env`, `command`, `exec`, `builtin`, `time` or `busybox`. Both the shell command itself and each command of its script need an `allow`. `bash` scripts are read as Bash, the others as POSIX `sh`.
 
@@ -331,6 +331,7 @@ A program with a part that the analysis cannot judge fails closed, and the refus
 | Not judged | Write instead |
 |---|---|
 | `f() { …; }` | The commands in place, or a loop. |
+| `time -- command` | `time command` |
 | `eval`, `source`, a script or a program name that is known only at runtime | The command itself. For a script, single quotes with the values as arguments: `bash -c 'ls "$1"' name "$value"`. |
 | `sh "$file" argument`, where the program can set `$file` to `-c` or to something unknown | `sh -- "$file" argument` |
 | `env NAME=$value command`, where the program can set `$value` to several words | `env NAME="$value" command` |
@@ -340,8 +341,8 @@ A program with a part that the analysis cannot judge fails closed, and the refus
 | `${name@P}`, `${ command; }` | `"$name"`, `$(command)` |
 | Bash syntax in the script of `sh -c` | `bash -c` |
 | A script for `zsh`, `fish`, `csh` or `tcsh` | `bash -c` |
-| A heredoc after `((` | `( (` with a space. |
-| Text such as `name[$(command)]` in a program that also evaluates values as arithmetic | Two calls. |
+| A heredoc after `((`, or commands between `((` and `))` | `( (` with a space. |
+| Text such as `name[$(command)]`, also in several parts such as `"name[$part]"` and `'$(command)'`, in a program that also evaluates values as arithmetic | Two calls. |
 | Substitutions nested more than 12 deep, brackets or compound commands more than 100 deep | Variables, or several commands. |
 
 A script in double quotes may contain variables, as in `bash -c "cd $dir && ls"` or `trap "rm -rf $tmp" EXIT`, when the program sets them only to plain text, or does not set them, so that they come from the environment. Plain text here is letters, digits and `_-./:@%+,=~`, the numbers `$!`, `$$`, `$?` and `$#`, other such variables, `$(mktemp …)`, `$(pwd)`, and in a `for` loop a range such as `{1..3}` or `$(seq …)`. Variables that the shell sets itself, such as `$_`, `$REPLY`, `$MAPFILE`, `$OPTARG`, `$IFS` and `$BASH_COMMAND`, are never plain text, and `$PWD` is only when the program changes to no directory with another name.
