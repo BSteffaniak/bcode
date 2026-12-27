@@ -37,9 +37,14 @@ header = "bearer"      # or "api_key" for `x-api-key`, as Anthropic uses
 
 With Bcode's daemon running (`bcode server run`), start it with
 `bcode --request-timeout-secs 2592000 plugin call auth-broker/v1 serve --daemon`. The broker serves
-only while that call is open, and the default timeout ends it after 15 seconds. `serve.audience` and `serve.allow`
+only while that call is open, and the default timeout ends it after 15 seconds. The one given
+here ends it after 30 days, so have a service manager start it again. `serve.audience` and `serve.allow`
 are needed only for the model gateway. The client commands (`init`, `token`, `connect`,
 `machines`) are described in the [client plugin](../auth-broker-provider-plugin/README.md).
+
+The broker itself speaks plain HTTP. Put a proxy that ends TLS for `origin` in front of it, and never
+expose its own port. If the proxy cannot reach it on a loopback address, `bind` another one and set
+`trusted_tls_ingress = true`. There is a [ready-made setup for Fly.io](../../docs/auth-broker-fly.md).
 
 ### A ChatGPT plan
 
@@ -115,7 +120,8 @@ under its provider's identifier.
 
 * **Machines.** The owner registers a machine's Ed25519 public key and the credentials it may use.
   The machine signs a statement of at most two minutes to get a 15-minute token, and repeats that
-  to renew. A statement works once. Removing a machine also ends the tokens it holds.
+  to renew. A statement works once. Removing a machine also ends the broker tokens it holds, but a
+  GitHub token it already got works until it expires, up to an hour later.
 * **Owners** come only from configuration. They may administer machines and use every credential.
 * **The machine list** holds names, public keys and grants, no secret. It is kept at
   `auth-broker/machines.json` in the state directory unless `relay.registry_file` names another
@@ -206,7 +212,8 @@ retained source used before dispatch. No unfenced fallback is permitted.
 The custody directory must already be initialized as `CredentialCustodyStorage` and hold the
 explicit profile with its registered method's complete credential record. Configure the auth
 profile's `settings.device_seal = "off"` explicitly for this age-only service path. The identity file must
-contain one age secret identity, be an absolute owner-only regular file (no final symlink), and
+contain one age secret identity and nothing else (remove the comment lines `age-keygen` writes),
+be an absolute owner-only regular file (no final symlink), and
 fit the bounded reader. Credentials must use sshenv, no auth pool, and explicit device-seal policy
 `off`; existing device-sealed/native/passphrase factors fail closed. Fresh profile encryption keys
 come from sshenv's cryptographic entropy source. Identity values are zeroizing host memory and
