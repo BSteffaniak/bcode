@@ -1515,7 +1515,41 @@ impl CodexSession {
         self.status.clone()
     }
 
+    /// Observations of `event`, after the withdrawal of every request that it made unanswerable:
+    /// only the native side knows that, and the host keeps a request until it hears of it.
     fn normalize(&mut self, event: &Value) -> Result<Vec<HarnessObservation>, CodexError> {
+        let shown: Vec<_> = self
+            .callbacks
+            .iter()
+            .filter(|(_, callback)| !callback.pending_question)
+            .map(|(request_id, callback)| (request_id.clone(), callback.turn_id.clone()))
+            .collect();
+        let normalized = self.normalize_event(event)?;
+        let mut observations = Vec::new();
+        for (request_id, turn_id) in shown {
+            if self.callbacks.contains_key(&request_id) {
+                continue;
+            }
+            self.sequence = self.sequence.checked_add(1).ok_or(CodexError::Bounds)?;
+            let withdrawal = HarnessObservation {
+                observation_id: format!(
+                    "codex:{}:{}:{}",
+                    self.binding.generation, self.observation_epoch, self.sequence
+                ),
+                session_id: self.binding.session_id.clone(),
+                generation: self.binding.generation,
+                native_correlations: vec![turn_id],
+                completeness: HarnessCompleteness::Complete,
+                kind: HarnessObservationKind::InteractionWithdrawn { request_id },
+            };
+            withdrawal.validate().map_err(|_| CodexError::Bounds)?;
+            observations.push(withdrawal);
+        }
+        observations.extend(normalized);
+        Ok(observations)
+    }
+
+    fn normalize_event(&mut self, event: &Value) -> Result<Vec<HarnessObservation>, CodexError> {
         let method = event["method"].as_str().ok_or(CodexError::Protocol)?;
         let params = &event["params"];
         // Cross-thread notifications cannot attach evidence or approval authority to this owner.

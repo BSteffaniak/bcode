@@ -273,6 +273,13 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             DeliveryClaim::Uncertain => return Err(ManagedHarnessError::Uncertain),
             DeliveryClaim::New => {}
         }
+        let submitting = match &request.kind {
+            HarnessRequestKind::Submit { submission, .. } => Some(
+                self.activity
+                    .submitting(owner.session_id, &submission.submission_id),
+            ),
+            _ => None,
+        };
         // A cancelled/dropped future still leaves the durable claim. It never grants retry.
         let Ok(response) = self.native(request).await else {
             let _ = self.store.uncertain(owner, request).await;
@@ -296,7 +303,10 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                 HarnessRequestKind::Submit { .. },
                 HarnessServiceResponseKind::Receipt { response: receipt },
             ) if receipt.state != bcode_harness_models::HarnessDeliveryState::Rejected => {
-                self.activity.submitted(owner.session_id);
+                if let Some(submitting) = submitting {
+                    let uncertain = bcode_harness_models::HarnessDeliveryState::Uncertain;
+                    submitting.sent(receipt.state == uncertain);
+                }
             }
             (HarnessRequestKind::Close { .. }, HarnessServiceResponseKind::Acknowledged { .. }) => {
                 self.activity.closed(owner.session_id);
@@ -694,6 +704,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                 observations: &page.observations,
                 approval_inputs: &approval_inputs,
                 decisions: &host_decisions,
+                gap: page.completeness == bcode_harness_models::HarnessCompleteness::Gap,
             },
             &page.status,
         );

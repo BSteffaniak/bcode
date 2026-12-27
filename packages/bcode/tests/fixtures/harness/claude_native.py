@@ -336,6 +336,7 @@ def main():
             raise ValueError()
     submission_uuid = None
     submission_uuid_seen = None
+    asking = None
     for _ in range(32):
         frame = without_agent_block(receive(idle_seconds))
         if frame.get("type") == "user" and scenario == "multi_turn":
@@ -439,6 +440,7 @@ def main():
                       "user_message_uuid":submission_uuid, "queued_turn_count":0,
                       "errors":["fixture-secret-DO-NOT-PERSIST"]})
                 raise SystemExit(82)
+            asking = {"approval":"native-approval-1", "question":"native-question-1"}.get(scenario)
             if scenario == "approval":
                 # A native write the host's agent policy must decide without asking the user.
                 emit({"type":"control_request", "request_id":"native-approval-1",
@@ -456,6 +458,7 @@ def main():
             behavior = frame["response"].get("response", {}).get("behavior")
             if behavior not in {"allow", "deny"}:
                 raise ValueError()
+            asking = None
             effect(root, "approval-" + behavior)
             if behavior == "deny":
                 # What the agent was told about the denial.
@@ -471,6 +474,7 @@ def main():
             response = frame.get("response", {})
             if response.get("request_id") != "native-question-1":
                 raise ValueError()
+            asking = None
             effect(root, "respond")
             emit({"type":"assistant", "session_id":session, "turn_id":"fixture-turn-1",
                   "message":{"role":"assistant","content":[{"type":"text","text":"fixture complete"}]}})
@@ -529,6 +533,10 @@ def main():
                   "request_id":frame["request_id"], "response":{}}})
         elif frame.get("request", {}).get("subtype") == "interrupt":
             effect(root, "interrupt")
+            if asking is not None:
+                # Like the real CLI, which takes back what nobody can answer any more.
+                emit({"type":"control_cancel_request", "request_id":asking})
+                asking = None
             emit({"type":"control_response", "response":{"subtype":"success",
                   "request_id":frame["request_id"], "response":{}}})
             if (root / "hold-after-answer").exists():

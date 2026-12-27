@@ -8,9 +8,10 @@
 //! no authority and dispatches nothing.
 
 use bcode_harness_models::{
-    HarnessActivity, HarnessApprovalInput, HarnessCapabilities, HarnessConnectivity,
-    HarnessExecutionEvent, HarnessExecutionStatus, HarnessInteraction, HarnessInteractionKind,
-    HarnessObservation, HarnessObservationKind, HarnessSupportLevel,
+    HarnessActivity, HarnessApprovalInput, HarnessAttemptIdentity, HarnessCapabilities,
+    HarnessCompleteness, HarnessConnectivity, HarnessExecutionEvent, HarnessExecutionStatus,
+    HarnessInteraction, HarnessInteractionKind, HarnessObservation, HarnessObservationKind,
+    HarnessSupportLevel,
 };
 use bcode_session_models::external_harness::HostApprovalDecision;
 use bcode_session_models::{SessionActivityState, SessionId};
@@ -56,6 +57,8 @@ pub struct NativePage<'a> {
     pub approval_inputs: &'a [HarnessApprovalInput],
     /// The host's decisions about the approvals in the page.
     pub decisions: &'a [HostApprovalDecision],
+    /// Evidence that belongs to the page was lost.
+    pub gap: bool,
 }
 
 /// Who a native request without a known answer waits for.
@@ -89,9 +92,20 @@ impl Request {
     }
 }
 
+/// A submission of the host without an end of its own.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Submission {
+    /// The native turn that took it, where the adapter names it.
+    turn: Option<String>,
+    /// It may have no end that can be observed.
+    doubtful: bool,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct SessionActivity {
-    foreground: bool,
+    submissions: BTreeMap<String, Submission>,
+    /// A native turn runs, for a submission or because the native agent began one by itself.
+    turn: bool,
     awaiting_settlement: bool,
     background: BackgroundWork,
     /// What the native agent asked somebody and got no answer to yet, by request.
@@ -102,8 +116,32 @@ struct SessionActivity {
 }
 
 impl SessionActivity {
+    fn foreground(&self) -> bool {
+        self.turn || !self.submissions.is_empty()
+    }
+
     fn busy(&self) -> bool {
-        self.foreground || self.awaiting_settlement || self.background.is_live()
+        self.foreground() || self.awaiting_settlement || self.background.is_live()
+    }
+
+    /// A native turn ended, and with it the submissions that `ended` names. The native agent can
+    /// end a turn of its own while a submission still waits for one.
+    fn turn_ended(
+        &mut self,
+        settlement_supported: bool,
+        ended: impl Fn(&str, Option<&str>) -> bool,
+    ) {
+        self.awaiting_settlement |= settlement_supported && self.foreground();
+        self.turn = false;
+        self.submissions
+            .retain(|id, submission| !ended(id, submission.turn.as_deref()));
+    }
+
+    /// Evidence was lost, and the end of a submission can be part of it.
+    fn evidence_lost(&mut self) {
+        for submission in self.submissions.values_mut() {
+            submission.doubtful = true;
+        }
     }
 
     fn settle(&mut self) {
@@ -135,6 +173,9 @@ impl SessionActivity {
     }
 
     fn observe(&mut self, observation: &HarnessObservation, settlement_supported: bool) {
+        if observation.completeness == HarnessCompleteness::Gap {
+            self.evidence_lost();
+        }
         match &observation.kind {
             HarnessObservationKind::Interaction { interaction } => {
                 // A request that is observed again keeps what is known about its answer.
@@ -149,28 +190,42 @@ impl SessionActivity {
             HarnessObservationKind::InteractionWithdrawn { request_id } => {
                 self.requests.remove(request_id);
             }
-            HarnessObservationKind::SubmissionAccepted { .. }
-            | HarnessObservationKind::SubmissionConsumed { .. } => self.foreground = true,
-            HarnessObservationKind::Result { .. }
-            | HarnessObservationKind::SubmissionResultObserved { .. }
-            | HarnessObservationKind::NativeTurnTerminal { .. }
-            | HarnessObservationKind::Execution {
-                event: HarnessExecutionEvent::SubmissionTerminal { .. },
+            HarnessObservationKind::SubmissionAccepted {
+                submission_id,
+                native_turn_id,
+                ..
             } => {
-                if self.foreground {
-                    self.awaiting_settlement |= settlement_supported;
+                if let Some(submission) = self.submissions.get_mut(submission_id) {
+                    submission.turn = Some(native_turn_id.clone());
                 }
-                if !settlement_supported {
-                    self.requests.clear();
-                }
-                self.foreground = false;
+            }
+            HarnessObservationKind::Result { .. } => {
+                self.turn_ended(settlement_supported, |_, _| false);
+            }
+            HarnessObservationKind::SubmissionResultObserved { submission_id, .. }
+            | HarnessObservationKind::Execution {
+                event:
+                    HarnessExecutionEvent::SubmissionTerminal {
+                        attempt: HarnessAttemptIdentity { submission_id, .. },
+                        ..
+                    },
+            } => self.turn_ended(settlement_supported, |submission, _| {
+                submission == submission_id
+            }),
+            HarnessObservationKind::NativeTurnTerminal { native_turn_id, .. } => {
+                self.turn_ended(settlement_supported, |_, turn| {
+                    turn == Some(native_turn_id.as_str())
+                });
             }
             HarnessObservationKind::Settlement { .. } => self.settle(),
             HarnessObservationKind::Status { status } => match status.activity {
-                HarnessActivity::Running => self.foreground = true,
+                HarnessActivity::Running => self.turn = true,
                 HarnessActivity::Settled => self.settle(),
-                HarnessActivity::Idle | HarnessActivity::Interrupted | HarnessActivity::Unknown => {
-                }
+                // No turn runs, so one that may have no end that can be observed has none to wait for.
+                HarnessActivity::Idle => self
+                    .submissions
+                    .retain(|_, submission| !submission.doubtful),
+                HarnessActivity::Interrupted | HarnessActivity::Unknown => {}
             },
             HarnessObservationKind::Execution {
                 event:
@@ -252,9 +307,21 @@ impl NativeActivity {
         }
     }
 
-    /// Record a committed native submission receipt: a foreground turn is now live.
-    pub fn submitted(&self, session: SessionId) {
-        self.update(session, |activity| activity.foreground = true);
+    /// The host is about to send `submission_id`, which is live from now on: its end can be
+    /// observed before the receipt is. Dropping the guard without [`Submitting::sent`] says that
+    /// the native agent does not have it.
+    pub fn submitting(&self, session: SessionId, submission_id: &str) -> Submitting<'_> {
+        self.update(session, |activity| {
+            activity
+                .submissions
+                .insert(submission_id.to_owned(), Submission::default());
+        });
+        Submitting {
+            activity: self,
+            session,
+            submission_id: submission_id.to_owned(),
+            sent: false,
+        }
     }
 
     /// Advance from one committed observation page and the native status it reports.
@@ -272,6 +339,10 @@ impl NativeActivity {
             let was_disconnected = activity.disconnected;
             for observation in page.observations {
                 activity.observe(observation, settlement_supported);
+            }
+            // After its observations, of which the lost ones are the later ones.
+            if page.gap {
+                activity.evidence_lost();
             }
             let mut whole_inputs = activity
                 .requests
@@ -458,7 +529,7 @@ impl NativeActivity {
         self.sessions.lock().map_or(true, |sessions| {
             sessions
                 .get(&session)
-                .is_some_and(|activity| activity.foreground || activity.disconnected)
+                .is_some_and(|activity| activity.foreground() || activity.disconnected)
         })
     }
 
@@ -493,6 +564,39 @@ impl NativeActivity {
                     .collect()
             },
         )
+    }
+}
+
+/// A submission that is being sent, see [`NativeActivity::submitting`].
+pub struct Submitting<'a> {
+    activity: &'a NativeActivity,
+    session: SessionId,
+    submission_id: String,
+    sent: bool,
+}
+
+impl Submitting<'_> {
+    /// Its receipt is committed. `uncertain` says that the native agent may not have it, so that
+    /// no end of it may ever be observed.
+    pub fn sent(mut self, uncertain: bool) {
+        self.sent = true;
+        if uncertain {
+            self.activity.update(self.session, |activity| {
+                if let Some(submission) = activity.submissions.get_mut(&self.submission_id) {
+                    submission.doubtful = true;
+                }
+            });
+        }
+    }
+}
+
+impl Drop for Submitting<'_> {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.activity.update(self.session, |activity| {
+                activity.submissions.remove(&self.submission_id);
+            });
+        }
     }
 }
 
@@ -533,7 +637,7 @@ impl Drop for Delivery<'_> {
 mod tests {
     use super::*;
     use bcode_harness_models::{
-        HarnessAttention, HarnessCompleteness, HarnessContinuation, HarnessWorkState,
+        HarnessAttention, HarnessContinuation, HarnessTerminalDisposition, HarnessWorkState,
     };
 
     /// A page without approval inputs or decisions.
@@ -600,6 +704,167 @@ mod tests {
         })
     }
 
+    fn result() -> HarnessObservation {
+        observation(HarnessObservationKind::Result {
+            text: "done".into(),
+        })
+    }
+
+    /// The end that the adapters tell of a submission.
+    fn terminal(submission_id: &str) -> HarnessObservation {
+        observation(HarnessObservationKind::Execution {
+            event: HarnessExecutionEvent::SubmissionTerminal {
+                attempt: HarnessAttemptIdentity {
+                    submission_id: submission_id.into(),
+                    attempt_id: "attempt".into(),
+                },
+                native_turn_id: None,
+                native_frame_id: None,
+                disposition: HarnessTerminalDisposition::Completed,
+                output: None,
+            },
+        })
+    }
+
+    #[test]
+    fn another_turn_that_ends_leaves_a_submission_running() {
+        for support in [
+            HarnessSupportLevel::Supported,
+            HarnessSupportLevel::Constrained,
+        ] {
+            let activity = NativeActivity::default();
+            let session = SessionId::new();
+            let caps = capabilities(support);
+            let connected = status(HarnessConnectivity::Connected);
+            // The agent began a turn by itself just before it got the message.
+            activity.submitting(session, "message").sent(false);
+            activity.observed(session, &caps, page(&[result()]), &connected);
+            assert!(activity.holds_input(session), "{support:?}");
+            assert!(activity.busy(session), "{support:?}");
+            activity.observed(
+                session,
+                &caps,
+                page(&[result(), terminal("other")]),
+                &connected,
+            );
+            assert!(activity.holds_input(session), "{support:?}");
+            activity.observed(session, &caps, page(&[terminal("message")]), &connected);
+            assert!(!activity.holds_input(session), "{support:?}");
+        }
+    }
+
+    #[test]
+    fn a_native_turn_ends_the_submissions_that_it_took() {
+        let activity = NativeActivity::default();
+        let session = SessionId::new();
+        let caps = capabilities(HarnessSupportLevel::Constrained);
+        let connected = status(HarnessConnectivity::Connected);
+        let ends = |turn: &str| {
+            observation(HarnessObservationKind::NativeTurnTerminal {
+                native_turn_id: turn.into(),
+                disposition: HarnessTerminalDisposition::Interrupted,
+            })
+        };
+        for submission in ["first", "steering"] {
+            activity.submitting(session, submission).sent(false);
+            let accepted = observation(HarnessObservationKind::SubmissionAccepted {
+                submission_id: submission.into(),
+                attempt_id: "attempt".into(),
+                native_turn_id: "turn".into(),
+            });
+            activity.observed(session, &caps, page(&[accepted]), &connected);
+        }
+        activity.observed(session, &caps, page(&[ends("another")]), &connected);
+        assert!(activity.holds_input(session));
+        activity.observed(session, &caps, page(&[ends("turn")]), &connected);
+        assert!(!activity.busy(session));
+    }
+
+    fn native(activity: HarnessActivity) -> HarnessObservation {
+        observation(HarnessObservationKind::Status {
+            status: HarnessExecutionStatus {
+                activity,
+                ..status(HarnessConnectivity::Connected)
+            },
+        })
+    }
+
+    #[test]
+    fn an_idle_agent_ends_a_submission_whose_end_may_never_be_observed() {
+        let activity = NativeActivity::default();
+        let caps = capabilities(HarnessSupportLevel::Constrained);
+        let connected = status(HarnessConnectivity::Connected);
+        let idle = [native(HarnessActivity::Idle)];
+        let lost = HarnessObservation {
+            completeness: HarnessCompleteness::Gap,
+            ..result()
+        };
+        // It may not have arrived, or evidence was lost, by an observation or by its page.
+        for (uncertain, lost, gap) in [
+            (true, Vec::new(), false),
+            (false, vec![lost], false),
+            (false, Vec::new(), true),
+        ] {
+            let session = SessionId::new();
+            activity.submitting(session, "message").sent(uncertain);
+            let lossy = NativePage { gap, ..page(&lost) };
+            activity.observed(session, &caps, lossy, &connected);
+            assert!(activity.holds_input(session), "it may be at work");
+            activity.observed(session, &caps, page(&idle), &connected);
+            assert!(!activity.holds_input(session));
+            assert!(!activity.busy(session));
+        }
+    }
+
+    #[test]
+    fn a_submission_counts_from_before_it_is_sent_unless_the_agent_did_not_get_it() {
+        let activity = NativeActivity::default();
+        let session = SessionId::new();
+        let caps = capabilities(HarnessSupportLevel::Constrained);
+        let sending = activity.submitting(session, "refused");
+        assert!(activity.holds_input(session));
+        drop(sending);
+        assert!(!activity.holds_input(session));
+        // An agent that is done before its receipt is recorded is done.
+        let sending = activity.submitting(session, "fast");
+        activity.observed(
+            session,
+            &caps,
+            page(&[terminal("fast")]),
+            &status(HarnessConnectivity::Connected),
+        );
+        sending.sent(false);
+        assert!(!activity.busy(session));
+    }
+
+    #[test]
+    fn a_request_outlives_every_turn_until_it_is_answered_or_withdrawn() {
+        for support in [
+            HarnessSupportLevel::Supported,
+            HarnessSupportLevel::Constrained,
+        ] {
+            let activity = NativeActivity::default();
+            let session = SessionId::new();
+            let caps = capabilities(support);
+            let connected = status(HarnessConnectivity::Connected);
+            // A sub-agent asks while the agent itself goes on with its messages.
+            let asked = asks("sub-agent", HarnessInteractionKind::Approval);
+            activity.submitting(session, "message").sent(false);
+            activity.observed(
+                session,
+                &caps,
+                page(&[asked, result(), terminal("message")]),
+                &connected,
+            );
+            assert_eq!(activity.requests().len(), 1, "{support:?}");
+            let withdrawn = observation(HarnessObservationKind::InteractionWithdrawn {
+                request_id: "sub-agent".into(),
+            });
+            activity.observed(session, &caps, page(&[withdrawn]), &connected);
+            assert!(activity.requests().is_empty(), "{support:?}");
+        }
+    }
+
     #[test]
     fn foreground_turn_holds_new_input_until_its_result_arrives() {
         let activity = NativeActivity::default();
@@ -607,15 +872,13 @@ mod tests {
         let other = SessionId::new();
         let caps = capabilities(HarnessSupportLevel::Supported);
         assert!(!activity.holds_input(session));
-        activity.submitted(session);
+        activity.submitting(session, "message").sent(false);
         assert!(activity.holds_input(session));
         assert!(!activity.holds_input(other));
         activity.observed(
             session,
             &caps,
-            page(&[observation(HarnessObservationKind::Result {
-                text: "done".into(),
-            })]),
+            page(&[result(), terminal("message")]),
             &status(HarnessConnectivity::Connected),
         );
         // Awaiting settlement or background work does not hold the next message.
@@ -628,7 +891,7 @@ mod tests {
         let activity = NativeActivity::default();
         let session = SessionId::new();
         let caps = capabilities(HarnessSupportLevel::Constrained);
-        activity.submitted(session);
+        activity.submitting(session, "message").sent(false);
         assert_eq!(activity.busy_sessions(), 1);
         activity.observed(
             session,
@@ -647,9 +910,7 @@ mod tests {
         activity.observed(
             session,
             &caps,
-            page(&[observation(HarnessObservationKind::Result {
-                text: "done".into(),
-            })]),
+            page(&[result(), terminal("message")]),
             &status(HarnessConnectivity::Connected),
         );
         assert_eq!(activity.busy_sessions(), 0);
@@ -660,7 +921,7 @@ mod tests {
         let activity = NativeActivity::default();
         let session = SessionId::new();
         let caps = capabilities(HarnessSupportLevel::Supported);
-        activity.submitted(session);
+        activity.submitting(session, "message").sent(false);
         activity.observed(
             session,
             &caps,
@@ -715,7 +976,7 @@ mod tests {
         let caps = capabilities(HarnessSupportLevel::Supported);
         let connected = status(HarnessConnectivity::Connected);
         assert_eq!(activity.states(session), Vec::new(), "nothing yet");
-        activity.submitted(session);
+        activity.submitting(session, "message").sent(false);
         assert_eq!(activity.states(session), [Running]);
         activity.observed(
             session,
@@ -780,6 +1041,7 @@ mod tests {
                         bcode_session_models::external_harness::HostApprovalAuthority::AgentPolicy,
                     reason: None,
                 }],
+                gap: false,
             },
             &status(HarnessConnectivity::Connected),
         );
@@ -866,6 +1128,7 @@ mod tests {
                         input_json: "whole input".into(),
                     }],
                     decisions: &[],
+                    gap: false,
                 },
                 &status(HarnessConnectivity::Connected),
             );
@@ -933,7 +1196,7 @@ mod tests {
     fn close_clears_all_live_work() {
         let activity = NativeActivity::default();
         let session = SessionId::new();
-        activity.submitted(session);
+        activity.submitting(session, "message").sent(false);
         activity.closed(session);
         assert_eq!(activity.busy_sessions(), 0);
     }
@@ -943,7 +1206,7 @@ mod tests {
         let activity = NativeActivity::default();
         let session = SessionId::new();
         let caps = capabilities(HarnessSupportLevel::Supported);
-        activity.submitted(session);
+        activity.submitting(session, "message").sent(false);
         activity.observed(
             session,
             &caps,

@@ -792,6 +792,10 @@ fn interrupt_requires_exact_retained_turn_and_observed_terminal_evidence() {
     let events = observations(&mut session, false);
     assert!(events.iter().any(|event| matches!(&event.kind,
         HarnessObservationKind::Status { status } if status.activity == HarnessActivity::Interrupted)));
+    // The host keeps a request until it hears that nobody can answer it any more.
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        HarnessObservationKind::InteractionWithdrawn { request_id }
+            if *request_id == interaction.request_id)));
     assert!(
         !events
             .iter()
