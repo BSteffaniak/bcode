@@ -582,6 +582,22 @@ fn path_opens_refuse_a_final_link_but_follow_ancestors() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_linked_directory_is_refused_however_its_path_ends() {
+    let (temp, dir) = root();
+    dir.create_dir(name("real")).unwrap();
+    std::os::unix::fs::symlink("real", temp.path().join("link")).unwrap();
+    for end in ["", "/", "//", "/.", "/./"] {
+        let open = |entry: &str| {
+            let path = format!("{}/{entry}{end}", temp.path().display());
+            Dir::open(std::path::Path::new(&path))
+        };
+        assert!(open("real").is_ok(), "{end:?}");
+        assert!(open("link").is_err(), "{end:?}");
+    }
+}
+
 #[test]
 fn persist_replaces_destinations_held_open_by_readers() {
     let (temp, _dir) = root();

@@ -291,15 +291,17 @@ pub struct Dir {
 }
 
 impl Dir {
-    /// Opens a directory without following a link in its final component.
-    /// Ancestor components are resolved normally and must be controlled by the caller.
+    /// Opens a directory without following a link in its final component, also when `path`
+    /// ends in a separator or `.`. Ancestor components are resolved normally and must be
+    /// controlled by the caller.
     ///
     /// # Errors
     ///
     /// * The path does not exist or cannot be opened.
     /// * The final component is a link or is not a directory.
     pub fn open(path: &Path) -> io::Result<Self> {
-        sys::open_dir_path(path).map(|file| Self { file })
+        // With something after its name, the system would follow a link.
+        sys::open_dir_path(path.components().as_path()).map(|file| Self { file })
     }
 
     /// Opens a trusted root directory, following links in every component. Use only
