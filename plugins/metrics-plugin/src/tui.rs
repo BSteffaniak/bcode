@@ -12,8 +12,8 @@ use std::path::PathBuf;
 /// The surface reads the open options `metrics_path`, `query` and `session_id`; see
 /// [`dashboard_query_from_options`](crate::metrics_dashboard::dashboard_query_from_options) for
 /// the last two. A relative `metrics_path` is resolved against the request's `repo_path`, unless it
-/// starts with `.local`. Without `metrics_path`, the surface reads
-/// `$HOME/.local/state/bcode/metrics/events.jsonl`.
+/// starts with `.local`. Without `metrics_path`, the surface reads `metrics/events.jsonl` in the
+/// Bcode state directory.
 pub const METRICS_DASHBOARD_SURFACE_KIND: &str = "metrics-dashboard";
 
 /// Register metrics TUI surfaces and their keymap actions.
@@ -51,10 +51,9 @@ impl PluginTuiSurfaceFactory for MetricsDashboardSurfaceFactory {
 }
 
 fn default_metrics_path() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(
-        || PathBuf::from(".local/state/bcode/metrics/events.jsonl"),
-        |home| PathBuf::from(home).join(".local/state/bcode/metrics/events.jsonl"),
-    )
+    bcode_config::default_state_dir()
+        .join("metrics")
+        .join("events.jsonl")
 }
 
 fn resolve_repo_relative(path: PathBuf, repo_path: Option<&std::path::Path>) -> PathBuf {
@@ -114,4 +113,92 @@ pub(crate) fn dashboard_keymap_actions() -> Vec<bcode_plugin_sdk::tui::keymap::K
         .map(|action| action.definition("metrics-dashboard")),
     )
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Rect, paint::PaintCx};
+
+    /// Set in the child process that runs `/metrics` with this state directory.
+    const CHILD_ENV: &str = "BCODE_METRICS_TEST_CHILD";
+
+    /// `/metrics` opened in another directory shows the events of the state directory. The state
+    /// directory comes from the environment, so the command runs in a child process.
+    #[test]
+    fn the_metrics_command_shows_the_log_of_the_state_directory() {
+        let state = tempfile::tempdir().expect("state directory");
+        let elsewhere = tempfile::tempdir().expect("working directory");
+        let output = std::process::Command::new(std::env::current_exe().expect("test program"))
+            .args([
+                "--exact",
+                "tui::tests::metrics_command_child",
+                "--nocapture",
+            ])
+            .current_dir(elsewhere.path())
+            .env(CHILD_ENV, "1")
+            .env("BCODE_STATE_DIR", state.path())
+            .output()
+            .expect("child process");
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The child of the test above; does nothing on its own.
+    #[tokio::test]
+    async fn metrics_command_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        // As the daemon does.
+        let log = bcode_config::default_state_dir()
+            .join("metrics")
+            .join("events.jsonl");
+        let metrics = bcode_metrics::MetricsRegistry::with_event_log(log);
+        metrics.record_histogram("tool.exec.duration_ms", 20);
+        let _ = metrics.flush_persistence();
+
+        let response = crate::invoke_command(&bcode_command::InvokeCommandRequest {
+            command_id: crate::COMMAND_OPEN_DASHBOARD.to_owned(),
+            args: std::collections::BTreeMap::new(),
+            context: None,
+        })
+        .expect("command");
+        let [
+            bcode_command::CommandEffect::OpenPluginSurface {
+                surface_kind,
+                instance_id,
+                options,
+            },
+        ] = response.effects.as_slice()
+        else {
+            panic!("one surface opens: {:?}", response.effects);
+        };
+        let mut surface = tui_registry()
+            .open(
+                surface_kind,
+                PluginTuiSurfaceOpenRequest {
+                    instance_id: instance_id.clone(),
+                    repo_path: Some(std::env::current_dir().expect("working directory")),
+                    session_id: None,
+                    target: None,
+                    options: options.clone(),
+                },
+            )
+            .await
+            .expect("dashboard");
+        let area = Rect::new(0, 0, 140, 40);
+        let mut buffer = Buffer::empty(area);
+        surface.render(area, &mut PaintCx::new(&mut Frame::new(&mut buffer)));
+        let text = (0..area.height)
+            .filter_map(|row| buffer.row_symbols(row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("1 / 1 events"), "{text}");
+        assert!(text.contains("tool.exec.duration_ms"), "{text}");
+    }
 }

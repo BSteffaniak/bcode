@@ -3308,6 +3308,7 @@ version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_command",
+ "bcode_config",
  "bcode_metrics",
  "bcode_plugin_sdk",
  "bmux_keyboard",
@@ -3316,6 +3317,8 @@ dependencies = [
  "bmux_tui_components",
  "clap",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
