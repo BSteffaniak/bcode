@@ -189,7 +189,7 @@ fn write_report<W: Write>(output: &mut W, report: &SessionStatusReport) -> Resul
             output,
             "{}\t{}\t{}\t{}",
             glance.session_id,
-            doing(session),
+            doing(session, report.observed_at_ms),
             one_line(glance.title.as_deref().unwrap_or_default()),
             bcode_inbox_plugin_models::clip_summary(&one_line(said)),
         )?;
@@ -206,8 +206,8 @@ fn one_line(text: &str) -> String {
     bcode_inbox_plugin_models::one_line(&text)
 }
 
-/// What a session does, in a word or two.
-fn doing(session: &SessionStatus) -> &'static str {
+/// What a session does at `now_ms`, in a word or two.
+fn doing(session: &SessionStatus, now_ms: u64) -> &'static str {
     use SessionActivityState as State;
     let states = &session.glance.activity.states;
     let has = |wanted: State| states.contains(&wanted);
@@ -215,14 +215,18 @@ fn doing(session: &SessionStatus) -> &'static str {
         return "waits for an answer";
     }
     let outcome = session.glance.work.outcome.as_ref();
-    match outcome {
-        Some(SessionGlanceOutcome::UsageLimit { goes_on: true, .. }) => {
-            return "waits for a usage limit";
-        }
-        Some(SessionGlanceOutcome::UsageLimit { .. }) if !has(State::Running) => {
-            return "at a usage limit";
-        }
-        _ => {}
+    if let Some(outcome) = outcome
+        && outcome.is_at_usage_limit(has(State::Running), now_ms)
+    {
+        let goes_on = matches!(
+            outcome,
+            SessionGlanceOutcome::UsageLimit { goes_on: true, .. }
+        );
+        return if goes_on {
+            "waits for a usage limit"
+        } else {
+            "at a usage limit"
+        };
     }
     if has(State::Running) || has(State::Queued) {
         return "working";

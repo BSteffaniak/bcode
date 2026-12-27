@@ -72,6 +72,17 @@ fn each_state_has_its_word() {
             json!({"outcome": "usage_limit", "reason": null, "until_ms": null}),
             "at a usage limit",
         ),
+        // The turn stays open although the limit stopped it, until that ends.
+        (
+            ["running"],
+            json!({"outcome": "usage_limit", "reason": null, "until_ms": 6}),
+            "at a usage limit",
+        ),
+        (
+            ["running"],
+            json!({"outcome": "usage_limit", "reason": null, "until_ms": 5}),
+            "working",
+        ),
         (["idle"], json!({"outcome": "completed"}), "finished"),
         (["idle"], json!({"outcome": "interrupted"}), "interrupted"),
         (
@@ -83,7 +94,7 @@ fn each_state_has_its_word() {
         (["unknown"], none.clone(), "unknown"),
         (["idle"], none, "idle"),
     ] {
-        assert_eq!(doing(&session(&states, &outcome)), word, "{outcome}");
+        assert_eq!(doing(&session(&states, &outcome), 5), word, "{outcome}");
     }
 }
 

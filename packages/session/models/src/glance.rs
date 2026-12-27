@@ -114,6 +114,18 @@ pub enum SessionGlanceOutcome {
     Unfinished,
 }
 
+impl SessionGlanceOutcome {
+    /// Whether a usage limit holds the session at `now_ms`, in milliseconds since the Unix epoch.
+    ///
+    /// `running` tells whether its turn runs. That may stay open although the limit stopped it, so it
+    /// only counts as work once the limit has ended or when nobody knows when it ends.
+    #[must_use]
+    pub fn is_at_usage_limit(&self, running: bool, now_ms: u64) -> bool {
+        matches!(self, Self::UsageLimit { until_ms, goes_on, .. }
+            if *goes_on || !running || until_ms.is_some_and(|until| until > now_ms))
+    }
+}
+
 /// Who works in a session and what came of it last, read from its newest events.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionGlanceWork {

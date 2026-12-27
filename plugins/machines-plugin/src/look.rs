@@ -323,16 +323,14 @@ fn state(
     if !asks.is_empty() || has(Activity::PermissionWait) || has(Activity::InputWait) {
         return AgentState::NeedsAnswer { asks };
     }
+    let limited = (outcome.as_ref())
+        .is_some_and(|it| it.is_at_usage_limit(has(Activity::Running), observed_at_ms));
     match outcome {
         Some(SessionGlanceOutcome::UsageLimit {
             reason,
             until_ms,
             goes_on,
-        }) if goes_on
-            || !has(Activity::Running)
-            // Its turn may stay open although the limit stopped it.
-            || until_ms.is_some_and(|until| until > observed_at_ms) =>
-        {
+        }) if limited => {
             return AgentState::UsageLimit {
                 reason,
                 until_ms,
