@@ -71,6 +71,16 @@ fn writes(limits: &UsageLimits, session: SessionId, now: u64) -> Option<Interrup
     limits.turn_begins(session, "of-the-user", now).unwrap()
 }
 
+/// Somebody lets a session go on that the limit stopped, with a message of their own.
+fn asked(
+    limits: &UsageLimits,
+    session: SessionId,
+    id: &str,
+    now: u64,
+) -> Result<Option<Interrupted>, ClaimGone> {
+    limits.turn_begins(session, &format!("{ASKED_ID}{id}"), now)
+}
+
 fn waiting_limits(root: &Path) -> UsageLimits {
     let limits = UsageLimits::default();
     limits.configure(Some(root.to_owned()), true, true);
@@ -238,9 +248,9 @@ fn the_user_goes_on_earlier_or_cancels() {
     let session = SessionId::new();
     let reset = T0 + 3 * HOUR;
     hit(&limits, session, Some(reset), T0);
-    assert!(limits.go_on_now(session, T0 + MINUTE));
-    goes_on(&limits, session, T0 + MINUTE);
-    assert!(!limits.go_on_now(session, T0 + MINUTE));
+    assert_eq!(limits.next_start(session, T0 + MINUTE), Some(T0 + MINUTE));
+    asked(&limits, session, "1", T0 + MINUTE).unwrap().unwrap();
+    assert_eq!(limits.next_start(session, T0 + MINUTE), None);
     // Too early: it waits for the reset as before, not longer.
     hit(&limits, session, Some(reset), T0 + 2 * MINUTE);
     assert!(continues_at(&limits, session) < reset + MARGIN + SPREAD);
@@ -269,11 +279,101 @@ fn with_the_setting_off_the_wait_is_only_shown() {
         (Some(T0 + HOUR), None)
     );
     assert_eq!(limits.pending(), 0);
-    assert!(!limits.go_on_now(session, T0));
     assert_eq!(due(&limits, T0 + HOUR - 1), []);
     assert!(limits.waiting(session).is_some());
     assert_eq!(due(&limits, T0 + HOUR), []);
     assert_eq!(limits.waiting(session), None);
+}
+
+#[test]
+fn nobody_is_told_to_go_on_twice_or_after_a_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = waiting_limits(root.path());
+    let other = waiting_limits(root.path());
+    let [twice, cancelled, unknown, elsewhere] = [0; 4].map(|_| SessionId::new());
+    for session in [twice, cancelled, elsewhere] {
+        hit(&limits, session, Some(T0 + HOUR), T0);
+    }
+    other.adopt(T0);
+    // Two commands learned about it at the same time.
+    let before = asked(&limits, twice, "1", T0).unwrap().unwrap();
+    assert!(asked(&limits, twice, "2", T0).is_err());
+    // An agent that refused the first message still has to go on.
+    limits.turn_refused(twice, before, T0);
+    asked(&limits, twice, "3", T0).unwrap().unwrap();
+    limits.observed(
+        twice,
+        &sign_in("a"),
+        &page(twice, vec![ended()]),
+        None,
+        T0 + MINUTE,
+    );
+    assert!(asked(&limits, twice, "4", T0 + MINUTE).is_err());
+
+    assert!(limits.cancel(cancelled));
+    assert!(asked(&limits, cancelled, "5", T0).is_err());
+    assert!(asked(&limits, unknown, "6", T0).is_err());
+    // An own message is taken all the same.
+    assert!(writes(&limits, cancelled, T0).is_some());
+
+    // The daemon that a message goes through need not be the one that keeps the wait.
+    asked(&other, elsewhere, "7", T0).unwrap().unwrap();
+    assert!(asked(&other, elsewhere, "8", T0).is_err());
+    assert_eq!(other.next_start(elsewhere, T0), None);
+
+    // While the daemon itself gives one, there is no need for another.
+    let session = SessionId::new();
+    hit(&limits, session, Some(T0 + MINUTE), T0);
+    let at = continues_at(&limits, session).max(T0 + HOUR / 2);
+    assert_eq!(due(&limits, at), [session]);
+    assert_eq!(limits.next_start(session, at), None);
+    assert!(asked(&limits, session, "9", at).is_err());
+}
+
+#[test]
+fn sessions_of_one_sign_in_that_are_told_to_go_on_do_not_start_together() {
+    let limits = UsageLimits::default();
+    limits.configure(None, true, true);
+    let sessions = [0; 8].map(|_| SessionId::new());
+    let reset = T0 + HOUR;
+    for session in sessions {
+        hit(&limits, session, Some(reset), T0);
+    }
+    let other = SessionId::new();
+    let observations = page(other, vec![limit(Some(reset))]);
+    limits.observed(other, &sign_in("b"), &observations, None, T0);
+    // One goes on by itself meanwhile, and the others keep apart from it too.
+    let first = sessions
+        .into_iter()
+        .min_by_key(|session| continues_at(&limits, *session))
+        .unwrap();
+    let now = continues_at(&limits, first);
+    assert!(due(&limits, now).contains(&first));
+    let told = || {
+        (sessions.iter())
+            .filter_map(|session| limits.next_start(*session, now))
+            .collect::<Vec<_>>()
+    };
+    let starts = told();
+    let expected = (1..8).map(|place| now + place * GAP).collect::<Vec<_>>();
+    assert_eq!(starts, expected);
+    // Whoever asks again does not push the others back.
+    assert_eq!(told(), expected);
+    // None goes on by itself between them.
+    let last = now + 7 * GAP;
+    assert!((now..last + GAP).step_by(1000).all(|now| {
+        let due = due(&limits, now);
+        due.iter().all(|session| *session == other)
+    }));
+    assert_eq!(due(&limits, last + GAP).len(), 1);
+
+    // After a clock was set back nobody waits for the times before.
+    let session = SessionId::new();
+    hit(&limits, session, Some(T0), T0 - 9 * HOUR);
+    assert_eq!(
+        limits.next_start(session, T0 - 9 * HOUR),
+        Some(T0 - 9 * HOUR)
+    );
 }
 
 /// Remembers what it was asked, and answers from a list.
@@ -508,6 +608,8 @@ async fn a_session_that_went_on_in_another_daemon_waits_no_longer() {
         ["submit"]
     );
     assert!(is_go_on(&format!("{GO_ON_ID}1")) && !is_go_on("submit"));
+    // Neither does the daemon ask the agent again after somebody else let it go on.
+    assert!(!is_go_on(&format!("{ASKED_ID}1")));
     let deleted = SessionId::new();
     assert!(moved_on(&sessions, deleted, 0).await.is_err());
 }
@@ -633,8 +735,6 @@ fn a_session_that_does_not_go_on_by_itself_stays_known_until_its_agent_gets_a_me
     // It neither waits nor holds anything back.
     assert_eq!(limits.waiting(stays), None);
     assert!(!limits.holds_input(stays));
-    assert!(!limits.go_on_now(stays, reset));
-    assert!(!limits.cancel(stays));
     assert_eq!(limits.pending(), 0);
 
     // The next daemon knows it too, also one that lets sessions go on by themselves.
@@ -657,4 +757,41 @@ fn a_session_that_does_not_go_on_by_itself_stays_known_until_its_agent_gets_a_me
         reset + 101 * HOUR,
     );
     assert_eq!(stopped(&next), []);
+}
+
+#[test]
+fn what_did_not_go_on_is_forgotten_after_some_days_or_a_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = UsageLimits::default();
+    limits.configure(Some(root.path().into()), false, true);
+    let (forgotten, cancelled, elsewhere) = (SessionId::new(), SessionId::new(), SessionId::new());
+    let reset = T0 + HOUR;
+    for session in [forgotten, cancelled, elsewhere] {
+        hit(&limits, session, Some(reset), T0);
+    }
+    assert_eq!(due(&limits, reset), []);
+    let files = || {
+        std::fs::read_dir(root.path().join(DIRECTORY))
+            .unwrap()
+            .count()
+    };
+    assert_eq!((limits.all_stopped().len(), files()), (3, 3));
+
+    // It did not wait, so that whoever cancels goes on to what the agent does.
+    assert!(!limits.cancel(cancelled));
+    assert_eq!((limits.all_stopped().len(), files()), (2, 2));
+    assert!(asked(&limits, cancelled, "1", reset).is_err());
+    let other = waiting_limits(root.path());
+    other.adopt(reset);
+    assert!(!other.cancel(elsewhere));
+    assert_eq!(other.all_stopped().len(), 1);
+    assert_eq!(due(&limits, reset + MINUTE), []);
+    let stopped = limits.all_stopped();
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].session_id, forgotten);
+
+    assert_eq!(due(&limits, reset + STOPPED_KEPT - 1), []);
+    assert_eq!(limits.all_stopped().len(), 1);
+    assert_eq!(due(&limits, reset + STOPPED_KEPT), []);
+    assert_eq!((limits.all_stopped().len(), files()), (0, 0));
 }

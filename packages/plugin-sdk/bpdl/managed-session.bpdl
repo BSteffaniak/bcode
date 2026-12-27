@@ -141,7 +141,8 @@ interface managed-session {
 
     /// What to do with a session that waits for a usage limit.
     enum managed-limit-action {
-        /// Go on now, without waiting for the reset.
+        /// Go on without waiting for the reset. The caller gives the agent a message at the moment
+        /// that the host tells, as the sessions of one sign-in start apart from each other.
         go_on,
         /// Wait no longer, and do not go on.
         cancel,
@@ -154,10 +155,13 @@ interface managed-session {
         action: managed-limit-action,
     }
 
-    /// Whether the session waited, so that the request had an effect.
+    /// Whether the session waited, so that the request had an effect. To go on, a session that waits
+    /// no longer but did not go on either counts too.
     @strict
     record managed-end-limit-wait {
         waited: bool,
+        /// In how many milliseconds the caller may give the agent a message to go on.
+        starts_in_ms: u64?,
     }
 
     /// Held input, oldest first, and whether a requested withdrawal took effect.

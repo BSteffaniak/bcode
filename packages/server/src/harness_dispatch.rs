@@ -1473,6 +1473,7 @@ fn log_admitted_failure(
         ManagedHarnessError::StaleOwner => "stale_owner",
         ManagedHarnessError::Unauthorized => "unauthorized",
         ManagedHarnessError::Conflict => "conflict",
+        ManagedHarnessError::WentOn => "went_on",
         ManagedHarnessError::Uncertain => "uncertain",
         ManagedHarnessError::Unavailable => "unavailable",
         ManagedHarnessError::Deadline => "deadline",
@@ -2330,10 +2331,20 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         submission: bcode_harness_models::HarnessSubmission,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
         let goes_on = crate::usage_limits::is_go_on(&submission.submission_id);
-        if goes_on {
+        // One that was queued has let the session go on already.
+        let was_queued = self
+            .releasing
+            .lock()
+            .is_ok_and(|releasing| releasing.contains(&submission.submission_id));
+        let counts_as = if was_queued {
+            ""
+        } else {
+            &submission.submission_id
+        };
+        if goes_on || counts_as.starts_with(crate::usage_limits::ASKED_ID) {
             // It took a while to get here. Somebody who was faster must not be followed by it.
             let session = owner.session_id;
-            if self.runtime.holds_input(session) {
+            if goes_on && self.runtime.holds_input(session) {
                 return Err(ManagedHarnessError::Conflict);
             }
             if let Some(position) = state.usage_limits.position(session)
@@ -2341,18 +2352,20 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                     .await
                     .map_err(|_| ManagedHarnessError::Unavailable)?
             {
-                state
-                    .usage_limits
-                    .forget_claimed(session, &submission.submission_id);
-                return Err(ManagedHarnessError::Conflict);
+                if goes_on {
+                    state
+                        .usage_limits
+                        .forget_claimed(session, &submission.submission_id);
+                }
+                return Err(ManagedHarnessError::WentOn);
             }
         }
         // Whoever sends something goes on before the usage limit is known to be reset.
         let now = crate::current_unix_millis();
         let waited = state
             .usage_limits
-            .turn_begins(owner.session_id, &submission.submission_id, now)
-            .map_err(|_| ManagedHarnessError::Conflict)?;
+            .turn_begins(owner.session_id, counts_as, now)
+            .map_err(|_| ManagedHarnessError::WentOn)?;
         let result = async {
             let Some(app) = application else {
                 return self.runtime.submit(owner, submission).await;
@@ -2541,6 +2554,7 @@ pub fn failure(error: ManagedHarnessError) -> ErrorResponse {
         ManagedHarnessError::StaleOwner => "managed_session_stale_owner",
         ManagedHarnessError::Unauthorized => "managed_session_unauthorized",
         ManagedHarnessError::Conflict => "managed_session_conflict",
+        ManagedHarnessError::WentOn => "managed_session_went_on",
         ManagedHarnessError::Uncertain => "managed_session_uncertain",
         ManagedHarnessError::Unavailable => "managed_session_unavailable",
         ManagedHarnessError::Deadline => "managed_session_deadline",
@@ -3388,13 +3402,21 @@ async fn dispatch_request(
             let query = decode::<client::EndLimitWaitEndpoint>(request)?.request;
             let session_id = SessionId::from(query.session_id);
             admit_client_session(state, &caller, session_id).await?;
-            let waited = match query.action {
-                managed::ManagedLimitAction::GoOn => state
-                    .usage_limits
-                    .go_on_now(session_id, crate::current_unix_millis()),
-                managed::ManagedLimitAction::Cancel => state.usage_limits.cancel(session_id),
+            let ended = match query.action {
+                managed::ManagedLimitAction::GoOn => {
+                    let now = crate::current_unix_millis();
+                    let start = state.usage_limits.next_start(session_id, now);
+                    managed::ManagedEndLimitWait {
+                        waited: start.is_some(),
+                        starts_in_ms: start.map(|at| at - now),
+                    }
+                }
+                managed::ManagedLimitAction::Cancel => managed::ManagedEndLimitWait {
+                    waited: state.usage_limits.cancel(session_id),
+                    starts_in_ms: None,
+                },
             };
-            respond::<client::EndLimitWaitEndpoint>(&managed::ManagedEndLimitWait { waited })
+            respond::<client::EndLimitWaitEndpoint>(&ended)
         }
         operation if operation == contract::OP_HISTORY.as_str() => {
             let query = decode::<client::HistoryEndpoint>(request)?.request;

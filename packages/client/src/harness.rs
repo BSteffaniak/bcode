@@ -518,26 +518,24 @@ impl BcodeClient {
         .await
     }
 
-    /// Go on with a session that waits for a usage limit, or cancel its wait. Returns whether it
-    /// did wait.
+    /// Go on with a session that a usage limit stopped, or cancel its wait. To go on, the caller
+    /// gives the agent a message at the moment that this returns.
     /// # Errors
     /// Returns authorization or transport failures.
     pub async fn end_managed_limit_wait(
         &self,
         session_id: SessionId,
         action: bcode_plugin_sdk::managed_session::ManagedLimitAction,
-    ) -> Result<bool, ClientError> {
-        Ok(self
-            .managed_session_endpoint::<endpoint::EndLimitWaitEndpoint>(
-                &endpoint::EndLimitWaitRequest {
-                    request: bcode_plugin_sdk::managed_session::ManagedEndLimitWaitRequest {
-                        session_id: session_id.into(),
-                        action,
-                    },
+    ) -> Result<bcode_plugin_sdk::managed_session::ManagedEndLimitWait, ClientError> {
+        self.managed_session_endpoint::<endpoint::EndLimitWaitEndpoint>(
+            &endpoint::EndLimitWaitRequest {
+                request: bcode_plugin_sdk::managed_session::ManagedEndLimitWaitRequest {
+                    session_id: session_id.into(),
+                    action,
                 },
-            )
-            .await?
-            .waited)
+            },
+        )
+        .await
     }
 
     /// Read one bounded canonical observation page independently of native resume availability.

@@ -233,7 +233,8 @@ bcode cancel ID            # do not go on; so do Esc and /stop in the terminal
   do, from their structured events. A server that is only busy, or a budget that is not reset, is
   no usage limit.
 * **The daemon decides.** It asks the agent once to go on where it stopped, half a minute to one and
-  a half minutes after the reset. The sessions of one sign-in go on at least 15 seconds apart. A
+  a half minutes after the reset. The sessions of one sign-in go on at least 15 seconds apart, also
+  when you let them go on. A
   permission or a question still waits for somebody, as always.
 * **Without a known reset**, or when the limit is still reached, it tries again after 5, 10, 20 and 40
   minutes, and then every hour, until there is usage again or you end it. Only when its message does
@@ -251,11 +252,13 @@ bcode cancel ID            # do not go on; so do Esc and /stop in the terminal
   there works too. When a session got a message through another daemon, its history tells: the wait
   is dropped and the agent is not asked.
 * **All at once.** `go-on --all` tells every agent that a limit stopped to go on, whether its session
-  waits, gave up, or does not go on by itself. It tells which agents have the message, and why others
-  do not. `--text TEXT` or `--stdin` replaces what they are told. An agent that ended normally, whose
+  waits, gave up, or does not go on by itself. It keeps them apart too, so many agents take some
+  minutes, and tells which have the message, and why others do not. One that went on meanwhile, or
+  whose wait somebody cancelled meanwhile, gets no message. `--text TEXT` or `--stdin` replaces what they are told. An agent that ended normally, whose
   wait you cancelled or that got a message since is left alone. `bcode machine go-on` does this on
   [machines](../plugins/machines-plugin/README.md#usage-limits). Agents that were stopped before Bcode
-  recorded limits are not known to it; send them a message.
+  recorded limits are not known to it; send them a message. One that did not go on is forgotten a
+  week after the reset, or when you `bcode cancel` it.
 * **Child sessions do not wait.** The turn's outcome goes to the parent, which decides what to do.
 
 To leave going on to you, set this. It counts from the next start of the daemon:

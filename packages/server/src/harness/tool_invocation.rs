@@ -82,6 +82,7 @@ fn owner_lookup_rejected(error: super::ManagedHarnessError) {
         super::ManagedHarnessError::StaleOwner => "stale_owner",
         super::ManagedHarnessError::Unauthorized => "unauthorized",
         super::ManagedHarnessError::Conflict => "conflict",
+        super::ManagedHarnessError::WentOn => "went_on",
         super::ManagedHarnessError::Uncertain => "uncertain",
         super::ManagedHarnessError::Unavailable => "unavailable",
         super::ManagedHarnessError::Deadline => "deadline",

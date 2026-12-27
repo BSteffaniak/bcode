@@ -164,15 +164,35 @@ fn no_answer(message: String) -> CliError {
 #[derive(Debug)]
 struct NotGiven {
     error: CliError,
-    /// The agent may have the message all the same, so it must not simply be given again.
-    perhaps: bool,
+    fate: Fate,
+}
+
+/// What is known of a message that an agent was not given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    /// The agent does not have it.
+    Without,
+    /// The agent may have it all the same, so it must not simply be given again.
+    Perhaps,
+    /// The agent does not need it: the session went on by itself, or somebody cancelled its wait.
+    WentOn,
+}
+
+impl Fate {
+    fn of(failure: HarnessFailure) -> Self {
+        if failure == HarnessFailure::Uncertain {
+            Self::Perhaps
+        } else {
+            Self::Without
+        }
+    }
 }
 
 impl From<CliError> for NotGiven {
     fn from(error: CliError) -> Self {
         Self {
             error,
-            perhaps: false,
+            fate: Fate::Without,
         }
     }
 }
@@ -258,13 +278,13 @@ pub async fn start(options: StartOptions) -> Result<(), CliError> {
             }
             Ok(())
         }
-        Err(NotGiven { error, perhaps }) => {
+        Err(NotGiven { error, fate }) => {
             if json {
                 println!(
                     "{}",
                     serde_json::json!({
                         "error": error.to_string(),
-                        "message_may_have_arrived": perhaps,
+                        "message_may_have_arrived": fate == Fate::Perhaps,
                     })
                 );
             }
@@ -324,9 +344,9 @@ async fn start_session(options: StartOptions) -> Result<SessionId, NotGiven> {
 }
 
 /// Says which session is there although its message did not arrive, or perhaps did not.
-fn without_the_message(session_id: SessionId, NotGiven { error, perhaps }: &NotGiven) -> NotGiven {
+fn without_the_message(session_id: SessionId, NotGiven { error, fate }: &NotGiven) -> NotGiven {
     NotGiven {
-        error: not_taken(if *perhaps {
+        error: not_taken(if *fate == Fate::Perhaps {
             format!(
                 "it is not certain that the agent of session {session_id} got the message. Look \
                  at the session before giving it again: {error}"
@@ -336,7 +356,7 @@ fn without_the_message(session_id: SessionId, NotGiven { error, perhaps }: &NotG
                 "session {session_id} was made, but its agent did not take the message: {error}"
             )
         }),
-        perhaps: *perhaps,
+        fate: *fate,
     }
 }
 
@@ -396,8 +416,12 @@ async fn start_own(
     })
     .await
     .map_err(|error| {
-        let perhaps = unanswered.load(std::sync::atomic::Ordering::Relaxed);
-        without_the_message(session_id, &NotGiven { error, perhaps })
+        let fate = if unanswered.load(std::sync::atomic::Ordering::Relaxed) {
+            Fate::Perhaps
+        } else {
+            Fate::Without
+        };
+        without_the_message(session_id, &NotGiven { error, fate })
     })?;
     match first_turn(&client, session_id, &receipt.turn_id.0).await {
         // Nobody works on it, so the message can be given again.
@@ -812,8 +836,9 @@ pub struct GoOnOptions {
     json: bool,
 }
 
-/// How many agents are told at once to go on.
-const GO_ON_AT_ONCE: usize = 8;
+/// For how many agents this waits at once until they may go on. The daemon says when each may, so
+/// that those of one sign-in do not start together.
+const GO_ON_AT_ONCE: usize = 64;
 
 /// Go on with sessions that a usage limit stopped, whether it was reset or not.
 pub async fn go_on(options: GoOnOptions) -> Result<(), CliError> {
@@ -835,6 +860,9 @@ pub async fn go_on(options: GoOnOptions) -> Result<(), CliError> {
             "no usage limit stopped session {session_id}. Send it a message instead, with \
              `bcode send {session_id} TEXT`"
         )));
+    }
+    if limited.len() > 1 && !options.json {
+        eprintln!("The agents of one sign-in go on one after another, 15 seconds apart.");
     }
     let mut told = futures::stream::iter(limited)
         .map(|session_id| async move { (session_id, tell_to_go_on(session_id, text).await) })
@@ -889,19 +917,31 @@ async fn limited_sessions(session_id: Option<SessionId>) -> Result<Vec<SessionId
 }
 
 async fn tell_to_go_on(session_id: SessionId, text: &str) -> Result<GoesOn, CliError> {
-    // It may have gone on since, while others were told.
-    if limited_sessions(Some(session_id)).await?.is_empty() {
+    let start = BcodeClient::default_endpoint()
+        .end_managed_limit_wait(session_id, managed::ManagedLimitAction::GoOn)
+        .await?
+        .starts_in_ms;
+    let Some(start) = start else {
         return Ok(GoesOn::ByItself);
-    }
+    };
+    tokio::time::sleep(Duration::from_millis(start)).await;
     let directory = BcodeClient::default_endpoint_without_runtime_context()
         .session_summary(session_id)
         .await?
         .working_directory;
-    match hand_over(session_id, &directory, text, None).await {
+    match hand_over(session_id, &directory, text, Some(&asked_id())).await {
         Ok(true) => Ok(GoesOn::Queued),
         Ok(false) => Ok(GoesOn::Has),
+        Err(NotGiven {
+            fate: Fate::WentOn, ..
+        }) => Ok(GoesOn::ByItself),
         Err(failure) => Err(failure.error),
     }
+}
+
+/// The identity of a message that counts only while a usage limit stops the session.
+fn asked_id() -> String {
+    format!("{}{}", bcode_server::ASKED_ID, uuid::Uuid::new_v4())
 }
 
 /// Lets sessions of the daemon go on after a usage limit, through [`attend`].
@@ -921,7 +961,7 @@ impl bcode_server::SessionContinuer for Continuer {
                 Ok(_) => Continued::Delivered,
                 Err(NotGiven {
                     error,
-                    perhaps: true,
+                    fate: Fate::Perhaps,
                 }) => Continued::Uncertain(error.to_string()),
                 Err(NotGiven { error, .. }) => Continued::Failed(error.to_string()),
             }
@@ -939,6 +979,8 @@ enum Delivery {
     Failed(String),
     /// Nobody can tell whether it arrived, for this reason.
     Uncertain(String),
+    /// It was to let the agent go on, which nobody waits for any more, for this reason.
+    WentOn(String),
 }
 
 /// Leave a message and the agent that it is for to a process of its own, and wait only until the
@@ -976,12 +1018,16 @@ async fn hand_over(
     }
     let uncertain = |reason: String| NotGiven {
         error: not_taken(reason),
-        perhaps: true,
+        fate: Fate::Perhaps,
     };
     match serde_json::from_str(&answer) {
         Ok(Delivery::Delivered { queued }) => Ok(queued),
         Ok(Delivery::Failed(reason)) => Err(not_taken(reason).into()),
         Ok(Delivery::Uncertain(reason)) => Err(uncertain(reason)),
+        Ok(Delivery::WentOn(reason)) => Err(NotGiven {
+            error: not_taken(reason),
+            fate: Fate::WentOn,
+        }),
         Err(_) => Err(uncertain(format!(
             "it is not certain that the message arrived. Look at session {session_id} before sending it again"
         ))),
@@ -1017,11 +1063,14 @@ pub async fn attend(session_id: SessionId, submission_id: Option<String>) -> Res
     tokio::io::stdin().read_to_string(&mut text).await?;
     let (delivery, attached) = match deliver(session_id, text, submission_id).await {
         Ok((queued, attached)) => (Delivery::Delivered { queued }, Some(attached)),
-        Err(NotGiven {
-            error,
-            perhaps: false,
-        }) => (Delivery::Failed(error.to_string()), None),
-        Err(NotGiven { error, .. }) => (Delivery::Uncertain(error.to_string()), None),
+        Err(NotGiven { error, fate }) => {
+            let say = match fate {
+                Fate::Without => Delivery::Failed,
+                Fate::Perhaps => Delivery::Uncertain,
+                Fate::WentOn => Delivery::WentOn,
+            };
+            (say(error.to_string()), None)
+        }
     };
     // Whoever waits for the answer may be gone. The agent works on all the same.
     let _ = writeln!(
@@ -1132,11 +1181,12 @@ async fn deliver(
     let mut tries = 1;
     loop {
         // What was refused is recorded, so another attempt needs other identities. One that somebody
-        // else chose stands for this attempt only.
-        let is_last = tries >= TRIES || submission_id.is_some();
-        let id = submission_id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        // else chose stands for this attempt only, unless all that counts is what it is for.
+        let (is_last, id) = match &submission_id {
+            Some(id) if id.starts_with(bcode_server::ASKED_ID) => (tries >= TRIES, asked_id()),
+            Some(id) => (true, id.clone()),
+            None => (tries >= TRIES, uuid::Uuid::new_v4().to_string()),
+        };
         match submit(session_id, &attached.1, &text, id).await? {
             Attempt::Given { queued } => return Ok((queued, attached)),
             Attempt::Gone if tries < TRIES => {
@@ -1207,13 +1257,13 @@ async fn submit(
         _ => {
             return Err(NotGiven {
                 error: not_taken("the agent gave no answer to the message"),
-                perhaps: true,
+                fate: Fate::Perhaps,
             });
         }
     };
     Err(NotGiven {
         error: not_taken(why_not_taken(session_id, failure)),
-        perhaps: failure == HarnessFailure::Uncertain,
+        fate: Fate::of(failure),
     })
 }
 
@@ -1222,6 +1272,12 @@ fn not_submitted(session_id: SessionId, error: bcode_client::ClientError) -> Not
     use bcode_client::ClientError;
     let failure = match &error {
         ClientError::Server { code, .. } => match code.as_str() {
+            "managed_session_went_on" => {
+                return NotGiven {
+                    error: error.into(),
+                    fate: Fate::WentOn,
+                };
+            }
             "managed_session_uncertain" | "managed_session_deadline" => HarnessFailure::Uncertain,
             "managed_session_conflict" => HarnessFailure::Conflict,
             "managed_session_unsupported" => HarnessFailure::Unsupported,
@@ -1232,13 +1288,13 @@ fn not_submitted(session_id: SessionId, error: bcode_client::ClientError) -> Not
         _ => {
             return NotGiven {
                 error: error.into(),
-                perhaps: true,
+                fate: Fate::Perhaps,
             };
         }
     };
     NotGiven {
         error: not_taken(why_not_taken(session_id, failure)),
-        perhaps: failure == HarnessFailure::Uncertain,
+        fate: Fate::of(failure),
     }
 }
 

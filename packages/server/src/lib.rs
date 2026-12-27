@@ -157,7 +157,7 @@ mod xray_tools;
 mod xray_turn;
 pub use embedded_application::EmbeddedApplication;
 pub use session_observation::{SessionObservation, SessionObservationDelivery};
-pub use usage_limits::{Continued, GO_ON, SessionContinuer};
+pub use usage_limits::{ASKED_ID, Continued, GO_ON, SessionContinuer};
 #[cfg(all(test, unix))]
 mod client_profiles_tests;
 mod client_tools;

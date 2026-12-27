@@ -217,6 +217,10 @@ pub enum ManagedHarnessError {
     /// content or a missing native target.
     #[error("conflicting managed harness mutation")]
     Conflict,
+    /// A message was to let the session go on after a usage limit, but it went on already, or
+    /// somebody cancelled its wait.
+    #[error("the session went on meanwhile, or its wait for the usage limit was cancelled")]
+    WentOn,
     /// Prior delivery has an unresolved outcome and must not be repeated.
     #[error("managed harness outcome uncertain; reconcile without replay")]
     Uncertain,

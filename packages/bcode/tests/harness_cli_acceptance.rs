@@ -2090,10 +2090,27 @@ fn one_command_lets_every_agent_go_on_that_a_limit_stopped_and_no_other() {
     cli.await_effect("turn-2");
     cli.await_activity(&stopped, |states| states == ["limit_wait"]);
     std::fs::remove_file(&limit).unwrap();
-    assert_eq!(go_on(&["--all", "--text", "turn-3"]), [stopped.clone()]);
+    // Of two commands at the same time only one gives its message.
+    let words = ["session", "go-on", "--all", "--text", "turn-3"];
+    let told = std::thread::scope(|scope| {
+        let commands = [0; 2].map(|_| scope.spawn(|| cli.run(&cli.config, &words)));
+        commands.map(|command| command.join().unwrap())
+    });
+    assert!(told.iter().all(|told| told.ok), "{}", told[0].output);
+    let gave = |told: &&Reply| told.output.contains(&format!("{stopped}  goes on"));
+    assert_eq!(told.iter().filter(gave).count(), 1);
+    let other = told.iter().find(|told| !gave(told)).unwrap();
+    assert!(
+        ["went on meanwhile", "No agent is stopped"]
+            .iter()
+            .any(|words| other.output.contains(words)),
+        "{}",
+        other.output
+    );
     cli.await_effect("turn-3");
     cli.await_activity(&stopped, at_rest);
     assert_eq!(go_on(&["--all"]), [""; 0]);
+    assert!(!cli.native.join("turn-3.duplicate").exists());
     let refused = cli.run(&cli.config, &["session", "go-on", &ended]);
     assert!(!refused.ok);
     assert!(

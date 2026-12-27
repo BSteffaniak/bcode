@@ -25,7 +25,12 @@
 //!
 //! A wait that ends without the session going on, since that is switched off, leaves a session that
 //! the limit stopped ([`UsageLimits::all_stopped`]). It holds nothing back, and is kept until its
-//! agent gets a message, so that all such sessions can be told to go on at once.
+//! agent gets a message or some days passed, so that all such sessions can be told to go on at once.
+//!
+//! Whoever tells an agent to go on asks for a moment first ([`UsageLimits::next_start`]), since the
+//! sessions of one sign-in start apart from each other however they start. The submission ID of
+//! that message ([`ASKED_ID`]) counts only while the session is stopped by the limit, so that no
+//! agent is told twice, or after somebody cancelled its wait.
 //!
 //! Only sessions without a parent wait. A child's turn that ended is its parent's to look after.
 
@@ -73,12 +78,16 @@ const FARTHEST_RESET: u64 = 35 * 24 * HOUR;
 const SHOWN_WITHOUT_RESET: u64 = 24 * HOUR;
 /// How often a message that did not reach the agent is tried again.
 const MAX_FAILURES: u32 = 10;
+/// How long a session that did not go on after its limit is remembered.
+const STOPPED_KEPT: u64 = 7 * 24 * HOUR;
 /// A turn that lasted this long did some work, so the limit had been reset.
 const WORKED: u64 = 10 * MINUTE;
 /// A reset that is at least this far away is worth waiting for, however often it was before.
 const FAR_RESET: u64 = HOUR;
 /// Begins the submission ID of each message to go on.
 const GO_ON_ID: &str = "usage-limit-go-on:";
+/// Begins the submission ID of a message by which somebody lets a stopped session go on.
+pub const ASKED_ID: &str = "usage-limit-asked:";
 /// How often waits of ended daemons are looked for.
 const LOOK_FOR_WAITS: u64 = MINUTE;
 /// The longest sleep between two looks at the clock, which can jump while a computer sleeps.
@@ -170,7 +179,7 @@ struct Seen {
     position: Option<u64>,
 }
 
-/// The message to go on came too late: somebody cancelled the wait or wrote first.
+/// The message to go on came too late: somebody cancelled the wait, wrote or went on first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimGone;
 
@@ -251,7 +260,8 @@ impl Record {
         let rests = match self.phase {
             Phase::Waiting => self.continue_at_ms.is_none() && !self.gave_up,
             Phase::Cancelled => true,
-            Phase::Claimed | Phase::Trying | Phase::Stopped => false,
+            Phase::Stopped => return end.saturating_add(STOPPED_KEPT) <= now,
+            Phase::Claimed | Phase::Trying => false,
         };
         rests && end <= now
     }
@@ -363,8 +373,10 @@ struct Inner {
     adopts: bool,
     entries: BTreeMap<SessionId, Entry>,
     foreign: BTreeMap<SessionId, Foreign>,
-    /// When a session last went on, by sign-in.
+    /// When a session last went on, or will next, by sign-in.
     last_start: BTreeMap<String, u64>,
+    /// When somebody lets a session go on that asked for a moment.
+    reserved: BTreeMap<SessionId, u64>,
 }
 
 impl Inner {
@@ -434,6 +446,21 @@ impl Inner {
         };
         entry.save();
         self.entries.insert(session, entry);
+    }
+
+    /// When the next session of `sign_in` may go on, seen from `now`.
+    fn next_start(&self, sign_in: &str, now: u64) -> u64 {
+        self.last_start
+            .get(sign_in)
+            .filter(|last| **last <= self.farthest(now))
+            .map_or(now, |last| now.max(last + GAP))
+    }
+
+    /// The latest moment that was given away. One after it comes from a clock that was set back
+    /// since, and must not hold everything up.
+    fn farthest(&self, now: u64) -> u64 {
+        let given = self.reserved.values().filter(|at| **at > now).count();
+        now + GAP * u64::try_from(given).unwrap_or(0)
     }
 
     fn remove(&mut self, session: SessionId) -> bool {
@@ -572,13 +599,16 @@ impl UsageLimits {
         now: u64,
     ) -> Result<Option<Interrupted>, ClaimGone> {
         let goes_on = is_go_on(submission_id);
+        let asked = submission_id.starts_with(ASKED_ID);
         let mut inner = self.lock();
         inner.heed_cancellations();
         let Some(entry) = inner.entries.get_mut(&session) else {
-            if goes_on {
+            let foreign = inner.foreign.get_mut(&session);
+            let is_stopped = (foreign.as_ref())
+                .is_some_and(|foreign| !foreign.is_over && is_stopped(&foreign.record));
+            if goes_on || asked && !is_stopped {
                 return Err(ClaimGone);
             }
-            let foreign = inner.foreign.get_mut(&session);
             return Ok(foreign.map(|foreign| {
                 foreign.is_over = true;
                 Interrupted::Foreign
@@ -588,6 +618,9 @@ impl UsageLimits {
         if goes_on
             && (record.phase != Phase::Claimed || record.claim.as_deref() != Some(submission_id))
         {
+            return Err(ClaimGone);
+        }
+        if asked && !is_stopped(record) {
             return Err(ClaimGone);
         }
         if record.phase == Phase::Trying {
@@ -636,35 +669,39 @@ impl UsageLimits {
         }
     }
 
-    /// Go on with `session` now. Returns whether it waits and can go on by itself.
-    pub fn go_on_now(&self, session: SessionId, now: u64) -> bool {
+    /// The next moment at which somebody may let `session` go on, apart from the
+    /// others of its sign-in. `None` when no limit stops it.
+    pub fn next_start(&self, session: SessionId, now: u64) -> Option<u64> {
         let mut inner = self.lock();
-        let can = inner.continues;
-        let Some(entry) = inner.entries.get_mut(&session).filter(|_| can) else {
-            return false;
-        };
-        match entry.record.phase {
-            Phase::Waiting => {}
-            // It already does.
-            Phase::Claimed => return true,
-            Phase::Trying | Phase::Cancelled | Phase::Stopped => return false,
+        inner.heed_cancellations();
+        let foreign = (inner.foreign.get(&session))
+            .filter(|foreign| !foreign.is_over)
+            .map(|foreign| &foreign.record);
+        let sign_in = (inner.entries.get(&session))
+            .map(|entry| &entry.record)
+            .or(foreign)
+            .filter(|record| is_stopped(record))
+            .map(|record| record.sign_in.clone())?;
+        // Whoever asks again gets the same moment, as only one of the messages counts.
+        let farthest = inner.farthest(now);
+        inner.reserved.retain(|_, at| (now..=farthest).contains(at));
+        if let Some(at) = inner.reserved.get(&session) {
+            return Some(*at);
         }
-        entry.record.continue_at_ms = Some(now);
-        entry.record.gave_up = false;
-        entry.record.attempts = 0;
-        entry.record.failures = 0;
-        entry.save();
+        let at = inner.next_start(&sign_in, now);
+        inner.last_start.insert(sign_in, at);
+        inner.reserved.insert(session, at);
         drop(inner);
-        self.changed.notify_waiters();
-        true
+        Some(at)
     }
 
     /// Wait no longer, and do not go on. Returns whether `session` waited. Input that was queued
-    /// stays queued until the reset, or until the user sends something.
+    /// stays queued until the reset, or until the user sends something. One that the limit stopped
+    /// and that waits no longer is forgotten.
     pub fn cancel(&self, session: SessionId) -> bool {
         let mut inner = self.lock();
         if let Some(foreign) = inner.foreign.get(&session) {
-            if foreign.is_over || seen(&foreign.record).is_none() {
+            if foreign.is_over || !is_stopped(&foreign.record) && seen(&foreign.record).is_none() {
                 return false;
             }
             if let Err(error) = std::fs::write(cancel_mark(&foreign.path), b"") {
@@ -677,6 +714,10 @@ impl UsageLimits {
             };
             inner.foreign.remove(&session);
             inner.entries.insert(session, entry);
+        }
+        if (inner.entries.get(&session)).is_some_and(|entry| entry.record.phase == Phase::Stopped) {
+            inner.remove(session);
+            return false;
         }
         let Some(entry) = inner
             .entries
@@ -901,12 +942,7 @@ impl UsageLimits {
         waiting.sort();
         let mut due = Vec::new();
         for (_, session, sign_in) in waiting {
-            // A clock that was set back must not hold everything up.
-            let recent = inner
-                .last_start
-                .get(&sign_in)
-                .is_some_and(|last| *last <= now && now - *last < GAP);
-            if recent {
+            if inner.next_start(&sign_in, now) > now {
                 continue;
             }
             inner.last_start.insert(sign_in, now);
@@ -922,7 +958,7 @@ impl UsageLimits {
                 });
             }
         }
-        inner.last_start.retain(|_, last| now.abs_diff(*last) < GAP);
+        inner.last_start.retain(|_, last| now < *last + GAP);
         due
     }
 
@@ -971,11 +1007,8 @@ impl UsageLimits {
             .filter(|entry| entry.record.phase == Phase::Waiting)
             .filter_map(|entry| {
                 let at = entry.record.continue_at_ms?;
-                let gap = inner
-                    .last_start
-                    .get(&entry.record.sign_in)
-                    .map_or(0, |last| last + GAP);
-                Some(at.max(gap).saturating_sub(now))
+                let next = inner.next_start(&entry.record.sign_in, now);
+                Some(at.max(next).saturating_sub(now))
             })
             .min()
             .map_or(LONGEST_SLEEP, |wait| {
@@ -987,6 +1020,11 @@ impl UsageLimits {
 /// Whether `submission_id` is a message to go on, which no user sent.
 pub fn is_go_on(submission_id: &str) -> bool {
     submission_id.starts_with(GO_ON_ID)
+}
+
+/// Whether a limit stopped the session of `record` and nobody goes on with it yet.
+const fn is_stopped(record: &Record) -> bool {
+    matches!(record.phase, Phase::Waiting | Phase::Stopped)
 }
 
 /// Read the wait at `path`, which another daemon may just write.
