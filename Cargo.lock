@@ -2007,6 +2007,7 @@ dependencies = [
  "bcode_model",
  "bcode_model_catalog",
  "bcode_model_provider_runtime",
+ "bcode_openai_compatible_provider_plugin",
  "bcode_page",
  "bcode_page_engine",
  "bcode_page_models",

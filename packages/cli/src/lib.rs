@@ -10128,6 +10128,7 @@ mod external_connections;
 mod external_execution;
 mod harness;
 mod headless;
+mod login_state;
 mod session_status;
 mod startup;
 mod unattended;
@@ -10559,13 +10560,45 @@ async fn auth_provider_login(
     provider_id: &str,
     options: AuthProviderLoginOptions<'_>,
 ) -> Result<(), CliError> {
+    // An account action keeps the routing, and a pool is routed by configuration.
+    let may_select = options.account_action.is_none() && options.pool.is_none();
+    let mut host = load_cli_plugin_host()?;
     let result =
-        enroll_registered_auth_provider(provider_id, options, BTreeMap::new(), false).await?;
+        enroll_auth_provider_with_host(&host, provider_id, options, BTreeMap::new(), false).await;
+    let selected = result.as_ref().ok().filter(|_| may_select).map(|result| {
+        login_state::select_when_unselected(
+            &host,
+            &login_state::Login {
+                provider_id,
+                method_id: result
+                    .resolved
+                    .profile
+                    .scheme
+                    .as_deref()
+                    .unwrap_or_default(),
+                account: &result.resolved.profile_name,
+                model: None,
+                base_url: None,
+            },
+        )
+    });
+    let cleanup = host.deactivate_all().map_err(CliError::from);
+    let result = result?;
+    cleanup?;
     println!(
         "Authentication saved for provider '{provider_id}' in profile '{}'.",
         result.resolved.profile_name
     );
     print_auth_enrollment_result(&result.completion);
+    match selected {
+        Some(Ok(lines)) => {
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Some(Err(error)) => println!("No model was selected: {error}"),
+        None => {}
+    }
     Ok(())
 }
 
@@ -11231,19 +11264,93 @@ fn format_unix_timestamp(timestamp: u64) -> String {
     timestamp.to_string()
 }
 
+/// The account that `bcode auth status` is about.
+struct ActiveAccount {
+    name: String,
+    /// `None` when neither the configuration nor the runtime account registry has it.
+    profile: Option<bcode_config::AuthProfileConfig>,
+    /// Where the account is, unless the configuration declares it.
+    place: Option<String>,
+}
+
+fn active_account(config: &bcode_config::BcodeConfig) -> Result<Option<ActiveAccount>, CliError> {
+    let Some(name) = active_login_auth_profile(config) else {
+        return Ok(None);
+    };
+    if let Some(declared) = config.auth.profiles.get(&name) {
+        return Ok(Some(ActiveAccount {
+            profile: Some(declared.clone()),
+            place: None,
+            name,
+        }));
+    }
+    let profile = registered_auth_profile(config, &name)?;
+    let place = profile.is_some().then(|| {
+        format!(
+            "Account saved by Bcode in {}, not in your configuration.",
+            display_from_current_dir(bcode_config::runtime_auth_subscriptions_path())
+        )
+    });
+    Ok(Some(ActiveAccount {
+        name,
+        profile,
+        place,
+    }))
+}
+
+/// The account `name` from the runtime account registry, or `None` when it is not there or a
+/// context is active, which uses only declared accounts.
+fn registered_auth_profile(
+    config: &bcode_config::BcodeConfig,
+    name: &str,
+) -> Result<Option<bcode_config::AuthProfileConfig>, CliError> {
+    if config.active_context.is_some() {
+        return Ok(None);
+    }
+    let runtime = bcode_config::try_load_runtime_auth_subscriptions()?;
+    let Some(registered) = runtime.profiles.get(name) else {
+        return Ok(None);
+    };
+    let mut profile = bcode_provider_auth::resolve_auth_provider_profile(
+        config,
+        &registered.provider_id,
+        &registered.owner_plugin_id,
+        Some(name),
+        &runtime,
+    )
+    .map_err(|error| CliError::LoginProfile(error.to_string()))?
+    .profile;
+    // An account without a vault, for example of the AWS credential chain, has these empty.
+    profile.settings.retain(|_, value| !value.is_empty());
+    Ok(Some(profile))
+}
+
 #[allow(clippy::too_many_lines)]
 fn auth_status() -> Result<(), CliError> {
     let config = bcode_config::load_config()?;
     let selection = config.resolved_model_selection();
-    let Some(auth_profile_name) = active_login_auth_profile(&config) else {
+    let origin = bcode_config::startup::explain(&config, &bcode_config::ProcessConfigEnvironment)?
+        .join("\n");
+    let Some(ActiveAccount {
+        name: auth_profile_name,
+        profile,
+        place,
+    }) = active_account(&config)?
+    else {
         println!("No active auth profile selected.");
+        println!("{origin}");
         return Ok(());
     };
-    let Some(auth_profile) = config.auth.profiles.get(&auth_profile_name) else {
+    let Some(auth_profile) = &profile else {
         println!("Active auth profile: {auth_profile_name}");
         println!("Status: not declared in config");
+        println!("{origin}");
         return Ok(());
     };
+    println!("{origin}");
+    if let Some(place) = place {
+        println!("{place}");
+    }
     let resolved = bcode_provider_auth::resolve_auth_profile(&auth_profile_name, auth_profile);
     println!("Auth profile: {auth_profile_name}");
     println!("Backend: {}", auth_profile.backend);
@@ -12053,14 +12160,35 @@ fn apply_legacy_login_configuration(options: LegacyLoginConfiguration<'_>) {
                 provider: provider.subcommand(),
                 profile: resolved.profile_name.clone(),
                 vault,
-                model_id: model,
+                model_id: model.clone(),
                 mode,
                 method: method_id,
                 base_url,
             },
         )
+        .map_err(CliError::from)
+        .or_else(|error| match error {
+            CliError::Config(bcode_config::ConfigError::ReadOnly { .. }) => {
+                login_state::remember(&login_state::Login {
+                    provider_id: provider.subcommand(),
+                    method_id,
+                    account: &resolved.profile_name,
+                    model: model.as_deref(),
+                    base_url,
+                })
+            }
+            error => Err(error),
+        })
     };
     match update {
+        Ok(bcode_config::SetupResult {
+            saved_in_state: Some(saved),
+            ..
+        }) => {
+            for line in saved.messages() {
+                println!("{line}");
+            }
+        }
         Ok(result) => {
             println!("Config updated: {}", display_from_current_dir(&result.path));
             for note in result.selection_notes {
