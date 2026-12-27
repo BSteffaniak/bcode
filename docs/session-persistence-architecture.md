@@ -1651,10 +1651,9 @@ cargo test -p bcode_session benchmark_current_session_preparation_is_event_count
 The table's peak RSS is `/usr/bin/time -l` maximum resident set size for the complete isolated test
 process, so it is a conservative process high-water mark rather than migration-only allocation.
 Across these profiles it remained effectively flat (220.7–221.4 MB). DB growth and peak RSS are
-now measured, and explicit post-commit checkpointing leaves the final WAL at zero bytes for every
-profile. Switchy's Turso `Database::exec_raw` rejects row-producing pragmas with `unexpected row
-during execution`; `Database::query_raw("PRAGMA wal_checkpoint(TRUNCATE)")` is therefore the
-supported abstraction and is timed separately.
+now measured, and the final WAL was zero bytes for every profile. These runs still had a separate
+checkpoint after the commit, which the "WAL checkpoint" column shows. Today the close after the
+migration empties the log, and nothing checkpoints before it.
 
 Storage speed, canonical payload size, projection mix, retained sidecars, and host load all affect
 elapsed time. During healthy work, the TUI reports the active stage and stage-local natural units. A
