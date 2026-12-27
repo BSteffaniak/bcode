@@ -123,6 +123,12 @@ fields    = ["command"]
 operation = "command"
 tool_name = "Bash"
 
+# Runs a command and reports its output while it runs.
+[[native_tools]]
+fields    = ["command"]
+operation = "command"
+tool_name = "Monitor"
+
 [[native_tools]]
 fields    = ["file_path"]
 operation = "read"

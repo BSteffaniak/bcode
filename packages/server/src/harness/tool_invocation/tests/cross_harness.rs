@@ -950,12 +950,17 @@ async fn native_calls_that_ask_nobody_still_meet_the_deny_rules() {
         ("Bash", serde_json::json!({})),
         ("Write", serde_json::json!({ "file_path": "secret" })),
         ("Task", serde_json::json!({})),
+        ("Monitor", serde_json::json!({ "command": "rm x" })),
+        ("Monitor", serde_json::json!({ "command": "ls" })),
     ];
     configure_rules(&state, session, &rules).await;
     let verdicts = judged(&state, session, &calls).await;
     let decisions: Vec<_> = verdicts.iter().map(|(decision, _)| *decision).collect();
     // What a rule asks about or allows is left to Claude Code; what no rule can judge is asked.
-    assert_eq!(decisions, [Pass, Deny, Deny, Pass, Ask, Ask, Deny, Pass]);
+    assert_eq!(
+        decisions,
+        [Pass, Deny, Deny, Pass, Ask, Ask, Deny, Pass, Deny, Pass]
+    );
     for (decision, reason) in &verdicts {
         assert_eq!(reason.is_some(), *decision == Deny, "{verdicts:?}");
     }

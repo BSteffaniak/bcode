@@ -153,6 +153,10 @@ its own settings apply, and is refused what the agent of the session denies. Tha
 whose rules deny edits and every command that they do not list. Rules that say `ask` or `allow` add
 nothing there: what Claude Code's settings allow runs without a question.
 
+The rules do not reach tools that Bcode does not know (those of your own MCP servers, and
+`PowerShell`, whose commands Bcode cannot read), files that a prompt pulls in with `@`, commands that
+a skill runs while it loads, and what another hook of yours makes of a call after Bcode judged it.
+
 Codex and Antigravity report only what they ask to approve, so rules do not reach what their own
 settings allow. See [managed external sessions](managed-external-sessions.md#agents-in-native-conversations).
 
