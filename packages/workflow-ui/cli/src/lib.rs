@@ -196,8 +196,8 @@ pub enum WorkflowsCommand {
         /// Wait for the run to end and exit with its outcome.
         #[arg(long)]
         wait: bool,
-        /// Print no progress while waiting, only the result. Also leaves out the permission
-        /// preview's advice.
+        /// Print no progress while waiting, only the result: not even that a step is blocked on
+        /// a person, though the wait goes on. Also leaves out the permission preview's advice.
         #[arg(long)]
         headless: bool,
         /// Pre-approve these exact tools for this run's agent turns only: they do not ask
