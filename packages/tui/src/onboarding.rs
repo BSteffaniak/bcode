@@ -14,6 +14,10 @@ use crate::setup_board::{
 /// First of the notes that end with configuration lines: a small terminal cuts the lines off.
 const SEE_LINES: &str = "Run `bcode auth status` to see the lines to add.";
 
+/// The same for a choice that is not in effect, which `bcode auth status` does not declare.
+const SEE_LINES_OF_UNUSED: &str =
+    "Run `bcode login PROVIDER` or `bcode provider configure bedrock` to see the lines to add.";
+
 /// First-run onboarding shell state for the setup-map vertical slice.
 #[derive(Debug, Clone)]
 pub struct OnboardingShell {
@@ -632,7 +636,12 @@ impl OnboardingShell {
                 "Your configuration is read-only; the choice was saved in Bcode's state. {} {message}",
                 saved.effect()
             );
-            self.notes = vec![SEE_LINES.to_owned()];
+            let see_lines = if saved.origin == bcode_config::startup::SelectionOrigin::Remembered {
+                SEE_LINES
+            } else {
+                SEE_LINES_OF_UNUSED
+            };
+            self.notes = vec![see_lines.to_owned()];
             self.notes.extend(saved.messages());
         } else {
             self.show_selection(&config);
@@ -1246,6 +1255,10 @@ mod tests {
             status.contains("your configuration wins and selects example.provider / declared"),
             "{status}"
         );
+        // `bcode auth status` shows the lines only for a remembered choice that is in effect.
+        let shown = crate::onboarding_render::rendered(&shell, 80, 24);
+        assert!(!shown.contains("bcode auth status"), "{shown}");
+        assert!(shown.contains("bcode login PROVIDER"), "{shown}");
     }
 
     /// Applying to a file that cannot be written, when nothing can be saved in state either, says
