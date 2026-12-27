@@ -67,6 +67,12 @@
             ]
           );
 
+          # The Mach-O linker that nixpkgs uses by default cuts the offsets it writes into the unwind
+          # table to 24 bits. In a program with more than 16 MiB of unwind information, as Bcode's
+          # are, a panic then crashes instead of being caught. LLD leaves such an offset out, and
+          # the unwinder looks the function up.
+          NIX_CFLAGS_LINK = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "-fuse-ld=lld";
+
           shellHook = ''
             echo "bcode development environment loaded"
             echo "Available tools:"
