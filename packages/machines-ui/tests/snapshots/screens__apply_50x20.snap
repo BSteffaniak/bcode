@@ -1,0 +1,24 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1        ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers…
+ needs somebody 6                                ┃
+  ? cart                            needs you 4m ┃
+    shell: cargo publish --dry-run --package sho…┃
+  ? tests                           needs you 4m ┃
+    Which database should the tests use? · 3h le…┃
+ ╭ Add layers to cart ──────────────────────────╮┃
+ │  Layers                                      │┃
+ │  › ☐ node  installs node                     │┃
+ │                                              │┃
+ │   Add   Leave                                │┃
+ ╰──────────────────────────────────────────────╯│
+  ✓ duo                                 finished │
+    2 agents · 3h left                           │
+    ✓ Review the API                 finished 4m │
+    fix/done                                     │
+    ● Add a search field              working 4m │
+    Edit src/search.rs · fix/search              │
+⏎ confirm · tab next field · esc leave

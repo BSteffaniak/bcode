@@ -1,0 +1,28 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: "screen(&mut Panel::with(fleet(Vec::new()), (100, 24)))"
+---
+ Machines                                                                                    ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers ready
+
+
+
+
+
+
+                                          No machines yet
+
+                                A machine runs agents somewhere else
+                               and goes on when this computer is off.
+
+
+                                      c  create the first one
+                                      ?  keys and symbols
+
+
+
+
+
+
+
+: all actions · ? help · c create · / filter · q quit

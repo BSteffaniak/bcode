@@ -1,0 +1,44 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+ Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1              ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+┌ 10 machines by state ──────────────────────────────────────────┐┌ cart ──────────────────────────────────────────────┐
+│ needs somebody 6                                               ││ ? needs you  Fix the cart total                    │
+│  ? cart                                           needs you 4m ││ claude-code · opus · fix/cart · ~/shop             │
+│    shell: cargo publish --dry-run --package shop-cart · 3h lef…││ boat.dev · rust · 4 cpu · stops in 3h 20m          │
+│  ? tests                                          needs you 4m ││ load 41%  memory 37%  disk 35%                     │
+│    Which database should the tests use? · 3h left · fix/tests  ││ ╭─────────────────────────────────────────────────╮│
+│  ✗ login            ╭ What to do: cart ────────────────────────────────────────────────────────╮                    ││
+│    the model is over│  ┌─────────────────────────────────────────────────────────────────────┐ │ckage shop-cart     ││
+│  ! far              │  │ type to find an action                                              │ │                    ││
+│    connection timed │  └─────────────────────────────────────────────────────────────────────┘ │────────────────────╯│
+│  ◌ docs             │   Allow what the agent asks for                                      a ┃ │hine                 │
+│    cargo doc · 3h le│   Allow it, now and from now on                                      A ┃ │sion                 │
+│  ✓ duo              │   Deny it                                                            d ┃ │cart.                │
+│    2 agents · 3h lef│   Show the whole request, or less of it                              v ┃ │                     │
+│    ✓ Review the API │   Write to the agent                                                 m ┃ │I will sum first and │
+│    fix/done         │   Open the whole session                                             o ┃ │e invoice does.      │
+│    ● Add a search fi│   Interrupt the agent                                                i ┃ │                     │
+│    Edit src/search.r│   Give a new task…                                                   t ┃ │                     │
+│ working 1           │   Open a shell                                                       s │ │                     │
+│  ● search           │   Create a machine…                                                  c │ │                     │
+│    Edit src/search.r│   Extend the time left…                                              e │ │                     │
+│ at rest 3           │   Stop                                                               x │ │                     │
+│  ◐ fresh            │   Send settings and sign-ins again                                   u │ │unding.              │
+│    its disk arrives │   Add layers…                                                        l │ │                     │
+│  ○ tower            │   Copy files to it or from it…                                       f │ │                     │
+│    ready for a task │   Rename…                                                            R │ │                     │
+│  ■ archive          │   Bring back one that does not answer                                B │ │                     │
+│    off, its disk is │   What it used, and what was written down about it                   L │ │                     │
+│                     │   Keep a snapshot of its disk…                                       C │ │                     │
+│                     ╰──────────────────────────────────────────────────────────────────────────╯                     │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+│                                                                ││ ┌─────────────────────────────────────────────────┐│
+│                                                                ││ │ Write to the agent (m)                          ││
+│                                                                ││ └─────────────────────────────────────────────────┘│
+└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘
+⏎ run · esc leave

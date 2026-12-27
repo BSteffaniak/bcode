@@ -1,0 +1,24 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1        ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers…
+ needs somebody 6                                ┃
+ ╭ Copy files: cart ────────────────────────────╮┃
+ │  Which way                                   │┃
+ │   to the machine   from the machine          │┃
+ │  File or directory *                         │┃
+ │  ┌────────────────────────────────────────┐  │┃
+ │  │ On a machine it begins at the home dir │  │┃
+ │  └────────────────────────────────────────┘  │┃
+ │  Where to put it                             │┃
+ │  ┌────────────────────────────────────────┐  │┃
+ │  │ Empty: the home directory there, or th │  ││
+ │  └────────────────────────────────────────┘  ││
+ │                                              ││
+ │   Copy   Leave                               ││
+ ╰──────────────────────────────────────────────╯│
+    ● Add a search field              working 4m │
+    Edit src/search.rs · fix/search              │
+⏎ confirm · tab next field · esc leave

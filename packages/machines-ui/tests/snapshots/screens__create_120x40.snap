@@ -1,0 +1,44 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+ Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1              ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+┌ 10 machines by state ──────────────────────────────────────────┐┌ cart ──────────────────────────────────────────────┐
+│ needs somebody 6                                               ││ ? needs you  Fix the cart total                    │
+│  ? cart                                           needs you 4m ││ claude-code · opus · fix/cart · ~/shop             │
+│    shell: cargo publ╭ Create a machine ────────────────────────────────────────────────────────╮s in 3h 20m          │
+│  ? tests            │  Name *                                                                  │                     │
+│    Which database sh│  ┌────────────────────────────────────────────────────────────────────┐  │────────────────────╮│
+│  ✗ login            │  │ What you call it                                                   │  │                    ││
+│    the model is over│  └────────────────────────────────────────────────────────────────────┘  │ckage shop-cart     ││
+│  ! far              │  Profile                                                                 │                    ││
+│    connection timed │   rust   web                                                             │────────────────────╯│
+│  ◌ docs             │  Disk                                                                    │hine                 │
+│    cargo doc · 3h le│  ‹ as configured ›  1 of 11                                              │sion                 │
+│  ✓ duo              │  Hours                                                                   │cart.                │
+│    2 agents · 3h lef│  ┌────────────────────────────────────────────────────────────────────┐  │                     │
+│    ✓ Review the API │  │ Until it stops by itself. Empty: as configured, else 2             │  │I will sum first and │
+│    fix/done         │  └────────────────────────────────────────────────────────────────────┘  │e invoice does.      │
+│    ● Add a search fi│  Task                                                                    │                     │
+│    Edit src/search.r│  ┌────────────────────────────────────────────────────────────────────┐  │                     │
+│ working 1           │  │ May be left empty                                                  │  │                     │
+│  ● search           │  └────────────────────────────────────────────────────────────────────┘  │                     │
+│    Edit src/search.r│  Harness                                                                 │                     │
+│ at rest 3           │   as configured   claude-code   codex                                    │                     │
+│  ◐ fresh            │  Model                                                                   │unding.              │
+│    its disk arrives │  ┌────────────────────────────────────────────────────────────────────┐  │                     │
+│  ○ tower            │  │ Empty: as configured                                               │  │                     │
+│    ready for a task │  └────────────────────────────────────────────────────────────────────┘  │                     │
+│  ■ archive          │  Directory                                                               │                     │
+│    off, its disk is │  ┌────────────────────────────────────────────────────────────────────┐  │                     │
+│                     │  │ On the machine. Empty: as configured, else the home directory      │  │                     │
+│                     │  └────────────────────────────────────────────────────────────────────┘  │                     │
+│                     │                                                                          │                     │
+│                     │   Create   Leave                                                         │                     │
+│                     ╰──────────────────────────────────────────────────────────────────────────╯                     │
+│                                                                ││ ┌─────────────────────────────────────────────────┐│
+│                                                                ││ │ Write to the agent (m)                          ││
+│                                                                ││ └─────────────────────────────────────────────────┘│
+└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘
+⏎ confirm · tab next field · esc leave

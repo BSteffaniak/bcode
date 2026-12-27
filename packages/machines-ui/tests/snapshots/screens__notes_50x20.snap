@@ -1,0 +1,24 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1        ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers…
+ needs somebody 6                                ┃
+ ╭ cart ────────────────────────────────────────╮┃
+ │  Used since it was created                   │┃
+ │    6.50 hours                                │┃
+ │    1.00 hours for each hour that it runs     │┃
+ │                                              │┃
+ │  Written down about it                       │┃
+ │    12:04 started                             │┃
+ │    13:20 the host was restarted for an       │┃
+ │    update, and the machine with it, so that  │┃
+ │    programs ended                            ││
+ │                                              ││
+ │   Close                                      ││
+ ╰──────────────────────────────────────────────╯│
+    fix/done                                     │
+    ● Add a search field              working 4m │
+    Edit src/search.rs · fix/search              │
+esc close

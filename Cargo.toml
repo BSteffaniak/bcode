@@ -6,6 +6,8 @@ members = [
     "packages/atlas/models",
     "packages/harness/models",
     "packages/machines/contract-tests",
+    "packages/machines-ui",
+    "packages/machines-ui/models",
     "packages/machines/models",
     "packages/claude-code",
     "plugins/antigravity-harness-plugin",
@@ -356,6 +358,8 @@ bcode_loop_plugin                       = { version = "0.0.1-alpha.1", default-f
 bcode_machine_contract_tests            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/machines/contract-tests" }
 bcode_machine_models                    = { version = "0.0.1-alpha.1", default-features = false, path = "packages/machines/models" }
 bcode_machines_plugin                   = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/machines-plugin" }
+bcode_machines_ui                       = { version = "0.0.1-alpha.1", default-features = false, path = "packages/machines-ui" }
+bcode_machines_ui_models                = { version = "0.0.1-alpha.1", default-features = false, path = "packages/machines-ui/models" }
 bcode_markdown_render                   = { version = "0.0.1-alpha.1", default-features = false, path = "packages/markdown-render" }
 bcode_metrics                           = { version = "0.0.1-alpha.1", default-features = false, path = "packages/metrics" }
 bcode_metrics_plugin                    = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/metrics-plugin" }

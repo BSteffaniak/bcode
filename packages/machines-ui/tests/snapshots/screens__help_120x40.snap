@@ -1,0 +1,44 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+ Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1              ● live
+ boat.dev 38h left, la╭ Keys and symbols ────────────────────────────────────────────────────────╮
+┌ 10 machines by state│  Answer an agent                                                       ┃ │─────────────────────┐
+│ needs somebody 6    │    a          Allow what the agent asks for                            ┃ │l                    │
+│  ? cart             │    A          Allow it, now and from now on                            ┃ │· ~/shop             │
+│    shell: cargo publ│    d          Deny it                                                  ┃ │s in 3h 20m          │
+│  ? tests            │    v          Show the whole request, or less of it                    ┃ │                     │
+│    Which database sh│    1…9        Choose an option of a question                           ┃ │────────────────────╮│
+│  ✗ login            │                                                                        ┃ │                    ││
+│    the model is over│  Machines and agents                                                   ┃ │ckage shop-cart     ││
+│  ! far              │    m          Write to the agent                                       ┃ │                    ││
+│    connection timed │    o          Open the whole session                                   ┃ │────────────────────╯│
+│  ◌ docs             │    i          Interrupt the agent                                      ┃ │hine                 │
+│    cargo doc · 3h le│    t          Give a new task…                                         ┃ │sion                 │
+│  ✓ duo              │    s          Open a shell                                             ┃ │cart.                │
+│    2 agents · 3h lef│    c          Create a machine…                                        │ │                     │
+│    ✓ Review the API │    e          Extend the time left…                                    │ │I will sum first and │
+│    fix/done         │    x          Stop                                                     │ │e invoice does.      │
+│    ● Add a search fi│    S          Start…                                                   │ │                     │
+│    Edit src/search.r│    u          Send settings and sign-ins again                         │ │                     │
+│ working 1           │    l          Add layers…                                              │ │                     │
+│  ● search           │    f          Copy files to it or from it…                             │ │                     │
+│    Edit src/search.r│    R          Rename…                                                  │ │                     │
+│ at rest 3           │    B          Bring back one that does not answer                      │ │                     │
+│  ◐ fresh            │    L          What it used, and what was written down about it         │ │unding.              │
+│    its disk arrives │    C          Keep a snapshot of its disk…                             │ │                     │
+│  ○ tower            │    X          Delete a snapshot…                                       │ │                     │
+│    ready for a task │    D          Delete…                                                  │ │                     │
+│  ■ archive          │    K          Cancel what is being done, or dismiss its failure        │ │                     │
+│    off, its disk is │                                                                        │ │                     │
+│                     │  The list                                                              │ │                     │
+│                     │    k          Previous                                                 │ │                     │
+│                     │    j          Next                                                     │ │                     │
+│                     │    pageup     Ten up                                                   │ │                     │
+│                     │    pagedown   Ten down                                                 │ │                     │
+│                     │    home       First                                                    │ │────────────────────┐│
+│                     │                                                                          │                    ││
+│                     │   Close                                                                  │────────────────────┘│
+└─────────────────────╰──────────────────────────────────────────────────────────────────────────╯─────────────────────┘
+esc close

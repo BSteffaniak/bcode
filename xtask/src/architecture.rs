@@ -452,6 +452,26 @@ const FEATURE_PROFILES: &[FeatureProfile] = &[
         ],
     ),
     (
+        // The machines panel reaches everything through its host trait, so that Bcode, a terminal
+        // of its own and other views can show the same state.
+        "bcode_machines_ui",
+        "packages/machines-ui",
+        "",
+        &["bcode_machines_ui_models", "bmux_tui_components"],
+        &[
+            "bcode_plugin_sdk",
+            "bcode_plugin",
+            "bcode_client",
+            "bcode_server",
+            "bcode_tui",
+            "bcode_session",
+            "bcode_model",
+            "bcode_machine_models",
+            "bcode_bundled_plugins",
+            "bcode_machines_plugin",
+        ],
+    ),
+    (
         // The one workflows command line runs over a host trait too: in-process or over the
         // daemon client, implemented by the binaries that embed it.
         "bcode_workflow_ui_cli",

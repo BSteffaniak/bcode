@@ -1,0 +1,24 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1        ● live
+ ╭ New task for cart ───────────────────────────╮…
+ │  Task *                                      │┃
+ │  ┌────────────────────────────────────────┐  │┃
+ │  │                                        │  │┃
+ │  └────────────────────────────────────────┘  │┃
+ │  Harness                                     │┃
+ │   as configured   claude-code   codex        │┃
+ │  Model                                       │┃
+ │  ┌────────────────────────────────────────┐  │┃
+ │  │ Empty: as configured                   │  │┃
+ │  └────────────────────────────────────────┘  │┃
+ │  Directory                                   ││
+ │  ┌────────────────────────────────────────┐  ││
+ │  │ On the machine. Empty: as configured,  │  ││
+ │  └────────────────────────────────────────┘  ││
+ │                                              ││
+ │   Give the task   Leave                      ││
+ ╰──────────────────────────────────────────────╯│
+⏎ confirm · tab next field · esc leave
