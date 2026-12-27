@@ -62,13 +62,10 @@ impl Github {
         let places = saved.as_ref().ok().and_then(|saved| saved.usable().ok());
         Offers {
             abilities: abilities.map(|(id, told)| (id.to_owned(), told)).collect(),
-            sizes: [
-                ("ubuntu-24.04", "Linux, the usual one"),
-                ("ubuntu-24.04-arm", "Linux on ARM"),
-                ("macos-15", "macOS on Apple silicon"),
-            ]
-            .map(|(value, about)| choice(value, Some(about)))
-            .into(),
+            sizes: super::placing::RUNNERS
+                .iter()
+                .map(|runner| choice(runner.label, Some(runner.about)))
+                .collect(),
             places: places
                 .unwrap_or_default()
                 .iter()
@@ -86,7 +83,7 @@ impl Github {
         }
         let saved = self.saved()?;
         let mut problems = saved.problems();
-        let user = self.gh_as(None, &["api", "user"], None);
+        let user = self.gh_as(None, &["api", "user"], None, None);
         let user = user.and_then(|text| super::parsed::<User>(&text));
         let account = match user {
             Ok(user) => Some(user.login),

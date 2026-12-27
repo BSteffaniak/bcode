@@ -1,7 +1,7 @@
 # Lends a runner as a remote machine to `bcode machine` and `bmux machine`. Only the holder of the SSH
 # key named when it is started can connect. Everything on it is lost when the job ends.
 name: Machine
-run-name: machine ${{ inputs.name }} (${{ inputs.minutes }} min)
+run-name: machine ${{ inputs.name }} (${{ inputs.minutes }} min)${{ inputs.attempt && format(' {0}', inputs.attempt) }}
 
 on:
   workflow_dispatch:
@@ -18,6 +18,9 @@ on:
       runner:
         description: Runner label
         default: ubuntu-24.04
+      attempt:
+        description: Leave it empty. By this, Bcode finds a machine whose start it lost sight of
+        default: ""
 
 # What Git and the job's token may do in this repository from the machine.
 permissions:

@@ -38,6 +38,24 @@ description  = "Make, check and end the GitHub sign-in of machines"
 interface_id = "machine-credential/v1"
 name         = "GitHub Sign-in of Machines"
 
+[[services]]
+class        = "service"
+description  = "What GitHub Actions runners have and cost"
+interface_id = "machine-sizes/v1"
+name         = "GitHub Sizes"
+
+[[services]]
+class        = "service"
+description  = "Whether another GitHub machine can run"
+interface_id = "machine-room/v1"
+name         = "GitHub Room"
+
+[[services]]
+class        = "service"
+description  = "GitHub machines that are made at most once"
+interface_id = "machine-attempts/v1"
+name         = "GitHub Attempts"
+
 [concurrency]
 max  = 8
 type = "limited"

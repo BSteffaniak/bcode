@@ -30,6 +30,10 @@ bcode github-machines forget OWNER/REPOSITORY # its workflow and machines stay
   there: `contents: write` lets the machine push to that repository. They do not limit the
   [GitHub sign-in](../machines-plugin/README.md#github) that a machine may get from this computer as well.
   `bcode github-machines workflow` prints the original.
+* **A workflow of before** has no input `attempt`. Machines work as they did. Only when GitHub's answer is lost
+  is it not known whether one was started, because the run's name does not tell which request it is of. To
+  change that, copy the lines with `attempt` from the original: the input and the `run-name`. They change no name
+  of a machine.
 * **Limits.** A machine lasts at most 6 hours, set when it is created (2 unless `--hours` or an `hours`
   setting says otherwise), and keeps nothing afterwards. Work
   in progress [moves on to a new one](../machines-plugin/README.md#machines-that-run-out-of-time) when you
@@ -51,6 +55,11 @@ bcode github-machines forget OWNER/REPOSITORY # its workflow and machines stay
 
 A repository that cannot be asked, and a saved line that is not a repository, are reported and hide no
 other repository's machines. Such a line stays in the file `repositories` until you change it.
+
+For the [choice of a place](../../docs/machine-placement.md) it counts the jobs that run and wait in the
+repositories in use that have the same owner, without those on your own runners. That takes two requests for
+each repository, and one for each run, of up to 24 runs in a repository. It is the least there is: GitHub does
+not tell an owner's jobs elsewhere, nor their limit.
 
 GitHub allows an account a few thousand requests an hour. Listing the machines takes one for each
 repository, and one more for every hundred machines that were started there in the last 30 hours. Every

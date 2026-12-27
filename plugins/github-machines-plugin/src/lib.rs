@@ -9,15 +9,16 @@ mod github;
 mod pipe;
 
 use bcode_machine_models::{
-    AccountCheck, ActionRequest, ActionResult, KeptMachines, LogRequest, Machine, MachineCommand,
-    MachineCommandRequest, MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList,
-    MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest,
-    SignInRequest, SignedOut, account, actions, care, contract,
+    AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
+    KeptMachines, LogRequest, Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest,
+    MachineDeleted, MachineExtendRequest, MachineList, MachineLog, MachineProviderInfo,
+    MachineRequest, MachineUsage, Offers, RenameRequest, Room, RoomRequest, SignInRequest,
+    SignedOut, SizeList, SizesRequest, account, actions, attempts, care, contract,
     credential::{
         self, CredentialCheck, CredentialCheckRequest, CredentialCreateRequest, CredentialKind,
         CredentialRevokeRequest, CredentialRevoked, CredentialSteps,
     },
-    offers,
+    offers, room, sizes,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::future::{Future, ready};
@@ -37,6 +38,9 @@ impl Plugin for GithubMachinesPlugin {
         d.provide::<dyn care::v1::MachineCare>();
         d.provide::<dyn actions::v1::MachineActions>();
         d.provide::<dyn credential::v1::MachineCredential>();
+        d.provide::<dyn sizes::v1::MachineSizes>();
+        d.provide::<dyn room::v1::MachineRoom>();
+        d.provide::<dyn attempts::v1::MachineAttempts>();
     }
 }
 
@@ -223,6 +227,44 @@ impl credential::v1::MachineCredential for GithubMachinesPlugin {
     }
 }
 
+impl sizes::v1::MachineSizes for GithubMachinesPlugin {
+    fn sizes(
+        &self,
+        _cx: &Call,
+        request: SizesRequest,
+    ) -> impl Future<Output = author::Result<SizeList>> + Send {
+        ready(answer(self.github.sizes(&request)))
+    }
+}
+
+impl room::v1::MachineRoom for GithubMachinesPlugin {
+    fn room(
+        &self,
+        _cx: &Call,
+        request: RoomRequest,
+    ) -> impl Future<Output = author::Result<Room>> + Send {
+        ready(answer(self.github.room(&request)))
+    }
+}
+
+impl attempts::v1::MachineAttempts for GithubMachinesPlugin {
+    fn create_once(
+        &self,
+        _cx: &Call,
+        request: AttemptRequest,
+    ) -> impl Future<Output = author::Result<AttemptResult>> + Send {
+        ready(answer(self.github.create_once(&request)))
+    }
+
+    fn find_attempt(
+        &self,
+        _cx: &Call,
+        request: AttemptName,
+    ) -> impl Future<Output = author::Result<AttemptResult>> + Send {
+        ready(answer(self.github.find_attempt(&request)))
+    }
+}
+
 /// For what is declared to be missing, with the reason.
 fn never_offered() -> author::Error {
     author::Error::service("machine_unsupported", "GitHub does not offer that")
@@ -266,6 +308,18 @@ bcode_plugin_sdk::declared_plugin!(
         (
             credential::SERVICE_DESCRIPTOR,
             bcode_machine_models::credential_bpdl::SERVICE_PACKAGES
+        ),
+        (
+            sizes::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            room::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            attempts::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
         ),
     ],
 );

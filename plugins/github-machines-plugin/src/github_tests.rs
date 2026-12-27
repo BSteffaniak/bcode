@@ -1,6 +1,7 @@
 use super::*;
-use bcode_machine_contract_tests::{Given, Provider, check};
-use bcode_machine_models::ActionRequest;
+use bcode_machine_contract_tests::{Given, Lost, Provider, check, check_lost};
+use bcode_machine_models::{ActionRequest, AttemptName, AttemptRequest, RoomRequest, SizesRequest};
+use std::time::Instant;
 
 /// A `gh` that logs its arguments and input. Run 1 is waiting, 2 is ready, 3 has failed, 4 is
 /// another workflow's, 5 is being prepared.
@@ -17,7 +18,10 @@ two() { run 2 in_progress null "machine b (60 min)" "$ours"; }
 three() { run 3 completed '"failure"' "machine c (60 min)" "$ours"; }
 four() { run 4 in_progress null "machine d (60 min)" ".github/workflows/ci.yml"; }
 five() { run 5 in_progress null "machine e (60 min)" "$ours"; }
+# One that an attempt has started, when there is any.
+eight() { run 8 "$(cat "$0.runs" 2>/dev/null || echo queued)" null "machine contract (120 min) $(cat "$0.attempt")" "$ours"; }
 missing() { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+[ "$1" != api ] || [ ! -e "$0.out" ] || { echo "To get started, please run: gh auth login" >&2; exit 4; }
 [ -z "$GH_TOKEN" ] || echo "as $GH_TOKEN" >>"$0.log"
 case "$1 $2" in
 "auth token")
@@ -30,8 +34,32 @@ case "$1 $2" in
     echo runner >"$2/user"
     echo 1798071266 >"$2/ends" ;;
 "api repos/me/work/actions/workflows/machine.yml/runs"*)
-    printf '{"workflow_runs":[%s,%s,%s,%s]}' "$(one)" "$(two)" "$(three)" "$(five)" ;;
-"api repos/me/work/actions/workflows/machine.yml/dispatches") echo '{"workflow_run_id":1}' ;;
+    [ ! -e "$0.attempt" ] || started="$(eight),"
+    printf '{"workflow_runs":[%s%s,%s,%s,%s]}' "$started" "$(one)" "$(two)" "$(three)" "$(five)" ;;
+"api repos/me/work/actions/workflows/machine.yml/dispatches")
+    attempt=$(echo "$input" | sed -n 's/.*"attempt":"\([^"]*\)".*/\1/p')
+    [ -n "$attempt" ] || { echo '{"workflow_run_id":1}'; exit; }
+    case "$(cat "$0.fails" 2>/dev/null)" in
+    question) echo "error connecting to api.github.com" >&2; exit 1 ;;
+    answer) echo "$attempt" >"$0.attempt"; echo "gh: Server Error (HTTP 502)" >&2; exit 1 ;;
+    old) echo 'gh: Unexpected inputs provided: ["attempt"] (HTTP 422)' >&2; exit 1 ;;
+    limit) echo 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' >&2; exit 1 ;;
+    slow) exec sleep 30 ;;
+    esac
+    echo "$attempt" >"$0.attempt"
+    echo '{"workflow_run_id":8}' ;;
+"api repos/me/work/actions/runs/8") eight ;;
+"api repos/me/work/actions/runs?status=in_progress"*) printf '{"workflow_runs":[%s,%s]}' "$(two)" "$(four)" ;;
+# Run 2 began to run between the two questions, and nobody can tell the jobs of run 9.
+"api repos/me/work/actions/runs?status=queued"*)
+    printf '{"workflow_runs":[%s,%s,%s]}' "$(one)" "$(two)" "$(run 9 queued null x "$ours")" ;;
+"api repos/you/work/actions/runs?"*) echo '{"workflow_runs":[]}' ;;
+"api repos/me/work/actions/runs/1/jobs?"*) echo '{"jobs":[{"status":"queued","labels":["macos-15"]}]}' ;;
+"api repos/me/work/actions/runs/2/jobs?"*) echo '{"jobs":[{"status":"in_progress","labels":["ubuntu-24.04"]}]}' ;;
+"api repos/me/work/actions/runs/4/jobs?"*) echo '{"jobs":[
+    {"status":"in_progress","labels":["macos-15"]},{"status":"in_progress","labels":["macos-latest"]},
+    {"status":"queued","labels":["ubuntu-latest"]},{"status":"completed","labels":["ubuntu-latest"]},
+    {"status":"in_progress","labels":["self-hosted","macos"]}]}' ;;
 "api repos/me/work/actions/runs/1") one ;;
 "api repos/me/work/actions/runs/2") two ;;
 "api repos/me/work/actions/runs/3") three ;;
@@ -82,10 +110,10 @@ case "$1 $2" in
 "api repos/me/other/actions/runs/7") run 7 queued null "machine z (60 min)" "$ours" ;;
 "api repos/me/other/actions/runs/7/cancel") echo '{}' ;;
 "api repos/me/other/contents/"*) echo '{}' ;;
-"api repos/me/other") echo '{"default_branch":"main"}' ;;
+"api repos/me/other") echo '{"default_branch":"main","private":true}' ;;
 "api repos/me/work/contents/"*) echo '{}' ;;
 "api repos/me/new/contents/"*) [ "$4" = PUT ] || missing; echo '{}' ;;
-"api repos/me/work") echo '{"default_branch":"trunk"}' ;;
+"api repos/me/work") echo '{"default_branch":"trunk","private":false}' ;;
 *) missing ;;
 esac
 "#;
@@ -621,6 +649,13 @@ fn repositories_are_places_and_are_added_and_forgotten_as_actions() {
     assert!(quiet.iter().all(|call| !call.starts_with("api")));
 }
 
+const GIVEN: Given<'_> = Given {
+    running: "gh-2",
+    stopped: None,
+    gone: "gh-99",
+    address: None,
+};
+
 #[tokio::test]
 async fn it_does_what_every_provider_has_to() {
     let (github, _directory) = fake();
@@ -632,12 +667,203 @@ async fn it_does_what_every_provider_has_to() {
         .with_offers(&plugin)
         .with_account(&plugin)
         .with_care(&plugin)
-        .with_actions(&plugin);
-    let given = Given {
-        running: "gh-2",
-        stopped: None,
-        gone: "gh-99",
-        address: None,
+        .with_actions(&plugin)
+        .with_sizes(&plugin)
+        .with_room(&plugin)
+        .with_attempts(&plugin);
+    check(&provider, GIVEN).await;
+}
+
+/// The next attempts fail in this way.
+fn fails(directory: &tempfile::TempDir, how: &str) {
+    std::fs::write(directory.path().join("gh.fails"), how).expect("failure");
+}
+
+/// As `sizes` tells it.
+fn in_work(request: MachineCreateRequest) -> MachineCreateRequest {
+    MachineCreateRequest {
+        project: Some("me/work".to_owned()),
+        ..request
+    }
+}
+
+fn attempt() -> AttemptRequest {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    AttemptRequest {
+        attempt: "a1".to_owned(),
+        create_before: now.expect("time").as_secs() + 60,
+        machine: in_work(request(2)),
+        snapshot: None,
+    }
+}
+
+#[tokio::test]
+async fn a_lost_answer_makes_no_second_machine_and_a_lost_question_none() {
+    for (lost, how) in [(Lost::Answer, "answer"), (Lost::Question, "question")] {
+        let (github, directory) = fake();
+        fails(&directory, how);
+        let plugin = std::sync::Arc::new(crate::GithubMachinesPlugin {
+            github,
+            credentials: crate::credentials::Credentials::default(),
+        });
+        let provider = Provider::new(&plugin, crate::PLUGIN_MANIFEST)
+            .with_sizes(&plugin)
+            .with_attempts(&plugin);
+        check_lost(&provider, GIVEN, lost).await;
+        let calls = calls(&directory);
+        let asked = calls.iter().filter(|call| call.contains("/dispatches"));
+        assert_eq!(asked.count(), 1);
+    }
+}
+
+#[test]
+fn what_github_refuses_is_certain_and_a_workflow_of_before_is_named() {
+    let (github, directory) = fake();
+    let refused = |request: &AttemptRequest| {
+        let result = github.create_once(request).expect("certain");
+        let refused = result.refused.expect("refused");
+        (refused.reason, refused.message)
     };
-    check(&provider, given).await;
+    fails(&directory, "old");
+    let (reason, message) = refused(&attempt());
+    assert_eq!(reason, "unsupported");
+    assert!(message.contains("bcode github-machines workflow"));
+    fails(&directory, "limit");
+    assert_eq!(refused(&attempt()).0, "limit");
+    let before = calls(&directory).len();
+    let mut other = attempt();
+    other.machine.project = Some("me/other".to_owned());
+    assert_eq!(refused(&other).0, "impossible");
+    let mut long = attempt();
+    long.machine = in_work(request(7));
+    assert_eq!(refused(&long).0, "impossible");
+    let mut nowhere = attempt();
+    nowhere.machine.project = None;
+    assert_eq!(refused(&nowhere).0, "impossible");
+    assert!(
+        !calls(&directory)[before..]
+            .iter()
+            .any(|call| call.contains("api")),
+        "nothing was asked for"
+    );
+
+    fails(&directory, "slow");
+    let started = Instant::now();
+    let mut waits = attempt();
+    waits.create_before -= 57;
+    github.create_once(&waits).expect_err("unclear");
+    assert!(started.elapsed() < Duration::from_secs(15));
+}
+
+#[test]
+fn an_attempt_is_looked_for_where_it_was_made_also_when_that_is_not_in_use_any_more() {
+    let (github, directory) = fake();
+    github.create_once(&attempt()).expect("made");
+    github.init("me/other", None).expect("chosen");
+    github.forget("me/work").expect("forgotten");
+    let find = |name: &str, project: Option<&str>| {
+        github.find_attempt(&AttemptName {
+            attempt: name.to_owned(),
+            create_before: 0,
+            name: "work".to_owned(),
+            project: project.map(str::to_owned),
+        })
+    };
+    let found = find("a1", Some("me/work")).expect("found").made;
+    assert_eq!(found.expect("machine").id, "gh-8");
+    // It runs, and GitHub cannot tell how to reach it.
+    std::fs::write(directory.path().join("gh.runs"), "in_progress").expect("runs");
+    let found = find("a1", Some("me/work")).expect("found").made;
+    assert!(found.expect("machine").detail.is_some());
+    find("a1", None).expect_err("nobody said where it was made");
+    find("a2", Some("me/gone")).expect_err("it cannot be asked");
+    let none = find("a2", Some("me/work")).expect("certain").refused;
+    assert_eq!(none.expect("refused").reason, "none");
+}
+
+#[test]
+fn a_run_tells_its_name_its_time_and_its_attempt() {
+    let run = |title: &str| -> Run {
+        let run = serde_json::json!({"id": 1, "status": "queued", "display_title": title});
+        serde_json::from_value(run).expect("run")
+    };
+    let new = run("machine web (2) (120 min) a1");
+    assert_eq!((new.name(), new.minutes()), (Some("web (2)"), Some(120)));
+    assert_eq!(new.attempt(), Some("a1"));
+    let old = run("machine web (120 min)");
+    assert_eq!((old.name(), old.minutes()), (Some("web"), Some(120)));
+    assert_eq!(old.attempt(), None);
+}
+
+#[test]
+fn runners_are_free_and_larger_in_a_public_repository() {
+    let (github, _directory) = fake();
+    let sizes = |project: Option<&str>| {
+        let project = project.map(str::to_owned);
+        github.sizes(&SizesRequest {
+            project,
+            origin: None,
+        })
+    };
+    let public = sizes(None).expect("sizes");
+    assert_eq!(public.only_for, Some(vec!["github.com/me/work".to_owned()]));
+    assert_eq!(public.sizes[0].processors, Some(4));
+    let price = public.sizes[0].price.as_ref().expect("price");
+    assert_eq!(price.awake.len(), 0, "it is free");
+    github.init("me/other", None).expect("chosen");
+    let private = sizes(Some("me/other")).expect("sizes");
+    assert_eq!(private.sizes[0].processors, Some(2));
+    assert!(private.sizes.iter().all(|size| size.price.is_none()));
+}
+
+#[test]
+fn jobs_of_the_owner_are_counted_and_those_on_macos_apart() {
+    let (github, directory) = fake();
+    let pools = |size: Option<&str>| {
+        let size = size.map(str::to_owned);
+        let room = github.room(&RoomRequest {
+            size,
+            project: None,
+            origin: None,
+        });
+        let pools = room.expect("room").pools.into_iter();
+        let told = pools.map(|pool| {
+            let ci = &pool.others[0];
+            let used = pool.used.expect("used");
+            let waiting = ci.waiting.expect("waiting");
+            format!("{} {used} {} {waiting}", pool.id, ci.used)
+        });
+        told.collect::<Vec<_>>()
+    };
+    assert_eq!(pools(None), ["jobs-of-me 4 2 1"]);
+    let macos = ["macos-jobs-of-me 3 2 0", "jobs-of-me 4 2 1"];
+    assert_eq!(pools(Some("macos-15")), macos);
+    // One that cannot be asked hides nothing, and another owner has a limit of their own.
+    let home = directory.path().join("home");
+    std::fs::write(home.join("repositories"), "me/gone\nyou/work\n").expect("list");
+    assert_eq!(pools(None), ["jobs-of-me 4 2 1"]);
+    assert!(!calls(&directory).iter().any(|call| call.contains("you/")));
+    // What is worked on decides where the machine would be, as for `sizes`.
+    let room = github.room(&RoomRequest {
+        size: None,
+        project: None,
+        origin: Some("https://github.com/you/work.git".to_owned()),
+    });
+    assert_eq!(room.expect("room").pools[0].id, "jobs-of-you");
+}
+
+#[test]
+fn without_a_sign_in_no_machine_can_be_made_and_that_does_not_pass() {
+    let (github, directory) = fake();
+    std::fs::write(directory.path().join("gh.out"), "").expect("signed out");
+    let reason = |github: &Github| {
+        let refused = github.create_once(&attempt()).expect("certain").refused;
+        refused.expect("refused").reason
+    };
+    assert_eq!(reason(&github), "impossible");
+    let missing = Github {
+        gh: "/nonexistent/gh".into(),
+        ..github
+    };
+    assert_eq!(reason(&missing), "impossible");
 }

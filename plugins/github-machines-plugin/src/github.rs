@@ -5,11 +5,12 @@ use bcode_machine_models::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
-    io::{ErrorKind, Write as _},
+    io::{ErrorKind, Read, Write as _},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    time::SystemTime,
+    thread::JoinHandle,
+    time::{Duration, SystemTime},
 };
 
 /// The workflow, as it is added to a repository.
@@ -31,6 +32,8 @@ const LONGEST_RUN: u64 = (24 * 60 + MOST_MINUTES) * 60;
 
 #[path = "more.rs"]
 pub mod more;
+#[path = "placing.rs"]
+pub mod placing;
 
 /// Tells apart what this process does at once.
 static ATTEMPT: AtomicU64 = AtomicU64::new(0);
@@ -42,6 +45,8 @@ pub struct Failure {
     pub code: &'static str,
     /// What happened, for the user.
     pub message: String,
+    /// What GitHub answered, as a status of HTTP.
+    status: Option<u16>,
 }
 
 impl Failure {
@@ -49,6 +54,7 @@ impl Failure {
         Self {
             code,
             message: message.into(),
+            status: None,
         }
     }
 
@@ -155,7 +161,12 @@ impl Run {
 
     /// How long its job may take, in minutes.
     fn minutes(&self) -> Option<u64> {
-        self.title()?.1.strip_suffix(" min)")?.parse().ok()
+        self.title()?.1.split_once(" min)")?.0.parse().ok()
+    }
+
+    /// The attempt that started it, which is last. Workflows of before do not tell it.
+    fn attempt(&self) -> Option<&str> {
+        self.title()?.1.split_once(" min) ").map(|(_, name)| name)
     }
 
     /// Whether it must have ended by now, going by its age alone.
@@ -172,6 +183,14 @@ impl Run {
             .strip_prefix("machine ")?
             .rsplit_once(" (")
     }
+}
+
+/// A run that is about to be started.
+struct Start {
+    repository: String,
+    body: serde_json::Value,
+    name: String,
+    size: Option<String>,
 }
 
 /// What a runner says about itself. None of it is secret.
@@ -314,14 +333,19 @@ impl Github {
         if failure.code != NOT_FOUND {
             return failure;
         }
-        match self.call(repository, "", "GET", None) {
+        let status = failure.status;
+        let explained = match self.call(repository, "", "GET", None) {
             Ok(_) => what(),
             Err(failure) if failure.code == NOT_FOUND => Failure::failed(format!(
                 "GitHub shows no repository {repository} to {}; check its name and that this account may see it",
                 self.account(repository)
                     .unwrap_or_else(|| "the active account of gh".to_owned())
             )),
-            Err(failure) => failure,
+            Err(failure) => return failure,
+        };
+        Failure {
+            status,
+            ..explained
         }
     }
 
@@ -334,13 +358,20 @@ impl Github {
     }
 
     pub fn create(&self, request: &MachineCreateRequest) -> Result<Machine, Failure> {
+        let start = self.prepared(request, None)?;
+        self.start(&start, None)
+            .map_err(|failure| self.without_workflow(&start.repository, failure))
+    }
+
+    /// Everything that a new machine needs before it is asked for. It starts nothing.
+    fn prepared(
+        &self,
+        request: &MachineCreateRequest,
+        attempt: Option<&str>,
+    ) -> Result<Start, Failure> {
         #[derive(Deserialize)]
         struct Repository {
             default_branch: String,
-        }
-        #[derive(Deserialize)]
-        struct Started {
-            workflow_run_id: u64,
         }
         if request.copy_of.is_some() {
             return Err(Failure::new(
@@ -369,28 +400,44 @@ impl Github {
         if let Some(runner) = &request.size {
             inputs["runner"] = runner.as_str().into();
         }
-        let started = self
-            .call(
-                &repository,
-                &format!("/actions/workflows/{WORKFLOW_FILE}/dispatches"),
-                "POST",
-                Some(&serde_json::json!({
-                    "ref": branch.default_branch,
-                    "return_run_details": true,
-                    "inputs": inputs,
-                })),
-            )
-            .map_err(|failure| self.without_workflow(&repository, failure))?;
+        if let Some(attempt) = attempt {
+            inputs["attempt"] = attempt.into();
+        }
+        Ok(Start {
+            body: serde_json::json!({
+                "ref": branch.default_branch,
+                "return_run_details": true,
+                "inputs": inputs,
+            }),
+            repository,
+            name: request.name.clone(),
+            size: request.size.clone(),
+        })
+    }
+
+    /// Start a run. After `end`, nothing more is asked for.
+    fn start(&self, start: &Start, end: Option<SystemTime>) -> Result<Machine, Failure> {
+        #[derive(Deserialize)]
+        struct Started {
+            workflow_run_id: u64,
+        }
+        let started = self.call_until(
+            &start.repository,
+            &format!("/actions/workflows/{WORKFLOW_FILE}/dispatches"),
+            "POST",
+            Some(&start.body),
+            end,
+        )?;
         let started: Started = parsed(&started)?;
         // It runs now. Without the note, it is looked for in every repository.
-        let _ = self.note(started.workflow_run_id, &repository);
+        let _ = self.note(started.workflow_run_id, &start.repository);
         Ok(Machine {
             id: format!("{ID_PREFIX}{}", started.workflow_run_id),
-            name: request.name.clone(),
+            name: start.name.clone(),
             state: MachineState::Starting,
             detail: None,
             stops_at: None,
-            size: request.size.clone(),
+            size: start.size.clone(),
         })
     }
 
@@ -851,21 +898,43 @@ impl Github {
         method: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<String, Failure> {
+        self.call_until(repository, path, method, body, None)
+    }
+
+    /// As `call`, but given up at `end`.
+    fn call_until(
+        &self,
+        repository: &str,
+        path: &str,
+        method: &str,
+        body: Option<&serde_json::Value>,
+        end: Option<SystemTime>,
+    ) -> Result<String, Failure> {
         let path = format!("repos/{repository}{path}");
         let mut args = vec!["api", &path, "--method", method];
         if body.is_some() {
             args.extend(["--input", "-"]);
         }
-        self.gh(repository, &args, body.map(ToString::to_string).as_deref())
+        let body = body.map(ToString::to_string);
+        self.gh_until(repository, &args, body.as_deref(), end)
     }
 
     /// Run `gh` as the account that is used for a repository.
     fn gh(&self, repository: &str, args: &[&str], input: Option<&str>) -> Result<String, Failure> {
-        let Some(account) = self.account(repository) else {
-            return self.gh_as(None, args, input);
-        };
-        let token = self.token(repository, Some(&account))?;
-        self.gh_as(Some(token.trim()), args, input)
+        self.gh_until(repository, args, input, None)
+    }
+
+    fn gh_until(
+        &self,
+        repository: &str,
+        args: &[&str],
+        input: Option<&str>,
+        end: Option<SystemTime>,
+    ) -> Result<String, Failure> {
+        let account = self.account(repository);
+        let token = account.map(|account| self.token(repository, Some(&account)));
+        let token = token.transpose()?;
+        self.gh_as(token.as_deref().map(str::trim), args, input, end)
     }
 
     /// What `gh` is signed in with, as this account or the active one. It knows that without asking
@@ -873,7 +942,7 @@ impl Github {
     fn token(&self, repository: &str, account: Option<&str>) -> Result<String, Failure> {
         let mut args = vec!["auth", "token"];
         args.extend(account.iter().flat_map(|account| ["--user", account]));
-        self.gh_as(None, &args, None)
+        self.gh_as(None, &args, None, None)
             .map_err(|failure| match (failure.code, account) {
                 (MISSING, _) => failure,
                 (_, Some(account)) => Failure::failed(format!(
@@ -888,6 +957,7 @@ impl Github {
         token: Option<&str>,
         args: &[&str],
         input: Option<&str>,
+        end: Option<SystemTime>,
     ) -> Result<String, Failure> {
         let missing = |error: std::io::Error| match error.kind() {
             ErrorKind::NotFound => Failure::new(
@@ -913,7 +983,9 @@ impl Github {
             // A command that ends without reading its input reports its own failure.
             let _ = stdin.write_all(input.unwrap_or_default().as_bytes());
         }
-        let output = child.wait_with_output().map_err(missing)?;
+        let output = finished(child, end)
+            .map_err(missing)?
+            .ok_or_else(|| Failure::failed("GitHub took too long to answer"))?;
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
@@ -921,16 +993,55 @@ impl Github {
         if error.contains("(HTTP 404)") {
             // Callers know what they asked for, and mostly say more.
             let asked = args.get(1).copied().unwrap_or_default();
-            return Err(Failure::new(
-                NOT_FOUND,
-                format!("GitHub did not find {asked}"),
-            ));
+            return Err(Failure {
+                status: Some(404),
+                ..Failure::new(NOT_FOUND, format!("GitHub did not find {asked}"))
+            });
         }
         let reason = error.lines().map(str::trim).find(|line| !line.is_empty());
-        Err(Failure::failed(
-            reason.unwrap_or("the gh command failed").to_owned(),
-        ))
+        Err(Failure {
+            status: error
+                .split_once("(HTTP ")
+                .and_then(|(_, rest)| rest.split_once(')')?.0.parse().ok()),
+            ..Failure::failed(reason.unwrap_or("the gh command failed").to_owned())
+        })
     }
+}
+
+/// What a command printed until it ended, or nothing when it had to be stopped.
+fn finished(mut child: Child, end: Option<SystemTime>) -> std::io::Result<Option<Output>> {
+    let Some(end) = end else {
+        return child.wait_with_output().map(Some);
+    };
+    // What it prints is read meanwhile, or it would wait for that.
+    let (stdout, stderr) = (reading(child.stdout.take()), reading(child.stderr.take()));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if SystemTime::now() >= end {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(Some(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    }))
+}
+
+fn reading(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut pipe) = pipe {
+            // What was read until then counts.
+            let _ = pipe.read_to_end(&mut text);
+        }
+        text
+    })
 }
 
 /// A machine as far as its run tells.
