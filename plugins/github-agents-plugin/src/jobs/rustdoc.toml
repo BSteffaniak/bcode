@@ -37,7 +37,8 @@ make a mistake in ordinary use without it. In particular these are no reasons:
   wrong, remove it instead of updating it, unless the reader has to act on it.
 * How another package does its part. Say what this item needs or guarantees. Where a sentence about
   another package is wrong, shorten it to what this package relies on.
-* A comment on a private item or a test that is not false.
+* A comment on a private item or a test, unless it is false in a way that would make somebody who
+  changes the code break it.
 * A defect of the code. Documentation must not make it look intended. Leave the text and report the
   defect instead. The same holds for an item that nothing uses, or a list whose entries are out of date.
 * Text that a recent commit already corrected. Look at the history of a comment before you change it
@@ -51,10 +52,12 @@ only after you checked: a wrong claim that you overlook is as bad as a needless 
 Begin each with a paragraph of one short sentence, and say more in further ones. Put the names of code
 in backticks, or in links where they resolve.
 
-Change as few words as the correction needs, and shorten where you can. Keep what is still true in a
+Change as few words as the correction needs, and shorten where you can. Where a sentence is wrong
+because it promises too much, weaken or remove the promise instead of listing the exact conditions,
+unless the reader has to act on them. Keep what is still true in a
 sentence that you correct, above all why the item exists, and do not argue with the old text. Do not
-restate names or types in other words. Private items need documentation only where the present one is wrong. Do not add code
-examples.
+restate names or types in other words. Private items need documentation only where the present one is
+wrong, and only in that case. Do not add code examples.
 
 Change nothing but lines that begin with `///` or `//!`, in `{path}/src`. Code, attributes and other
 comments must stay exactly as they are; a change to them discards all your work. Only the layout may
