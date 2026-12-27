@@ -45,6 +45,8 @@ pub fn tui_registry(plugin_id: &str) -> Option<bcode_plugin_sdk::tui::PluginTuiR
         "bcode.inbox" => Some(bcode_inbox_plugin::tui::tui_registry()),
         #[cfg(feature = "static-bundled-model-plugin")]
         "bcode.model" => Some(bcode_model_plugin::model_tui_registry()),
+        #[cfg(feature = "static-bundled-bmux-plugin")]
+        "bcode.bmux" => Some(bcode_bmux_plugin::tui_registry()),
         #[cfg(feature = "static-bundled-vox-plugin")]
         "bcode.vox" => Some(bcode_vox_plugin::tui_registry()),
         #[cfg(feature = "static-bundled-ocr-plugin")]
@@ -186,6 +188,8 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(recap_plugin());
     #[cfg(feature = "static-bundled-vox-plugin")]
     plugins.push(vox_plugin());
+    #[cfg(feature = "static-bundled-bmux-plugin")]
+    plugins.push(bmux_plugin());
     #[cfg(feature = "static-bundled-ocr-plugin")]
     plugins.push(ocr_plugin());
     #[cfg(feature = "static-bundled-fake-provider-plugin")]
@@ -274,6 +278,14 @@ fn recap_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
         bcode_recap_plugin::PLUGIN_MANIFEST,
         bcode_recap_plugin::plugin_definition,
+    )
+}
+
+#[cfg(feature = "static-bundled-bmux-plugin")]
+fn bmux_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_bmux_plugin::PLUGIN_MANIFEST,
+        bcode_bmux_plugin::plugin_definition,
     )
 }
 

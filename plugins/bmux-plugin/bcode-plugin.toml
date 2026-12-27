@@ -1,0 +1,10 @@
+categories   = ["integration", "terminal"]
+id           = "bcode.bmux"
+name         = "BMUX Integration"
+tui_frontend = true
+version      = "0.0.1"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_bmux_plugin.dylib"
+type        = "native"

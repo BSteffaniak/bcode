@@ -374,7 +374,8 @@ state (idle, working, waiting for an answer, failed) into bytes for the terminal
 them when the status changes, not for each frame, and once more when it leaves the terminal, and
 writes them between two frames. A reporter runs on the UI thread, so it must not block.
 
-Dynamically loaded frontends cannot register a reporter yet.
+The [BMUX integration](../plugins/bmux-plugin/README.md) is such a plugin. Dynamically loaded
+frontends cannot register a reporter yet.
 
 ## Presentation
 

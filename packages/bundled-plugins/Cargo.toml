@@ -19,6 +19,7 @@ bcode_auth_broker_plugin                = { workspace = true, optional = true }
 bcode_auth_broker_provider_plugin       = { workspace = true, optional = true }
 bcode_bedrock_provider_plugin           = { workspace = true, optional = true }
 bcode_blims_plugin                      = { workspace = true, optional = true }
+bcode_bmux_plugin                       = { workspace = true, optional = true }
 bcode_boat_plugin                       = { workspace = true, optional = true }
 bcode_claude_code_plugin                = { workspace = true, optional = true }
 bcode_code_review_plugin                = { workspace = true, optional = true }
@@ -131,6 +132,7 @@ static-bundled-auth-broker-provider-plugin = [
 ]
 static-bundled-bedrock-provider-plugin = ["dep:bcode_bedrock_provider_plugin"]
 static-bundled-blims-plugin = ["dep:bcode_blims_plugin"]
+static-bundled-bmux-plugin = ["dep:bcode_bmux_plugin", "bcode_bmux_plugin/tui"]
 static-bundled-boat-plugin = ["dep:bcode_boat_plugin"]
 static-bundled-claude-code-plugin = ["dep:bcode_claude_code_plugin"]
 static-bundled-code-review-plugin = [
@@ -208,6 +210,7 @@ static-bundled-plugins-without-lua = [
     "static-bundled-harness-plugin",
     "static-bundled-bedrock-provider-plugin",
     "static-bundled-blims-plugin",
+    "static-bundled-bmux-plugin",
     "static-bundled-code-review-plugin",
     "static-bundled-compressed-session-search-plugin",
     "static-bundled-default-agents-plugin",

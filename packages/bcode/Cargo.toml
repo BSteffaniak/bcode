@@ -213,6 +213,10 @@ static-bundled-bedrock-provider-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-bedrock-provider-plugin",
 ]
+static-bundled-bmux-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-bmux-plugin",
+]
 static-bundled-blims-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-blims-plugin",

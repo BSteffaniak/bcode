@@ -1827,6 +1827,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_bmux_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+]
+
+[[package]]
 name = "bcode_boat_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
@@ -1868,6 +1877,7 @@ dependencies = [
  "bcode_auth_broker_provider_plugin",
  "bcode_bedrock_provider_plugin",
  "bcode_blims_plugin",
+ "bcode_bmux_plugin",
  "bcode_boat_plugin",
  "bcode_claude_code_plugin",
  "bcode_claude_code_session_import_plugin",

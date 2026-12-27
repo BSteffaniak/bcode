@@ -99,6 +99,7 @@ Start with the [plugin guide](docs/plugins.md) and the [dynamic plugin example](
 * [Permissions](docs/permissions.md)
 * [Inbox: permissions, questions and workflow gates waiting on you](docs/inbox.md)
 * [Worktrees](docs/worktrees.md)
+* [BMUX integration](plugins/bmux-plugin/README.md)
 * [Git client (`bcode git`)](docs/git-ui.md); build with `--features static-bundled-plugins,git-ui` to include it
 * [Skills](docs/skills.md)
 * [Session imports](docs/session-import-plugins.md)
