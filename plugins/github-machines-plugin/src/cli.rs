@@ -32,8 +32,8 @@ enum Operation {
     List,
     /// Stop using a repository.
     ///
-    /// Its workflow stays and its machines run on, but `bcode machine` no longer finds them. Delete
-    /// those you are done with first.
+    /// Its workflow stays and its machines run on, but `bcode machine` no longer lists them and may
+    /// not find them. Delete those you are done with first.
     Forget {
         /// The repository, as OWNER/REPOSITORY.
         repository: String,
