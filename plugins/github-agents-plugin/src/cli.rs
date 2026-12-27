@@ -5,7 +5,7 @@ use crate::{
     finish::{self, Verified},
     git::git,
     init::{self, Changes, SignIn},
-    job::{self, Job, Part},
+    job::{Job, Part},
     plan::{self, Selection},
     reply::cli::{Stage, execute as reply},
     seal::Readers,
@@ -38,9 +38,13 @@ enum Operation {
         /// The repositories, as OWNER/REPOSITORY [default: the one of this directory]. A sign-in is
         /// asked for once and used for all of them.
         repositories: Vec<String>,
-        /// Jobs to have a workflow for.
-        #[arg(long, value_delimiter = ',', default_values_t = job::bundled_names().map(str::to_owned))]
+        /// Jobs to have a workflow for. Without this it is each bundled one, and `review` and
+        /// `mention`, which start by themselves, only after asking.
+        #[arg(long, value_delimiter = ',')]
         jobs: Vec<String>,
+        /// What a line has to begin with to be a request to the bot, such as `/bcode`.
+        #[arg(long, default_value = "/bcode")]
+        name: String,
         /// Sign in with this, replacing only its own secret, without the list. May be repeated.
         #[arg(long, value_enum)]
         sign_in: Vec<SignIn>,
@@ -171,9 +175,16 @@ fn execute(command: Operation) -> Result<(), String> {
         Operation::Init {
             repositories,
             jobs,
+            name,
             sign_in,
             sign_out,
-        } => init::init(&root, repositories, &jobs, &Changes { sign_in, sign_out }),
+        } => init::init(
+            &root,
+            repositories,
+            &jobs,
+            &name,
+            &Changes { sign_in, sign_out },
+        ),
         Operation::Plan {
             job: name,
             parts,

@@ -1,0 +1,32 @@
+name: Review pull requests
+
+# `pull_request_target` runs with the repository's secrets also for a fork. That is safe here because
+# nothing of the pull request is ever run. Do not add steps to this workflow that build or test it.
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, synchronize]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Number of the pull request
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    uses: BSteffaniak/bcode/.github/workflows/review.yml@master
+    with:
+      # Built once and used again until it changes. A release can be named instead, or `latest`.
+      bcode: master
+      # Who writes `NAME review` gets a review.
+      name: "NAME"
+    secrets:
+      claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}

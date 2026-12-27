@@ -1,13 +1,28 @@
 //! Getting a repository ready: its workflows, and what their agents sign in with.
 use crate::{
     git::{output, run},
-    job::Job,
+    job::{self, Job},
+    reply::{github::Gh, mention::is_taken},
 };
 use clap::ValueEnum;
 use serde::Deserialize;
 use std::{io::Write as _, path::Path};
 
 const WORKFLOW: &str = include_str!("workflow.yml");
+
+/// The workflows of the jobs that start by themselves, and what they do.
+const REPLIES: [(&str, &str, &str); 2] = [
+    (
+        "review",
+        include_str!("reply/review.yml"),
+        "review each pull request of people with write access, and others when asked",
+    ),
+    (
+        "mention",
+        include_str!("reply/mention.yml"),
+        "answer people with write access, and open or update a pull request for them",
+    ),
+];
 
 /// What agents in workflows can sign in with. The first one that a repository has is used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -80,6 +95,7 @@ pub fn init(
     root: &Path,
     mut repositories: Vec<String>,
     jobs: &[String],
+    name: &str,
     changes: &Changes,
 ) -> Result<(), String> {
     if repositories.is_empty() {
@@ -97,9 +113,18 @@ pub fn init(
         )?;
         repositories.push(own.trim().to_owned());
     }
+    check_name(root, name)?;
     for repository in &repositories {
+        if jobs.is_empty() {
+            for job in job::bundled_names() {
+                add_workflow(root, repository, job, name)?;
+            }
+            for (job, _, does) in REPLIES {
+                offer(root, repository, job, name, does)?;
+            }
+        }
         for job in jobs {
-            add_workflow(root, repository, job)?;
+            add_workflow(root, repository, job, name)?;
         }
     }
     if changes.sign_in.is_empty() && changes.sign_out.is_empty() {
@@ -243,16 +268,88 @@ fn leave(root: &Path, repositories: &[String], sign_in: SignIn) -> Result<(), St
     Ok(())
 }
 
-fn add_workflow(root: &Path, repository: &str, name: &str) -> Result<(), String> {
-    let path = format!("repos/{repository}/contents/.github/workflows/agents-{name}.yml");
-    match output(root, "gh", &["api", &path, "--silent"]) {
-        Ok(_) => return Ok(()),
-        Err(error) if error.contains("404") => {}
-        Err(error) => return Err(error),
+/// Refuses a name that would notify somebody each time, or that is none.
+fn check_name(root: &Path, name: &str) -> Result<(), String> {
+    let sign = name.chars().next().unwrap_or(' ');
+    let is_word = name.len() > 1
+        && "/@!".contains(sign)
+        && name[1..]
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || "-_".contains(letter));
+    if !is_word {
+        return Err(format!(
+            "`{name}` cannot be the bot's name: it takes `/`, `@` or `!` and then letters, digits or \
+             hyphens, such as `/bcode`"
+        ));
     }
-    let job = Job::load(root, name)?;
-    let title = serde_json::to_string(&job.title).map_err(|error| error.to_string())?;
-    let workflow = WORKFLOW.replace("TITLE", &title).replace("JOB", name);
+    if name.starts_with('@') {
+        let token = output(root, "gh", &["auth", "token"])?.trim().to_owned();
+        if is_taken(&Gh { token }, name, "")? {
+            return Err(format!(
+                "`{name}` is the login of somebody on GitHub, who would be notified each time. Take \
+                 another name, such as `/bcode`."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn workflow_path(repository: &str, job: &str) -> String {
+    format!("repos/{repository}/contents/.github/workflows/agents-{job}.yml")
+}
+
+fn has_workflow(root: &Path, repository: &str, job: &str) -> Result<bool, String> {
+    match output(
+        root,
+        "gh",
+        &["api", &workflow_path(repository, job), "--silent"],
+    ) {
+        Ok(_) => Ok(true),
+        Err(error) if error.contains("404") => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the workflow is there already. It stays as it is then, which the user is told.
+fn is_kept(root: &Path, repository: &str, job: &str) -> Result<bool, String> {
+    let is_there = has_workflow(root, repository, job)?;
+    if is_there {
+        println!("Kept .github/workflows/agents-{job}.yml in {repository} as it is.");
+    }
+    Ok(is_there)
+}
+
+/// Adds a job that starts by itself, if the user wants it.
+fn offer(root: &Path, repository: &str, job: &str, name: &str, does: &str) -> Result<(), String> {
+    if is_kept(root, repository, job)? {
+        return Ok(());
+    }
+    let answer = ask(&format!(
+        "Shall agents in {repository} {does}? They start by themselves and use its sign-in, up to 20 \
+         times a day. [y/N] "
+    ))?;
+    if matches!(answer.to_lowercase().as_str(), "y" | "yes") {
+        add_workflow(root, repository, job, name)?;
+    }
+    Ok(())
+}
+
+/// The workflow of a job, whose bot has this name.
+fn workflow(root: &Path, job: &str, name: &str) -> Result<String, String> {
+    if let Some((_, workflow, _)) = REPLIES.iter().find(|(reply, _, _)| *reply == job) {
+        return Ok(workflow.replace("NAME", name));
+    }
+    let title = Job::load(root, job)?.title;
+    let title = serde_json::to_string(&title).map_err(|error| error.to_string())?;
+    Ok(WORKFLOW.replace("TITLE", &title).replace("JOB", job))
+}
+
+fn add_workflow(root: &Path, repository: &str, job: &str, name: &str) -> Result<(), String> {
+    if is_kept(root, repository, job)? {
+        return Ok(());
+    }
+    let path = workflow_path(repository, job);
+    let workflow = workflow(root, job, name)?;
     let encoded = run(root, "base64", &[], Some(&workflow))?.replace('\n', "");
     output(
         root,
@@ -265,12 +362,12 @@ fn add_workflow(root: &Path, repository: &str, name: &str) -> Result<(), String>
             "PUT",
             "--field",
             // It changes nothing that is worth testing.
-            &format!("message=Add the workflow agents-{name} [skip ci]"),
+            &format!("message=Add the workflow agents-{job} [skip ci]"),
             "--field",
             &format!("content={encoded}"),
         ],
     )?;
-    println!("Added .github/workflows/agents-{name}.yml to {repository}.");
+    println!("Added .github/workflows/agents-{job}.yml to {repository}.");
     Ok(())
 }
 
@@ -353,8 +450,22 @@ mod tests {
 
     #[test]
     fn the_workflow_is_complete() {
-        let text = WORKFLOW.replace("TITLE", "\"T\"").replace("JOB", "readme");
-        assert!(text.starts_with("name: \"T\"\n"));
+        let root = tempfile::tempdir().expect("root");
+        let text = workflow(root.path(), "readme", "/bcode").expect("workflow");
+        assert!(text.starts_with("name: \"README accuracy\"\n"), "{text}");
         assert!(text.contains("      job: readme\n"));
+        for job in ["review", "mention"] {
+            let text = workflow(root.path(), job, "/helper").expect("workflow");
+            assert!(text.contains("      name: \"/helper\"\n"), "{text}");
+            assert!(!text.contains("NAME"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_one_word_with_a_sign() {
+        for name in ["", "/", "bcode", "/a b", "/a\"b", "@a/b"] {
+            assert!(check_name(Path::new("."), name).is_err(), "{name:?}");
+        }
+        assert!(check_name(Path::new("."), "/bcode").is_ok());
     }
 }

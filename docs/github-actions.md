@@ -1,6 +1,7 @@
 # GitHub Actions and headless automation
 
-For many agents at once that open one pull request, such as for documentation upkeep, see
+For many agents at once that open one pull request, such as for documentation upkeep, and for agents that
+review pull requests and answer comments, see
 [GitHub agents](../plugins/github-agents-plugin/README.md). This page is about running one prompt.
 
 Bcode accepts arbitrary prompts through the Rust `run` command. The setup and run adapters are thin Bash wrappers; the optional broker OIDC exchange and private configuration preparation are owned by the Rust broker-provider plugin.

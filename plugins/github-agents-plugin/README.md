@@ -10,6 +10,13 @@ request with what they changed. These jobs are bundled:
 | `security` | fixes security holes that the code proves, and reports those it cannot fix alone |
 | `tests` | adds tests for behavior that matters and has none, and changes nothing else |
 
+Two more answer to what happens in a repository, and fit one in any language:
+
+| Job | |
+| --- | --- |
+| `review` | [reviews pull requests](#reviews-and-mentions), with comments at the lines |
+| `mention` | answers those who write `/bcode …` in an issue or pull request, or does what they ask for |
+
 ## Use it
 
 In a checkout of the repository:
@@ -23,6 +30,8 @@ gh workflow run agents-rustdoc.yml  # or start it on the Actions page
 `workflow` (`gh auth refresh --scopes workflow` adds it), and for a Claude subscription also Claude Code
 (`claude`). It commits a workflow for each bundled job to the repository on GitHub, such as
 `agents-rustdoc.yml`; `--jobs NAME,...` names other jobs. None of them runs until somebody starts it.
+`review` and `mention` start by themselves, so `init` asks before it adds them, unless `--jobs` names
+them.
 
 Several repositories can be named, as `init OWNER/ONE OWNER/TWO`. You paste a sign-in once then, and all
 of them get it.
@@ -121,6 +130,120 @@ packages are left for the next run.
 | `runners`, `per-runner`, `at-once` | 10 runners at most, 8 packages for each, or more when the runners do not suffice, 4 agents at once |
 | `bcode` | Bcode to use: `latest`, which is the default, a release, or a branch, tag or full commit |
 | `setup` | shell commands that install what the job's checks need |
+
+## Reviews and mentions
+
+```text
+bcode github-agents init                          # asks whether to add them
+bcode github-agents init --jobs review,mention    # adds these two, without asking
+```
+
+**`review`** looks at a pull request when it is opened, becomes ready or gets new commits, and when
+somebody writes `/bcode review` in it. A second agent checks each finding before it is posted. You get
+one review with at most ten comments, which never approves or blocks, and one status comment that is
+edited each time and says plainly when nothing was found. After new commits only those are looked at, and
+earlier findings that they solve are marked.
+
+**`mention`** answers a line that begins with `/bcode` in a new issue, a comment, a review or a comment at
+a line. It says there that it began, and edits that comment until it is done. If files have to change, it
+opens a draft pull request for an issue, or pushes to the pull request it was asked in. A second message
+goes on where the first ended, because each run reads the whole thread. A pull request from a fork is only
+answered, and comments at its lines are not, because GitHub gives that event no secrets.
+
+Without being asked, only pull requests of people with write access are reviewed, and only they can ask
+for anything. When a sign-in has no usage left, the comment says so and nothing is repeated by itself.
+
+### Settings
+
+`.github/agents/review.toml`; what you leave out stays as it is here:
+
+```toml
+extends = "review"
+context = ["AGENTS.md"]              # every agent reads these first; none by default
+model = "sonnet"                     # Claude model; its usual one by default
+minutes = 30                         # for one agent; there are two
+paths = ["**", "!docs/generated/**"] # what is reviewed; the last pattern that fits counts
+drafts = false                       # drafts too?
+authors = "write"                    # whose pull requests without being asked: "write" or "everyone"
+who = "write"                        # who may ask: "triage", "write", "maintain" or "admin"
+lines = 3000                         # changed lines; larger ones only when asked
+comments = 10                        # at most, in one review
+runs_per_day = 20                    # at most, over all pull requests
+```
+
+`.github/agents/mention.toml`:
+
+```toml
+extends = "mention"
+minutes = 45                         # for one agent; a second one looks through changes
+who = "write"
+edits = ["src/**", "tests/**"]       # what may change; all but `.github` by default
+check = "npm test"                   # with the changes, or a list; none by default
+check_minutes = 30                   # for one of these commands
+runs_per_day = 20                    # at most, over all threads
+```
+
+`context`, `model` and `prompt` are for both. A `prompt` of your own takes the place of the bundled one.
+These files count as they are on the default branch, so a pull request cannot change its own review. With
+`authors = "everyone"` strangers can use up your runs of the day.
+
+`runs_per_day` counts the runs of the last 24 hours, once when a run begins and again right before its
+agent does. Runs that begin at the same moment can still go a little beyond it.
+
+The name is in the workflow, as `name: "/bcode"`, so that other comments start no runner. `init --name`
+sets it. A name with `@` notifies whoever has it as a login, so one that is taken is refused; `@bcode`
+is.
+
+To switch a job off, disable its workflow on the Actions page or delete the file.
+
+### Who it is on GitHub
+
+By default it is `github-actions[bot]`, with the workflow's own token. That has limits:
+
+* Its pushes start no `push` workflows. Workflows for a pull request that it opens or pushes to wait until
+  somebody with write access approves them.
+* It can open pull requests only if the repository allows that to workflows, which `init` offers.
+  Otherwise the answer links to the branch.
+
+To have neither, give the workflow a GitHub App of your own, with write access to contents, issues and
+pull requests:
+
+```yaml
+    secrets:
+      app-id: ${{ secrets.AGENTS_APP_ID }}
+      app-private-key: ${{ secrets.AGENTS_APP_PRIVATE_KEY }}
+```
+
+or `github-token` with a token of another account. Workflows then start by themselves on what an agent
+wrote, with the repository's secrets and before a person has read it. If yours use secrets that such code
+must not reach, stay with the default.
+
+### What it is safe against
+
+Text and files of issues and pull requests come from strangers. Each stage of a run is a job with no more
+rights than it needs: one decides, one has the agent and can only read, one posts and has no sign-in.
+
+| Danger | What stops it |
+| --- | --- |
+| A stranger makes it work or push | GitHub's API says what somebody may do. If it does not answer, nothing happens. |
+| Code of a fork runs beside secrets | Nothing of a pull request is run. Its files are written down without links, and read. |
+| A text gives the agent orders | It can read files and, for `mention`, write some. It has no commands, no network and no token of GitHub. What it returns is checked like a stranger's text. |
+| A text is changed after the request | It is left out, and the answer says so. |
+| The agent gives away its sign-in | It cannot open files outside of its directory, and a result with the sign-in in it is refused. |
+| A pull request changes the rules | Workflows, settings and `context` come from the default branch. |
+| A text gets into a shell | Texts are passed as files and variables, never put into a script. |
+| What is posted does harm | It notifies nobody, refers to no issue, hides nothing, loads no image and has a limited length. |
+| Work gets where it should not | It goes to `agents/issue-…` or the pull request's own branch, never to the default branch, never over other commits, and never into `.github`. |
+
+What remains: somebody may still talk an agent into a wrong review or a bad draft, so a person has to read
+both. A sign-in that an agent writes in another form is not recognized.
+
+`check` runs what an agent wrote, maybe misled by a stranger's text, and so there is none by default. Its
+job has no secrets, and what it does to the run's files is noticed before anything is posted. But it can
+write to the repository's caches, and other workflows that run something from them run it with their
+secrets. The workflows of these agents therefore do not take Bcode from a cache while `check` is set, but
+build it each time; name a release in `bcode` to spare that. Your own workflows are not protected. If you
+remove `check`, delete the repository's caches too.
 
 ## Security problems that stay unfixed
 

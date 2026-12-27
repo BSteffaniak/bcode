@@ -1,0 +1,31 @@
+name: Answer mentions
+
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_comment:
+    types: [created]
+
+permissions:
+  actions: read
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  mention:
+    uses: BSteffaniak/bcode/.github/workflows/mention.yml@master
+    with:
+      # Built once and used again until it changes. A release can be named instead, or `latest`.
+      bcode: master
+      # What a line has to begin with to be a request.
+      name: "NAME"
+      # Shell commands that install what the checks in .github/agents/mention.toml need, if any.
+      # setup: sudo apt-get update -q && sudo apt-get install -y -q libasound2-dev
+    secrets:
+      claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
