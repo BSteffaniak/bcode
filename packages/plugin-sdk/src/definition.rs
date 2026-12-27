@@ -15,7 +15,9 @@ mod manifest;
 pub mod resources;
 pub use activation_resources::{ActivationResource, ActivationResources};
 #[cfg(feature = "tui")]
-pub use extensions::{PortableFrontendAdapter, SelectedProductFrontend};
+pub use extensions::{
+    FrontendLeftOutReason, LeftOutFrontend, PortableFrontendAdapter, SelectedProductFrontend,
+};
 pub use extensions::{ProductExtensionDescriptor, ProductExtensionPort, ProductExtensions};
 pub use invocation_services::{InvocationHost, InvocationHostPort};
 #[cfg(test)]

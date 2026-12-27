@@ -6053,7 +6053,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             );
         }
         self.invalidation = self.invalidation.merge(damage);
-        if self.settings.settle_binding_issues(&mut self.chat) {
+        if self.settings.settle_configuration_notices(&mut self.chat) {
             self.invalidation = self
                 .invalidation
                 .merge(super::invalidation::UiInvalidation::Structural);

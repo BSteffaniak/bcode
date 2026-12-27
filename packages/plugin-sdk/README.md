@@ -192,7 +192,8 @@ component extension call carries the generated client's invocation of one operat
 BMUX terminal input and the resolved `Bindings` (BMUX key strokes and text edit commands)
 cross as declared types, BMUX's terminal input contract (`bmux.tui_input`) imported into the
 schema; each projected `EmbeddedSurface` crosses as its JSON. There is no fallback or
-reinterpretation as an earlier version. Registration and both shared invocation paths use
+reinterpretation as an earlier version: a host leaves out a frontend of another version, and only
+that one (`ProductExtensionDescriptor::left_out_frontend`). Registration and both shared invocation paths use
 B3's `TUI_FRONTEND_CONTRACT` / `TUI_FRONTEND_VERSION` constants. The optional correlated
 settlement contract, `tui-frontend-settlement/v1` (`bpdl/tui-frontend-settlement.bpdl`),
 carries the unchanged frontend call it executes and the frontend response frame it

@@ -117,3 +117,107 @@ fn dynamic_frontend_requires_adapter_and_retains_selected_owner() {
     port.closed.store(true, Ordering::SeqCst);
     assert!(frontend.registry().is_err());
 }
+
+#[cfg(feature = "tui")]
+#[test]
+fn a_frontend_is_left_out_for_the_contracts_a_host_cannot_serve() {
+    use crate::tui::portable::{TUI_FRONTEND_CONTRACT, TUI_FRONTEND_VERSION, settlement};
+    use bmux_plugin::surface::embedded::{EMBEDDED_SURFACE_CONTRACT_ID, EMBEDDED_SURFACE_VERSION};
+    let left_out = |contracts: &[(&str, u32)]| {
+        ProductExtensionDescriptor {
+            plugin_id: "test.frontend".to_owned(),
+            role: ComponentRole::Frontend,
+            contracts: contracts
+                .iter()
+                .map(
+                    |(interface, version)| bmux_plugin_sdk::RegistrationContract {
+                        kind: bmux_plugin_sdk::RegistrationKind::Extension,
+                        interface: (*interface).to_owned(),
+                        version: *version,
+                        name: (*interface).to_owned(),
+                    },
+                )
+                .collect(),
+            native_frontend: true,
+        }
+        .left_out_frontend()
+    };
+    let current = (TUI_FRONTEND_CONTRACT, TUI_FRONTEND_VERSION);
+    let surface = (EMBEDDED_SURFACE_CONTRACT_ID, EMBEDDED_SURFACE_VERSION);
+    let settled = (settlement::CONTRACT, settlement::VERSION);
+    assert_eq!(left_out(&[current, surface]), None);
+    assert_eq!(left_out(&[current, surface, settled]), None);
+    assert_eq!(left_out(&[("tui-frontend/v6", 6), current, surface]), None);
+
+    let newer = format!("tui-frontend/v{}", TUI_FRONTEND_VERSION + 1);
+    let older_message = "rebuild or update the plugin";
+    for (contracts, contract, built_for, required, advice) in [
+        (
+            vec![("tui-frontend/v6", 6), surface],
+            "tui-frontend",
+            6,
+            TUI_FRONTEND_VERSION,
+            older_message,
+        ),
+        (
+            vec![("bcode.tui.frontend/v5", 5), surface],
+            "tui-frontend",
+            5,
+            TUI_FRONTEND_VERSION,
+            older_message,
+        ),
+        (
+            vec![(newer.as_str(), TUI_FRONTEND_VERSION + 1), surface],
+            "tui-frontend",
+            TUI_FRONTEND_VERSION + 1,
+            TUI_FRONTEND_VERSION,
+            "update Bcode",
+        ),
+        (
+            vec![current, (surface.0, surface.1 - 1)],
+            "bmux.surface.embedded",
+            surface.1 - 1,
+            surface.1,
+            older_message,
+        ),
+        (
+            vec![current, surface, (settled.0, settled.1 + 1)],
+            "tui-frontend-settlement",
+            settled.1 + 1,
+            settled.1,
+            "update Bcode",
+        ),
+    ] {
+        let found = left_out(&contracts).unwrap();
+        assert_eq!(
+            found.reason,
+            FrontendLeftOutReason::ContractVersion {
+                contract: contract.to_owned(),
+                built_for,
+                required,
+            }
+        );
+        let message = found.to_string();
+        for part in [
+            "'test.frontend'",
+            &format!("version {built_for} of the {contract} contract"),
+            &format!("needs version {required}"),
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+        assert!(message.ends_with(&format!("; {advice}")), "{message}");
+    }
+
+    // The settlement contract is another one than the frontend contract.
+    for (contracts, contract) in [
+        (vec![settled, surface], "tui-frontend"),
+        (vec![current], "bmux.surface.embedded"),
+    ] {
+        assert_eq!(
+            left_out(&contracts).unwrap().reason,
+            FrontendLeftOutReason::MissingContract {
+                contract: contract.to_owned()
+            }
+        );
+    }
+}

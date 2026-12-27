@@ -69,6 +69,152 @@ pub struct ProductExtensionDescriptor {
     pub native_frontend: bool,
 }
 
+/// A plugin's terminal frontend that a host must not run, and why.
+#[cfg(feature = "tui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOutFrontend {
+    /// Plugin the frontend belongs to.
+    pub plugin_id: String,
+    /// Why the host leaves it out.
+    pub reason: FrontendLeftOutReason,
+}
+
+/// Why a host leaves a terminal frontend out.
+#[cfg(feature = "tui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrontendLeftOutReason {
+    /// It was built for another version of a contract. Versions have no fallback.
+    ContractVersion {
+        /// Contract name without its version.
+        contract: String,
+        /// Contract version the frontend was built for.
+        built_for: u32,
+        /// Contract version this host needs.
+        required: u32,
+    },
+    /// It does not implement a contract the host needs, in any version.
+    MissingContract {
+        /// Contract name without its version.
+        contract: String,
+    },
+    /// It could not be loaded, activated or asked for its contracts.
+    LoadFailed {
+        /// The failure.
+        message: String,
+    },
+}
+
+#[cfg(feature = "tui")]
+impl std::fmt::Display for LeftOutFrontend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the terminal frontend of plugin '{}' is left out: ",
+            self.plugin_id
+        )?;
+        match &self.reason {
+            FrontendLeftOutReason::ContractVersion {
+                contract,
+                built_for,
+                required,
+            } => {
+                write!(
+                    f,
+                    "it was built for version {built_for} of the {contract} contract, and this \
+                     Bcode needs version {required}"
+                )?;
+                if built_for > required {
+                    return f.write_str("; update Bcode");
+                }
+            }
+            FrontendLeftOutReason::MissingContract { contract } => {
+                write!(f, "it does not implement the {contract} contract")?;
+            }
+            FrontendLeftOutReason::LoadFailed { message } => {
+                write!(f, "it could not be loaded: {message}")?;
+            }
+        }
+        f.write_str("; rebuild or update the plugin")
+    }
+}
+
+/// The name of a contract whose interface identity ends in its version, as `tui-frontend/v7`
+/// and `bmux.surface.embedded.v1` do.
+#[cfg(feature = "tui")]
+fn contract_name(interface: &str) -> &str {
+    let name = interface.trim_end_matches(|character: char| character.is_ascii_digit());
+    name.strip_suffix("/v")
+        .or_else(|| name.strip_suffix(".v"))
+        .unwrap_or(interface)
+}
+
+#[cfg(feature = "tui")]
+impl ProductExtensionDescriptor {
+    /// Why this host cannot run the described frontend, or `None` if its contracts fit.
+    #[must_use]
+    pub fn left_out_frontend(&self) -> Option<LeftOutFrontend> {
+        use crate::tui::portable::{TUI_FRONTEND_CONTRACT, TUI_FRONTEND_VERSION, settlement};
+        use bmux_plugin::surface::embedded::{
+            EMBEDDED_SURFACE_CONTRACT_ID, EMBEDDED_SURFACE_VERSION,
+        };
+        // The contract's name up to version 5, before it was declared in BPDL.
+        const FORMER_NAME: &str = "bcode.tui.frontend";
+        let reason = self
+            .unsupported_contract(TUI_FRONTEND_CONTRACT, TUI_FRONTEND_VERSION, &[FORMER_NAME])
+            .or_else(|| {
+                self.unsupported_contract(
+                    EMBEDDED_SURFACE_CONTRACT_ID,
+                    EMBEDDED_SURFACE_VERSION,
+                    &[],
+                )
+            })
+            .or_else(|| {
+                // Settlement is optional, so only another version of it is a problem.
+                self.contracts
+                    .iter()
+                    .any(|entry| entry.interface == settlement::CONTRACT)
+                    .then(|| {
+                        self.unsupported_contract(settlement::CONTRACT, settlement::VERSION, &[])
+                    })
+                    .flatten()
+            })?;
+        Some(LeftOutFrontend {
+            plugin_id: self.plugin_id.clone(),
+            reason,
+        })
+    }
+
+    /// `None` if the component implements `interface` in version `required`.
+    fn unsupported_contract(
+        &self,
+        interface: &str,
+        required: u32,
+        former_names: &[&str],
+    ) -> Option<FrontendLeftOutReason> {
+        // The interface identity carries the version too, so versions may differ in both.
+        let contract = contract_name(interface);
+        let mut built_for = None;
+        for entry in &self.contracts {
+            if entry.interface == interface && entry.version == required {
+                return None;
+            }
+            let name = contract_name(&entry.interface);
+            if name == contract || former_names.contains(&name) {
+                built_for = built_for.max(Some(entry.version));
+            }
+        }
+        let contract = contract.to_owned();
+        Some(match built_for {
+            Some(built_for) => FrontendLeftOutReason::ContractVersion {
+                contract,
+                built_for,
+                required,
+            },
+            None => FrontendLeftOutReason::MissingContract { contract },
+        })
+    }
+}
+
 /// B2-owned execution port for one loaded component/activation.
 ///
 /// Implementations

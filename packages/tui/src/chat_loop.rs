@@ -3431,13 +3431,51 @@ mod daemon_connection_monitor_tests {
     }
 }
 
-pub struct TuiRuntimeSettings {
-    keymap: BmuxKeyMap,
-    /// The last shown message about key bindings, so a reload repeats none.
-    announced_binding_issues: Option<String>,
+/// A message about the configuration that is shown once, not again by each reload.
+#[derive(Default)]
+struct ConfigurationNotice {
+    /// The last shown message.
+    announced: Option<String>,
     /// That message went into the view of a session that is still opening, which is discarded if
     /// the open fails or another one replaces it.
-    binding_issues_unsettled: bool,
+    unsettled: bool,
+}
+
+impl ConfigurationNotice {
+    fn announce(&mut self, message: Option<String>, chat: &mut ActiveChat) {
+        if message != self.announced {
+            if let Some(message) = &message {
+                chat.app.push_ephemeral_system_plain(message.clone());
+            }
+            self.unsettled = message.is_some() && chat.opening_session_id().is_some();
+            self.announced = message;
+        }
+    }
+
+    fn settle(&mut self, chat: &mut ActiveChat) -> bool {
+        if !self.unsettled || chat.opening_session_id().is_some() {
+            return false;
+        }
+        self.unsettled = false;
+        let Some(message) = &self.announced else {
+            return false;
+        };
+        if chat
+            .app
+            .ephemeral_notices()
+            .any(|notice| notice.text() == message)
+        {
+            return false;
+        }
+        chat.app.push_ephemeral_system_plain(message.clone());
+        true
+    }
+}
+
+pub struct TuiRuntimeSettings {
+    keymap: BmuxKeyMap,
+    binding_issues: ConfigurationNotice,
+    left_out_frontends: ConfigurationNotice,
     mouse_scroll_rows: usize,
     selection_autoscroll: bool,
     selection: bcode_config::TuiSelectionConfig,
@@ -3459,8 +3497,8 @@ impl TuiRuntimeSettings {
         let tui_config = TuiConfig::default();
         Self {
             keymap: BmuxKeyMap::from_config(&tui_config),
-            announced_binding_issues: None,
-            binding_issues_unsettled: false,
+            binding_issues: ConfigurationNotice::default(),
+            left_out_frontends: ConfigurationNotice::default(),
             mouse_scroll_rows: tui_config.mouse.effective_scroll_rows(),
             selection_autoscroll: tui_config.mouse.selection_autoscroll,
             selection: tui_config.selection,
@@ -3513,39 +3551,29 @@ impl TuiRuntimeSettings {
         self.keymap.integrate_contributors(actions);
     }
 
-    /// Show one message that names the configured key bindings without effect, if there are any
-    /// and the last message was not the same. Call it once contributors are integrated.
-    pub fn announce_binding_issues(&mut self, chat: &mut ActiveChat) {
-        let message = self.keymap.binding_issues_message();
-        if message != self.announced_binding_issues {
-            if let Some(message) = &message {
-                chat.app.push_ephemeral_system_plain(message.clone());
-            }
-            self.binding_issues_unsettled =
-                message.is_some() && chat.opening_session_id().is_some();
-            self.announced_binding_issues = message;
-        }
+    /// Show one message that names the configured key bindings without effect and one that names
+    /// the plugin frontends left out of `chat`'s presentation, if there are any and the last
+    /// message was not the same. Call it once contributors are integrated.
+    pub fn announce_configuration_notices(&mut self, chat: &mut ActiveChat) {
+        self.binding_issues
+            .announce(self.keymap.binding_issues_message(), chat);
+        let left_out = chat
+            .app
+            .plugin_presentation()
+            .map_or_default(crate::plugin_tui::PluginTuiPresentation::left_out_frontends)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.left_out_frontends
+            .announce((!left_out.is_empty()).then_some(left_out), chat);
     }
 
-    /// Once no session is opening any more, show the message again if its view was discarded.
+    /// Once no session is opening any more, show the messages again whose view was discarded.
     /// Returns whether it did.
-    pub fn settle_binding_issues(&mut self, chat: &mut ActiveChat) -> bool {
-        if !self.binding_issues_unsettled || chat.opening_session_id().is_some() {
-            return false;
-        }
-        self.binding_issues_unsettled = false;
-        let Some(message) = &self.announced_binding_issues else {
-            return false;
-        };
-        if chat
-            .app
-            .ephemeral_notices()
-            .any(|notice| notice.text() == message)
-        {
-            return false;
-        }
-        chat.app.push_ephemeral_system_plain(message.clone());
-        true
+    pub fn settle_configuration_notices(&mut self, chat: &mut ActiveChat) -> bool {
+        let bindings = self.binding_issues.settle(chat);
+        self.left_out_frontends.settle(chat) || bindings
     }
 
     pub fn apply_tui_config(&mut self, tui_config: &TuiConfig) {
@@ -4769,7 +4797,7 @@ pub fn apply_config_result(
             }
             chat.app
                 .set_effective_keymap(settings.keymap.shared_registry());
-            settings.announce_binding_issues(chat);
+            settings.announce_configuration_notices(chat);
             if let Err(error) = chat.app.apply_plugin_presentation_config(&config) {
                 chat.app.set_status(format!(
                     "plugin presentation configuration unavailable: {error}"

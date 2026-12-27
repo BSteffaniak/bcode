@@ -500,7 +500,7 @@ fn initialize_tui_with_presentation(
     }
     // Last, because opening a session replaces the app that holds the message. If the open fails,
     // the root model shows it again.
-    settings.announce_binding_issues(&mut chat);
+    settings.announce_configuration_notices(&mut chat);
     InitializedTui {
         client,
         settings,
@@ -1189,7 +1189,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
         ));
         session_flow::complete_switch_session(&mut chat, session_id, Ok((attached, task)));
         chat.app.set_managed_execution(session_id);
-        settings.announce_binding_issues(&mut chat);
+        settings.announce_configuration_notices(&mut chat);
         // Input held for this conversation (also across restarts) shows as queued rows.
         chat.start_effect(TuiEffect::LoadManagedQueue);
         // Agent selection maps a read-only agent to the native plan mode, which needs the
@@ -2226,6 +2226,21 @@ mod saved_appearance_tests {
             .keybindings
             .chat
             .insert("ctrl+q".into(), "app.exti".into());
+        start_with_presentation(
+            config,
+            session_id,
+            super::super::plugin_tui::tests::presentation_with_registry(
+                bcode_plugin_sdk::tui::PluginTuiRegistry::default(),
+            )
+            .0,
+        )
+    }
+
+    fn start_with_presentation(
+        config: bcode_config::BcodeConfig,
+        session_id: bcode_session_models::SessionId,
+        presentation: super::super::plugin_tui::PluginTuiPresentation,
+    ) -> super::InitializedTui {
         super::initialize_tui_with_presentation(
             bmux_tui::geometry::Rect::new(0, 0, 80, 24),
             Some(session_id),
@@ -2234,12 +2249,7 @@ mod saved_appearance_tests {
             super::PreparedPresentation {
                 config: Ok(config),
                 streaming_override: Ok(None),
-                presentation: Ok(std::sync::Arc::new(
-                    super::super::plugin_tui::tests::presentation_with_registry(
-                        bcode_plugin_sdk::tui::PluginTuiRegistry::default(),
-                    )
-                    .0,
-                )),
+                presentation: Ok(std::sync::Arc::new(presentation)),
                 structure_rules: Ok(Vec::new()),
                 appearance: SavedAppearance {
                     sidebar: None,
@@ -2263,11 +2273,44 @@ mod saved_appearance_tests {
     async fn startup_names_a_mistyped_key_binding_once() {
         let mut started = start_with_mistyped_binding(bcode_session_models::SessionId::new());
         // The same configuration again, as a reload applies it.
-        started.settings.announce_binding_issues(&mut started.chat);
+        started
+            .settings
+            .announce_configuration_notices(&mut started.chat);
         let notices = binding_notices(&started.chat);
         drop(started);
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("did you mean \"app.exit\"?"));
+    }
+
+    #[tokio::test]
+    async fn startup_names_a_left_out_plugin_frontend_once() {
+        // Frontends load and stop on a blocking thread.
+        let runtime = tokio::runtime::Handle::current();
+        let notices = tokio::task::spawn_blocking(move || {
+            let _runtime = runtime.enter();
+            let mut started = start_with_presentation(
+                bcode_config::BcodeConfig::default(),
+                bcode_session_models::SessionId::new(),
+                super::super::plugin_tui::tests::presentation_with_an_older_frontend(),
+            );
+            // The same presentation again, as a reload applies it.
+            started
+                .settings
+                .announce_configuration_notices(&mut started.chat);
+            let notices = started
+                .chat
+                .app
+                .ephemeral_notices()
+                .map(|notice| notice.text().to_owned())
+                .filter(|text| text.contains("test.composer-fallback"))
+                .collect::<Vec<_>>();
+            drop(started);
+            notices
+        })
+        .await
+        .unwrap();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("rebuild or update the plugin"));
     }
 
     #[tokio::test]
