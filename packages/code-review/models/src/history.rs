@@ -94,7 +94,7 @@ pub struct ListLayerVersionsResponse {
 pub enum ChangeKind {
     /// The first version known.
     First,
-    /// The layer's own change differs.
+    /// The layer's own change differs, or could not be told from a rebase.
     Content,
     /// Only what the layer is based on moved: its change, replayed on the new base, is exactly
     /// the new version.
