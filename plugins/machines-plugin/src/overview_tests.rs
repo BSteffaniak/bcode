@@ -223,7 +223,9 @@ async fn waiting_ends_when_an_agent_ends_its_turn() {
 #[tokio::test(flavor = "multi_thread")]
 async fn waiting_goes_on_while_a_limited_agent_does() {
     let fleet = Fleet::new(["web"]);
-    let begun = limited("Tabs", true);
+    let mut begun = limited("Tabs", true);
+    // As an external agent does.
+    begun.glance.activity.states = vec![SessionActivityState::LimitWait];
     let mut ends = limited("Tabs", false);
     ends.glance.session_id = begun.glance.session_id;
     fleet.agents("web", &[begun]);

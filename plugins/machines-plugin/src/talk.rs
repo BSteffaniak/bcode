@@ -3,11 +3,11 @@
 //! The Bcode there does it, with the commands that it has for its own sessions.
 use crate::{
     choose::{LOOKS_AT_ONCE, One, Which, at_once, choose, is_pattern},
-    cli::{given_text, printable, start_again, summaries},
+    cli::{given_text, printable, start_again, stopped, summaries},
     config::Settings,
     look::{self, At},
     providers::{Provider, Providers},
-    record::Named,
+    record::{self, Named},
     rest,
     setup::{login, quote, remote},
     work::LIST_SESSIONS,
@@ -262,10 +262,14 @@ pub async fn go_on(
         return Err("there is no text to send".to_owned());
     }
     let (which, text) = (options.which, text.as_deref());
-    let mut chosen = choose(providers, &which)
-        .await
-        .found()?
-        .in_state(&which, &[MachineState::Running, MachineState::Stopped]);
+    let mut chosen = choose(providers, &which).await.found()?.in_state(
+        &which,
+        &[
+            MachineState::Running,
+            MachineState::Stopping,
+            MachineState::Stopped,
+        ],
+    );
     // Another one that is off has no agent that waits for this.
     (chosen.machines).retain(|one| {
         one.named
@@ -276,7 +280,7 @@ pub async fn go_on(
         .each(|provider, machine| {
             Box::pin(async move {
                 let machine = if rest::of(provider, &machine).is_some() {
-                    start_again(client, settings, provider, &machine, None).await?
+                    start_rested(client, settings, provider, machine).await?
                 } else {
                     machine
                 };
@@ -301,6 +305,21 @@ pub async fn go_on(
             })
         })
         .await
+}
+
+/// Start a machine that is off for a usage limit, or about to be, unless somebody was faster.
+async fn start_rested(
+    client: &BcodeClient,
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: Machine,
+) -> Result<Machine, String> {
+    let machine = stopped(provider, machine).await?;
+    if machine.state != MachineState::Stopped {
+        return Ok(machine);
+    }
+    let hours = record::load(&provider.info.provider_id, &machine).and_then(|record| record.hours);
+    start_again(client, settings, provider, &machine, hours).await
 }
 
 /// What a machine tells of its agents that a usage limit stopped.

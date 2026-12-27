@@ -155,6 +155,9 @@ pub struct MachineStatus {
     /// Until when its disk is kept while it is off, where that ends.
     #[serde(default)]
     pub kept_until: Option<u64>,
+    /// Whether it is off only until a usage limit is reset.
+    #[serde(default)]
+    pub rests: bool,
     /// The provider's name for its size.
     pub size: Option<String>,
     /// What it is part of at its provider.

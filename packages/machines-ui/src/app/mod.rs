@@ -487,6 +487,12 @@ impl MachinesUi {
         machine.life == Life::Asleep || Self::can_reach(machine)
     }
 
+    /// Whether agents on it can be told to go on after a usage limit. One that is off for the limit
+    /// is started for that.
+    pub(crate) fn can_go_on(machine: &MachineStatus) -> bool {
+        machine.rests || Self::can_use(machine)
+    }
+
     pub(crate) fn session(&self) -> Option<SessionKey> {
         Some(SessionKey {
             machine: self.selected_machine()?.key.clone(),

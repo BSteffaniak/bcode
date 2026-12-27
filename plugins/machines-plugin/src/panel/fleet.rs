@@ -191,6 +191,10 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
         detail: detail.map(|detail| brief(&detail, MOST_SAID)),
         stops_at: machine.stops_at,
         kept_until: one.kept_until,
+        rests: matches!(
+            machine.state,
+            MachineState::Stopping | MachineState::Stopped
+        ) && record.is_some_and(|record| record.resting.is_some()),
         size: machine.size.clone(),
         project: record.and_then(|record| record.project.clone()),
         repository: record

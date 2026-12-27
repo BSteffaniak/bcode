@@ -1189,6 +1189,23 @@ fn a_key_does_nothing_to_the_machine_that_took_the_place_of_another() {
 }
 
 #[test]
+fn agents_go_on_also_on_a_machine_that_is_off_for_the_limit() {
+    for (life, rests) in [
+        (Life::Stopped, true),
+        (Life::Stopping, true),
+        (Life::Stopped, false),
+    ] {
+        let mut off = machine("off");
+        (off.life, off.rests) = (life, rests);
+        let key = off.key.clone();
+        let mut panel = Panel::with(fleet(vec![off]), WIDE);
+        panel.keys("shift+u");
+        let given = rests.then_some(Command::GoOn { machine: key });
+        assert_eq!(panel.commands(), Vec::from_iter(given), "{}", panel.text());
+    }
+}
+
+#[test]
 fn what_went_away_behind_a_dialog_is_told_by_its_name() {
     // A form, and a question.
     for key in ["f", "shift+d"] {

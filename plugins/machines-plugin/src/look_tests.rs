@@ -209,7 +209,7 @@ fn an_older_bcode_tells_which_agents_stopped() {
 
 #[test]
 fn a_limit_is_told_with_whether_the_agent_goes_on() {
-    use SessionActivityState::{Idle, Queued, Running};
+    use SessionActivityState::{Idle, LimitWait, Queued, Running};
     let told = |states: &[SessionActivityState], goes_on| {
         let outcome = SessionGlanceOutcome::UsageLimit {
             reason: None,
@@ -226,6 +226,9 @@ fn a_limit_is_told_with_whether_the_agent_goes_on() {
     assert_eq!(told(&[Running], true), limited(true));
     assert_eq!(told(&[Idle], true), limited(true));
     assert_eq!(told(&[Idle], false), limited(false));
+    // An external agent that waits.
+    assert_eq!(told(&[LimitWait], true), limited(true));
+    assert_eq!(told(&[LimitWait], false), limited(false));
     // What waits behind the limit does not run.
     assert_eq!(told(&[Queued], false), limited(false));
     assert_eq!(told(&[Running], false), AgentState::Working);

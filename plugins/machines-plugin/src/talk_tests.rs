@@ -125,6 +125,54 @@ async fn agents_that_a_limit_stopped_go_on_everywhere() {
     assert!(empty.is_err());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_is_off_for_the_limit_runs_again_for_its_hours() {
+    use crate::{find::tests::machine, record::Record};
+    let fleet = Fleet::new(["off", "stops", "mine"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    let rests = Record {
+        hours: Some(3.0),
+        resting: Some(rest::Resting {
+            until: crate::cli::now() + 60 * 60,
+            ..rest::Resting::default()
+        }),
+        ..Record::default()
+    };
+    for (name, state) in [
+        ("off", MachineState::Stopped),
+        ("stops", MachineState::Stopping),
+        ("mine", MachineState::Stopped),
+    ] {
+        fleet.write(name, "goes-on", r#"{"sessions":[]}"#);
+        fakes.set(name, state);
+        if name != "mine" {
+            record::save(provider, &machine(name, name), &rests).expect("saved");
+        }
+    }
+    let client = BcodeClient::default_endpoint();
+    let settings = Settings::default();
+    let all = GoOn {
+        which: Which::new(&[], true),
+        text: None,
+        file: None,
+    };
+    let stops = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fleet.asked("stops"), "");
+        fakes.set("stops", MachineState::Stopped);
+    };
+    let (told, ()) = tokio::join!(go_on(&client, &providers, &settings, all), stops);
+    assert_eq!(told, Ok(()));
+    let mut changes = fakes.changes();
+    changes.sort();
+    assert_eq!(changes, ["start off 10800", "start stops 10800"]);
+    for name in ["off", "stops"] {
+        assert!(fleet.asked(name).contains("session go-on --all"));
+    }
+}
+
 #[test]
 fn it_is_told_which_agents_go_on_and_why_others_do_not() {
     let ended = |output: &str, status: u8| went_on(&format!("{output}\n{STATUS}{status}\n"));
