@@ -1274,6 +1274,12 @@ pub(super) fn render_worktree_create_result(artifact: &ToolArtifactView) -> Opti
     let session = metadata
         .get("session")
         .and_then(serde_json::Value::as_object);
+    let warnings = metadata
+        .get("warnings")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str);
     Some(container! {
         div border=((1, surface::BORDER)) border-radius=((radius::CONTROL)) background=(surface::INSET) padding=((space::S10)) margin-top=((space::SM)) {
             div color=(color::INFO) margin-bottom=((space::S6)) { (artifact.artifact.title.as_deref().unwrap_or("Worktree created")) }
@@ -1283,6 +1289,7 @@ pub(super) fn render_worktree_create_result(artifact: &ToolArtifactView) -> Opti
             @if let Some(branch) = branch { div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::XS)) { "branch: " (branch) } }
             @if let Some(created_branch) = created_branch { div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::XS)) { "created branch: " (created_branch.to_string()) } }
             @if let Some(setup_applied) = setup_applied { div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::XS)) { "setup applied: " (setup_applied.to_string()) } }
+            @for warning in warnings { div color=(color::WARNING) font-size=((typeface::LABEL)) margin-top=((space::XS)) white-space="preserve-wrap" { "warning: " (warning) } }
             @if let Some(session) = session {
                 div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::XS)) {
                     "session: "
