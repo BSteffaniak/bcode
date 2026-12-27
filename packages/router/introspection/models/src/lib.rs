@@ -53,6 +53,8 @@ pub struct IntrospectionSnapshot {
 pub struct SnapshotSource {
     pub kind: SnapshotSourceKind,
     /// Provider URL or API base associated with the data, if any.
+    ///
+    /// It must not contain credentials, as snapshots are cached and shown.
     pub endpoint: Option<String>,
     /// Optional name that further identifies the source.
     pub label: Option<String>,
