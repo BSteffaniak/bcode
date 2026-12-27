@@ -3,7 +3,7 @@
 //! A consumer's attachment also feeds its session's bounded live input ring
 //! ([`super::live::LiveFeed`]); the ring is never a canonical history cache.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -64,6 +64,16 @@ impl Slots {
             session,
         })
     }
+
+    /// The sessions that hold a slot now.
+    fn holders(&self) -> BTreeSet<SessionId> {
+        self.used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
+    }
 }
 
 /// One admitted unit of work; released when dropped.
@@ -113,6 +123,9 @@ impl Drop for Consumer {
         // Abort also interrupts attachment/reconnect and drops the socket. The
         // worker owns no pool/app Arc, so app drop cannot leave a retention cycle.
         self.task.abort();
+        // Nothing arrives in this feed anymore: a request that waits for it answers now, with a
+        // gap, and frees its slot.
+        self.feed.reset();
     }
 }
 
@@ -194,12 +207,16 @@ impl BrowserConsumers {
             return Ok((consumer.ready.clone(), Arc::clone(&consumer.feed)));
         }
         if entries.len() >= super::MAX_CACHED_SESSIONS {
+            // A session with a waiting request may have a tab whose renewals are slow, so one
+            // without goes first. The server does not see that a tab dropped its request, so a
+            // session that was just left can still have one: it goes when there is no other.
+            let waiting = self.live_waiters.holders();
             let left = entries
                 .iter()
-                .map(|(id, consumer)| (*consumer.deadline.borrow(), *id))
-                .min()
-                .filter(|(deadline, _)| *deadline + LEFT_AFTER <= now + lease);
-            if let Some((_, left)) = left {
+                .map(|(id, consumer)| (waiting.contains(id), *consumer.deadline.borrow(), *id))
+                .filter(|(_, deadline, _)| *deadline + LEFT_AFTER <= now + lease)
+                .min();
+            if let Some((_, _, left)) = left {
                 entries.remove(&left);
             }
         }
@@ -429,6 +446,38 @@ mod tests {
             pool.admit(&client, left, later, LEASE).is_err(),
             "the others are in use"
         );
+    }
+
+    #[tokio::test]
+    async fn a_session_with_a_waiting_request_makes_room_last_and_its_request_answers_at_once() {
+        let pool = BrowserConsumers::default();
+        let client = client();
+        let now = Instant::now();
+        let (waiting, idle) = (SessionId::new(), SessionId::new());
+        let (_, feed) = pool.admit(&client, waiting, now, LEASE).unwrap();
+        let slot = pool.admit_live_waiter(waiting).unwrap();
+        let cursor = feed.poll(None, Duration::ZERO).await.cursor;
+        let request = tokio::spawn(async move { feed.poll(Some(cursor), LEASE).await });
+        tokio::task::yield_now().await;
+        // Left later than the one that waits.
+        let later = now + Duration::from_millis(1);
+        pool.admit(&client, idle, later, LEASE).unwrap();
+        let later = later + LEFT_AFTER;
+        for _ in 2..super::super::MAX_CACHED_SESSIONS {
+            pool.admit(&client, SessionId::new(), later, LEASE).unwrap();
+        }
+        pool.admit(&client, SessionId::new(), later, LEASE).unwrap();
+        let has = |session| pool.entries.lock().unwrap().contains_key(&session);
+        assert!(has(waiting) && !has(idle));
+        assert!(!request.is_finished());
+        pool.admit(&client, SessionId::new(), later, LEASE).unwrap();
+        assert!(!has(waiting));
+        let answer = tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .expect("the request waits on the feed of a session that made room")
+            .unwrap();
+        assert_eq!(answer.continuity, super::super::live::Continuity::Gap);
+        drop(slot);
     }
 
     #[tokio::test]

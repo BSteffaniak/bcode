@@ -284,7 +284,7 @@ impl LiveFeed {
     }
 
     /// Answer `cursor`, waiting up to `wait` for input; an empty continuous batch on timeout.
-    async fn poll(&self, cursor: Option<LiveCursor>, wait: Duration) -> LiveBatch {
+    pub(super) async fn poll(&self, cursor: Option<LiveCursor>, wait: Duration) -> LiveBatch {
         // Subscribe before reading so an input arriving in between still wakes the wait.
         let mut version = self.version.subscribe();
         let deadline = tokio::time::Instant::now() + wait;
