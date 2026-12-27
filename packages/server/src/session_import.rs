@@ -2261,6 +2261,79 @@ mod tests {
         }
     }
 
+    /// The sources the catalog lists once it is done looking.
+    #[cfg(unix)]
+    async fn settled_sources(
+        state: &std::sync::Arc<crate::ServerState>,
+        directory: &std::path::Path,
+        expected: usize,
+    ) -> Vec<String> {
+        for _ in 0..500 {
+            let snapshot = state.session_catalog.snapshot(state, directory).await;
+            if snapshot.sources.len() >= expected {
+                return snapshot
+                    .sources
+                    .into_iter()
+                    .map(|source| source.source_id)
+                    .collect();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the catalog did not list {expected} sources");
+    }
+
+    /// A state with one import provider and the given `auto_discover_on_startup`.
+    #[cfg(unix)]
+    fn state_with_auto_discovery(
+        directory: &std::path::Path,
+        at_once: bool,
+    ) -> std::sync::Arc<crate::ServerState> {
+        const MANIFEST: &str =
+            include_str!("../../../plugins/pi-session-import-plugin/bcode-plugin.toml");
+        let pi = bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
+            import_definition::<ImportFixture<true>>(MANIFEST)
+        });
+        let mut state = fixture_import_state(
+            &[pi],
+            std::collections::BTreeSet::from(["bcode.pi-session-import".into()]),
+        );
+        state.locations = Some(
+            bcode_config::resolve_state_location_set(
+                &bcode_config::StateConfig {
+                    root: Some(directory.to_path_buf()),
+                    ..bcode_config::StateConfig::default()
+                },
+                &bcode_config::StateLocationSelection::default(),
+            )
+            .unwrap(),
+        );
+        state.startup_config.session_import.auto_discover_on_startup = at_once;
+        std::sync::Arc::new(state)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sessions_of_others_are_looked_for_at_once_or_only_when_asked() {
+        let directory = tempfile::tempdir().unwrap();
+        for at_once in [true, false] {
+            let state = state_with_auto_discovery(directory.path(), at_once);
+            let native = settled_sources(&state, directory.path(), 1).await;
+            if !at_once {
+                // The provider is not even asked, so there is nothing to wait for.
+                let plans = state.session_catalog.planned_imports().await;
+                assert_eq!(plans, 0);
+                assert!(!native.contains(&"pi".to_owned()), "{native:?}");
+                state
+                    .session_catalog
+                    .refresh(&state, directory.path(), None)
+                    .await;
+            }
+            let all = settled_sources(&state, directory.path(), 2).await;
+            assert!(all.contains(&"pi".to_owned()), "{all:?}");
+            drop(state);
+        }
+    }
+
     #[cfg(unix)]
     async fn assert_discovery_and_load_routes(client: &bcode_client::BcodeClient, both: bool) {
         use bcode_session_import::application::ImportApplication as _;

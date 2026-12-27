@@ -149,7 +149,7 @@ the other agent has continued it since. To take a newer state, delete the import
 
 ## Configuration
 
-Session import and startup discovery are enabled by default:
+Session import and its automatic discovery are enabled by default:
 
 ```toml
 [session_import]
@@ -177,6 +177,16 @@ enabled = true
 path_mode = "defaults_and_custom"
 paths = []
 ```
+
+With `auto_discover_on_startup = true`, the first session list after the daemon starts looks for
+importable sessions. With `false` it lists only Bcode's own sessions, until you ask for others with
+`/rescan-imports` or `bcode session refresh`; from then on they are listed until the daemon stops.
+`bcode session import` works either way.
+
+The daemon decides this for all its clients, as it does with `enabled`. It reads the setting from
+your `bcode.toml` and from the directory and environment it was started in, not from the project file
+or the options of a client that connects later, so set it in your own `bcode.toml`. While the daemon
+cannot read its configuration, for example because of a typing error, automatic discovery is on.
 
 `path_mode` accepts:
 
