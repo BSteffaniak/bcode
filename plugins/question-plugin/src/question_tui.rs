@@ -116,6 +116,10 @@ pub struct QuestionTerminalRenderer {
     painted_clip: Rect,
     controls: Vec<ControlRegion>,
     logical_origin: u16,
+    /// The first logical row and the destination of the slice painted last. The host sends
+    /// events in the coordinates of the whole form, while hit areas are where they were painted.
+    #[cfg(feature = "tui")]
+    painted_slice: Option<(u16, Rect)>,
     custom_inputs: BTreeMap<usize, TextInputState>,
     #[cfg(feature = "tui")]
     custom_fields: RefCell<BTreeMap<usize, FocusedTextFieldAdapter>>,
@@ -1190,6 +1194,7 @@ impl TerminalInteractionRenderer<QuestionInteractionController> for QuestionTerm
 
     fn render(&mut self, snapshot: &QuestionSnapshot, area: Rect, frame: &mut PaintCx<'_, '_>) {
         self.theme = QuestionSurfaceTheme::default();
+        self.painted_slice = None;
         self.render_snapshot(snapshot, area, frame);
     }
 
@@ -1203,6 +1208,7 @@ impl TerminalInteractionRenderer<QuestionInteractionController> for QuestionTerm
     ) {
         self.logical_origin = logical_row_offset.min(logical_height.saturating_sub(1));
         self.render(snapshot, destination, frame);
+        self.painted_slice = Some((self.logical_origin, destination));
         self.logical_origin = 0;
     }
 
@@ -1222,6 +1228,7 @@ impl TerminalInteractionRenderer<QuestionInteractionController> for QuestionTerm
         theme: Option<&PluginTuiTheme>,
     ) {
         self.theme = QuestionSurfaceTheme::resolve(theme);
+        self.painted_slice = None;
         self.render_snapshot(snapshot, area, frame);
     }
 
@@ -1247,6 +1254,7 @@ impl TerminalInteractionRenderer<QuestionInteractionController> for QuestionTerm
         host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
     ) -> bcode_plugin_sdk::tui::TerminalInteractionInput {
         self.observe_field(snapshot);
+        let event = &self.where_painted(event);
         let result = self.route_input(
             event,
             snapshot,
@@ -1267,6 +1275,7 @@ impl TerminalInteractionRenderer<QuestionInteractionController> for QuestionTerm
         if !matches!(snapshot.focus, QuestionFocusTarget::Custom { .. }) {
             return bcode_plugin_sdk::tui::TerminalInteractionInput::Ignored;
         }
+        let event = &self.where_painted(event);
         let result = self.route_input(
             event,
             snapshot,
@@ -1333,6 +1342,23 @@ impl TerminalInteractionRenderer<QuestionInteractionController> for QuestionTerm
 }
 
 impl QuestionTerminalRenderer {
+    /// `event` of the whole form, moved to where the painted slice shows that part of it.
+    #[cfg(feature = "tui")]
+    fn where_painted(&self, event: &Event) -> Event {
+        let mut event = event.clone();
+        if let (Event::Mouse(mouse), Some((first_row, destination))) =
+            (&mut event, self.painted_slice)
+        {
+            mouse.position.x = mouse.position.x.saturating_add(destination.x);
+            mouse.position.y = mouse
+                .position
+                .y
+                .saturating_add(destination.y)
+                .saturating_sub(first_row);
+        }
+        event
+    }
+
     pub(crate) fn route_input(
         &mut self,
         event: &Event,
@@ -2968,6 +2994,44 @@ mod tests {
             assert_painted_as_measured_afresh(&mut renderer, snapshot);
         }
         assert!(renderer.height(&long, 60) > renderer.height(&short, 60));
+    }
+
+    /// The host sends a click in the coordinates of the whole form.
+    #[test]
+    fn a_click_on_a_painted_slice_activates_the_option_it_is_on() {
+        let snapshot = QuestionInteractionController::new(NormalizedQuestionRequest {
+            questions: vec![question(
+                "Proceed?",
+                &[("Yes", None), ("No", None)],
+                false,
+                true,
+            )],
+            submit_on_choice: false,
+        })
+        .snapshot();
+        let mut renderer = QuestionTerminalRenderer::default();
+        let height = renderer.height(&snapshot, 40);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 20));
+        renderer.render_slice(
+            &snapshot,
+            height,
+            1,
+            Rect::new(5, 7, 40, height - 1),
+            &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+        );
+        // Below the title and the question.
+        for option in 0..2_u16 {
+            let press = Event::Mouse(bmux_tui::event::MouseEvent::new(
+                MouseEventKind::Down(MouseButton::Left),
+                Point::new(2, 2 + option),
+            ));
+            assert_eq!(
+                renderer.input(&press, &snapshot, &TEST_HOST),
+                TerminalInteractionInput::Semantic(InteractionInput::Activate {
+                    control_id: option_control_id(0, usize::from(option)),
+                })
+            );
+        }
     }
 
     #[test]
