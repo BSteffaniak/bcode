@@ -364,7 +364,8 @@ selection and uses its own configuration.
 
 Runs a script: `runtime` (`js` or `lua`) and `entry`, the script's file name beside the
 definition. Discovery reads the entry and inlines it as `source`, so the definition's hash pins
-the code a run executes. Running it needs the runtime's plugin. See
+the code a run executes. Saving the definition from the editor leaves that text out again, so
+later edits of the script file take effect. Running it needs the runtime's plugin. See
 [Script workflows](#script-workflows).
 
 ```toml

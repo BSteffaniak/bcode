@@ -418,8 +418,9 @@ fn write_definition(path: &Path, text: &str, replace: bool) -> std::io::Result<(
 
 /// Save a definition at the path the request names, or as a new file in the workspace.
 fn save_definition(request: SaveDefinitionRequest) -> Result<SaveDefinitionResponse> {
-    let workflow: bcode_workflow::models::Workflow = serde_json::from_value(request.workflow)
-        .map_err(|failure| rejected(format!("invalid definition: {failure}")))?;
+    let mut workflow: bcode_workflow::models::Workflow =
+        serde_json::from_value(request.workflow)
+            .map_err(|failure| rejected(format!("invalid definition: {failure}")))?;
     let named = request.path.is_some();
     let path = match (
         absolute(request.path, "path")?,
@@ -440,10 +441,16 @@ fn save_definition(request: SaveDefinitionRequest) -> Result<SaveDefinitionRespo
     };
     let format = saved_format(&path).ok_or_else(not_a_definition)?;
     if named {
-        let replaced = replaced_definition(&path, format)?;
-        // A package member may have any name, so only its file tells that it is a definition.
-        if replaced.is_none() && Format::from_workflow_path(&path).is_none() {
-            return Err(not_a_definition());
+        match replaced_definition(&path, format)? {
+            // Discovery put the text of script files into the definition the editor got.
+            Some(replaced) => {
+                bcode_workflow::script::unlink_script_sources(&mut workflow, &replaced);
+            }
+            // A package member may have any name, so only its file tells that it is a definition.
+            None if Format::from_workflow_path(&path).is_none() => {
+                return Err(not_a_definition());
+            }
+            None => {}
         }
     }
     let text = representation::to_string(&workflow, format)

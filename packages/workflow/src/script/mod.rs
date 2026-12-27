@@ -54,7 +54,7 @@ pub use self::context::{Awaited, Handle, Join, LogLevel, ScriptCallError, Script
 pub use self::kind::ScriptKind;
 pub use self::load::{
     MAX_EXPORT_BYTES, SCRIPT_STEP_KEY, ScriptFile, has_unresolved_scripts, load_script_file,
-    resolve_script_sources, script_workflow,
+    resolve_script_sources, script_workflow, unlink_script_sources,
 };
 
 /// Script source text and the file name it came from.

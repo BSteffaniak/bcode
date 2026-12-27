@@ -1684,6 +1684,122 @@ async fn a_save_writes_only_definition_files_in_their_own_format() {
     assert_eq!(leftovers, Vec::<std::ffi::OsString>::new());
 }
 
+#[cfg(feature = "js-runtime")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_definition_goes_on_following_its_script_files() {
+    use bcode_workflow::models::{Body, ScriptStep, Step, StepKind, Workflow};
+
+    const DEFINITION: &str = r#"
+name = "linked"
+
+[[steps]]
+key = "one"
+kind = "script"
+runtime = "js"
+entry = "one.js"
+
+[[steps]]
+key = "own"
+kind = "script"
+runtime = "js"
+entry = "own.js"
+source = "export default async () => 'inline';"
+
+[[steps]]
+key = "each"
+kind = "map"
+over = "[1, 2]"
+
+[steps.body.step]
+key = "inner"
+kind = "script"
+runtime = "js"
+entry = "inner.js"
+"#;
+    const SCRIPT: &str = "export const outline = [{ key: 'a', kind: 'agent' }];\n\
+                          export default async () => 'before';\n";
+    fn script(step: &Step) -> &ScriptStep {
+        match &step.kind {
+            StepKind::Script(script) => script,
+            StepKind::Map(map) => match &map.body {
+                Body::Step(inner) => script(inner),
+                Body::Block(block) => script(&block.steps[0]),
+            },
+            other => panic!("not a script: {other:?}"),
+        }
+    }
+
+    let fixture = Fixture::new();
+    fixture.definition("linked", DEFINITION);
+    let workflows = fixture.workspace.join(".bcode").join("workflows");
+    for name in ["one.js", "inner.js"] {
+        std::fs::write(workflows.join(name), SCRIPT).expect("write");
+    }
+    let host = fixture.host("daemon-a");
+    let client = client(&host);
+    let request = CatalogRequest {
+        workspace: Some(fixture.workspace.to_string_lossy().into_owned()),
+    };
+    let discovered = async || -> Workflow {
+        let answer = client.catalog(&request).await.expect("catalog");
+        let entry = answer.snapshot.entries();
+        let entry = entry
+            .iter()
+            .find(|entry| entry.name == "linked")
+            .expect("an entry");
+        assert_eq!(entry.diagnostics, []);
+        entry.workflow().expect("a definition")
+    };
+    let path = workflows.join("linked.workflow.toml");
+    let save = async |path: Option<&PathBuf>, workflow: &Workflow| {
+        let saved = client
+            .save_definition(&SaveDefinitionRequest {
+                path: path.map(|path| path.to_string_lossy().into_owned()),
+                workspace: request.workspace.clone(),
+                workflow: serde_json::to_value(workflow).expect("json"),
+            })
+            .await
+            .expect("save");
+        let text = std::fs::read_to_string(saved.path).expect("read");
+        bcode_workflow::representation::parse(&text, Format::Toml)
+            .expect("TOML")
+            .workflow
+    };
+
+    // The editor gets the scripts' text, and a step it renamed is still the script's.
+    let mut edited = discovered().await;
+    assert_eq!(script(&edited.steps[0]).source.as_deref(), Some(SCRIPT));
+    assert!(script(&edited.steps[0]).outline.is_some());
+    edited.steps[0].key = "renamed".into();
+    let saved = save(Some(&path), &edited).await;
+    for step in [&saved.steps[0], &saved.steps[2]] {
+        assert_eq!(script(step).source, None);
+        assert_eq!(script(step).outline, None);
+    }
+    let inline = Some("export default async () => 'inline';");
+    assert_eq!(script(&saved.steps[1]).source.as_deref(), inline);
+    assert_eq!(discovered().await, edited, "the save changed nothing else");
+
+    // A later edit of a script file takes effect.
+    let after = "export default async () => 'after';\n";
+    for name in ["one.js", "inner.js"] {
+        std::fs::write(workflows.join(name), after).expect("write");
+    }
+    let changed = discovered().await;
+    assert_eq!(changed.steps[0].key, "renamed");
+    for step in [&changed.steps[0], &changed.steps[2]] {
+        assert_eq!(script(step).source.as_deref(), Some(after));
+        assert_eq!(script(step).outline, None);
+    }
+    assert_eq!(script(&changed.steps[1]).source.as_deref(), inline);
+
+    // A new file elsewhere has no script beside it, so it keeps the text.
+    let mut copy = changed;
+    copy.name = "copy".into();
+    let created = save(None, &copy).await;
+    assert_eq!(script(&created.steps[0]).source.as_deref(), Some(after));
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_save_replaces_the_file_whole_and_keeps_its_link_and_permissions() {

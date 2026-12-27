@@ -219,6 +219,68 @@ pub fn resolve_script_sources(
     diagnostics
 }
 
+/// Undo [`resolve_script_sources`] before `workflow` is written over `stored`, the definition as
+/// its file holds it.
+///
+/// A `script` step whose entry `stored` names by file gets neither the source nor an outline
+/// derived from it, so the file goes on following the script. Steps are matched by runtime and
+/// entry, as their keys may have changed. Source and outlines that `stored` holds itself stay.
+pub fn unlink_script_sources(workflow: &mut Workflow, stored: &Workflow) {
+    let mut written = Vec::new();
+    collect_scripts(&stored.steps, &mut written);
+    unlink_steps(&mut workflow.steps, &written);
+}
+
+fn body_steps(body: &Body) -> &[Step] {
+    match body {
+        Body::Step(inner) => std::slice::from_ref(inner.as_ref()),
+        Body::Block(block) => &block.steps,
+    }
+}
+
+fn collect_scripts<'a>(steps: &'a [Step], found: &mut Vec<&'a ScriptStep>) {
+    for step in steps {
+        match &step.kind {
+            StepKind::Script(script) => found.push(script),
+            StepKind::Map(map) => collect_scripts(body_steps(&map.body), found),
+            StepKind::Loop(looped) => collect_scripts(body_steps(&looped.body), found),
+            _ => {}
+        }
+    }
+}
+
+fn unlink_steps(steps: &mut [Step], written: &[&ScriptStep]) {
+    for step in steps {
+        let body = match &mut step.kind {
+            StepKind::Script(script) => {
+                unlink_script(script, written);
+                continue;
+            }
+            StepKind::Map(map) => &mut map.body,
+            StepKind::Loop(looped) => &mut looped.body,
+            _ => continue,
+        };
+        match body {
+            Body::Step(inner) => unlink_steps(std::slice::from_mut(inner.as_mut()), written),
+            Body::Block(block) => unlink_steps(&mut block.steps, written),
+        }
+    }
+}
+
+fn unlink_script(script: &mut ScriptStep, written: &[&ScriptStep]) {
+    let (linked, inline): (Vec<&ScriptStep>, Vec<&ScriptStep>) = written
+        .iter()
+        .filter(|stored| stored.runtime == script.runtime && stored.entry == script.entry)
+        .partition(|stored| stored.source.is_none());
+    if linked.is_empty() || inline.iter().any(|stored| stored.source == script.source) {
+        return;
+    }
+    script.source = None;
+    if !linked.iter().any(|stored| stored.outline == script.outline) {
+        script.outline = None;
+    }
+}
+
 fn resolve_steps(
     steps: &mut [Step],
     prefix: &str,
