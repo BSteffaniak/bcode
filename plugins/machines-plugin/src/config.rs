@@ -273,7 +273,7 @@ impl Settings {
         Self::parse(Value::Table(toml::from_str(text).expect("settings"))).expect("settings")
     }
 
-    fn parse(settings: Value) -> Result<Self, String> {
+    pub(crate) fn parse(settings: Value) -> Result<Self, String> {
         let mut general: Table = settings.try_into().map_err(|error| message(&error))?;
         let layers = take(&mut general, "layers")?;
         let usual_profile = take(&mut general, "profile")?;
@@ -373,9 +373,18 @@ impl Settings {
             settings.remove("size");
             settings.remove("project");
         }
+        let mut own = profile.map(|profile| profile.settings.clone());
+        // Those of a profile are for its provider in the same way.
+        let meant = chosen.or(general.as_ref()).and_then(Value::as_str);
+        if let (Some(own), Some(meant), Some(provider)) = (&mut own, meant, provider)
+            && meant != provider
+        {
+            own.remove("size");
+            own.remove("project");
+        }
         let levels = [
             provider.and_then(|name| self.providers.get(name)),
-            profile.map(|profile| &profile.settings),
+            own.as_ref(),
         ];
         for level in levels.into_iter().flatten() {
             if level.get("inherit").and_then(Value::as_bool) == Some(false) {
@@ -606,6 +615,35 @@ mod tests {
         assert_eq!(other.project, None);
         let general = levels.unplaced(None).expect("general");
         assert!(general.size.is_some() && general.project.is_some());
+    }
+
+    #[test]
+    fn the_size_of_a_profile_is_for_its_provider() {
+        let levels = settings(
+            r#"
+            [profiles.heavy]
+            provider = "one"
+            size = "large"
+            project = "me/work"
+            hours = 8.0
+            [profiles.any]
+            size = "large"
+            [providers.two]
+            size = "arm"
+            "#,
+        );
+        let placed = |profile, provider| {
+            let named = levels.placed(Some(profile), provider, false, true);
+            let named = named.expect("settings");
+            (named.size, named.project, named.hours)
+        };
+        let large = Some("large".to_owned());
+        let work = Some("me/work".to_owned());
+        assert_eq!(placed("heavy", "one"), (large.clone(), work, Some(8.0)));
+        let arm = Some("arm".to_owned());
+        assert_eq!(placed("heavy", "two"), (arm, None, Some(8.0)));
+        // Nobody said whose it is.
+        assert_eq!(placed("any", "one").0, large);
     }
 
     #[test]
