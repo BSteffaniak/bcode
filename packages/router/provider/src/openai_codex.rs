@@ -395,19 +395,17 @@ fn string_field(object: &serde_json::Map<String, Value>, names: &[&str]) -> Opti
     })
 }
 
+/// Reads a Unix timestamp in seconds or milliseconds. One that is negative or too large
+/// is ignored.
 fn timestamp_ms_field(object: &serde_json::Map<String, Value>, names: &[&str]) -> Option<u64> {
-    number_field(object, names).map(|value| {
-        if !value.is_finite() || value.is_sign_negative() {
-            return 0;
-        }
-        let seconds = if value < 10_000_000_000.0 {
-            value
-        } else {
-            value / 1_000.0
-        };
-        let millis = std::time::Duration::from_secs_f64(seconds).as_millis();
-        u64::try_from(millis).unwrap_or(u64::MAX)
-    })
+    let value = number_field(object, names)?;
+    let seconds = if value < 10_000_000_000.0 {
+        value
+    } else {
+        value / 1_000.0
+    };
+    let time = std::time::Duration::try_from_secs_f64(seconds).ok()?;
+    u64::try_from(time.as_millis()).ok()
 }
 
 fn value_as_f64(value: &Value) -> Option<f64> {
@@ -1444,6 +1442,28 @@ mod tests {
         assert_eq!(body["instructions"], "be helpful");
         assert_eq!(body["input"][0]["role"], "user");
         assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+    }
+
+    #[test]
+    fn a_timestamp_that_makes_no_sense_is_ignored() {
+        for (value, expected) in [
+            (json!(1_800_000_000), Some(1_800_000_000_000)),
+            (json!("1800000000"), Some(1_800_000_000_000)),
+            (json!(1_800_000_000_000_u64), Some(1_800_000_000_000)),
+            (json!(-1), None),
+            (json!(1e22), None),
+            (json!(1e300), None),
+            (json!("inf"), None),
+            (json!("NaN"), None),
+        ] {
+            let object = json!({"reset_at": value});
+            let object = object.as_object().expect("this is an object");
+            assert_eq!(
+                timestamp_ms_field(object, &["reset_at"]),
+                expected,
+                "{value}"
+            );
+        }
     }
 
     #[test]

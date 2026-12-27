@@ -125,11 +125,6 @@ impl ProviderClient {
     /// missing, authentication is unavailable, or a catalog, account, or token
     /// refresh HTTP request fails. Failed `OpenAI` Codex usage requests are not
     /// errors; if no usage data is obtained, the snapshot carries a warning.
-    ///
-    /// # Panics
-    ///
-    /// Panics when an `OpenAI` Codex usage payload contains a timestamp too large
-    /// to be represented as a [`Duration`].
     pub async fn introspect(
         &self,
         registry: &ProviderRegistry,
