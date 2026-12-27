@@ -46,6 +46,28 @@ mod child_transition_notification_tests {
         assert_eq!(decisions[1].sequence, decisions[0].sequence + 1);
     }
 
+    /// A sender may hold a slot of the mailbox when the actor ends, and fill it only afterwards.
+    #[tokio::test]
+    async fn a_command_sent_while_the_actor_ends_is_answered() {
+        let manager = crate::SessionManager::default();
+        let session = manager
+            .create_session(None, std::env::current_dir().unwrap())
+            .await
+            .unwrap();
+        let handle = manager.session_handle(session.id).await.unwrap();
+        let slot = handle.commands.reserve().await.unwrap();
+        handle.shutdown().await.unwrap();
+        handle.commands.closed().await;
+
+        let (reply, receiver) = oneshot::channel();
+        slot.send(SessionCommand::Summary(reply));
+        // The handle keeps the mailbox alive, so only the actor can drop the command.
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(30), receiver)
+            .await
+            .expect("the ended actor drops the command");
+        assert!(answer.is_err());
+    }
+
     #[tokio::test]
     async fn cancelled_child_transition_reply_still_notifies_once() {
         let root = tempfile::tempdir().unwrap();
@@ -2344,6 +2366,12 @@ impl SessionActor {
                 break;
             }
         }
+        // Drop what callers still send, so that they hear that the session is gone. Dropping the
+        // receiver is not enough: it does not wait for a sender that holds a slot and has not
+        // filled it yet. That command would stay in the channel with its reply sender, and its
+        // caller would wait for ever, because the caller's own handle keeps the channel alive.
+        self.commands.close();
+        while self.commands.recv().await.is_some() {}
         // Explicitly close and drop the database handle before relinquishing the runtime lease so
         // an evicted or shut-down actor never leaves a database lock or lease behind.
         let _ = self.release_database_resources().await;
