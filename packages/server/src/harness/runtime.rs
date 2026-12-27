@@ -196,6 +196,11 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity.presume_rest(session)
     }
 
+    /// Since when all that is known of the agent of `session` is that it refused a message as busy.
+    pub fn only_refuses(&self, session: SessionId) -> Option<std::time::Instant> {
+        self.activity.only_refuses(session)
+    }
+
     /// Whether `session` is at rest only by [`Self::presume_rest`].
     pub fn presumed_at_rest(&self, session: SessionId) -> bool {
         self.activity.presumed(session)

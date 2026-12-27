@@ -863,6 +863,20 @@ impl NativeActivity {
         });
     }
 
+    /// Since when all that is known of the native agent of `session` is that it
+    /// [refused input as busy](Self::refused_as_busy).
+    pub fn only_refuses(&self, session: SessionId) -> Option<Instant> {
+        let sessions = self.sessions.lock().ok()?;
+        let activity = sessions.get(&session)?;
+        let only = activity.refuses
+            && activity.turn != NativeTurn::Running
+            && activity.submissions.is_empty()
+            && !activity.disconnected;
+        let since = activity.quiet.filter(|_| only)?.since;
+        drop(sessions);
+        Some(since)
+    }
+
     /// Whether `session` has live native work by its committed evidence. A poisoned tracker
     /// cannot prove idleness.
     #[must_use]
@@ -1893,8 +1907,21 @@ mod tests {
             let session = SessionId::new();
             activity.refused_as_busy(session);
             assert!(activity.holds_input(session));
+            let refused = activity.only_refuses(session);
+            assert!(refused.is_some());
+            let background = [background(HarnessWorkState::Running)];
+            activity.observed(session, &caps, page(&background), &connected);
+            assert_eq!(activity.only_refuses(session), refused);
+            // What a turn writes ends the refusal too as far as its agent is let go.
+            let text = observation(HarnessObservationKind::Text {
+                text: "Working".into(),
+                segment_id: None,
+            });
+            activity.observed(session, &caps, page(&[text]), &connected);
+            assert_ne!(activity.only_refuses(session), refused);
             activity.observed(session, &caps, page(&[shown]), &connected);
             assert!(!activity.holds_input(session));
+            assert_eq!(activity.only_refuses(session), None);
         }
         let activity = NativeActivity::default();
         let session = SessionId::new();

@@ -1535,6 +1535,27 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         Ok(true)
     }
 
+    /// Whether the agent of `owner`, which refused a message as busy, still shows nothing of a turn
+    /// when it is looked at once more.
+    async fn shows_no_turn(
+        &self,
+        owner: &HarnessOwner,
+        instance: &bcode_harness_models::HarnessInstance,
+    ) -> bool {
+        let Some(refused_at) = self.runtime.only_refuses(owner.session_id) else {
+            return false;
+        };
+        let query = bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
+            session_id: owner.session_id.into(),
+            instance_id: instance.instance_id.clone(),
+            generation: owner.generation,
+            limit: DELEGATED_WATCH_PAGE_LIMIT,
+        };
+        // Somebody who holds a page meanwhile gets what comes, and it is recorded all the same.
+        self.poll_owned_observations(&query, 0).await.is_ok()
+            && self.runtime.only_refuses(owner.session_id) == Some(refused_at)
+    }
+
     /// Whether something waits until the agent of `session_id` takes a message.
     async fn is_waited_for(&self, session_id: SessionId) -> Result<bool, ManagedHarnessError> {
         let state = self
@@ -1575,6 +1596,10 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         let Some(owner) = self.owners.lock().await.get(&session_id).cloned() else {
             return Ok(false);
         };
+        // The agent may have shown something, or another one may have taken over, meanwhile.
+        if self.runtime.silence(session_id) != silence {
+            return Ok(false);
+        }
         if silence == Silence::Unclear {
             tracing::warn!(target: "bcode_server::harness", session_id = %session_id, "a native turn shows no end although input waits; asking the native agent to stop it");
             let mutation_id = format!("silent-turn:{}", uuid::Uuid::new_v4());
@@ -1994,6 +2019,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             // It neither has a turn nor takes a message.
             let owner = self.owners.lock().await.get(&session_id).cloned();
             if let Some(owner) = owner
+                && self.shows_no_turn(&owner, &request.instance).await
                 && self.release_resumable(&owner).await?
             {
                 tracing::warn!(target: "bcode_server::harness", session_id = %session_id, generation = owner.generation, "let go of a native agent that is at rest and takes no input");
