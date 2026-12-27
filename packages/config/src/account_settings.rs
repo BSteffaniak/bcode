@@ -133,7 +133,8 @@ fn path(root: &Path, key: &str) -> Result<std::path::PathBuf, super::ConfigError
 /// Atomically update account-domain settings under the existing durable auth lock discipline.
 ///
 /// # Errors
-/// Fails without publication on invalid state, rejected changes, locking, or persistence failure.
+/// Fails without publication on invalid state, rejected changes, or locking failure. Publication
+/// I/O errors may have an uncertain durable outcome.
 pub fn update<T>(
     root: &Path,
     key: &str,

@@ -5209,7 +5209,7 @@ pub enum ProactiveCompactionThreshold {
 pub struct EffectiveCompactionConfig {
     pub mode: CompactionMode,
     pub backend: CompactionBackend,
-    /// Whether experimental adaptive packing is enabled for the selected model.
+    /// Legacy adaptive packing switch for the selected model. Currently has no effect.
     pub experimental_adaptive_packing: bool,
     pub proactive_threshold: ProactiveCompactionThreshold,
     pub keep_recent_tokens: u32,

@@ -15,8 +15,8 @@ use super::{
 ///
 /// # Errors
 /// Returns an error without replacing registry state for concurrent edits, lock failure,
-/// unreadable or unsupported state, empty identities, conflicting profile, binding or pool
-/// ownership, or failed atomic persistence.
+/// unreadable or unsupported state, empty identities, or conflicting profile, binding or pool
+/// ownership. I/O errors during publication can have an uncertain outcome.
 pub fn publish_auth_enrollment(
     expected: &RuntimeAuthSubscriptions,
     name: &str,
