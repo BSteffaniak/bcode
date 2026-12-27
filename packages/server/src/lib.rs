@@ -109,6 +109,7 @@ mod plugin_notifications;
 mod plugin_operations;
 mod provider_accounts;
 mod provider_retry_recovery;
+mod provider_turn_host;
 mod repository_instructions;
 mod request_routing;
 mod restart_answers;
@@ -25602,11 +25603,10 @@ async fn invoke_model_provider_run_turn_at_home(
     let bridge = if request.provider_context.external_auth_binding.is_some() {
         None
     } else {
-        Some(server_model_provider_bridge_with_custody(
+        Some(provider_turn_host::bridge(
             state.plugins.clone(),
             config.clone(),
             state.optional_judgement.invalidation_handle(),
-            &request.turn_id,
             &provider_plugin_id,
             custody,
         ))
@@ -32604,166 +32604,6 @@ fn request_server_plugin_bridge(
             }
         }
     }
-}
-
-fn auth_host_service_resolution_with_custody(
-    plugins: &bcode_plugin::PluginRuntimeHost,
-    config: &bcode_config::BcodeConfig,
-    caller_plugin_id: &str,
-    request: bcode_tool::ToolInvocationServiceRequest,
-    custody: Option<&dyn bcode_provider_auth::operations::AuthCredentialCustody>,
-) -> bcode_tool::ToolInvocationServiceResolution {
-    use bcode_provider_auth_models::host_contract;
-
-    if request.interface_id != host_contract::INTERFACE_ID_STR {
-        return bcode_tool::ToolInvocationServiceResolution::Unsupported;
-    }
-    let runtime = if custody.is_some() {
-        match bcode_config::try_load_runtime_auth_subscriptions() {
-            Ok(runtime) => runtime,
-            Err(_) => {
-                return bcode_tool::ToolInvocationServiceResolution::Failed {
-                    code: "auth_profile_unavailable".into(),
-                    message: "authentication metadata is unavailable".into(),
-                };
-            }
-        }
-    } else {
-        bcode_config::load_runtime_auth_subscriptions()
-    };
-    let registered_provider = |provider_id: &str| {
-        plugins.auth_provider(provider_id).map(|registered| {
-            bcode_provider_auth::operations::RegisteredAuthProviderOwner {
-                plugin_id: &registered.plugin_id,
-                methods: &registered.contribution.methods,
-            }
-        })
-    };
-    if request.operation != host_contract::OP_INSPECT_SECURITY.as_str() {
-        return bcode_provider_auth::operations::resolve_credential_update_service_request_with_custody(
-            config,
-            &runtime,
-            caller_plugin_id,
-            registered_provider,
-            request,
-            custody,
-        );
-    }
-    // The invocation bridge carries JSON: the generated request type's.
-    let Ok(host_contract::client::InspectSecurityRequest {
-        request: inspection,
-    }) = serde_json::from_value(request.payload)
-    else {
-        return bcode_tool::ToolInvocationServiceResolution::Failed {
-            code: "invalid_request".to_owned(),
-            message: "invalid provider-auth security inspection request".to_owned(),
-        };
-    };
-    let Some(provider) = registered_provider(&inspection.provider_id) else {
-        return bcode_tool::ToolInvocationServiceResolution::Failed {
-            code: "unknown_provider".to_owned(),
-            message: "authentication provider is not registered".to_owned(),
-        };
-    };
-    if provider.plugin_id != caller_plugin_id {
-        return bcode_tool::ToolInvocationServiceResolution::Failed {
-            code: "auth_owner_mismatch".to_owned(),
-            message: "authentication provider is owned by another plugin".to_owned(),
-        };
-    }
-    let resolved = match bcode_provider_auth::resolve_auth_provider_profile(
-        config,
-        &inspection.provider_id,
-        caller_plugin_id,
-        Some(&inspection.profile),
-        &runtime,
-    ) {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            return bcode_tool::ToolInvocationServiceResolution::Failed {
-                code: "auth_profile_unavailable".to_owned(),
-                message: error.to_string(),
-            };
-        }
-    };
-    match bcode_provider_auth::operations::inspect_security(
-        caller_plugin_id,
-        &resolved,
-        &inspection,
-    ) {
-        Ok(response) => serde_json::to_value(response).map_or_else(
-            |_| bcode_tool::ToolInvocationServiceResolution::Failed {
-                code: "auth_response_encode_failed".to_owned(),
-                message: "authentication security response could not be encoded".to_owned(),
-            },
-            |payload| bcode_tool::ToolInvocationServiceResolution::Responded { payload },
-        ),
-        Err(error) => bcode_tool::ToolInvocationServiceResolution::Failed {
-            code: "auth_security_inspection_failed".to_owned(),
-            message: error.to_string(),
-        },
-    }
-}
-
-/// Build the duplex bridge one model-provider turn invocation uses to reach host services.
-///
-/// Provider plugins call back into the daemon during a turn to persist refreshed credentials
-/// through `provider-auth/v1`. The bridge is bound to the provider's own `turn_id`
-/// invocation identity and to the caller plugin so a plugin cannot mutate credentials it does not
-/// own or attribute a request to another turn. Requests outside the provider-auth interface are
-/// unsupported here: exchanges, inputs, and artifacts are tool-invocation capabilities.
-fn server_model_provider_bridge(
-    plugins: bcode_plugin::PluginRuntimeHost,
-    config: bcode_config::BcodeConfig,
-    invalidation: judgement::JudgementInvalidationHandle,
-    turn_id: &str,
-    caller_plugin_id: &str,
-) -> PluginInvocationBridge {
-    server_model_provider_bridge_with_custody(
-        plugins,
-        config,
-        invalidation,
-        turn_id,
-        caller_plugin_id,
-        None,
-    )
-}
-
-fn server_model_provider_bridge_with_custody(
-    plugins: bcode_plugin::PluginRuntimeHost,
-    config: bcode_config::BcodeConfig,
-    invalidation: judgement::JudgementInvalidationHandle,
-    turn_id: &str,
-    caller_plugin_id: &str,
-    custody: Option<Arc<dyn bcode_provider_auth::operations::AuthCredentialCustody>>,
-) -> PluginInvocationBridge {
-    let turn_id = turn_id.to_owned();
-    let caller_plugin_id = caller_plugin_id.to_owned();
-    PluginInvocationBridge::new(move |request, cancellation| match request {
-        ServiceBridgeRequest::InvokeService(_) if cancellation.is_cancelled() => Ok(
-            ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Cancelled),
-        ),
-        ServiceBridgeRequest::InvokeService(request) if request.invocation_id == turn_id => {
-            invalidation.invalidate();
-            Ok(ServiceBridgeResponse::Service(
-                auth_host_service_resolution_with_custody(
-                    &plugins,
-                    &config,
-                    &caller_plugin_id,
-                    request,
-                    custody.as_deref(),
-                ),
-            ))
-        }
-        ServiceBridgeRequest::InvokeService(_) => Ok(ServiceBridgeResponse::Service(
-            ToolInvocationServiceResolution::Failed {
-                code: "invocation_id_mismatch".to_string(),
-                message: "service request does not belong to the provider turn invocation"
-                    .to_string(),
-            },
-        )),
-    })
-    .with_refresh_settlement()
 }
 
 fn managed_callback_route_refusal(route_id: &str) -> Option<ToolInvocationServiceResolution> {
@@ -69098,104 +68938,6 @@ library = "libbcode_shell_plugin.dylib"
 
     pub type SubmissionAdmissionHook =
         Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
-
-    /// The provider-turn bridge only serves `provider-auth/v1` requests, and only when the
-    /// request carries the turn's own invocation identity and the caller owns the target provider.
-    fn assert_cancelled_provider_bridge(
-        bridge: &PluginInvocationBridge,
-        request: ServiceBridgeRequest,
-    ) {
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
-        cancellation.cancel();
-        assert!(matches!(
-            bridge
-                .request(request, cancellation)
-                .expect("cancelled bridge"),
-            ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Cancelled)
-        ));
-    }
-
-    #[test]
-    fn model_provider_bridge_fences_invocation_identity_and_provider_ownership() {
-        use bcode_provider_auth_models::host_contract;
-        let state = test_server_state_with_fake_provider(SessionManager::default());
-        let update_request = |invocation_id: &str, provider_id: &str| {
-            ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: invocation_id.to_owned(),
-                request_id: format!("{invocation_id}-credential-refresh"),
-                route_id: None,
-                interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
-                operation: host_contract::OP_UPDATE_CREDENTIALS.as_str().to_owned(),
-                payload: serde_json::to_value(host_contract::client::UpdateCredentialsRequest {
-                    request: bcode_provider_auth_models::AuthCredentialUpdateRequest {
-                        schema_version:
-                            bcode_provider_auth_models::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
-                        provider_id: provider_id.to_owned(),
-                        profile: "fake".to_owned(),
-                        credentials: BTreeMap::from([(
-                            "access_token".to_owned(),
-                            Some("rotated".to_owned()),
-                        )]),
-                    },
-                })
-                .expect("update payload"),
-            })
-        };
-        let failed_code = |response: ServiceBridgeResponse| match response {
-            ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
-                code,
-                ..
-            }) => code,
-            other @ ServiceBridgeResponse::Service(_) => {
-                panic!("expected failed service resolution, got {other:?}")
-            }
-        };
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
-
-        let owner_bridge = server_model_provider_bridge(
-            state.plugins.clone(),
-            bcode_config::BcodeConfig::default(),
-            state.optional_judgement.invalidation_handle(),
-            "turn-1",
-            "bcode.fake-provider",
-        );
-        assert_eq!(
-            failed_code(
-                owner_bridge
-                    .request(update_request("turn-2", "fake"), cancellation.clone())
-                    .expect("bridge")
-            ),
-            "invocation_id_mismatch"
-        );
-        assert_cancelled_provider_bridge(&owner_bridge, update_request("turn-1", "fake"));
-        // Owned request with a matching turn reaches host resolution; the empty config makes
-        // profile resolution fail, proving the request got past the identity and ownership fences.
-        assert_eq!(
-            failed_code(
-                owner_bridge
-                    .request(update_request("turn-1", "fake"), cancellation.clone())
-                    .expect("bridge")
-            ),
-            "auth_profile_unavailable"
-        );
-
-        let foreign_bridge = server_model_provider_bridge(
-            state.plugins.clone(),
-            bcode_config::BcodeConfig::default(),
-            state.optional_judgement.invalidation_handle(),
-            "turn-1",
-            "bcode.other-provider",
-        );
-        assert_eq!(
-            failed_code(
-                foreign_bridge
-                    .request(update_request("turn-1", "fake"), cancellation)
-                    .expect("bridge")
-            ),
-            "auth_owner_mismatch"
-        );
-        drop(state);
-    }
 
     #[test]
     fn structured_result_candidate_validation_rejects_malformed_and_schema_invalid_values() {

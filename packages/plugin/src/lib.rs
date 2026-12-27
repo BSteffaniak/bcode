@@ -2820,7 +2820,7 @@ impl PluginInvocationBridge {
     ///
     /// Until the attempt is committed or abandoned, for a bounded time, the invocation does not
     /// observe the cancellation, and every other request is answered as cancelled. The caller
-    /// observes it at once. For bridges that serve `provider-auth/v1`.
+    /// observes it at once. For a host that serves `provider-auth/v1`.
     #[must_use]
     pub const fn with_refresh_settlement(mut self) -> Self {
         self.settles_refreshes = true;
@@ -5677,15 +5677,6 @@ fn execute_plugin_service_invocation(
         "plugin service invocation started"
     );
     let bridge = invocation.bridge.clone();
-    // What the host grants is bound to this exact invocation and passed explicitly.
-    let authority =
-        bridge
-            .as_ref()
-            .map_or_default(|bridge| shared_invocation_host::HostAuthority {
-                credentials: bridge.credentials.clone(),
-                configured: None,
-                host: bridge.host.clone(),
-            });
     let requested = invocation.cancellation.cancellation.clone();
     // Its watch needs the runtime that every executor runs on.
     let settlement = bridge
@@ -5700,6 +5691,18 @@ fn execute_plugin_service_invocation(
     let cancellation = settlement
         .as_ref()
         .map_or(&requested, |(settlement, _)| settlement.delivered());
+    // What the host grants is bound to this exact invocation and passed explicitly.
+    let authority =
+        bridge
+            .as_ref()
+            .map_or_default(|bridge| shared_invocation_host::HostAuthority {
+                credentials: bridge.credentials.clone(),
+                configured: None,
+                host: match (&bridge.host, &settlement) {
+                    (Some(host), Some((settlement, _))) => Some(settlement.host(Arc::clone(host))),
+                    (host, _) => host.clone(),
+                },
+            });
     let mut delivered_events = 0_u64;
     let capture = invocation.diagnostics.0.clone();
     let invoke = || {
@@ -5732,10 +5735,11 @@ fn execute_plugin_service_invocation(
                     }
                 }
             },
-            |request, cancellation| match (&bridge, &settlement) {
-                (None, _) => Err("invocation bridge is unavailable".to_string()),
-                (Some(bridge), None) => bridge.request(request, cancellation),
-                (Some(bridge), Some((settlement, _))) => settlement.request(bridge, request),
+            |request, _| {
+                bridge.as_ref().map_or_else(
+                    || Err("invocation bridge is unavailable".to_string()),
+                    |bridge| bridge.request(request, requested.clone()),
+                )
             },
             cancellation,
         )

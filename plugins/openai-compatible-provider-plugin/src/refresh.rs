@@ -7,10 +7,15 @@ use std::time::Duration;
 use bcode_model::{
     ProviderError, ProviderErrorCategory, ProviderRequestContext, ProviderRetryHint,
 };
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
+use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError, TypedServiceEndpoint};
 use bcode_provider_auth_models::{
     AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, AuthRefreshAttemptRequest, AuthRefreshAttemptResponse,
-    AuthRefreshBeginRequest, AuthRefreshBeginResponse, AuthRefreshCommitRequest, host_contract,
+    AuthRefreshBeginRequest, AuthRefreshCommitRequest,
+    host_contract::client::{
+        AbandonRefreshEndpoint, AbandonRefreshRequest, BeginRefreshEndpoint, BeginRefreshRequest,
+        CommitRefreshEndpoint, CommitRefreshRequest, DispatchRefreshEndpoint,
+        DispatchRefreshRequest,
+    },
 };
 use bmux_plugin_sdk::ServiceCancellation;
 use tokio::sync::oneshot;
@@ -37,57 +42,34 @@ fn reconnect() -> ProviderError {
     )
 }
 
-fn host_request(
-    invocation_id: &str,
-    operation: &str,
-    payload: serde_json::Value,
-) -> ServiceBridgeRequest {
-    ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
-        invocation_id: invocation_id.to_owned(),
-        request_id: format!("{invocation_id}-{operation}"),
-        route_id: None,
-        interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
-        operation: operation.to_owned(),
-        payload,
-    })
+/// The error of a refresh that the host did not go on with.
+fn refused(error: NestedServiceError) -> ProviderError {
+    match error {
+        NestedServiceError::Failed { code, message } => {
+            provider_error(code, ProviderErrorCategory::Auth, message)
+        }
+        NestedServiceError::Cancelled => cancelled_refresh(),
+        NestedServiceError::Unsupported => reconnect(),
+        NestedServiceError::Host(_) => provider_error(
+            "token_refresh_requires_reconnect",
+            ProviderErrorCategory::Auth,
+            "credential refresh custody transport failed; reconnect this auth profile",
+        ),
+    }
 }
 
-fn admit_refresh<H>(
+async fn admit_refresh(
     begin: AuthRefreshBeginRequest,
-    invocation_id: &str,
-    host: &mut H,
-) -> Result<AuthRefreshCommitRequest, ProviderError>
-where
-    H: FnMut(ServiceBridgeRequest) -> Result<ServiceBridgeResponse, ProviderError>,
-{
+    host: &InvocationHostPort,
+) -> Result<AuthRefreshCommitRequest, ProviderError> {
     begin.validate().map_err(|_| reconnect())?;
-    let response = match host(host_request(
-        invocation_id,
-        host_contract::OP_BEGIN_REFRESH.as_str(),
-        serde_json::to_value(host_contract::client::BeginRefreshRequest {
-            request: begin.clone(),
-        })
-        .map_err(|_| reconnect())?,
-    ))? {
-        ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Failed {
-            code,
-            message,
-        }) => {
-            return Err(provider_error(code, ProviderErrorCategory::Auth, message));
-        }
-        ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Cancelled) => {
-            return Err(cancelled_refresh());
-        }
-        response @ ServiceBridgeResponse::Service(_) => response,
+    let request = BeginRefreshRequest {
+        request: begin.clone(),
     };
-    let ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Responded {
-        payload,
-    }) = response
-    else {
-        return Err(reconnect());
-    };
-    let admitted: AuthRefreshBeginResponse =
-        serde_json::from_value(payload).map_err(|_| reconnect())?;
+    let admitted = host
+        .invoke::<BeginRefreshEndpoint>(&request)
+        .await
+        .map_err(refused)?;
     if admitted.schema_version != AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION {
         return Err(reconnect());
     }
@@ -149,7 +131,7 @@ impl DispatchGate {
 async fn run_exchange<T, F>(
     cancellation: &ServiceCancellation,
     exchange: impl FnOnce(DispatchGate) -> F,
-    dispatch: impl FnOnce() -> Result<(), ProviderError>,
+    dispatch: impl Future<Output = Result<(), ProviderError>>,
 ) -> (bool, Result<T, ProviderError>)
 where
     F: Future<Output = Result<T, ProviderError>>,
@@ -163,7 +145,7 @@ where
         () = &mut cancelled => return (false, Err(cancelled_refresh())),
         Ok(allow) = connected => allow,
     };
-    if let Err(error) = dispatch() {
+    if let Err(error) = dispatch.await {
         return (false, Err(error));
     }
     if allow.send(()).is_err() {
@@ -222,37 +204,18 @@ fn ambiguous_failure(error: ProviderError) -> ProviderError {
 }
 
 /// Report one step of an admitted attempt to the host.
-fn attempt_request<H>(
-    host: &mut H,
-    invocation_id: &str,
-    operation: &str,
-    payload: Result<serde_json::Value, serde_json::Error>,
+async fn report_step<E>(
+    host: &InvocationHostPort,
+    request: &E::Request,
 ) -> Result<(), ProviderError>
 where
-    H: FnMut(ServiceBridgeRequest) -> Result<ServiceBridgeResponse, ProviderError>,
+    E: TypedServiceEndpoint<Response = AuthRefreshAttemptResponse>,
 {
-    match host(host_request(
-        invocation_id,
-        operation,
-        payload.map_err(|_| reconnect())?,
-    ))? {
-        ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Responded { payload },
-        ) if serde_json::from_value::<AuthRefreshAttemptResponse>(payload.clone()).is_ok_and(
-            |response| response.schema_version == AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
-        ) =>
-        {
-            Ok(())
-        }
-        ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Failed {
-            code,
-            message,
-        }) => Err(provider_error(code, ProviderErrorCategory::Auth, message)),
-        ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Cancelled) => {
-            Err(cancelled_refresh())
-        }
-        ServiceBridgeResponse::Service(_) => Err(reconnect()),
+    let answer = host.invoke::<E>(request).await.map_err(refused)?;
+    if answer.schema_version != AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION {
+        return Err(reconnect());
     }
+    Ok(())
 }
 
 /// The refresh to admit when the `ChatGPT` credentials expired; `None` when they are usable.
@@ -331,17 +294,15 @@ fn due_refresh(
 /// a `backoff`: the retry either works or is refused. Any other outcome keeps the fence until the
 /// user signs in again. No newly rotated credential is returned until its commit is
 /// acknowledged.
-pub async fn refresh<H, E, F>(
+pub async fn refresh<E, F>(
     settings: Settings,
     context: &ProviderRequestContext,
-    invocation_id: &str,
     cancellation: &ServiceCancellation,
     backoff: &RefreshBackoff,
-    mut host: H,
+    host: &InvocationHostPort,
     exchange: E,
 ) -> Result<Refreshed, ProviderError>
 where
-    H: FnMut(ServiceBridgeRequest) -> Result<ServiceBridgeResponse, ProviderError>,
     E: FnOnce(Settings, DispatchGate) -> F,
     F: Future<Output = Result<(Settings, Option<RefreshedChatGptAuth>), ProviderError>>,
 {
@@ -360,7 +321,7 @@ where
             provider_error(SERVER_ERROR, ProviderErrorCategory::Overloaded, ""),
         ));
     }
-    let mut commit = admit_refresh(begin, invocation_id, &mut host)?;
+    let mut commit = admit_refresh(begin, host).await?;
     let attempt = AuthRefreshAttemptRequest {
         schema_version: commit.schema_version,
         provider_id: commit.provider_id.clone(),
@@ -368,19 +329,13 @@ where
         attempt: commit.attempt.clone(),
     };
     let original = settings.clone();
+    let dispatch = DispatchRefreshRequest {
+        request: attempt.clone(),
+    };
     let (dispatched, outcome) = run_exchange(
         cancellation,
         |gate| exchange(settings, gate),
-        || {
-            attempt_request(
-                &mut host,
-                invocation_id,
-                host_contract::OP_DISPATCH_REFRESH.as_str(),
-                serde_json::to_value(host_contract::client::DispatchRefreshRequest {
-                    request: attempt.clone(),
-                }),
-            )
-        },
+        report_step::<DispatchRefreshEndpoint>(host, &dispatch),
     )
     .await;
     let unused = match &outcome {
@@ -403,12 +358,8 @@ where
     if unused {
         // If this fails, an attempt that sent nothing expires by itself and a refused one stays
         // fenced. Either way the reason why the exchange failed is what the user needs.
-        let _ = attempt_request(
-            &mut host,
-            invocation_id,
-            host_contract::OP_ABANDON_REFRESH.as_str(),
-            serde_json::to_value(host_contract::client::AbandonRefreshRequest { request: attempt }),
-        );
+        let abandon = AbandonRefreshRequest { request: attempt };
+        let _ = report_step::<AbandonRefreshEndpoint>(host, &abandon).await;
     }
     let (settings, rotated) = match outcome {
         Ok((settings, Some(rotated))) => (settings, rotated),
@@ -430,16 +381,11 @@ where
     ]);
     commit.validate().map_err(|_| reconnect())?;
     // Do not check cancellation here: a completed rotation must be durably committed first.
-    let response = host(host_request(
-        invocation_id,
-        host_contract::OP_COMMIT_REFRESH.as_str(),
-        serde_json::to_value(host_contract::client::CommitRefreshRequest {
-            request: commit.clone(),
-        })
-        .map_err(|_| reconnect())?,
-    ))?;
-    credential_update_result(response, &commit.credentials.keys().cloned().collect())?;
-    Ok((settings, Some(commit.credentials)))
+    let expected = commit.credentials.keys().cloned().collect();
+    let request = CommitRefreshRequest { request: commit };
+    let stored = host.invoke::<CommitRefreshEndpoint>(&request).await;
+    credential_update_result(stored, &expected)?;
+    Ok((settings, Some(request.request.credentials)))
 }
 
 #[cfg(test)]

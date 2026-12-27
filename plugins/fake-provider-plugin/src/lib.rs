@@ -29,9 +29,7 @@ use bcode_model::{
     ToolChoice, ValidateConfigRequest, ValidateConfigResponse,
 };
 use bcode_model_provider_runtime::ProviderOutputPositionAllocator;
-use bcode_plugin_sdk::{
-    PluginError, ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse, activation,
-};
+use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError, PluginError, activation};
 use bmux_plugin_sdk::ServiceCancellation;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
@@ -311,16 +309,18 @@ fn fake_auth_contribution() -> bcode_provider_auth_models::AuthProviderContribut
     }
 }
 
-/// Persist a refreshed credential through the host-owned `provider-auth/v1` bridge.
+/// Persist a refreshed credential in the host's custody.
 ///
 /// Mirrors what a real provider does after rotating an OAuth token mid-turn: the plugin never
 /// touches the vault; it submits canonical credential IDs and the host binds ownership.
-fn persist_fake_refreshed_token(
-    bridge: &ServiceBridge,
+async fn persist_fake_refreshed_token(
+    host: &InvocationHostPort,
     request: &ModelTurnRequest,
     access_token: &str,
 ) -> Result<(), ProviderError> {
-    use bcode_provider_auth_models::host_contract;
+    use bcode_provider_auth_models::host_contract::client::{
+        UpdateCredentialsEndpoint, UpdateCredentialsRequest,
+    };
     let Some(profile) = request
         .provider_context
         .auth
@@ -331,7 +331,7 @@ fn persist_fake_refreshed_token(
             "refreshed credentials require an owned auth profile",
         ));
     };
-    let payload = serde_json::to_value(host_contract::client::UpdateCredentialsRequest {
+    let update = UpdateCredentialsRequest {
         request: bcode_provider_auth_models::AuthCredentialUpdateRequest {
             schema_version: bcode_provider_auth_models::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
             provider_id: FAKE_AUTH_PROVIDER_ID.to_owned(),
@@ -344,32 +344,14 @@ fn persist_fake_refreshed_token(
                 ),
             ]),
         },
-    })
-    .map_err(|error| fake_persist_error(format!("encode credential update: {error}")))?;
-    let response = bridge
-        .request(&ServiceBridgeRequest::InvokeService(
-            bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: request.turn_id.clone(),
-                request_id: format!("{}-credential-refresh", request.turn_id),
-                route_id: None,
-                interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
-                operation: host_contract::OP_UPDATE_CREDENTIALS.as_str().to_owned(),
-                payload,
-            },
-        ))
-        .map_err(|error| fake_persist_error(format!("host credential update failed: {error}")))?;
-    match response {
-        ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Responded { .. },
-        ) => Ok(()),
-        ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Failed {
-            code,
-            message,
-        }) => Err(fake_persist_error(format!(
+    };
+    match host.invoke::<UpdateCredentialsEndpoint>(&update).await {
+        Ok(_) => Ok(()),
+        Err(NestedServiceError::Failed { code, message }) => Err(fake_persist_error(format!(
             "host credential update failed ({code}): {message}"
         ))),
-        other @ ServiceBridgeResponse::Service(_) => Err(fake_persist_error(format!(
-            "unexpected host credential update response: {other:?}"
+        Err(error) => Err(fake_persist_error(format!(
+            "host credential update failed: {error}"
         ))),
     }
 }
@@ -759,7 +741,7 @@ impl FakeProviderPlugin {
     #[allow(clippy::too_many_lines)]
     async fn begin_turn(
         &self,
-        bridge: &ServiceBridge,
+        host: &InvocationHostPort,
         state_root: Option<&std::path::Path>,
         request: &ModelTurnRequest,
     ) -> author::Result<(u64, FakeTurn)> {
@@ -787,12 +769,7 @@ impl FakeProviderPlugin {
             .settings
             .get(FAKE_PERSIST_REFRESHED_TOKEN_SETTING)
         {
-            let (bridge, request, access_token) =
-                (bridge.clone(), request.clone(), access_token.clone());
-            let persisted = self
-                .on_worker(move || persist_fake_refreshed_token(&bridge, &request, &access_token))
-                .await
-                .unwrap_or_else(|| Err(fake_persist_error("fake provider is shutting down")));
+            let persisted = persist_fake_refreshed_token(host, request, access_token).await;
             if let Err(error) = persisted {
                 return Ok(self.begin_error_turn(error));
             }
@@ -913,13 +890,13 @@ impl FakeProviderPlugin {
     /// terminal event or `cancellation` fires. The turn is released as this call unwinds.
     async fn serve_turn(
         &self,
-        bridge: &ServiceBridge,
+        host: &InvocationHostPort,
         state_root: Option<&std::path::Path>,
         request: &ModelTurnRequest,
         events: &TurnEvents,
         cancellation: &ServiceCancellation,
     ) -> author::Result<RunTurnResponse> {
-        let (turn_key, turn) = self.begin_turn(bridge, state_root, request).await?;
+        let (turn_key, turn) = self.begin_turn(host, state_root, request).await?;
         let _release = ReleaseTurn {
             state: &self.state,
             turn_key,
@@ -3429,11 +3406,11 @@ impl ModelProvider for FakeProviderPlugin {
         cancellation: ServiceCancellation,
     ) -> author::Result<RunTurnResponse> {
         request.enforce_prompt_cache_mode();
-        // A call without a host has no state root and no bridge, which says so when used.
-        let (config, bridge) = bcode_plugin_sdk::definition::product_invocation(cx)
-            .map_or_default(|invocation| (invocation.config, invocation.bridge));
+        // A call without a host has no state root and no credential custody, which says so when used.
+        let (config, host) = bcode_plugin_sdk::definition::product_invocation(cx)
+            .map_or_default(|invocation| (invocation.config, invocation.host));
         self.serve_turn(
-            &bridge,
+            &host,
             config.state_root.as_deref(),
             &request,
             &events,

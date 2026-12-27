@@ -9,10 +9,14 @@ use crate::{
     custody_storage::{AuthCustodyStorage, AuthRefreshIntent, CustodyStorageError},
     lifecycle::AuthVaultLifecycleError,
 };
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
+use bcode_provider_auth_models::host_contract::client::{
+    AbandonRefreshEndpoint, BeginRefreshEndpoint, CommitRefreshEndpoint, DispatchRefreshEndpoint,
+};
 use bcode_provider_auth_models::{
     AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, AuthCredentialUpdateResponse, AuthRefreshAttemptRequest,
     AuthRefreshAttemptResponse, AuthRefreshBeginRequest, AuthRefreshBeginResponse,
-    AuthRefreshCommitRequest, host_contract,
+    AuthRefreshCommitRequest,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize as _;
@@ -329,21 +333,15 @@ pub fn resolve_refresh_service_request_with_custody<'registry>(
     runtime: &bcode_config::RuntimeAuthSubscriptions,
     caller_plugin_id: &str,
     registered_provider: impl FnOnce(&str) -> Option<RegisteredAuthProviderOwner<'registry>>,
-    request: bcode_tool::ToolInvocationServiceRequest,
+    call: &NestedCall,
     custody: Option<&dyn AuthCredentialCustody>,
-) -> bcode_tool::ToolInvocationServiceResolution {
-    use bcode_tool::ToolInvocationServiceResolution as Resolution;
-    if request.interface_id != host_contract::INTERFACE_ID_STR
-        || !is_refresh_operation(&request.operation)
-    {
-        return Resolution::Unsupported;
+) -> ServiceOutcome {
+    if !is_refresh_operation(call) {
+        return ServiceOutcome::Unsupported;
     }
-    let operation = decode_operation(&request.operation, request.payload);
+    let operation = read_operation(call);
     let Some(operation) = operation else {
-        return Resolution::Failed {
-            code: "invalid_request".into(),
-            message: "invalid credential refresh request".into(),
-        };
+        return ServiceOutcome::failed("invalid_request", "invalid credential refresh request");
     };
     let (provider_id, profile) = match &operation {
         RefreshOperation::Begin(value) => (&value.provider_id, &value.profile),
@@ -353,16 +351,16 @@ pub fn resolve_refresh_service_request_with_custody<'registry>(
         RefreshOperation::Commit(value) => (&value.provider_id, &value.profile),
     };
     let Some(registered) = registered_provider(provider_id) else {
-        return Resolution::Failed {
-            code: "auth_provider_unregistered".into(),
-            message: "authentication provider is not registered".into(),
-        };
+        return ServiceOutcome::failed(
+            "auth_provider_unregistered",
+            "authentication provider is not registered",
+        );
     };
     if registered.plugin_id != caller_plugin_id {
-        return Resolution::Failed {
-            code: "auth_owner_mismatch".into(),
-            message: "authentication provider is owned by another plugin".into(),
-        };
+        return ServiceOutcome::failed(
+            "auth_owner_mismatch",
+            "authentication provider is owned by another plugin",
+        );
     }
     let Ok(resolved) = crate::resolve_auth_provider_profile(
         config,
@@ -371,86 +369,87 @@ pub fn resolve_refresh_service_request_with_custody<'registry>(
         Some(profile),
         runtime,
     ) else {
-        return Resolution::Failed {
-            code: "auth_profile_unavailable".into(),
-            message: "credential refresh profile is unavailable".into(),
-        };
+        return ServiceOutcome::failed(
+            "auth_profile_unavailable",
+            "credential refresh profile is unavailable",
+        );
     };
     let Some(method) = registered
         .methods
         .iter()
         .find(|method| Some(method.method_id()) == resolved.profile.scheme.as_deref())
     else {
-        return Resolution::Failed {
-            code: "auth_profile_unavailable".into(),
-            message: "credential refresh method is unavailable".into(),
-        };
+        return ServiceOutcome::failed(
+            "auth_profile_unavailable",
+            "credential refresh method is unavailable",
+        );
     };
     let result = if let Some(custody) = custody {
         match operation {
             RefreshOperation::Begin(value) => custody
                 .begin_refresh(&resolved, value)
-                .and_then(|value| serde_json::to_value(value).map_err(|_| unavailable())),
+                .map(|value| ServiceOutcome::answer::<BeginRefreshEndpoint>(&value)),
             RefreshOperation::Dispatch(value) => custody
                 .dispatch_refresh(&resolved, value)
-                .and_then(|value| serde_json::to_value(value).map_err(|_| unavailable())),
+                .map(|value| ServiceOutcome::answer::<DispatchRefreshEndpoint>(&value)),
             RefreshOperation::Abandon(value) => custody
                 .abandon_refresh(&resolved, value)
-                .and_then(|value| serde_json::to_value(value).map_err(|_| unavailable())),
+                .map(|value| ServiceOutcome::answer::<AbandonRefreshEndpoint>(&value)),
             RefreshOperation::Commit(value) => custody
                 .commit_refresh(&resolved, value)
-                .and_then(|value| serde_json::to_value(value).map_err(|_| unavailable())),
+                .map(|value| ServiceOutcome::answer::<CommitRefreshEndpoint>(&value)),
         }
     } else {
         native::resolve(&resolved, method, operation)
     };
     match result {
-        Ok(payload) => Resolution::Responded { payload },
-        Err(AuthVaultLifecycleError::RefreshUnsupported) => Resolution::Failed { code: "auth_refresh_unavailable".into(), message: "durable refresh coordination is unavailable".into() },
-        Err(AuthVaultLifecycleError::RefreshStale) => Resolution::Failed { code: "auth_refresh_stale".into(), message: "credential snapshot changed; reload before retrying".into() },
-        Err(AuthVaultLifecycleError::VaultBusy) => Resolution::Failed { code: "auth_refresh_busy".into(), message: "the credential vault is busy with another credential operation; retry".into() },
-        Err(_) => Resolution::Failed { code: "auth_refresh_blocked".into(), message: "an earlier credential refresh of this auth profile is still running or did not finish; retry, and sign in to the profile again if it persists".into() },
+        Ok(answer) => answer,
+        Err(AuthVaultLifecycleError::RefreshUnsupported) => ServiceOutcome::failed(
+            "auth_refresh_unavailable",
+            "durable refresh coordination is unavailable",
+        ),
+        Err(AuthVaultLifecycleError::RefreshStale) => ServiceOutcome::failed(
+            "auth_refresh_stale",
+            "credential snapshot changed; reload before retrying",
+        ),
+        Err(AuthVaultLifecycleError::VaultBusy) => ServiceOutcome::failed(
+            "auth_refresh_busy",
+            "the credential vault is busy with another credential operation; retry",
+        ),
+        Err(_) => ServiceOutcome::failed(
+            "auth_refresh_blocked",
+            "an earlier credential refresh of this auth profile is still running or did not finish; retry, and sign in to the profile again if it persists",
+        ),
     }
 }
 
-/// Whether `operation` belongs to the refresh protocol.
-pub(super) fn is_refresh_operation(operation: &str) -> bool {
-    [
-        host_contract::OP_BEGIN_REFRESH,
-        host_contract::OP_DISPATCH_REFRESH,
-        host_contract::OP_ABANDON_REFRESH,
-        host_contract::OP_COMMIT_REFRESH,
-    ]
-    .iter()
-    .any(|known| known.as_str() == operation)
+/// Whether `call` belongs to the refresh protocol.
+pub(super) fn is_refresh_operation(call: &NestedCall) -> bool {
+    call.names::<BeginRefreshEndpoint>()
+        || call.names::<DispatchRefreshEndpoint>()
+        || call.names::<AbandonRefreshEndpoint>()
+        || call.names::<CommitRefreshEndpoint>()
 }
 
-/// Read one valid refresh call, as the JSON invocation bridge carries it.
-fn decode_operation(operation: &str, payload: serde_json::Value) -> Option<RefreshOperation> {
-    use host_contract::client;
-    if operation == host_contract::OP_BEGIN_REFRESH.as_str() {
-        serde_json::from_value::<client::BeginRefreshRequest>(payload)
-            .ok()
-            .map(|call| call.request)
+/// Read one valid refresh call.
+fn read_operation(call: &NestedCall) -> Option<RefreshOperation> {
+    if let Some(call) = call.read::<BeginRefreshEndpoint>() {
+        return Some(call.request)
             .filter(|value| value.validate().is_ok())
-            .map(RefreshOperation::Begin)
-    } else if operation == host_contract::OP_DISPATCH_REFRESH.as_str() {
-        serde_json::from_value::<client::DispatchRefreshRequest>(payload)
-            .ok()
-            .map(|call| call.request)
-            .filter(|value| value.validate().is_ok())
-            .map(RefreshOperation::Dispatch)
-    } else if operation == host_contract::OP_ABANDON_REFRESH.as_str() {
-        serde_json::from_value::<client::AbandonRefreshRequest>(payload)
-            .ok()
-            .map(|call| call.request)
-            .filter(|value| value.validate().is_ok())
-            .map(RefreshOperation::Abandon)
-    } else {
-        serde_json::from_value::<client::CommitRefreshRequest>(payload)
-            .ok()
-            .map(|call| call.request)
-            .filter(|value| value.validate().is_ok())
-            .map(RefreshOperation::Commit)
+            .map(RefreshOperation::Begin);
     }
+    if let Some(call) = call.read::<DispatchRefreshEndpoint>() {
+        return Some(call.request)
+            .filter(|value| value.validate().is_ok())
+            .map(RefreshOperation::Dispatch);
+    }
+    if let Some(call) = call.read::<AbandonRefreshEndpoint>() {
+        return Some(call.request)
+            .filter(|value| value.validate().is_ok())
+            .map(RefreshOperation::Abandon);
+    }
+    call.read::<CommitRefreshEndpoint>()
+        .map(|call| call.request)
+        .filter(|value| value.validate().is_ok())
+        .map(RefreshOperation::Commit)
 }

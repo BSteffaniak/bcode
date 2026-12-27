@@ -551,12 +551,12 @@ async fn stream(
             bcode_model::contract::OP_RUN_TURN.as_str(),
             payload,
             PluginInvocationScope::session(request.session_id.to_string()),
-            Some(super::server_model_provider_bridge(
+            Some(super::provider_turn_host::bridge(
                 state.plugins.clone(),
                 state.session_config(request.session_id.into()).await,
                 state.optional_judgement.invalidation_handle(),
-                &request.turn_id,
                 provider,
+                None,
             )),
         ),
     )

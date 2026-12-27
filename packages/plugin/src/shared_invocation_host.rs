@@ -146,6 +146,9 @@ impl bcode_plugin_sdk::InvocationHost for AuthorizedHost {
     }
 
     fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        if self.cancellation.is_cancelled() {
+            return Box::pin(std::future::ready(ServiceOutcome::Cancelled));
+        }
         self.host().call_service(call)
     }
 

@@ -1,6 +1,7 @@
 //! What each kind of invocation may call, and how its calls are answered.
 use super::*;
 use bcode_plugin_sdk::background_job::host_contract;
+use bcode_provider_auth_models::host_contract as provider_auth;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PROMPT: Duration = Duration::from_secs(5);
@@ -38,6 +39,13 @@ fn each_kind_of_invocation_reaches_only_its_own_services() {
             Service::CredentialGrants,
             call(grants::INTERFACE_ID_STR, grants::OP_READ.as_str()),
         ),
+        (
+            Service::ProviderAuth,
+            call(
+                provider_auth::INTERFACE_ID_STR,
+                provider_auth::OP_UPDATE_CREDENTIALS.as_str(),
+            ),
+        ),
     ];
     for (caller, offered) in [
         (Caller::Tool, &[Service::Judgement, Service::ModelHost][..]),
@@ -55,6 +63,7 @@ fn each_kind_of_invocation_reaches_only_its_own_services() {
         ),
         (Caller::Review, &[Service::Judgement]),
         (Caller::Advisory, &[Service::Judgement]),
+        (Caller::ProviderTurn, &[Service::ProviderAuth]),
     ] {
         for (service, call) in &calls {
             let expected = offered.contains(service).then_some(*service);

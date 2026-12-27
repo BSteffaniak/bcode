@@ -2,10 +2,14 @@ use super::*;
 use crate::tests::read_http_request;
 use bcode_model::{ProviderAuthContext, ProviderAuthCredential};
 use bcode_model_provider_runtime::ProviderRuntime;
+use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
+use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceOutcome};
 use bcode_provider_auth::{
     ResolvedAuthProfile, lifecycle::AuthVaultLifecycle, operations::RegisteredAuthProviderOwner,
 };
-use bcode_tool::ToolInvocationServiceResolution as Resolution;
+use bcode_provider_auth_models::{
+    AuthCredentialUpdateResponse, AuthRefreshBeginResponse, host_contract,
+};
 use std::io::Write as _;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,40 +101,44 @@ impl Host {
         self.with_vault(|vault| vault.read().ok())
     }
 
-    fn call(&self, request: ServiceBridgeRequest) -> ServiceBridgeResponse {
-        let ServiceBridgeRequest::InvokeService(request) = request;
-        let settles = [
-            host_contract::OP_COMMIT_REFRESH,
-            host_contract::OP_ABANDON_REFRESH,
-        ]
-        .iter()
-        .any(|operation| operation.as_str() == request.operation)
+    fn call(&self, call: &NestedCall) -> ServiceOutcome {
+        let settles = (call.names::<CommitRefreshEndpoint>()
+            || call.names::<AbandonRefreshEndpoint>())
             && self.dispatched.swap(false, Ordering::SeqCst);
         if self.cancellation.is_cancelled() && !settles {
-            return ServiceBridgeResponse::Service(Resolution::Cancelled);
+            return ServiceOutcome::Cancelled;
         }
-        if request.operation == host_contract::OP_DISPATCH_REFRESH.as_str() {
+        if call.names::<DispatchRefreshEndpoint>() {
             self.dispatched.store(true, Ordering::SeqCst);
         }
         self.calls
             .lock()
             .expect("calls")
-            .push(request.operation.clone());
+            .push(call.operation.clone());
         let methods = [crate::openai_browser_auth_method()];
-        ServiceBridgeResponse::Service(
-            bcode_provider_auth::operations::resolve_refresh_service_request_with_custody(
-                &self.config,
-                &bcode_config::RuntimeAuthSubscriptions::default(),
-                PLUGIN,
-                |_| {
-                    Some(RegisteredAuthProviderOwner {
-                        plugin_id: PLUGIN,
-                        methods: &methods,
-                    })
-                },
-                request,
-                None,
-            ),
+        bcode_provider_auth::operations::resolve_refresh_service_request_with_custody(
+            &self.config,
+            &bcode_config::RuntimeAuthSubscriptions::default(),
+            PLUGIN,
+            |_| {
+                Some(RegisteredAuthProviderOwner {
+                    plugin_id: PLUGIN,
+                    methods: &methods,
+                })
+            },
+            call,
+            None,
+        )
+    }
+
+    /// The port of a turn this host serves.
+    ///
+    /// Its own cancellation stays open, as the settlement of the plugin host keeps it during a
+    /// dispatched attempt; [`Self::call`] refuses what a cancelled turn may not do.
+    fn port(&self) -> InvocationHostPort {
+        InvocationHostPort::serving(
+            Arc::new(self.clone()),
+            bcode_plugin_sdk::ServiceCancellation::default(),
         )
     }
 
@@ -149,17 +157,8 @@ impl Host {
         ProviderRuntime::new()
             .expect("runtime")
             .block_on(async move {
-                let host = |request| Ok(host.call(request));
-                refresh(
-                    settings,
-                    &context,
-                    "turn",
-                    &cancellation,
-                    &backoff,
-                    host,
-                    exchange,
-                )
-                .await
+                let host = host.port();
+                refresh(settings, &context, &cancellation, &backoff, &host, exchange).await
             })
             .expect("runtime")
     }
@@ -176,6 +175,12 @@ impl Host {
 
     fn calls(&self) -> Vec<String> {
         std::mem::take(&mut self.calls.lock().expect("calls"))
+    }
+}
+
+impl InvocationHost for Host {
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        Box::pin(std::future::ready(self.call(&call)))
     }
 }
 
@@ -513,14 +518,10 @@ async fn a_turn_stopped_during_the_exchange_saves_the_rotation_through_the_plugi
         answer("200 OK", ROTATED),
     );
     *TOKEN_URL.lock().expect("token url") = Some(url);
-    let custody = host.clone();
-    let bridge = bcode_plugin::PluginInvocationBridge::new(move |request, cancellation| {
-        Ok(if cancellation.is_cancelled() {
-            ServiceBridgeResponse::Service(Resolution::Cancelled)
-        } else {
-            custody.call(request)
-        })
+    let bridge = bcode_plugin::PluginInvocationBridge::new(|_, _| {
+        Err("a provider turn has no other host services".to_owned())
     })
+    .with_host(Arc::new(host.clone()))
     .with_refresh_settlement();
     let mut request = crate::verification_turn_request(&bcode_model::VerifyModelRequest {
         model_id: "gpt-5".to_owned(),
@@ -641,30 +642,36 @@ fn a_sign_in_during_the_exchange_wins_over_its_result() {
     assert_eq!(host.read(), Some(credentials("third")));
 }
 
-fn responded(payload: serde_json::Value) -> ServiceBridgeResponse {
-    ServiceBridgeResponse::Service(Resolution::Responded { payload })
+/// Answers every call with the outcome its function gives.
+struct Answers<F>(F);
+
+impl<F: Fn(&NestedCall) -> ServiceOutcome + Send + Sync> InvocationHost for Answers<F> {
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        Box::pin(std::future::ready((self.0)(&call)))
+    }
 }
 
 /// Refresh against a host that answers with `answer`.
 fn refresh_answered(
     cancellation: ServiceCancellation,
-    answer: impl Fn(&str) -> serde_json::Value + Send + Sync + 'static,
+    answer: impl Fn(&NestedCall) -> ServiceOutcome + Send + Sync + 'static,
     exchange: impl FnOnce() + Send + 'static,
 ) -> Result<Refreshed, ProviderError> {
     let (settings, context) = turn("old");
     ProviderRuntime::new()
         .expect("runtime")
         .block_on(async move {
+            // The port of a dispatched attempt stays open when its turn is cancelled.
+            let host = InvocationHostPort::serving(
+                Arc::new(Answers(answer)),
+                bcode_plugin_sdk::ServiceCancellation::default(),
+            );
             refresh(
                 settings,
                 &context,
-                "turn",
                 &cancellation,
                 &RefreshBackoff::default(),
-                |request| {
-                    let ServiceBridgeRequest::InvokeService(request) = request;
-                    Ok(responded(answer(&request.operation)))
-                },
+                &host,
                 |settings, gate| async move {
                     gate.pass().await.expect("dispatched");
                     exchange();
@@ -676,27 +683,41 @@ fn refresh_answered(
         .expect("runtime")
 }
 
-fn acknowledged(operation: &str, updated: &[&str]) -> serde_json::Value {
-    let version = AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION;
-    if operation == host_contract::OP_BEGIN_REFRESH.as_str() {
-        serde_json::json!({"schema_version": version, "attempt": "host-attempt"})
-    } else if operation == host_contract::OP_COMMIT_REFRESH.as_str() {
-        serde_json::json!({"schema_version": version, "updated_credentials": updated})
+fn admitted(schema_version: u16, attempt: &str) -> ServiceOutcome {
+    ServiceOutcome::answer::<BeginRefreshEndpoint>(&AuthRefreshBeginResponse {
+        schema_version,
+        attempt: attempt.to_owned(),
+    })
+}
+
+fn acknowledged(call: &NestedCall, updated: &[&str]) -> ServiceOutcome {
+    let schema_version = AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION;
+    if call.names::<BeginRefreshEndpoint>() {
+        admitted(schema_version, "host-attempt")
+    } else if call.names::<CommitRefreshEndpoint>() {
+        ServiceOutcome::answer::<CommitRefreshEndpoint>(&AuthCredentialUpdateResponse {
+            schema_version,
+            updated_credentials: updated.iter().map(|&id| id.to_owned()).collect(),
+        })
     } else {
-        serde_json::json!({"schema_version": version})
+        ServiceOutcome::answer::<DispatchRefreshEndpoint>(&AuthRefreshAttemptResponse {
+            schema_version,
+        })
     }
 }
 
 #[test]
 fn refused_or_incompatible_admission_never_exchanges() {
-    for payload in [
-        serde_json::json!({}),
-        serde_json::json!({"schema_version": 0, "attempt": "host-attempt"}),
-        serde_json::json!({"schema_version": AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, "attempt": ""}),
+    for answer in [
+        ServiceOutcome::Responded {
+            response: Vec::new(),
+        },
+        admitted(0, "host-attempt"),
+        admitted(AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, ""),
     ] {
         let error = refresh_answered(
             ServiceCancellation::default(),
-            move |_| payload.clone(),
+            move |_| answer.clone(),
             || panic!("no exchange"),
         )
         .expect_err("admission rejected");
@@ -709,7 +730,7 @@ fn refused_or_incompatible_admission_never_exchanges() {
 fn unacknowledged_commit_never_delivers_rotated_credentials() {
     let error = refresh_answered(
         ServiceCancellation::default(),
-        |operation| acknowledged(operation, &["access_token"]),
+        |call| acknowledged(call, &["access_token"]),
         || (),
     )
     .expect_err("commit not acknowledged");
@@ -722,9 +743,9 @@ fn completed_rotation_commits_even_when_cancellation_arrives() {
     let cancel = cancellation.clone();
     let result = refresh_answered(
         cancellation,
-        |operation| {
+        |call| {
             acknowledged(
-                operation,
+                call,
                 &[
                     "access_token",
                     "refresh_token",

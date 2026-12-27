@@ -214,12 +214,12 @@ async fn check_one(
             Reason::InvalidRequest,
         );
     };
-    let bridge = server_model_provider_bridge(
+    let bridge = provider_turn_host::bridge(
         state.plugins.clone(),
         config.clone(),
         state.optional_judgement.invalidation_handle(),
-        &request.turn_id,
         &provider_id,
+        None,
     );
     let Ok(payload) = bcode_model::run_turn_payload(&request) else {
         return result(

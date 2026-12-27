@@ -10,10 +10,14 @@
 //!   the hold, whatever its outcome.
 //! * The hold ends by itself after [`SETTLEMENT_LIMIT`].
 
-use crate::PluginInvocationBridge;
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation};
-use bcode_provider_auth_models::host_contract;
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
+use bcode_plugin_sdk::definition::invocation_services::{Artifact, Exchange, HostAnswer};
+use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceCancellation, ServiceOutcome};
+use bcode_provider_auth_models::host_contract::client::{
+    AbandonRefreshEndpoint, CommitRefreshEndpoint, DispatchRefreshEndpoint,
+};
+use bcode_tool::{
+    ToolArtifactWriteResolution, ToolExchangeResolution, ToolInvocationInputResolution,
+};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,27 +32,15 @@ enum Step {
 }
 
 impl Step {
-    fn of(call: &ToolInvocationServiceRequest) -> Option<Self> {
-        use host_contract::client;
-        if call.interface_id != host_contract::INTERFACE_ID_STR {
-            return None;
+    fn of(call: &NestedCall) -> Option<Self> {
+        if let Some(call) = call.read::<DispatchRefreshEndpoint>() {
+            return Some(Self::Dispatch(call.request.attempt));
         }
-        let payload = call.payload.clone();
-        if call.operation == host_contract::OP_DISPATCH_REFRESH.as_str() {
-            serde_json::from_value::<client::DispatchRefreshRequest>(payload)
-                .ok()
-                .map(|call| Self::Dispatch(call.request.attempt))
-        } else if call.operation == host_contract::OP_ABANDON_REFRESH.as_str() {
-            serde_json::from_value::<client::AbandonRefreshRequest>(payload)
-                .ok()
-                .map(|call| Self::Settle(call.request.attempt))
-        } else if call.operation == host_contract::OP_COMMIT_REFRESH.as_str() {
-            serde_json::from_value::<client::CommitRefreshRequest>(payload)
-                .ok()
-                .map(|call| Self::Settle(call.request.attempt))
-        } else {
-            None
+        if let Some(call) = call.read::<AbandonRefreshEndpoint>() {
+            return Some(Self::Settle(call.request.attempt));
         }
+        call.read::<CommitRefreshEndpoint>()
+            .map(|call| Self::Settle(call.request.attempt))
     }
 }
 
@@ -110,39 +102,13 @@ impl RefreshSettlement {
         }))
     }
 
-    /// Serve one request of the invocation through `bridge`.
-    ///
-    /// # Errors
-    /// Returns the error of the bridge's handler.
-    pub fn request(
-        &self,
-        bridge: &PluginInvocationBridge,
-        request: ServiceBridgeRequest,
-    ) -> Result<ServiceBridgeResponse, String> {
-        let ServiceBridgeRequest::InvokeService(call) = &request;
-        match Step::of(call) {
-            Some(Step::Dispatch(attempt)) if self.hold(&attempt) => {
-                let answer = bridge.request(request, self.requested.clone());
-                if !matches!(
-                    answer,
-                    Ok(ServiceBridgeResponse::Service(
-                        ToolInvocationServiceResolution::Responded { .. }
-                    ))
-                ) {
-                    self.release();
-                }
-                answer
-            }
-            Some(Step::Settle(attempt)) if self.holds(&attempt) => {
-                let answer = bridge.request(request, self.delivered.clone());
-                self.release();
-                answer
-            }
-            _ if self.requested.is_cancelled() => Ok(ServiceBridgeResponse::Service(
-                ToolInvocationServiceResolution::Cancelled,
-            )),
-            _ => bridge.request(request, self.requested.clone()),
-        }
+    /// `host` as the invocation reaches it: closed by the caller's cancellation, but for what
+    /// settles an open attempt.
+    pub fn host(self: &Arc<Self>, host: Arc<dyn InvocationHost>) -> Arc<dyn InvocationHost> {
+        Arc::new(SettlingHost {
+            settlement: Arc::clone(self),
+            host,
+        })
     }
 
     /// Hold cancellation back for `attempt`, unless it was already requested.
@@ -193,57 +159,195 @@ impl RefreshSettlement {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+/// Releases the hold of an attempt when its call ends, however it ends.
+struct Release(Option<Arc<RefreshSettlement>>);
 
-    fn step(operation: &bmux_plugin_sdk::OperationId, attempt: &str) -> ServiceBridgeRequest {
-        let mut request = serde_json::json!({
-            "schema_version": 1,
-            "provider_id": "example",
-            "profile": "one",
-            "attempt": attempt,
-        });
-        if operation.as_str() == host_contract::OP_COMMIT_REFRESH.as_str() {
-            request["credentials"] = serde_json::json!({"refresh_token": "rotated"});
+impl Release {
+    fn of(settlement: &Arc<RefreshSettlement>) -> Self {
+        Self(Some(Arc::clone(settlement)))
+    }
+
+    /// Keep the hold beyond the call.
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        if let Some(settlement) = &self.0 {
+            settlement.release();
         }
-        ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
-            invocation_id: "turn".to_owned(),
-            request_id: "refresh".to_owned(),
-            route_id: None,
-            interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
-            operation: operation.as_str().to_owned(),
-            payload: serde_json::json!({ "request": request }),
+    }
+}
+
+struct SettlingHost {
+    settlement: Arc<RefreshSettlement>,
+    host: Arc<dyn InvocationHost>,
+}
+
+impl SettlingHost {
+    /// The answer of the host, or `cancelled` once the caller cancelled the invocation.
+    fn unless_cancelled<T: Send + 'static>(
+        &self,
+        cancelled: T,
+        ask: impl FnOnce(&dyn InvocationHost) -> HostAnswer<T>,
+    ) -> HostAnswer<T> {
+        if self.settlement.requested.is_cancelled() {
+            return Box::pin(std::future::ready(cancelled));
+        }
+        ask(&*self.host)
+    }
+}
+
+impl InvocationHost for SettlingHost {
+    fn write_artifact(&self, artifact: Artifact) -> HostAnswer<ToolArtifactWriteResolution> {
+        self.unless_cancelled(ToolArtifactWriteResolution::Cancelled, |host| {
+            host.write_artifact(artifact)
         })
     }
 
-    /// A bridge that refuses calls whose cancellation was requested, and counts the others.
-    fn bridge() -> (PluginInvocationBridge, Arc<AtomicUsize>) {
-        let served = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&served);
-        let bridge = PluginInvocationBridge::new(move |_, cancellation| {
-            Ok(ServiceBridgeResponse::Service(
-                if cancellation.is_cancelled() {
-                    ToolInvocationServiceResolution::Cancelled
-                } else {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    ToolInvocationServiceResolution::Responded {
-                        payload: serde_json::Value::Null,
-                    }
-                },
-            ))
-        });
-        (bridge, served)
+    fn receive_input(
+        &self,
+        timeout: Option<Duration>,
+    ) -> HostAnswer<ToolInvocationInputResolution> {
+        self.unless_cancelled(ToolInvocationInputResolution::Cancelled, |host| {
+            host.receive_input(timeout)
+        })
     }
 
-    fn served(answer: &Result<ServiceBridgeResponse, String>) -> bool {
-        matches!(
+    fn exchange(&self, exchange: Exchange) -> HostAnswer<ToolExchangeResolution> {
+        self.unless_cancelled(ToolExchangeResolution::Cancelled, |host| {
+            host.exchange(exchange)
+        })
+    }
+
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        match Step::of(&call) {
+            Some(Step::Dispatch(attempt)) if self.settlement.hold(&attempt) => {
+                let hold = Release::of(&self.settlement);
+                let answer = self.host.call_service(call);
+                Box::pin(async move {
+                    let answer = answer.await;
+                    if matches!(answer, ServiceOutcome::Responded { .. }) {
+                        hold.keep();
+                    }
+                    answer
+                })
+            }
+            Some(Step::Settle(attempt)) if self.settlement.holds(&attempt) => {
+                let hold = Release::of(&self.settlement);
+                let answer = self.host.call_service(call);
+                Box::pin(async move {
+                    let answer = answer.await;
+                    drop(hold);
+                    answer
+                })
+            }
+            _ => self.unless_cancelled(ServiceOutcome::Cancelled, |host| host.call_service(call)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcode_provider_auth_models::host_contract::{self, client};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn step(operation: &bmux_plugin_sdk::OperationId, attempt: &str) -> NestedCall {
+        use bcode_provider_auth_models::{
+            AuthCredentialUpdateRequest, AuthRefreshAttemptRequest, AuthRefreshBeginRequest,
+            AuthRefreshCommitRequest,
+        };
+        let named = || AuthRefreshAttemptRequest {
+            schema_version: 1,
+            provider_id: "example".into(),
+            profile: "one".into(),
+            attempt: attempt.into(),
+        };
+        let AuthRefreshAttemptRequest {
+            schema_version,
+            provider_id,
+            profile,
+            attempt,
+        } = named();
+        let credentials = BTreeMap::from([("refresh_token".to_owned(), Some("rotated".into()))]);
+        let operation = operation.as_str();
+        if operation == host_contract::OP_DISPATCH_REFRESH.as_str() {
+            NestedCall::new::<DispatchRefreshEndpoint>(&client::DispatchRefreshRequest {
+                request: named(),
+            })
+        } else if operation == host_contract::OP_ABANDON_REFRESH.as_str() {
+            NestedCall::new::<AbandonRefreshEndpoint>(&client::AbandonRefreshRequest {
+                request: named(),
+            })
+        } else if operation == host_contract::OP_COMMIT_REFRESH.as_str() {
+            NestedCall::new::<CommitRefreshEndpoint>(&client::CommitRefreshRequest {
+                request: AuthRefreshCommitRequest {
+                    schema_version,
+                    provider_id,
+                    profile,
+                    attempt,
+                    credentials,
+                },
+            })
+        } else if operation == host_contract::OP_BEGIN_REFRESH.as_str() {
+            NestedCall::new::<client::BeginRefreshEndpoint>(&client::BeginRefreshRequest {
+                request: AuthRefreshBeginRequest {
+                    schema_version,
+                    provider_id,
+                    profile,
+                    credentials,
+                    staged: Some(true),
+                },
+            })
+        } else {
+            NestedCall::new::<client::UpdateCredentialsEndpoint>(
+                &client::UpdateCredentialsRequest {
+                    request: AuthCredentialUpdateRequest {
+                        schema_version,
+                        provider_id,
+                        profile,
+                        credentials,
+                    },
+                },
+            )
+        }
+        .expect("a call")
+    }
+
+    /// Answers every call with `answer`, and counts them.
+    struct Host {
+        answer: ServiceOutcome,
+        served: Arc<AtomicUsize>,
+    }
+
+    impl InvocationHost for Host {
+        fn call_service(&self, _: NestedCall) -> HostAnswer<ServiceOutcome> {
+            self.served.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(self.answer.clone()))
+        }
+    }
+
+    fn host(answer: ServiceOutcome) -> (Arc<dyn InvocationHost>, Arc<AtomicUsize>) {
+        let served = Arc::new(AtomicUsize::new(0));
+        let host = Host {
             answer,
-            Ok(ServiceBridgeResponse::Service(
-                ToolInvocationServiceResolution::Responded { .. }
-            ))
-        )
+            served: Arc::clone(&served),
+        };
+        (Arc::new(host), served)
+    }
+
+    const fn responded() -> ServiceOutcome {
+        ServiceOutcome::Responded {
+            response: Vec::new(),
+        }
+    }
+
+    const fn served(answer: &ServiceOutcome) -> bool {
+        matches!(answer, ServiceOutcome::Responded { .. })
     }
 
     async fn delivered(settlement: &RefreshSettlement) {
@@ -258,14 +362,16 @@ mod tests {
             host_contract::OP_COMMIT_REFRESH,
             host_contract::OP_ABANDON_REFRESH,
         ] {
-            let (bridge, count) = bridge();
+            let (host, count) = host(responded());
             let requested = ServiceCancellation::default();
             let settlement = RefreshSettlement::new(requested.clone());
             let _watch = settlement.watch(&tokio::runtime::Handle::current());
-            let call =
-                |operation: &_, attempt| settlement.request(&bridge, step(operation, attempt));
+            let host = settlement.host(host);
+            let call = |operation: &_, attempt| host.call_service(step(operation, attempt));
 
-            assert!(served(&call(&host_contract::OP_DISPATCH_REFRESH, "one")));
+            assert!(served(
+                &call(&host_contract::OP_DISPATCH_REFRESH, "one").await
+            ));
             requested.cancel();
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(!settlement.delivered.is_cancelled());
@@ -275,64 +381,91 @@ mod tests {
                 (&host_contract::OP_DISPATCH_REFRESH, "one"),
                 (&settle, "other"),
             ] {
-                assert!(!served(&call(operation, attempt)));
+                assert!(!served(&call(operation, attempt).await));
             }
             assert_eq!(count.load(Ordering::SeqCst), 1);
 
-            assert!(served(&call(&settle, "one")));
+            assert!(served(&call(&settle, "one").await));
             assert!(settlement.delivered.is_cancelled());
-            assert!(!served(&call(&settle, "one")), "an attempt settles once");
+            assert!(
+                !served(&call(&settle, "one").await),
+                "an attempt settles once"
+            );
         }
     }
 
     #[tokio::test]
     async fn cancellation_is_delivered_at_once_without_a_dispatched_attempt() {
-        let (bridge, _) = bridge();
+        let (host, _) = host(responded());
         let requested = ServiceCancellation::default();
         let settlement = RefreshSettlement::new(requested.clone());
         let _watch = settlement.watch(&tokio::runtime::Handle::current());
-        assert!(served(&settlement.request(
-            &bridge,
-            step(&host_contract::OP_BEGIN_REFRESH, "one")
-        )));
+        let host = settlement.host(host);
+        assert!(served(
+            &host
+                .call_service(step(&host_contract::OP_BEGIN_REFRESH, "one"))
+                .await
+        ));
         requested.cancel();
         delivered(&settlement).await;
-        assert!(!served(&settlement.request(
-            &bridge,
-            step(&host_contract::OP_DISPATCH_REFRESH, "one")
-        )));
+        assert!(!served(
+            &host
+                .call_service(step(&host_contract::OP_DISPATCH_REFRESH, "one"))
+                .await
+        ));
     }
 
     #[tokio::test]
     async fn an_attempt_that_never_settles_holds_cancellation_only_for_a_while() {
-        let (bridge, _) = bridge();
+        let (host, _) = host(responded());
         let requested = ServiceCancellation::default();
         let settlement =
             RefreshSettlement::with_limit(requested.clone(), Duration::from_millis(100));
         let _watch = settlement.watch(&tokio::runtime::Handle::current());
-        assert!(served(&settlement.request(
-            &bridge,
-            step(&host_contract::OP_DISPATCH_REFRESH, "one")
-        )));
+        let host = settlement.host(host);
+        assert!(served(
+            &host
+                .call_service(step(&host_contract::OP_DISPATCH_REFRESH, "one"))
+                .await
+        ));
         requested.cancel();
         delivered(&settlement).await;
-        assert!(!served(&settlement.request(
-            &bridge,
-            step(&host_contract::OP_COMMIT_REFRESH, "one")
-        )));
+        assert!(!served(
+            &host
+                .call_service(step(&host_contract::OP_COMMIT_REFRESH, "one"))
+                .await
+        ));
     }
 
     #[tokio::test]
     async fn a_refused_dispatch_does_not_hold_cancellation_back() {
-        let bridge = PluginInvocationBridge::new(|_, _| Err("refused".to_owned()));
+        let (host, _) = host(ServiceOutcome::failed("refused", "refused"));
         let requested = ServiceCancellation::default();
         let settlement = RefreshSettlement::new(requested.clone());
         let _watch = settlement.watch(&tokio::runtime::Handle::current());
-        assert!(
-            settlement
-                .request(&bridge, step(&host_contract::OP_DISPATCH_REFRESH, "one"))
-                .is_err()
-        );
+        let host = settlement.host(host);
+        assert!(!served(
+            &host
+                .call_service(step(&host_contract::OP_DISPATCH_REFRESH, "one"))
+                .await
+        ));
+        requested.cancel();
+        delivered(&settlement).await;
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_nobody_waits_for_does_not_hold_cancellation_back() {
+        struct Silent;
+        impl InvocationHost for Silent {
+            fn call_service(&self, _: NestedCall) -> HostAnswer<ServiceOutcome> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let requested = ServiceCancellation::default();
+        let settlement = RefreshSettlement::new(requested.clone());
+        let _watch = settlement.watch(&tokio::runtime::Handle::current());
+        let host = settlement.host(Arc::new(Silent));
+        drop(host.call_service(step(&host_contract::OP_DISPATCH_REFRESH, "one")));
         requested.cancel();
         delivered(&settlement).await;
     }

@@ -1200,12 +1200,14 @@ async fn account_recipes_replay_the_same_account_and_are_unavailable_once_it_is_
 }
 
 /// Run one operation of the host's credential refresh service as the account's provider does.
-fn refresh(
+fn refresh<E: bcode_model::host_operation::TypedServiceEndpoint>(
     config: &bcode_config::BcodeConfig,
-    operation: &str,
-    request: &serde_json::Value,
-) -> serde_json::Value {
-    use bcode_provider_auth_models::host_contract;
+    request: &E::Request,
+) -> E::Response
+where
+    E::Response: serde::de::DeserializeOwned,
+{
+    use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
     let methods = [method()];
     match bcode_provider_auth::operations::resolve_refresh_service_request_with_custody(
         config,
@@ -1219,43 +1221,38 @@ fn refresh(
                 },
             )
         },
-        bcode_tool::ToolInvocationServiceRequest {
-            request_id: "refresh".into(),
-            invocation_id: "refresh".into(),
-            route_id: None,
-            interface_id: host_contract::INTERFACE_ID_STR.into(),
-            operation: operation.into(),
-            payload: serde_json::json!({ "request": request }),
-        },
+        &NestedCall::new::<E>(request).unwrap(),
         None,
     ) {
-        bcode_tool::ToolInvocationServiceResolution::Responded { payload } => payload,
-        other => panic!("{operation} failed: {other:?}"),
+        ServiceOutcome::Responded { response } => {
+            bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response).unwrap()
+        }
+        other => panic!("{} failed: {other:?}", E::OPERATION.as_str()),
     }
 }
 
 /// Start a refresh of the `go` account's credentials, which fences its vault until the attempt it
 /// returns is committed.
 fn begin_refresh(config: &bcode_config::BcodeConfig) -> String {
-    let begun = refresh(
+    use bcode_provider_auth_models::host_contract::client;
+    refresh::<client::BeginRefreshEndpoint>(
         config,
-        bcode_provider_auth_models::host_contract::OP_BEGIN_REFRESH.as_str(),
-        &serde_json::to_value(bcode_provider_auth_models::AuthRefreshBeginRequest {
-            schema_version: 1,
-            provider_id: "opencode-go".into(),
-            profile: "go".into(),
-            credentials: BTreeMap::from([("api_key".into(), Some("fixture-go-secret".into()))]),
-            staged: None,
-        })
-        .unwrap(),
-    );
-    serde_json::from_value::<bcode_provider_auth_models::AuthRefreshBeginResponse>(begun)
-        .unwrap()
-        .attempt
+        &client::BeginRefreshRequest {
+            request: bcode_provider_auth_models::AuthRefreshBeginRequest {
+                schema_version: 1,
+                provider_id: "opencode-go".into(),
+                profile: "go".into(),
+                credentials: BTreeMap::from([("api_key".into(), Some("fixture-go-secret".into()))]),
+                staged: None,
+            },
+        },
+    )
+    .attempt
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_account_being_refreshed_is_waited_for() {
+    use bcode_provider_auth_models::host_contract::client;
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path());
     let (state, _, _) = account_recipe_fixture(root.path(), &config).await;
@@ -1263,17 +1260,20 @@ async fn an_account_being_refreshed_is_waited_for() {
     let refreshing = config.clone();
     let finish = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(700));
-        refresh(
+        refresh::<client::CommitRefreshEndpoint>(
             &refreshing,
-            bcode_provider_auth_models::host_contract::OP_COMMIT_REFRESH.as_str(),
-            &serde_json::to_value(bcode_provider_auth_models::AuthRefreshCommitRequest {
-                schema_version: 1,
-                provider_id: "opencode-go".into(),
-                profile: "go".into(),
-                attempt,
-                credentials: BTreeMap::from([("api_key".into(), Some("rotated-go-secret".into()))]),
-            })
-            .unwrap(),
+            &client::CommitRefreshRequest {
+                request: bcode_provider_auth_models::AuthRefreshCommitRequest {
+                    schema_version: 1,
+                    provider_id: "opencode-go".into(),
+                    profile: "go".into(),
+                    attempt,
+                    credentials: BTreeMap::from([(
+                        "api_key".into(),
+                        Some("rotated-go-secret".into()),
+                    )]),
+                },
+            },
         );
     });
     let context = materialize(&state, &config, PROVIDER, "glm-5", "go")
@@ -1376,17 +1376,17 @@ async fn a_spawn_refused_as_busy_is_admitted_when_repeated() {
         Some(crate::session_spawning::ACCOUNT_BUSY)
     );
     assert!(refused.admission.is_none());
-    refresh(
+    refresh::<bcode_provider_auth_models::host_contract::client::CommitRefreshEndpoint>(
         &config,
-        bcode_provider_auth_models::host_contract::OP_COMMIT_REFRESH.as_str(),
-        &serde_json::to_value(bcode_provider_auth_models::AuthRefreshCommitRequest {
-            schema_version: 1,
-            provider_id: "opencode-go".into(),
-            profile: "go".into(),
-            attempt,
-            credentials: BTreeMap::from([("api_key".into(), Some("fixture-go-secret".into()))]),
-        })
-        .unwrap(),
+        &bcode_provider_auth_models::host_contract::client::CommitRefreshRequest {
+            request: bcode_provider_auth_models::AuthRefreshCommitRequest {
+                schema_version: 1,
+                provider_id: "opencode-go".into(),
+                profile: "go".into(),
+                attempt,
+                credentials: BTreeMap::from([("api_key".into(), Some("fixture-go-secret".into()))]),
+            },
+        },
     );
     let admitted = Box::pin(spawn()).await;
     assert_eq!(admitted.failure, None);

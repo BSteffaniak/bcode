@@ -11,10 +11,15 @@ use crate::{
     custody_storage::{CredentialCustodyStorage, CustodyStorageError},
     lifecycle::{AuthVaultLifecycle, AuthVaultLifecycleError},
 };
+use bcode_plugin_sdk::ServiceOutcome;
 use bcode_provider_auth_models::{
     AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, AuthCredentialUpdateResponse, AuthMethodContribution,
     AuthRefreshAttemptResponse, AuthRefreshBeginRequest, AuthRefreshBeginResponse,
     AuthRefreshCommitRequest,
+    host_contract::client::{
+        AbandonRefreshEndpoint, BeginRefreshEndpoint, CommitRefreshEndpoint,
+        DispatchRefreshEndpoint,
+    },
 };
 use std::path::Path;
 use std::time::Duration;
@@ -24,6 +29,11 @@ use zeroize::Zeroize as _;
 const WRITE_WAIT: Duration = Duration::from_secs(2);
 /// Longest a completed rotation waits; giving up would lose the only valid refresh credential.
 const COMMIT_WAIT: Duration = Duration::from_secs(10);
+
+/// What a recorded dispatch or an ended attempt answers.
+const ATTEMPT_RESPONSE: AuthRefreshAttemptResponse = AuthRefreshAttemptResponse {
+    schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+};
 
 fn coordinate(
     vault: &Path,
@@ -74,7 +84,7 @@ pub fn resolve(
     resolved: &ResolvedAuthProfile,
     method: &AuthMethodContribution,
     operation: RefreshOperation,
-) -> Result<serde_json::Value, AuthVaultLifecycleError> {
+) -> Result<ServiceOutcome, AuthVaultLifecycleError> {
     let lifecycle = AuthVaultLifecycle::new(
         resolved,
         &resolved.provider_id,
@@ -96,7 +106,9 @@ pub fn resolve(
             validate_refresh_selection(&request.provider_id, &request.profile, resolved)?;
             let storage = coordinate(&target.lifecycle.vault_path(), WRITE_WAIT)?;
             fence::dispatch(&storage, &target.owner, &target.binding, &request.attempt)?;
-            attempt_response()
+            Ok(ServiceOutcome::answer::<DispatchRefreshEndpoint>(
+                &ATTEMPT_RESPONSE,
+            ))
         }
         RefreshOperation::Abandon(request) => {
             request
@@ -105,7 +117,9 @@ pub fn resolve(
             validate_refresh_selection(&request.provider_id, &request.profile, resolved)?;
             let storage = coordinate(&target.lifecycle.vault_path(), WRITE_WAIT)?;
             fence::finish(&storage, &target.owner, &target.binding, &request.attempt)?;
-            attempt_response()
+            Ok(ServiceOutcome::answer::<AbandonRefreshEndpoint>(
+                &ATTEMPT_RESPONSE,
+            ))
         }
         RefreshOperation::Commit(request) => target.commit(request),
     }
@@ -115,7 +129,7 @@ impl Target<'_> {
     fn begin(
         &self,
         request: &AuthRefreshBeginRequest,
-    ) -> Result<serde_json::Value, AuthVaultLifecycleError> {
+    ) -> Result<ServiceOutcome, AuthVaultLifecycleError> {
         request
             .validate()
             .map_err(|_| AuthVaultLifecycleError::InvalidCredential)?;
@@ -142,16 +156,18 @@ impl Target<'_> {
             self.binding.clone(),
             request.staged.unwrap_or(false),
         )?;
-        encode(&AuthRefreshBeginResponse {
-            schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
-            attempt,
-        })
+        Ok(ServiceOutcome::answer::<BeginRefreshEndpoint>(
+            &AuthRefreshBeginResponse {
+                schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+                attempt,
+            },
+        ))
     }
 
     fn commit(
         &self,
         request: AuthRefreshCommitRequest,
-    ) -> Result<serde_json::Value, AuthVaultLifecycleError> {
+    ) -> Result<ServiceOutcome, AuthVaultLifecycleError> {
         request
             .validate()
             .map_err(|_| AuthVaultLifecycleError::InvalidCredential)?;
@@ -168,21 +184,13 @@ impl Target<'_> {
                 .persist_storage_updates_uncoordinated(changes)
         })?;
         fence::finish(&storage, &self.owner, &self.binding, &request.attempt)?;
-        encode(&AuthCredentialUpdateResponse {
-            schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
-            updated_credentials,
-        })
+        Ok(ServiceOutcome::answer::<CommitRefreshEndpoint>(
+            &AuthCredentialUpdateResponse {
+                schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+                updated_credentials,
+            },
+        ))
     }
-}
-
-fn attempt_response() -> Result<serde_json::Value, AuthVaultLifecycleError> {
-    encode(&AuthRefreshAttemptResponse {
-        schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
-    })
-}
-
-fn encode(response: &impl serde::Serialize) -> Result<serde_json::Value, AuthVaultLifecycleError> {
-    serde_json::to_value(response).map_err(|_| unavailable())
 }
 
 /// Coordinate a read of `owner`'s credentials with refresh of a vault that has refresh

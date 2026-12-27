@@ -1,5 +1,7 @@
-//! The artifacts, input and exchanges of an embedded plugin tool, answered by the
-//! capabilities of its runtime scope. It has no nested services.
+//! What the plugins of an embedded agent may ask of their host.
+//!
+//! A tool has the artifacts, input and exchanges its runtime scope answers and no nested
+//! services. A model provider has custody of its own credentials.
 
 use std::future::Future;
 use std::time::Duration;
@@ -8,6 +10,8 @@ use bcode_agent_runtime::InvocationScope;
 use bcode_plugin_sdk::definition::invocation_services::{
     Artifact, Exchange, HostAnswer, InvocationHost,
 };
+#[cfg(feature = "config")]
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 use bcode_tool::{
     ToolArtifactWriteResolution, ToolExchangeResolution, ToolInvocationInputResolution,
 };
@@ -104,6 +108,46 @@ impl InvocationHost for ScopeHost {
                 message: unresolved(error),
             },
         )
+    }
+}
+
+/// Answers one turn of the provider plugin `caller_plugin_id`.
+#[cfg(feature = "config")]
+pub struct ProviderHost {
+    invoker: crate::PluginModelProviderInvoker,
+    caller_plugin_id: String,
+    runtime: Handle,
+}
+
+#[cfg(feature = "config")]
+impl ProviderHost {
+    pub const fn new(
+        invoker: crate::PluginModelProviderInvoker,
+        caller_plugin_id: String,
+        runtime: Handle,
+    ) -> Self {
+        Self {
+            invoker,
+            caller_plugin_id,
+            runtime,
+        }
+    }
+}
+
+#[cfg(feature = "config")]
+impl InvocationHost for ProviderHost {
+    /// Custody works on the blocking pool, and is completed also when the turn no longer
+    /// waits: a rotated credential that is not stored loses the sign-in.
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        let invoker = self.invoker.clone();
+        let caller_plugin_id = self.caller_plugin_id.clone();
+        let work = self
+            .runtime
+            .spawn_blocking(move || invoker.answer_provider_auth(&caller_plugin_id, &call));
+        Box::pin(async move {
+            work.await
+                .unwrap_or_else(|error| ServiceOutcome::failed(FAILED, unresolved(error)))
+        })
     }
 }
 

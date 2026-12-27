@@ -1,9 +1,11 @@
 use super::super::{RefreshOperation, native};
 use super::*;
 use crate::lifecycle::AuthVaultLifecycle;
+use bcode_plugin_sdk::{ServiceOutcome, decode_endpoint_response_payload};
+use bcode_provider_auth_models::host_contract::client::BeginRefreshEndpoint;
 use bcode_provider_auth_models::{
     AuthMethodContribution, AuthRefreshAttemptRequest, AuthRefreshBeginRequest,
-    AuthRefreshBeginResponse, AuthRefreshCommitRequest, AuthSecretField, AuthSecretValidation,
+    AuthRefreshCommitRequest, AuthSecretField, AuthSecretValidation,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -102,8 +104,11 @@ impl Account {
                 staged,
             }),
         )
-        .map(|value| {
-            serde_json::from_value::<AuthRefreshBeginResponse>(value)
+        .map(|answer| {
+            let ServiceOutcome::Responded { response } = answer else {
+                panic!("{answer:?}")
+            };
+            decode_endpoint_response_payload::<BeginRefreshEndpoint>(&response)
                 .unwrap()
                 .attempt
         })

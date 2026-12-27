@@ -60,7 +60,7 @@ use bcode_openai_responses::{
     responses_output_item_text, responses_text_delta, stream_decode_failed, stream_line_data,
 };
 use bcode_plugin_sdk::path::display_from_current_dir;
-use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeError, ServiceBridgeResponse, activation};
+use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError, activation};
 use bcode_provider_auth::auth_pool_state;
 use bcode_provider_auth_models::{
     AUTH_FLOW_SCHEMA_VERSION, AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION, AuthCredentialStorage,
@@ -628,9 +628,9 @@ impl ModelProvider for OpenAiCompatibleProviderPlugin {
         cancellation: ServiceCancellation,
     ) -> author::Result<RunTurnResponse> {
         // Without a host there is no credential custody, and expired credentials are refused.
-        let bridge = bcode_plugin_sdk::definition::product_invocation(cx)
-            .map_or_default(|invocation| invocation.bridge);
-        self.serve_turn(bridge, &request, &events, &cancellation)
+        let host = bcode_plugin_sdk::definition::product_invocation(cx)
+            .map_or_default(|invocation| invocation.host);
+        self.serve_turn(host, &request, &events, &cancellation)
             .await
     }
 
@@ -1850,39 +1850,28 @@ impl OpenAiCompatibleProviderPlugin {
         })?
     }
 
-    /// Refresh `settings`' expired credentials in the host's custody, through `bridge`.
+    /// Refresh `settings`' expired credentials in the custody of `host`.
     ///
     /// The exchange runs to its end even if this call is abandoned: once the provider rotated
     /// a credential, the host must store it.
     async fn refresh_credentials(
         &self,
         runtime: &ProviderRuntime,
-        bridge: ServiceBridge,
+        host: InvocationHostPort,
         settings: Settings,
         request: &ModelTurnRequest,
         cancellation: ServiceCancellation,
     ) -> Result<Result<refresh::Refreshed, ProviderError>, ProviderRuntimeError> {
         let provider_context = request.provider_context.clone();
-        let invocation_id = request.turn_id.clone();
         let backoff = Arc::clone(&self.refresh_backoff);
         runtime
             .try_spawn(async move {
                 refresh::refresh(
                     settings,
                     &provider_context,
-                    &invocation_id,
                     &cancellation,
                     &backoff,
-                    |request| {
-                        bridge.request(&request).map_err(|error| match error {
-                            ServiceBridgeError::Cancelled => refresh::cancelled_refresh(),
-                            _ => provider_error(
-                                "token_refresh_requires_reconnect",
-                                ProviderErrorCategory::Auth,
-                                "credential refresh custody transport failed; reconnect this auth profile",
-                            ),
-                        })
-                    },
+                    &host,
                     |mut settings, gate| async move {
                         let rotated = refresh_chatgpt_auth_if_needed_at(
                             &mut settings,
@@ -1904,7 +1893,7 @@ impl OpenAiCompatibleProviderPlugin {
     /// host until the turn finishes. Turn state is released as this call unwinds.
     async fn serve_turn(
         &self,
-        bridge: ServiceBridge,
+        host: InvocationHostPort,
         request: &ModelTurnRequest,
         events: &TurnEvents,
         cancellation: &ServiceCancellation,
@@ -1914,7 +1903,7 @@ impl OpenAiCompatibleProviderPlugin {
             Err(error) => return Err(startup_error(events, error).await),
         };
         let mut settings = settings_for_context(&request.provider_context);
-        if !bridge.is_available()
+        if !host.is_available()
             && let Err(error) = Self::validate_chatgpt_refresh(&settings)
         {
             return Err(startup_error(events, error).await);
@@ -1923,7 +1912,7 @@ impl OpenAiCompatibleProviderPlugin {
         let refreshed = self
             .refresh_credentials(
                 runtime,
-                bridge,
+                host,
                 settings.clone(),
                 &request,
                 cancellation.clone(),
@@ -9675,39 +9664,29 @@ fn refreshed_token_expiry(now: u64, expires_in: Option<u64>) -> Result<u64, Prov
 }
 
 fn credential_update_result(
-    response: ServiceBridgeResponse,
+    stored: Result<bcode_provider_auth_models::AuthCredentialUpdateResponse, NestedServiceError>,
     expected_credentials: &BTreeSet<String>,
 ) -> Result<(), ProviderError> {
-    match response {
-        ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Responded { payload },
-        ) => serde_json::from_value::<bcode_provider_auth_models::AuthCredentialUpdateResponse>(
-            payload,
-        )
-        .ok()
-        .filter(|response| {
-            response.schema_version
+    let error = match stored {
+        Ok(response) => {
+            let complete = response.schema_version
                 == bcode_provider_auth_models::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION
                 && response.updated_credentials.len() == expected_credentials.len()
                 && response
                     .updated_credentials
-                    .iter()
-                    .cloned()
+                    .into_iter()
                     .collect::<BTreeSet<_>>()
-                    == *expected_credentials
-        })
-        .map(|_| ())
-        .ok_or_else(|| {
+                    == *expected_credentials;
+            if complete {
+                return Ok(());
+            }
             provider_error(
                 "token_refresh_persist_failed",
                 ProviderErrorCategory::ProviderInternal,
                 "host returned an invalid credential update response",
             )
-        }),
-        ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Failed {
-            code,
-            ..
-        }) => {
+        }
+        Err(NestedServiceError::Failed { code, .. }) => {
             let (code, message) = match code.as_str() {
                 "auth_vault_unavailable" => (
                     "auth_vault_unavailable",
@@ -9726,21 +9705,25 @@ fn credential_update_result(
                     "host credential update failed",
                 ),
             };
-            Err(provider_error(code, ProviderErrorCategory::Auth, message))
+            provider_error(code, ProviderErrorCategory::Auth, message)
         }
-        ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Cancelled) => {
-            Err(provider_error(
-                "token_refresh_persist_cancelled",
-                ProviderErrorCategory::Cancelled,
-                "host credential update was cancelled",
-            ))
-        }
-        ServiceBridgeResponse::Service(_) => Err(provider_error(
+        Err(NestedServiceError::Cancelled) => provider_error(
+            "token_refresh_persist_cancelled",
+            ProviderErrorCategory::Cancelled,
+            "host credential update was cancelled",
+        ),
+        Err(NestedServiceError::Unsupported) => provider_error(
             "token_refresh_persist_failed",
             ProviderErrorCategory::Auth,
             "host credential update is unavailable",
-        )),
-    }
+        ),
+        Err(NestedServiceError::Host(_)) => provider_error(
+            "token_refresh_requires_reconnect",
+            ProviderErrorCategory::Auth,
+            "credential refresh custody transport failed; reconnect this auth profile",
+        ),
+    };
+    Err(error)
 }
 
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
@@ -11955,61 +11938,50 @@ mod tests {
         assert!(state.lock().expect("auth state").auth_flows.is_empty());
     }
 
+    fn acknowledged(
+        schema_version: u16,
+        names: &[&str],
+    ) -> bcode_provider_auth_models::AuthCredentialUpdateResponse {
+        bcode_provider_auth_models::AuthCredentialUpdateResponse {
+            schema_version,
+            updated_credentials: names.iter().map(ToString::to_string).collect(),
+        }
+    }
+
     #[test]
     fn credential_update_acknowledgments_require_supported_schema() {
-        for version in [
-            0,
-            bcode_provider_auth_models::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION + 1,
-        ] {
-            let response = ServiceBridgeResponse::Service(
-                bcode_tool::ToolInvocationServiceResolution::Responded {
-                    payload: serde_json::json!({
-                        "schema_version": version,
-                        "updated_credentials": ["access_token"]
-                    }),
-                },
-            );
+        const SUPPORTED: u16 = bcode_provider_auth_models::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION;
+        let expected = BTreeSet::from(["access_token".to_owned()]);
+        for version in [0, SUPPORTED + 1] {
+            let answer = acknowledged(version, &["access_token"]);
             let error =
-                credential_update_result(response, &BTreeSet::from(["access_token".to_owned()]))
-                    .expect_err("unsupported schema");
+                credential_update_result(Ok(answer), &expected).expect_err("unsupported schema");
             assert_eq!(error.code, "token_refresh_persist_failed");
             assert_eq!(
                 error.message,
                 "host returned an invalid credential update response"
             );
         }
-        assert!(credential_update_result(ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Responded {
-                payload: serde_json::json!({
-                    "schema_version": bcode_provider_auth_models::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
-                    "updated_credentials": ["access_token"]
-                }),
-            },
-        ), &BTreeSet::from(["access_token".to_owned()])).is_ok());
+        let answer = acknowledged(SUPPORTED, &["access_token"]);
+        assert!(credential_update_result(Ok(answer), &expected).is_ok());
     }
 
     #[test]
     fn credential_update_acknowledgments_require_exact_credential_set() {
         let expected = BTreeSet::from(["access_token".to_owned(), "refresh_token".to_owned()]);
         for (names, accepted) in [
-            (vec!["refresh_token", "access_token"], true),
-            (vec![], false),
-            (vec!["access_token"], false),
-            (vec!["access_token", "access_token"], false),
-            (vec!["access_token", "refresh_token", "unexpected"], false),
+            (&["refresh_token", "access_token"][..], true),
+            (&[], false),
+            (&["access_token"], false),
+            (&["access_token", "access_token"], false),
+            (&["access_token", "refresh_token", "unexpected"], false),
         ] {
-            let result = credential_update_result(
-                ServiceBridgeResponse::Service(
-                    bcode_tool::ToolInvocationServiceResolution::Responded {
-                        payload: serde_json::json!({
-                            "schema_version": bcode_provider_auth_models::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
-                            "updated_credentials": names
-                        }),
-                    },
-                ),
-                &expected,
+            let answer = acknowledged(
+                bcode_provider_auth_models::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+                names,
             );
-            assert_eq!(result.is_ok(), accepted);
+            let result = credential_update_result(Ok(answer), &expected);
+            assert_eq!(result.is_ok(), accepted, "{names:?}");
         }
     }
 
@@ -12020,16 +11992,12 @@ mod tests {
             "auth_device_seal_required",
             "auth_credential_write_failed",
         ] {
-            let error = credential_update_result(
-                ServiceBridgeResponse::Service(
-                    bcode_tool::ToolInvocationServiceResolution::Failed {
-                        code: code.to_owned(),
-                        message: "private-host-detail".to_owned(),
-                    },
-                ),
-                &BTreeSet::new(),
-            )
-            .expect_err("custody failure");
+            let refusal = NestedServiceError::Failed {
+                code: code.to_owned(),
+                message: "private-host-detail".to_owned(),
+            };
+            let error = credential_update_result(Err(refusal), &BTreeSet::new())
+                .expect_err("custody failure");
             assert_eq!(error.code, code);
             assert!(!error.message.contains("private-host-detail"));
         }
@@ -12037,21 +12005,21 @@ mod tests {
 
     #[test]
     fn credential_update_errors_do_not_expose_host_payloads() {
-        let error = credential_update_result(
-            ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Failed {
-                code: "private-token-in-code".to_owned(),
-                message: "private-token-in-message".to_owned(),
-            }),
-            &BTreeSet::new(),
-        )
-        .expect_err("host failure");
+        let refusal = NestedServiceError::Failed {
+            code: "private-token-in-code".to_owned(),
+            message: "private-token-in-message".to_owned(),
+        };
+        let error =
+            credential_update_result(Err(refusal), &BTreeSet::new()).expect_err("host failure");
         assert_eq!(error.code, "token_refresh_persist_failed");
         assert_eq!(error.message, "host credential update failed");
-        let cancelled = credential_update_result(
-            ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Cancelled),
-            &BTreeSet::new(),
-        )
-        .expect_err("cancelled");
+        let lost = NestedServiceError::Host("private-transport-detail".to_owned());
+        let error = credential_update_result(Err(lost), &BTreeSet::new()).expect_err("lost call");
+        assert_eq!(error.code, "token_refresh_requires_reconnect");
+        assert!(!error.message.contains("private-transport-detail"));
+        let cancelled =
+            credential_update_result(Err(NestedServiceError::Cancelled), &BTreeSet::new())
+                .expect_err("cancelled");
         assert_eq!(cancelled.code, "token_refresh_persist_cancelled");
         assert_eq!(cancelled.category, ProviderErrorCategory::Cancelled);
         assert!(cancelled.retry.is_none());

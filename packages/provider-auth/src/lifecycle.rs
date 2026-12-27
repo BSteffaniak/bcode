@@ -1353,6 +1353,19 @@ mod tests {
         }
     }
 
+    /// The refresh identity a begun refresh answered.
+    #[cfg(not(feature = "custody-simulation"))]
+    fn begun(
+        answer: &bcode_plugin_sdk::ServiceOutcome,
+    ) -> bcode_provider_auth_models::AuthRefreshBeginResponse {
+        use bcode_provider_auth_models::host_contract::client::BeginRefreshEndpoint;
+        let bcode_plugin_sdk::ServiceOutcome::Responded { response } = answer else {
+            panic!("the refresh was not admitted");
+        };
+        bcode_plugin_sdk::decode_endpoint_response_payload::<BeginRefreshEndpoint>(response)
+            .unwrap()
+    }
+
     /// A vault whose credentials were refreshed once, so every later read is coordinated with
     /// refresh, as for an interactive account in long-running use.
     #[cfg(not(feature = "custody-simulation"))]
@@ -1364,9 +1377,7 @@ mod tests {
         AuthMethodContribution,
     ) {
         use crate::operations::refresh::{RefreshOperation, native};
-        use bcode_provider_auth_models::{
-            AuthRefreshBeginRequest, AuthRefreshBeginResponse, AuthRefreshCommitRequest,
-        };
+        use bcode_provider_auth_models::{AuthRefreshBeginRequest, AuthRefreshCommitRequest};
         let path = root.join("vault");
         let profile = resolved(&path);
         let registration = method();
@@ -1374,8 +1385,8 @@ mod tests {
             .unwrap()
             .update(BTreeMap::from([("api_key".into(), Some("old".into()))]))
             .unwrap();
-        let admitted: AuthRefreshBeginResponse = serde_json::from_value(
-            native::resolve(
+        let admitted = begun(
+            &native::resolve(
                 &profile,
                 &registration,
                 RefreshOperation::Begin(AuthRefreshBeginRequest {
@@ -1387,8 +1398,7 @@ mod tests {
                 }),
             )
             .unwrap(),
-        )
-        .unwrap();
+        );
         native::resolve(
             &profile,
             &registration,
@@ -1457,9 +1467,7 @@ mod tests {
     #[cfg(not(feature = "custody-simulation"))]
     fn native_refresh_fences_reads_and_writes_and_preserves_complete_rotation() {
         use crate::operations::refresh::{RefreshOperation, native};
-        use bcode_provider_auth_models::{
-            AuthRefreshBeginRequest, AuthRefreshBeginResponse, AuthRefreshCommitRequest,
-        };
+        use bcode_provider_auth_models::{AuthRefreshBeginRequest, AuthRefreshCommitRequest};
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("vault");
         let profile = resolved(&path);
@@ -1488,15 +1496,14 @@ mod tests {
             ]),
             staged: None,
         };
-        let admitted: AuthRefreshBeginResponse = serde_json::from_value(
-            native::resolve(
+        let admitted = begun(
+            &native::resolve(
                 &profile,
                 &registration,
                 RefreshOperation::Begin(begin.clone()),
             )
             .unwrap(),
-        )
-        .unwrap();
+        );
         assert!(lifecycle.read().is_err());
         assert!(
             lifecycle

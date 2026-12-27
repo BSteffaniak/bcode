@@ -5098,115 +5098,28 @@ mod plugin_bridge_callback_tests {
     }
 }
 
-#[cfg(all(feature = "embedded-plugins", feature = "config"))]
-fn provider_auth_bridge_resolution(
-    plugins: &bcode_plugin::PluginRuntimeHost,
-    caller_plugin_id: &str,
-    request: bcode_tool::ToolInvocationServiceRequest,
-    inputs: Option<&(
-        bcode_config::BcodeConfig,
-        bcode_config::RuntimeAuthSubscriptions,
-    )>,
-    custody: Option<&dyn bcode_provider_auth::operations::AuthCredentialCustody>,
-) -> bcode_tool::ToolInvocationServiceResolution {
-    let acquired;
-    let (config, runtime) = if let Some(inputs) = inputs {
-        inputs
-    } else {
-        let Ok(config) = bcode_config::load_config() else {
-            return bcode_tool::ToolInvocationServiceResolution::Failed {
-                code: "auth_config_unavailable".to_owned(),
-                message: "authentication configuration is unavailable".to_owned(),
-            };
-        };
-        let Ok(subscriptions) = bcode_config::try_load_runtime_auth_subscriptions() else {
-            return bcode_tool::ToolInvocationServiceResolution::Failed {
-                code: "auth_state_unavailable".to_owned(),
-                message: "authentication state is unavailable".to_owned(),
-            };
-        };
-        acquired = (config, subscriptions);
-        &acquired
-    };
-    bcode_provider_auth::operations::resolve_credential_update_service_request_with_custody(
-        config,
-        runtime,
-        caller_plugin_id,
-        |provider_id| {
-            plugins.auth_provider(provider_id).map(|registered| {
-                bcode_provider_auth::operations::RegisteredAuthProviderOwner {
-                    plugin_id: &registered.plugin_id,
-                    methods: &registered.contribution.methods,
-                }
-            })
-        },
-        request,
-        custody,
-    )
-}
-
+/// The host services of one provider turn, which `caller_plugin_id` serves: the custody of its
+/// own credentials, when the application has a configuration.
 #[cfg(feature = "embedded-plugins")]
 fn provider_invocation_bridge(
-    plugins: bcode_plugin::PluginRuntimeHost,
-    caller_plugin_id: String,
-    invocation_id: String,
-    #[cfg(feature = "config")] auth_inputs: Option<
-        Arc<(
-            bcode_config::BcodeConfig,
-            bcode_config::RuntimeAuthSubscriptions,
-        )>,
-    >,
-    #[cfg(feature = "config")] auth_store: Option<Arc<bcode_provider_auth::store::AuthStore>>,
-    #[cfg(feature = "config")] custody: Option<
-        Arc<dyn bcode_provider_auth::operations::AuthCredentialCustody>,
-    >,
+    invoker: &PluginModelProviderInvoker,
+    caller_plugin_id: &str,
+    runtime: tokio::runtime::Handle,
 ) -> bcode_plugin::PluginInvocationBridge {
-    bcode_plugin::PluginInvocationBridge::new(
-        move |ServiceBridgeRequest::InvokeService(request), _| {
-            if request.invocation_id != invocation_id {
-                return Ok(ServiceBridgeResponse::Service(
-                    bcode_tool::ToolInvocationServiceResolution::Failed {
-                        code: "invocation_id_mismatch".to_owned(),
-                        message: "service request does not belong to the provider invocation"
-                            .to_owned(),
-                    },
-                ));
-            }
-            #[cfg(feature = "config")]
-            let current_inputs = if let Some(store) = &auth_store {
-                match (store.snapshot(), auth_inputs.as_deref()) {
-                    (Ok(snapshot), Some((config, _))) => {
-                        Some((config.clone(), snapshot.subscriptions))
-                    }
-                    _ => {
-                        return Ok(ServiceBridgeResponse::Service(
-                            bcode_tool::ToolInvocationServiceResolution::Failed {
-                                code: "auth_state_unavailable".to_owned(),
-                                message: "authentication state is unavailable".to_owned(),
-                            },
-                        ));
-                    }
-                }
-            } else {
-                None
-            };
-            #[cfg(feature = "config")]
-            let resolution = provider_auth_bridge_resolution(
-                &plugins,
-                &caller_plugin_id,
-                request,
-                current_inputs.as_ref().or(auth_inputs.as_deref()),
-                custody.as_deref(),
-            );
-            #[cfg(not(feature = "config"))]
-            let resolution = {
-                let _ = (&plugins, &caller_plugin_id, request);
-                bcode_tool::ToolInvocationServiceResolution::Unsupported
-            };
-            Ok(ServiceBridgeResponse::Service(resolution))
-        },
-    )
-    .with_refresh_settlement()
+    let bridge = bcode_plugin::PluginInvocationBridge::new(|_, _| {
+        Err("a provider turn has no other host services".to_owned())
+    });
+    #[cfg(feature = "config")]
+    let bridge = bridge
+        .with_host(Arc::new(plugin_invocation_host::ProviderHost::new(
+            invoker.clone(),
+            caller_plugin_id.to_owned(),
+            runtime,
+        )))
+        .with_refresh_settlement();
+    #[cfg(not(feature = "config"))]
+    let _ = (invoker, caller_plugin_id, runtime);
+    bridge
 }
 
 /// Provider invoker backed by a loaded Bcode plugin runtime.
@@ -5337,6 +5250,61 @@ impl PluginModelProviderInvoker {
         self
     }
 
+    /// Answer a `provider-auth/v1` call of a turn that `caller_plugin_id` serves.
+    #[cfg(feature = "config")]
+    fn answer_provider_auth(
+        &self,
+        caller_plugin_id: &str,
+        call: &bcode_plugin_sdk::NestedCall,
+    ) -> bcode_plugin_sdk::ServiceOutcome {
+        use bcode_plugin_sdk::ServiceOutcome;
+        let no_state = || {
+            ServiceOutcome::failed(
+                "auth_state_unavailable",
+                "authentication state is unavailable",
+            )
+        };
+        let acquired;
+        let (config, subscriptions) = match (&self.auth_store, self.auth_inputs.as_deref()) {
+            (Some(store), inputs) => {
+                let (Ok(snapshot), Some((config, _))) = (store.snapshot(), inputs) else {
+                    return no_state();
+                };
+                acquired = (config.clone(), snapshot.subscriptions);
+                &acquired
+            }
+            (None, Some(inputs)) => inputs,
+            (None, None) => {
+                let Ok(config) = bcode_config::load_config() else {
+                    return ServiceOutcome::failed(
+                        "auth_config_unavailable",
+                        "authentication configuration is unavailable",
+                    );
+                };
+                let Ok(subscriptions) = bcode_config::try_load_runtime_auth_subscriptions() else {
+                    return no_state();
+                };
+                acquired = (config, subscriptions);
+                &acquired
+            }
+        };
+        bcode_provider_auth::operations::resolve_credential_update_service_request_with_custody(
+            config,
+            subscriptions,
+            caller_plugin_id,
+            |provider_id| {
+                self.plugins.auth_provider(provider_id).map(|registered| {
+                    bcode_provider_auth::operations::RegisteredAuthProviderOwner {
+                        plugin_id: &registered.plugin_id,
+                        methods: &registered.contribution.methods,
+                    }
+                })
+            },
+            call,
+            self.custody.as_deref(),
+        )
+    }
+
     fn resolve_provider(
         &self,
         provider_plugin_id: Option<&str>,
@@ -5419,42 +5387,38 @@ mod explicit_provider_auth_tests {
         assert!(bcode_provider_auth::store::AuthStore::open(&path).is_ok());
     }
 
-    #[test]
-    fn explicit_inputs_use_shared_auth_validation_without_discovery() {
+    #[tokio::test]
+    async fn explicit_inputs_use_shared_auth_validation_without_discovery() {
+        use bcode_plugin_sdk::{InvocationHost as _, NestedCall, ServiceOutcome};
+        use bcode_provider_auth_models::host_contract;
         let plugins = bcode_plugin::PluginRuntimeHost::from(bcode_plugin::PluginHost::default());
         let provider = PluginModelProviderInvoker::new(plugins).auth_inputs(
             bcode_config::BcodeConfig::default(),
             bcode_config::RuntimeAuthSubscriptions::default(),
         );
-        let bridge = provider_invocation_bridge(
-            provider.plugins.clone(),
+        let host = plugin_invocation_host::ProviderHost::new(
+            provider.clone(),
             "unregistered".to_owned(),
-            "turn".to_owned(),
-            provider.auth_inputs.clone(),
-            provider.auth_store.clone(),
-            provider.custody.clone(),
+            tokio::runtime::Handle::current(),
         );
-        let resolution = bridge
-            .request(
-                ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
-                    invocation_id: "turn".to_owned(),
-                    request_id: "update".to_owned(),
-                    route_id: None,
-                    interface_id: bcode_provider_auth_models::host_contract::INTERFACE_ID_STR
-                        .to_owned(),
-                    operation: bcode_provider_auth_models::host_contract::OP_UPDATE_CREDENTIALS
-                        .as_str()
-                        .to_owned(),
-                    payload: serde_json::Value::Null,
-                }),
-                bcode_plugin_sdk::ServiceCancellation::default(),
-            )
-            .expect("bridge request");
-        drop(bridge);
-        assert!(matches!(resolution,
-            ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Failed { code, .. })
-            if code == "invalid_request"
-        ));
+        let call = |interface_id: &str, operation: &str| NestedCall {
+            interface_id: interface_id.to_owned(),
+            operation: operation.to_owned(),
+            request: Vec::new(),
+        };
+        let refused = host
+            .call_service(call(
+                host_contract::INTERFACE_ID_STR,
+                host_contract::OP_UPDATE_CREDENTIALS.as_str(),
+            ))
+            .await;
+        assert!(
+            matches!(&refused, ServiceOutcome::Failed { code, .. } if code == "invalid_request"),
+            "{refused:?}"
+        );
+        let other = host.call_service(call("model-host/v1", "admission")).await;
+        assert_eq!(other, ServiceOutcome::Unsupported);
+        drop(host);
         assert!(!format!("{provider:?}").contains("auth_inputs"));
         drop(provider);
     }
@@ -5512,17 +5476,12 @@ impl ModelProviderInvoker for PluginModelProviderInvoker {
             let request = materialized_request.as_ref().unwrap_or(request);
             let payload =
                 bcode_model::run_turn_payload(request).map_err(RuntimeError::ProviderInvocation)?;
-            let bridge = provider_invocation_bridge(
-                self.plugins.clone(),
-                provider_plugin_id.clone(),
-                request.turn_id.clone(),
-                #[cfg(feature = "config")]
-                self.auth_inputs.clone(),
-                #[cfg(feature = "config")]
-                self.auth_store.clone(),
-                #[cfg(feature = "config")]
-                self.custody.clone(),
-            );
+            let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+                RuntimeError::ProviderInvocation(
+                    "embedded plugin providers require a native Tokio runtime".into(),
+                )
+            })?;
+            let bridge = provider_invocation_bridge(self, &provider_plugin_id, runtime);
             // Dropping the invocation before its final response requests cancellation, so
             // abandoning this future cancels the plugin's turn as well. The invocation is the
             // turn's live stream and must outlive the loop below.

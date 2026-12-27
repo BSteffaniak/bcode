@@ -16,6 +16,8 @@ use bcode_provider_auth_models::{
 };
 pub use refresh::resolve_refresh_service_request_with_custody;
 
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
+
 /// Authorization context bound by the host from an active plugin/provider invocation.
 #[derive(Clone, Copy)]
 pub struct AuthCredentialUpdateContext<'a> {
@@ -599,7 +601,7 @@ pub struct RegisteredAuthProviderOwner<'a> {
     pub methods: &'a [AuthMethodContribution],
 }
 
-/// Host-owned resolution for one `provider-auth/v1` bridge request.
+/// Host-owned resolution for one `provider-auth/v1` call.
 ///
 /// Both the daemon and the embedded runtime route plugin-initiated
 /// `update-credentials` (and refresh) requests through
@@ -612,21 +614,21 @@ pub struct RegisteredAuthProviderOwner<'a> {
 /// * Vault custody and credential-shape checks are enforced by [`update_credentials`].
 ///
 /// Requests for other interfaces or operations return
-/// [`bcode_tool::ToolInvocationServiceResolution::Unsupported`] so hosts can chain resolvers.
+/// [`ServiceOutcome::Unsupported`] so hosts can chain resolvers.
 #[must_use]
 pub fn resolve_credential_update_service_request<'registry>(
     config: &bcode_config::BcodeConfig,
     runtime: &bcode_config::RuntimeAuthSubscriptions,
     caller_plugin_id: &str,
     registered_provider: impl FnOnce(&str) -> Option<RegisteredAuthProviderOwner<'registry>>,
-    request: bcode_tool::ToolInvocationServiceRequest,
-) -> bcode_tool::ToolInvocationServiceResolution {
+    call: &NestedCall,
+) -> ServiceOutcome {
     resolve_credential_update_service_request_with_custody(
         config,
         runtime,
         caller_plugin_id,
         registered_provider,
-        request,
+        call,
         None,
     )
 }
@@ -641,51 +643,43 @@ pub fn resolve_credential_update_service_request_with_custody<'registry>(
     runtime: &bcode_config::RuntimeAuthSubscriptions,
     caller_plugin_id: &str,
     registered_provider: impl FnOnce(&str) -> Option<RegisteredAuthProviderOwner<'registry>>,
-    request: bcode_tool::ToolInvocationServiceRequest,
+    call: &NestedCall,
     custody: Option<&dyn AuthCredentialCustody>,
-) -> bcode_tool::ToolInvocationServiceResolution {
+) -> ServiceOutcome {
     use bcode_provider_auth_models::host_contract;
-    use bcode_tool::ToolInvocationServiceResolution as Resolution;
-
-    if request.interface_id == host_contract::INTERFACE_ID_STR
-        && refresh::is_refresh_operation(&request.operation)
-    {
+    if refresh::is_refresh_operation(call) {
         return resolve_refresh_service_request_with_custody(
             config,
             runtime,
             caller_plugin_id,
             registered_provider,
-            request,
+            call,
             custody,
         );
     }
-    if request.interface_id != host_contract::INTERFACE_ID_STR
-        || request.operation != host_contract::OP_UPDATE_CREDENTIALS.as_str()
-    {
-        return Resolution::Unsupported;
+    if !call.names::<host_contract::client::UpdateCredentialsEndpoint>() {
+        return ServiceOutcome::Unsupported;
     }
-    // The invocation bridge carries JSON: the generated request type's, as the JSON bridge
-    // reads it.
-    let Ok(host_contract::client::UpdateCredentialsRequest { request: update }) =
-        serde_json::from_value(request.payload)
+    let Some(host_contract::client::UpdateCredentialsRequest { request: update }) =
+        call.read::<host_contract::client::UpdateCredentialsEndpoint>()
     else {
-        return Resolution::Failed {
-            code: "invalid_request".to_owned(),
-            message: "invalid provider-auth credential update request".to_owned(),
-        };
+        return ServiceOutcome::failed(
+            "invalid_request",
+            "invalid provider-auth credential update request",
+        );
     };
     let provider_id = update.provider_id.clone();
     let Some(registered) = registered_provider(&provider_id) else {
-        return Resolution::Failed {
-            code: "auth_provider_unregistered".to_owned(),
-            message: "authentication provider is not registered".to_owned(),
-        };
+        return ServiceOutcome::failed(
+            "auth_provider_unregistered",
+            "authentication provider is not registered",
+        );
     };
     if registered.plugin_id != caller_plugin_id {
-        return Resolution::Failed {
-            code: "auth_owner_mismatch".to_owned(),
-            message: "authentication provider is owned by another plugin".to_owned(),
-        };
+        return ServiceOutcome::failed(
+            "auth_owner_mismatch",
+            "authentication provider is owned by another plugin",
+        );
     }
     let resolved = match crate::resolve_auth_provider_profile(
         config,
@@ -704,10 +698,10 @@ pub fn resolve_credential_update_service_request_with_custody<'registry>(
         .iter()
         .find(|method| resolved.profile.scheme.as_deref() == Some(method.method_id()))
     else {
-        return Resolution::Failed {
-            code: "auth_method_unavailable".to_owned(),
-            message: "owned auth profile method is not registered".to_owned(),
-        };
+        return ServiceOutcome::failed(
+            "auth_method_unavailable",
+            "owned auth profile method is not registered",
+        );
     };
     match update_credentials_with_custody(
         AuthCredentialUpdateContext {
@@ -719,20 +713,14 @@ pub fn resolve_credential_update_service_request_with_custody<'registry>(
         update,
         custody,
     ) {
-        Ok(response) => serde_json::to_value(response).map_or_else(
-            |_| Resolution::Failed {
-                code: "auth_response_encode_failed".to_owned(),
-                message: "credential update response could not be encoded".to_owned(),
-            },
-            |payload| Resolution::Responded { payload },
-        ),
+        Ok(response) => {
+            ServiceOutcome::answer::<host_contract::client::UpdateCredentialsEndpoint>(&response)
+        }
         Err(error) => credential_update_failure(&error),
     }
 }
 
-fn credential_update_failure(
-    error: &AuthCredentialUpdateError,
-) -> bcode_tool::ToolInvocationServiceResolution {
+fn credential_update_failure(error: &AuthCredentialUpdateError) -> ServiceOutcome {
     use crate::lifecycle::AuthVaultLifecycleError as Lifecycle;
     let (code, message) = match error {
         AuthCredentialUpdateError::InvalidRequest(_) => {
@@ -759,10 +747,7 @@ fn credential_update_failure(
             "credential update could not be authorized or persisted",
         ),
     };
-    bcode_tool::ToolInvocationServiceResolution::Failed {
-        code: code.to_owned(),
-        message: message.to_owned(),
-    }
+    ServiceOutcome::failed(code, message)
 }
 
 /// Host security-inspection failure.
@@ -898,7 +883,7 @@ mod tests {
                 "auth_credential_update_failed",
             ),
         ] {
-            let bcode_tool::ToolInvocationServiceResolution::Failed { code, message } =
+            let ServiceOutcome::Failed { code, message } =
                 credential_update_failure(&AuthCredentialUpdateError::Lifecycle(error))
             else {
                 panic!("failure expected")
@@ -1212,40 +1197,26 @@ mod tests {
         assert!(!invalid_vault.exists());
     }
 
-    fn update_service_request(
-        provider_id: &str,
-        profile: &str,
-        access_token: &str,
-    ) -> bcode_tool::ToolInvocationServiceRequest {
-        bcode_tool::ToolInvocationServiceRequest {
-            invocation_id: "turn-1".to_owned(),
-            request_id: "turn-1-credential-refresh".to_owned(),
-            route_id: None,
-            interface_id: bcode_provider_auth_models::host_contract::INTERFACE_ID_STR.to_owned(),
-            operation: bcode_provider_auth_models::host_contract::OP_UPDATE_CREDENTIALS
-                .as_str()
-                .to_owned(),
-            payload: serde_json::to_value(
-                bcode_provider_auth_models::host_contract::client::UpdateCredentialsRequest {
-                    request: AuthCredentialUpdateRequest {
-                        schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
-                        provider_id: provider_id.to_owned(),
-                        profile: profile.to_owned(),
-                        credentials: BTreeMap::from([
-                            ("access_token".to_owned(), Some(access_token.to_owned())),
-                            (
-                                "refresh_token".to_owned(),
-                                Some("rotated-refresh".to_owned()),
-                            ),
-                            ("expires_at".to_owned(), Some("4102444800".to_owned())),
-                            ("id_token".to_owned(), None),
-                            ("account_id".to_owned(), None),
-                        ]),
-                    },
-                },
-            )
-            .expect("update payload"),
-        }
+    fn update_service_request(provider_id: &str, profile: &str, access_token: &str) -> NestedCall {
+        use bcode_provider_auth_models::host_contract::client;
+        NestedCall::new::<client::UpdateCredentialsEndpoint>(&client::UpdateCredentialsRequest {
+            request: AuthCredentialUpdateRequest {
+                schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+                provider_id: provider_id.to_owned(),
+                profile: profile.to_owned(),
+                credentials: BTreeMap::from([
+                    ("access_token".to_owned(), Some(access_token.to_owned())),
+                    (
+                        "refresh_token".to_owned(),
+                        Some("rotated-refresh".to_owned()),
+                    ),
+                    ("expires_at".to_owned(), Some("4102444800".to_owned())),
+                    ("id_token".to_owned(), None),
+                    ("account_id".to_owned(), None),
+                ]),
+            },
+        })
+        .expect("update call")
     }
 
     #[test]
@@ -1261,9 +1232,9 @@ mod tests {
                     methods: &methods,
                 })
             },
-            update_service_request("openai", "private-profile-marker", "private-token-marker"),
+            &update_service_request("openai", "private-profile-marker", "private-token-marker"),
         );
-        let bcode_tool::ToolInvocationServiceResolution::Failed { code, message } = result else {
+        let ServiceOutcome::Failed { code, message } = result else {
             panic!("unresolved profile must fail before custody");
         };
         assert_eq!(code, "auth_profile_unavailable");
@@ -1271,9 +1242,9 @@ mod tests {
     }
 
     #[cfg(not(feature = "custody-simulation"))]
-    fn failed_code(resolution: &bcode_tool::ToolInvocationServiceResolution) -> &str {
+    fn failed_code(resolution: &ServiceOutcome) -> &str {
         match resolution {
-            bcode_tool::ToolInvocationServiceResolution::Failed { code, .. } => code,
+            ServiceOutcome::Failed { code, .. } => code,
             other => panic!("expected failed resolution, got {other:?}"),
         }
     }
@@ -1315,9 +1286,9 @@ mod tests {
                 &runtime,
                 "bcode.openai-compatible",
                 registry("bcode.openai-compatible"),
-                unrelated,
+                &unrelated,
             ),
-            bcode_tool::ToolInvocationServiceResolution::Unsupported
+            ServiceOutcome::Unsupported
         ));
 
         // Unregistered provider IDs fail before any profile lookup.
@@ -1327,7 +1298,7 @@ mod tests {
                 &runtime,
                 "bcode.openai-compatible",
                 registry("bcode.openai-compatible"),
-                update_service_request("xai", "openai", "leak"),
+                &update_service_request("xai", "openai", "leak"),
             )),
             "auth_provider_unregistered"
         );
@@ -1339,7 +1310,7 @@ mod tests {
                 &runtime,
                 "bcode.other",
                 registry("bcode.openai-compatible"),
-                update_service_request("openai", "openai", "leak"),
+                &update_service_request("openai", "openai", "leak"),
             )),
             "auth_owner_mismatch"
         );
@@ -1351,7 +1322,7 @@ mod tests {
                 &runtime,
                 "bcode.openai-compatible",
                 registry("bcode.openai-compatible"),
-                update_service_request("openai", "missing-profile", "leak"),
+                &update_service_request("openai", "missing-profile", "leak"),
             )),
             "auth_profile_unavailable"
         );
@@ -1373,7 +1344,7 @@ mod tests {
                     plugin_id: "bcode.openai-compatible",
                     methods: &api_key_only,
                 }),
-                update_service_request("openai", "openai", "leak"),
+                &update_service_request("openai", "openai", "leak"),
             )),
             "auth_method_unavailable"
         );
@@ -1388,13 +1359,15 @@ mod tests {
             &runtime,
             "bcode.openai-compatible",
             registry("bcode.openai-compatible"),
-            update_service_request("openai", "openai", "fresh-access"),
+            &update_service_request("openai", "openai", "fresh-access"),
         );
-        let bcode_tool::ToolInvocationServiceResolution::Responded { payload } = resolution else {
+        let ServiceOutcome::Responded { response } = resolution else {
             panic!("expected responded resolution, got {resolution:?}");
         };
-        let response: AuthCredentialUpdateResponse =
-            serde_json::from_value(payload).expect("update response");
+        let response = bcode_plugin_sdk::decode_endpoint_response_payload::<
+            bcode_provider_auth_models::host_contract::client::UpdateCredentialsEndpoint,
+        >(&response)
+        .expect("update response");
         assert_eq!(
             response.updated_credentials,
             vec![

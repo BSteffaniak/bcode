@@ -5,8 +5,7 @@
 //! list of what each kind of invocation reaches, and everything else is
 //! [`ServiceOutcome::Unsupported`]. A served call still passes its service's own checks.
 //!
-//! Model provider turns, embedded agents and harness transports have no such services: their
-//! hosts answer no [`InvocationHost::call_service`].
+//! Harness transports have no such services: they have no invocation host.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +16,7 @@ use bcode_plugin::PluginInvocationBridge;
 use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
 use bcode_plugin_sdk::session_derivation::contract as derivation;
 use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceCancellation, ServiceOutcome};
-use bcode_provider_auth_models::grants_contract as grants;
+use bcode_provider_auth_models::{grants_contract as grants, host_contract};
 use bcode_session_models::SessionId;
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
@@ -44,6 +43,8 @@ pub enum Caller {
     Review,
     /// An advisory feature of a turn.
     Advisory,
+    /// A model provider serving a turn.
+    ProviderTurn,
 }
 
 /// A service the host offers.
@@ -57,6 +58,8 @@ pub enum Service {
     ModelHost,
     /// `credential-grants/v1`, for what the configuration grants the plugin.
     CredentialGrants,
+    /// `provider-auth/v1`, for the credentials of the plugin's own providers.
+    ProviderAuth,
 }
 
 impl Service {
@@ -71,6 +74,7 @@ impl Service {
             derivation::INTERFACE_ID_STR => Some(Self::SessionDerivation),
             model_host::INTERFACE_ID_STR => Some(Self::ModelHost),
             grants::INTERFACE_ID_STR => Some(Self::CredentialGrants),
+            host_contract::INTERFACE_ID_STR => Some(Self::ProviderAuth),
             _ => None,
         }
     }
@@ -88,6 +92,7 @@ impl Caller {
                 Service::CredentialGrants,
             ],
             Self::Review | Self::Advisory => &[Service::Judgement],
+            Self::ProviderTurn => &[Service::ProviderAuth],
         };
         Service::named(call).filter(|service| offered.contains(service))
     }
@@ -190,9 +195,14 @@ pub fn serving(bridge: PluginInvocationBridge) -> (PluginInvocationBridge, Calls
 
 /// A bridge that offers an invocation nothing but typed services.
 pub fn services_only() -> (PluginInvocationBridge, Calls) {
-    serving(PluginInvocationBridge::new(|_, _| {
-        Err("this invocation has no other host services".to_owned())
-    }))
+    let (sender, calls) = mpsc::unbounded_channel();
+    (typed_only(Arc::new(ServiceHost::new(sender))), calls)
+}
+
+/// A bridge that offers an invocation nothing but what `host` answers.
+pub fn typed_only(host: Arc<dyn InvocationHost>) -> PluginInvocationBridge {
+    PluginInvocationBridge::new(|_, _| Err("this invocation has no other host services".to_owned()))
+        .with_host(host)
 }
 
 /// The calls of one invocation being answered, each on its own.
