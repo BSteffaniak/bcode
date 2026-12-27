@@ -2123,6 +2123,82 @@ fn one_command_lets_every_agent_go_on_that_a_limit_stopped_and_no_other() {
     cli.stop();
 }
 
+/// A session whose first turn ends at a limit that resets in `seconds`, with `turn-2` queued behind
+/// it, and that was told to go on with `turn-3`. That is queued behind `turn-2`, which runs.
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn queued_go_on(cli: &Cli, seconds: &str) -> String {
+    for turn in ["turn-1", "turn-2"] {
+        std::fs::write(cli.native.join(format!("holds-{turn}")), "").unwrap();
+    }
+    std::fs::write(cli.native.join("usage-limit"), seconds).unwrap();
+    let session = cli.start_unattended("turn-1");
+    cli.await_effect("turn-1");
+    let sent = cli.run(&cli.config, &["send", &session, "turn-2"]);
+    assert!(sent.output.contains("Queued"), "{}", sent.output);
+    std::fs::write(cli.native.join("end-turn-1"), "").unwrap();
+    cli.await_activity(&session, |states| states.contains(&"limit_wait"));
+    let words = ["session", "go-on", &session, "--text", "turn-3"];
+    let told = cli.run(&cli.config, &words);
+    assert!(
+        told.ok && told.output.contains("goes on as soon as"),
+        "{}",
+        told.output
+    );
+    cli.await_effect("turn-2");
+    session
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_queued_message_to_go_on_arrives_once_although_its_daemon_ended() {
+    let cli = Cli::registered("multi_turn");
+    let session = queued_go_on(&cli, "7200");
+    std::fs::remove_file(cli.native.join("usage-limit")).unwrap();
+    // Whoever stayed for the message leaves with the daemon.
+    cli.stop();
+    cli.await_daemon_exit();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !cli.run(&cli.config, &["server", "start"]).ok {
+        assert!(Instant::now() < deadline, "no daemon");
+    }
+    assert!(!cli.native.join("turn-3.effect").exists());
+    let words = ["session", "go-on", &session, "--text", "turn-4"];
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let told = loop {
+        let told = cli.run(&cli.config, &words);
+        if told.ok {
+            break told;
+        }
+        assert!(Instant::now() < deadline, "{}", told.output);
+    };
+    assert!(
+        told.output.contains("goes on as soon as"),
+        "{}",
+        told.output
+    );
+    cli.await_effect("turn-3");
+    cli.await_activity(&session, at_rest);
+    assert!(!cli.native.join("turn-3.duplicate").exists());
+    assert!(!cli.native.join("turn-4.effect").exists());
+    cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_limit_that_is_reached_again_before_a_queued_message_to_go_on_leaves_one_message() {
+    let cli = Cli::registered("multi_turn");
+    let session = queued_go_on(&cli, "40");
+    std::fs::write(cli.native.join("end-turn-2"), "").unwrap();
+    cli.await_activity(&session, |states| states.contains(&"limit_wait"));
+    std::fs::remove_file(cli.native.join("usage-limit")).unwrap();
+    // The daemon asks after the reset, so that the other message is not needed.
+    cli.await_effect("turn-after-limit");
+    cli.await_activity(&session, at_rest);
+    assert!(!cli.native.join("turn-3.effect").exists());
+    assert!(!cli.native.join("turn-after-limit.duplicate").exists());
+    cli.stop();
+}
+
 #[test]
 #[cfg(feature = "static-bundled-harness-plugin")]
 fn a_message_that_a_busy_agent_never_got_is_refused_and_not_uncertain() {

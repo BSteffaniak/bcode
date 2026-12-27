@@ -1194,7 +1194,8 @@ impl super::ManagedHarnessStore for RefusalStore {
 }
 
 /// Admits nothing: a submission whose text names an error fails with it, and any other with
-/// storage that does not answer. `slow` gets its answer only when the test gives it.
+/// storage that does not answer. One that ends with `slow` gets its answer only when the test gives
+/// it.
 #[derive(Clone, Default)]
 struct RefusingAdmission(
     std::sync::Arc<std::sync::Mutex<Vec<HarnessRequest>>>,
@@ -1217,7 +1218,7 @@ impl crate::harness_dispatch::ManagedSessionAdmission for RefusingAdmission {
             "unauthorized" => super::ManagedHarnessError::Unauthorized,
             _ => super::ManagedHarnessError::Storage,
         };
-        let waits = submission.text == "slow";
+        let waits = submission.text.ends_with("slow");
         Box::pin(async move {
             if waits {
                 self.1.notified().await;
@@ -1384,6 +1385,40 @@ async fn a_cancellation_withdraws_a_queued_message_to_go_on_and_no_other() {
     assert!(limits.turn_begins(session, &asked, 1_000_000).is_err());
     assert!(!cancel().await.unwrap());
     assert_eq!(queue.held().await, own);
+}
+
+#[tokio::test]
+async fn a_message_to_go_on_that_is_cancelled_while_it_is_sent_is_not_sent_again() {
+    let asked = format!("{}slow", crate::usage_limits::ASKED_ID);
+    for cancelled in [true, false] {
+        let queue = Box::pin(HeldInput::new(&[&asked, "own"])).await;
+        let (state, session) = (&queue.state, queue.owner.session_id);
+        {
+            let mut release = std::pin::pin!(queue.release());
+            tokio::select! {
+                _ = &mut release => panic!("it is still being sent"),
+                () = async {
+                    while queue.admission.0.lock().unwrap().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+            if cancelled {
+                // It may arrive yet, so its turn has to be stopped.
+                let cancel = crate::harness_dispatch::cancel_limit_wait(state, session);
+                assert!(!cancel.await.unwrap());
+            }
+            queue.admission.1.notify_one();
+            release.await;
+        }
+        let own = held("own", "own");
+        let left = if cancelled {
+            vec![own]
+        } else {
+            vec![held(&asked, &asked), own]
+        };
+        assert_eq!(queue.held().await, left);
+    }
 }
 
 #[tokio::test]

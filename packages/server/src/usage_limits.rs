@@ -794,6 +794,12 @@ impl UsageLimits {
         }
     }
 
+    /// Somebody cancelled a message to go on for `session` that is just being sent. It counts only if
+    /// the agent does not take it.
+    pub fn go_on_revoked(&self, session: SessionId) {
+        self.lock().cancelled.insert(session);
+    }
+
     /// Whether somebody cancelled the last wait of `session`, which did not go on since.
     pub fn was_cancelled(&self, session: SessionId) -> bool {
         self.lock().cancelled.contains(&session)

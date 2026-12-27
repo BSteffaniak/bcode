@@ -421,6 +421,8 @@ def main():
                 raise SystemExit(90)
             if (root / "noisy").exists():
                 noisy_turn(session, content)
+            if (root / ("holds-" + content)).exists():
+                wait_for(root, "end-" + content)
             limit = root / "usage-limit"
             if limit.exists():
                 # What Claude Code 2.1.358 sends when a plan limit ends the turn. The file holds

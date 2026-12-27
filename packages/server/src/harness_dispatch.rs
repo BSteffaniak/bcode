@@ -1708,21 +1708,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             // What it waits for may never come.
             end_silent_turn_in_background(self.state.clone(), owner.session_id);
         }
-        Ok(Some(HarnessServiceResponse {
-            schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
-            request_id: request_id.to_owned(),
-            operation: bcode_harness_models::HarnessOperation::Submit,
-            kind: bcode_harness_models::HarnessServiceResponseKind::Receipt {
-                response: bcode_harness_models::HarnessReceipt {
-                    submission_id: submission.submission_id.clone(),
-                    attempt_id: submission.attempt_id.clone(),
-                    session_id: submission.session_id.clone(),
-                    generation: submission.generation,
-                    state: bcode_harness_models::HarnessDeliveryState::Accepted,
-                    native_request_id: None,
-                },
-            },
-        }))
+        Ok(Some(queued_receipt(request_id, submission)))
     }
 
     /// Apply `change` to the queue of `session_id`; what is held after it.
@@ -2063,7 +2049,9 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                     new_submission_id,
                     new_attempt_id,
                 };
-                self.change_queue(session_id, change).await?;
+                if !self.drop_revoked(session_id, &next.submission_id).await? {
+                    self.change_queue(session_id, change).await?;
+                }
                 Ok(Released::Refused)
             }
             Ok(_) | Err(ManagedHarnessError::Uncertain) => {
@@ -2084,6 +2072,9 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                     new_attempt_id: new_attempt_id.clone(),
                 };
                 if !self.change_queue(session_id, change).await?.contains(next) {
+                    return Ok(Released::Settled);
+                }
+                if self.drop_revoked(session_id, &submission_id).await? {
                     return Ok(Released::Settled);
                 }
                 // These do not heal, and nothing behind this input would ever be sent. Whether a
@@ -2110,6 +2101,32 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 Ok(Released::Settled)
             }
         }
+    }
+
+    /// Stop holding `submission_id`, which the agent did not get, if it was to let the session go on
+    /// and somebody cancelled that while it was being sent. Whether that was so.
+    async fn drop_revoked(
+        &self,
+        session_id: SessionId,
+        submission_id: &str,
+    ) -> Result<bool, ManagedHarnessError> {
+        let state = self
+            .state
+            .upgrade()
+            .ok_or(ManagedHarnessError::Unavailable)?;
+        if !submission_id.starts_with(crate::usage_limits::ASKED_ID)
+            || !state.usage_limits.was_cancelled(session_id)
+        {
+            return Ok(false);
+        }
+        self.change_queue(
+            session_id,
+            bcode_session::NativeInputQueueChange::Remove(submission_id.to_owned()),
+        )
+        .await?;
+        state.usage_limits.go_on_withdrawn(session_id);
+        drop(state);
+        Ok(true)
     }
 
     /// Record that `request` was refused for good without giving it to the native agent, so that
@@ -2336,20 +2353,33 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             .releasing
             .lock()
             .is_ok_and(|releasing| releasing.contains(&submission.submission_id));
+        let asked = submission
+            .submission_id
+            .starts_with(crate::usage_limits::ASKED_ID);
+        if asked && was_queued && state.usage_limits.was_cancelled(owner.session_id) {
+            return Err(ManagedHarnessError::WentOn);
+        }
         let counts_as = if was_queued {
             ""
         } else {
             &submission.submission_id
         };
-        if goes_on || counts_as.starts_with(crate::usage_limits::ASKED_ID) {
+        if goes_on || asked && !was_queued {
             // It took a while to get here. Somebody who was faster must not be followed by it.
             let session = owner.session_id;
             if goes_on && self.runtime.holds_input(session) {
                 return Err(ManagedHarnessError::Conflict);
             }
-            // One that an earlier daemon queued goes out yet, though this one counts it as stopped.
-            if !goes_on && !queued_go_ons(state, session).await?.is_empty() {
-                return Err(ManagedHarnessError::WentOn);
+            // One is queued already, as by an earlier daemon. Whoever asks again stays attached like
+            // the first, who may be gone, so that it goes out.
+            if asked && !queued_go_ons(state, session).await?.is_empty() {
+                if state.usage_limits.was_cancelled(session) {
+                    return Err(ManagedHarnessError::WentOn);
+                }
+                // The limit may have been reached again meanwhile, which would hold it back.
+                let now = crate::current_unix_millis();
+                let _ = (state.usage_limits).turn_begins(session, &submission.submission_id, now);
+                return Ok(queued_receipt(request_id, &submission));
             }
             if let Some(position) = state.usage_limits.position(session)
                 && crate::usage_limits::moved_on(&state.sessions, session, position)
@@ -2371,6 +2401,13 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             .turn_begins(owner.session_id, counts_as, now)
             .map_err(|_| ManagedHarnessError::WentOn)?;
         let result = async {
+            if goes_on {
+                // The limit was reached again while these were queued. One message is enough.
+                for queued in queued_go_ons(state, owner.session_id).await? {
+                    self.withdraw_queued_input(owner.session_id, &queued)
+                        .await?;
+                }
+            }
             let Some(app) = application else {
                 return self.runtime.submit(owner, submission).await;
             };
@@ -3433,6 +3470,28 @@ async fn dispatch_request(
     }
 }
 
+/// The answer to a `submission` that is delivered later.
+fn queued_receipt(
+    request_id: &str,
+    submission: &bcode_harness_models::HarnessSubmission,
+) -> HarnessServiceResponse {
+    HarnessServiceResponse {
+        schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+        request_id: request_id.to_owned(),
+        operation: bcode_harness_models::HarnessOperation::Submit,
+        kind: bcode_harness_models::HarnessServiceResponseKind::Receipt {
+            response: bcode_harness_models::HarnessReceipt {
+                submission_id: submission.submission_id.clone(),
+                attempt_id: submission.attempt_id.clone(),
+                session_id: submission.session_id.clone(),
+                generation: submission.generation,
+                state: bcode_harness_models::HarnessDeliveryState::Accepted,
+                native_request_id: None,
+            },
+        },
+    }
+}
+
 /// The messages in the queue of `session_id` by which somebody let it go on after a limit.
 async fn queued_go_ons(
     state: &crate::ServerState,
@@ -3472,6 +3531,9 @@ pub async fn cancel_limit_wait(
         {
             state.usage_limits.go_on_withdrawn(session_id);
             ended = true;
+        } else {
+            // If the agent refuses it, it does not get it again.
+            state.usage_limits.go_on_revoked(session_id);
         }
     }
     Ok(ended)
