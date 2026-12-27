@@ -132,8 +132,8 @@ impl TranscriptV2Host {
 
     /// Apply an effect result owned by the V2 host ([`owns_effect_result`]): page and window
     /// results (W3). Results for another session or attach epoch, of another window generation
-    /// or no longer in flight are dropped (generation fencing); a failed read leaves its request
-    /// unanswered. Returns whether the transcript changed.
+    /// or no longer in flight are dropped (generation fencing); a failed read is retried with
+    /// backoff while the engine awaits it. Returns whether the transcript changed.
     pub fn apply_effect_result(&mut self, result: TuiEffectResult, at: Instant) -> bool {
         let TuiEffectResult::TranscriptV2HistoryLoaded { load, result } = result else {
             return false;

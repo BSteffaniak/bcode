@@ -391,7 +391,8 @@ impl OnboardingShell {
     /// # Errors
     ///
     /// Returns an error when the action's section state or draft choice cannot be read or
-    /// persisted, or when applying the confirmed setup plan fails.
+    /// persisted, or when a step after writing the confirmed setup plan to the user configuration
+    /// fails. A plan that cannot be written there only sets the status message.
     pub fn handle_action(
         &mut self,
         action: OnboardingInputAction,

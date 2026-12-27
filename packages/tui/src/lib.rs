@@ -572,10 +572,10 @@ fn resolved_surface_repo_path(
     }
 }
 
-/// Launch-scoped defaults copied into every turn admitted by this TUI.
+/// Launch-scoped defaults for the turns admitted by this TUI.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TuiLaunchOptions {
-    /// Permission authorization behavior for admitted turns.
+    /// Permission authorization behavior for admitted turns, until the session reports its own.
     pub permission_mode: bcode_session_models::TurnPermissionMode,
     /// Tool availability for admitted turns.
     pub tool_policy: bcode_session_models::TurnToolPolicy,
@@ -704,7 +704,7 @@ pub async fn run_eval_viewer_picker(repo_path: std::path::PathBuf) -> Result<(),
 
 /// Run the persisted metrics dashboard TUI.
 ///
-/// When `metrics_path` is `None`, reads `metrics/events.jsonl` in the Bcode state directory.
+/// When `metrics_path` is `None`, reads the `metrics` directory in the Bcode state directory.
 ///
 /// # Errors
 ///

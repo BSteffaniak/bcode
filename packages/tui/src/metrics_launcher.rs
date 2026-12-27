@@ -12,7 +12,7 @@ const METRICS_DASHBOARD_SURFACE_KIND: &str = "metrics-dashboard";
 
 /// Run the persisted metrics dashboard surface.
 ///
-/// When `metrics_path` is `None`, reads `metrics/events.jsonl` in the Bcode state directory.
+/// When `metrics_path` is `None`, reads the `metrics` directory in the Bcode state directory.
 ///
 /// # Errors
 ///

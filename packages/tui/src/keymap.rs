@@ -9,7 +9,8 @@ use bmux_keyboard::{KeyStroke, parse_key_stroke};
 mod issues;
 
 /// Scopes of the host in which a key can run a plugin's command. A plugin action that is declared
-/// in another host scope is never run and is reported when it is bound.
+/// in another host scope is never run and is reported when it is bound, except in
+/// `composer_interaction`, whose screen acts on plugin actions itself.
 pub const PLUGIN_COMMAND_SCOPES: [&str; 21] = [
     "appearance_picker",
     "auth_pool_picker",

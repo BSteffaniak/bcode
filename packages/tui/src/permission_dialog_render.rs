@@ -282,7 +282,7 @@ impl ModalFooterLayout {
 
 /// Most rows the reason of a request takes in a docked dialog.
 const DOCKED_REASON_ROWS: usize = 3;
-/// Most subject rows a docked dialog shows.
+/// Most lines of details or raw arguments a docked dialog shows, before wrapping.
 const DOCKED_SUBJECT_ROWS: usize = 8;
 
 #[derive(Debug, Clone)]

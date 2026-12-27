@@ -435,8 +435,7 @@ pub struct BmuxApp {
     attention: super::attention::AttentionWatch,
     /// Desktop notification bytes waiting to be written outside frame presentation.
     desktop_output: Vec<u8>,
-    /// Streaming-presentation policy last applied by the host shell (host configuration,
-    /// shared by both transcript engines).
+    /// Streaming-presentation policy last applied by the host shell (host configuration).
     streaming_presentation_policy: bcode_session_view_models::StreamingPresentationPolicy,
     effective_keymap: std::sync::Arc<bcode_plugin_sdk::tui::keymap::KeymapRegistry>,
     /// Advances on every effective keymap replacement (plugin visual key hints depend on it).

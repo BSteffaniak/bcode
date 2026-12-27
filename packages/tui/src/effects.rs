@@ -2340,7 +2340,7 @@ pub struct SubmitMessageResult {
     pub submission: Result<Option<bcode_session_models::SubmissionRecord>, ClientError>,
     /// Server acceptance for the submitted message.
     pub receipt: Option<ComposerReceipt>,
-    /// Prepared exact native envelope. Its debug representation is not printed.
+    /// Prepared exact native envelope. Do not print its `Debug` output: it contains the message.
     pub prepared_request: Option<Box<SubmitMessageRequest>>,
     /// Agent committed during submission.
     pub committed_agent_id: Option<String>,

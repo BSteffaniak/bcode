@@ -241,8 +241,9 @@ impl TranscriptV2Host {
     /// `transcript.cycleDetail`, `transcript.inspect`, `transcript.makeDefault`, `tools.*`).
     /// Each runs the same handler as its key: "Focus transcript units" enters or
     /// leaves transcript focus exactly like `alt+u` (FO2, FO3); "Inspect" enters focus if
-    /// needed and opens the inspector; detail cycling and the bulk disclosure actions apply
-    /// to the focused subtree with transcript focus and to every unit otherwise (FO6).
+    /// needed and opens the inspector; with transcript focus detail cycling applies to the
+    /// focused target and the bulk disclosure actions to its subtree, otherwise both apply to
+    /// every unit (FO6).
     /// Returns `None` for routes that are not transcript routes.
     pub fn run_transcript_route(
         &mut self,

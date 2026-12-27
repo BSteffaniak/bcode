@@ -1,7 +1,9 @@
 //! Page surfaces: plugin surfaces that mount an HTML page in their region
 //! ([`PluginTuiSurface::page_surface`], `tui-frontend/v7`).
 //!
-//! Every plugin surface the host opens is wrapped in a [`PageSurfaceView`]. While the surface
+//! A surface opened through
+//! [`PluginTuiPresentation::open_surface`](crate::plugin_tui::PluginTuiPresentation::open_surface)
+//! is wrapped in a [`PageSurfaceView`]; any other always renders itself. While the surface
 //! mounts no page (or this build has no page rendering, or the page carries no renderable
 //! HTML) the wrapper forwards everything to the surface, so its own rendering stays the
 //! renderer-neutral fallback. While it mounts one:
