@@ -1,37 +1,39 @@
-# Small offline baseline from the public Go model list, verified 2026-11-09.
+# Offline baseline from the public Go model list, verified 2026-12-27: the models that the list
+# offers on the chat-completions route.
 # Listing and documented adapter support do not establish entitlement or inference success.
 provider_id = "opencode-go"
 display_name = "OpenCode Go"
 kind = "open_ai_compatible"
 website_url = "https://opencode.ai/docs/console/go/"
-default_model_id = "glm-5.3-flash"
-fallback_model_ids = ["gemini-4-argon", "kimi-k3.1-pro", "glm-5.3", "kimi-k2.7-code"]
+default_model_id = "glm-5.4"
+fallback_model_ids = ["kimi-k3.1-pro", "gemini-4-argon", "deepseek-v4-pro", "glm-5.3", "glm-5.3-flash"]
 
-[models."glm-5.3-flash"]
-model_id = "glm-5.3-flash"
-display_name = "GLM-5.3-Flash"
+[models."glm-5.4"]
+model_id = "glm-5.4"
+display_name = "GLM-5.4"
 status = "stable"
 bcode_support = "supported"
 context_window = 1000000
 max_output_tokens = 131072
 documentation_url = "https://opencode.ai/docs/console/go/"
-notes = "Public Go listing documents tools and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
 
-[models."glm-5.3-flash".capabilities]
+[models."glm-5.4".capabilities]
 text_input = true
+image_input = true
 text_output = true
 tool_use = true
 
-[[models."glm-5.3-flash".deployments]]
+[[models."glm-5.4".deployments]]
 provider = "opencode-go"
 auth_mode = "api_key"
 api_surface = "chat_completions"
 integration = "bcode"
 reasoning_replay = "reasoning_content"
 
-[models."glm-5.3-flash".source]
+[models."glm-5.4".source]
 metadata = "https://opencode.ai/inference/go/v1/models"
-last_verified_at = "2026-11-09T00:00:00Z"
+last_verified_at = "2026-12-27T00:00:00Z"
 
 [models."glm-5.3"]
 model_id = "glm-5.3"
@@ -41,7 +43,7 @@ bcode_support = "supported"
 context_window = 1000000
 max_output_tokens = 131072
 documentation_url = "https://opencode.ai/docs/console/go/"
-notes = "Public Go listing documents tools and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
 
 [models."glm-5.3".capabilities]
 text_input = true
@@ -57,33 +59,461 @@ reasoning_replay = "reasoning_content"
 
 [models."glm-5.3".source]
 metadata = "https://opencode.ai/inference/go/v1/models"
-last_verified_at = "2026-11-09T00:00:00Z"
+last_verified_at = "2026-12-27T00:00:00Z"
 
-[models."kimi-k2.7-code"]
-model_id = "kimi-k2.7-code"
-display_name = "Kimi K2.7 Code"
+[models."glm-5.3-fast"]
+model_id = "glm-5.3-fast"
+display_name = "GLM-5.3 Fast"
 status = "stable"
 bcode_support = "supported"
-context_window = 262144
-max_output_tokens = 262144
+context_window = 1000000
+max_output_tokens = 131072
 documentation_url = "https://opencode.ai/docs/console/go/"
-notes = "Public Go listing documents tools and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
 
-[models."kimi-k2.7-code".capabilities]
+[models."glm-5.3-fast".capabilities]
 text_input = true
 text_output = true
 tool_use = true
 
-[[models."kimi-k2.7-code".deployments]]
+[[models."glm-5.3-fast".deployments]]
 provider = "opencode-go"
 auth_mode = "api_key"
 api_surface = "chat_completions"
 integration = "bcode"
 reasoning_replay = "reasoning_content"
 
-[models."kimi-k2.7-code".source]
+[models."glm-5.3-fast".source]
 metadata = "https://opencode.ai/inference/go/v1/models"
-last_verified_at = "2026-11-09T00:00:00Z"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."glm-5.3-flash"]
+model_id = "glm-5.3-flash"
+display_name = "GLM-5.3-Flash"
+status = "stable"
+bcode_support = "supported"
+context_window = 1000000
+max_output_tokens = 131072
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."glm-5.3-flash".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."glm-5.3-flash".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."glm-5.3-flash".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."kimi-k3.1-pro"]
+model_id = "kimi-k3.1-pro"
+display_name = "Kimi K3.1 Pro"
+status = "stable"
+bcode_support = "supported"
+context_window = 1048576
+max_output_tokens = 131072
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."kimi-k3.1-pro".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."kimi-k3.1-pro".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."kimi-k3.1-pro".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."kimi-k3.1-pro-fast"]
+model_id = "kimi-k3.1-pro-fast"
+display_name = "Kimi K3.1 Pro Fast"
+status = "stable"
+bcode_support = "supported"
+context_window = 1048576
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry. The listing states the whole context window as the output limit, so no output limit is set."
+
+[models."kimi-k3.1-pro-fast".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."kimi-k3.1-pro-fast".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."kimi-k3.1-pro-fast".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."kimi-k3"]
+model_id = "kimi-k3"
+display_name = "Kimi K3"
+status = "stable"
+bcode_support = "supported"
+context_window = 1048576
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry. The listing states the whole context window as the output limit, so no output limit is set."
+
+[models."kimi-k3".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."kimi-k3".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."kimi-k3".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."kimi-k3.2-flash"]
+model_id = "kimi-k3.2-flash"
+display_name = "Kimi K3.2 Flash"
+status = "stable"
+bcode_support = "supported"
+context_window = 1048576
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry. The listing states the whole context window as the output limit, so no output limit is set."
+
+[models."kimi-k3.2-flash".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."kimi-k3.2-flash".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."kimi-k3.2-flash".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."deepseek-v4-pro"]
+model_id = "deepseek-v4-pro"
+display_name = "DeepSeek V4 Pro"
+status = "stable"
+bcode_support = "supported"
+context_window = 1000000
+max_output_tokens = 384000
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."deepseek-v4-pro".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+
+[[models."deepseek-v4-pro".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."deepseek-v4-pro".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."deepseek-v4.1-flash"]
+model_id = "deepseek-v4.1-flash"
+display_name = "DeepSeek V4.1 Flash 1214"
+status = "stable"
+bcode_support = "supported"
+context_window = 1000000
+max_output_tokens = 384000
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."deepseek-v4.1-flash".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."deepseek-v4.1-flash".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."deepseek-v4.1-flash".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."deepseek-v4.1-flash-fast"]
+model_id = "deepseek-v4.1-flash-fast"
+display_name = "DeepSeek V4.1 Flash 1214 Fast"
+status = "stable"
+bcode_support = "supported"
+context_window = 1000000
+max_output_tokens = 384000
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."deepseek-v4.1-flash-fast".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."deepseek-v4.1-flash-fast".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."deepseek-v4.1-flash-fast".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."mimo-v2.6-pro"]
+model_id = "mimo-v2.6-pro"
+display_name = "MiMo-V2.6-Pro"
+status = "stable"
+bcode_support = "supported"
+context_window = 1048576
+max_output_tokens = 131072
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."mimo-v2.6-pro".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."mimo-v2.6-pro".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."mimo-v2.6-pro".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."mimo-v2.6-flash"]
+model_id = "mimo-v2.6-flash"
+display_name = "MiMo-V2.6-Flash"
+status = "stable"
+bcode_support = "supported"
+context_window = 1048576
+max_output_tokens = 131072
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."mimo-v2.6-flash".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."mimo-v2.6-flash".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."mimo-v2.6-flash".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."minimax-m4"]
+model_id = "minimax-m4"
+display_name = "MiniMax M4"
+status = "stable"
+bcode_support = "supported"
+context_window = 1000000
+max_output_tokens = 262144
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."minimax-m4".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."minimax-m4".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."minimax-m4".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."minimax-m3.1-flash"]
+model_id = "minimax-m3.1-flash"
+display_name = "MiniMax M3.1 Flash"
+status = "stable"
+bcode_support = "supported"
+context_window = 1000000
+max_output_tokens = 524288
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."minimax-m3.1-flash".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."minimax-m3.1-flash".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."minimax-m3.1-flash".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."hy4"]
+model_id = "hy4"
+display_name = "Hy4"
+status = "stable"
+bcode_support = "supported"
+context_window = 1048576
+max_output_tokens = 65536
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."hy4".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."hy4".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."hy4".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."hy4-flash"]
+model_id = "hy4-flash"
+display_name = "Hy4.1 flash"
+status = "stable"
+bcode_support = "supported"
+context_window = 1048576
+max_output_tokens = 65536
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."hy4-flash".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."hy4-flash".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."hy4-flash".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."step-5"]
+model_id = "step-5"
+display_name = "Step 5"
+status = "stable"
+bcode_support = "supported"
+context_window = 1000000
+max_output_tokens = 65536
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."step-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."step-5".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."step-5".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
+
+[models."longcat-2.5"]
+model_id = "longcat-2.5"
+display_name = "LongCat-2.5"
+status = "stable"
+bcode_support = "supported"
+context_window = 1000000
+max_output_tokens = 262144
+documentation_url = "https://opencode.ai/docs/console/go/"
+notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
+
+[models."longcat-2.5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+
+[[models."longcat-2.5".deployments]]
+provider = "opencode-go"
+auth_mode = "api_key"
+api_surface = "chat_completions"
+integration = "bcode"
+reasoning_replay = "reasoning_content"
+
+[models."longcat-2.5".source]
+metadata = "https://opencode.ai/inference/go/v1/models"
+last_verified_at = "2026-12-27T00:00:00Z"
 
 [models."gemini-4-argon"]
 model_id = "gemini-4-argon"
@@ -110,30 +540,4 @@ integration = "bcode"
 
 [models."gemini-4-argon".source]
 metadata = "https://opencode.ai/inference/go/v1/models"
-last_verified_at = "2026-11-09T00:00:00Z"
-
-[models."kimi-k3.1-pro"]
-model_id = "kimi-k3.1-pro"
-display_name = "Kimi K3.1 Pro"
-status = "stable"
-bcode_support = "supported"
-context_window = 1048576
-max_output_tokens = 131072
-documentation_url = "https://opencode.ai/docs/console/harnesses/"
-notes = "Public Go listing documents tools, limits and the chat-completions route. Account entitlement, workspace privacy settings and inference success are not verified. Cache behavior is not established by this entry."
-
-[models."kimi-k3.1-pro".capabilities]
-text_input = true
-text_output = true
-tool_use = true
-
-[[models."kimi-k3.1-pro".deployments]]
-provider = "opencode-go"
-auth_mode = "api_key"
-api_surface = "chat_completions"
-integration = "bcode"
-reasoning_replay = "reasoning_content"
-
-[models."kimi-k3.1-pro".source]
-metadata = "https://opencode.ai/inference/go/v1/models"
-last_verified_at = "2026-11-09T00:00:00Z"
+last_verified_at = "2026-12-27T00:00:00Z"

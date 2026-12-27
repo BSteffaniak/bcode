@@ -299,7 +299,7 @@ mod tests {
         let route = routing(&recommendation_request).unwrap();
         let choice = recommend(&catalog, &recommendation_request, &route).unwrap();
         assert_eq!(choice.provider_plugin_id, PROVIDER_ID);
-        assert_eq!(choice.model_id, "glm-5.3-flash");
+        assert_eq!(choice.model_id, "glm-5.4");
         assert_eq!(
             choice.settings["base_url"],
             super::super::opencode_go::BASE_URL

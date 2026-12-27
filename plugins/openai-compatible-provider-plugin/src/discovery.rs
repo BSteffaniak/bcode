@@ -208,14 +208,14 @@ mod tests {
         let mut settings = xai_settings();
         settings.catalog_provider_id = Some("opencode-go".into());
         let models = offline_models_with_catalog(&settings, None, Some(&catalog));
-        assert_eq!(models.len(), 5);
+        assert_eq!(models.len(), 20);
         assert_eq!(
             models
                 .iter()
                 .find(|model| model.is_default)
                 .unwrap()
                 .model_id,
-            "glm-5.3-flash"
+            "glm-5.4"
         );
         let selected =
             offline_models_with_catalog(&settings, Some("fixture-unknown"), Some(&catalog));
@@ -228,9 +228,9 @@ mod tests {
         assert!(unknown.context_window.is_none());
         assert_eq!(unknown.cache.capabilities, Vec::new());
         settings.model_ids_are_explicit = true;
-        settings.model_ids = vec!["kimi-k2.7-code".into()];
+        settings.model_ids = vec!["kimi-k3.1-pro".into()];
         let explicit =
-            offline_models_with_catalog(&settings, Some("kimi-k2.7-code"), Some(&catalog));
+            offline_models_with_catalog(&settings, Some("kimi-k3.1-pro"), Some(&catalog));
         assert_eq!(explicit.len(), 1);
         assert!(explicit[0].is_default);
     }
@@ -280,7 +280,7 @@ mod tests {
             })
             .collect();
         let models = merge_live(&settings, baseline, items, Some(&catalog));
-        assert_eq!(models.len(), 6);
+        assert_eq!(models.len(), 21);
         assert!(!models.iter().any(|model| model.model_id == "beam-free"));
         let unknown = models
             .iter()

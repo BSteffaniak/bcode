@@ -10,15 +10,15 @@ use bcode_model_catalog_models::ModelSupportTarget;
 fn go_baseline_has_exact_api_key_chat_deployments_without_cache_claims() {
     let catalog = ModelCatalog::new(load_embedded_catalog().unwrap());
     let provider = catalog.provider("opencode-go").unwrap();
-    assert_eq!(provider.default_model_id.as_deref(), Some("glm-5.3-flash"));
+    assert_eq!(provider.default_model_id.as_deref(), Some("glm-5.4"));
     let target =
         ModelSupportTarget::new("opencode-go", "api_key", "chat_completions", Some("bcode"));
     let models = catalog.provider_models_for_support_target("opencode-go", &target, false);
-    assert_eq!(models.len(), 5);
+    assert_eq!(models.len(), 20);
     for (id, context, output) in [
         ("glm-5.3-flash", 1_000_000, 131_072),
         ("glm-5.3", 1_000_000, 131_072),
-        ("kimi-k2.7-code", 262_144, 262_144),
+        ("glm-5.4", 1_000_000, 131_072),
         ("gemini-4-argon", 1_048_576, 65_536),
         ("kimi-k3.1-pro", 1_048_576, 131_072),
     ] {

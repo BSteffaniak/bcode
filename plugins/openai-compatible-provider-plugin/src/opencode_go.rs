@@ -567,7 +567,9 @@ mod tests {
                 bcode_model::ModelCacheInfo {
                     capabilities,
                     ..bcode_model::ModelCacheInfo::default()
-                }
+                },
+                "{}",
+                model.model_id
             );
         }
         let bcode_model::ModelCatalogPolicy::ExpandSupported {
