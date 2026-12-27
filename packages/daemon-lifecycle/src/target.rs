@@ -63,7 +63,8 @@ impl DaemonTarget {
     ///
     /// `artifact-id` is the selected executable's supported identity interface. Neither the
     /// consumer executable nor a guessed digest-to-artifact conversion is used. The trusted
-    /// executable is invoked with no credentials/configuration payload and bounded output.
+    /// executable is invoked with no credentials/configuration payload and bounded output, but
+    /// it inherits this process's environment, including any secrets there.
     /// Its first execution after an install includes the operating system's validation of
     /// the new file, which takes as long as it takes; callers bound the whole verification
     /// by dropping the future, which kills the probe.
@@ -314,8 +315,8 @@ fn remember_probed_artifact(sha256: &str, artifact: &ArtifactId) {
 }
 
 /// Ask `executable` for its artifact identity. It runs with `state_root` as its state
-/// directory, so it reuses the executable digest this process just verified there
-/// instead of hashing itself again.
+/// directory. Where that is also this process's, it reuses the executable digest just
+/// verified instead of hashing itself again.
 async fn probe_artifact(
     executable: &std::path::Path,
     state_root: &std::path::Path,
