@@ -406,7 +406,9 @@ impl ThemeCatalog {
     }
 
     /// Register a plugin-owned role namespace so resolution does not warn about its roles.
-    /// [`crate::check::check_theme`] needs it passed too.
+    ///
+    /// A namespace is the part of a role key before the first dot, so one that contains a dot
+    /// matches nothing. [`crate::check::check_theme`] needs it passed too.
     pub fn register_role_namespace(&mut self, namespace: impl Into<String>) {
         let namespace = namespace.into();
         if !self.role_namespaces.contains(&namespace) {
@@ -565,7 +567,7 @@ pub struct ResolvedThemeDefinition {
     pub warnings: Vec<ThemeWarning>,
     /// Theme ids applied in resolution order.
     pub applied_layers: Vec<String>,
-    /// Stable fingerprint of all resolved presentation fields.
+    /// Stable fingerprint of the resolved presentation fields, without [`Self::variant`].
     pub fingerprint: u64,
     /// The light/dark branch this theme was resolved for: the presented appearance.
     #[serde(default)]

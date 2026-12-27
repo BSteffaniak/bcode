@@ -2,9 +2,10 @@
 //!
 //! [`PAIRS`] is the single table of foreground/background role pairings that
 //! carry text and state. `bcode theme check` measures it, and resolution uses
-//! it to raise derived roles (and authored roles of themes that opt in with
-//! `contrast = "enforce"`) to their thresholds against the background each
-//! role is actually painted on.
+//! it to raise derived roles to their thresholds against the background each
+//! role is actually painted on. Authored roles and colors taken unchanged from
+//! the palette are raised only in themes that opt in with
+//! `contrast = "enforce"`.
 //!
 //! Adjustments use [`bmux_color::ensure_contrast`], which changes only OKLCH
 //! lightness, by the minimum needed, so hue is preserved.

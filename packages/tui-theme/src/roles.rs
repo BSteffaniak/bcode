@@ -1299,7 +1299,8 @@ pub fn role_spec(key: &str) -> Option<&'static RoleSpec> {
 
 /// Whether `key` is a registered role or lies in a known domain namespace.
 ///
-/// `extra_namespaces` lets hosts register plugin-owned namespaces.
+/// `extra_namespaces` lets hosts register plugin-owned namespaces, each the
+/// part of a key before the first dot.
 #[must_use]
 pub fn is_known_role(key: &str, extra_namespaces: &[String]) -> bool {
     let namespace = key.split('.').next().unwrap_or(key);
