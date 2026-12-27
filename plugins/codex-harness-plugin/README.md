@@ -205,8 +205,8 @@ it starts, even if the browser flow is later abandoned.
   (`tests/fixtures/app_server.py`) covering admission, steering, retries, callbacks,
   lifecycle, live/segmented transcript, overflow and auth.
 * `tests/native_subscription.rs` (`#[ignore]`) — two real turns through the session API.
-  It requires `BCODE_NATIVE_CODEX_HOME` and is pinned to one machine's Codex `0.164.0` path and
-  hash.
+  It requires `BCODE_NATIVE_CODEX_HOME` and uses the `codex` on `PATH`, or the one that
+  `BCODE_NATIVE_CODEX_EXECUTABLE` names.
 * `packages/bcode/tests/harness_codex_acceptance.rs` (`#[ignore]`) — daemon journey: selected
   model, approval, later turn, model switch, restart, recovery and resumed context. It spends
   real turns of the signed-in Codex account:

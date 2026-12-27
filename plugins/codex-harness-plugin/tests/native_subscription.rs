@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! Opt-in exact-version subscription acceptance through the production session API.
+//! Opt-in subscription acceptance of the installed Codex through the production session API.
 //! No native transcript or account identity is printed. Background settlement
 //! remains unproven, even after a successful turn.
 use bcode_codex_harness_plugin::{session::CodexSession, transport::Launch};
@@ -9,43 +9,39 @@ use bcode_harness_models::{
     HarnessSubmission, HarnessTerminalDisposition,
 };
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-const EXECUTABLE: &str = "/nix/store/a4pdj3h0lfdhmahz8gz1a8nhg0cpnnxc-codex-dev-0.164.0/bin/codex";
-const SHA256: &str = "65fc3e92f25ec7f781a19f293ce2f0dd472631551eccdba5b0cda273022aaf34";
+const EXECUTABLE: &str = "BCODE_NATIVE_CODEX_EXECUTABLE";
 const TEST: &str = "installed_native_subscription_exact_first_turn";
 const CHILD: &str = "BCODE_NATIVE_CODEX_ISOLATED_TEST";
 
-fn verify_artifact() {
-    assert!(
-        std::fs::canonicalize("/etc/profiles/per-user/braden/bin/codex")
-            .is_ok_and(|path| path == Path::new(EXECUTABLE)),
-        "installed Codex selection changed"
+/// The Codex that [`EXECUTABLE`] names, or else the one on `PATH`, and its version.
+fn installed_codex() -> (PathBuf, String) {
+    let executable = std::env::var_os(EXECUTABLE).map_or_else(
+        || {
+            let path = std::env::var_os("PATH").expect("PATH required");
+            std::env::split_paths(&path)
+                .map(|directory| directory.join("codex"))
+                .find(|candidate| candidate.is_absolute() && candidate.is_file())
+                .expect("installed codex on PATH or BCODE_NATIVE_CODEX_EXECUTABLE required")
+        },
+        PathBuf::from,
     );
-    let hash = Command::new("sha256sum")
-        .arg(EXECUTABLE)
-        .stderr(Stdio::null())
-        .output()
-        .expect("sha256sum required for native artifact verification");
-    assert!(hash.status.success(), "native artifact hashing failed");
-    assert!(
-        std::str::from_utf8(&hash.stdout)
-            .is_ok_and(|text| text.split_whitespace().next() == Some(SHA256)),
-        "native artifact hash mismatch"
-    );
-    let version = Command::new(EXECUTABLE)
+    let output = Command::new(&executable)
         .arg("--version")
         .stderr(Stdio::null())
         .output()
         .expect("native version probe failed");
-    assert!(version.status.success(), "native version probe rejected");
-    assert!(
-        version.stdout == b"codex-cli 0.164.0\n",
-        "native version mismatch"
-    );
+    assert!(output.status.success(), "native version probe rejected");
+    let version = std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|text| text.trim().strip_prefix("codex-cli "))
+        .expect("unexpected native version output")
+        .to_owned();
+    (executable, version)
 }
 
 // A separate invocation of this one test gives Launch a cleared environment without
@@ -83,6 +79,7 @@ fn isolated_invocation() {
         "HOME",
         "USER",
         "PATH",
+        EXECUTABLE,
         "XDG_RUNTIME_DIR",
         "DBUS_SESSION_BUS_ADDRESS",
         "SSL_CERT_FILE",
@@ -110,7 +107,7 @@ fn isolated_invocation() {
 }
 
 #[test]
-#[ignore = "explicit opt-in: spends two existing ChatGPT subscription turns on exact Codex 0.164.0"]
+#[ignore = "explicit opt-in: spends two existing ChatGPT subscription turns on the installed Codex"]
 fn installed_native_subscription_exact_first_turn() {
     if std::env::var_os(CHILD).is_none() {
         isolated_invocation();
@@ -127,9 +124,9 @@ fn installed_native_subscription_exact_first_turn() {
             "ambient API route was not cleared"
         );
     }
-    verify_artifact();
+    let (executable, version) = installed_codex();
     let launch = Launch {
-        executable: PathBuf::from(EXECUTABLE),
+        executable,
         codex_home: PathBuf::from(std::env::var_os("CODEX_HOME").expect("credential namespace")),
         working_directory: std::env::current_dir().expect("isolated workspace"),
         ephemeral_credentials: false,
@@ -141,7 +138,7 @@ fn installed_native_subscription_exact_first_turn() {
         session_id: format!("native-test-{}", uuid::Uuid::new_v4()),
         instance_id: "native-codex-subscription-test".into(),
         native_session_id: "pending-native-confirmation".into(),
-        native_version: "0.164.0".into(),
+        native_version: version.clone(),
         generation: 1,
     };
     // This production path verifies account/read.type == chatgpt, built-in OpenAI,
@@ -151,7 +148,7 @@ fn installed_native_subscription_exact_first_turn() {
         .expect("native subscription admission failed");
     let retained_binding = session.binding().clone();
     assert!(
-        retained_binding.native_version == "0.164.0",
+        retained_binding.native_version == version,
         "binding version mismatch"
     );
     assert!(retained_binding.native_session_id != "pending-native-confirmation");
@@ -277,7 +274,7 @@ fn installed_native_subscription_exact_first_turn() {
     assert!(next.submission_id == subsequent.submission_id);
     assert!(next.native_request_id != receipt.native_request_id);
     eprintln!(
-        "native_codex version=0.164.0 sha256_verified=true chatgpt=true ephemeral=true \
+        "native_codex version={version} chatgpt=true ephemeral=true \
          exact_acceptance=true final_item=true terminal=completed settlement_proven=false \
          subsequent_start=accepted tool_observed=false"
     );
