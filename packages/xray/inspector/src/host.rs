@@ -46,7 +46,7 @@ pub struct XrayWebArgs {
     pub session_id: SessionId,
     /// Built Vite asset directory (must contain index.html).
     pub asset_dir: Option<PathBuf>,
-    /// Print the local URL without opening a browser.
+    /// Report the local URL without opening a browser.
     pub no_open: bool,
     /// Explicitly authorize sensitive deep capture for this observation endpoint.
     pub deep: bool,

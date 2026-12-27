@@ -159,8 +159,7 @@ pub struct InspectorHandle {
     notices: Vec<InspectorNotice>,
 }
 impl InspectorHandle {
-    /// What to show the person: the address, any pairing code, and warnings, in that order of
-    /// use.
+    /// What to show the person: the address, any pairing code, and warnings.
     #[must_use]
     pub fn notices(&self) -> &[InspectorNotice] {
         &self.notices
