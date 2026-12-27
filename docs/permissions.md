@@ -188,7 +188,8 @@ For example, add this under `[agent.plan.permission.command_patterns]` to allow 
 
 `command_patterns` does **not** inspect arbitrary interpreter scripts (`python -c`) or infer program-specific options. Such commands require separate policy decisions; matching a wrapper does not authorize the enclosed operation automatically. The commands of an `sh -c` script are [judged on their own](#shell-command-analysis).
 
-* `read` — path globs for read-only filesystem tools (`filesystem.read`, `filesystem.list`, `filesystem.find`, `filesystem.grep`, `filesystem.stat`, `filesystem.exists`).
+* `read` — path globs for read-only filesystem tools (`filesystem.read`, `filesystem.list`, `filesystem.find`, `filesystem.grep`, `filesystem.stat`, `filesystem.exists`) and the artifact tools.
+  `artifact.read`, `artifact.grep` and `artifact.metadata` open only the saved tool output of their own session, by its real path, which is also the path that `read` rules judge. That directory belongs to the session, so `external_directory` does not apply to them. Any other path is refused with a pointer to `filesystem.read`.
 * `write` — path globs for `filesystem.write`.
 * `edit` — path globs for `filesystem.edit`.
 

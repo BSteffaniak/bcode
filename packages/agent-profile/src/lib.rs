@@ -77,6 +77,10 @@ pub enum ToolPolicyOperation {
     Web { url: Option<String> },
     /// Evaluate read policy for owner-extracted paths. With none, no read rule applies.
     Read { paths: Vec<String> },
+    /// Read output that Bcode saved for the call's own session. Read rules apply to the paths,
+    /// the rule for external directories does not. The tool owner checks that the paths, with
+    /// links resolved, lie in the session's artifact directory.
+    ReadSessionArtifact { paths: Vec<String> },
     /// Evaluate write/edit policy for owner-extracted paths.
     Write {
         paths: Vec<String>,
@@ -203,13 +207,14 @@ pub struct ToolPolicyAuthorizationMetadata {
 impl ToolPolicyAuthorizationMetadata {
     /// Return whether this operation is read-only.
     ///
-    /// Only `Web`, `Read` and `ReadOnly` count; a `Compound` does not, whatever it contains.
+    /// Only `Web`, `Read`, `ReadSessionArtifact` and `ReadOnly` count; a `Compound` does not, whatever it contains.
     #[must_use]
     pub const fn is_read_only(&self) -> bool {
         matches!(
             self.operation,
             ToolPolicyOperation::Web { .. }
                 | ToolPolicyOperation::Read { .. }
+                | ToolPolicyOperation::ReadSessionArtifact { .. }
                 | ToolPolicyOperation::ReadOnly
         )
     }
@@ -220,7 +225,9 @@ impl ToolPolicyAuthorizationMetadata {
         match self.operation {
             ToolPolicyOperation::Command { .. } => "command",
             ToolPolicyOperation::Web { .. } => "web",
-            ToolPolicyOperation::Read { .. } => "read",
+            ToolPolicyOperation::Read { .. } | ToolPolicyOperation::ReadSessionArtifact { .. } => {
+                "read"
+            }
             ToolPolicyOperation::Write { .. } => "write",
             ToolPolicyOperation::Process { .. } => "process",
             ToolPolicyOperation::Compound { .. } => "compound",

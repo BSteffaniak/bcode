@@ -51,6 +51,9 @@ impl From<ToolPolicyOperation> for wire::ToolPolicyOperation {
             },
             ToolPolicyOperation::Web { url } => Self::Web { url },
             ToolPolicyOperation::Read { paths } => Self::Read { paths },
+            ToolPolicyOperation::ReadSessionArtifact { paths } => {
+                Self::ReadSessionArtifact { paths }
+            }
             ToolPolicyOperation::Write { paths, category } => Self::Write { paths, category },
             ToolPolicyOperation::Process {
                 executable,
@@ -90,6 +93,9 @@ impl From<wire::ToolPolicyOperation> for ToolPolicyOperation {
             },
             wire::ToolPolicyOperation::Web { url } => Self::Web { url },
             wire::ToolPolicyOperation::Read { paths } => Self::Read { paths },
+            wire::ToolPolicyOperation::ReadSessionArtifact { paths } => {
+                Self::ReadSessionArtifact { paths }
+            }
             wire::ToolPolicyOperation::Write { paths, category } => Self::Write { paths, category },
             wire::ToolPolicyOperation::Process {
                 executable,
@@ -352,6 +358,9 @@ mod tests {
             },
             ToolPolicyOperation::Read {
                 paths: vec!["a".to_owned()],
+            },
+            ToolPolicyOperation::ReadSessionArtifact {
+                paths: vec!["c".to_owned()],
             },
             ToolPolicyOperation::Write {
                 paths: vec!["b".to_owned()],

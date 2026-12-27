@@ -115,6 +115,9 @@ interface agent-profile {
         web { url: string? },
         /// Read policy for owner-extracted paths.
         read { paths: list<string> },
+        /// Read output that Bcode saved for the call's own session. Read rules apply to the
+        /// paths, the rule for external directories does not.
+        read-session-artifact { paths: list<string> },
         /// Write/edit policy for owner-extracted paths.
         write { paths: list<string>, category: string },
         /// Literal, non-shell process execution. The executable has its own

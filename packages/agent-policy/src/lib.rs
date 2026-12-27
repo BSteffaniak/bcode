@@ -503,7 +503,7 @@ fn evaluate_after_path(
         ToolPolicyOperation::Write { category, .. } => {
             evaluate_filesystem_path(config, request, &write_path_rules(config, category), cwd)
         }
-        ToolPolicyOperation::Read { .. } => {
+        ToolPolicyOperation::Read { .. } | ToolPolicyOperation::ReadSessionArtifact { .. } => {
             evaluate_filesystem_path(config, request, &[&config.permission.read], cwd)
         }
         ToolPolicyOperation::ReadOnly | ToolPolicyOperation::Mutating => {
@@ -777,7 +777,8 @@ pub fn readable_paths(
     let named = parts
         .iter()
         .filter_map(|part| match part {
-            ToolPolicyOperation::Read { paths } => Some(paths),
+            ToolPolicyOperation::Read { paths }
+            | ToolPolicyOperation::ReadSessionArtifact { paths } => Some(paths),
             _ => None,
         })
         .flatten()
@@ -1721,7 +1722,12 @@ fn external_path(
     request: &EvaluateToolCallRequest,
     cwd: &Path,
 ) -> Option<String> {
-    if config.permission.external_directory == Action::Allow {
+    if config.permission.external_directory == Action::Allow
+        || matches!(
+            request.operation,
+            ToolPolicyOperation::ReadSessionArtifact { .. }
+        )
+    {
         return None;
     }
     let mut places = Places::new(cwd);
@@ -1736,9 +1742,9 @@ fn external_path(
 #[must_use]
 pub fn candidate_paths(request: &EvaluateToolCallRequest) -> Vec<String> {
     match &request.operation {
-        ToolPolicyOperation::Read { paths } | ToolPolicyOperation::Write { paths, .. } => {
-            paths.clone()
-        }
+        ToolPolicyOperation::Read { paths }
+        | ToolPolicyOperation::ReadSessionArtifact { paths }
+        | ToolPolicyOperation::Write { paths, .. } => paths.clone(),
         _ => Vec::new(),
     }
 }
