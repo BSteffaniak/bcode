@@ -1,6 +1,11 @@
 //! Central registry of documentation pages.
 
-use hyperchad_docs_site::{DocPage, DocsSection, docs_generated_page, docs_markdown_page};
+use std::sync::LazyLock;
+
+use hyperchad_docs_site::link_map::resolve_href;
+use hyperchad_docs_site::{
+    DocPage, DocsSection, PageKind, docs_generated_page, docs_markdown_page,
+};
 
 use crate::pages::docs;
 
@@ -19,10 +24,6 @@ pub static DOC_SECTIONS: &[DocsSection] = &[
     DocsSection::new(DEVELOPMENT, "Development"),
 ];
 
-fn generate_getting_started() -> String {
-    include_str!("../../../../docs/getting-started.md").to_string()
-}
-
 fn generate_cli() -> String {
     docs::generate_cli_reference()
 }
@@ -31,15 +32,80 @@ fn generate_config() -> String {
     docs::generate_config_reference()
 }
 
+/// Where links lead whose target has no page on the site.
+const REPOSITORY: &str = "https://github.com/BSteffaniak/bcode/blob/master";
+
 /// Every doc page served by the site, in sidebar display order within each
 /// section.
-pub static DOC_PAGES: &[DocPage] = &[
-    docs_generated_page! {
+///
+/// Relative links to files that have no page lead to the repository.
+pub static DOC_PAGES: LazyLock<Vec<DocPage>> = LazyLock::new(|| {
+    let mut pages = REGISTERED.to_vec();
+    for page in &mut pages {
+        if let (Some(source), PageKind::Markdown { contents }) = (page.source, &mut page.kind) {
+            *contents = Box::leak(link_to_repository(contents, source).into_boxed_str());
+        }
+    }
+    pages
+});
+
+/// Replace the relative link targets in `markdown` that no page of the site has.
+fn link_to_repository(markdown: &str, source: &str) -> String {
+    let mut linked = String::with_capacity(markdown.len());
+    let mut in_code = false;
+    for line in markdown.split_inclusive('\n') {
+        in_code ^= line.trim_start().starts_with("```");
+        let mut rest = line;
+        while !in_code && let Some((before, target, after)) = next_link(rest) {
+            linked.push_str(before);
+            if is_relative(target) && resolve_href(target, source, REGISTERED).is_none() {
+                linked.push_str(REPOSITORY);
+                linked.push('/');
+                linked.push_str(&repository_path(target, source));
+            } else {
+                linked.push_str(target);
+            }
+            rest = after;
+        }
+        linked.push_str(rest);
+    }
+    linked
+}
+
+/// Split `text` around the target of its first inline link.
+fn next_link(text: &str) -> Option<(&str, &str, &str)> {
+    let start = text.find("](")? + 2;
+    let end = start + text[start..].find(')')?;
+    Some((&text[..start], &text[start..end], &text[end..]))
+}
+
+fn is_relative(target: &str) -> bool {
+    !target.contains(':') && !target.starts_with(['#', '/'])
+}
+
+/// Where `target`, relative to the file `source`, is in the repository.
+fn repository_path(target: &str, source: &str) -> String {
+    let mut parts: Vec<_> = source.split('/').collect();
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+static REGISTERED: &[DocPage] = &[
+    docs_markdown_page! {
+        source: "docs/getting-started.md",
         route: "/docs",
         title: None,
         section: GETTING_STARTED,
         nav_label: "Getting Started",
-        generate: generate_getting_started,
     },
     docs_markdown_page! {
         source: "docs/sdk.md",
@@ -148,7 +214,6 @@ mod tests {
         BCODE_CONFIG_TOML_ENV, BcodeConfig, ConfigDocSchema, ConfigEnvironment, FieldDoc,
         NestedFieldDoc,
     };
-    use hyperchad_docs_site::PageKind;
     use std::collections::HashSet;
     use std::ffi::OsString;
     use std::path::PathBuf;
@@ -157,14 +222,55 @@ mod tests {
     #[test]
     fn routes_are_unique() {
         let mut seen = HashSet::new();
-        for page in DOC_PAGES {
+        for page in DOC_PAGES.iter() {
             assert!(seen.insert(page.route), "duplicate route: {}", page.route);
         }
     }
 
     #[test]
+    fn relative_links_lead_to_a_page_or_to_a_file_of_the_repository() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut in_repository = 0;
+        for page in DOC_PAGES.iter() {
+            let Some(source) = page.source else { continue };
+            let markdown = page_markdown(page).expect("markdown");
+            let mut rest = markdown.as_str();
+            while let Some((_, target, after)) = next_link(rest) {
+                rest = after;
+                if let Some(path) = target.strip_prefix(REPOSITORY) {
+                    let path = path.split('#').next().expect("path");
+                    assert!(
+                        root.join(&path[1..]).exists(),
+                        "{source}: {target} is not in the repository"
+                    );
+                    in_repository += 1;
+                } else {
+                    assert!(
+                        !is_relative(target) || resolve_href(target, source, &DOC_PAGES).is_some(),
+                        "{source}: {target} leads nowhere on the site"
+                    );
+                }
+            }
+        }
+        assert!(in_repository > 0);
+    }
+
+    #[test]
+    fn links_in_code_stay_as_they_are() {
+        let markdown =
+            "[a](skills.md#x) [b](../README.md) [c](#d)\n```md\n[e](f.md)\n```\n[g](h.md)";
+        assert_eq!(
+            link_to_repository(markdown, "docs/sdk.md"),
+            format!(
+                "[a](skills.md#x) [b]({REPOSITORY}/README.md) [c](#d)\n```md\n[e](f.md)\n```\n\
+                 [g]({REPOSITORY}/docs/h.md)"
+            )
+        );
+    }
+
+    #[test]
     fn nav_pages_have_labels() {
-        for page in DOC_PAGES {
+        for page in DOC_PAGES.iter() {
             assert!(
                 page.nav_label.is_some(),
                 "missing nav label: {}",
@@ -175,7 +281,7 @@ mod tests {
 
     #[test]
     fn docs_pages_have_non_empty_content() {
-        for page in DOC_PAGES {
+        for page in DOC_PAGES.iter() {
             match page.kind {
                 PageKind::Markdown { contents } => assert!(
                     !contents.trim().is_empty(),
@@ -266,7 +372,7 @@ mod tests {
         .expect("bundled plugin commands compose");
         let mut checked = 0;
         let mut rejected = Vec::new();
-        for page in DOC_PAGES {
+        for page in DOC_PAGES.iter() {
             let Some(contents) = page_markdown(page) else {
                 continue;
             };
@@ -468,7 +574,7 @@ mod tests {
     fn toml_examples_are_accepted_by_the_real_configuration() {
         let mut checked = 0;
         let mut rejected = Vec::new();
-        for page in DOC_PAGES {
+        for page in DOC_PAGES.iter() {
             let Some(contents) = page_markdown(page) else {
                 continue;
             };
@@ -514,7 +620,7 @@ mod tests {
 
     #[test]
     fn markdown_page_sources_are_workspace_docs() {
-        for page in DOC_PAGES {
+        for page in DOC_PAGES.iter() {
             if let Some(source) = page.source {
                 assert!(
                     source.starts_with("docs/"),

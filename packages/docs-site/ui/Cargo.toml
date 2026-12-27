@@ -40,6 +40,7 @@ hyperchad_transformer        = { workspace = true }
 hyperchad_transformer_models = { workspace = true }
 
 [features]
+default = []
 fail-on-warnings = [
     "bcode_cli/fail-on-warnings",
     "bcode_config/fail-on-warnings",

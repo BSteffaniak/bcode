@@ -44,7 +44,7 @@ pub static SITE: LazyLock<DocsSite> = LazyLock::new(|| {
         .title("bcode docs")
         .description("Documentation for bcode — a terminal-native coding agent")
         .sections(bcode_docs_site_ui::doc_pages::DOC_SECTIONS)
-        .pages(bcode_docs_site_ui::doc_pages::DOC_PAGES)
+        .pages(&bcode_docs_site_ui::doc_pages::DOC_PAGES)
         .home(bcode_docs_site_ui::pages::home::home)
         .shell(bcode_docs_site_ui::home_layout::shell)
         .brand(">_ bcode", "/")
