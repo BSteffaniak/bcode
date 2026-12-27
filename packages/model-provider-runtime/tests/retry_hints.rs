@@ -62,6 +62,37 @@ fn small_numbers_and_durations_stay_relative() {
 }
 
 #[test]
+fn a_codex_limit_ends_with_its_used_up_window() {
+    let reset = (now() + 7_200).to_string();
+    let mut headers = BTreeMap::from(
+        [
+            ("x-codex-primary-used-percent", "100"),
+            ("x-codex-primary-window-minutes", "300"),
+            ("x-codex-primary-reset-at", reset.as_str()),
+            ("x-codex-secondary-used-percent", "40"),
+            ("x-codex-secondary-window-minutes", "10080"),
+            ("x-codex-secondary-reset-after-seconds", "500000"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned())),
+    );
+    let hint = retry_hint_from_headers(&headers).expect("the window is used up");
+    assert_eq!(hint.retry_at_unix, reset.parse().ok());
+    // Both are used up: the later one counts.
+    headers.insert("x-codex-secondary-used-percent".into(), "100".into());
+    let hint = retry_hint_from_headers(&headers).expect("both windows are used up");
+    assert!(hint.retry_after_ms.is_some_and(|after| after > 490_000_000));
+    // The length of a window is no time to wait.
+    headers.retain(|name, _| name.ends_with("window-minutes"));
+    assert_eq!(retry_hint_from_headers(&headers), None);
+
+    let body = serde_json::json!({
+        "error": { "type": "usage_limit_reached", "resets_in_seconds": 90 }
+    });
+    let hint = retry_hint_from_json_value(&body).expect("reset value is recognized");
+    assert!(hint.retry_after_ms.is_some_and(|after| after <= 90_000));
+}
+
+#[test]
 fn past_reset_times_do_not_ask_for_a_delay() {
     let past = now() - 60;
     let hint = retry_hint_from_json_value(&serde_json::json!({ "reset_at": past }))
@@ -86,7 +117,6 @@ fn implausible_reset_times_are_limited() {
             ("retry-after", "900000000"),
             ("retry-after-ms", "18446744073709551615"),
             ("x-ratelimit-reset", "99999d"),
-            ("x-codex-primary-window-minutes", "18446744073709551615"),
         ]
         .map(|(name, value)| header_hint(name, value)),
     )
