@@ -89,8 +89,9 @@ pub async fn apply(
 
 /// Whether a skill may be started for the turn. A person must have asked for it: in the prompt of a
 /// program, or in the report of a child session, words must not choose the model's instructions.
-/// Programs name their own work in the turn's correlation or in that of its origin. A turn that
-/// brings its own skill instructions does not take others.
+/// Programs name their own work in the turn's correlation or in that of its origin; a spawn without
+/// an origin is a program's, too. A turn that brings its own skill instructions does not take
+/// others.
 fn takes_skill(user_event: &SessionEvent) -> bool {
     let (SessionEventKind::UserMessage { admission, .. }
     | SessionEventKind::SubmissionActivated { admission, .. }) = &user_event.kind
@@ -103,9 +104,10 @@ fn takes_skill(user_event: &SessionEvent) -> bool {
     execution.skill_contexts.is_empty()
         && execution.structured_output.is_none()
         && execution.correlation.is_none()
-        && origin
-            .as_ref()
-            .is_none_or(|origin| origin.correlation_id.is_none())
+        && origin.as_ref().is_none_or(|origin| {
+            origin.correlation_id.is_none()
+                && origin.producer != crate::session_spawning::TURN_PRODUCER
+        })
 }
 
 /// Give a recovered turn the skill that was started for it, without recording it again.

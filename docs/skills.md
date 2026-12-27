@@ -309,7 +309,7 @@ With `skills.auto_activate = "on"`, Bcode also starts one matching skill, as if 
 * Only skills that `/skill` could start are started, so never a disabled one. Skills hidden from the model, by `disable-model-invocation` or the allowlist, are only suggested.
 * The model does not change. A skill that requires a model is only suggested, and a preferred model or thinking effort is not applied.
 * A skill with tool rules is only suggested, because the rules hold only while a skill is active. Rules are any entry in `allowed-tools`, `tools`, `permissions.tools` or `permissions.categories`, or a `permissions.mode` other than `inherit`. With the mode `disabled` a skill has none. To work under the rules, activate the skill.
-* Only a message of a person starts a skill. For structured output, workflow steps, delegated tasks, and reports of child sessions, skills are only suggested, because there a program or a model chose the words.
+* Only a message of a person starts a skill. For structured output, workflow steps, delegated tasks, reports of child sessions, the agents of a code review guide, and prompts that Blims prepares, skills are only suggested, because there a program or a model chose the words. The same holds for the first prompt of a spawned session that names no origin. Bcode recognizes these turns by their structured output, by a correlation ID in the turn or its origin, or by the origin `bcode.session.spawn`. The prompt of any other program counts as a person's, so a program should set a correlation ID in the origin. Prompts of an eval suite count as a person's on purpose, so that an eval measures what a person would get.
 * A turn that brings skill instructions of its own starts no other skill.
 
 ## Plugin interface

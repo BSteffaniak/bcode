@@ -9,6 +9,9 @@ use bcode_session_models::{
 
 use crate::{ServerState, session_operations};
 
+/// Producer of a child's first turn when the spawn names no origin.
+pub const TURN_PRODUCER: &str = "bcode.session.spawn";
+
 fn failed(stage: SessionSpawnStage, code: &str, message: &str) -> SessionSpawnResult {
     SessionSpawnResult {
         session: None,
@@ -571,7 +574,7 @@ async fn spawn_with_admission(
             producer: if request.delegation.is_some() {
                 crate::native_delegation::TURN_PRODUCER.into()
             } else {
-                "bcode.session.spawn".into()
+                TURN_PRODUCER.into()
             },
             correlation_id: None,
             display_label: None,

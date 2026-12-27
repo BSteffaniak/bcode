@@ -183,6 +183,19 @@ fn run_turn(setup: &mut Setup, session: &str, text: &str) {
     setup.deliver(session, snapshot(vec![user(text), answer("Done.")]));
 }
 
+/// Only what the reviewer typed went to the conversation `parent` as a person's message.
+fn assert_only_the_greeting_is_the_reviewers(setup: &Setup, parent: &str) {
+    for (session, request) in setup.backend.host().turns() {
+        if session == parent {
+            assert_eq!(
+                request.correlation_id.is_none(),
+                request.text == "Hello",
+                "{request:?}"
+            );
+        }
+    }
+}
+
 /// The synthesis message sent to the conversation `parent`.
 fn synthesis_text(setup: &Setup, parent: &str) -> String {
     setup
@@ -271,6 +284,7 @@ fn children_write_only_their_areas_one_at_a_time_and_the_conversation_synthesize
             request.agent.as_deref(),
             Some(crate::assistant::profile::GUIDE_WRITER_PROFILE_ID)
         );
+        assert_eq!(request.correlation_id.as_ref(), Some(&child));
         assert!(request.text.contains(area_id.as_str()), "{}", request.text);
         assert!(
             host.model_log()
@@ -321,6 +335,7 @@ fn children_write_only_their_areas_one_at_a_time_and_the_conversation_synthesize
             .iter()
             .any(|(session, request)| *session == parent && request.text.contains("Synthesize"))
     });
+    assert_only_the_greeting_is_the_reviewers(&setup, &parent);
     assert_eq!(stored(&setup, &guide_id).0, GuideStatus::Synthesizing);
     let reused = rows[0]
         .area
@@ -578,6 +593,7 @@ fn the_verifier_records_checks_that_render_beside_the_content_and_unsupported_on
             .iter()
             .any(|(session, request)| *session == parent && request.text.contains("verifier found"))
     });
+    assert_only_the_greeting_is_the_reviewers(&setup, &parent);
     // The check shows in the section, and its content stays.
     setup.scenario.key("alt+g");
     let screen = setup.settle();

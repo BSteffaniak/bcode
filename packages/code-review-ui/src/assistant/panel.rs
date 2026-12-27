@@ -1518,6 +1518,7 @@ impl Assistant {
             context,
             agent: Some(super::profile::PROFILE_ID.to_owned()),
             tool_allowlist: self.tool_allowlist(),
+            correlation_id: ticket.map(|ticket| format!("guide-{ticket}")),
         };
         if typed {
             *self.input.borrow_mut() = empty_input();
