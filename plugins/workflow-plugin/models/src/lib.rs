@@ -22,8 +22,9 @@
 //!
 //! A watch returns at its deadline with nothing new (`snapshot: None`, or `list: None` for the
 //! run list); the caller asks again with the same cursor. Waits are clamped to
-//! [`MAX_WATCH_WAIT_MS`] so that a client's request timeout and daemon shutdown are never held
-//! up by a watch.
+//! [`MAX_WATCH_WAIT_MS`] so that a client's default request timeout and daemon shutdown are
+//! never held up by a watch. A client configured with a shorter request timeout must raise it
+//! or ask for a shorter wait.
 //!
 //! Payload types come from `bcode_workflow_models` (durable records; definitions travel as
 //! their canonical JSON) and `bcode_workflow_ui_models` (snapshots and control targets),
