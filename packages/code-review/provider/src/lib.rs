@@ -207,7 +207,8 @@ pub trait ReviewSourceProvider: Send + Sync {
     /// Reply to an inline thread now.
     ///
     /// # Errors
-    /// The provider's failure; [`ERROR_UNSUPPORTED_OPERATION`] by default.
+    /// The provider's failure (`outcome_unknown` when the reply may have been posted all the same:
+    /// sending it again could post it twice); [`ERROR_UNSUPPORTED_OPERATION`] by default.
     fn reply_to_thread(
         &self,
         request: &ThreadReplyRequest,
@@ -231,7 +232,8 @@ pub trait ReviewSourceProvider: Send + Sync {
     /// Post a conversation comment.
     ///
     /// # Errors
-    /// The provider's failure; [`ERROR_UNSUPPORTED_OPERATION`] by default.
+    /// The provider's failure (`outcome_unknown` as for [`Self::reply_to_thread`]);
+    /// [`ERROR_UNSUPPORTED_OPERATION`] by default.
     fn post_comment(&self, request: &CommentPostRequest) -> ProviderResult<CommentPostedResponse> {
         let _ = request;
         Err(unsupported(self, "post comments"))
@@ -252,7 +254,8 @@ pub trait ReviewSourceProvider: Send + Sync {
     /// Submit a review.
     ///
     /// # Errors
-    /// The provider's failure; [`ERROR_UNSUPPORTED_OPERATION`] by default.
+    /// The provider's failure (`outcome_unknown` as for [`Self::reply_to_thread`]);
+    /// [`ERROR_UNSUPPORTED_OPERATION`] by default.
     fn submit_review(&self, request: &ReviewSubmitRequest) -> ProviderResult<ReviewSubmitResponse> {
         let _ = request;
         Err(unsupported(self, "submit reviews"))
