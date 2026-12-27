@@ -1419,19 +1419,26 @@ fn anthropic_ratelimit_reset_hint(headers: &BTreeMap<String, String>) -> Option<
     })
 }
 
+/// When the last used-up window of a Codex subscription resets. How long a window is says nothing
+/// about that.
 fn codex_window_hint_from_values(headers: &BTreeMap<String, String>) -> Option<ProviderRetryHint> {
-    headers
-        .get("x-codex-primary-window-minutes")
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(|minutes| minutes.saturating_mul(60))
-        .map(|seconds| {
-            let now = unix_timestamp();
-            retry_hint_at(
-                now.saturating_add(seconds),
-                now,
-                "x-codex-primary-window-minutes",
-            )
+    ["primary", "secondary"]
+        .into_iter()
+        .filter(|window| {
+            headers
+                .get(&format!("x-codex-{window}-used-percent"))
+                .and_then(|value| value.parse::<f64>().ok())
+                .is_some_and(|used| used >= 100.0)
         })
+        .filter_map(|window| {
+            ["reset-at", "reset-after-seconds"]
+                .into_iter()
+                .find_map(|field| {
+                    let name = format!("x-codex-{window}-{field}");
+                    reset_hint(headers.get(&name)?, &name)
+                })
+        })
+        .max_by_key(|hint| hint.retry_at_unix)
 }
 
 fn reset_hint(value: &str, source: &str) -> Option<ProviderRetryHint> {
@@ -1457,7 +1464,14 @@ fn find_json_reset_value(value: &serde_json::Value, now: u64) -> Option<u64> {
                     return Some(now.saturating_add(number.div_ceil(1_000)));
                 }
             }
-            for key in ["retry_after", "retryAfter", "reset_at", "resetAt"] {
+            for key in [
+                "retry_after",
+                "retryAfter",
+                "reset_at",
+                "resetAt",
+                "resets_at",
+                "resets_in_seconds",
+            ] {
                 if let Some(value) = map.get(key)
                     && let Some(reset) = parse_json_reset_value(value, now)
                 {
