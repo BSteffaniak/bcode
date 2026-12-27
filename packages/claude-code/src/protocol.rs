@@ -2,6 +2,7 @@ use crate::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 /// Caller attests exact version was behaviorally tested for native state markers.
 /// Unknown modes can stream but can never report authoritative settlement.
@@ -180,6 +181,22 @@ enum BackgroundContinuation {
     Unresolved,
 }
 
+/// Within what time a turn shows that it ended once the native side agreed to stop it. The host waits
+/// longer than that before it takes the turn for ended.
+const STOPS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Whether `value`, a frame of the native side, is output of a turn of its main agent. A message
+/// about a failure is none: it can come after the turn that failed.
+#[must_use]
+pub fn begins_turn(value: &Value) -> bool {
+    matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("assistant" | "stream_event")
+    ) && ["parent_tool_use_id", "error"]
+        .iter()
+        .all(|name| value.get(name).is_none_or(Value::is_null))
+}
+
 /// Whose result the transport waits for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Awaited {
@@ -206,6 +223,8 @@ pub struct Lifecycle {
     uncertain: bool,
     background_continuation: BackgroundContinuation,
     queued_user_sends: Option<u64>,
+    /// When the native side agreed to stop. A turn that it was in shows its end right after.
+    stopped: Option<Instant>,
 }
 impl Lifecycle {
     pub(crate) const fn new(support: SettlementSupport, max_tasks: usize) -> Self {
@@ -221,6 +240,7 @@ impl Lifecycle {
             uncertain: false,
             background_continuation: BackgroundContinuation::NotObserved,
             queued_user_sends: None,
+            stopped: None,
         }
     }
     /// Foreground turn admission, not settlement. The previous foreground result must
@@ -228,6 +248,18 @@ impl Lifecycle {
     /// Verified mode additionally waits for the native idle marker.
     pub(crate) fn can_submit(&self) -> bool {
         if self.awaited == Awaited::Nothing {
+            return true;
+        }
+        // The end of its turn got lost.
+        if !self.uncertain
+            && self
+                .stopped
+                .is_some_and(|stopped| stopped.elapsed() >= STOPS_WITHIN)
+        {
+            return true;
+        }
+        // The native side is idle and owes no result, however the turn that it began by itself ended.
+        if !self.uncertain && self.awaited == Awaited::NativeTurn && self.is_idle() {
             return true;
         }
         if self.uncertain
@@ -238,6 +270,17 @@ impl Lifecycle {
             return false;
         }
         self.support == SettlementSupport::Unknown || self.turn == SessionState::Idle
+    }
+    fn is_idle(&self) -> bool {
+        self.turn == SessionState::Idle && self.queued_user_sends.is_none_or(|count| count == 0)
+    }
+    /// The native side acknowledged that it stops what it does.
+    pub(crate) fn stopped(&mut self) {
+        self.stopped = Some(Instant::now());
+    }
+    #[cfg(test)]
+    pub(crate) fn stopped_ago(&mut self, ago: Duration) {
+        self.stopped = Instant::now().checked_sub(ago);
     }
     /// The host gives the native session a message.
     pub(crate) const fn submit(&mut self) {
@@ -250,6 +293,7 @@ impl Lifecycle {
             self.awaited = Awaited::NativeTurn;
         }
         self.result = false;
+        self.stopped = None;
         self.state = Some(SessionState::Running);
         self.turn = SessionState::Running;
     }
@@ -353,9 +397,7 @@ impl Lifecycle {
             .get("type")
             .and_then(Value::as_str)
             .ok_or(Error::Protocol)?;
-        if matches!(kind, "assistant" | "stream_event")
-            && value.get("parent_tool_use_id").is_none_or(Value::is_null)
-        {
+        if begins_turn(value) {
             self.start_turn();
         }
         self.observe_background_tool_intent(value, kind)?;
@@ -386,6 +428,9 @@ impl Lifecycle {
             Some("session_state_changed") => {
                 let state = value.get("state").ok_or(Error::Protocol)?.clone();
                 self.turn = serde_json::from_value(state).map_err(|_| Error::Protocol)?;
+                if self.turn != SessionState::Idle {
+                    self.stopped = None;
+                }
                 self.state = Some(self.turn);
             }
             Some("background_tasks_changed") => self.observe_background_snapshot(value)?,

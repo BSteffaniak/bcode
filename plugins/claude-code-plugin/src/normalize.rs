@@ -137,7 +137,7 @@ impl Normalizer {
             }
             Event::Message(NativeMessage::Assistant(value) | NativeMessage::Stream(value))
                 if matches!(self.turn, NativeTurn::Resting | NativeTurn::Between)
-                    && value.get("parent_tool_use_id").is_none_or(Value::is_null) =>
+                    && bcode_claude_code::begins_turn(value) =>
             {
                 self.turn = NativeTurn::Running;
                 Some(HarnessActivity::Running)
@@ -363,6 +363,7 @@ impl Normalizer {
                     return self.gap();
                 };
                 kinds.extend(normalized);
+                kinds.extend(self.limit_of_reply(&value));
             }
             Event::Message(NativeMessage::User(value)) => {
                 kinds.extend(display::tool_results(&value));
@@ -438,6 +439,15 @@ impl Normalizer {
             }
         }
         self.observations_from_kinds(kinds)
+    }
+    /// The usage limit that stopped the main agent, when `reply` tells of it. The result of the turn
+    /// repeats it, but does not always come.
+    fn limit_of_reply(&self, reply: &Value) -> Option<HarnessObservationKind> {
+        let tells = reply.get("error").and_then(Value::as_str) == Some("rate_limit")
+            && reply.get("parent_tool_use_id").is_none_or(Value::is_null)
+            && self.limit_is_new;
+        let limit = self.rejected_limit.as_ref().filter(|_| tells)?;
+        Some(limit.observation())
     }
     /// What a background task or subagent is doing, from its native task frames: what it is
     /// (`started a command: …`) and how it ended (`command completed: …`), remembering each

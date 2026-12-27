@@ -32,7 +32,7 @@ pub use launch::{
 };
 pub use protocol::{
     CallbackRequest, CallbackResponse, ControlRequest, Event, HookMatcher, NativeMessage,
-    PermissionMode, SessionState, Settlement, SettlementSupport,
+    PermissionMode, SessionState, Settlement, SettlementSupport, begins_turn,
 };
 pub use transport::{
     ClaudeClient, ClaudeSession, ControlTicket, DeliveryReceipt, IdentityState, InitializedSession,

@@ -1064,7 +1064,13 @@ impl ClaudeClient {
     /// # Errors
     /// Same errors as `request`/`ControlTicket::wait`.
     pub async fn interrupt(&self) -> Result<Value, Error> {
-        self.request(ControlRequest::Interrupt).await?.wait().await
+        let answer = self
+            .request(ControlRequest::Interrupt)
+            .await?
+            .wait()
+            .await?;
+        self.shared.lock().lifecycle.stopped();
+        Ok(answer)
     }
 }
 async fn wait_write(
@@ -2257,6 +2263,59 @@ mod next_turn_tests {
         assert!(!agent.takes_a_message(), "it waits for an answer");
         agent.client.shared.lock().callbacks.remove("approval");
         assert!(agent.takes_a_message());
+    }
+
+    /// What Claude Code writes when a request to the model failed for good.
+    fn failure() -> Value {
+        let mut frame = reply(None);
+        frame["error"] = json!("rate_limit");
+        frame
+    }
+
+    #[test]
+    fn a_failure_told_after_the_turn_keeps_no_message_out() {
+        for support in [Unknown, VerifiedSessionState] {
+            let agent = Agent::new(support);
+            agent.give(MESSAGE);
+            agent.says([
+                state("running"),
+                result(Some(MESSAGE)),
+                failure(),
+                state("idle"),
+            ]);
+            assert!(agent.takes_a_message(), "{support:?}");
+        }
+    }
+
+    #[test]
+    fn an_idle_agent_takes_a_message_although_its_own_turn_had_no_result() {
+        for support in [Unknown, VerifiedSessionState] {
+            let agent = Agent::new(support);
+            agent.give(MESSAGE);
+            agent.says(turn_with_a_background_command());
+            agent.says([state("running"), reply(None)]);
+            assert!(!agent.takes_a_message(), "{support:?}");
+            agent.says([state("idle")]);
+            assert!(agent.takes_a_message(), "{support:?}");
+        }
+    }
+
+    #[test]
+    fn an_agent_that_agreed_to_stop_takes_a_message_unless_it_shows_a_turn() {
+        let agent = Agent::new(VerifiedSessionState);
+        agent.give(MESSAGE);
+        agent.says([state("running"), failure()]);
+        assert!(!agent.takes_a_message());
+        let stopped = |ago: u64| {
+            let mut state = agent.client.shared.lock();
+            state.lifecycle.stopped_ago(Duration::from_secs(ago));
+        };
+        stopped(0);
+        assert!(!agent.takes_a_message(), "its end can still come");
+        stopped(60);
+        assert!(agent.takes_a_message());
+        agent.says([reply(None)]);
+        assert!(!agent.takes_a_message(), "it works on");
     }
 
     #[test]

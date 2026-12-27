@@ -1767,6 +1767,28 @@ fn a_turn_that_a_usage_limit_ended_says_when_the_limit_resets() {
 }
 
 #[test]
+fn a_usage_limit_is_told_although_the_turn_shows_no_end() {
+    let failure = |error: &str, agent: serde_json::Value| {
+        Event::Message(NativeMessage::Assistant(json!({
+            "type":"assistant", "uuid":"11111111-1111-4111-8111-000000000012", "error":error,
+            "parent_tool_use_id":agent,
+            "message":{"role":"assistant", "model":"<synthetic>",
+                "content":[{"type":"text", "text":"You've hit your 5-hour limit"}]},
+        })))
+    };
+    let told = |event: Event| {
+        let mut normalizer = normalizer();
+        let [notice, _] = limited_turn(true);
+        normalizer.event(notice);
+        limits(&normalizer.event(event)).len()
+    };
+    assert_eq!(told(failure("rate_limit", json!(null))), 1);
+    assert_eq!(told(failure("server_error", json!(null))), 0);
+    // A sub-agent failed. The main agent goes on with that.
+    assert_eq!(told(failure("rate_limit", json!("tool"))), 0);
+}
+
+#[test]
 fn the_reset_is_known_without_a_new_event() {
     // The error itself tells it.
     let info = |reset: u64| {
