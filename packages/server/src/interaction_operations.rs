@@ -1225,7 +1225,7 @@ pub fn remembered_skill_tool_decision(key: &SkillToolDecisionKey) -> Option<Skil
         .and_then(|state| state.decision_for(key).map(|entry| entry.decision))
 }
 
-fn remember_skill_tool_decision(key: SkillToolDecisionKey, decision: SkillToolDecision) {
+pub fn remember_skill_tool_decision(key: SkillToolDecisionKey, decision: SkillToolDecision) {
     if let Err(error) =
         persist_skill_tool_decision(&bcode_settings::SettingsStore::default(), key, decision)
     {

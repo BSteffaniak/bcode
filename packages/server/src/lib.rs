@@ -205,7 +205,7 @@ use bcode_worktree_models::application::WorktreeApplication as _;
 use judgement::invoke_judgement_model;
 use skill_tool_policy::{
     evaluate_active_skill_tool_policy_with_metadata, judge_active_skill_tool_call,
-    skill_tool_decision_key,
+    remembered_skill_denial, skill_tool_decision_key,
 };
 #[cfg(test)]
 use skill_tool_policy::{skill_tool_decision_key_for_working_directory, skill_tool_policy_target};
@@ -31698,15 +31698,31 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             remember_options: agent_decision.remember_options,
             facts: Some(policy_metadata.clone()),
         };
-        let should_ask = if agent_decision.decision == AgentDecision::Ask || always_ask {
-            true
-        } else if skill_requests_permission {
-            // Without a key, no remembered decision applies and the answer is not remembered.
-            let key = if skill_judgement.rememberable {
-                skill_tool_decision_key(self.state, self.session_id, &request.call.name).await
-            } else {
-                None
-            };
+        let agent_asks = agent_decision.decision == AgentDecision::Ask || always_ask;
+        if !agent_asks && !skill_requests_permission {
+            return ToolAuthorizationDecision::Allow;
+        }
+        // Whoever would ask, the user has already chosen to refuse this tool.
+        let key = skill_tool_decision_key(self.state, self.session_id, &request.call.name).await;
+        if let Some(reason) = remembered_skill_denial(key.as_ref()) {
+            append_trace_event(
+                self.state,
+                self.session_id,
+                None,
+                SessionTracePhase::ToolPolicyEvaluated,
+                SessionTracePayload::ToolPolicyEvaluated {
+                    tool_call_id: request.call.id.clone(),
+                    agent_id: self.agent_id.to_string(),
+                    decision: "remembered_skill_deny".to_string(),
+                    reason: Some("remembered skill tool decision denied tool call".to_string()),
+                },
+            )
+            .await;
+            return ToolAuthorizationDecision::Deny(reason);
+        }
+        if !agent_asks {
+            // Without a key, no remembered approval applies and the answer is not remembered.
+            let key = key.filter(|_| skill_judgement.rememberable);
             match key
                 .as_ref()
                 .and_then(interaction_operations::remembered_skill_tool_decision)
@@ -31729,27 +31745,7 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
                     .await;
                     return ToolAuthorizationDecision::Allow;
                 }
-                Some(SkillToolDecision::Deny) => {
-                    append_trace_event(
-                        self.state,
-                        self.session_id,
-                        None,
-                        SessionTracePhase::ToolPolicyEvaluated,
-                        SessionTracePayload::ToolPolicyEvaluated {
-                            tool_call_id: request.call.id.clone(),
-                            agent_id: self.agent_id.to_string(),
-                            decision: "remembered_skill_deny".to_string(),
-                            reason: Some(
-                                "remembered skill tool decision denied tool call".to_string(),
-                            ),
-                        },
-                    )
-                    .await;
-                    return ToolAuthorizationDecision::Deny(
-                        "tool denied by remembered skill policy decision".to_string(),
-                    );
-                }
-                None => {
+                Some(SkillToolDecision::Deny) | None => {
                     policy_context = PermissionPolicyContext {
                         source: Some("skill".to_string()),
                         reason: skill_tool_policy_reason(&skill_decision),
@@ -31759,15 +31755,8 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
                         remember_options: Vec::new(),
                         facts: Some(policy_metadata.clone()),
                     };
-                    true
                 }
             }
-        } else {
-            false
-        };
-
-        if !should_ask {
-            return ToolAuthorizationDecision::Allow;
         }
         if !skill_requests_permission
             && self.pre_approves(&request.call.name, policy_asked_definitely)
@@ -33632,6 +33621,13 @@ fn process_denial(decision: &EvaluateToolCallResponse, skill: &SkillToolPolicyOu
     reason.unwrap_or_else(|| "literal subprocess admission denied".to_owned())
 }
 
+fn process_denied(message: String) -> ToolInvocationServiceResolution {
+    ToolInvocationServiceResolution::Failed {
+        code: "process_denied".into(),
+        message,
+    }
+}
+
 /// Answer which of the paths that a running call found it may read, by the rules that judged
 /// the call itself. Never prompts.
 async fn admit_plugin_reads(
@@ -33752,10 +33748,9 @@ async fn admit_plugin_process(
             )
             .await;
             if let SkillToolPolicyOutcome::Deny { reason } = &skill {
-                return Ok(ToolInvocationServiceResolution::Failed {
-                    code: "process_denied".into(),
-                    message: format!("active skill policy denied process execution: {reason}"),
-                });
+                return Ok(process_denied(format!(
+                    "active skill policy denied process execution: {reason}"
+                )));
             }
             let must_ask = matches!(skill, SkillToolPolicyOutcome::Ask { .. });
             let process_name = match &metadata.operation {
@@ -33770,6 +33765,12 @@ async fn admit_plugin_process(
                 ))
                 .map_err(|_| "invalid process operation".to_owned())?;
             let denial = process_denial(&decision, &skill);
+            if must_ask || decision.decision == AgentDecision::Ask {
+                let key = skill_tool_decision_key(state, session_id, &call.name).await;
+                if let Some(message) = remembered_skill_denial(key.as_ref()) {
+                    return Ok(process_denied(message));
+                }
+            }
             let allowed = match decision.decision {
                 AgentDecision::Allow if !must_ask => true,
                 AgentDecision::Deny => false,
@@ -33800,10 +33801,7 @@ async fn admit_plugin_process(
                     payload: serde_json::Value::Null,
                 }
             } else {
-                ToolInvocationServiceResolution::Failed {
-                    code: "process_denied".into(),
-                    message: denial,
-                }
+                process_denied(denial)
             }
         } else {
             ToolInvocationServiceResolution::Failed {

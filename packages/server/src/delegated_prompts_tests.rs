@@ -25,12 +25,21 @@ impl Fixture {
         permissions: SessionDelegationPermissions,
         execution: TurnExecutionOptions,
     ) -> Self {
+        Self::new_in(std::env::current_dir().unwrap(), permissions, execution).await
+    }
+
+    /// As [`Self::new`], with the sessions in `directory`.
+    async fn new_in(
+        directory: PathBuf,
+        permissions: SessionDelegationPermissions,
+        execution: TurnExecutionOptions,
+    ) -> Self {
         let root = tempfile::tempdir().expect("session root");
         let sessions = SessionManager::persistent(root.path()).expect("persistent sessions");
         let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
         let parent = state
             .sessions
-            .create_session(Some("parent".into()), std::env::current_dir().unwrap())
+            .create_session(Some("parent".into()), directory)
             .await
             .unwrap()
             .id;
@@ -164,6 +173,16 @@ impl Fixture {
     /// The child waits for permission for a call; without an agent policy plugin, a call that
     /// requires permission is one its session has to ask about, any other is allowed.
     async fn ask(&self, id: &str, requires_permission: bool) -> PendingPermission {
+        self.ask_in(id, requires_permission, None).await
+    }
+
+    /// As [`Self::ask`], for a tool of this permission category.
+    async fn ask_in(
+        &self,
+        id: &str,
+        requires_permission: bool,
+        category: Option<&str>,
+    ) -> PendingPermission {
         let pending = PendingPermission {
             summary: PermissionSummary {
                 native_request: None,
@@ -190,7 +209,7 @@ impl Fixture {
                 aliases: Vec::new(),
                 compatibility_aliases: Vec::new(),
                 capabilities: Vec::new(),
-                permission_category: None,
+                permission_category: category.map(str::to_owned),
                 operation: ToolPolicyOperation::Write {
                     paths: vec!["notes.txt".to_owned()],
                     category: "write".to_owned(),
@@ -247,6 +266,40 @@ async fn a_coordinator_approves_what_it_could_run_without_asking() {
         fixture.respond(approve("allowed")).await.as_deref(),
         Some("native_delegation_not_pending")
     );
+}
+
+#[tokio::test]
+async fn a_coordinator_approves_only_what_its_repository_skill_allows() {
+    let repository = tempfile::tempdir().unwrap();
+    let skill = repository.path().join(".bcode/skills/listed");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nallowed-tools:\n  - category:notes\n---\nInstructions",
+    )
+    .unwrap();
+    let fixture = Fixture::new_in(
+        repository.path().to_path_buf(),
+        SessionDelegationPermissions::Inherit,
+        mode(TurnPermissionMode::Enforce),
+    )
+    .await;
+    session_operations::activate_skill(&fixture.state, fixture.parent, SkillId::new("listed"))
+        .await
+        .unwrap();
+
+    let listed = fixture.ask_in("listed", false, Some("notes")).await;
+    assert_eq!(fixture.respond(approve("listed")).await, None);
+    assert_eq!(*listed.decision.lock().await, Some(true));
+    let other = fixture.ask_in("other", false, Some("other")).await;
+    assert_eq!(fixture.respond(approve("other")).await.as_deref(), USER);
+    assert_eq!(*other.decision.lock().await, None);
+
+    // Without its definition, nothing is allowed.
+    std::fs::remove_dir_all(&skill).unwrap();
+    let unknown = fixture.ask_in("unknown", false, Some("notes")).await;
+    assert_eq!(fixture.respond(approve("unknown")).await.as_deref(), USER);
+    assert_eq!(*unknown.decision.lock().await, None);
 }
 
 #[tokio::test]

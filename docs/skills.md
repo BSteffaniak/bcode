@@ -383,7 +383,7 @@ per tool catalog revision. Rules fail closed:
   deactivate it to go on; a restored skill is found within seconds.
 * When a skill names tools and a plugin does not list or identify its tools in time, a call that the
   rules do not deny asks, and the question names the plugin. The answer applies to that call only: it
-  is not remembered, and remembered decisions do not apply. The plugin is asked again after 30
+  is not remembered, and a remembered approval does not apply. The plugin is asked again after 30
   seconds.
 
 `allowed-tools`, `tools` and `permissions.tools` each take a block list, a list in brackets, or one
@@ -391,6 +391,12 @@ text with commas. Names are not separated by spaces alone, and patterns such as 
 no tool; a name that matches no tool makes the skill ask about every tool. An empty list sets no
 rules. A skill does not load when one of these, or a key of `permissions`, cannot be read. No skill
 with the same ID from a lower-precedence source takes its place.
+
+A permission question of a skill can be answered for good, for the tool, the active skills and the
+workspace. A remembered refusal holds before anyone is asked about that tool, whether the skill, the
+agent's policy or an `always_ask` turn would ask. A remembered approval only answers the question of
+the skill. A turn in permission bypass evaluates neither. `bcode skill decisions` lists the
+decisions, and `bcode skill clear-decisions` forgets them.
 
 Disabling a skill in the configuration, or turning skills off, keeps it from being activated anew. A
 session where it is already active keeps its tool rules and required model until it is deactivated

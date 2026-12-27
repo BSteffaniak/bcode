@@ -14,9 +14,9 @@ const TEST: &str =
     "atlas_permission_tests::every_offered_decision_is_accepted_and_remembered_as_it_says";
 const MARKER: &str = "BCODE_SERVER_ISOLATED_ATLAS_PERMISSIONS";
 
-/// Run this test in a process of its own, whose remembered rules go to a temporary directory
+/// Run `test` in a process of its own, whose remembered rules go to a temporary directory
 /// instead of the user's. `None` in that process.
-fn run_isolated() -> Option<()> {
+pub fn run_isolated(test: &str) -> Option<()> {
     if std::env::var_os(MARKER).is_some() {
         return None;
     }
@@ -28,7 +28,7 @@ fn run_isolated() -> Option<()> {
         }
     }
     let output = child
-        .args(["--exact", TEST, "--nocapture"])
+        .args(["--exact", test, "--nocapture"])
         .env(MARKER, "1")
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join("config"))
@@ -174,7 +174,7 @@ fn remembered(round: usize) -> (Vec<String>, Option<SkillToolDecision>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_offered_decision_is_accepted_and_remembered_as_it_says() {
-    if run_isolated().is_some() {
+    if run_isolated(TEST).is_some() {
         return;
     }
     let state = Arc::new(crate::tests::test_server_state(SessionManager::default()));

@@ -16,14 +16,14 @@ use bcode_agent_runtime::{ToolCatalog as _, ToolSource};
 use bcode_session_models::SessionId;
 use bcode_skill::{evaluate_skill_tool_call, resolve_skill_permission_policy};
 use bcode_skill_models::{
-    SkillId, SkillPermissionMode, SkillPermissionPolicy, SkillToolDecisionKey,
+    SkillId, SkillPermissionMode, SkillPermissionPolicy, SkillToolDecision, SkillToolDecisionKey,
     SkillToolDecisionScope, SkillToolPolicyOutcome, SkillToolPolicyRequest, SkillToolPolicyTarget,
 };
 use bcode_tool::{ToolInvocationDescriptor, ToolPreparationRequest};
 use futures::StreamExt as _;
 
 use super::session_skills::{self, ActiveSkill};
-use super::{ServerState, tool_catalog};
+use super::{ServerState, interaction_operations, tool_catalog};
 
 /// Plugins asked for tool identities at the same time.
 const CONCURRENT_PLUGINS: usize = 8;
@@ -395,6 +395,16 @@ fn active_policies(
          deactivate them: {}",
         unavailable.join(", ")
     ))
+}
+
+/// Why a call is refused without a question, when the user chose that for the tool while these
+/// skills are active in this workspace.
+pub fn remembered_skill_denial(key: Option<&SkillToolDecisionKey>) -> Option<String> {
+    let decision = interaction_operations::remembered_skill_tool_decision(key?)?;
+    (decision == SkillToolDecision::Deny).then(|| {
+        "tool denied by remembered skill policy decision; `bcode skill clear-decisions` forgets it"
+            .to_owned()
+    })
 }
 
 /// The key a remembered decision about this skill prompt is stored under.

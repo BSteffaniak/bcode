@@ -3423,6 +3423,61 @@ library = "libtest_wait_second.dylib"
         drop(state);
     }
 
+    #[tokio::test]
+    async fn plugin_calls_follow_the_tool_list_of_a_repository_skill() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = bridge_state(&temp.path().join("sessions"));
+        for (name, tool, allowed) in [("reading", "read", true), ("writing", "write", false)] {
+            let root = temp.path().join(name);
+            let skill = root.join(".bcode/skills").join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(root.join("resource.txt"), "contents").unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nallowed-tools:\n  - category:{tool}\n---\nInstructions"),
+            )
+            .unwrap();
+            let root = root.canonicalize().unwrap();
+            let session = state
+                .sessions
+                .create_session(None, root.clone())
+                .await
+                .unwrap()
+                .id;
+            crate::session_operations::activate_skill(
+                &state,
+                session,
+                bcode_skill_models::SkillId::new(name),
+            )
+            .await
+            .unwrap();
+            let mut bound = bound_fixture(root);
+            bound.session = Some(session);
+            let read = authorize_resource(
+                &state,
+                &bound,
+                frame(serde_json::json!({"path":"resource.txt"})),
+            )
+            .await;
+            let list = authorize_workspace(
+                &state,
+                &bound,
+                frame(
+                    serde_json::json!({"directory":"", "recursive":false, "include_hidden":false}),
+                ),
+            )
+            .await;
+            for result in [read, list] {
+                assert_eq!(
+                    matches!(result, ToolInvocationServiceResolution::Responded { .. }),
+                    allowed,
+                    "{name}: {result:?}"
+                );
+            }
+        }
+        drop(state);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn resource_symlink_aliases_are_denied_even_inside_workspace() {

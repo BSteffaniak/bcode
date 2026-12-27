@@ -669,6 +669,83 @@ async fn an_answer_is_remembered_only_when_every_plugin_identified_its_tools() {
     drop(state);
 }
 
+/// How the call is decided, without a question to anyone.
+async fn decide_unasked(
+    state: &ServerState,
+    session: SessionId,
+    request: &ToolAuthorizationRequest,
+    mode: bcode_session_models::TurnPermissionMode,
+) -> ToolAuthorizationDecision {
+    let cancel = TurnCancelState::default();
+    let decision = ServerAuthorizationCoordinator::new(
+        state,
+        session,
+        &cancel,
+        1,
+        bcode_session_models::TurnToolPolicy::Enabled,
+        mode,
+        "build",
+    )
+    .authorize_one(request, None);
+    let decision = Box::pin(tokio::time::timeout(Duration::from_secs(20), decision))
+        .await
+        .expect("nobody is asked");
+    assert!(state.pending_permissions.lock().await.is_empty());
+    decision
+}
+
+#[tokio::test]
+async fn a_remembered_deny_holds_in_every_mode_that_applies_permission_rules() {
+    use bcode_session_models::TurnPermissionMode;
+
+    const TEST: &str =
+        "active_skills_tests::a_remembered_deny_holds_in_every_mode_that_applies_permission_rules";
+    if atlas_permission_tests::run_isolated(TEST).is_some() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut state = fixture_state!(
+        AnsweringTools,
+        ANSWERING_MANIFEST,
+        "test.answering-tools",
+        root.path()
+    );
+    let session = session_with_rules(&mut state, root.path(), "ask").await;
+    let mut needs_permission = read_only_call(session, "fixture.first");
+    needs_permission.facts[0].metadata["requires_permission"] = serde_json::json!(true);
+
+    for tool in ["fixture.first", "fixture.second"] {
+        let key = skill_tool_decision_key(&state, session, tool)
+            .await
+            .unwrap();
+        interaction_operations::remember_skill_tool_decision(key, SkillToolDecision::Deny);
+    }
+    let skill_asks = read_only_call(session, "fixture.second");
+    for (request, mode) in [
+        // The skill asks.
+        (&skill_asks, TurnPermissionMode::Enforce),
+        (&skill_asks, TurnPermissionMode::AlwaysAsk),
+        // The skill allows the tool. The agent's policy asks, or the mode does.
+        (&needs_permission, TurnPermissionMode::Enforce),
+        (&needs_permission, TurnPermissionMode::AlwaysAsk),
+    ] {
+        let decision = decide_unasked(&state, session, request, mode).await;
+        assert!(
+            matches!(&decision, ToolAuthorizationDecision::Deny(reason) if reason.contains("remembered")),
+            "{} in {mode:?}: {decision:?}",
+            request.call.name
+        );
+    }
+    // Bypass applies no rules of agents or skills, and so no answers to their questions.
+    for request in [&skill_asks, &needs_permission] {
+        assert!(matches!(
+            decide_unasked(&state, session, request, TurnPermissionMode::Bypass).await,
+            ToolAuthorizationDecision::Allow
+        ));
+    }
+    drop(state);
+}
+
 /// Why a call of `tool` is refused, without a question to anyone.
 async fn unattended_refusal(state: &ServerState, session: SessionId, tool: &str) -> String {
     let request = read_only_call(session, tool);
@@ -829,6 +906,57 @@ async fn a_repository_skill_follows_its_session_not_the_daemon_or_the_prompting_
     assert_repository_skill_in_force(&daemon, session).await;
     drop(client);
     daemon.state.request_shutdown();
+    daemon.server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_list_of_a_repository_skill_limits_the_tools_of_its_session() {
+    let root = tempfile::tempdir().unwrap();
+    let repository = root.path().join("repository");
+    write_skills(
+        &repository.join(".bcode/skills"),
+        &[
+            ("listed", "allowed-tools:\n  - filesystem.write\n"),
+            ("unreadable", "allowed-tools:\n  read: true\n"),
+        ],
+    );
+    // The daemon was started in this package's directory, which has none of these.
+    let daemon = Daemon::start(root.path());
+    let session = daemon
+        .state
+        .sessions
+        .create_session(None, repository)
+        .await
+        .unwrap()
+        .id;
+    let client = daemon.client();
+    client
+        .activate_skill(session, SkillId::new("listed"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        judge(&daemon.state, session, "filesystem.write").await,
+        SkillToolPolicyOutcome::Allow { .. }
+    ));
+    assert!(matches!(
+        judge(&daemon.state, session, "filesystem.read").await,
+        SkillToolPolicyOutcome::Ask { .. }
+    ));
+
+    let listed = client.list_skills(Some(session)).await.unwrap();
+    assert!(
+        listed
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("allowed-tools")),
+        "{listed:?}"
+    );
+    assert!(
+        client
+            .activate_skill(session, SkillId::new("unreadable"))
+            .await
+            .is_err()
+    );
     daemon.server.abort();
 }
 
