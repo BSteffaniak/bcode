@@ -101,7 +101,7 @@ impl Feeds {
         self.open.retain(|_, (_, writer)| writer.gap().is_ok());
     }
 
-    /// The daemon is stopping: every feed it published says it no longer owns the session.
+    /// The daemon is stopping: every feed still open says it no longer owns the session.
     fn release(self) {
         for (_, writer) in self.open.into_values() {
             let _ = writer.release();

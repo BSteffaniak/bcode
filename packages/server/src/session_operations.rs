@@ -396,7 +396,7 @@ pub enum SubmitTurnError {
 ///
 /// # Errors
 /// Returns admission errors for ownership or durable admission failures, and dispatch errors
-/// for a missing accepted event or queue failure. Dispatch failure does not roll back admission.
+/// for a queue failure. Dispatch failure does not roll back admission.
 pub async fn submit_turn(
     state: &Arc<ServerState>,
     session_id: bcode_session_models::SessionId,

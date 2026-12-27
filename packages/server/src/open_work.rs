@@ -249,7 +249,7 @@ impl TurnHold {
 /// What happens to a turn whose model stopped.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Stop {
-    /// Nothing is open, and the turn no longer accepts steering.
+    /// The turn ends and no longer accepts steering. Work may still be open.
     End,
     /// New input was activated; call the model.
     Input,

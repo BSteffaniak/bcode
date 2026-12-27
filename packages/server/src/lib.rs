@@ -638,8 +638,8 @@ pub struct ServerState {
     metrics: MetricsRegistry,
     shutdown_admission: server_operations::shutdown_admission::ShutdownAdmissionGate,
     shutdown_requested: std::sync::atomic::AtomicBool,
-    /// Whether termination and hangup signals stop this server. A server hosted inside an
-    /// application's process leaves those signals to the application.
+    /// Whether termination and hangup signals stop this server. A server started with
+    /// [`run_in_process`] leaves those signals to the application.
     handles_termination_signals: std::sync::atomic::AtomicBool,
     /// Set when the idle watcher commits its shutdown: clients are told the daemon stopped
     /// for idleness, not because it was asked to.
@@ -1881,8 +1881,8 @@ impl Drop for ServerState {
     }
 }
 
-/// Sessions whose oldest pending input can run now, and sessions whose oldest pending input is
-/// blocked until someone acts on it.
+/// Sessions with pending input that can run now, and the number of sessions whose pending input
+/// is blocked until someone acts on it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PendingInput {
     executable: Vec<SessionId>,

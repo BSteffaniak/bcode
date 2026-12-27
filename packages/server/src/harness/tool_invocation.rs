@@ -501,7 +501,7 @@ impl ManagedToolBridge {
     /// receive a grant: a grant outlives the invocation, so the daemon converts an admitted
     /// parent invocation into [`ManagedCaller::ParentDelegation`] first.
     /// # Errors
-    /// Rejects missing bootstrap, stale owners, wrong producer, unsupported policy and receipt mismatch.
+    /// Rejects missing bootstrap, stale owners, wrong producer and unsupported policy.
     pub async fn issue(
         state: Arc<ServerState>,
         caller: ManagedCaller,

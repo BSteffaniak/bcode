@@ -1,8 +1,9 @@
 //! Bounded provider retries for one frozen local compaction operation.
 //!
-//! Reservations are never refunded. Only an observed normalized pre-output provider error can
-//! authorize a retry; transport loss and process loss leave a blocked reservation. A requested
-//! cancellation is recorded as such: it stays charged, and a later turn replaces the operation.
+//! Only a cancellation before dispatch refunds a reservation. Only an observed normalized
+//! pre-output provider error can authorize a retry; transport loss and process loss leave a blocked
+//! reservation. The requested cancellation of a request that was sent is recorded as such: it stays
+//! charged, and a later turn replaces the operation.
 use super::*;
 
 const MAX_EXTRA_REQUESTS: u32 = 8;

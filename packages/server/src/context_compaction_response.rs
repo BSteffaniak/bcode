@@ -1,4 +1,4 @@
-//! Provider-neutral schemas for compaction's two distinct response contracts.
+//! Provider-neutral schemas for compaction's distinct response contracts.
 
 use super::synthesis::{Rejection, sections};
 

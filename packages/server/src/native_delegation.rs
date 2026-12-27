@@ -428,7 +428,7 @@ where
 
 /// The delegation intent retained in `session_id`'s canonical creation, with its parent.
 ///
-/// Reads only the first canonical event.
+/// Reads only the canonical child creation event.
 ///
 /// # Errors
 /// Returns canonical read errors; a session without a retained intent yields `None`.
