@@ -86,7 +86,7 @@ verification remains enabled on both paths.
 
 macOS and Windows artifacts are `.zip` archives; Linux artifacts are `.tar.gz` archives. Portable ZIP
 is the complete initial Windows distribution format; an installer, Store package, package-manager
-publication, and auto-updater are outside the v1 Windows milestone. Every archive contains
+publication, and `bcode update` are outside the v1 Windows milestone. Every archive contains
 `bcode` (with an `.exe` suffix on Windows). The `distribution` feature statically links the
 catalog default Tesseract version and embeds its tessdata in the executable, so OCR needs no files
 beside the binary. Builds that add `bundled-ocr-tesseract-dynamic` (or select several versions with
@@ -280,3 +280,32 @@ and when `publish=true` attaches them to a GitHub release. Release runs for the 
 version are serialized and are not automatically cancelled, avoiding two publishers racing to
 replace the same assets. Allowing unsigned publication is a fallback: if valid signed provenance is
 present, the signed artifact is published and no unsigned marker is emitted.
+
+### What installations depend on
+
+`scripts/install.sh` runs from `master` and is part of every program as `bcode update`, so older
+programs read newer releases. Keep these as they are, or change the script long before:
+
+* The tag is `v` and the version. A suffix such as `-alpha.1` makes it a release of the alpha
+  channel; the pre-release mark on GitHub has no influence.
+* The files are `bcode-<tag>-<target>.tar.gz` or `.zip`, each with a `.sha256` file beside it.
+* The archive has `bcode` at its top, which answers `bcode <tag>` to `--version`.
+
+A release is offered to users as soon as it is published.
+
+### Homebrew tap
+
+After a release is published, the `homebrew` job writes the formulas with
+`scripts/homebrew-formula.sh` and pushes them to a tap. It does nothing until the tap is configured,
+and never runs without `publish=true`:
+
+1. Create a public repository, for example `BSteffaniak/homebrew-bcode`, with at least one commit.
+   The name must start with `homebrew-`.
+2. Set the repository **variable** `HOMEBREW_TAP` of this repository to its full name.
+3. Set the repository **secret** `HOMEBREW_TAP_TOKEN` to a fine-grained access token for only the tap,
+   with the permission *Contents: read and write*. The token of the workflow cannot write to another
+   repository.
+
+Users then run `brew install bsteffaniak/bcode/bcode`, or `bcode-alpha` for the newest of all releases.
+A pre-release changes only `bcode-alpha`; a stable release changes both. Publishing an older version
+again also puts the formulas back to it.

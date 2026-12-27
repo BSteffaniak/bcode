@@ -7,7 +7,7 @@ Bcode keeps coding work close to the repository. Inspect code, run commands, rev
 The same provider, tool, and session building blocks are available as a lean Rust library for applications that need an agent runtime without the TUI or daemon.
 
 > [!IMPORTANT]
-> Bcode is early alpha and currently distributed from source. APIs, configuration, and storage formats may change before the first public release.
+> Bcode is early alpha. APIs, configuration, and storage formats may change before the first stable release.
 
 ## Why Bcode
 
@@ -16,9 +16,19 @@ The same provider, tool, and session building blocks are available as a lean Rus
 * **Keep the thread.** Sessions survive the terminal, can be reopened or forked, and can move into isolated Git worktrees when a task needs its own workspace.
 * **Extend the agent, not just the prompt.** Providers, tools, authentication, commands, skills, and rich TUI surfaces can all be plugin-owned.
 
-## Run Bcode
+## Install Bcode
 
-Bcode currently requires a source build with the [stable Rust toolchain](https://www.rust-lang.org/tools/install) and [Node.js](https://nodejs.org/) 20.19+ or 22.12+ with npm, which the build helper uses to build the embedded X-ray web assets. It also compiles native code, which needs a C/C++ compiler and libclang (`build-essential` and `libclang-dev` on Debian and Ubuntu); on Windows, install Visual Studio Build Tools with C++ support and CMake as well:
+On macOS 13 or later and on Linux (glibc 2.35 or later), on ARM64 and x86-64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/BSteffaniak/bcode/master/scripts/install.sh | sh
+```
+
+This needs no root. It checks the download against its published checksum, puts the command into `~/.local/bin`, and says when that directory is not in `PATH`. `bcode update` installs the next version and `bcode update --rollback` goes back; see [Install and update](docs/getting-started.md#install-and-update). For Windows, unpack the ZIP file of a [release](https://github.com/BSteffaniak/bcode/releases).
+
+### Build from source
+
+A source build needs the [stable Rust toolchain](https://www.rust-lang.org/tools/install) and [Node.js](https://nodejs.org/) 20.19+ or 22.12+ with npm, which the build helper uses to build the embedded X-ray web assets. It also compiles native code, which needs a C/C++ compiler and libclang (`build-essential` and `libclang-dev` on Debian and Ubuntu); on Windows, install Visual Studio Build Tools with C++ support and CMake as well:
 
 ```sh
 git clone https://github.com/BSteffaniak/bcode.git
@@ -119,7 +129,7 @@ Start with the [plugin guide](docs/plugins.md) and the [dynamic plugin example](
 
 ## Project status
 
-Bcode is under active development at `0.0.1-alpha.1`. There are no published binaries or crates yet. Release automation currently targets ARM64 and x86-64 macOS, ARM64 and x86-64 Linux, and x86-64 Windows.
+Bcode is under active development at `0.0.1-alpha.1`. There are no published crates yet. Releases are built for ARM64 and x86-64 macOS, ARM64 and x86-64 Linux, and x86-64 Windows.
 
 See [Contributing](CONTRIBUTING.md) for development and validation guidance and [Security](SECURITY.md) for private vulnerability reporting. Use [GitHub Issues](https://github.com/BSteffaniak/bcode/issues) for non-sensitive bugs and focused proposals.
 

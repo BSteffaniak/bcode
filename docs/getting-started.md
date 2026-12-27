@@ -1,10 +1,39 @@
 # Getting started
 
-Bcode is currently an early alpha distributed from source. There are no published binaries or crates yet.
+Bcode is currently an early alpha. There are no published crates yet.
+
+## Install and update
+
+On macOS 13 or later and on Linux (glibc 2.35 or later), on ARM64 and x86-64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/BSteffaniak/bcode/master/scripts/install.sh | sh
+```
+
+The script needs no root. It downloads the release for your system, checks it against the checksum published beside it, runs it once, and only then puts it in place. It says where the files are and whether the command is in `PATH`. The checksum finds a damaged download; it comes from the same place as the release, so it does not prove who made it.
+
+```sh
+bcode update                  # install the newest version
+bcode update --check          # only tell whether there is one
+bcode update --rollback       # go back to the version before
+bcode update --channel alpha  # follow the pre-releases as well, or `stable` to stop that
+```
+
+Running the install command again updates too, also for a version without `bcode update`. To pass options to the script, such as `--version v0.1.0`, end the command with `| sh -s -- --version v0.1.0`.
+
+* The **stable** channel has the releases without a suffix such as `-alpha.1`; the **alpha** channel has all of them. A first installation follows stable, or alpha as long as there is no stable release. An update never installs an older version.
+* All files of a version are in `~/.local/lib/bcode-releases/versions/<version>`, and one link selects the version, so an update that fails or is interrupted leaves the old version in use. The version before is kept, older ones are removed.
+* Open windows and running daemons keep their version and their sessions. Bcode uses the new version when you start it again; each version has [its own daemon](daemon-lifecycle-architecture.md#identity-model).
+* `BCODE_INSTALL_ROOT` and `BCODE_INSTALL_BIN` select other directories for the files and for the command. A `bcode` that is already there and not from the script is never replaced.
+* `bcode update` refuses when Homebrew, Nix or something else installed the program. Update it there.
+
+To uninstall, remove `~/.local/bin/bcode` and `~/.local/lib/bcode-releases`. Your configuration and sessions are in [other places](state-locations.md).
+
+For Windows, unpack the ZIP file of a [release](https://github.com/BSteffaniak/bcode/releases) and keep its files together. The rest of this page builds Bcode from source; go on with [Choose a provider](#choose-a-provider) if you installed it.
 
 ## Prerequisites
 
-Install:
+To build from source, install:
 
 * [Git](https://git-scm.com/)
 * the [stable Rust toolchain](https://www.rust-lang.org/tools/install)
@@ -125,7 +154,7 @@ cargo xtask build --features distribution
 ```
 
 This developer build embeds the browser TUI only when `BCODE_TUI_WEB_BUNDLE` names a built bundle.
-Release automation and supported artifact targets are documented in [Release builds](release-builds.md). Public artifacts have not been published yet.
+Release automation and supported artifact targets are documented in [Release builds](release-builds.md).
 
 ## Configuration
 
