@@ -145,11 +145,37 @@ struct SelectionDrag {
     anchor: TranscriptSelectionEndpoint,
 }
 
+/// Where the draft of the unresolved submission is.
+#[derive(Default)]
+enum SentDraft {
+    #[default]
+    None,
+    /// It left the composer with the submission.
+    Away(Box<TextInputState>),
+    /// It came back to the composer. The reader may have changed it since.
+    Returned,
+}
+
+/// Whether `draft` still is `sent`, edited: all of it surrounds what was added, or most of the
+/// draft is its beginning and end and at least half of it is left. In doubt it is not, as a text
+/// that is there twice is no loss.
+fn is_edit_of(draft: &str, sent: &str) -> bool {
+    fn shared(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+        a.zip(b)
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.len_utf8())
+            .sum()
+    }
+    let start = shared(draft.chars(), sent.chars());
+    let end = shared(draft[start..].chars().rev(), sent[start..].chars().rev());
+    let kept = start + end;
+    kept == sent.len() || (kept >= 16 && kept >= draft.len() / 4 * 3 && kept >= sent.len() / 2)
+}
+
 pub struct SurfaceState {
     pub(crate) semantic: SnapshotState,
     composer: TextInputState,
-    /// The draft that left the composer with the submission in flight.
-    sent_draft: Option<TextInputState>,
+    sent_draft: SentDraft,
     area: Rect,
     pub(crate) transcript: BrowserTranscript,
     regions: Regions,
@@ -208,7 +234,7 @@ impl SessionSurface {
             inner: SurfaceState {
                 semantic: SnapshotState::new(session)?,
                 composer: TextInputState::new(bmux_text_edit::TextEditBuffer::new()),
-                sent_draft: None,
+                sent_draft: SentDraft::None,
                 area,
                 transcript: BrowserTranscript::new(session_id),
                 regions: Regions::default(),
@@ -666,13 +692,13 @@ impl SessionSurface {
 
     /// Whether the draft can be sent. A blank one is ignored, as the draft has just left the
     /// composer when Enter is pressed twice; one that is too long is refused with a message.
-    fn admit_submission(&mut self) -> bool {
+    pub fn admit_submission(&mut self) -> bool {
         if self.draft().trim().is_empty() {
             return false;
         }
         let too_long = self.inner.semantic.submission_too_long(self.draft());
         if too_long {
-            self.inner.message_too_long();
+            self.inner.tell(crate::snapshot::TOO_LONG);
         }
         !too_long
     }
@@ -1399,12 +1425,10 @@ impl SessionSurface {
     /// Rejects oversized drafts or serialization failures.
     pub fn export_recovery(&self) -> Result<String, &'static str> {
         // A draft in flight is the one to keep until the next one is begun.
-        let composer = self
-            .inner
-            .sent_draft
-            .as_ref()
-            .filter(|_| self.draft().is_empty())
-            .unwrap_or(&self.inner.composer);
+        let composer = match &self.inner.sent_draft {
+            SentDraft::Away(draft) if self.draft().is_empty() => draft,
+            _ => &self.inner.composer,
+        };
         if composer.buffer().text().len() > MAX_DRAFT_BYTES {
             return Err("draft exceeds recovery limit");
         }
@@ -1450,6 +1474,9 @@ impl SessionSurface {
             .map_err(|_| "invalid editor recovery")?;
         self.inner.semantic.restore_recovery(&recovery.submission)?;
         self.inner.composer = editor;
+        if self.inner.semantic.pending_draft() == Some(self.draft()) {
+            self.inner.sent_draft = SentDraft::Returned;
+        }
         self.cancel_pointer();
         Ok(())
     }
@@ -1470,40 +1497,64 @@ impl SessionSurface {
     /// it is sent belongs to the next message.
     pub fn detach_draft(&mut self) {
         let empty = TextInputState::new(bmux_text_edit::TextEditBuffer::new());
-        self.inner.sent_draft = Some(std::mem::replace(&mut self.inner.composer, empty));
+        let draft = std::mem::replace(&mut self.inner.composer, empty);
+        self.inner.sent_draft = SentDraft::Away(Box::new(draft));
         self.prepare();
     }
 
     /// Return the detached draft after its submission failed. A next draft that was begun
     /// meanwhile stays; the submission itself is retained for its retry either way.
     pub fn restore_draft(&mut self) {
-        if self.draft().is_empty()
-            && let Some(draft) = self.inner.sent_draft.take()
-        {
-            self.inner.composer = draft;
+        if !self.draft().is_empty() {
+            return;
+        }
+        if let SentDraft::Away(draft) = std::mem::take(&mut self.inner.sent_draft) {
+            self.inner.composer = *draft;
+            self.inner.sent_draft = SentDraft::Returned;
             self.prepare();
         }
     }
 
     /// Retain the preparation of the unresolved submission. Returns `false` when the message
-    /// turned out too long to send: it was dropped, its draft is back in front of what was typed
-    /// meanwhile, and an intent tells the user.
+    /// cannot be sent, such as one that turned out too long: it was dropped, its draft is back in
+    /// front of what was typed meanwhile, and an intent tells the user.
     ///
     /// # Errors
     /// See [`SnapshotState::accept_preparation`].
     pub fn accept_preparation(&mut self, json: &str) -> Result<bool, &'static str> {
-        let Some(refused) = self.inner.semantic.accept_preparation(json)? else {
-            return Ok(true);
+        let refused = self.inner.semantic.accept_preparation(json)?;
+        Ok(!self.return_refused(refused))
+    }
+
+    /// The backend refused to prepare the unresolved submission. Returns `true` when that is
+    /// final: the message is a draft again then, as in [`Self::accept_preparation`].
+    ///
+    /// # Errors
+    /// See [`SnapshotState::refuse_preparation`].
+    pub fn refuse_preparation(&mut self, code: &str) -> Result<bool, &'static str> {
+        let refused = self.inner.semantic.refuse_preparation(code)?;
+        Ok(self.return_refused(refused))
+    }
+
+    /// Put the draft of a refused submission back into the composer, whatever is there.
+    fn return_refused(&mut self, refused: Option<crate::snapshot::RefusedSubmission>) -> bool {
+        let Some(refused) = refused else {
+            return false;
         };
+        // A failed submission may have returned it before this retry, and the reader may have
+        // shortened it since, or replaced it by something else.
+        let is_there = matches!(self.inner.sent_draft, SentDraft::Returned)
+            && is_edit_of(self.draft(), &refused.draft);
         self.restore_draft();
-        self.inner.sent_draft = None;
-        // It may be there already: a failed submission returned it before this retry.
-        if !self.draft().contains(&refused) {
+        self.inner.sent_draft = SentDraft::None;
+        // An empty composer has it now.
+        if !is_there && self.draft() != refused.draft {
             let next = self.inner.composer.buffer().edit_state();
             let separator = if next.text.is_empty() { "" } else { "\n\n" };
-            let front = format!("{refused}{separator}");
+            let front = format!("{}{separator}", refused.draft);
             let shift = front.len();
-            self.inner
+            let returned = self
+                .inner
                 .composer
                 .buffer_mut()
                 .replace_byte_range(
@@ -1513,21 +1564,34 @@ impl SessionSurface {
                     next.cursor + shift,
                     next.selection_anchor.map(|anchor| anchor + shift),
                 )
-                .map_err(|_| "draft not returned")?;
+                .is_ok();
+            if !returned {
+                // The cursor was where none can be. The text counts more than its place.
+                let text = front + &next.text;
+                self.inner.composer =
+                    TextInputState::new(bmux_text_edit::TextEditBuffer::from_text(text));
+            }
         }
-        self.inner.message_too_long();
+        self.inner.tell(refused.reason);
         self.prepare();
-        Ok(false)
+        true
     }
 
     /// Validate a durable receipt and clear only its unchanged draft. The accepted message
-    /// is revealed once the transcript incorporates it (T2).
+    /// is revealed once the transcript incorporates it (T2). Returns `false` when the message
+    /// certainly was not taken: it is a draft again then, as in [`Self::accept_preparation`].
     ///
     /// # Errors
     /// See [`SnapshotState::settle_submission`].
-    pub fn settle_submission(&mut self, json: &str) -> Result<(), &'static str> {
-        let settled = self.inner.semantic.settle_submission(json)?;
-        if self.inner.sent_draft.take().is_none() && self.draft() == settled.draft {
+    pub fn settle_submission(&mut self, json: &str) -> Result<bool, &'static str> {
+        let settled = match self.inner.semantic.settle_submission(json)? {
+            crate::snapshot::Settlement::Sent(settled) => settled,
+            crate::snapshot::Settlement::Refused(refused) => {
+                return Ok(!self.return_refused(Some(refused)));
+            }
+        };
+        let sent = std::mem::take(&mut self.inner.sent_draft);
+        if !matches!(sent, SentDraft::Away(_)) && self.draft() == settled.draft {
             self.inner.composer = TextInputState::new(bmux_text_edit::TextEditBuffer::new());
         }
         let _ = self.inner.transcript.submission_settled(
@@ -1537,7 +1601,7 @@ impl SessionSurface {
             Instant::now(),
         );
         self.transcript_changed(true);
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn commit_output(&mut self) {
@@ -1756,9 +1820,8 @@ impl SurfaceState {
         false
     }
 
-    fn message_too_long(&mut self) {
-        self.push_intent(serde_json::json!({"type":"unavailable",
-            "message":"This message is too long to send from the browser. Shorten it, or put the text into a file."}));
+    fn tell(&mut self, message: &str) {
+        self.push_intent(serde_json::json!({"type":"unavailable","message":message}));
     }
 
     /// Insert `text` at the cursor, unless the draft would exceed its limit.

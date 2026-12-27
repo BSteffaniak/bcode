@@ -20,6 +20,9 @@ use bcode_plugin_sdk::managed_session::{
     contract::client as endpoint,
 };
 
+/// Code of the refusal to steer a running turn, before anything was sent. The daemon uses it too.
+pub const STEERING_UNAVAILABLE_CODE: &str = "steering_unavailable";
+
 /// Explicit native steering is exact or rejected. Ordinary input must request next turn.
 fn composer_placement(
     steering: bool,
@@ -630,7 +633,8 @@ impl BcodeClient {
     /// `identities` is the submission ID and the attempt ID. `None` means the session is not
     /// managed.
     /// # Errors
-    /// Rejects unavailable targets, unsupported steering, missing expected turns and invalid IDs.
+    /// Rejects unavailable targets and invalid IDs, and with [`STEERING_UNAVAILABLE_CODE`]
+    /// unsupported steering and missing expected turns.
     pub async fn prepare_managed_composer_submission(
         &self,
         session_id: SessionId,
@@ -652,7 +656,10 @@ impl BcodeClient {
                 )
                 .await?
         {
-            return Err(ClientError::Protocol(format!("{reason}; nothing was sent")));
+            return Err(ClientError::Server {
+                code: STEERING_UNAVAILABLE_CODE.into(),
+                message: format!("{reason}; nothing was sent"),
+            });
         }
         managed_composer_request(
             session_id,

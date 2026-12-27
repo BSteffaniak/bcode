@@ -1,7 +1,9 @@
 //! Bounded full-observation acceptance and exact submission retry state.
 use std::collections::BTreeSet;
 
-use bcode_session_view_models::{SessionViewActionOutcome, SessionViewSnapshot};
+use bcode_session_view_models::{
+    ManagedComposerResponseKind, SessionViewActionOutcome, SessionViewSnapshot,
+};
 use serde::{Deserialize, Serialize};
 
 /// Maximum encoded request body, for submissions, controls and artifact ranges (also enforced
@@ -148,6 +150,32 @@ pub struct SettledSubmission {
     /// Canonical sequence of the accepting event, when the receipt names one.
     pub sequence: Option<u64>,
 }
+
+/// What an answer of the backend settled about a submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settlement {
+    /// It was taken.
+    Sent(SettledSubmission),
+    /// It certainly was not, so its draft is free to be sent again.
+    Refused(RefusedSubmission),
+}
+
+/// A submission that was dropped, as it certainly was not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedSubmission {
+    /// Unmodified editor text the submission was prepared from.
+    pub draft: String,
+    /// Why it cannot be sent, for the reader.
+    pub reason: &'static str,
+}
+
+pub const TOO_LONG: &str =
+    "This message is too long to send from the browser. Shorten it, or put the text into a file.";
+const NO_NATIVE_BACKEND: &str = "This session has no native backend, so the message was not sent. Without its /native command it goes to the model.";
+const NO_STEERING: &str =
+    "The agent cannot take a message into its running turn now, so it was not sent.";
+const UNRESOLVED: &str = "native delivery unresolved; exact input retained";
+const NOT_TAKEN: &str = "The agent did not take the message.";
 
 /// Accepted semantic snapshot and one unresolved exact submission.
 /// Epoch changes require a new adapter, not silent reuse of old interaction state.
@@ -622,6 +650,13 @@ impl SnapshotState {
             .map(|pending| (pending.identity.clone(), pending.text.clone()))
     }
 
+    /// Unmodified editor text the unresolved submission was prepared from, if any.
+    #[must_use]
+    pub fn pending_draft(&self) -> Option<&str> {
+        let pending = self.pending.as_ref()?;
+        Some(pending.draft_text.as_ref().unwrap_or(&pending.text))
+    }
+
     /// Whether the exact pending operation still needs non-mutating backend preparation.
     #[must_use]
     pub fn needs_preparation(&self) -> bool {
@@ -632,30 +667,81 @@ impl SnapshotState {
 
     /// Retain preparation before native dispatch; an existing captured envelope is immutable.
     /// This rewrites the retained payload, so send what [`Self::retry_submission`] returns
-    /// afterwards. A prepared input over the request limit can never be sent, and nothing was
-    /// sent yet: the submission is dropped then, and its draft returned.
+    /// afterwards. An input over the request limit and a `/native` one without a native backend can
+    /// never be sent, and nothing was sent yet: the submission is dropped then, and returned.
     ///
     /// # Errors
-    /// Rejects oversized, malformed, mismatched or non-preparation responses, a missing or
-    /// already prepared submission and a `/native` submission without a native backend.
-    pub fn accept_preparation(&mut self, json: &str) -> Result<Option<String>, &'static str> {
+    /// Rejects oversized, malformed, mismatched or non-preparation responses and a missing or
+    /// already prepared submission. It is retained then.
+    pub fn accept_preparation(
+        &mut self,
+        json: &str,
+    ) -> Result<Option<RefusedSubmission>, &'static str> {
+        let candidate = Self::matching(self.unprepared()?, json)?;
+        if candidate.native_only && candidate.managed.is_none() {
+            return self.refuse(NO_NATIVE_BACKEND).map(Some);
+        }
+        let length = serde_json::to_vec(&candidate)
+            .map_err(|_| "invalid prepared input")?
+            .len();
+        if length > MAX_REQUEST_BYTES {
+            return self.refuse(TOO_LONG).map(Some);
+        }
+        self.pending = Some(candidate);
+        Ok(None)
+    }
+
+    /// Drop the unresolved submission when the backend refused to prepare it for good. Returns
+    /// `None` when another try may work, for which it is retained.
+    ///
+    /// # Errors
+    /// Rejects a missing submission and one that is prepared already, which may have been sent.
+    pub fn refuse_preparation(
+        &mut self,
+        code: &str,
+    ) -> Result<Option<RefusedSubmission>, &'static str> {
+        self.unprepared()?;
+        let reason = match code {
+            "native_backend_unavailable" => NO_NATIVE_BACKEND,
+            "steering_unavailable" => NO_STEERING,
+            "request_too_large" => TOO_LONG,
+            "invalid_request" => "The backend does not accept this message, so it was not sent.",
+            _ => return Ok(None),
+        };
+        self.refuse(reason).map(Some)
+    }
+
+    fn unprepared(&self) -> Result<&Submission, &'static str> {
+        let pending = self.pending.as_ref().ok_or("no pending submission")?;
+        if pending.prepared {
+            return Err("unexpected preparation");
+        }
+        Ok(pending)
+    }
+
+    fn refuse(&mut self, reason: &'static str) -> Result<RefusedSubmission, &'static str> {
+        let refused = self.pending.take().ok_or("no pending submission")?;
+        Ok(RefusedSubmission {
+            draft: refused.draft_text.unwrap_or(refused.text),
+            reason,
+        })
+    }
+
+    /// The submission with its preparation, when that is really of it.
+    fn matching(pending: &Submission, json: &str) -> Result<Submission, &'static str> {
         if json.len() > MAX_RESPONSE_BYTES {
             return Err("preparation too large");
         }
         let response: ActionResponse =
             serde_json::from_str(json).map_err(|_| "invalid preparation")?;
-        let pending = self.pending.as_mut().ok_or("no pending submission")?;
-        if pending.prepared || response.schema_version != 1 {
+        if response.schema_version != 1 {
             return Err("unexpected preparation");
         }
         let SessionViewActionOutcome::SubmissionPrepared { managed } = response.outcome else {
             return Err("invalid preparation outcome");
         };
-        if pending.native_only && managed.is_none() {
-            return Err("native backend unavailable; no model fallback");
-        }
         if let Some(request) = &managed {
-            if !pending.prepared && request.request_id != pending.identity {
+            if request.request_id != pending.identity {
                 return Err("preparation request mismatch");
             }
             let bcode_session_view_models::ManagedComposerRequestKind::Submit {
@@ -691,25 +777,17 @@ impl SnapshotState {
         }
         candidate.managed = managed.map(|request| *request);
         candidate.prepared = true;
-        if serde_json::to_vec(&candidate)
-            .map_err(|_| "invalid prepared input")?
-            .len()
-            > MAX_REQUEST_BYTES
-        {
-            self.pending = None;
-            return Ok(Some(candidate.draft_text.unwrap_or(candidate.text)));
-        }
-        self.pending = Some(candidate);
-        Ok(None)
+        Ok(candidate)
     }
 
-    /// Validate a durable receipt before releasing the retained retry identity.
-    /// Returns the settled submission so a host clears only its exact draft.
+    /// Validate a durable receipt or a definite refusal before releasing the retained retry
+    /// identity. Returns the submission so a host clears or returns only its exact draft.
     ///
     /// # Errors
     /// Rejects malformed/oversized responses, a missing pending submission, unsupported
-    /// schemas, non-durable outcomes and receipts for a different session or submission.
-    pub fn settle_submission(&mut self, json: &str) -> Result<SettledSubmission, &'static str> {
+    /// schemas, non-durable or uncertain outcomes and receipts for a different session or
+    /// submission.
+    pub fn settle_submission(&mut self, json: &str) -> Result<Settlement, &'static str> {
         if json.len() > MAX_RESPONSE_BYTES {
             return Err("response too large");
         }
@@ -730,17 +808,25 @@ impl SnapshotState {
                     .map_err(|_| "native receipt mismatch")?
                     .validate_for(&retained.request().map_err(|_| "native receipt mismatch")?)
                     .map_err(|_| "native receipt mismatch")?;
-                let bcode_session_view_models::ManagedComposerResponseKind::Receipt(receipt) =
-                    response.kind
-                else {
-                    return Err("native delivery unresolved; exact input retained");
+                // The backend delivers one identity once and tells a retry what was recorded, so
+                // what it calls refused was not taken by an earlier try either.
+                let (field, value) = match response.kind {
+                    ManagedComposerResponseKind::Receipt(receipt) => {
+                        ("state", serde_json::to_value(receipt.state))
+                    }
+                    ManagedComposerResponseKind::Failure(failure) => {
+                        ("failure", serde_json::to_value(failure))
+                    }
+                    _ => return Err(UNRESOLVED),
                 };
-                let state =
-                    serde_json::to_value(receipt.state).map_err(|_| "invalid delivery state")?;
-                if state == "uncertain" || state == "delivery_attempted" {
-                    return Err("native delivery unresolved; exact input retained");
+                let value = value.map_err(|_| "invalid delivery state")?;
+                match (field, value.as_str().ok_or("invalid delivery state")?) {
+                    (_, "uncertain") | ("state", "delivery_attempted") => return Err(UNRESOLVED),
+                    ("failure", _) | (_, "rejected") => {
+                        return self.refuse(NOT_TAKEN).map(Settlement::Refused);
+                    }
+                    _ => None,
                 }
-                None
             }
             SessionViewActionOutcome::SubmissionAccepted {
                 session_id,
@@ -764,7 +850,7 @@ impl SnapshotState {
             sequence,
         };
         self.pending = None;
-        Ok(settled)
+        Ok(Settlement::Sent(settled))
     }
 }
 
@@ -807,6 +893,13 @@ fn uuid(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sent(settlement: Result<Settlement, &'static str>) -> SettledSubmission {
+        match settlement.unwrap() {
+            Settlement::Sent(settled) => settled,
+            Settlement::Refused(refused) => panic!("{refused:?}"),
+        }
+    }
     const SESSION: &str = "00000000-0000-4000-8000-000000000001";
     const EPOCH: &str = "00000000-0000-4000-8000-000000000002";
 
@@ -1038,8 +1131,35 @@ mod tests {
         wrong["outcome"]["response"]["kind"]["response"]["state"] = "accepted".into();
         assert!(recovered.settle_submission(&wrong.to_string()).is_err());
         let mut accepted = receipt;
+        let mut rejected = accepted["outcome"]["response"]["kind"].clone();
+        rejected["response"]["state"] = "rejected".into();
         accepted["outcome"]["response"]["kind"]["response"]["state"] = "accepted".into();
-        let settled = recovered.settle_submission(&accepted.to_string()).unwrap();
+        let mut refused = SnapshotState::new(SESSION.into()).unwrap();
+        for kind in [
+            serde_json::json!({"kind":"failure","response":"uncertain"}),
+            serde_json::json!({"kind":"failure","response":"policy"}),
+            serde_json::json!({"kind":"failure","response":"unavailable"}),
+            rejected,
+        ] {
+            refused
+                .restore_recovery(&recovered.export_recovery().unwrap())
+                .unwrap();
+            let mut answer = accepted.clone();
+            answer["outcome"]["response"]["kind"] = kind.clone();
+            let settled = refused.settle_submission(&answer.to_string());
+            if kind["response"] == "uncertain" {
+                settled.expect_err("it may have been delivered");
+                assert_eq!(refused.retry_submission().as_deref(), Some(exact.as_str()));
+                refused = SnapshotState::new(SESSION.into()).unwrap();
+                continue;
+            }
+            let Settlement::Refused(settled) = settled.unwrap() else {
+                panic!("{kind} is a refusal");
+            };
+            assert_eq!(settled.draft, "native input");
+            assert!(refused.retry_submission().is_none());
+        }
+        let settled = sent(recovered.settle_submission(&accepted.to_string()));
         assert_eq!(settled.draft, "native input");
         assert_eq!(settled.sequence, None);
         assert!(recovered.retry_submission().is_none());
@@ -1129,7 +1249,7 @@ mod tests {
         );
         assert_eq!(state.retry_submission().as_deref(), Some(body.as_str()));
         let receipt = serde_json::json!({"schema_version":1,"outcome":{"type":"submission_accepted","session_id":SESSION,"receipt":{"submission_id":EPOCH,"accepted_event_sequence":1}}});
-        let settled = state.settle_submission(&receipt.to_string()).unwrap();
+        let settled = sent(state.settle_submission(&receipt.to_string()));
         assert_eq!(settled.draft, "draft 🦀");
         assert_eq!(settled.identity, EPOCH);
         assert_eq!(settled.sequence, Some(1));

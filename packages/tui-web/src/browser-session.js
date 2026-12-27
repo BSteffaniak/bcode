@@ -820,7 +820,8 @@ export async function mountBrowserSession({
         const envelope = JSON.parse(json);
         if (envelope.error !== undefined && !envelopes) {
           // Name the backend's bounded error code; the envelope carries no secrets.
-          throw new Error(`backend rejected session request: ${String(envelope.error).slice(0, 64)}`);
+          const code = String(envelope.error).slice(0, 64);
+          throw Object.assign(new Error(`backend rejected session request: ${code}`), { code });
         }
         return json;
       })(), aborted]);
@@ -1123,6 +1124,9 @@ export async function mountBrowserSession({
     if (!Array.isArray(intents) || intents.length > 16) throw new Error('invalid host intents');
     return intents;
   }
+  function startIntents() {
+    for (const intent of takeIntents()) start(() => dispatchIntent(intent));
+  }
   async function dispatchIntent(intent) {
     switch (intent.type) {
       case 'unavailable':
@@ -1170,26 +1174,40 @@ export async function mountBrowserSession({
     saveRecovery();
     start(deliverSubmission);
   }
-  // `submitting` resolves to whether the message was too long and is a draft again.
+  // `submitting` resolves to whether the message was refused for good and is a draft again.
   function deliverSubmission() {
     const delivery = exchange(async () => {
       try {
         let [body, prepare] = await step(() => [rust.retry_submission(), rust.submission_needs_preparation()]) ?? [];
         // Preparation is read-only. Persist its exact target/attempt before native delivery.
         if (prepare) {
-          const prepared = await request('/api/session-view/prepare-submission', body);
+          let prepared, refusal;
+          try { prepared = await request('/api/session-view/prepare-submission', body); }
+          catch (error) {
+            if (typeof error.code !== 'string') throw error;
+            refusal = error;
+          }
           body = await step(() => {
-            const accepted = rust.accept_submission_preparation(prepared);
+            // Rust knows which refusals another try cannot change.
+            const returned = refusal ? rust.refuse_submission_preparation(refusal.code)
+              : !rust.accept_submission_preparation(prepared);
             saveRecovery();
-            if (accepted) return rust.retry_submission();
-            for (const intent of takeIntents()) start(() => dispatchIntent(intent));
+            if (!returned) {
+              if (refusal) throw refusal;
+              return rust.retry_submission();
+            }
+            startIntents();
             return null;
           });
           if (body === null) return true;
         }
         const json = await request('/api/session-view/submit-message', body);
-        await step(() => rust.settle_submission(json));
-        return false;
+        return await step(() => {
+          if (rust.settle_submission(json)) return false;
+          saveRecovery();
+          startIntents();
+          return true;
+        }) ?? false;
       } catch (error) {
         await step(() => rust.restore_draft()).catch(() => {});
         throw error;
@@ -1266,7 +1284,11 @@ export async function mountBrowserSession({
             const last = submitting;
             start(() => holdInput(async () => {
               // A message that came back is in the composer with this one, to be shortened.
-              if (!await last) await step(beginSubmission);
+              // The draft may also be gone: a retry sent the one that Enter was pressed for.
+              if (!await last) await step(() => {
+                if (rust.admit_submission()) beginSubmission();
+                startIntents();
+              });
             }));
           } else beginSubmission();
         }

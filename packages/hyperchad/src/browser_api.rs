@@ -372,6 +372,18 @@ fn error(code: &str) -> Content {
     }
 }
 
+/// Only a refusal to steer is final. Anything else may be different at another try.
+fn preparation_error(error: &bcode_client::ClientError) -> &'static str {
+    match error {
+        bcode_client::ClientError::Server { code, .. }
+            if code == bcode_client::harness::STEERING_UNAVAILABLE_CODE =>
+        {
+            "steering_unavailable"
+        }
+        _ => "preparation_unavailable",
+    }
+}
+
 fn submission_error(error: &bcode_client::ClientError) -> &'static str {
     // Only explicitly pre-admission failures establish rejection. Generic server
     // errors can occur after persistence; treat them like an ambiguous transport.
@@ -498,7 +510,8 @@ impl HyperChadAppState {
                 schema_version: 1,
                 outcome,
             }),
-            Ok(Err(_)) | Err(_) => error("preparation_unavailable"),
+            Ok(Err(error_value)) => error(preparation_error(&error_value)),
+            Err(_) => error("preparation_unavailable"),
         }
     }
 
@@ -932,6 +945,24 @@ mod tests {
             }),
             "submission_outcome_unknown"
         );
+    }
+
+    #[test]
+    fn preparation_errors_tell_a_refusal_to_steer_from_what_another_try_may_change() {
+        let server = |code: &str| bcode_client::ClientError::Server {
+            code: code.to_owned(),
+            message: "private provider detail".to_owned(),
+        };
+        assert_eq!(
+            preparation_error(&server(bcode_client::harness::STEERING_UNAVAILABLE_CODE)),
+            "steering_unavailable"
+        );
+        for error in [
+            server("managed_session_unavailable"),
+            bcode_client::ClientError::UnexpectedResponse,
+        ] {
+            assert_eq!(preparation_error(&error), "preparation_unavailable");
+        }
     }
 
     #[test]

@@ -347,12 +347,27 @@ impl BrowserSession {
 
     /// Capture the managed target before any send and preserve it for exact retries.
     /// This rewrites the retained payload, so send what `retry_submission` returns afterwards.
-    /// Returns `false` when the message turned out too long to send: it is a draft again then,
-    /// and an intent tells the user.
+    /// Returns `false` when the message cannot be sent, such as one that turned out too long: it
+    /// is a draft again then, and an intent tells the user.
     /// # Errors
     /// Rejects disposed/busy state and unexpected, mismatched or malformed preparation.
     pub fn accept_submission_preparation(&mut self, json: &str) -> Result<bool, JsValue> {
         self.surface()?.accept_preparation(json).map_err(error)
+    }
+
+    /// The backend refused the preparation with this error code. Returns `true` when that is
+    /// final: the message is a draft again then, and an intent tells the user.
+    /// # Errors
+    /// Rejects disposed/busy state and a missing or already prepared submission.
+    pub fn refuse_submission_preparation(&mut self, code: &str) -> Result<bool, JsValue> {
+        self.surface()?.refuse_preparation(code).map_err(error)
+    }
+
+    /// Whether the draft can be sent now. One that is too long is refused with an intent.
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn admit_submission(&mut self) -> Result<bool, JsValue> {
+        Ok(self.surface()?.admit_submission())
     }
 
     /// Take the draft of the prepared submission out of the composer.
@@ -381,11 +396,12 @@ impl BrowserSession {
         Ok(self.surface()?.inner.semantic.retry_submission())
     }
 
-    /// Clear only the draft corresponding to a verified durable receipt.
+    /// Clear only the draft corresponding to a verified durable receipt. Returns `false` when the
+    /// message certainly was not taken: it is a draft again then, and an intent tells the user.
     ///
     /// # Errors
     /// Rejects disposed/busy state, malformed responses or unmatched receipts.
-    pub fn settle_submission(&mut self, json: &str) -> Result<(), JsValue> {
+    pub fn settle_submission(&mut self, json: &str) -> Result<bool, JsValue> {
         self.surface()?.settle_submission(json).map_err(error)
     }
 

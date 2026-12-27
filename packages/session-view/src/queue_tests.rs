@@ -326,7 +326,8 @@ async fn assert_untargeted_steering(client: &BcodeClient, session_id: SessionId)
     .await
     .expect_err("untargeted steering must not prepare managed input");
     assert!(
-        untargeted.to_string().contains("nothing was sent"),
+        matches!(&untargeted, bcode_client::ClientError::Server { code, message }
+            if code == bcode_client::harness::STEERING_UNAVAILABLE_CODE && message.contains("nothing was sent")),
         "{untargeted}"
     );
 }

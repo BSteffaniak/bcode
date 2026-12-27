@@ -104,7 +104,12 @@ reinterpreted as supported older state.
   surface supports, or when it edits or navigates without a modifier. Paste, copy and reload
   otherwise work as in any page.
 * A draft holds at most 64 KiB, and what cannot be inserted or sent is refused with a message. When
-  only the preparation of a message shows that it is too long, it returns to the composer.
+  only the preparation of a message shows that it cannot be sent, such as one that is too long, or
+  when the agent refuses it, it returns to the composer. One that may have arrived is retained for an
+  exact retry instead.
+* A message that returns stands in front of what was typed meanwhile. Only then can a draft exceed
+  64 KiB. Nothing more can be inserted until it is shorter, and until then it is not kept for a
+  reconnect, which a message says.
 * A key that is held down never submits a message or answers a dialog, whatever the keymap binds.
   Nor does a key confirm a denial before that step was shown.
 * The browser's copy and cut commands take what was selected in the last frame: in the editor that

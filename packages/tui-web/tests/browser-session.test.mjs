@@ -94,12 +94,26 @@ async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signa
       this.pending = JSON.stringify(pending); calls.push('native-prepared');
       return true;
     }
+    refuse_submission_preparation(code) {
+      this.check();
+      if (code !== 'native_backend_unavailable') return false;
+      this.pending = null; this.draft = [this.detached, this.draft].filter(Boolean).join('\n\n'); this.detached = undefined;
+      intents.push({ type: 'unavailable', message: 'no native backend' });
+      return true;
+    }
+    admit_submission() { this.check(); return this.draft.trim() !== ''; }
     settle_submission(json) {
       this.check(); const receipt = JSON.parse(json);
+      if (receipt.refused) {
+        this.pending = null; this.draft = [this.detached, this.draft].filter(Boolean).join('\n\n'); this.detached = undefined;
+        intents.push({ type: 'unavailable', message: 'not taken' });
+        return false;
+      }
       if (receipt.submission_id !== JSON.parse(this.pending).submission_id) throw new Error('unmatched receipt');
       if (this.draft === JSON.parse(this.pending).text) this.draft = '';
       this.detached = undefined;
       this.pending = null; calls.push('settled');
+      return true;
     }
     take_intents() { this.check(); return JSON.stringify(intents.splice(0, 16)); }
     accessibility() { this.check(); return JSON.stringify({ label: 'Committed session', description: 'Load older history. New messages below' }); }
@@ -887,6 +901,91 @@ test('a message found too long by its preparation is a draft again and the next 
     await settle(60);
     assert.equal(sends, 1);
     assert.equal(session.draft, '');
+  } finally { await host.dispose(); }
+});
+
+test('a refusal to prepare that is final gives the message back, any other is retried', async () => {
+  let code = 'browser_busy', prepares = 0, sends = 0;
+  const f = await fixture({ enterSubmits: true, intents: [], capabilities: { managedPreparation: true }, fetch: async (url, options) => {
+    if (!options.body) return jsonResponse({ epoch: 'first' });
+    if (url.pathname.endsWith('/prepare-submission')) { prepares++; return jsonResponse({ schema_version: 1, error: code }); }
+    sends++;
+    return jsonResponse({ submission_id: ID });
+  } });
+  const host = await f.mounting;
+  const session = f.instances[0];
+  try {
+    f.callbacks.onInput({ type: 'text', text: '/native steer turn go' });
+    f.callbacks.onInput({ type: 'key', key: 'Enter', code: 'Enter' });
+    await settle(60);
+    assert.ok(session.pending);
+    assert.match(f.errors.join(), /operation failed/);
+    f.errors.length = 0;
+    code = 'native_backend_unavailable';
+    session.draft = '';
+    session.detached = '/native steer turn go';
+    await host.retrySubmission();
+    await settle(60);
+    assert.equal(prepares, 2);
+    assert.equal(sends, 0);
+    assert.equal(session.pending, null);
+    assert.equal(session.draft, '/native steer turn go');
+    assert.deepEqual(f.errors, ['no native backend']);
+    assert.equal(f.states.at(-1).unresolvedSubmission, false);
+  } finally { await host.dispose(); }
+});
+
+test('a message that the agent refuses is a draft again and the next one is not sent', async () => {
+  let answer, sends = 0;
+  const f = await fixture({ enterSubmits: true, intents: [], fetch: async (url, options) => {
+    if (!options.body) return jsonResponse({ epoch: 'first' });
+    sends++;
+    await new Promise(resolve => { answer = resolve; });
+    return jsonResponse({ refused: true });
+  } });
+  const host = await f.mounting;
+  const session = f.instances[0];
+  const enter = { type: 'key', key: 'Enter', code: 'Enter' };
+  try {
+    f.callbacks.onInput({ type: 'text', text: 'first' });
+    f.callbacks.onInput(enter);
+    await settle();
+    f.callbacks.onInput({ type: 'text', text: 'second' });
+    f.callbacks.onInput(enter);
+    await settle();
+    answer();
+    await settle(60);
+    assert.equal(sends, 1);
+    assert.equal(session.pending, null);
+    assert.equal(session.draft, 'first\n\nsecond');
+    assert.deepEqual(f.errors, ['not taken']);
+    assert.equal(f.states.at(-1).unresolvedSubmission, false);
+  } finally { await host.dispose(); }
+});
+
+test('Enter during a retry that sends the returned draft reports nothing', async () => {
+  const backend = slowBackend();
+  const f = await fixture({ enterSubmits: true, fetch: (...request) => backend.fetch(...request) });
+  const host = await f.mounting;
+  const enter = { type: 'key', key: 'Enter', code: 'Enter' };
+  try {
+    f.callbacks.onInput({ type: 'text', text: 'first' });
+    f.callbacks.onInput(enter);
+    await settle();
+    backend.submissions[0].reject(new Error('offline'));
+    await settle(60);
+    assert.equal(f.instances[0].draft, 'first');
+    f.errors.length = 0;
+    const retried = host.retrySubmission();
+    await settle();
+    f.callbacks.onInput(enter);
+    await settle();
+    backend.submissions[1].answer();
+    await retried;
+    await settle(60);
+    assert.equal(backend.submissions.length, 2);
+    assert.equal(f.instances[0].draft, '');
+    assert.deepEqual(f.errors, []);
   } finally { await host.dispose(); }
 });
 

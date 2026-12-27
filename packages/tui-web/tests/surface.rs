@@ -1433,7 +1433,7 @@ fn a_sent_submission_is_a_pending_row_until_its_message_is_incorporated() {
     assert!(frame.text().contains("sending"), "{}", frame.text());
     let receipt = serde_json::json!({"schema_version":1,"outcome":{"type":"submission_accepted","session_id":SESSION,
         "receipt":{"submission_id":identity,"accepted_event_sequence":3}}});
-    surface.settle_submission(&receipt.to_string()).unwrap();
+    assert!(surface.settle_submission(&receipt.to_string()).unwrap());
     assert!(surface.draft().is_empty());
     assert!(
         present(&mut surface).text().contains("browser prompt"),
@@ -2111,6 +2111,185 @@ fn a_message_that_its_preparation_shows_to_be_too_long_is_a_draft_again() {
             .unwrap()
     );
     assert_eq!(surface.draft(), long);
+}
+
+/// A surface whose message left the composer to be prepared.
+fn preparing(draft: &str) -> SessionSurface {
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+    surface
+        .accept_snapshot(&envelope(1, &empty_snapshot(), None))
+        .unwrap();
+    let _ = present(&mut surface);
+    assert!(surface.fill_composer(draft));
+    surface.prepare_submission(EPOCH.into()).unwrap();
+    surface.detach_draft();
+    surface
+}
+
+#[test]
+fn a_returned_draft_that_was_edited_does_not_come_back_twice() {
+    let long = "x".repeat(40_000);
+    let mut surface = preparing(&long);
+    surface.restore_draft();
+    let backspace = r#"{"type":"key","key":"Backspace","code":"Backspace"}"#;
+    surface.input(backspace).unwrap();
+    let edited = surface.draft().to_owned();
+    assert!(edited.len() < long.len());
+    let accepted = surface.accept_preparation(&managed_preparation(&long));
+    assert!(!accepted.unwrap());
+    assert_eq!(surface.draft(), edited);
+
+    // One that was removed meanwhile is the only copy of the text.
+    let mut surface = preparing(&long);
+    surface.restore_draft();
+    surface
+        .input(r#"{"type":"key","key":"u","code":"KeyU","ctrl":true}"#)
+        .unwrap();
+    assert_eq!(surface.draft(), "");
+    let accepted = surface.accept_preparation(&managed_preparation(&long));
+    assert!(!accepted.unwrap());
+    assert_eq!(surface.draft(), long);
+}
+
+#[test]
+fn a_returned_draft_that_was_replaced_comes_back_in_front() {
+    let clear = r#"{"type":"key","key":"u","code":"KeyU","ctrl":true}"#;
+    let select = r#"{"type":"key","key":"ArrowLeft","code":"ArrowLeft","shift":true}"#;
+    let sent = "fix the build and tell what was wrong";
+    for (remove, times) in [(clear, 1), (select, sent.len())] {
+        // The first letter of what was sent proves nothing.
+        for next in ["what now", "f", "fix the other one"] {
+            let mut surface = preparing(sent);
+            surface.restore_draft();
+            for _ in 0..times {
+                surface.input(remove).unwrap();
+            }
+            surface.input(&typed(next)).unwrap();
+            assert_eq!(surface.draft(), next);
+            assert!(surface.refuse_preparation("invalid_request").unwrap());
+            assert_eq!(surface.draft(), format!("{sent}\n\n{next}"));
+        }
+    }
+    // Nor does the same command with little else, however much of the new text that is.
+    let long = format!("/native steer turn-0193 {}", "x".repeat(30_000));
+    let next = "/native steer turn-0193 stop";
+    let mut surface = preparing(&long);
+    surface.restore_draft();
+    surface.input(clear).unwrap();
+    surface.input(&typed(next)).unwrap();
+    assert_eq!(surface.draft(), next);
+    assert!(surface.refuse_preparation("steering_unavailable").unwrap());
+    assert_eq!(surface.draft(), format!("{long}\n\n{next}"));
+    // An addition leaves it there.
+    let mut surface = preparing(sent);
+    surface.restore_draft();
+    surface.input(&typed(" with it")).unwrap();
+    assert!(surface.refuse_preparation("invalid_request").unwrap());
+    assert_eq!(surface.draft(), format!("{sent} with it"));
+}
+
+#[test]
+fn a_message_that_the_agent_refuses_is_a_draft_again() {
+    let answer = |kind: serde_json::Value| {
+        serde_json::json!({"schema_version":1,"outcome":{"type":"managed_submission_recorded","response":{
+            "schema_version":1,"request_id":EPOCH,"operation":"submit","kind":kind
+        }}})
+        .to_string()
+    };
+    let receipt = |state: &str| {
+        answer(serde_json::json!({"kind":"receipt","response":{
+            "submission_id":EPOCH,"attempt_id":format!("attempt-{EPOCH}"),"session_id":SESSION,"generation":3,
+            "state":state,"native_request_id":null
+        }}))
+    };
+    let failure = |why: &str| answer(serde_json::json!({"kind":"failure","response":why}));
+    for refusal in [receipt("rejected"), failure("authentication")] {
+        let mut surface = preparing("hello");
+        assert!(
+            surface
+                .accept_preparation(&managed_preparation("hello"))
+                .unwrap()
+        );
+        surface.input(&typed("next")).unwrap();
+        // It may have arrived, so it stays what it is.
+        for uncertain in [receipt("uncertain"), failure("uncertain")] {
+            surface.settle_submission(&uncertain).expect_err("no proof");
+        }
+        assert_eq!(surface.draft(), "next");
+        assert!(!surface.settle_submission(&refusal).unwrap());
+        assert_eq!(surface.draft(), "hello\n\nnext");
+        let told = intents(&mut surface);
+        assert!(told[0]["message"].as_str().unwrap().contains("not take"));
+        assert!(!present(&mut surface).text().contains("sending"));
+        assert!(surface.prepare_submission(SESSION.into()).is_ok());
+    }
+}
+
+#[test]
+fn a_returned_draft_is_told_from_the_next_one() {
+    // The next draft has the text of the refused one in it.
+    let mut surface = preparing("an");
+    surface.input(&typed("banana")).unwrap();
+    assert!(surface.refuse_preparation("invalid_request").unwrap());
+    assert_eq!(surface.draft(), "an\n\nbanana");
+
+    // After a reconnect, too.
+    for (next, expected) in [("", "an"), ("banana", "an\n\nbanana")] {
+        let mut surface = preparing("an");
+        surface.input(&typed(next)).unwrap();
+        let recovery = surface.export_recovery().unwrap();
+        let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+        surface.restore_recovery(&recovery).unwrap();
+        assert!(surface.refuse_preparation("invalid_request").unwrap());
+        assert_eq!(surface.draft(), expected);
+    }
+}
+
+#[test]
+fn a_message_that_can_never_be_prepared_is_a_draft_again() {
+    let draft = "/native steer turn-1 go on";
+    let model = r#"{"schema_version":1,"outcome":{"type":"submission_prepared","managed":null}}"#;
+    let refusals: [fn(&mut SessionSurface) -> bool; 4] = [
+        |surface| {
+            surface
+                .refuse_preparation("native_backend_unavailable")
+                .unwrap()
+        },
+        |surface| surface.refuse_preparation("steering_unavailable").unwrap(),
+        |surface| surface.refuse_preparation("invalid_request").unwrap(),
+        |surface| {
+            let model =
+                r#"{"schema_version":1,"outcome":{"type":"submission_prepared","managed":null}}"#;
+            !surface.accept_preparation(model).unwrap()
+        },
+    ];
+    for refuse in refusals {
+        let mut surface = preparing(draft);
+        surface.input(&typed("next")).unwrap();
+        assert!(refuse(&mut surface));
+        assert_eq!(surface.draft(), format!("{draft}\n\nnext"));
+        assert_eq!(intents(&mut surface).as_array().unwrap().len(), 1);
+        assert!(surface.prepare_submission(SESSION.into()).is_ok());
+    }
+    let mut surface = preparing(draft);
+    surface
+        .accept_preparation("{}")
+        .expect_err("no preparation");
+    assert!(!surface.accept_preparation(model).unwrap());
+    let told = intents(&mut surface);
+    let message = told[0]["message"].as_str().unwrap();
+    assert!(message.contains("no native backend"));
+
+    // Another try may work, so the exact submission stays.
+    let mut surface = preparing("hello");
+    assert!(!surface.refuse_preparation("browser_busy").unwrap());
+    assert_eq!(surface.draft(), "");
+    assert!(surface.accept_preparation(model).unwrap());
+    // From then on it may have been sent.
+    surface
+        .refuse_preparation("invalid_request")
+        .expect_err("prepared");
+    surface.accept_preparation("{}").expect_err("prepared");
 }
 
 /// A question that takes a typed answer.
