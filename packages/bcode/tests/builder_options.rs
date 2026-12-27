@@ -10,7 +10,7 @@ use bcode::{
     ModelResponseCacheStatus, ModelSelector, ObjectStreamItem, PermissionDecision,
     PermissionPolicy, ProviderError, ProviderErrorCategory, ProviderTurnEvent, RetryPolicy,
     RuntimeError, RuntimeFuture, RuntimePermissionRequest, StopReason, StructuredOutputOptions,
-    TextStreamItem, ToolCall, ToolChoice, ToolDefinition, ToolFailurePolicy,
+    TextStreamItem, ToolApplicationError, ToolCall, ToolChoice, ToolDefinition, ToolFailurePolicy,
     ToolInvocationResponse, TypedTool, generate_object_builder, generate_text_builder,
     stream_object_builder, stream_text_builder,
     testing::{CapturedProviderRequest, ScriptedProvider, ScriptedProviderTurn},
@@ -553,6 +553,44 @@ async fn a_denied_call_does_not_end_the_turn() {
         .await
         .expect("the model learns of the denial");
     assert_eq!(response.text, ANSWER);
+}
+
+#[tokio::test]
+async fn the_model_can_correct_wrong_arguments_of_a_typed_tool() {
+    let tool = || TypedTool::<Output, String>::new("typed", "typed tool");
+    let agents = [
+        Agent::builder().typed_tool(tool(), |_| Err("must not run".to_owned())),
+        Agent::builder().typed_tool_async(tool(), |_, _| async {
+            Err(ToolApplicationError::new("ran", "ran", "must not run", ()))
+        }),
+    ];
+    for agent in agents {
+        // The call lacks the required `value`. The default policy, `FailTurn`, is in effect.
+        let mut provider = ScriptedProvider::new([
+            calling("typed"),
+            ScriptedProviderTurn::complete_text(ANSWER),
+        ]);
+        let probe = provider.probe();
+        let response = agent
+            .build()
+            .run(&mut provider, "call it")
+            .await
+            .expect("wrong arguments do not end the turn");
+        assert_eq!(response.text, ANSWER);
+        let requests = probe.requests();
+        let result = requests[1]
+            .request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                ModelContentBlock::ToolResult { result } => Some(result),
+                _ => None,
+            })
+            .expect("tool result");
+        assert!(result.is_error);
+        assert!(result.output.contains("value"), "{}", result.output);
+    }
 }
 
 fn calling_first_and_second() -> ScriptedProvider {

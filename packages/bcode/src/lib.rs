@@ -4480,23 +4480,39 @@ fn json_object_slice(text: &str) -> Option<&str> {
     (start <= end).then_some(&text[start..=end])
 }
 
-fn validate_typed_tool_input(
+/// Validate and decode what the model sent to a typed tool.
+///
+/// The inner `Err` is the answer to wrong arguments. They are the model's mistake, so it gets to
+/// correct them whatever the [`ToolFailurePolicy`]. The outer `Err` is a tool that cannot work.
+fn decode_typed_tool_input<I>(
     schema: &serde_json::Value,
-    input: &serde_json::Value,
-) -> std::result::Result<(), String> {
+    arguments: serde_json::Value,
+) -> std::result::Result<std::result::Result<I, ToolInvocationResponse>, String>
+where
+    I: DeserializeOwned,
+{
     let validator = jsonschema::validator_for(schema)
         .map_err(|error| format!("invalid generated typed tool schema: {error}"))?;
-    if validator.is_valid(input) {
-        return Ok(());
-    }
     let errors = validator
-        .iter_errors(input)
+        .iter_errors(&arguments)
         .map(|error| error.to_string())
         .collect::<Vec<_>>()
         .join("; ");
-    Err(format!(
-        "typed tool input failed schema validation: {errors}"
-    ))
+    let decoded = if errors.is_empty() {
+        serde_json::from_value(arguments)
+            .map_err(|error| format!("invalid typed tool arguments: {error}"))
+    } else {
+        Err(format!(
+            "typed tool input failed schema validation: {errors}"
+        ))
+    };
+    Ok(decoded.map_err(|output| ToolInvocationResponse {
+        output,
+        is_error: true,
+        content: Vec::new(),
+        full_output: None,
+        result: None,
+    }))
 }
 
 fn typed_tool_success_response<O>(output: O) -> std::result::Result<ToolInvocationResponse, String>
@@ -4638,16 +4654,17 @@ fn text_from_message(message: &ModelMessage) -> Option<String> {
 
 /// Policy for inline tool handler failures.
 ///
-/// A handler fails by returning an `Err` with a message. Arguments that a typed tool cannot decode
-/// are such a failure too.
+/// A handler fails by returning an `Err` with a message.
 ///
 /// The policy does not apply to plugin-backed tools or to a custom
-/// [`AgentBuilder::tool_invoker`]. A [`ToolApplicationError`] is always returned to the model.
+/// [`AgentBuilder::tool_invoker`]. A [`ToolApplicationError`] and arguments that do not match a
+/// typed tool are always returned to the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolFailurePolicy {
     /// End the turn with [`RuntimeError::ToolExecution`]; the model does not see the failure.
     ///
-    /// The other tool calls of the same model response still finish first.
+    /// The other tool calls of the same model response still run first, also those that had not
+    /// started. An [`AgentSession`] records nothing of the turn, whatever its tools did.
     /// [`Agent::execute_tool_call`] returns the error as well.
     #[default]
     FailTurn,
@@ -11232,6 +11249,7 @@ impl AgentBuilder {
     ///
     /// The input schema is derived from `I`. Invocation arguments are decoded before the handler
     /// runs, and the `O` result is serialized for both model-visible text and structured consumers.
+    /// Arguments that do not match go back to the model as an error tool result.
     #[must_use]
     pub fn typed_tool<I, O, F>(self, tool: TypedTool<I, O>, handler: F) -> Self
     where
@@ -11241,9 +11259,10 @@ impl AgentBuilder {
     {
         let schema = tool.definition.input_schema.clone();
         self.inline_tool_with_policy(tool.definition, tool.policy_preparation, move |request| {
-            validate_typed_tool_input(&schema, &request.arguments)?;
-            let input = serde_json::from_value(request.arguments)
-                .map_err(|error| format!("invalid typed tool arguments: {error}"))?;
+            let input = match decode_typed_tool_input(&schema, request.arguments)? {
+                Ok(input) => input,
+                Err(response) => return Ok(response),
+            };
             let output = handler(input)?;
             typed_tool_success_response(output)
         })
@@ -11269,7 +11288,8 @@ impl AgentBuilder {
 
     /// Register an asynchronous typed tool with explicitly supplied application state.
     ///
-    /// Input is validated against the generated schema before deserialization. The handler gets
+    /// Input is validated against the generated schema before deserialization; arguments that do
+    /// not match go back to the model as an error tool result. The handler gets
     /// canonical cancellation, ordered progress reporting, invocation identity, and read-only
     /// shared access to `state`.
     #[must_use]
@@ -11299,9 +11319,10 @@ impl AgentBuilder {
                 let handler = Arc::clone(&handler);
                 let schema = schema.clone();
                 async move {
-                    validate_typed_tool_input(&schema, &request.arguments)?;
-                    let input = serde_json::from_value(request.arguments)
-                        .map_err(|error| format!("invalid typed tool arguments: {error}"))?;
+                    let input = match decode_typed_tool_input(&schema, request.arguments)? {
+                        Ok(input) => input,
+                        Err(response) => return Ok(response),
+                    };
                     let context = TypedToolContext::new(scope, state);
                     match handler(input, context).await {
                         Ok(output) => typed_tool_success_response(output),

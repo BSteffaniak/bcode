@@ -63,18 +63,20 @@ async fn typed_tool_reports_argument_decode_failures() {
         )
         .build();
 
-    let error = agent
+    let output = agent
         .execute_tool_call(&ToolCall {
             id: "call-2".to_string(),
             name: "add".to_string(),
             arguments: serde_json::json!({"left": "not-an-integer", "right": 22}),
         })
         .await
-        .expect_err("invalid typed input should fail");
+        .expect("the model gets to correct its arguments");
 
+    assert!(output.invocation.is_error);
     assert!(
-        error
-            .to_string()
+        output
+            .model_result
+            .output
             .contains("typed tool input failed schema validation")
     );
 }
