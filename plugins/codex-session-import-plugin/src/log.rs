@@ -509,7 +509,8 @@ fn output_parts(parts: &[Value], transcript: &mut Transcript) -> String {
     text
 }
 
-/// Close a call that the provider ran itself; the item holds its status but not its result.
+/// Close a call that the provider ran itself; the item holds its status but no result other than
+/// an image.
 fn hosted_result(
     item: &Value,
     call_id: &str,

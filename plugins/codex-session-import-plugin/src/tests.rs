@@ -1,4 +1,4 @@
-//! Tests over small handmade rollouts that hold every kind of entry.
+//! Tests over small handmade rollouts.
 
 use super::*;
 use crate::log::{Outcome, UNKNOWN_OUTCOME, header_outcome};
