@@ -2,8 +2,8 @@
 //!
 //! A machine holds an Ed25519 key and the broker holds only its public half, so registering a
 //! machine never moves a secret. The machine signs a brief assertion to get a token and repeats
-//! that whenever the token nears expiry. Removing a machine ends its access immediately,
-//! including tokens it already holds.
+//! that whenever the token nears expiry. Removing a machine ends its access to the broker
+//! immediately, including sign-in tokens it already holds.
 use crate::leases::{digest, random_id};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::{Deserialize, Serialize};
@@ -234,7 +234,10 @@ impl Machines {
         Ok(())
     }
 
-    /// End a machine's access, including tokens it already holds. Returns whether it existed.
+    /// End a machine's access to the broker, including sign-in tokens it already holds. Returns
+    /// whether it existed.
+    ///
+    /// A credential the broker handed out, such as a GitHub token, stays valid until it expires.
     ///
     /// # Errors
     /// * The list could not be saved. The machine's access has still ended until a restart;
