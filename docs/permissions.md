@@ -326,7 +326,7 @@ The analysis visits every word that the shell expands: arguments, assignment val
 
 The scripts that a command hands to a shell are judged too: the one after `-c`, a heredoc or here-string that is the standard input of a shell, and those of `trap` and `mapfile -C`. This holds for `sh`, `bash`, `rbash`, `dash`, `ash`, `ksh` and `mksh`, also behind `env`, `command`, `exec`, `builtin`, `time` or `busybox`. Both the shell command itself and each command of its script need an `allow`. `bash` scripts are read as Bash, the others as POSIX `sh`.
 
-A program with a part that the analysis cannot judge fails closed, and the refusal names the part and an accepted form:
+A program with a part that the analysis cannot judge fails closed. When it also contains a command that a rule denies by more than `*`, it is denied for certain, with that rule as the reason. Otherwise the refusal names the part and an accepted form:
 
 | Not judged | Write instead |
 |---|---|

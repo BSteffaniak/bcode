@@ -99,6 +99,30 @@ pub fn analysis_gap(analysis: &ShellAnalysis) -> Option<String> {
     })
 }
 
+/// Constructs whose end, or whose effect on the commands after them, is not certain.
+const MISREAD: &[&str] = &[
+    "alias_definition",
+    "comment_in_command_substitution",
+    "here_document_in_parentheses",
+    "line_continuation_in_here_document",
+    "quote_in_parameter_operand",
+    "subshells_as_arithmetic",
+];
+
+/// Whether the commands that an incomplete analysis did find are commands of the program.
+pub fn commands_are_certain(analysis: &ShellAnalysis) -> bool {
+    let ShellAnalysisCompleteness::Incomplete { reasons } = &analysis.completeness else {
+        return true;
+    };
+    !reasons.iter().any(|reason| {
+        matches!(
+            reason,
+            ShellIncompleteReason::UnsupportedConstruct { construct, .. }
+                if MISREAD.contains(&construct.as_str())
+        )
+    })
+}
+
 fn incomplete(analysis: &ShellAnalysis, reason: &ShellIncompleteReason) -> String {
     match reason {
         ShellIncompleteReason::DynamicExecutable { span } => format!(

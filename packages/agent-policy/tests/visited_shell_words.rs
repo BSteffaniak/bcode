@@ -441,6 +441,48 @@ fn a_nested_command_that_asks_offers_its_own_rule() {
 }
 
 #[test]
+fn a_denied_command_is_denied_beside_parts_that_are_not_understood() {
+    let mut config = open();
+    config
+        .permission
+        .command_patterns
+        .insert("git reset ...".to_owned(), Action::Deny);
+    for (source, rule) in [
+        ("$tool; git push", "git push"),
+        ("git push origin; eval \"$script\"", "git push *"),
+        ("ls ${y@P} \"$(git push)\"", "git push"),
+        ("ls > \"$file\"; git push", "git push"),
+        ("env A=$(ls) make; /usr/bin/git push", "git push"),
+        (
+            "for item in a; do $item; git reset --hard; done",
+            "git reset ...",
+        ),
+        ("bash -c \"$script\"; bash -c 'git push'", "git push"),
+    ] {
+        let response = evaluate(&config, source);
+        assert_eq!(response.decision, AgentDecision::Deny, "{source}");
+        assert!(!response.uncertain, "{source}");
+        assert_eq!(response.shell.unwrap().matched_rule, rule, "{source}");
+        assert!(response.reason.unwrap().contains(rule), "{source}");
+    }
+    for source in [
+        "$tool; ls",
+        // It may be another command.
+        "$tool; git \"$verb\"",
+        "alias git=ls; git push",
+        // Nothing of it is known.
+        "git push; ls 'open",
+    ] {
+        let response = evaluate(&config, source);
+        assert_eq!(response.decision, AgentDecision::Deny, "{source}");
+        assert!(response.uncertain, "{source}");
+    }
+    // The rule for everything else names no command.
+    let response = evaluate(&plan(), "$tool; make x");
+    assert!(response.uncertain, "{response:?}");
+}
+
+#[test]
 fn a_deny_holds_behind_the_options_of_time() {
     let config = open();
     for options in [

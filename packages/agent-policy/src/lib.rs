@@ -30,6 +30,9 @@ use std::path::{Path, PathBuf};
 /// Version of shell matching semantics included in pinned policy identities.
 pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 9;
 
+/// The rule of a command that no rule matches.
+const MISSING_RULE: &str = "<missing-rule>";
+
 /// Compiled command permission rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
@@ -810,6 +813,15 @@ fn is_catch_all(rule: &Rule) -> bool {
     rule.pattern.chars().all(|ch| ch == '*')
 }
 
+/// Whether a rule for certain commands denies this one, whatever else the program contains.
+fn is_denied_by_name(result: &ShellSubjectDecision, certain: bool) -> bool {
+    let pattern = result.rule.pattern.as_str();
+    certain
+        && result.action == Action::Deny
+        && !is_catch_all(&result.rule)
+        && !matches!(pattern, "..." | MISSING_RULE)
+}
+
 /// Indexes of the layer's legacy rules that match any candidate of the subject.
 fn matching_legacy_rules(
     layer: &CompiledCommandLayer,
@@ -893,7 +905,7 @@ fn evaluate_ordered_subject(
     let locator = winner.as_ref().map(|(_, locator)| *locator);
     let mut rule = winner.map_or_else(
         || Rule {
-            pattern: "<missing-rule>".to_owned(),
+            pattern: MISSING_RULE.to_owned(),
             action: if restriction_only {
                 Action::Allow
             } else {
@@ -1049,7 +1061,7 @@ fn evaluate_base_subject(
                 Action::Deny
             },
             Rule {
-                pattern: "<missing-rule>".to_owned(),
+                pattern: MISSING_RULE.to_owned(),
                 action: if restriction_only {
                     Action::Allow
                 } else {
@@ -1186,8 +1198,12 @@ fn evaluate_shell(
     {
         return shell_fact_unverifiable(request, "its analysis is for another command");
     }
-    if let Some(gap) = refusal::analysis_gap(analysis) {
-        return shell_fact_unverifiable(request, &gap);
+    // With a gap, nothing is allowed, and only a command that a rule certainly denies counts.
+    let mut gap = refusal::analysis_gap(analysis);
+    if let Some(gap) = &gap
+        && (analysis.commands.is_empty() || !refusal::commands_are_certain(analysis))
+    {
+        return shell_fact_unverifiable(request, gap);
     }
     // A program that runs no command, such as `[[ -f file ]]`, is judged as a whole.
     let whole = [whole_program(analysis)];
@@ -1206,21 +1222,27 @@ fn evaluate_shell(
     let mut results = Vec::new();
     let mut matches = Vec::new();
     let mut definite_deny = false;
+    let mut denied_by_name = Vec::new();
     let writers_denied = file_writes::denied(own_tools);
     for (subject_index, original) in commands.iter().enumerate() {
         let subject = match environment::effective_command(original) {
             Ok(subject) => subject,
-            Err(reason) => return shell_fact_unverifiable(request, reason),
+            Err(reason) => {
+                gap.get_or_insert_with(|| reason.to_owned());
+                continue;
+            }
         };
         let subject = &subject;
         if !matches!(
             *subject.executable,
             bcode_shell_command_analysis_models::ShellWord::Static { .. }
         ) {
-            return shell_fact_unverifiable(request, "effective executable identity is unresolved");
+            gap.get_or_insert_with(|| "effective executable identity is unresolved".to_owned());
+            continue;
         }
         if subject.candidates.is_empty() {
-            return shell_fact_unverifiable(request, "shell command has no policy match candidate");
+            gap.get_or_insert_with(|| "shell command has no policy match candidate".to_owned());
+            continue;
         }
         let (mut result, mut subject_matches) =
             evaluate_subject(&compiled, subject, false, subject_index);
@@ -1269,7 +1291,7 @@ fn evaluate_shell(
                 }
             }
         }) {
-            return shell_fact_unverifiable(request, &error);
+            gap.get_or_insert(error);
         }
         if writers_denied && !named && writes != file_writes::Writes::No {
             definite_deny |= writes == file_writes::Writes::Yes;
@@ -1277,14 +1299,12 @@ fn evaluate_shell(
         }
         // A deny that holds only through a possible match (words that depend on runtime
         // values) is uncertain; any definite denial in the program keeps the whole one certain.
-        if result.action == Action::Deny
-            && !result.possible
+        let certain = !result.possible
             && !subject_matches
                 .iter()
-                .any(|matched| matched.winning && matched.uncertain)
-        {
-            definite_deny = true;
-        }
+                .any(|matched| matched.winning && matched.uncertain);
+        definite_deny |= certain && result.action == Action::Deny;
+        denied_by_name.push(is_denied_by_name(&result, certain));
         matches.extend(subject_matches);
         results.push(result);
     }
@@ -1297,11 +1317,11 @@ fn evaluate_shell(
                     | bcode_shell_command_analysis_models::ShellRedirectionKind::HereString
                     | bcode_shell_command_analysis_models::ShellRedirectionKind::Close
             ) {
-                return shell_fact_unverifiable(
-                    request,
+                gap.get_or_insert_with(|| {
                     "the file of a redirection is known only when it runs; write its path without \
-                     variables or substitutions",
-                );
+                     variables or substitutions"
+                        .to_owned()
+                });
             }
             continue;
         };
@@ -1339,6 +1359,15 @@ fn evaluate_shell(
             restriction_view: false,
             possible: false,
         });
+    }
+
+    if let Some(gap) = gap {
+        // The results of the commands come before those of the redirections.
+        let mut named = denied_by_name.into_iter();
+        results.retain(|_| named.next().unwrap_or(false));
+        if results.is_empty() {
+            return shell_fact_unverifiable(request, &gap);
+        }
     }
 
     let winner = results
