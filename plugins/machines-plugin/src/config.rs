@@ -97,7 +97,8 @@ pub struct AgentConfig {
     /// The plugin that provides the model to Bcode's own agent.
     #[arg(skip)]
     pub provider: Option<String>,
-    /// The directory on the machine that it works in [default: the home directory].
+    /// The directory on the machine that it works in [default: as chosen with `create`, else as
+    /// configured, else the home directory].
     #[arg(long, value_name = "DIR")]
     pub directory: Option<String>,
 }
