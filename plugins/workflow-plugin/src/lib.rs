@@ -148,7 +148,7 @@ fn client_sessions(client: bcode_client::BcodeClient) -> Arc<dyn AgentSessions> 
 }
 
 /// Give back `client`'s idle connections. The daemon counts every open connection as an
-/// attached client, and attached clients keep it from stopping when idle; the engine's own
+/// attached client, and attached clients keep it from a quiescent stop; the engine's own
 /// connections to its daemon must not, so they are held only while a call runs.
 fn releasing(client: &bcode_client::BcodeClient) -> Release {
     let client = client.clone();

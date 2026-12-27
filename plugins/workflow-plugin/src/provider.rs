@@ -86,7 +86,7 @@ impl Plugin for WorkflowPlugin {
 
     /// Start the engine host. Activation runs only for the backend component; the engine
     /// begins driving runs (and the webhook listener, when configured) after the configured
-    /// start delay or at the first service call.
+    /// start delay in the registered daemon, or at the first service call.
     fn activate(
         &self,
         _cx: &mut author::Activation,
