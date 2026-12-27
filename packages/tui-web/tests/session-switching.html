@@ -82,12 +82,13 @@ try {
   editor.dispatchEvent(new (view().InputEvent)('input', { inputType: 'insertText', data: editor.value, bubbles: true }));
   await pause(200);
   editor.dispatchEvent(new (view().KeyboardEvent)('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
-  await wait(async () => (await transcript(created)).includes('[browser-switch]'), 'prompt of the new session');
-  assert(!(await transcript(created)).includes('switch finished'), 'the turn ended before the session was left');
-  evidence.push('prompt');
-
-  // Leaving the session does not stop its turn, and the list says that it runs.
+  // The session is left at once: the prompt arrives all the same, and its turn goes on, which the
+  // list says.
   find('#show-sessions').click();
+  await wait(listed, 'list after the prompt');
+  assert((await transcript(created)).includes('[browser-switch]'), 'the prompt did not arrive before the session was left');
+  assert(!(await transcript(created)).includes('switch finished'), 'the turn ended before the session was left');
+  evidence.push('prompt sent before leaving');
   const running = await wait(() => rows().find(link => link.href.includes(created) && link.querySelector('.state').textContent === 'Running'), 'running mark');
   assert(running, 'no running mark');
   row('browser-e2e').click();

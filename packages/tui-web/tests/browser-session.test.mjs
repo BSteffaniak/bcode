@@ -866,6 +866,45 @@ test('typing goes on while a message is sent, and the next one waits for it', as
   } finally { await host.dispose(); }
 });
 
+test('a message that was just sent settles before the session is left', async () => {
+  const backend = slowBackend();
+  const f = await fixture({ enterSubmits: true, fetch: (...request) => backend.fetch(...request) });
+  const host = await f.mounting;
+  const enter = { type: 'key', key: 'Enter', code: 'Enter' };
+  await host.settle(60000);
+  for (const text of ['first', 'second']) {
+    f.callbacks.onInput({ type: 'text', text });
+    f.callbacks.onInput(enter);
+  }
+  f.callbacks.onInput({ type: 'text', text: 'draft' });
+  let left = false;
+  const leaving = host.settle(60000).then(() => { left = true; });
+  await settle();
+  assert.equal(left, false);
+  backend.submissions[0].answer();
+  await settle(60);
+  assert.equal(left, false, 'the second message is on its way');
+  backend.submissions[1].answer();
+  await leaving;
+  await host.dispose();
+  assert.deepEqual(backend.submissions.map(({ body }) => body.text), ['first', 'second']);
+  const kept = JSON.parse(f.recoveryState.value);
+  assert.equal(JSON.parse(kept.submission).pending, null);
+  assert.equal(kept.editor.text, 'draft');
+});
+
+test('a message that does not settle in time is kept for its retry', async () => {
+  const backend = slowBackend();
+  const f = await fixture({ enterSubmits: true, fetch: (...request) => backend.fetch(...request) });
+  const host = await f.mounting;
+  f.callbacks.onInput({ type: 'text', text: 'slow' });
+  f.callbacks.onInput({ type: 'key', key: 'Enter', code: 'Enter' });
+  await host.settle(20);
+  await host.dispose();
+  assert.equal(backend.submissions.length, 1);
+  assert.equal(JSON.parse(JSON.parse(f.recoveryState.value).submission).pending.text, 'slow');
+});
+
 test('a message found too long by its preparation is a draft again and the next one is not sent', async () => {
   let answer, sends = 0, tooLong = true;
   const f = await fixture({ enterSubmits: true, intents: [], capabilities: { managedPreparation: true }, fetch: async (url, options) => {

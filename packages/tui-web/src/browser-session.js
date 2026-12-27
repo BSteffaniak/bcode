@@ -391,6 +391,8 @@ export async function mountBrowserSession({
   let controlUncertain = recoveryState.controlUncertain === true;
   // The delivery of the submission in flight, which never rejects.
   let submitting = null;
+  // Whether a further message waits for it.
+  let submissionWaits = false;
   function publishState() {
     if (disposed) return;
     try {
@@ -884,6 +886,22 @@ export async function mountBrowserSession({
     return `${path}&policy=${encodeURIComponent(revision)}`;
   }
   const refresh = () => exchange(observe);
+  // Ends early with the session.
+  function pause(ms) {
+    return new Promise(resolve => {
+      const finish = () => { window.clearTimeout(timeout); controller.signal.removeEventListener('abort', finish); resolve(); };
+      const timeout = window.setTimeout(finish, ms);
+      controller.signal.addEventListener('abort', finish, { once: true });
+    });
+  }
+  // Lets the input made so far apply, and what it sends arrive or fail. An open dialog, which
+  // holds the input for its answer, is not waited for.
+  async function settleSubmission() {
+    while (!disposed && (inputQueued || submitting || submissionWaits)) {
+      await submitting;
+      await step(() => {});
+    }
+  }
   // Part of an exchange.
   async function observe() {
     // The engine owns the transcript (history pages and live input); the snapshot carries
@@ -1290,13 +1308,16 @@ export async function mountBrowserSession({
             // The composer sends one message at a time: this one waits for the last, and the
             // input after it waits with it, so that it does not enter this message.
             const last = submitting;
+            submissionWaits = true;
             start(() => holdInput(async () => {
-              // A message that came back is in the composer with this one, to be shortened.
-              // The draft may also be gone: a retry sent the one that Enter was pressed for.
-              if (!await last) await step(() => {
-                if (rust.admit_submission()) beginSubmission();
-                startIntents();
-              });
+              try {
+                // A message that came back is in the composer with this one, to be shortened.
+                // The draft may also be gone: a retry sent the one that Enter was pressed for.
+                if (!await last) await step(() => {
+                  if (rust.admit_submission()) beginSubmission();
+                  startIntents();
+                });
+              } finally { submissionWaits = false; }
             }));
           } else beginSubmission();
         }
@@ -1440,6 +1461,8 @@ export async function mountBrowserSession({
       if (!disposed) await refresh();
     }),
     control: actionJson => start(() => control(actionJson)),
+    /** Wait at most `ms` for the input made so far and the message it sends. Never rejects. */
+    settle: ms => Promise.race([settleSubmission().catch(() => {}), pause(ms)]),
     dispose,
   };
 }

@@ -77,7 +77,8 @@ should carry the Content Security Policy `frame-src 'none'`, as `browser/index.h
 * *Sessions* below a session leads back to the list. Its access key is S (Alt+S in Chromium on
   Linux and Windows).
 * The address names the session after `#session=`, so reload, back, forward, bookmarks and further
-  tabs work. Leaving a session only stops showing it: its work goes on. A draft and an unresolved
+  tabs work. Leaving a session only stops showing it: its work goes on. A message that was just
+  sent gets up to five seconds to arrive before the next view opens. A draft and an unresolved
   submission stay in the memory of the tab until it is reloaded or closed.
 * A session that cannot be opened says why: it was deleted, another Bcode daemon has it, or it needs
   repair or another build. This also replaces a session that is open when it happens. A damaged

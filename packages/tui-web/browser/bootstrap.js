@@ -36,7 +36,11 @@ retry.addEventListener('click', () => { if (host) runExplicit(() => host.retrySu
 refresh.addEventListener('click', () => { if (host) runExplicit(() => host.refresh()); });
 acknowledge.addEventListener('click', () => { if (host) runExplicit(() => host.acknowledgeControl()); });
 element('try-again').addEventListener('click', () => { void route(); });
+// How long a message on its way may hold up the next view.
+const SETTLE_MS = 5000;
 let host, mounting, lifetime, list;
+// The session that is being left, and the end of that.
+let departing, departed = Promise.resolve();
 let generation = 0;
 let lastState = {};
 // Drafts and unresolved submissions by session, so that switching loses neither. Memory-only.
@@ -91,13 +95,13 @@ const REFUSALS = {
 async function refused(error) {
   const current = generation;
   if (error.code === 'unauthorized') {
-    await stop();
+    await stop(0);
     if (await launch.renew()) { if (current + 1 === generation) await route(); return; }
     if (current + 1 !== generation) return;
     notice('No access', 'This page has no valid launch token. Open a session from a tab that still works, or run `bcode web` again.');
     return;
   }
-  await stop();
+  await stop(0);
   if (current + 1 !== generation) return;
   notice(REFUSALS[error.code] ?? 'Session unavailable', error.detail || 'The session could not be opened.');
 }
@@ -108,20 +112,42 @@ const backendError = error => {
 
 const initialized = init({ module_or_path: new URL('./bcode_tui_web_bg.wasm', import.meta.url) });
 initialized.catch(() => { /* each session that needs it says so */ });
-async function stop() {
+// Ends the view that is shown. A message that the reader just sent gets up to `settleMs` to arrive.
+async function stop(settleMs = SETTLE_MS) {
   generation++;
-  lifetime?.abort();
-  const previous = host;
-  host = undefined;
+  const previous = host, ending = lifetime;
+  host = lifetime = undefined;
   list?.dispose();
   list = undefined;
   setControls();
   commitSemanticRegions(semantics, []);
-  await previous?.dispose();
+  if (previous) {
+    departing = previous;
+    departed = leave(previous, settleMs).catch(() => { /* what failed is gone all the same */ }).finally(() => {
+      ending?.abort();
+      if (departing === previous) departing = undefined;
+    });
+  } else ending?.abort();
+  // Another change of the view meanwhile waits for the same end.
+  await departed;
+}
+async function leave(session, settleMs) {
+  // The next view has the address already, so nothing more is typed into this one.
+  const surface = element('surface');
+  surface.inert = true;
+  const slow = setTimeout(() => { status.textContent = 'Sending your message…'; }, 300);
+  try { if (settleMs > 0) await session.settle(settleMs); }
+  finally {
+    clearTimeout(slow);
+    try { await session.dispose(); }
+    finally { surface.inert = false; }
+  }
 }
 async function route() {
+  const current = generation + 1;
   await stop();
-  const current = generation, session = readAddress();
+  if (current !== generation) return;
+  const session = readAddress();
   element('show-sessions').href = address();
   if (!await launch.obtain()) {
     if (current === generation) await refused(new BackendError({ error: 'unauthorized' }));
@@ -206,6 +232,9 @@ async function startSession(sessionId) {
   }
 }
 window.addEventListener('hashchange', () => { void route(); });
-window.addEventListener('pagehide', () => { void stop().catch(() => {}); });
+window.addEventListener('pagehide', () => {
+  void stop(0).catch(() => {});
+  void departing?.dispose().catch(() => {});
+});
 window.addEventListener('pageshow', event => { if (event.persisted) void route(); });
 await route();
