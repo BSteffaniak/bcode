@@ -342,7 +342,7 @@ fn display_sequence(strokes: &[KeyStroke]) -> String {
 }
 
 /// A stroke in binding notation (`Char('J')` becomes `Char('j')` with Shift), the form
-/// configured key spellings parse to, so bindings match whichever notation a stroke arrives in.
+/// configured key spellings parse to, so bindings match an ASCII capital in either notation.
 #[must_use]
 pub const fn normalize_stroke(stroke: KeyStroke) -> KeyStroke {
     stroke.binding()
