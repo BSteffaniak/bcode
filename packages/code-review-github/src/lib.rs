@@ -51,6 +51,9 @@ use thiserror::Error;
 /// Provider id stored in pull-request source kinds.
 pub const PROVIDER_ID: &str = "github";
 /// Reference namespace owned by code review for fetched pull requests.
+///
+/// The host, owner, and name in the references below it are lowercased and percent-encoded
+/// (`github%2Ecom`), so take a reference from the fetch's result instead of building it.
 pub const FETCH_REF_NAMESPACE: &str = "refs/bcode-review/pull";
 
 /// Errors of the review-source operations; each maps to a stable service error code.
