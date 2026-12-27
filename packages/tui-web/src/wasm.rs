@@ -9,6 +9,8 @@ use bmux_tui::damage::Damage;
 use bmux_web_renderer::CanvasRenderer;
 
 use crate::SessionSurface;
+use crate::bindings::CapturedKeys;
+use crate::input_context::{InputContext, InputOwner};
 
 /// One browser-local session. Async rendering takes ownership of the surface,
 /// so reentrant calls fail closed rather than borrowing mutable state over await.
@@ -16,6 +18,8 @@ use crate::SessionSurface;
 pub struct BrowserSession {
     surface: Rc<RefCell<Option<SessionSurface>>>,
     canvas: Rc<RefCell<Option<CanvasRenderer>>>,
+    /// Kept beside the surface: the browser asks for it at any time, a presentation included.
+    captured: CapturedKeys,
     disposed: bool,
 }
 
@@ -56,6 +60,7 @@ impl BrowserSession {
                 cell_width,
                 cell_height,
             )?))),
+            captured: CapturedKeys::default(),
             disposed: false,
         })
     }
@@ -65,7 +70,13 @@ impl BrowserSession {
     /// # Errors
     /// Rejects disposed/busy state or invalid/stale semantic observations.
     pub fn accept_snapshot(&mut self, json: &str) -> Result<bool, JsValue> {
-        self.surface()?.accept_snapshot(json).map_err(error)
+        let (accepted, captured) = {
+            let mut surface = self.surface()?;
+            let accepted = surface.accept_snapshot(json).map_err(error);
+            (accepted, surface.captured_keys())
+        };
+        self.captured = captured;
+        accepted
     }
 
     /// Revision of the installed presentation policy, named in snapshot requests so an
@@ -154,13 +165,53 @@ impl BrowserSession {
         Ok(())
     }
 
-    /// A normalized BMUX bridge event. Pointer coordinates are cell coordinates. True requests
+    /// A normalized BMUX bridge event. Pointer coordinates are cell coordinates. `context` is
+    /// what `input_context` returned for the frame shown when the event was made. True requests
     /// a submit.
     ///
     /// # Errors
     /// Rejects disposed/busy state or malformed/oversized browser input.
-    pub fn input(&mut self, json: &str) -> Result<bool, JsValue> {
-        self.surface()?.input(json).map_err(error)
+    pub fn input(&mut self, json: &str, context: Option<String>) -> Result<bool, JsValue> {
+        let mut surface = self.surface()?;
+        match context {
+            Some(context) => surface.input_from(json, &context),
+            None => surface.input(json),
+        }
+        .map_err(error)
+    }
+
+    /// Remove the editable `selection` of the frame that `context` belongs to.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state or malformed contexts.
+    pub fn delete_selection(&mut self, context: &str) -> Result<(), JsValue> {
+        self.surface()?.delete_selection(context).map_err(error)
+    }
+
+    /// What owns the input in the last committed frame, opaque to JS.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state or serialization failure.
+    pub fn input_context(&mut self) -> Result<String, JsValue> {
+        self.surface()?.input_context().map_err(error)
+    }
+
+    /// Whether a bridge key event belongs to a supported command while `context` is shown, and
+    /// is to be taken from the browser. Works during a presentation.
+    #[must_use]
+    pub fn captures_key(&self, json: &str, context: Option<String>) -> bool {
+        let owner = context
+            .and_then(|context| InputContext::parse(&context).ok())
+            .map_or(InputOwner::Composer, |context| context.owner);
+        self.captured.captures_event(json, &owner)
+    }
+
+    /// What the reader selected in the last committed frame, as `{"text","editable"}`.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn selection(&mut self) -> Result<Option<String>, JsValue> {
+        Ok(self.surface()?.selection())
     }
 
     /// Drain bounded semantic host work after input; never executes platform work.
@@ -270,7 +321,13 @@ impl BrowserSession {
     /// # Errors
     /// Rejects disposed/busy state or malformed configuration.
     pub fn configure_bindings(&mut self, json: &str) -> Result<(), JsValue> {
-        self.surface()?.configure_bindings(json).map_err(error)
+        let captured = {
+            let mut surface = self.surface()?;
+            surface.configure_bindings(json).map_err(error)?;
+            surface.captured_keys()
+        };
+        self.captured = captured;
+        Ok(())
     }
 
     /// Take an explicitly requested canonical source clipboard payload.
@@ -290,14 +347,30 @@ impl BrowserSession {
 
     /// Capture the managed target before any send and preserve it for exact retries.
     /// This rewrites the retained payload, so send what `retry_submission` returns afterwards.
+    /// Returns `false` when the message turned out too long to send: it is a draft again then,
+    /// and an intent tells the user.
     /// # Errors
     /// Rejects disposed/busy state and unexpected, mismatched or malformed preparation.
-    pub fn accept_submission_preparation(&mut self, json: &str) -> Result<(), JsValue> {
-        self.surface()?
-            .inner
-            .semantic
-            .accept_preparation(json)
-            .map_err(error)
+    pub fn accept_submission_preparation(&mut self, json: &str) -> Result<bool, JsValue> {
+        self.surface()?.accept_preparation(json).map_err(error)
+    }
+
+    /// Take the draft of the prepared submission out of the composer.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn detach_draft(&mut self) -> Result<(), JsValue> {
+        self.surface()?.detach_draft();
+        Ok(())
+    }
+
+    /// Return the detached draft after its submission failed, unless a next one was begun.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn restore_draft(&mut self) -> Result<(), JsValue> {
+        self.surface()?.restore_draft();
+        Ok(())
     }
 
     /// Exact retry payload, never a regenerated identity.

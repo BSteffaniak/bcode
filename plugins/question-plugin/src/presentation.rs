@@ -268,6 +268,17 @@ impl QuestionPresentation {
     ) {
         self.renderer.paint_slice(snapshot, offset, area, cx);
     }
+    /// The text selected in the focused custom answer, if any.
+    #[must_use]
+    pub fn selected_text(&self, snapshot: &QuestionSnapshot) -> Option<String> {
+        self.renderer.selected_text(snapshot)
+    }
+    /// Remove the text selected in the focused custom answer, whatever the keymap binds.
+    pub fn delete_selection(&mut self, snapshot: &QuestionSnapshot) -> QuestionInputResult {
+        self.renderer
+            .delete_selection(snapshot)
+            .map_or(QuestionInputResult::Ignored, QuestionInputResult::Semantic)
+    }
     /// Translate an event without changing authoritative controller state.
     ///
     /// Mouse events are ignored unless [`Self::render_slice`] last painted this revision.

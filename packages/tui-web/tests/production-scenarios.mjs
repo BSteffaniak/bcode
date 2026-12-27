@@ -111,8 +111,8 @@ export async function runProductionScenarios({configuration, wasm, mountInteract
       originalConsoleError(...values);
     };
     const observedWasm = {...wasm, BrowserSession: class extends wasm.BrowserSession {
-      input(json) {
-        try { return super.input(json); }
+      input(json, context) {
+        try { return super.input(json, context); }
         catch (error) { errors.push(`Rust input: ${String(error)}`); throw error; }
       }
     }};

@@ -252,6 +252,33 @@ impl QuestionTerminalRenderer {
         self.render_snapshot(snapshot, area, cx);
         self.logical_origin = 0;
     }
+    pub(crate) fn selected_text(&self, snapshot: &QuestionSnapshot) -> Option<String> {
+        let QuestionFocusTarget::Custom { question_index } = snapshot.focus else {
+            return None;
+        };
+        self.custom_inputs
+            .get(&question_index)?
+            .buffer()
+            .selected_text()
+    }
+
+    pub(crate) fn delete_selection(
+        &mut self,
+        snapshot: &QuestionSnapshot,
+    ) -> Option<InteractionInput> {
+        self.selected_text(snapshot)?;
+        let QuestionFocusTarget::Custom { question_index } = snapshot.focus else {
+            return None;
+        };
+        let state = self.custom_inputs.get_mut(&question_index)?;
+        // Pasting nothing removes the selection and keeps the cursor in view.
+        TextInputControl::new(&TextInputPolicy::chat_composer()).handle_paste(state, "");
+        Some(InteractionInput::Change {
+            control_id: custom_control_id(question_index),
+            value: InteractionValue::String(state.buffer().text().to_owned()),
+        })
+    }
+
     fn sync_custom_input(&mut self, question_index: usize, value: &str) -> &mut TextInputState {
         if self
             .custom_inputs

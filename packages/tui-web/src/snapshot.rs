@@ -528,6 +528,23 @@ impl SnapshotState {
         self.accepted.as_ref().map(|value| &value.snapshot)
     }
 
+    /// Whether a message of `text` exceeds what one request may carry, its native envelope (which
+    /// repeats the text) included.
+    #[must_use]
+    pub fn submission_too_long(&self, text: &str) -> bool {
+        // Identities, placement and the other fields of the payload.
+        const ENVELOPE: usize = 2048;
+        // A managed session whose model is not known yet is caught when its preparation arrives.
+        let copies = 1
+            + usize::from(text.starts_with("/native "))
+            + usize::from(
+                self.snapshot()
+                    .is_some_and(|snapshot| snapshot.runtime.managed_model.is_some()),
+            );
+        serde_json::to_string(text)
+            .is_ok_and(|json| json.len() * copies + ENVELOPE > MAX_REQUEST_BYTES)
+    }
+
     /// Retain an exact submit payload. Never replace an unresolved operation.
     ///
     /// # Errors
@@ -546,7 +563,7 @@ impl SnapshotState {
             return Err("invalid submission");
         }
         let native_only = text.starts_with("/native steer ") || text.starts_with("/native next ");
-        let draft_text = text.clone();
+        let draft = text.clone();
         let (placement, expected_native_turn_id, text) =
             if let Some(rest) = text.strip_prefix("/native steer ") {
                 let (expected, text) = rest
@@ -571,7 +588,8 @@ impl SnapshotState {
         let next = Submission {
             attempt_id: Some(format!("attempt-{identity}")),
             identity,
-            draft_text: Some(draft_text),
+            // The text counts against the request limit, so name it twice only when it differs.
+            draft_text: (draft != text).then_some(draft),
             session: self.session.clone(),
             text,
             placement,
@@ -614,12 +632,13 @@ impl SnapshotState {
 
     /// Retain preparation before native dispatch; an existing captured envelope is immutable.
     /// This rewrites the retained payload, so send what [`Self::retry_submission`] returns
-    /// afterwards.
+    /// afterwards. A prepared input over the request limit can never be sent, and nothing was
+    /// sent yet: the submission is dropped then, and its draft returned.
+    ///
     /// # Errors
     /// Rejects oversized, malformed, mismatched or non-preparation responses, a missing or
-    /// already prepared submission, a `/native` submission without a native backend and a
-    /// prepared input over the request budget.
-    pub fn accept_preparation(&mut self, json: &str) -> Result<(), &'static str> {
+    /// already prepared submission and a `/native` submission without a native backend.
+    pub fn accept_preparation(&mut self, json: &str) -> Result<Option<String>, &'static str> {
         if json.len() > MAX_RESPONSE_BYTES {
             return Err("preparation too large");
         }
@@ -664,9 +683,6 @@ impl SnapshotState {
                 return Err("preparation owner mismatch");
             }
         }
-        let Some(pending) = self.pending.as_ref() else {
-            return Ok(());
-        };
         let mut candidate = pending.clone();
         if managed.is_none() && !pending.native_only {
             // Preserve the pre-existing browser model-composer steering policy. The initial
@@ -680,10 +696,11 @@ impl SnapshotState {
             .len()
             > MAX_REQUEST_BYTES
         {
-            return Err("prepared input exceeds request budget");
+            self.pending = None;
+            return Ok(Some(candidate.draft_text.unwrap_or(candidate.text)));
         }
         self.pending = Some(candidate);
-        Ok(())
+        Ok(None)
     }
 
     /// Validate a durable receipt before releasing the retained retry identity.

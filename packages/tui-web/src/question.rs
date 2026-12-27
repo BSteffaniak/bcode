@@ -154,6 +154,17 @@ impl QuestionSurface {
         Some(&self.accepted.as_ref()?.0.interaction_id)
     }
 
+    /// The interaction the last committed frame gave the input to.
+    pub fn committed_id(&self) -> Option<&str> {
+        Some(&self.committed.as_ref()?.interaction_id)
+    }
+
+    /// The text selected in the custom answer that the last committed frame shows.
+    pub fn selected_text(&self) -> Option<String> {
+        self.committed.as_ref()?;
+        self.presentation.selected_text(&self.accepted.as_ref()?.1)
+    }
+
     pub fn invalidate_geometry(&mut self) {
         self.committed = None;
         self.visible = false;
@@ -208,37 +219,66 @@ impl QuestionSurface {
         }
     }
 
+    /// Whether the last committed frame shows this question and no answer is on its way.
+    fn takes_input(&self) -> bool {
+        !self.inflight
+            && self
+                .accepted
+                .as_ref()
+                .is_some_and(|(interaction, _)| self.committed.as_ref() == Some(interaction))
+    }
+
+    /// Route `event`. `held`: it repeats a key that is held down, which moves and edits but does not
+    /// answer, whatever key the keymap binds: the next question may be shown already.
     pub fn input(
         &mut self,
         event: &Event,
+        held: bool,
         bindings: &crate::policy::PolicyBindings,
     ) -> Option<serde_json::Value> {
-        let (interaction, snapshot) = self.accepted.as_ref()?;
-        if (!self.visible && matches!(event, Event::Mouse(_)))
-            || self.inflight
-            || self.committed.as_ref() != Some(interaction)
-        {
+        if !self.takes_input() || (!self.visible && matches!(event, Event::Mouse(_))) {
             return None;
         }
-        match self
+        let (_, snapshot) = self.accepted.as_ref()?;
+        let result = self
             .presentation
-            .input(event, snapshot, &EffectiveQuestionPort(bindings))
-        {
-            QuestionInputResult::Semantic(input) => {
-                let input = serde_json::to_value(input).ok()?;
-                // Tick and host-owned final resolution are never browser actions.
-                if input.get("type").and_then(serde_json::Value::as_str) == Some("tick") {
-                    return None;
-                }
-                self.inflight = true;
-                Some(
-                    serde_json::json!({"type":"control", "action_json": serde_json::json!({
-                    "type":"interaction", "interaction_id": interaction.interaction_id, "input": input,
-                }).to_string()}),
-                )
-            }
-            QuestionInputResult::Consumed | QuestionInputResult::Ignored => None,
+            .input(event, snapshot, &EffectiveQuestionPort(bindings));
+        self.intent(result, held)
+    }
+
+    /// Remove what is selected in the custom answer.
+    pub fn delete_selection(&mut self) -> Option<serde_json::Value> {
+        if !self.takes_input() {
+            return None;
         }
+        let (_, snapshot) = self.accepted.as_ref()?;
+        let result = self.presentation.delete_selection(snapshot);
+        self.intent(result, false)
+    }
+
+    /// The intent that carries `result` to the question. A `held` key gives no answer.
+    fn intent(&mut self, result: QuestionInputResult, held: bool) -> Option<serde_json::Value> {
+        let QuestionInputResult::Semantic(input) = result else {
+            return None;
+        };
+        let input = serde_json::to_value(input).ok()?;
+        match input.get("type").and_then(serde_json::Value::as_str) {
+            // Tick and host-owned final resolution are never browser actions.
+            Some("tick") => return None,
+            Some("activate" | "submit" | "cancel") if held => return None,
+            _ => {}
+        }
+        let action = serde_json::json!({
+            "type":"interaction", "interaction_id": self.interaction_id()?, "input": input,
+        })
+        .to_string();
+        // Leave room for the envelope. The editor returns to the canonical answer.
+        if action.len() > crate::MAX_REQUEST_BYTES - 1024 {
+            return Some(serde_json::json!({"type":"unavailable",
+                "message":"This answer is too long to send from the browser; the last change was not made."}));
+        }
+        self.inflight = true;
+        Some(serde_json::json!({"type":"control", "action_json": action}))
     }
 }
 
@@ -334,7 +374,11 @@ mod tests {
             bindings.begin_event();
             assert!(
                 surface
-                    .input(&Event::Key(KeyStroke::simple(KeyCode::Enter)), &bindings)
+                    .input(
+                        &Event::Key(KeyStroke::simple(KeyCode::Enter)),
+                        false,
+                        &bindings
+                    )
                     .is_none()
             );
             if submit_key != "Enter" {
@@ -343,6 +387,7 @@ mod tests {
                     surface
                         .input(
                             &Event::Key(bmux_keyboard::parse_key_stroke("ctrl+enter").unwrap()),
+                            false,
                             &bindings
                         )
                         .is_none()
@@ -350,7 +395,7 @@ mod tests {
             }
             bindings.begin_event();
             let intent = surface
-                .input(&submit, &bindings)
+                .input(&submit, false, &bindings)
                 .expect("configured custom submit");
             let action: serde_json::Value =
                 serde_json::from_str(intent["action_json"].as_str().unwrap()).unwrap();
@@ -368,17 +413,17 @@ mod tests {
                 output["payload"]["questions"][0]["custom"],
                 "browser custom 日本語 🦀 e\u{301}"
             );
-            assert!(surface.input(&submit, &bindings).is_none());
+            assert!(surface.input(&submit, false, &bindings).is_none());
             surface.acknowledge();
             assert!(
-                surface.input(&submit, &bindings).is_none(),
+                surface.input(&submit, false, &bindings).is_none(),
                 "ack alone must not restore committed geometry"
             );
             surface.commit(true);
             bindings = custom_submit_bindings(submit_key, &serde_json::json!({"type":"ignored"}));
             bindings.begin_event();
             assert!(
-                surface.input(&submit, &bindings).is_none(),
+                surface.input(&submit, false, &bindings).is_none(),
                 "explicit unbind must not fall back"
             );
         }
@@ -415,7 +460,11 @@ mod tests {
         question.commit(true);
         assert!(
             question
-                .input(&Event::Key(KeyStroke::simple(KeyCode::Home)), &bindings)
+                .input(
+                    &Event::Key(KeyStroke::simple(KeyCode::Home)),
+                    false,
+                    &bindings
+                )
                 .is_none()
         );
         let mut candidate_question = question.fork();
@@ -436,6 +485,7 @@ mod tests {
         let intent = question
             .input(
                 &Event::Key(KeyStroke::simple(KeyCode::Char('X'))),
+                false,
                 &bindings,
             )
             .unwrap();

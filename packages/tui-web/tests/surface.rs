@@ -1752,3 +1752,520 @@ fn large_shell_output_keeps_its_rich_view_and_copy() {
     let copied = sent[0]["text"].as_str().unwrap();
     assert!(copied.ends_with("a line of output 399"), "{copied:?}");
 }
+
+fn typed(text: &str) -> String {
+    serde_json::json!({"type":"text","text":text}).to_string()
+}
+
+const ENTER: &str = r#"{"type":"key","key":"Enter","code":"Enter"}"#;
+
+#[test]
+fn input_made_for_the_composer_never_answers_a_dialog_that_took_its_place() {
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+    let mut snapshot = empty_snapshot();
+    surface
+        .accept_snapshot(&envelope(1, &snapshot, None))
+        .unwrap();
+    let _ = present(&mut surface);
+    let composer = surface.input_context().unwrap();
+    snapshot.interactions.push(question_interaction("q1", "?"));
+    surface
+        .accept_snapshot(&envelope(2, &snapshot, None))
+        .unwrap();
+    let _ = present(&mut surface);
+    let first = surface.input_context().unwrap();
+    assert_ne!(first, composer);
+    // What was typed before the dialog was shown still belongs to the message.
+    surface.input_from(&typed("ship it"), &composer).unwrap();
+    assert_eq!(surface.draft(), "ship it");
+    assert!(surface.input_from(ENTER, &composer).unwrap(), "submits");
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+    // A key made for one dialog does not answer the next, nor submit the draft.
+    snapshot.interactions[0] = question_interaction("q2", "?");
+    surface
+        .accept_snapshot(&envelope(3, &snapshot, None))
+        .unwrap();
+    let _ = present(&mut surface);
+    assert!(!surface.input_from(ENTER, &first).unwrap());
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+    // The dialog that was shown takes its own.
+    let second = surface.input_context().unwrap();
+    surface.input_from(ENTER, &second).unwrap();
+    assert_eq!(intents(&mut surface)[0]["type"], "control");
+    // Once it is gone, text goes on in the composer.
+    snapshot.interactions.clear();
+    surface
+        .accept_snapshot(&envelope(4, &snapshot, None))
+        .unwrap();
+    let _ = present(&mut surface);
+    assert!(!surface.input_from(ENTER, &second).unwrap());
+    surface.input_from(&typed(" now"), &second).unwrap();
+    assert_eq!(surface.draft(), "ship it now");
+    assert!(surface.input_from(ENTER, "{}").is_err());
+}
+
+#[test]
+fn a_cancel_key_never_cancels_a_turn_that_was_not_shown() {
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+    surface
+        .configure_bindings(r#"{"ctrl+q":"cancel_turn"}"#)
+        .unwrap();
+    let mut snapshot = empty_snapshot();
+    let mut show = |surface: &mut SessionSurface, revision, turn: &str| {
+        snapshot.runtime.active_turn_id = Some(turn.into());
+        surface
+            .accept_snapshot(&envelope(revision, &snapshot, None))
+            .unwrap();
+        let _ = present(surface);
+        surface.input_context().unwrap()
+    };
+    let cancel = r#"{"type":"key","key":"q","code":"KeyQ","ctrl":true}"#;
+    let first = show(&mut surface, 1, "one");
+    let second = show(&mut surface, 2, "two");
+    surface.input_from(cancel, &first).unwrap();
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+    surface.input_from(cancel, &second).unwrap();
+    assert_eq!(intents(&mut surface)[0]["type"], "control");
+}
+
+#[test]
+fn only_keys_of_supported_commands_are_captured() {
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+    let captures = |surface: &SessionSurface, key: &str, modifiers: &[&str]| {
+        let mut event = serde_json::json!({"type":"key","key":key,"code":key});
+        for modifier in modifiers {
+            event[*modifier] = serde_json::json!(true);
+        }
+        surface.captures_key(&event.to_string())
+    };
+    let host = |key: &str, action: &str| {
+        serde_json::json!({"scope":"chat","chord":[{"key":key,"ctrl":true,"alt":false,"shift":false,"meta":false}],
+            "binding":{"type":"host","action":action}})
+    };
+    let mut policy = visual_policy("captured", "bcode.shell");
+    policy["bindings"] = serde_json::json!([
+        host("v", "clipboard.pasteImage"),
+        host("b", "transcript.bottom"),
+        {"scope":"chat","chord":[{"key":"w","ctrl":true,"alt":false,"shift":false,"meta":false}],
+            "binding":{"type":"editor","command":{"Delete":"WordBackward"}}},
+        {"scope":"chat","chord":[{"key":"t","ctrl":true,"alt":false,"shift":false,"meta":false}],
+            "binding":{"type":"ignored"}},
+        {"scope":"chat","chord":[{"key":"ArrowLeft","ctrl":false,"alt":true,"shift":false,"meta":false}],
+            "binding":{"type":"editor","command":{"Move":"WordLeft"}}},
+    ]);
+    for (revision, policy) in [(1, None), (2, Some(&policy))] {
+        surface
+            .accept_snapshot(&envelope(revision, &empty_snapshot(), policy))
+            .unwrap();
+        let _ = present(&mut surface);
+        for modifier in ["ctrl", "meta"] {
+            for key in ["v", "c", "r", "l", "t"] {
+                assert!(!captures(&surface, key, &[modifier]), "{modifier}+{key}");
+            }
+        }
+        assert!(!captures(&surface, "F5", &[]));
+        assert!(!captures(&surface, "Insert", &["shift"]));
+        assert!(captures(&surface, "w", &["ctrl"]));
+        for key in ["Enter", "Backspace", "Delete"] {
+            for modifiers in [&[][..], &["ctrl"], &["alt"], &["meta"], &["shift"]] {
+                assert!(captures(&surface, key, modifiers), "{modifiers:?} {key}");
+            }
+        }
+        for key in ["Tab", "Escape", "ArrowLeft", "PageUp"] {
+            assert!(captures(&surface, key, &[]), "{key}");
+        }
+        assert_eq!(captures(&surface, "b", &["ctrl"]), policy.is_some());
+    }
+
+    // Under a permission dialog the editing keys are ignored, not left to leave the page.
+    let mut snapshot = empty_snapshot();
+    let permission = serde_json::json!({"permission_id":"p1","session_id":snapshot.session_id,"tool_call_id":"call",
+        "tool_name":"tool","producer_plugin_id":null,"arguments_json":"{}","agent_id":"build","batch":null,
+        "title":null,"policy_source":null,"detail":null,"resolved":false,"approved":null,"can_remember":false});
+    snapshot
+        .permissions
+        .push(serde_json::from_value(permission).unwrap());
+    surface
+        .accept_snapshot(&envelope(3, &snapshot, Some(&policy)))
+        .unwrap();
+    let _ = present(&mut surface);
+    surface.input(&typed("draft")).unwrap();
+    for (key, modifiers) in [
+        ("ArrowLeft", &["alt"][..]),
+        ("w", &["ctrl"]),
+        ("Enter", &[]),
+    ] {
+        assert!(captures(&surface, key, modifiers), "{modifiers:?} {key}");
+    }
+    assert!(!captures(&surface, "r", &["ctrl"]));
+    let draft = surface.draft().to_owned();
+    surface
+        .input(r#"{"type":"key","key":"ArrowLeft","code":"ArrowLeft","alt":true}"#)
+        .unwrap();
+    key(&mut surface, "w", true);
+    assert_eq!(surface.draft(), draft);
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+}
+
+#[test]
+fn a_draft_leaves_the_composer_as_it_is_sent_and_returns_when_that_fails() {
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+    surface
+        .accept_snapshot(&envelope(1, &empty_snapshot(), None))
+        .unwrap();
+    let _ = present(&mut surface);
+    surface.input(&typed("first")).unwrap();
+    surface.prepare_submission(EPOCH.into()).unwrap();
+    surface.detach_draft();
+    assert_eq!(surface.draft(), "");
+    assert!(surface.export_recovery().unwrap().contains("first"));
+    surface.restore_draft();
+    assert_eq!(surface.draft(), "first");
+    // A message begun meanwhile stays.
+    surface.detach_draft();
+    surface.input(&typed("second")).unwrap();
+    surface.restore_draft();
+    assert_eq!(surface.draft(), "second");
+}
+
+#[test]
+fn copy_takes_the_selection_of_the_editor_first() {
+    let mut log = Log::new(vec![user(1, "x"), assistant(2, "reply text")]);
+    let mut surface = mounted(80, 20, &mut log, None);
+    let selection = |surface: &SessionSurface| {
+        surface
+            .selection()
+            .map(|json| serde_json::from_str::<serde_json::Value>(&json).unwrap())
+    };
+    assert_eq!(selection(&surface), None);
+    let frame = present(&mut surface);
+    let (x, y) = frame.find("reply").unwrap();
+    pointer(&mut surface, "down", x, y, 1);
+    pointer(&mut surface, "move", x + 4, y, 1);
+    pointer(&mut surface, "up", x + 4, y, 0);
+    assert_eq!(
+        selection(&surface),
+        Some(serde_json::json!({"text":"reply","editable":false}))
+    );
+    surface.input(&typed("draft")).unwrap();
+    surface
+        .input(r#"{"type":"key","key":"ArrowLeft","code":"ArrowLeft","shift":true}"#)
+        .unwrap();
+    let _ = present(&mut surface);
+    assert_eq!(
+        selection(&surface),
+        Some(serde_json::json!({"text":"t","editable":true}))
+    );
+    // Whatever the keymap binds, and only while the composer still has the input.
+    let context = surface.input_context().unwrap();
+    let elsewhere = context.replace("composer", "elsewhere");
+    assert!(surface.delete_selection(&elsewhere).is_err());
+    surface.delete_selection(&context).unwrap();
+    assert_eq!(surface.draft(), "draf");
+}
+
+#[test]
+fn copy_in_a_question_takes_the_selection_of_its_answer() {
+    let request = bcode_question_plugin::parse_question_request(
+        serde_json::json!({"questions":[{"question":"Describe","required":true}]}),
+    )
+    .unwrap();
+    let controller =
+        bcode_question_plugin::presentation::QuestionInteractionController::new(request);
+    let mut checkpoint = serde_json::to_value(controller.snapshot()).unwrap();
+    checkpoint["answers"][0]["custom"] = serde_json::json!("answer");
+    let mut interaction = question_interaction("q1", "?");
+    interaction.snapshot = Some(checkpoint);
+    let mut snapshot = empty_snapshot();
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+    surface
+        .accept_snapshot(&envelope(1, &snapshot, None))
+        .unwrap();
+    let _ = present(&mut surface);
+    let shift_left = r#"{"type":"key","key":"ArrowLeft","code":"ArrowLeft","shift":true}"#;
+    surface.input(&typed("draft")).unwrap();
+    surface.input(shift_left).unwrap();
+    snapshot.interactions.push(interaction);
+    surface
+        .accept_snapshot(&envelope(2, &snapshot, None))
+        .unwrap();
+    let _ = present(&mut surface);
+    assert_eq!(surface.selection(), None, "not the one of the draft");
+    key(&mut surface, "End", false);
+    surface.input(shift_left).unwrap();
+    let selected: serde_json::Value =
+        serde_json::from_str(&surface.selection().expect("a selection")).unwrap();
+    assert_eq!(selected, serde_json::json!({"text":"r","editable":true}));
+
+    let context = surface.input_context().unwrap();
+    surface.delete_selection(&context).unwrap();
+    let intents = intents(&mut surface);
+    let action: serde_json::Value =
+        serde_json::from_str(intents[0]["action_json"].as_str().unwrap()).unwrap();
+    assert_eq!(action["input"]["type"], "change");
+    assert!(
+        action["input"].to_string().contains("\"answe\""),
+        "{action}"
+    );
+    assert_eq!(surface.draft(), "draft");
+}
+
+#[test]
+fn a_draft_stays_within_what_can_be_kept_and_sent() {
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+    surface
+        .accept_snapshot(&envelope(1, &empty_snapshot(), None))
+        .unwrap();
+    let _ = present(&mut surface);
+    let paste = |text: &str| serde_json::json!({"type":"paste","text":text}).to_string();
+    let half = "x".repeat(40_000);
+    surface.input(&paste(&half)).unwrap();
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+    surface.input(&paste(&half)).unwrap();
+    assert_eq!(surface.draft(), half);
+    assert!(
+        intents(&mut surface)[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("64 KiB")
+    );
+    assert!(surface.export_recovery().is_ok());
+    // More than half of the request limit can be sent.
+    assert!(surface.input(ENTER).unwrap());
+    surface.input(&paste(&"y".repeat(24_000))).unwrap();
+    assert!(!surface.input(ENTER).unwrap());
+    assert!(
+        intents(&mut surface)[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("too long to send")
+    );
+}
+
+/// The preparation of `text` in a managed session, which repeats it.
+fn managed_preparation(text: &str) -> String {
+    serde_json::json!({"schema_version":1,"outcome":{"type":"submission_prepared","managed":{
+        "schema_version":1,"request_id":EPOCH,
+        "instance":{"instance_id":"native","plugin_id":"native.plugin","executable":"/native","config_namespace":"isolated",
+            "auth":{"provider_id":"native","profile":"work","credential_namespace":"isolated","custody":"native_managed"}},
+        "kind":{"operation":"submit","request":{
+            "target":{"state":"prepared","session":{"open_id":"open","session_id":SESSION,"instance_id":"native","generation":3,"native_version":"1","requested_native_session_id":null}},
+            "submission":{"submission_id":EPOCH,"attempt_id":format!("attempt-{EPOCH}"),"session_id":SESSION,"generation":3,"text":text,"placement":{"kind":"next_turn"}}
+        }}
+    }}})
+    .to_string()
+}
+
+#[test]
+fn a_message_that_its_preparation_shows_to_be_too_long_is_a_draft_again() {
+    let paste = |text: &str| serde_json::json!({"type":"paste","text":text}).to_string();
+    let long = "x".repeat(40_000);
+    for next in ["", "next"] {
+        let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+        let snapshot = empty_snapshot();
+        assert!(snapshot.runtime.managed_model.is_none());
+        surface
+            .accept_snapshot(&envelope(1, &snapshot, None))
+            .unwrap();
+        let _ = present(&mut surface);
+        surface.input(&paste(&long)).unwrap();
+        assert!(surface.input(ENTER).unwrap(), "nothing tells its size yet");
+        surface.prepare_submission(EPOCH.into()).unwrap();
+        surface.detach_draft();
+        surface.input(&typed(next)).unwrap();
+        assert!(
+            !surface
+                .accept_preparation(&managed_preparation(&long))
+                .unwrap()
+        );
+        let expected = if next.is_empty() {
+            long.clone()
+        } else {
+            format!("{long}\n\n{next}")
+        };
+        assert_eq!(surface.draft(), expected);
+        let sent = intents(&mut surface);
+        assert!(sent[0]["message"].as_str().unwrap().contains("too long"));
+        let recovery: serde_json::Value =
+            serde_json::from_str(&surface.export_recovery().unwrap()).unwrap();
+        assert_eq!(recovery["editor"]["text"], expected);
+        // What is typed goes on where it was.
+        surface.input(&typed("!")).unwrap();
+        assert_eq!(surface.draft(), format!("{expected}!"));
+        // The refused submission no longer stands in the way of another.
+        assert!(surface.prepare_submission(SESSION.into()).is_ok());
+    }
+
+    // A retry whose draft came back before does not repeat it.
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+    surface
+        .accept_snapshot(&envelope(1, &empty_snapshot(), None))
+        .unwrap();
+    assert!(surface.fill_composer(&long));
+    surface.prepare_submission(EPOCH.into()).unwrap();
+    surface.detach_draft();
+    surface.restore_draft();
+    assert!(
+        !surface
+            .accept_preparation(&managed_preparation(&long))
+            .unwrap()
+    );
+    assert_eq!(surface.draft(), long);
+}
+
+/// A question that takes a typed answer.
+fn typed_question(id: &str) -> bcode_session_view_models::InteractionViewSummary {
+    let request = bcode_question_plugin::parse_question_request(
+        serde_json::json!({"questions":[{"question":"Describe","required":false}]}),
+    )
+    .unwrap();
+    let controller =
+        bcode_question_plugin::presentation::QuestionInteractionController::new(request);
+    let mut interaction = question_interaction(id, "?");
+    interaction.snapshot = Some(serde_json::to_value(controller.snapshot()).unwrap());
+    interaction
+}
+
+#[test]
+fn an_answer_full_of_quotes_reaches_the_platform_and_a_longer_one_locks_nothing() {
+    // What the platform takes from `take_intents`.
+    const PLATFORM_LIMIT: usize = 256 * 1024;
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+    let mut snapshot = empty_snapshot();
+    snapshot.interactions.push(typed_question("q1"));
+    surface
+        .accept_snapshot(&envelope(1, &snapshot, None))
+        .unwrap();
+    let _ = present(&mut surface);
+    let paste = |length| serde_json::json!({"type":"paste","text":"\"".repeat(length)}).to_string();
+    surface.input(&paste(40_000)).unwrap();
+    assert_eq!(intents(&mut surface)[0]["type"], "unavailable");
+    let _ = present(&mut surface);
+    surface.input(&paste(31_000)).unwrap();
+    let sent = surface.take_intents().unwrap();
+    assert!(sent.len() > 64 * 1024 && sent.len() <= PLATFORM_LIMIT);
+    let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(sent[0]["type"], "control");
+}
+
+#[test]
+fn a_held_key_answers_no_dialog_whatever_it_is_bound_to() {
+    let stroke = |key: &str| serde_json::json!([{"key":key,"ctrl":true,"alt":false,"shift":false,"meta":false}]);
+    let bind = |scope: &str, key: &str, action: &str| serde_json::json!({"scope":scope,"chord":stroke(key),"binding":{"type":"host","action":action}});
+    let mut policy = visual_policy("held", "bcode.shell");
+    policy["bindings"] = serde_json::json!([
+        bind("question", "s", "question.submit"),
+        bind("question", "x", "question.cancel"),
+        bind("question", "o", "question.activate"),
+        bind("question", "n", "question.next"),
+        bind("permission", "y", "app.permission.approve"),
+        bind("permission", "ArrowDown", "tui.select.confirm"),
+    ]);
+    let press = |surface: &mut SessionSurface, key: &str, repeat: bool| {
+        surface
+            .input(
+                &serde_json::json!({"type":"key","key":key,"code":key,"ctrl":true,"repeat":repeat})
+                    .to_string(),
+            )
+            .unwrap();
+        intents(surface)
+    };
+    let mut surface = SessionSurface::new(SESSION.into(), 100, 30).unwrap();
+    let mut snapshot = empty_snapshot();
+    snapshot.interactions.push(typed_question("q1"));
+    surface
+        .accept_snapshot(&envelope(1, &snapshot, Some(&policy)))
+        .unwrap();
+    let _ = present(&mut surface);
+    for key in ["s", "x", "o"] {
+        assert_eq!(
+            press(&mut surface, key, true),
+            serde_json::json!([]),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        press(&mut surface, "n", true)[0]["type"],
+        "control",
+        "moves"
+    );
+    surface.acknowledge_control();
+    let _ = present(&mut surface);
+    assert_eq!(press(&mut surface, "s", false)[0]["type"], "control");
+
+    snapshot.interactions.clear();
+    snapshot.permissions.push(permission("p1"));
+    surface
+        .accept_snapshot(&envelope(2, &snapshot, Some(&policy)))
+        .unwrap();
+    let _ = present(&mut surface);
+    for key in ["y", "ArrowDown"] {
+        assert_eq!(
+            press(&mut surface, key, true),
+            serde_json::json!([]),
+            "{key}"
+        );
+    }
+    assert_eq!(press(&mut surface, "y", false)[0]["type"], "control");
+}
+
+fn permission(id: &str) -> bcode_session_view_models::PermissionView {
+    serde_json::from_value(serde_json::json!({"permission_id":id,"session_id":SESSION,"tool_call_id":"call",
+        "tool_name":"tool","producer_plugin_id":null,"arguments_json":"{}","agent_id":"build","batch":null,
+        "title":null,"policy_source":null,"detail":null,"resolved":false,"approved":null,"can_remember":false}))
+    .unwrap()
+}
+
+#[test]
+fn a_denial_is_confirmed_only_once_that_step_was_shown() {
+    let mut surface = SessionSurface::new(SESSION.into(), 100, 30).unwrap();
+    surface
+        .configure_bindings(r#"{"ctrl+n":"permission_deny","enter":"select_confirm"}"#)
+        .unwrap();
+    let mut snapshot = empty_snapshot();
+    snapshot.permissions.push(permission("p1"));
+    surface
+        .accept_snapshot(&envelope(1, &snapshot, None))
+        .unwrap();
+    let _ = present(&mut surface);
+    let choices = surface.input_context().unwrap();
+    key(&mut surface, "n", true);
+    // In the same frame, and in a later one but made before it.
+    surface.input_from(ENTER, &choices).unwrap();
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+    let _ = present(&mut surface);
+    surface.input_from(ENTER, &choices).unwrap();
+    surface.input_from(&typed("y"), &choices).unwrap();
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+    assert_eq!(surface.draft(), "", "it was meant for the dialog");
+    let confirmation = surface.input_context().unwrap();
+    assert_ne!(confirmation, choices);
+    surface.input_from(ENTER, &confirmation).unwrap();
+    assert_eq!(intents(&mut surface)[0]["type"], "control");
+}
+
+#[test]
+fn a_blank_draft_and_a_held_key_submit_nothing() {
+    let held = r#"{"type":"key","key":"Enter","code":"Enter","repeat":true}"#;
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+    let mut snapshot = empty_snapshot();
+    surface
+        .accept_snapshot(&envelope(1, &snapshot, None))
+        .unwrap();
+    let _ = present(&mut surface);
+    assert!(!surface.input(ENTER).unwrap());
+    surface.input(&typed(" ")).unwrap();
+    assert!(!surface.input(ENTER).unwrap());
+    surface.input(&typed("message")).unwrap();
+    assert!(!surface.input(held).unwrap());
+    // Nor does the key answer a dialog that appears while it is held.
+    snapshot.interactions.push(question_interaction("q1", "?"));
+    surface
+        .accept_snapshot(&envelope(2, &snapshot, None))
+        .unwrap();
+    let _ = present(&mut surface);
+    surface.input(held).unwrap();
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+    surface.input(ENTER).unwrap();
+    assert_eq!(intents(&mut surface)[0]["type"], "control");
+}

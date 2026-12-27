@@ -90,6 +90,27 @@ required feature. Cells, hits, focus, selection and images must use one committe
 compositor geometry. Unknown revisions/identities fail closed rather than being
 reinterpreted as supported older state.
 
+## Input
+
+* Keys, text, paste and compositions are applied in the order they were made, whatever arrived
+  meanwhile. Only pointer and wheel events are dropped when another frame replaced the one they
+  were mapped against.
+* Requests run outside the queue that input goes through, so a slow answer does not hold it up. Two
+  waits are deliberate: input after an answer to a dialog waits for the outcome, and a second
+  message waits for the one being sent.
+* Each event carries the input context of the frame the reader saw. Rust never lets it reach a
+  dialog that was not shown then.
+* A key is taken from the browser only when the effective keymap binds it to a command that this
+  surface supports, or when it edits or navigates without a modifier. Paste, copy and reload
+  otherwise work as in any page.
+* A draft holds at most 64 KiB, and what cannot be inserted or sent is refused with a message. When
+  only the preparation of a message shows that it is too long, it returns to the composer.
+* A key that is held down never submits a message or answers a dialog, whatever the keymap binds.
+  Nor does a key confirm a denial before that step was shown.
+* The browser's copy and cut commands take what was selected in the last frame: in the editor that
+  has the input, else in the transcript.
+* Mermaid blocks show their source, as there is no diagram renderer here, and take no clicks.
+
 ## Validation and rollback
 
 Run all build/test commands under the Nix toolchain:
@@ -99,6 +120,9 @@ Run all build/test commands under the Nix toolchain:
 * `nix develop --command cargo check --locked -p bcode_tui_web --target wasm32-unknown-unknown --features wasm`
 * `node --test packages/tui-web/tests/browser-session.test.mjs`
 * `python3 scripts/test-tui-web-e2e.py --self-test --bundle /absolute/real-bundle`
+* `python3 scripts/test-tui-web-browser.py /absolute/real-bundle --chromium /absolute/chromium`
+  runs the real WASM in Chromium without a backend. `tests/typing.html` types, pastes and copies
+  with trusted key presses during slow refreshes and a stream.
 
 The wasm check also compiles the tree-sitter C grammars. `nix develop` alone does
 not configure the wasm C compiler and headers for them;

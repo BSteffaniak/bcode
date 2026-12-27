@@ -5,8 +5,13 @@ use bcode_tui_components::session_ui::{
 };
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui_components::text_input::{TextInputControl, TextInputState};
+use bmux_web_renderer::input::BrowserInput;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::input_context::InputOwner;
+use crate::policy::{BrowserResolvedBinding, BrowserStroke};
+use bcode_tui_components::permission::decision::PermissionAction as Action;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,59 +59,39 @@ impl Bindings {
     pub fn command(&self, key: KeyStroke) -> Option<Command> {
         if self.effective.policy.is_some() {
             return match self.effective.resolve("chat", key) {
-                Some(crate::policy::BrowserResolvedBinding::Host { action }) => {
-                    match action.as_str() {
-                        "tui.input.submitSteering" => Some(Command::Submit),
-                        "tui.input.newline" => Some(Command::Newline),
-                        "transcript.pageUp" => Some(Command::PageUp),
-                        "transcript.pageDown" => Some(Command::PageDown),
-                        "transcript.bottom" => Some(Command::Latest),
-                        "tui.transcript.copySelection" => Some(Command::Copy),
-                        "app.interrupt" => Some(Command::CancelTurn),
-                        "tui.interaction.focusActive" => Some(Command::FocusInteraction),
-                        _ => Some(Command::Ignore),
-                    }
+                Some(BrowserResolvedBinding::Host { action }) => {
+                    Some(host_command(&action).unwrap_or(Command::Ignore))
                 }
-                Some(crate::policy::BrowserResolvedBinding::Ignored) => Some(Command::Ignore),
+                Some(BrowserResolvedBinding::Ignored) => Some(Command::Ignore),
                 _ => None,
             };
         }
-        let name = key_name(key);
-        if let Some(command) = self.overrides.get(&name) {
-            return Some(*command);
-        }
-        match key.key {
-            KeyCode::Enter if key.modifiers.shift => Some(Command::Newline),
-            KeyCode::Enter
-                if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.super_key =>
-            {
-                Some(Command::Submit)
-            }
-            KeyCode::PageUp => Some(Command::PageUp),
-            KeyCode::PageDown => Some(Command::PageDown),
-            KeyCode::Char('c' | 'C') if key.modifiers.ctrl && key.modifiers.shift => {
-                Some(Command::Copy)
-            }
-            _ => None,
+        unconfigured_command(&self.overrides, key)
+    }
+    /// The keys to take from the browser under the effective keymap.
+    pub fn captured(&self) -> CapturedKeys {
+        CapturedKeys {
+            bound: self.effective.policy.as_ref().map(|policy| {
+                policy
+                    .bindings
+                    .iter()
+                    .filter(|binding| supported(&binding.scope, &binding.binding))
+                    .flat_map(|binding| {
+                        binding
+                            .chord
+                            .iter()
+                            .map(|stroke| (binding.scope.clone(), stroke.clone()))
+                    })
+                    .collect()
+            }),
+            overrides: self.overrides.clone(),
         }
     }
-    pub fn permission_action(
-        &self,
-        key: KeyStroke,
-    ) -> bcode_tui_components::permission::decision::PermissionAction {
-        use bcode_tui_components::permission::decision::PermissionAction as Action;
+    pub fn permission_action(&self, key: KeyStroke) -> Action {
         if self.effective.policy.is_some() {
             return match self.effective.resolve("permission", key) {
-                Some(crate::policy::BrowserResolvedBinding::Host { action }) => {
-                    match action.as_str() {
-                        "app.permission.approve" => Action::PermissionApprove,
-                        "app.permission.deny" => Action::PermissionDeny,
-                        "tui.select.previous" => Action::SelectUp,
-                        "tui.select.next" => Action::SelectDown,
-                        "tui.select.confirm" => Action::SelectConfirm,
-                        "tui.select.cancel" => Action::SelectCancel,
-                        _ => Action::Other,
-                    }
+                Some(BrowserResolvedBinding::Host { action }) => {
+                    host_permission_action(&action).unwrap_or(Action::Other)
                 }
                 _ => Action::Other,
             };
@@ -160,6 +145,145 @@ impl SessionKeyBindings for Bindings {
         }
     }
 }
+
+/// The keys Bcode takes from the browser. Every other combination keeps its meaning in a page:
+/// paste, copy, reload, the address bar.
+#[derive(Default)]
+pub struct CapturedKeys {
+    /// Scope and stroke of every binding the browser surface supports; `None` without a policy.
+    bound: Option<BTreeSet<(String, BrowserStroke)>>,
+    overrides: BTreeMap<String, Command>,
+}
+impl CapturedKeys {
+    /// [`Self::captures`] of a bridge key event; anything else stays with the browser.
+    pub fn captures_event(&self, json: &str, owner: &InputOwner) -> bool {
+        BrowserInput::decode(json, 1024)
+            .and_then(|input| input.normalize(0, |_, _| None))
+            .is_ok_and(|input| {
+                matches!(input.events.as_slice(),
+                    [bmux_tui::event::Event::Key(key)] if self.captures(*key, owner))
+            })
+    }
+
+    /// Whether `key` is taken from the browser while `owner` receives the input.
+    pub fn captures(&self, key: KeyStroke, owner: &InputOwner) -> bool {
+        // The browser would edit its hidden input element with these, whatever the modifiers, and
+        // the bridge would read that as a plain key: Ctrl+Enter must not become a submission.
+        if matches!(
+            key.key,
+            KeyCode::Enter | KeyCode::Backspace | KeyCode::Delete
+        ) {
+            return true;
+        }
+        let modifiers = key.modifiers;
+        if !modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.super_key
+            && matches!(
+                key.key,
+                KeyCode::Tab
+                    | KeyCode::Escape
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+            )
+        {
+            return true;
+        }
+        let Some(bound) = &self.bound else {
+            return unconfigured_command(&self.overrides, key).map_or_else(
+                || {
+                    composer_policy()
+                        .keyboard
+                        .keymap
+                        .command_for_key(key)
+                        .is_some()
+                },
+                |command| !matches!(command, Command::Ignore),
+            );
+        };
+        let stroke = BrowserStroke::from_key(key);
+        let scopes: &[&str] = match owner {
+            InputOwner::Composer => &["chat"],
+            // Editing keys do nothing in the dialog, but they are still pressed as it appears:
+            // Alt+Left must not leave the page then.
+            InputOwner::Permission { .. } => &["permission", "chat"],
+            // The chat keymap can move the focus to the question.
+            InputOwner::Question { .. } => &["question", "question.text", "chat"],
+        };
+        scopes
+            .iter()
+            .any(|scope| bound.contains(&((*scope).to_owned(), stroke.clone())))
+    }
+}
+
+/// Whether the browser surface does something for `binding` of `scope`.
+fn supported(scope: &str, binding: &BrowserResolvedBinding) -> bool {
+    match (scope, binding) {
+        (_, BrowserResolvedBinding::Ignored) => false,
+        ("chat", BrowserResolvedBinding::Host { action }) => host_command(action).is_some(),
+        ("chat", _) => true,
+        ("permission", BrowserResolvedBinding::Host { action }) => {
+            host_permission_action(action).is_some()
+        }
+        ("question" | "question.text", BrowserResolvedBinding::Host { action }) => {
+            action.starts_with("question.") || action.starts_with("tui.control.")
+        }
+        _ => false,
+    }
+}
+
+/// The composer command of a host action; `None` when the browser has no such capability.
+fn host_command(action: &str) -> Option<Command> {
+    Some(match action {
+        "tui.input.submitSteering" => Command::Submit,
+        "tui.input.newline" => Command::Newline,
+        "transcript.pageUp" => Command::PageUp,
+        "transcript.pageDown" => Command::PageDown,
+        "transcript.bottom" => Command::Latest,
+        "tui.transcript.copySelection" => Command::Copy,
+        "app.interrupt" => Command::CancelTurn,
+        "tui.interaction.focusActive" => Command::FocusInteraction,
+        _ => return None,
+    })
+}
+
+fn host_permission_action(action: &str) -> Option<Action> {
+    Some(match action {
+        "app.permission.approve" => Action::PermissionApprove,
+        "app.permission.deny" => Action::PermissionDeny,
+        "tui.select.previous" => Action::SelectUp,
+        "tui.select.next" => Action::SelectDown,
+        "tui.select.confirm" => Action::SelectConfirm,
+        "tui.select.cancel" => Action::SelectCancel,
+        _ => return None,
+    })
+}
+
+/// The command of a key while no presentation policy is installed.
+fn unconfigured_command(overrides: &BTreeMap<String, Command>, key: KeyStroke) -> Option<Command> {
+    if let Some(command) = overrides.get(&key_name(key)) {
+        return Some(*command);
+    }
+    match key.key {
+        KeyCode::Enter if key.modifiers.shift => Some(Command::Newline),
+        KeyCode::Enter if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.super_key => {
+            Some(Command::Submit)
+        }
+        KeyCode::PageUp => Some(Command::PageUp),
+        KeyCode::PageDown => Some(Command::PageDown),
+        KeyCode::Char('c' | 'C') if key.modifiers.ctrl && key.modifiers.shift => {
+            Some(Command::Copy)
+        }
+        _ => None,
+    }
+}
+
 fn key_name(key: KeyStroke) -> String {
     let mut result = String::new();
     if key.modifiers.ctrl {

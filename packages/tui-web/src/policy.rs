@@ -181,7 +181,7 @@ pub struct BrowserMultiTap {
     pub window_ms: u64,
 }
 /// Browser bridge key identity with explicit modifiers.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 // Wire-level keyboard modifiers are independent bits and may be combined.
 #[allow(clippy::struct_excessive_bools)]

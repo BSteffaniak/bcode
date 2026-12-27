@@ -18,16 +18,18 @@ function response(chunks, headers = {}) {
 }
 const jsonResponse = value => response([new TextEncoder().encode(JSON.stringify(value))]);
 const tick = () => new Promise(resolve => setImmediate(resolve));
+// Input and what it starts run outside the refresh: let them finish.
+const settle = async (ticks = 30) => { for (let index = 0; index < ticks; index++) await tick(); };
 const SESSION = '00000000-0000-4000-8000-000000000001';
 const ID = '00000000-0000-4000-8000-000000000002';
 
 // Host contract double only: native semantic validation and real Canvas/browser
 // behavior require their owning native tests and packaged browser smoke harness.
-async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signal, capabilities = {}, intents = [], visualReferences, acceptVisual, feed, document, policyRevision, pages } = {}) {
+async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signal, capabilities = {}, intents = [], visualReferences, acceptVisual, feed, document, policyRevision, pages, context = { value: 'composer' }, selection = {}, enterSubmits = false } = {}) {
   const calls = [], errors = [], results = [], accessibility = [], instances = [], bodies = [], states = [], semantics = [];
   let callbacks;
   class BrowserSession {
-    constructor() { this.draft = ''; this.pending = null; this.epoch = null; this.active = false; this.freed = false; instances.push(this); }
+    constructor() { this.contexts = []; this.draft = ''; this.pending = null; this.epoch = null; this.active = false; this.freed = false; instances.push(this); }
     check() { assert.equal(this.active, false); assert.equal(this.freed, false); }
     configure_bindings() { this.check(); if (fault === 'configure') throw new Error('configure failed'); }
     take_clipboard() { this.check(); return null; }
@@ -62,22 +64,41 @@ async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signa
     accept_image(bytes, width, height) { this.check(); calls.push('image'); return bytes.length === width * height * 4; }
     prepare_artifact(item, reference, offset, length) { this.check(); return `{"session_id":"${SESSION}","epoch":"${ID}","revision":18446744073709551615,"observation":${JSON.stringify(this.epoch)},"item_id":${JSON.stringify(item)},"reference_key":${JSON.stringify(reference)},"offset":${offset},"length":${length}}`; }
     accept_history(json, direction) { this.check(); calls.push(`history:${direction}`); this.accept_snapshot(json); }
-    input(json) { this.check(); const event = JSON.parse(json); calls.push(`input:${event.type ?? 'test'}`); if (event.text) this.draft = event.text; return event.submit === true; }
+    input(json, context) {
+      this.check(); const event = JSON.parse(json); calls.push(`input:${event.type ?? 'test'}`); this.contexts.push(context);
+      if (event.type === 'text' || event.type === 'paste') this.draft += event.text;
+      else if (event.text) this.draft = event.text;
+      return event.submit === true || event.key === 'Enter' && enterSubmits && this.draft.trim() !== '';
+    }
+    delete_selection(context) { this.check(); assert.equal(context, 'composer'); calls.push('cut'); }
+    input_context() { this.check(); return context.value; }
+    captures_key(json) { this.check(); const key = JSON.parse(json); return key.ctrl === true && key.key === 'k'; }
+    selection() { this.check(); return selection.value == null ? undefined : JSON.stringify(selection.value); }
+    detach_draft() { this.check(); this.detached = this.draft; this.draft = ''; }
+    restore_draft() { this.check(); if (this.draft === '') this.draft = this.detached ?? ''; this.detached = undefined; }
     async present() { this.check(); this.active = true; await tick(); this.active = false; calls.push('present'); return fault !== 'uncommitted'; }
     retry_submission() { this.check(); return this.pending; }
-    prepare_submission(identity) { this.check(); this.pending = JSON.stringify({ session_id: SESSION, submission_id: identity, text: this.draft, placement: 'steering' }); return this.pending; }
+    prepare_submission(identity) { this.check(); assert.notEqual(this.draft.trim(), '', 'message must not be empty'); this.pending = JSON.stringify({ session_id: SESSION, submission_id: identity, text: this.draft, placement: 'steering' }); return this.pending; }
     submission_needs_preparation() { this.check(); return capabilities.managedPreparation === true && !JSON.parse(this.pending).prepared; }
     accept_submission_preparation(json) {
       this.check(); const response = JSON.parse(json);
+      if (response.outcome?.type === 'too_long') {
+        // What Rust does with a message whose preparation exceeds the request limit.
+        this.pending = null; this.draft = [this.detached, this.draft].filter(Boolean).join('\n\n'); this.detached = undefined;
+        intents.push({ type: 'unavailable', message: 'too long' });
+        return false;
+      }
       if (response.outcome?.type !== 'submission_prepared') throw new Error('invalid preparation');
       const pending = JSON.parse(this.pending);
       pending.managed = response.outcome.managed; pending.prepared = true;
       this.pending = JSON.stringify(pending); calls.push('native-prepared');
+      return true;
     }
     settle_submission(json) {
       this.check(); const receipt = JSON.parse(json);
       if (receipt.submission_id !== JSON.parse(this.pending).submission_id) throw new Error('unmatched receipt');
       if (this.draft === JSON.parse(this.pending).text) this.draft = '';
+      this.detached = undefined;
       this.pending = null; calls.push('settled');
     }
     take_intents() { this.check(); return JSON.stringify(intents.splice(0, 16)); }
@@ -100,7 +121,7 @@ async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signa
     export_recovery() {
       this.check();
       // Same envelope shape as SessionSurface/WASM; editor buffer is owned by Rust.
-      return JSON.stringify({ schema_version: 1, editor: { text: this.draft }, submission: JSON.stringify({ schema_version: 1, session: SESSION, pending: this.pending === null ? null : JSON.parse(this.pending) }) });
+      return JSON.stringify({ schema_version: 1, editor: { text: this.draft || this.detached || '' }, submission: JSON.stringify({ schema_version: 1, session: SESSION, pending: this.pending === null ? null : JSON.parse(this.pending) }) });
     }
     restore_recovery(json) {
       this.check(); const state = JSON.parse(json); assert.equal(state.schema_version, 1);
@@ -142,7 +163,8 @@ async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signa
   const window = { performance: { now: () => 1234.9 }, location: { origin: 'https://ui.example' }, crypto: { randomUUID: () => ID }, setTimeout, clearTimeout,
     ...(pages ? { addEventListener(type, callback) { listeners[type] = callback; } } : {}) };
   if (policyRevision !== undefined) BrowserSession.prototype.policy_revision = function () { this.check(); return policyRevision; };
-  const canvas = { id: 'canvas' }, container = { ownerDocument: Object.assign(document ?? {}, { defaultView: window }), append() {}, after(panel) { pages?.panels?.push(panel); } };
+  const canvas = { id: 'canvas' }, container = { ownerDocument: Object.assign(document ?? {}, { defaultView: window }), append() {},
+    addEventListener(type, callback) { listeners[type] = callback; }, after(panel) { pages?.panels?.push(panel); } };
   const mounting = mountBrowserSession({
     wasm: { BrowserSession }, container, canvas, sessionId: SESSION, token: 'private-launch', recoveryState,
     requestTimeoutMs: timeout, pollMs: 60000, signal, capabilities, onError: message => errors.push(message), onBackendResult: result => results.push(result),
@@ -222,17 +244,16 @@ test('backend origins require explicit consent and secure transport', () => {
   for (const origin of ['https://user:pass@ui.example', 'https://ui.example/path', 'http://remote.example', 'file:///']) assert.throws(() => backendBase(origin, location));
 });
 
-test('Bcode bridge captures modified commands for the effective Rust keymap', async () => {
+test('the bridge captures only the combinations that Rust has a command for', async () => {
   const f = await fixture();
   const host = await f.mounting;
   const capture = f.callbacks.isCapturedKey;
-  assert.equal(capture({key: 'Enter', ctrlKey: true}), true);
-  assert.equal(capture({key: 'x', ctrlKey: true, altKey: true}), true);
-  assert.equal(capture({key: 'k', metaKey: true}), true);
-  assert.equal(capture({key: 'ArrowLeft'}), true);
-  assert.equal(capture({key: 'a'}), false);
-  assert.equal(capture({key: 'x'.repeat(65), ctrlKey: true}), false);
+  assert.equal(capture({ key: 'k', ctrlKey: true }), true);
+  assert.equal(capture({ key: 'v', ctrlKey: true }), false);
+  assert.equal(capture({ key: 'r', metaKey: true }), false);
+  assert.equal(capture({ key: 'x'.repeat(65), ctrlKey: true }), false);
   await host.dispose();
+  assert.equal(capture({ key: 'k', ctrlKey: true }), false);
 });
 
 test('ambiguous retries use exact payload and only matched receipt clears draft', async () => {
@@ -245,7 +266,7 @@ test('ambiguous retries use exact payload and only matched receipt clears draft'
   } });
   const host = await f.mounting;
   f.callbacks.onInput({ text: 'draft 🦀', submit: true });
-  await host.refresh();
+  await settle(); await host.refresh();
   await assert.rejects(host.retrySubmission(), /unmatched/);
   await host.retrySubmission();
   assert.equal(new Set(f.bodies).size, 1); assert.equal(f.bodies.length, 3);
@@ -260,9 +281,9 @@ test('epoch remount preserves draft and unresolved submission with a fresh obser
   let epoch = 'first';
   const f = await fixture({ fetch: async (_, options) => options.body ? Promise.reject(new Error('ambiguous')) : jsonResponse({ epoch }) });
   const host = await f.mounting;
-  f.callbacks.onInput({ text: 'original', submit: true }); await host.refresh();
+  f.callbacks.onInput({ text: 'original', submit: true }); await settle(); await host.refresh();
   const exact = f.instances[0].pending;
-  f.callbacks.onInput({ text: 'newer draft' }); await host.refresh();
+  f.callbacks.onInput({ text: 'newer draft' }); await settle(); await host.refresh();
   epoch = 'restarted'; await host.refresh();
   assert.equal(f.instances.length, 2); assert.equal(f.instances[0].freed, true);
   assert.equal(f.instances[1].draft, 'newer draft'); assert.equal(f.instances[1].pending, exact);
@@ -288,7 +309,7 @@ test('managed preparation is retained before dispatch and ambiguous retry never 
   } });
   const host = await f.mounting;
   f.callbacks.onInput({ text: 'native input', submit: true });
-  await host.refresh();
+  await settle(); await host.refresh();
   assert.equal(prepares, 1); assert.equal(sends, 1);
   assert.equal(JSON.parse(f.instances[0].pending).managed.captured, 'generation-3-attempt-1');
   assert.ok(f.recoveryState.value.includes('generation-3-attempt-1'));
@@ -302,7 +323,7 @@ test('deadlines release stalled fetches and visible errors retain pending submis
   const f = await fixture({ timeout: 10, fetch: async (_, options) => options.body ? new Promise(() => {}) : jsonResponse({ epoch: 'first' }) });
   const host = await f.mounting;
   f.callbacks.onInput({ text: 'draft', submit: true });
-  await host.refresh();
+  await settle(); await host.refresh();
   assert.ok(f.instances[0].pending); assert.ok(f.errors.length > 0);
   await host.dispose();
 });
@@ -338,7 +359,7 @@ test('queued pointer coordinates cannot target a newer committed output', async 
   assert.ok(f.callbacks.mapPoint({ x: 1, y: 1 }));
   f.callbacks.onInput({ type: 'text', text: 'changes output' });
   f.callbacks.onInput({ type: 'pointer', action: 'down', x: 1, y: 1 });
-  await host.refresh();
+  await settle(); await host.refresh();
   assert.equal(f.calls.includes('input:pointer'), false);
   assert.ok(f.calls.includes('cancel'));
   await host.dispose();
@@ -355,7 +376,7 @@ test('external lifetime abort cancels an initializing mount', async () => {
 test('backend JSON error envelopes are visible without clearing recovery', async () => {
   const f = await fixture({ fetch: async (_, options) => jsonResponse(options.body ? { schema_version: 1, error: 'submission_outcome_unknown' } : { epoch: 'first' }) });
   const host = await f.mounting;
-  f.callbacks.onInput({ text: 'retain me', submit: true }); await host.refresh();
+  f.callbacks.onInput({ text: 'retain me', submit: true }); await settle(); await host.refresh();
   assert.ok(f.errors.length > 0); assert.ok(f.instances[0].pending);
   await host.dispose();
 });
@@ -526,7 +547,7 @@ test('input updates bridge from committed metadata and retired history intents f
   const paths = [];
   const f = await fixture({ intents, fetch: async (url) => { paths.push(url.pathname); return jsonResponse({ epoch: 'first' }); } });
   const host = await f.mounting;
-  f.callbacks.onInput({ type: 'key' }); await host.refresh();
+  f.callbacks.onInput({ type: 'key' }); await settle(); await host.refresh();
   assert.equal(paths.filter(path => path.includes('/history')).length, 0, 'the engine pages history itself');
   assert.ok(f.errors.length > 0);
   assert.equal(f.accessibility.at(-1).label, 'Committed session');
@@ -542,9 +563,9 @@ test('input dispatches safe control intent and never assumes platform capabiliti
     return jsonResponse({ epoch: 'first' });
   } });
   const host = await f.mounting;
-  f.callbacks.onInput({ type: 'key' }); await host.refresh(); assert.equal(controls, 1);
+  f.callbacks.onInput({ type: 'key' }); await settle(); await host.refresh(); assert.equal(controls, 1);
   intents.push({ type: 'navigate', url: 'https://example.com' });
-  f.callbacks.onInput({ type: 'key' }); await host.refresh(); assert.ok(f.errors.length);
+  f.callbacks.onInput({ type: 'key' }); await settle(); await host.refresh(); assert.ok(f.errors.length);
   await host.dispose();
 });
 
@@ -552,10 +573,10 @@ test('navigation and clipboard intents use injected authority and reject unsafe 
   const opened = [], copied = [], intents = [{ type: 'navigate', url: 'https://example.com/page' }, { type: 'clipboard', text: 'selection' }];
   const f = await fixture({ intents, capabilities: { navigate: url => opened.push(url), writeClipboard: text => copied.push(text) } });
   const host = await f.mounting;
-  f.callbacks.onInput({ type: 'key' }); await host.refresh();
+  f.callbacks.onInput({ type: 'key' }); await settle(); await host.refresh();
   assert.deepEqual(opened, ['https://example.com/page']); assert.deepEqual(copied, ['selection']);
   intents.push({ type: 'navigate', url: 'javascript:alert(1)' });
-  f.callbacks.onInput({ type: 'key' }); await host.refresh();
+  f.callbacks.onInput({ type: 'key' }); await settle(); await host.refresh();
   assert.equal(opened.length, 1); assert.ok(f.errors.length);
   await host.dispose();
 });
@@ -583,11 +604,11 @@ test('ordinary submit never replays an unresolved operation and recovery exposes
   const host = await f.mounting;
   try {
     f.callbacks.onInput({ text: 'retained', submit: true });
-    await host.refresh();
+    await settle(); await host.refresh();
     assert.equal(attempts, 1);
     assert.equal(f.states.at(-1).unresolvedSubmission, true);
     f.callbacks.onInput({ submit: true });
-    await host.refresh();
+    await settle(); await host.refresh();
     assert.equal(attempts, 1);
     await assert.rejects(host.retrySubmission());
     assert.equal(attempts, 2);
@@ -683,24 +704,360 @@ test('artifact image decoder accepts bounded raster only and releases resources'
   assert.equal(closed,2);
 });
 
-test('queued keyboard input cannot activate a replacement canonical control', async () => {
-  let release;
-  const gate = new Promise(resolve => { release = resolve; });
-  let reads = 0;
-  const f = await fixture({ fetch: async () => {
-    if (++reads === 2) await gate;
-    return jsonResponse({ epoch: 'first', revision: reads });
+/** A fetch whose snapshot answers wait while `slow` is set, and whose submissions wait for `answer`. */
+function slowBackend() {
+  const waiting = [], submissions = [];
+  let revision = 0;
+  return {
+    slow: false, waiting, submissions,
+    release() { this.slow = false; for (const resolve of waiting.splice(0)) resolve(); },
+    async fetch(url, options) {
+      if (url.pathname.endsWith('/submit-message')) {
+        return await new Promise((resolve, reject) => submissions.push({
+          body: JSON.parse(options.body), reject,
+          answer: () => resolve(jsonResponse({ submission_id: ID })),
+        }));
+      }
+      if (this.slow) await new Promise(resolve => waiting.push(resolve));
+      return jsonResponse({ epoch: 'first', revision: ++revision });
+    },
+  };
+}
+
+test('typing, composition and paste are applied in order while a refresh is slow', async () => {
+  const backend = slowBackend();
+  const f = await fixture({ fetch: (...request) => backend.fetch(...request) });
+  const host = await f.mounting;
+  try {
+    backend.slow = true;
+    const refresh = host.refresh();
+    await tick();
+    assert.equal(backend.waiting.length, 1);
+    for (const letter of 'before ') f.callbacks.onInput({ type: 'text', text: letter });
+    f.callbacks.onInput({ type: 'paste', text: 'pasted ' });
+    f.callbacks.onInput({ type: 'text', text: '日本' });
+    await settle();
+    assert.equal(f.instances[0].draft, 'before pasted 日本', 'the answer is not awaited');
+    // What was typed for one observation is not stale after the next.
+    f.callbacks.onInput({ type: 'text', text: ' after' });
+    backend.release();
+    f.callbacks.onInput({ type: 'text', text: '!' });
+    await refresh;
+    await settle();
+    assert.equal(f.instances[0].draft, 'before pasted 日本 after!');
+    assert.deepEqual(f.errors, []);
+  } finally { backend.release(); await host.dispose(); }
+});
+
+test('typing during a stream loses nothing, however many frames it presents', async () => {
+  const feed = { claims: [], pages: [] };
+  let batches = 0;
+  const f = await fixture({ feed, fetch: async url => {
+    if (url.pathname.endsWith('/live')) {
+      if (++batches > 200) return new Promise(() => {});
+      return jsonResponse({ continuity: 'continuous', cursor: batches });
+    }
+    return jsonResponse({ epoch: 'first' });
   } });
   const host = await f.mounting;
   try {
+    let expected = '';
+    for (let index = 0; index < 300; index++) {
+      const text = `${index} `;
+      expected += text;
+      f.callbacks.onInput({ type: index % 7 ? 'text' : 'paste', text });
+      if (index % 5 === 0) await tick();
+    }
+    for (let index = 0; index < 200 && f.instances[0].draft !== expected; index++) await settle(5);
+    assert.equal(f.instances[0].draft, expected);
+    assert.ok(batches > 1);
+    assert.deepEqual(f.errors, []);
+  } finally { await host.dispose(); }
+});
+
+test('only input with a position is stale after another frame', async () => {
+  const f = await fixture(); const host = await f.mounting;
+  try {
     const refresh = host.refresh();
-    await tick();
-    f.callbacks.onInput({ type:'key', key:'Enter', code:'Enter' });
+    f.callbacks.onInput({ type: 'pointer', action: 'down' });
+    f.callbacks.onInput({ type: 'wheel' });
+    f.calls.length = 0;
+    f.callbacks.onInput({ type: 'key', key: 'Enter', code: 'Enter' });
+    // Occupies the queue ahead of the input, as a stream does.
+    f.callbacks.onResize({ width: 180, height: 90, device_pixel_ratio: 1 });
+    await refresh;
+    await settle();
+    assert.equal(f.calls.filter(call => call === 'input:key').length, 1);
+    assert.ok(!f.calls.includes('input:pointer') && !f.calls.includes('input:wheel'), 'both were mapped against a replaced frame');
+    f.callbacks.onInput({ type: 'pointer', action: 'down' });
+    f.callbacks.onInput({ type: 'wheel' });
+    await settle();
+    assert.equal(f.calls.filter(call => call === 'input:pointer').length, 1);
+    assert.ok(!f.calls.includes('input:wheel'), 'the click changed the frame');
+  } finally { await host.dispose(); }
+});
+
+test('input names what was shown when it was made, which Rust fences dialogs with', async () => {
+  const backend = slowBackend(), context = { value: 'composer' };
+  const f = await fixture({ context, fetch: (...request) => backend.fetch(...request) });
+  const host = await f.mounting;
+  try {
+    const session = f.instances[0], present = session.present;
+    let release, entered;
+    const painted = new Promise(resolve => { release = resolve; });
+    const painting = new Promise(resolve => { entered = resolve; });
+    session.present = async () => { entered(); await painted; context.value = 'dialog'; return true; };
+    const refresh = host.refresh();
+    await painting;
+    // The dialog is being painted: the reader still sees the composer.
+    f.callbacks.onInput({ type: 'key', key: 'Enter', code: 'Enter' });
+    session.present = present;
     release();
     await refresh;
+    f.callbacks.onInput({ type: 'key', key: 'Enter', code: 'Enter' });
+    await settle();
+    assert.deepEqual(session.contexts, ['composer', 'dialog']);
+  } finally { await host.dispose(); }
+});
+
+test('typing goes on while a message is sent, and the next one waits for it', async () => {
+  const backend = slowBackend();
+  const f = await fixture({ enterSubmits: true, fetch: (...request) => backend.fetch(...request) });
+  const host = await f.mounting;
+  const enter = { type: 'key', key: 'Enter', code: 'Enter' };
+  try {
+    f.callbacks.onInput({ type: 'text', text: 'first' });
+    f.callbacks.onInput(enter);
+    f.callbacks.onInput({ type: 'text', text: 'second' });
+    await settle();
+    assert.equal(backend.submissions.length, 1);
+    assert.equal(backend.submissions[0].body.text, 'first');
+    assert.equal(f.instances[0].draft, 'second');
+    f.callbacks.onInput(enter);
+    f.callbacks.onInput({ type: 'text', text: 'third' });
+    await settle();
+    assert.equal(backend.submissions.length, 1, 'one at a time');
+    assert.equal(f.instances[0].draft, 'second', 'what follows Enter waits with it');
+    backend.submissions[0].answer();
+    await settle(60);
+    assert.equal(backend.submissions.length, 2);
+    assert.equal(backend.submissions[1].body.text, 'second');
+    assert.equal(f.instances[0].draft, 'third');
+    // A failure returns nothing to a composer that holds the next draft; the retry is offered.
+    backend.submissions[1].reject(new Error('offline'));
+    await settle();
+    assert.equal(f.instances[0].draft, 'third');
+    assert.equal(f.states.at(-1).unresolvedSubmission, true);
+    assert.ok(f.errors.length);
+  } finally { await host.dispose(); }
+});
+
+test('a message found too long by its preparation is a draft again and the next one is not sent', async () => {
+  let answer, sends = 0, tooLong = true;
+  const f = await fixture({ enterSubmits: true, intents: [], capabilities: { managedPreparation: true }, fetch: async (url, options) => {
+    if (!options.body) return jsonResponse({ epoch: 'first' });
+    if (url.pathname.endsWith('/prepare-submission')) {
+      if (!tooLong) return jsonResponse({ outcome: { type: 'submission_prepared', managed: {} } });
+      return await new Promise(resolve => { answer = () => resolve(jsonResponse({ outcome: { type: 'too_long' } })); });
+    }
+    sends++;
+    return jsonResponse({ submission_id: ID });
+  } });
+  const host = await f.mounting;
+  const session = f.instances[0], enter = { type: 'key', key: 'Enter', code: 'Enter' };
+  try {
+    f.callbacks.onInput({ type: 'text', text: 'long' });
+    f.callbacks.onInput(enter);
+    await settle();
+    f.callbacks.onInput({ type: 'text', text: 'next' });
+    f.callbacks.onInput(enter);
+    await settle();
+    answer();
+    await settle(60);
+    assert.equal(sends, 0);
+    assert.equal(session.pending, null);
+    assert.equal(session.draft, 'long\n\nnext');
+    assert.deepEqual(f.errors, ['too long']);
+    assert.equal(JSON.parse(f.recoveryState.value).editor.text, 'long\n\nnext');
+    assert.equal(f.states.at(-1).unresolvedSubmission, false);
+    // Enter works again.
+    tooLong = false;
+    session.draft = 'short';
+    f.callbacks.onInput(enter);
+    await settle(60);
+    assert.equal(sends, 1);
+    assert.equal(session.draft, '');
+  } finally { await host.dispose(); }
+});
+
+test('an answer reaches the backend although its frame fails, and although it is full of quotes', async () => {
+  const action = { type: 'interaction', interaction_id: 'q', input: { type: 'change', value: '"'.repeat(31000) } };
+  const intents = [], controls = [];
+  const f = await fixture({ intents, fetch: async (url, options) => {
+    if (url.pathname.endsWith('/control')) {
+      controls.push(JSON.parse(options.body).action);
+      return jsonResponse({ schema_version: 1, outcome: { type: 'none' } });
+    }
+    return jsonResponse({ epoch: 'first' });
+  } });
+  const host = await f.mounting;
+  try {
+    const session = f.instances[0], present = session.present;
+    session.present = async () => { session.present = present; throw new Error('output failed'); };
+    intents.push({ type: 'control', action_json: JSON.stringify(action) });
+    f.callbacks.onInput({ type: 'key', key: 'x', code: 'KeyX' });
+    await settle(60);
+    assert.deepEqual(controls, [action]);
+    assert.ok(f.errors.length, 'the frame is still reported');
+    f.callbacks.onInput({ type: 'text', text: 'on' });
+    await settle();
+    assert.equal(session.draft, 'on');
+  } finally { await host.dispose(); }
+});
+
+test('input waits for the answer of a dialog, then goes on in order', async () => {
+  let answer;
+  const action = { type: 'interaction', interaction_id: 'q', input: { type: 'submit' } };
+  const f = await fixture({ intents: [], fetch: async (url, options) => {
+    if (url.pathname.endsWith('/control')) {
+      return await new Promise(resolve => { answer = () => resolve(jsonResponse({ schema_version: 1, outcome: { type: 'none' } })); });
+    }
+    return jsonResponse(options.body ? { submission_id: ID } : { epoch: 'first' });
+  } });
+  const host = await f.mounting;
+  try {
+    const session = f.instances[0];
+    let sent = false;
+    session.take_intents = () => {
+      if (sent) return '[]';
+      sent = true;
+      return JSON.stringify([{ type: 'control', action_json: JSON.stringify(action) }]);
+    };
+    f.callbacks.onInput({ type: 'text', text: 'a' });
+    f.callbacks.onInput({ type: 'key', key: 'Enter', code: 'Enter' });
+    await settle();
+    const held = f.calls.filter(call => call.startsWith('input:')).length;
+    f.callbacks.onInput({ type: 'text', text: 'b' });
+    await settle();
+    assert.equal(f.calls.filter(call => call.startsWith('input:')).length, held);
+    answer();
+    await settle(60);
+    assert.equal(session.draft, 'ab');
+  } finally { await host.dispose(); }
+});
+
+test('the copy and cut commands of the browser take the selection of the last frame at once', async () => {
+  const context = { value: 'composer' }, selection = { value: { text: 'selected', editable: false } };
+  const f = await fixture({ context, selection });
+  const host = await f.mounting;
+  const command = type => {
+    const event = { type, data: {}, prevented: false, preventDefault() { this.prevented = true; } };
+    event.clipboardData = { setData(kind, text) { event.data[kind] = text; } };
+    f.listeners[type](event);
+    return [event.data['text/plain'], event.prevented];
+  };
+  const cuts = () => f.calls.filter(call => call === 'cut').length;
+  try {
+    assert.deepEqual(command('copy'), ['selected', true]);
+    assert.deepEqual(command('cut'), [undefined, false], 'the transcript stays');
+    selection.value = { text: 'x'.repeat(100_000), editable: true };
+    assert.deepEqual(command('copy'), ['selected', true], 'what is shown');
     await host.refresh();
-    assert.equal(f.calls.filter(call => call === 'input:key').length, 0);
+    assert.equal(command('copy')[0].length, 100_000);
+    assert.equal(cuts(), 0);
+    assert.equal(command('cut')[0].length, 100_000);
+    assert.deepEqual(command('cut'), [undefined, false], 'the first one still waits');
+    await settle();
+    assert.equal(cuts(), 1);
+    selection.value = null;
+    await host.refresh();
+    assert.deepEqual(command('copy'), [undefined, false]);
+    assert.deepEqual(f.errors, []);
+  } finally { await host.dispose(); }
+});
+
+test('a failing recovery export fails nothing else and is reported once', async () => {
+  const recoveryState = {};
+  const f = await fixture({ recoveryState, enterSubmits: true }); const host = await f.mounting;
+  try {
+    f.callbacks.onInput({ type: 'text', text: 'kept' });
+    await settle();
+    const session = f.instances[0], kept = recoveryState.value, exporting = session.export_recovery;
+    assert.equal(JSON.parse(kept).editor.text, 'kept');
+    session.export_recovery = () => { throw new Error('too large'); };
+    const accepted = () => f.calls.filter(call => call === 'accept:first').length;
+    const before = accepted();
+    await host.refresh(); await host.refresh();
+    assert.equal(accepted(), before + 2);
+    f.callbacks.onInput({ type: 'text', text: ' and sent' });
+    f.callbacks.onInput({ type: 'key', key: 'Enter', code: 'Enter' });
+    await settle();
+    assert.ok(f.calls.includes('settled'));
+    assert.equal(f.errors.length, 1);
+    assert.match(f.errors[0], /draft cannot be kept/);
+    assert.equal(recoveryState.value, kept);
+    session.export_recovery = exporting;
+    await host.refresh();
+    assert.notEqual(recoveryState.value, kept);
+  } finally { await host.dispose(); }
+});
+
+// Holds the input behind a second message until the first is sent.
+async function heldInput() {
+  let release;
+  const sent = new Promise(resolve => { release = resolve; });
+  const f = await fixture({ enterSubmits: true, fetch: async (url, options) => {
+    if (options.body) await sent;
+    return jsonResponse(options.body ? { submission_id: ID } : { epoch: 'first' });
+  } });
+  const host = await f.mounting, enter = { type: 'key', key: 'Enter', code: 'Enter' };
+  for (const text of ['one', 'two']) {
+    f.callbacks.onInput({ type: 'text', text });
+    f.callbacks.onInput(enter);
+  }
+  await settle();
+  assert.equal(f.instances[0].draft, 'two');
+  return { f, host, enter, release };
+}
+
+test('pointer events never take the place of keys, text and focus', async () => {
+  const { f, host, enter, release } = await heldInput();
+  try {
+    f.calls.length = 0;
+    for (let index = 0; index < 1000; index++) {
+      f.callbacks.onInput({ type: 'pointer', action: 'move', x: index, y: 0, button: 0, buttons: 0 });
+      f.callbacks.onInput({ type: 'wheel', x: 0, y: 0, delta_x: 0, delta_y: 1 });
+      if (index % 100 === 0) f.callbacks.onInput({ type: 'text', text: String(index / 100) });
+    }
+    f.callbacks.onInput({ type: 'focus', focused: false });
+    f.callbacks.onInput({ type: 'paste', text: '!' });
+    f.callbacks.onInput(enter);
+    assert.deepEqual(f.errors, []);
+    release();
+    await settle(200);
+    assert.deepEqual(f.bodies.map(body => JSON.parse(body).text), ['one', 'two', '0123456789!']);
+    assert.ok(f.calls.includes('input:focus'));
+    assert.ok(!f.calls.includes('input:wheel'), 'the frame they belong to is gone');
+    assert.deepEqual(f.errors, []);
   } finally { release(); await host.dispose(); }
+});
+
+test('waiting keys share one frame', async () => {
+  const f = await fixture(); const host = await f.mounting;
+  try {
+    const session = f.instances[0], present = session.present;
+    let release, frames = 0;
+    const painted = new Promise(resolve => { release = resolve; });
+    session.present = async () => { if (++frames === 1) await painted; return true; };
+    f.callbacks.onInput({ type: 'key', key: 'Backspace', code: 'Backspace' });
+    await settle();
+    for (let index = 0; index < 50; index++) f.callbacks.onInput({ type: 'key', key: 'Backspace', code: 'Backspace', repeat: true });
+    release();
+    await settle();
+    assert.equal(f.calls.filter(call => call === 'input:key').length, 51);
+    assert.equal(frames, 2);
+    session.present = present;
+  } finally { await host.dispose(); }
 });
 
 test('artifact port uses fenced requests, exact offsets, bounded bytes and no paths', async () => {
@@ -832,11 +1189,11 @@ test('producer intents use control uncertainty lock with no automatic retry', as
     return jsonResponse({ epoch: 'first' });
   } });
   const host = await f.mounting;
-  f.callbacks.onInput({ type: 'key' }); await host.refresh();
+  f.callbacks.onInput({ type: 'key' }); await settle(); await host.refresh();
   assert.equal(attempts, 1);
   assert.equal(f.states.at(-1).controlUncertain, true);
   intents.push({ type: 'producer', action_json: '{"type":"interaction","input":{"type":"cancel"}}' });
-  f.callbacks.onInput({ type: 'key' }); await host.refresh();
+  f.callbacks.onInput({ type: 'key' }); await settle(); await host.refresh();
   assert.equal(attempts, 1);
   await host.dispose();
 });
@@ -854,7 +1211,7 @@ test('artifact intent constructs exact canonical download request and incrementa
   } });
   const host = await f.mounting;
   try {
-    f.callbacks.onInput({ type: 'key' }); await host.refresh();
+    f.callbacks.onInput({ type: 'key' }); await settle(); await host.refresh();
     assert.ok(consumer);
     const url = new URL(consumer.downloadURL);
     assert.equal(url.pathname, '/api/session-view/artifact/download');
@@ -882,7 +1239,7 @@ test('download preflight suppresses unsafe complete downloads and preserves incr
       fetch: async url => url.pathname.endsWith('/artifact')
         ? jsonResponse({ ...metadata, offset: 0, reference_key: 'r', bytes: [65] }) : jsonResponse({ epoch: 'first' }) });
     const host = await f.mounting;
-    f.callbacks.onInput({ type: 'key' }); await host.refresh();
+    f.callbacks.onInput({ type: 'key' }); await settle(); await host.refresh();
     assert.equal(consumer.downloadURL, undefined);
     assert.match(consumer.downloadUnavailable, /Incremental viewing remains available/);
     assert.equal(typeof consumer.readNext, 'function');
@@ -922,7 +1279,7 @@ test('automatic producer visuals forward opaque exact bytes and redraw only on n
   } });
   const host = await f.mounting;
   try {
-    for (let i = 0; i < 20 && received.length < 3; i++) await tick();
+    await settle(60);
     assert.deepEqual(received, [original, original, original]);
     assert.equal(requests.length, 3);
     for (const body of requests) {
@@ -974,7 +1331,7 @@ test('lease ABI forwards native request verbatim with floored monotonic bigint t
       return jsonResponse({ epoch: 'first' });
     } });
   const host = await f.mounting;
-  for (let i = 0; i < 10 && !receipt; i++) await tick();
+  await settle();
   assert.equal(body, request);
   assert.deepEqual(receipt, { json: original, claim: 'opaque-claim', now: 1234n });
   const paints = f.calls.filter(value => value === 'present').length;
@@ -999,6 +1356,7 @@ test('lease failures release exactly once on transport, rejection, timeout and i
       } });
     const host = await f.mounting;
     for (let i = 0; i < 30 && !f.calls.includes('visual-fail'); i++) await new Promise(resolve => setTimeout(resolve, 2));
+    await settle();
     assert.equal(f.calls.filter(value => value === 'visual-fail').length, 1, mode);
     assert.ok(f.errors.length, mode);
     await host.dispose();

@@ -11,7 +11,7 @@
 //!   item hits (CK4). Any preparation revokes transcript activation until the next commit.
 use bcode_tui_components::permission::{
     decision::{
-        PermissionChoice, PermissionDialogOutcome, PermissionDialogResolution,
+        PermissionAction, PermissionChoice, PermissionDialogOutcome, PermissionDialogResolution,
         PermissionDialogState,
     },
     permission_modal,
@@ -55,6 +55,7 @@ use std::cell::{Cell, RefCell};
 use web_time::Instant;
 
 use crate::SnapshotState;
+use crate::input_context::{InputContext, InputOwner};
 use crate::transcript::BrowserTranscript;
 
 /// Hit id of the latest bar.
@@ -75,6 +76,8 @@ const IDS: SessionUiIds<'static> = SessionUiIds {
 };
 /// Rows one wheel tick scrolls.
 const WHEEL_ROWS: i64 = 3;
+/// Most bytes of a draft, which is what recovery keeps of one.
+const MAX_DRAFT_BYTES: usize = 64 * 1024;
 /// Most visual artifact candidates one discovery pass considers.
 const MAX_VISUAL_CANDIDATES: usize = 64;
 
@@ -145,6 +148,8 @@ struct SelectionDrag {
 pub struct SurfaceState {
     pub(crate) semantic: SnapshotState,
     composer: TextInputState,
+    /// The draft that left the composer with the submission in flight.
+    sent_draft: Option<TextInputState>,
     area: Rect,
     pub(crate) transcript: BrowserTranscript,
     regions: Regions,
@@ -168,7 +173,8 @@ pub struct SurfaceState {
     /// Bumped by every transcript content change (visual discovery fence).
     content_generation: u64,
     permission_inflight: bool,
-    committed_permission: Option<bcode_session_view_models::PermissionView>,
+    /// The committed permission dialog, and whether it asked to confirm a denial.
+    committed_permission: Option<(bcode_session_view_models::PermissionView, bool)>,
     /// Libraries of page frames.
     page_libraries: crate::pages::PageLibraries,
     committed_turn: Option<String>,
@@ -202,6 +208,7 @@ impl SessionSurface {
             inner: SurfaceState {
                 semantic: SnapshotState::new(session)?,
                 composer: TextInputState::new(bmux_text_edit::TextEditBuffer::new()),
+                sent_draft: None,
                 area,
                 transcript: BrowserTranscript::new(session_id),
                 regions: Regions::default(),
@@ -494,13 +501,94 @@ impl SessionSurface {
     /// # Errors
     /// Rejects oversized or malformed bridge input.
     pub fn input(&mut self, json: &str) -> Result<bool, &'static str> {
+        let current = self.inner.input_context();
+        self.input_seen(json, &current)
+    }
+
+    /// [`Self::input`] of an event that was made while `context` was shown, which
+    /// [`Self::input_context`] named then. When something else owns the input by now, keys, text
+    /// and paste never reach it: they go to the composer. What was meant for a dialog only edits
+    /// the draft there; it runs no command.
+    ///
+    /// # Errors
+    /// Rejects oversized or malformed bridge input and contexts.
+    pub fn input_from(&mut self, json: &str, context: &str) -> Result<bool, &'static str> {
+        self.input_seen(json, &InputContext::parse(context)?)
+    }
+
+    /// Remove what [`Self::selection`] called editable while `context` was shown. Nothing happens
+    /// when something else owns the input by now.
+    ///
+    /// # Errors
+    /// Rejects malformed contexts.
+    pub fn delete_selection(&mut self, context: &str) -> Result<(), &'static str> {
+        let owner = InputContext::parse(context)?.owner;
+        if owner != self.inner.input_context().owner {
+            return Ok(());
+        }
+        match owner {
+            // Pasting nothing removes the selection and keeps the cursor in view.
+            InputOwner::Composer => self.inner.paste(""),
+            InputOwner::Question { .. } => {
+                if let Some(intent) = self.inner.question.delete_selection() {
+                    self.inner.push_intent(intent);
+                }
+            }
+            InputOwner::Permission { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// What owns the input in the last committed frame, opaque to the platform.
+    ///
+    /// # Errors
+    /// Returns an error if serialization fails.
+    pub fn input_context(&self) -> Result<String, &'static str> {
+        serde_json::to_string(&self.inner.input_context()).map_err(|_| "invalid input context")
+    }
+
+    /// Whether a bridge key event belongs to a supported command of what owns the input now, and
+    /// is to be taken from the browser. Paste, copy and reload are not, unless they are bound.
+    #[must_use]
+    pub fn captures_key(&self, json: &str) -> bool {
+        let owner = self.inner.input_context().owner;
+        self.captured_keys().captures_event(json, &owner)
+    }
+
+    pub(crate) fn captured_keys(&self) -> crate::bindings::CapturedKeys {
+        self.inner.bindings.captured()
+    }
+
+    fn input_seen(&mut self, json: &str, seen: &InputContext) -> Result<bool, &'static str> {
         let area = self.inner.area;
-        let input = BrowserInput::decode(json, 128 * 1024)
-            .map_err(|_| "invalid browser input")?
+        let input = BrowserInput::decode(json, 128 * 1024).map_err(|_| "invalid browser input")?;
+        let repeat = matches!(input, BrowserInput::Key { repeat: true, .. });
+        let input = input
             .normalize(64 * 1024, |x, y| map_point(area, x, y))
             .map_err(|_| "invalid browser input")?;
         let mut submit = false;
         let mut transcript = false;
+        let current = self.inner.input_context();
+        let same_turn = seen.turn == current.turn;
+        // A key pressed before a permission dialog showed its next step means nothing to that step.
+        if seen.owner != current.owner
+            && seen.owner.same_permission(&current.owner)
+            && matches!(input.events.as_slice(), [Event::Key(_) | Event::Paste(_)])
+        {
+            return Ok(false);
+        }
+        if seen.owner != current.owner
+            && let [event @ (Event::Key(_) | Event::Paste(_))] = input.events.as_slice()
+        {
+            let commands = seen.owner == InputOwner::Composer;
+            if self
+                .inner
+                .edit_draft(event, commands, same_turn, &mut submit)
+            {
+                self.prepare();
+            }
+            return Ok(submit && !repeat && self.admit_submission());
+        }
         for route in self.local.route_input(input) {
             self.inner.bindings.effective.begin_event();
             if let Event::Focus(focus) = route.event {
@@ -518,11 +606,11 @@ impl SessionSurface {
             if let Some(focus) = &route.focus_changed {
                 self.inner.focused_hit = Some(focus.as_str().to_owned());
             }
-            if self.inner.route_question(&route) || route.traversal_consumed {
+            if self.inner.route_question(&route, repeat) || route.traversal_consumed {
                 continue;
             }
             if self.inner.permission.is_some() {
-                self.inner.route_permission(&route);
+                self.inner.route_permission(&route, repeat);
                 continue;
             }
             if route.is_activation()
@@ -538,12 +626,10 @@ impl SessionSurface {
             }
             match route.event {
                 Event::Key(key) => {
-                    transcript |= self.inner.route_key(key, &route, &mut submit);
+                    let latest = route.targets(&bmux_tui::hit::HitId::new(LATEST));
+                    transcript |= self.inner.route_key(key, latest, same_turn, &mut submit);
                 }
-                Event::Paste(text) => {
-                    TextInputControl::new(&session_ui::composer_policy())
-                        .handle_paste(&mut self.inner.composer, &text);
-                }
+                Event::Paste(text) => self.inner.paste(&text),
                 Event::Mouse(mouse)
                     if matches!(
                         mouse.kind,
@@ -575,7 +661,20 @@ impl SessionSurface {
         if transcript {
             self.prepare();
         }
-        Ok(submit)
+        Ok(submit && !repeat && self.admit_submission())
+    }
+
+    /// Whether the draft can be sent. A blank one is ignored, as the draft has just left the
+    /// composer when Enter is pressed twice; one that is too long is refused with a message.
+    fn admit_submission(&mut self) -> bool {
+        if self.draft().trim().is_empty() {
+            return false;
+        }
+        let too_long = self.inner.semantic.submission_too_long(self.draft());
+        if too_long {
+            self.inner.message_too_long();
+        }
+        !too_long
     }
 
     /// Drain bounded application intents; no platform authority is exercised here.
@@ -637,7 +736,7 @@ impl SessionSurface {
                                 .inner
                                 .committed_permission
                                 .as_ref()
-                                .and_then(|permission| {
+                                .and_then(|(permission, _)| {
                                     let index = rest.parse().ok()?;
                                     let mut dialog = PermissionDialogState::new(permission.clone());
                                     dialog.focus_action(index).then(|| dialog.focused_label())
@@ -1238,8 +1337,7 @@ impl SessionSurface {
         if !self.inner.composer.buffer().text().is_empty() {
             return false;
         }
-        TextInputControl::new(&session_ui::composer_policy())
-            .handle_paste(&mut self.inner.composer, text);
+        self.inner.paste(text);
         self.prepare();
         true
     }
@@ -1248,6 +1346,22 @@ impl SessionSurface {
     #[must_use]
     pub fn selected_text(&self) -> Option<String> {
         self.inner.transcript.engine().selected_text()
+    }
+
+    /// What the reader selected, as `{"text","editable"}`: in the editor that owns the input,
+    /// which can also cut it, else in the transcript. `None` without a selection.
+    #[must_use]
+    pub fn selection(&self) -> Option<String> {
+        let editor = match self.inner.input_context().owner {
+            InputOwner::Composer => self.inner.composer.buffer().selected_text(),
+            InputOwner::Question { .. } => self.inner.question.selected_text(),
+            // The dialog covers everything that could be selected.
+            InputOwner::Permission { .. } => return None,
+        }
+        .filter(|text| !text.is_empty());
+        let editable = editor.is_some();
+        let text = editor.or_else(|| self.selected_text())?;
+        Some(serde_json::json!({"text": text, "editable": editable}).to_string())
     }
 
     /// Configure explicit application command overrides (bounded JSON key map). They apply only
@@ -1284,12 +1398,19 @@ impl SessionSurface {
     /// # Errors
     /// Rejects oversized drafts or serialization failures.
     pub fn export_recovery(&self) -> Result<String, &'static str> {
-        if self.draft().len() > 64 * 1024 {
+        // A draft in flight is the one to keep until the next one is begun.
+        let composer = self
+            .inner
+            .sent_draft
+            .as_ref()
+            .filter(|_| self.draft().is_empty())
+            .unwrap_or(&self.inner.composer);
+        if composer.buffer().text().len() > MAX_DRAFT_BYTES {
             return Err("draft exceeds recovery limit");
         }
         serde_json::to_string(&serde_json::json!({
             "schema_version": 1,
-            "editor": self.inner.composer.snapshot()["buffer"],
+            "editor": composer.snapshot()["buffer"],
             "submission": self.inner.semantic.export_recovery()?,
         }))
         .map_err(|_| "invalid surface recovery")
@@ -1317,7 +1438,7 @@ impl SessionSurface {
                 .editor
                 .get("text")
                 .and_then(serde_json::Value::as_str)
-                .is_none_or(|text| text.len() > 64 * 1024)
+                .is_none_or(|text| text.len() > MAX_DRAFT_BYTES)
         {
             return Err("invalid editor recovery");
         }
@@ -1345,6 +1466,60 @@ impl SessionSurface {
         Ok(body)
     }
 
+    /// Take the draft of the prepared submission out of the composer, so that what is typed while
+    /// it is sent belongs to the next message.
+    pub fn detach_draft(&mut self) {
+        let empty = TextInputState::new(bmux_text_edit::TextEditBuffer::new());
+        self.inner.sent_draft = Some(std::mem::replace(&mut self.inner.composer, empty));
+        self.prepare();
+    }
+
+    /// Return the detached draft after its submission failed. A next draft that was begun
+    /// meanwhile stays; the submission itself is retained for its retry either way.
+    pub fn restore_draft(&mut self) {
+        if self.draft().is_empty()
+            && let Some(draft) = self.inner.sent_draft.take()
+        {
+            self.inner.composer = draft;
+            self.prepare();
+        }
+    }
+
+    /// Retain the preparation of the unresolved submission. Returns `false` when the message
+    /// turned out too long to send: it was dropped, its draft is back in front of what was typed
+    /// meanwhile, and an intent tells the user.
+    ///
+    /// # Errors
+    /// See [`SnapshotState::accept_preparation`].
+    pub fn accept_preparation(&mut self, json: &str) -> Result<bool, &'static str> {
+        let Some(refused) = self.inner.semantic.accept_preparation(json)? else {
+            return Ok(true);
+        };
+        self.restore_draft();
+        self.inner.sent_draft = None;
+        // It may be there already: a failed submission returned it before this retry.
+        if !self.draft().contains(&refused) {
+            let next = self.inner.composer.buffer().edit_state();
+            let separator = if next.text.is_empty() { "" } else { "\n\n" };
+            let front = format!("{refused}{separator}");
+            let shift = front.len();
+            self.inner
+                .composer
+                .buffer_mut()
+                .replace_byte_range(
+                    &next,
+                    0..0,
+                    &front,
+                    next.cursor + shift,
+                    next.selection_anchor.map(|anchor| anchor + shift),
+                )
+                .map_err(|_| "draft not returned")?;
+        }
+        self.inner.message_too_long();
+        self.prepare();
+        Ok(false)
+    }
+
     /// Validate a durable receipt and clear only its unchanged draft. The accepted message
     /// is revealed once the transcript incorporates it (T2).
     ///
@@ -1352,7 +1527,7 @@ impl SessionSurface {
     /// See [`SnapshotState::settle_submission`].
     pub fn settle_submission(&mut self, json: &str) -> Result<(), &'static str> {
         let settled = self.inner.semantic.settle_submission(json)?;
-        if self.draft() == settled.draft {
+        if self.inner.sent_draft.take().is_none() && self.draft() == settled.draft {
             self.inner.composer = TextInputState::new(bmux_text_edit::TextEditBuffer::new());
         }
         let _ = self.inner.transcript.submission_settled(
@@ -1394,10 +1569,12 @@ impl SessionSurface {
             .iter()
             .any(|region| region.id.as_str().starts_with("bcode-web/permission/"))
         {
-            self.inner
-                .permission
-                .as_ref()
-                .map(|dialog| dialog.permission().clone())
+            self.inner.permission.as_ref().map(|dialog| {
+                (
+                    dialog.permission().clone(),
+                    dialog.pending_decline().is_some(),
+                )
+            })
         } else {
             None
         };
@@ -1531,6 +1708,74 @@ fn terminal_rect(viewport: Rect, x: u64, y: u64, width: u64, height: u64) -> Rec
 }
 
 impl SurfaceState {
+    fn input_context(&self) -> InputContext {
+        let question = || {
+            self.question
+                .committed_id()
+                .map_or(InputOwner::Composer, |id| InputOwner::Question {
+                    interaction_id: id.to_owned(),
+                })
+        };
+        let owner =
+            self.committed_permission
+                .as_ref()
+                .map_or_else(question, |(permission, confirming)| {
+                    InputOwner::Permission {
+                        digest: bcode_tui_transcript::layout::context::stable_hash(
+                            &serde_json::to_string(permission).unwrap_or_default(),
+                        ),
+                        confirming: *confirming,
+                    }
+                });
+        InputContext {
+            owner,
+            turn: self.committed_turn.clone(),
+        }
+    }
+
+    /// A key or paste that goes to the composer although something else owns the input. Only with
+    /// `commands` it may run one. Returns whether the transcript changed.
+    fn edit_draft(
+        &mut self,
+        event: &Event,
+        commands: bool,
+        same_turn: bool,
+        submit: &mut bool,
+    ) -> bool {
+        if !self.focused {
+            return false;
+        }
+        self.bindings.effective.begin_event();
+        match event {
+            Event::Key(key) if commands || self.bindings.command(*key).is_none() => {
+                return self.route_key(*key, false, same_turn, submit);
+            }
+            Event::Paste(text) => self.paste(text),
+            _ => {}
+        }
+        false
+    }
+
+    fn message_too_long(&mut self) {
+        self.push_intent(serde_json::json!({"type":"unavailable",
+            "message":"This message is too long to send from the browser. Shorten it, or put the text into a file."}));
+    }
+
+    /// Insert `text` at the cursor, unless the draft would exceed its limit.
+    fn paste(&mut self, text: &str) {
+        let buffer = self.composer.buffer();
+        let replaced = buffer
+            .selection()
+            .map_or(0, |selection| selection.end - selection.start);
+        if buffer.text().len() - replaced + text.len() > MAX_DRAFT_BYTES {
+            self.push_intent(serde_json::json!({"type":"unavailable",
+                "message":"A draft holds at most 64 KiB, so the text was not inserted."}));
+            return;
+        }
+        TextInputControl::new(&session_ui::composer_policy())
+            .handle_paste(&mut self.composer, text);
+    }
+
     fn navigate(&mut self, intent: NavIntent) -> bool {
         let update = self.transcript.engine_mut().intent(intent, Instant::now());
         self.transcript.absorb(update)
@@ -2231,7 +2476,12 @@ impl SurfaceState {
 
     // ---- routed input ---------------------------------------------------------------------
 
-    fn route_question(&mut self, route: &bmux_tui::interaction::InteractionRoute) -> bool {
+    /// `held`: the event repeats a key that is held down.
+    fn route_question(
+        &mut self,
+        route: &bmux_tui::interaction::InteractionRoute,
+        held: bool,
+    ) -> bool {
         let interaction_routes = self.question.visible
             || self
                 .bindings
@@ -2251,7 +2501,10 @@ impl SurfaceState {
             && interaction_routes
             && !focus_active
         {
-            if let Some(intent) = self.question.input(&route.event, &self.bindings.effective) {
+            if let Some(intent) = self
+                .question
+                .input(&route.event, held, &self.bindings.effective)
+            {
                 self.push_intent(intent);
             }
             return true;
@@ -2259,15 +2512,21 @@ impl SurfaceState {
         false
     }
 
-    fn route_permission(&mut self, route: &bmux_tui::interaction::InteractionRoute) {
+    /// `held`: the event repeats a key that is held down, which moves the focus but decides
+    /// nothing, whatever key the keymap binds.
+    fn route_permission(&mut self, route: &bmux_tui::interaction::InteractionRoute, held: bool) {
         if !self.permission_inflight
+            // The step that a key of the same frame led to was not shown yet.
             && self
                 .permission
                 .as_ref()
-                .map(PermissionDialogState::permission)
-                == self.committed_permission.as_ref()
+                .map(|dialog| (dialog.permission(), dialog.pending_decline().is_some()))
+                == self
+                    .committed_permission
+                    .as_ref()
+                    .map(|(permission, confirming)| (permission, *confirming))
         {
-            let resolution = if route.is_activation() {
+            let resolution = if route.is_activation() && !held {
                 match route
                     .target
                     .as_ref()
@@ -2306,7 +2565,15 @@ impl SurfaceState {
                 {
                     permission.focus_action(index);
                 }
-                let command = self.bindings.permission_action(key);
+                let mut command = self.bindings.permission_action(key);
+                if held
+                    && !matches!(
+                        command,
+                        PermissionAction::SelectUp | PermissionAction::SelectDown
+                    )
+                {
+                    command = PermissionAction::Other;
+                }
                 let Some(permission) = self.permission.as_mut() else {
                     return;
                 };
@@ -2319,11 +2586,14 @@ impl SurfaceState {
         }
     }
 
-    /// One key outside modal surfaces. Returns whether the transcript changed.
+    /// One key outside modal surfaces. `latest`: the latest bar has the focus. `same_turn`: the
+    /// key was pressed while the committed turn was the one shown, so it may cancel it. Returns
+    /// whether the transcript changed.
     fn route_key(
         &mut self,
         key: bmux_keyboard::KeyStroke,
-        route: &bmux_tui::interaction::InteractionRoute,
+        latest: bool,
+        same_turn: bool,
         submit: &mut bool,
     ) -> bool {
         use crate::bindings::Command;
@@ -2333,8 +2603,7 @@ impl SurfaceState {
                 false
             }
             Some(Command::Newline) => {
-                TextInputControl::new(&session_ui::composer_policy())
-                    .handle_paste(&mut self.composer, "\n");
+                self.paste("\n");
                 false
             }
             Some(Command::PageUp) => self.navigate(NavIntent::PageBy { pages: -1 }),
@@ -2345,7 +2614,8 @@ impl SurfaceState {
                     .semantic
                     .snapshot()
                     .and_then(|snapshot| snapshot.runtime.active_turn_id.clone());
-                if self.cancel_pending.is_none()
+                if same_turn
+                    && self.cancel_pending.is_none()
                     && !self.area.is_empty()
                     && self.committed_revision == self.semantic.revision()
                     && turn.is_some()
@@ -2379,7 +2649,7 @@ impl SurfaceState {
                 | Command::SelectCancel,
             ) => false,
             None => {
-                if !route.targets(&bmux_tui::hit::HitId::new(LATEST)) {
+                if !latest {
                     self.bindings.edit(&mut self.composer, key);
                 }
                 false

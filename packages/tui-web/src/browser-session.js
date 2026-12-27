@@ -8,6 +8,13 @@ const HISTORY_RESPONSE_LIMIT = 16 * 1024 * 1024 + 64 * 1024;
 // connections per origin; with the live long-poll and the snapshot poll this leaves room for
 // submissions, controls and artifact reads.
 const MAX_HISTORY_READS = 2;
+// Input events that wait to be applied. Successive text events merge, so typing does not fill it.
+// Pointer and wheel events have a limit of their own and never take the place of a key.
+const MAX_INPUTS = 256;
+const MAX_POINTER_INPUTS = 64;
+const isPositional = ({ event }) => event.type === 'pointer' || event.type === 'wheel';
+const isMove = ({ event }) => event.type === 'pointer' && event.action === 'move';
+const isHover = input => isMove(input) && !input.event.buttons;
 
 /** Decode only explicitly admitted canonical image bytes; no URL or host access. */
 export async function decodeArtifactImage(bytes, contentType, environment = globalThis) {
@@ -300,6 +307,15 @@ export async function mountBrowserSession({
   const controller = new AbortController();
   let disposed = false, timer, bridge, rust, disposal, recoveryReady = false;
   let queue = Promise.resolve(), queued = 0;
+  // Input that waits for its turn, oldest first. `inputHolds` counts the operations whose
+  // outcome decides what the next input means; it is held until they end.
+  const inputs = [];
+  let inputQueued = false, inputHolds = 1;
+  // What owned the input in the last committed frame (opaque to JS): input is applied to what
+  // the reader saw when it was made, never to a dialog that took its place since.
+  let inputContext;
+  // What was selected in that frame, for the browser's copy and cut commands.
+  let selection;
   let columns = 0, rows = 0, lastSize;
   let painted = false, paintGeneration = 0, observationGeneration = 0, geometryGeneration = 0;
   let visualWork = null, visualDiscoveryQueued = false, visualBurst = 0;
@@ -316,7 +332,8 @@ export async function mountBrowserSession({
   // Rust selects references and continuation ranges. JS retains only one opaque
   // canonical request/response in flight; producer bytes never enter JS paint.
   function scheduleVisualArtifact() {
-    if (disposed || visualWork || visualDiscoveryQueued || !painted || visualBurst >= 16
+    // Artifacts are named by an observation: there is nothing to ask for before the first.
+    if (disposed || observationGeneration === 0 || visualWork || visualDiscoveryQueued || !painted || visualBurst >= 16
         || typeof rust.next_visual_artifact !== 'function') return;
     visualDiscoveryQueued = true;
     void enqueue(() => {
@@ -362,10 +379,12 @@ export async function mountBrowserSession({
     }).catch(() => { visualDiscoveryQueued = false; });
   }
   let controlUncertain = recoveryState.controlUncertain === true;
+  // The delivery of the submission in flight, which never rejects.
+  let submitting = null;
   function publishState() {
     if (disposed) return;
     try {
-      onState({ unresolvedSubmission: rust.retry_submission() != null, controlUncertain });
+      onState({ unresolvedSubmission: !submitting && rust.retry_submission() != null, controlUncertain });
     } catch { /* observers cannot change application or queue state */ }
   }
   function clearSemantics() {
@@ -653,6 +672,8 @@ export async function mountBrowserSession({
         bridge.setAccessibility({ label: metadata.label, description: metadata.description });
       }
       painted = true;
+      inputContext = rust.input_context();
+      selection = rust.selection();
       updatePageFrames();
       try { onSemantics(regions); } catch { /* observer */ }
       publishState();
@@ -665,7 +686,7 @@ export async function mountBrowserSession({
       throw error;
     }
   }
-  let pendingResize = null, resizeQueued = false, pollQueued = false;
+  let pendingResize = null, resizeQueued = false;
   const report = error => {
     if (!disposed) {
       try { onError(error instanceof ControlOutcomeError
@@ -673,13 +694,29 @@ export async function mountBrowserSession({
         : 'Browser session operation failed. Draft and unresolved submission retained; retry or remount may be required.'); } catch { /* observer cannot poison the queue */ }
     }
   };
-  function saveRecovery() {
+  function tell(message) {
+    if (disposed) return;
+    try { onError(message); } catch { /* observer cannot poison the queue */ }
+  }
+  function exportRecovery() {
     if (typeof rust.export_recovery !== 'function') throw new Error('recovery capability required');
     const value = rust.export_recovery();
     if (typeof value !== 'string' || new TextEncoder().encode(value).byteLength > 256 * 1024) {
       throw new Error('invalid recovery state');
     }
-    recoveryState.value = value;
+    return value;
+  }
+  // Keeps the last value when there is no new one. That must not fail the operation it follows,
+  // which has happened: it is said once.
+  let recoveryStale = false;
+  function saveRecovery() {
+    try {
+      recoveryState.value = exportRecovery();
+      recoveryStale = false;
+    } catch {
+      if (!recoveryStale) tell('The draft cannot be kept for a reconnect. Shorten it to keep it safe.');
+      recoveryStale = true;
+    }
     publishState();
   }
   function createRust() {
@@ -692,10 +729,13 @@ export async function mountBrowserSession({
     }
     recoveryReady = true;
   }
-  // One bounded queue: no mutable WASM borrow overlaps another exported call.
-  function enqueue(operation) {
+  // One bounded queue: no mutable WASM borrow overlaps another exported call. Every call of Rust
+  // goes through it, and nothing in it waits for the network or the platform: input would wait
+  // too. `failed` hears of a rejection that the caller does not handle.
+  function enqueue(operation, failed = report) {
     if (disposed) return Promise.resolve();
-    if (queued >= 64) { report(); return Promise.reject(new Error('browser input queue full')); }
+    // The input takes one place at a time and is never refused one.
+    if (queued >= 64 && operation !== applyNextInput) { report(); return Promise.reject(new Error('browser input queue full')); }
     queued++;
     const work = queue.then(async () => {
       if (!disposed) {
@@ -704,14 +744,35 @@ export async function mountBrowserSession({
           if (!disposed) saveRecovery();
           return result;
         } catch (error) {
-          try { if (!disposed) saveRecovery(); } catch { /* preserve the original failure */ }
+          if (!disposed) saveRecovery();
           throw error;
         }
       }
     });
-    queue = work.catch(report).finally(() => { queued--; });
+    queue = work.catch(failed).finally(() => { queued--; });
     return work;
   }
+  // One step of an operation that also waits for the network. The operation reports its failure.
+  const step = operation => enqueue(operation, () => {});
+  // Start an operation outside the queue and report its failure.
+  function start(operation) {
+    const work = (async () => await operation())();
+    work.catch(report);
+    return work;
+  }
+  // Operations that run one after another, outside the queue.
+  function lane() {
+    let tail = Promise.resolve();
+    return operation => {
+      const work = tail.then(operation);
+      tail = work.catch(() => {});
+      return work;
+    };
+  }
+  // The backend takes one observation, control or submission of a session at a time and answers
+  // others with `browser_busy`. Controls and artifacts must also name its newest observation.
+  const exchange = lane();
+  const images = lane();
   async function platformWork(operation) {
     if (disposed) throw new Error('session disposed');
     let reject;
@@ -778,15 +839,18 @@ export async function mountBrowserSession({
     rust.resize(columns, rows, cellWidth * dpr, cellHeight * dpr, `${cellHeight * dpr * 0.8}px monospace`, cellHeight * dpr * 0.8);
     lastSize = size;
   }
+  // Returns false when a remount needs the complete policy, which this observation omits. The
+  // current instance keeps the input until the complete observation is there.
   async function acceptObservation(json) {
-    if (disposed) return;
     try { if (rust.accept_snapshot(json) !== false) observationGeneration++; }
     catch (error) {
       if (String(error) !== 'server epoch changed; remount required'
           && String(error) !== 'Error: server epoch changed; remount required') throw error;
       // Never silently discard a draft or pending exact retry during backend restart.
       if (typeof rust.export_recovery !== 'function' || typeof rust.restore_recovery !== 'function') throw error;
-      saveRecovery();
+      // A fresh instance has no policy installed.
+      if (JSON.parse(json).policy === undefined && rust.policy_revision?.() != null) return false;
+      recoveryState.value = exportRecovery();
       releaseVisual(visualWork);
       rust.cancel_pointer();
       rust.dispose();
@@ -794,28 +858,35 @@ export async function mountBrowserSession({
       rust = undefined;
       createRust();
       if (lastSize) resize(lastSize);
-      // The fresh instance has no policy installed: observe again with the complete policy
-      // unless this observation already carries one.
-      rust.accept_snapshot(JSON.parse(json).policy === undefined && typeof rust.policy_revision === 'function'
-        ? await request(snapshotPath()) : json);
+      rust.accept_snapshot(json);
       observationGeneration++;
     }
-    if (!disposed) await present();
+    await present();
+    return true;
   }
   // The policy carries the resolved theme (~160 KB): naming the installed revision lets the
   // backend omit an unchanged policy from every poll.
+  const completeSnapshotPath = `/api/session-view/${sessionId}?transcript=omit`;
   function snapshotPath() {
-    const path = `/api/session-view/${sessionId}?transcript=omit`;
+    const path = completeSnapshotPath;
     const revision = typeof rust.policy_revision === 'function' ? rust.policy_revision() : undefined;
     if (revision == null) return path;
     if (typeof revision !== 'string' || revision.length === 0 || revision.length > 128) throw new Error('invalid policy revision');
     return `${path}&policy=${encodeURIComponent(revision)}`;
   }
-  async function refresh() {
+  const refresh = () => exchange(observe);
+  // Part of an exchange.
+  async function observe() {
     // The engine owns the transcript (history pages and live input); the snapshot carries
     // only non-transcript state.
-    await acceptObservation(await request(snapshotPath()));
-    publishState();
+    const accept = json => step(async () => {
+      const accepted = await acceptObservation(json);
+      publishState();
+      return accepted;
+    });
+    const path = await step(() => snapshotPath());
+    if (disposed) return;
+    if (await accept(await request(path)) === false) await accept(await request(completeSnapshotPath));
   }
   function notify(type, json) {
     if (!disposed) {
@@ -919,23 +990,25 @@ export async function mountBrowserSession({
       }
     }
   }
-  async function control(actionJson) {
+  const control = actionJson => exchange(() => deliverControl(actionJson));
+  async function deliverControl(actionJson) {
     if (typeof actionJson !== 'string' || new TextEncoder().encode(actionJson).byteLength > 65536
-        || typeof rust.prepare_control !== 'function' || typeof rust.accept_control !== 'function') throw new Error('control capability unavailable');
+        || typeof rust?.prepare_control !== 'function' || typeof rust.accept_control !== 'function') throw new Error('control capability unavailable');
     if (controlUncertain) throw new ControlOutcomeError('Previous control outcome is unresolved; explicitly acknowledge a refreshed state before acting');
-    const body = rust.prepare_control(actionJson);
+    const body = await step(() => rust.prepare_control(actionJson));
+    if (disposed) return;
     let failure;
     try {
       const json = await request('/api/session-view/control', body);
+      await step(() => rust.accept_control(actionJson, json));
       if (disposed) return;
-      rust.accept_control(actionJson, json);
       notify('control', json);
     } catch (error) {
       controlUncertain = true;
       recoveryState.controlUncertain = true;
-      publishState();
       failure = error;
       if (!disposed) {
+        await step(publishState);
         try { onError('Control outcome may be unknown. Refresh pending state before deciding whether to act again; no automatic retry was sent.'); } catch { /* observer */ }
       }
     }
@@ -943,26 +1016,30 @@ export async function mountBrowserSession({
     // input consumes an observation; get a fresh canonical pending state.
     if (!disposed) {
       try {
-        await refresh();
-        if (!failure && typeof rust.acknowledge_control === 'function') {
-          rust.acknowledge_control();
-          await present();
+        await observe();
+        if (!failure && typeof rust?.acknowledge_control === 'function') {
+          await step(async () => {
+            rust.acknowledge_control();
+            await present();
+          });
         }
       } catch (error) { failure ??= error; }
     }
     if (failure) {
       controlUncertain = true;
       recoveryState.controlUncertain = true;
-      publishState();
+      await step(publishState);
       throw new ControlOutcomeError('Control outcome may be unknown; refresh required', { cause: failure });
     }
   }
   async function readArtifact(itemId, referenceKey, offset = 0n, length = 128 * 1024) {
-    if (typeof rust.prepare_artifact !== 'function' || typeof itemId !== 'string' || typeof referenceKey !== 'string'
+    if (typeof itemId !== 'string' || typeof referenceKey !== 'string'
         || typeof offset !== 'bigint' || offset < 0n || offset > 18446744073709551615n
         || !Number.isInteger(length) || length < 1 || length > 128 * 1024) throw new Error('invalid artifact request');
-    const body = rust.prepare_artifact(itemId, referenceKey, offset, length);
-    const json = await request('/api/session-view/artifact', body);
+    const json = await exchange(async () => {
+      const body = await step(() => rust.prepare_artifact(itemId, referenceKey, offset, length));
+      return await request('/api/session-view/artifact', body);
+    });
     const range = JSON.parse(json);
     if (range.reference_key !== referenceKey || !Array.isArray(range.bytes) || range.bytes.length > length
         || !range.bytes.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)
@@ -975,16 +1052,22 @@ export async function mountBrowserSession({
   }
   async function consumeArtifact(intent) {
     if (typeof capabilities.consumeArtifact !== 'function' || ![undefined, 'view', 'download'].includes(intent.presentation)) throw new Error('artifact consumer unavailable');
-    const fence = rust.prepare_artifact(intent.item_id, intent.reference_key, 0n, 128 * 1024);
-    const current = () => !disposed && fence === rust.prepare_artifact(intent.item_id, intent.reference_key, 0n, 128 * 1024);
     const itemId = intent.item_id, referenceKey = intent.reference_key;
+    const whole = () => rust.prepare_artifact(itemId, referenceKey, 0n, 128 * 1024);
+    // What the view shows, without the observation: that one moves on while the assistant answers.
+    const shown = () => {
+      const { revision, ...identity } = JSON.parse(whole());
+      return JSON.stringify(identity);
+    };
+    const fence = await step(shown);
+    const current = async () => !disposed && fence === await step(shown);
     const first = await readArtifact(itemId, referenceKey);
-    if (!current()) return;
+    if (!await current()) return;
     const identity = artifactPosition(first.json);
     let offset = BigInt(first.bytes.length);
     let pending = false;
     const download = endpoint('/api/session-view/artifact/download');
-    download.searchParams.set('request', rust.prepare_artifact(itemId, referenceKey, 0n, 128 * 1024));
+    download.searchParams.set('request', await step(whole));
     const metadata = JSON.parse(first.json);
     const downloadUnavailable = identity.total > 64n * 1024n * 1024n
       ? 'Complete download exceeds the 64 MiB browser host budget. Incremental viewing remains available.'
@@ -992,93 +1075,224 @@ export async function mountBrowserSession({
         ? 'Complete download requires a finalized, complete artifact. Incremental viewing remains available.' : undefined;
     await platformWork(() => capabilities.consumeArtifact({ itemId, referenceKey, ...first, presentation: intent.presentation,
       downloadURL: downloadUnavailable ? undefined : download.href, downloadUnavailable,
-      readNext: () => {
-        if (!current() || pending) return Promise.reject(new Error('artifact view expired'));
-        if (offset >= identity.total) return Promise.resolve(null);
+      readNext: async () => {
+        if (disposed || pending) throw new Error('artifact view expired');
+        if (offset >= identity.total) return null;
         pending = true;
-        return enqueue(async () => {
-          if (!current()) throw new Error('artifact view expired');
+        try {
+          if (!await current()) throw new Error('artifact view expired');
           const range = await readArtifact(itemId, referenceKey, offset);
           const currentPosition = artifactPosition(range.json);
-          if (!current() || currentPosition.total !== identity.total
+          if (!await current() || currentPosition.total !== identity.total
               || currentPosition.artifactId !== identity.artifactId || currentPosition.revision !== identity.revision
               || range.contentType !== first.contentType || range.bytes.length === 0) throw new Error('artifact changed');
           offset += BigInt(range.bytes.length);
           return range;
-        }).finally(() => { pending = false; });
+        } finally { pending = false; }
       },
     }));
   }
-  async function showArtifactImage(itemId, referenceKey) {
-    if (typeof rust.prepare_image !== 'function' || typeof rust.accept_image !== 'function'
-        || !rust.prepare_image(itemId, referenceKey)) throw new Error('image reference unavailable');
-    const generation = observationGeneration;
-    const geometry = geometryGeneration;
-    const owner = rust;
-    const current = () => !disposed && rust === owner && generation === observationGeneration && geometry === geometryGeneration;
+  // Rust keeps the identity of one image at a time and refuses pixels that no longer match it.
+  const showArtifactImage = (itemId, referenceKey) => images(async () => {
+    let owner, geometry;
+    await step(() => {
+      if (typeof rust.prepare_image !== 'function' || typeof rust.accept_image !== 'function'
+          || !rust.prepare_image(itemId, referenceKey)) throw new Error('image reference unavailable');
+      owner = rust;
+      geometry = geometryGeneration;
+    });
+    const current = () => !disposed && rust === owner && geometry === geometryGeneration;
     const range = await readArtifact(itemId, referenceKey);
     const metadata = JSON.parse(range.json);
     if (metadata.offset !== 0 || metadata.total_bytes !== range.bytes.byteLength || metadata.total_bytes > 128 * 1024) throw new Error('incomplete artifact image');
     if (!current()) return false;
     const decoded = await platformWork(() => decodeArtifactImage(range.bytes, range.contentType));
-    if (!current()) return false;
-    const accepted = rust.accept_image(decoded.bytes, decoded.width, decoded.height);
-    if (accepted) await present();
-    return accepted;
-  }
-  async function dispatchIntents() {
-    if (typeof rust.take_intents !== 'function') return;
+    return await step(async () => {
+      if (!current()) return false;
+      const accepted = rust.accept_image(decoded.bytes, decoded.width, decoded.height);
+      if (accepted) await present();
+      return accepted;
+    }) ?? false;
+  });
+  function takeIntents() {
+    if (typeof rust.take_intents !== 'function') return [];
     const json = rust.take_intents();
-    if (typeof json !== 'string' || new TextEncoder().encode(json).byteLength > 65536) throw new Error('invalid host intents');
+    // An action within the request limit is encoded once more here, which can double it.
+    if (typeof json !== 'string' || new TextEncoder().encode(json).byteLength > 256 * 1024) throw new Error('invalid host intents');
     const intents = JSON.parse(json);
     if (!Array.isArray(intents) || intents.length > 16) throw new Error('invalid host intents');
-    for (const intent of intents) {
-      if (disposed) return;
-      switch (intent.type) {
-        case 'unavailable':
-          if (typeof intent.message !== 'string' || intent.message.length > 1024) throw new Error('invalid availability message');
-          try { onError(intent.message); } catch { /* observer */ }
-          break;
-        case 'producer':
-        case 'control':
-          if (typeof intent.action_json !== 'string') throw new Error('invalid control intent');
-          await control(intent.action_json); break;
-        case 'navigate': {
-          if (typeof capabilities.navigate !== 'function' || typeof intent.url !== 'string') throw new Error('navigation capability unavailable');
-          const url = new URL(intent.url);
-          if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('unsafe navigation');
-          await platformWork(() => capabilities.navigate(url.href)); break;
-        }
-        case 'image': await showArtifactImage(intent.item_id, intent.reference_key); break;
-        case 'artifact': await consumeArtifact(intent); break;
-        case 'clipboard':
-          if (typeof capabilities.writeClipboard !== 'function' || typeof intent.text !== 'string') throw new Error('clipboard capability unavailable');
-          await platformWork(() => capabilities.writeClipboard(intent.text)); break;
-        default: throw new Error('unsupported host intent');
+    return intents;
+  }
+  async function dispatchIntent(intent) {
+    switch (intent.type) {
+      case 'unavailable':
+        if (typeof intent.message !== 'string' || intent.message.length > 1024) throw new Error('invalid availability message');
+        try { onError(intent.message); } catch { /* observer */ }
+        break;
+      case 'producer':
+      case 'control':
+        if (typeof intent.action_json !== 'string') throw new Error('invalid control intent');
+        // The answer decides what the dialog takes next, so the input after it waits.
+        if (['permission', 'permission_batch', 'interaction'].includes(JSON.parse(intent.action_json).type)) {
+          await holdInput(() => control(intent.action_json));
+        } else await control(intent.action_json);
+        break;
+      case 'navigate': {
+        if (typeof capabilities.navigate !== 'function' || typeof intent.url !== 'string') throw new Error('navigation capability unavailable');
+        const url = new URL(intent.url);
+        if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('unsafe navigation');
+        await platformWork(() => capabilities.navigate(url.href)); break;
       }
+      case 'image': await showArtifactImage(intent.item_id, intent.reference_key); break;
+      case 'artifact': await consumeArtifact(intent); break;
+      case 'clipboard':
+        if (typeof intent.text !== 'string') throw new Error('clipboard capability unavailable');
+        await writeClipboard(intent.text); break;
+      default: throw new Error('unsupported host intent');
     }
   }
-  async function submit(retryOnly = false) {
-    let body = rust.retry_submission();
-    if (body != null && !retryOnly) throw new Error('unresolved submission requires explicit exact retry');
-    if (body == null) {
-      if (retryOnly) throw new Error('no unresolved submission');
-      body = rust.prepare_submission(window.crypto.randomUUID());
-    }
-    // Preparation is read-only. Persist its exact target/attempt before native delivery.
-    if (rust.submission_needs_preparation()) {
-      const prepared = await request('/api/session-view/prepare-submission', body);
-      rust.accept_submission_preparation(prepared);
-      saveRecovery();
-      body = rust.retry_submission();
-    }
+  async function writeClipboard(text) {
+    if (typeof capabilities.writeClipboard !== 'function') throw new Error('clipboard capability unavailable');
+    await platformWork(() => capabilities.writeClipboard(text));
+  }
+  async function holdInput(operation) {
+    inputHolds++;
+    try { return await operation(); }
+    finally { inputHolds--; pumpInput(); }
+  }
+  // Runs in the queue. The draft leaves the composer as it is sent, so that what is typed next
+  // belongs to the next message; it returns when the submission fails.
+  function beginSubmission() {
+    if (rust.retry_submission() != null) throw new Error('unresolved submission requires explicit exact retry');
+    rust.prepare_submission(window.crypto.randomUUID());
+    rust.detach_draft();
     // Retain the exact operation before transport begins, even on an ambiguous failure.
     saveRecovery();
-    const json = await request('/api/session-view/submit-message', body);
-    if (disposed) return;
-    rust.settle_submission(json);
-    saveRecovery();
-    await refresh();
+    start(deliverSubmission);
+  }
+  // `submitting` resolves to whether the message was too long and is a draft again.
+  function deliverSubmission() {
+    const delivery = exchange(async () => {
+      try {
+        let [body, prepare] = await step(() => [rust.retry_submission(), rust.submission_needs_preparation()]) ?? [];
+        // Preparation is read-only. Persist its exact target/attempt before native delivery.
+        if (prepare) {
+          const prepared = await request('/api/session-view/prepare-submission', body);
+          body = await step(() => {
+            const accepted = rust.accept_submission_preparation(prepared);
+            saveRecovery();
+            if (accepted) return rust.retry_submission();
+            for (const intent of takeIntents()) start(() => dispatchIntent(intent));
+            return null;
+          });
+          if (body === null) return true;
+        }
+        const json = await request('/api/session-view/submit-message', body);
+        await step(() => rust.settle_submission(json));
+        return false;
+      } catch (error) {
+        await step(() => rust.restore_draft()).catch(() => {});
+        throw error;
+      }
+    });
+    submitting = delivery.catch(() => false).then(async returned => {
+      submitting = null;
+      await step(() => present()).catch(report);
+      return returned;
+    });
+    return delivery.then(refresh);
+  }
+  async function retrySubmission() {
+    while (submitting) await submitting;
+    if (await step(() => rust.retry_submission()) == null) {
+      if (!disposed) throw new Error('no unresolved submission');
+      return;
+    }
+    if (submitting) return retrySubmission();
+    await deliverSubmission();
+  }
+  function pushInput(input) {
+    const { event } = input;
+    if (isPositional(input)) {
+      // Only the newest position of a pointer counts.
+      const superseded = isHover(input) ? inputs.findIndex(isHover)
+        : isMove(input) && inputs.length > 0 && isMove(inputs.at(-1)) && inputs.at(-1).event.buttons === event.buttons
+          ? inputs.length - 1 : -1;
+      if (superseded >= 0) inputs.splice(superseded, 1);
+      if (inputs.filter(isPositional).length >= MAX_POINTER_INPUTS) {
+        // Half a gesture is worse than none.
+        const others = inputs.filter(waiting => !isPositional(waiting));
+        inputs.splice(0, inputs.length, ...others);
+        input.event = { type: 'pointer', action: 'cancel', x: 0, y: 0, button: 0, buttons: 0 };
+      }
+      inputs.push(input);
+    } else {
+      const last = inputs.findLast(waiting => !isHover(waiting));
+      if (event.type === 'text' && last?.event.type === 'text' && last.context === input.context
+          && last.event.text.length + event.text.length <= 4096) {
+        last.event = { type: 'text', text: last.event.text + event.text };
+      } else if (event.type === 'focus'
+          || inputs.filter(waiting => !isPositional(waiting)).length < MAX_INPUTS) inputs.push(input);
+      else { tell('Too much input is waiting, so the last of it was dropped.'); return; }
+    }
+    pumpInput();
+  }
+  // Apply waiting input in order. What carries no position shares a frame, so that a held key
+  // stops when it is released, however slow the frames are.
+  function pumpInput() {
+    if (disposed || inputQueued || inputHolds > 0 || inputs.length === 0) return;
+    inputQueued = true;
+    void enqueue(applyNextInput).catch(() => {}).finally(() => { inputQueued = false; pumpInput(); });
+  }
+  async function applyNextInput() {
+    const work = [];
+    let applied = false;
+    try {
+      while (inputHolds === 0 && inputs.length > 0 && !(applied && isPositional(inputs[0]))) {
+        const input = inputs.shift(), positional = isPositional(input);
+        // A queued coordinate belongs only to the output it was mapped against. Everything else
+        // carries no position and is never stale.
+        if (positional && (!painted || input.paint !== paintGeneration)) {
+          rust.cancel_pointer();
+          continue;
+        }
+        applied = true;
+        const submitRequested = input.event.type === 'cut' ? rust.delete_selection(input.context)
+          : rust.input(JSON.stringify(input.event), input.context);
+        if (submitRequested) {
+          if (submitting) {
+            // The composer sends one message at a time: this one waits for the last, and the
+            // input after it waits with it, so that it does not enter this message.
+            const last = submitting;
+            start(() => holdInput(async () => {
+              // A message that came back is in the composer with this one, to be shortened.
+              if (!await last) await step(beginSubmission);
+            }));
+          } else beginSubmission();
+        }
+        const clipboard = rust.take_clipboard();
+        if (clipboard != null) work.push(() => writeClipboard(clipboard));
+        for (const intent of takeIntents()) work.push(() => dispatchIntent(intent));
+        // What an intent does decides what the next input means.
+        if (positional || submitRequested || work.length > 0) break;
+      }
+    } finally {
+      // Rust counts on what it asked for, so it happens even when the frame fails.
+      try { if (applied) await present(); }
+      finally { if (!disposed) for (const operation of work) start(operation); }
+    }
+  }
+  // The canvas has no native selection: answer the browser's copy and cut from Rust's, at once,
+  // because the clipboard belongs to the page only during the event.
+  function copySelection(event) {
+    if (disposed || selection == null || !event.clipboardData) return;
+    const { text, editable } = JSON.parse(selection);
+    const cut = event.type === 'cut';
+    // Input that still waits may change what is selected: cut nothing rather than something else.
+    if (cut && (!editable || inputQueued || inputs.length > 0)) return;
+    event.clipboardData.setData('text/plain', text);
+    event.preventDefault();
+    if (cut) pushInput({ event: { type: 'cut' }, context: inputContext, paint: paintGeneration });
   }
   async function dispose() {
     if (disposal) return disposal;
@@ -1110,52 +1324,27 @@ export async function mountBrowserSession({
   function schedule() {
     if (disposed) return;
     timer = window.setTimeout(() => {
-      if (pollQueued) return;
-      pollQueued = true;
-      void enqueue(refresh).catch(() => {}).finally(() => { pollQueued = false; schedule(); });
+      void start(refresh).catch(() => {}).finally(schedule);
     }, Math.max(250, pollMs));
   }
   try {
     createRust();
     bridge = mountInteractiveSurface({
       container, canvas,
-      // Bcode's effective keymap includes modified command keys. The generic
-      // bridge defaults to unmodified navigation only; Rust remains the sole
-      // action resolver (including explicit unbinds and unsupported actions).
-      isCapturedKey: event => typeof event.key === 'string' && event.key.length <= 64 &&
-        (event.ctrlKey || event.altKey || event.metaKey ||
-          ['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'ArrowLeft', 'ArrowRight',
-            'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)),
+      // Rust knows the effective keymap: a combination it has no command for stays with the
+      // browser, which pastes, copies and reloads as in any page.
+      isCapturedKey: event => !disposed && typeof event.key === 'string' && event.key.length <= 64
+        && rust.captures_key(JSON.stringify({ type: 'key', key: event.key, code: event.code ?? '',
+          ctrl: Boolean(event.ctrlKey), alt: Boolean(event.altKey), shift: Boolean(event.shiftKey), meta: Boolean(event.metaKey) }), inputContext),
       mapPoint: ({ x, y }) => !disposed && painted && x >= 0 && y >= 0 && x < columns * cellWidth && y < rows * cellHeight
         ? { x: x / cellWidth, y: y / cellHeight } : null,
       onInput: event => {
         if (disposed) return;
-        const json = JSON.stringify(event);
-        const inputGeneration = paintGeneration;
-        const inputObservation = observationGeneration;
-        const positional = event.type === 'pointer' || event.type === 'wheel';
-        if (new TextEncoder().encode(json).byteLength > 65536) { report(); return; }
-        void enqueue(async () => {
-          // A queued coordinate belongs only to the output it was mapped against.
-          if (inputObservation !== observationGeneration) {
-            rust.cancel_pointer();
-            return;
-          }
-          if (positional && (!painted || inputGeneration !== paintGeneration)) {
-            rust.cancel_pointer();
-            return;
-          }
-          const submitRequested = rust.input(json);
-          await present();
-          if (disposed) return;
-          const clipboard = rust.take_clipboard();
-          if (clipboard != null) {
-            if (typeof capabilities.writeClipboard !== 'function') throw new Error('clipboard capability unavailable');
-            await platformWork(() => capabilities.writeClipboard(clipboard));
-          }
-          if (!disposed) await dispatchIntents();
-          if (!disposed && submitRequested) await submit();
-        }).catch(() => {});
+        if (new TextEncoder().encode(JSON.stringify(event)).byteLength > 65536) {
+          tell('The text is too long to insert at once (64 KiB), so it was not inserted.');
+          return;
+        }
+        pushInput({ event, context: inputContext, paint: paintGeneration });
       },
       onResize: size => {
         if (disposed) return;
@@ -1177,10 +1366,13 @@ export async function mountBrowserSession({
       },
     });
     bridge.setAccessibility({ label: 'Bcode session', description: '' });
+    for (const type of ['copy', 'cut']) container.addEventListener?.(type, copySelection, { signal: controller.signal });
     signal?.addEventListener('abort', externalAbort, { once: true });
     if (signal?.aborted) throw new Error('session mount aborted');
-    await enqueue(refresh);
+    await start(refresh);
     if (disposed) throw new Error('session mount aborted');
+    inputHolds--;
+    pumpInput();
     schedule();
     void liveLoop();
   } catch (error) {
@@ -1191,21 +1383,28 @@ export async function mountBrowserSession({
     throw new Error('Browser session initialization failed', { cause: error });
   }
   return {
-    showArtifactImage: (itemId, referenceKey) => enqueue(() => showArtifactImage(itemId, referenceKey)),
-    readArtifact: (itemId, referenceKey, offset, length) => enqueue(() => readArtifact(itemId, referenceKey, offset, length)),
+    showArtifactImage: (itemId, referenceKey) => start(() => showArtifactImage(itemId, referenceKey)),
+    readArtifact: (itemId, referenceKey, offset, length) => start(() => readArtifact(itemId, referenceKey, offset, length)),
     focus: () => { if (!disposed) bridge.focus(); },
-    retrySubmission: () => enqueue(() => submit(true)),
-    acknowledgeControl: () => enqueue(async () => {
+    retrySubmission: () => start(async () => { if (!disposed) await retrySubmission(); }),
+    acknowledgeControl: () => start(() => exchange(async () => {
+      if (disposed) return;
       // An explicit user gesture acknowledges ambiguity, never replays it.
-      await refresh();
-      if (typeof rust.acknowledge_control === 'function') rust.acknowledge_control();
-      controlUncertain = false;
-      recoveryState.controlUncertain = false;
-      await present();
-      publishState();
+      await observe();
+      await step(async () => {
+        if (typeof rust.acknowledge_control === 'function') rust.acknowledge_control();
+        controlUncertain = false;
+        recoveryState.controlUncertain = false;
+        await present();
+        publishState();
+      });
+    })),
+    // After the input made so far, and after the submission or control it started.
+    refresh: () => start(async () => {
+      while (inputQueued && !disposed) await step(() => {});
+      if (!disposed) await refresh();
     }),
-    refresh: () => enqueue(refresh),
-    control: actionJson => enqueue(() => control(actionJson)),
+    control: actionJson => start(() => control(actionJson)),
     dispose,
   };
 }
