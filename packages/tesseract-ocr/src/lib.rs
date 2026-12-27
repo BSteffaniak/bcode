@@ -807,6 +807,8 @@ pub struct ImageView<'a> {
     /// Image height in pixels.
     pub height: i32,
     /// Bytes per pixel: 1 (gray), 3 (RGB), 4 (RGBA), or 0 for one bit per pixel.
+    ///
+    /// One-bit pixels start at the highest bit of a byte, and a set bit is white.
     pub bytes_per_pixel: i32,
     /// Bytes per image line.
     pub bytes_per_line: i32,
