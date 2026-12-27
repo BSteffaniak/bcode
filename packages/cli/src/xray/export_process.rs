@@ -97,7 +97,7 @@ impl Init {
             .map_err(ConsumerFailure::Payload)?;
         Ok(Self {
             version: VERSION,
-            executable: ExecutableIdentity::current()?,
+            executable: ExecutableIdentity::at(&exporter()?)?,
             artifact_digest: super::super::BUILD_INFO
                 .get()
                 .ok_or_else(|| local("X-ray parent loaded build identity unavailable"))?
@@ -211,6 +211,12 @@ impl ExportProcess {
     }
 }
 
+/// This program as pinned at the start: an update may have removed the file it came from.
+fn exporter() -> Result<PathBuf, ConsumerFailure> {
+    bcode_daemon_lifecycle::ensure_current_executable_cached()
+        .map_err(|_| local("X-ray exporter executable unavailable"))
+}
+
 pub(super) async fn spawn(
     init: Init,
     capacity: usize,
@@ -222,9 +228,7 @@ pub(super) async fn spawn(
     ),
     ConsumerFailure,
 > {
-    let executable =
-        std::env::current_exe().map_err(|_| local("X-ray exporter executable unavailable"))?;
-    let mut command = tokio::process::Command::new(executable);
+    let mut command = tokio::process::Command::new(exporter()?);
     command
         .arg(MARKER)
         .env_clear()

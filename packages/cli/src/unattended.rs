@@ -723,8 +723,10 @@ enum Delivery {
 /// Leave a message and the agent that it is for to a process of its own, and wait only until the
 /// agent has the message. Returns whether the message is queued behind other work.
 async fn hand_over(session_id: SessionId, directory: &Path, text: &str) -> Result<bool, NotGiven> {
-    let mut command =
-        tokio::process::Command::new(std::env::current_exe().map_err(CliError::from)?);
+    // An update may have removed the file that this process was started from.
+    let program =
+        bcode_daemon_lifecycle::ensure_current_executable_cached().map_err(CliError::from)?;
+    let mut command = tokio::process::Command::new(program);
     command
         .args(selected_state_and_settings(std::env::args_os())?)
         .args(["session", "attend"])
