@@ -10416,6 +10416,7 @@ impl Agent {
                     prepare(&request).operation,
                     ToolPolicyOperation::Web { .. }
                         | ToolPolicyOperation::Read { .. }
+                        | ToolPolicyOperation::ReadSessionArtifact { .. }
                         | ToolPolicyOperation::ReadOnly
                 )
             })

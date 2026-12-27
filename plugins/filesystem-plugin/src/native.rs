@@ -368,6 +368,60 @@ fn filesystem_workspace_root(
     Ok(Some(root))
 }
 
+/// The directory of the session's saved artifacts.
+fn session_artifact_root(
+    request: &bcode_tool::ToolPreparationRequest,
+) -> Result<PathBuf, String> {
+    let mut matching = request
+        .host_context
+        .iter()
+        .filter(|entry| entry.schema == bcode_tool::TOOL_ARTIFACT_CONTEXT_SCHEMA);
+    let (Some(entry), None) = (matching.next(), matching.next()) else {
+        return Err("artifact tools need exactly one artifact host context".to_owned());
+    };
+    if entry.schema_version != bcode_tool::TOOL_ARTIFACT_CONTEXT_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported Filesystem artifact host context version {}; expected {}",
+            entry.schema_version,
+            bcode_tool::TOOL_ARTIFACT_CONTEXT_SCHEMA_VERSION
+        ));
+    }
+    entry
+        .payload
+        .get("root")
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .ok_or_else(|| "Filesystem artifact host context has no absolute root".to_owned())
+}
+
+/// The real place of the artifact at `path`, which must be one of the session's own.
+///
+/// A missing artifact resolves through its directory.
+fn session_artifact_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let resolved = match path.canonicalize() {
+        // A link that leads nowhere has no real place.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && path.symlink_metadata().is_err() =>
+        {
+            path.parent()
+                .zip(path.file_name())
+                .and_then(|(parent, name)| Some(parent.canonicalize().ok()?.join(name)))
+        }
+        resolved => resolved.ok(),
+    };
+    resolved
+        .zip(root.canonicalize().ok())
+        .filter(|(path, root)| path.starts_with(root))
+        .map(|(path, _)| path)
+        .ok_or_else(|| {
+            format!(
+                "`{}` is not a saved artifact of this session; use filesystem.read for other files",
+                path.display()
+            )
+        })
+}
+
 fn filesystem_prepared_path(
     request: &bcode_tool::ToolPreparationRequest,
     workspace_root: Option<&Path>,
@@ -387,6 +441,21 @@ fn filesystem_prepared_path(
     let root = workspace_root
         .ok_or_else(|| "Filesystem relative path requires workspace host context".to_owned())?;
     Ok(Some(root.join(path)))
+}
+
+/// The path that a call declares: the one it names, for the artifact tools its real place.
+fn declared_path(
+    request: &bcode_tool::ToolPreparationRequest,
+    definition: &ToolDefinition,
+    workspace_root: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let path = filesystem_prepared_path(request, workspace_root)?;
+    match path {
+        Some(named) if definition.name.starts_with("artifact.") => {
+            session_artifact_path(&session_artifact_root(request)?, &named).map(Some)
+        }
+        path => Ok(path),
+    }
 }
 
 fn filesystem_policy_operation(
@@ -421,7 +490,7 @@ fn filesystem_policy_operation(
         .with_identity(path_policy(&["edit"], "edit"))
         .with_descriptor(serde_json::to_value(batch).map_err(|error| error.to_string())?));
     }
-    let path = filesystem_prepared_path(request, workspace_root.as_deref())?;
+    let path = declared_path(request, definition, workspace_root.as_deref())?;
     let paths = path
         .as_ref()
         .map(|path| path.display().to_string())
@@ -449,6 +518,11 @@ fn filesystem_policy_operation(
             path_policy(&["read"], "read"),
             bcode_plugin_sdk::ToolPolicyOperation::Read { paths },
         ),
+        "artifact.metadata" | "artifact.read" | "artifact.grep" => (
+            false,
+            path_policy(&["read"], "read"),
+            bcode_plugin_sdk::ToolPolicyOperation::ReadSessionArtifact { paths },
+        ),
         "filesystem.list" => (
             false,
             path_policy(&["ls", "read"], "read"),
@@ -468,11 +542,6 @@ fn filesystem_policy_operation(
             false,
             path_policy(&["stat", "read"], "read"),
             bcode_plugin_sdk::ToolPolicyOperation::Read { paths },
-        ),
-        "artifact.metadata" | "artifact.read" | "artifact.grep" => (
-            false,
-            bcode_plugin_sdk::ToolPolicyIdentity::default(),
-            bcode_plugin_sdk::ToolPolicyOperation::ReadOnly,
         ),
         name => return Err(format!("unsupported filesystem policy operation: {name}")),
     };
@@ -749,7 +818,7 @@ fn stat_tool_definition() -> ToolDefinition {
 fn artifact_metadata_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "artifact.metadata".to_string(),
-        description: "Read metadata for a saved tool-output artifact or trace blob".to_string(),
+        description: "Read metadata for a saved tool-output artifact of this session".to_string(),
         input_schema: json!({
             "type": "object",
             "required": ["path"],
