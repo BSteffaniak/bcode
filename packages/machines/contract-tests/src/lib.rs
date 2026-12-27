@@ -12,10 +12,15 @@ use bcode_machine_models::{
     Ability, ActionRequest, LogRequest, Machine, MachineChoice, MachineCommandRequest,
     MachineCreateRequest, MachineExtendRequest, MachineRequest, MachineState, Offered, Offers,
     RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
-    account, actions, allowances, care, contract, credential, offers, sleep, snapshots,
+    account, actions, allowances, attempts, care, contract, credential, offers, room, sizes, sleep,
+    snapshots,
 };
 use bmux_plugin_sdk::author::Error;
 use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
+
+mod placing;
+
+pub use placing::{Lost, check_lost};
 
 /// A provider with the interfaces it serves.
 #[derive(Clone)]
@@ -28,6 +33,9 @@ pub struct Provider {
     actions: Option<actions::v1::Client>,
     allowances: Option<allowances::v1::Client>,
     sleep: Option<sleep::v1::Client>,
+    sizes: Option<sizes::v1::Client>,
+    room: Option<room::v1::Client>,
+    attempts: Option<attempts::v1::Client>,
     manifest: String,
 }
 
@@ -44,6 +52,9 @@ impl Provider {
             actions: None,
             allowances: None,
             sleep: None,
+            sizes: None,
+            room: None,
+            attempts: None,
             manifest: manifest.to_owned(),
         }
     }
@@ -99,6 +110,27 @@ impl Provider {
         self.sleep = Some(sleep::v1::Client::direct(plugin.clone()));
         self
     }
+
+    /// It tells what its sizes have and cost.
+    #[must_use]
+    pub fn with_sizes<P: sizes::v1::MachineSizes>(mut self, plugin: &Arc<P>) -> Self {
+        self.sizes = Some(sizes::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// It tells whether another machine can run.
+    #[must_use]
+    pub fn with_room<P: room::v1::MachineRoom>(mut self, plugin: &Arc<P>) -> Self {
+        self.room = Some(room::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// It creates a machine at most once.
+    #[must_use]
+    pub fn with_attempts<P: attempts::v1::MachineAttempts>(mut self, plugin: &Arc<P>) -> Self {
+        self.attempts = Some(attempts::v1::Client::direct(plugin.clone()));
+        self
+    }
 }
 
 /// What the stand-in for the service has.
@@ -145,10 +177,13 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
         assert!(left.left.is_finite());
     }
     sleep_works(provider).await;
+    placing::sizes_are_told(provider, &told).await;
+    placing::room_is_told(provider, &told).await;
     first_interface(provider, offered, given).await;
     account_works(provider, offered).await;
     care_works(provider, offered, given).await;
     snapshots_work(provider, offered, given).await;
+    placing::attempts_work(provider, offered, given).await;
     if let Some(actions) = &provider.actions {
         let unknown = ActionRequest {
             action: "no-such-action".to_owned(),
@@ -199,6 +234,9 @@ fn interfaces(provider: &Provider, offered: Offered<'_>) {
         (actions::INTERFACE_ID_STR, provider.actions.is_some()),
         (allowances::INTERFACE_ID_STR, provider.allowances.is_some()),
         (sleep::INTERFACE_ID_STR, provider.sleep.is_some()),
+        (sizes::INTERFACE_ID_STR, provider.sizes.is_some()),
+        (room::INTERFACE_ID_STR, provider.room.is_some()),
+        (attempts::INTERFACE_ID_STR, provider.attempts.is_some()),
     ];
     let served = served.into_iter().filter(|(_, serves)| *serves);
     assert_eq!(named, served.map(|(id, _)| id).collect::<BTreeSet<_>>());

@@ -21,10 +21,12 @@ pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/machine_provider.rs"));
 }
 
+mod attempt;
 mod losses;
 mod offered;
 mod status;
 
+pub use attempt::{LATE_SECONDS, Refused, is_attempt};
 pub use losses::{Ending, Losses};
 pub use offered::{Ability, Offered};
 pub use status::*;
@@ -32,6 +34,7 @@ pub use status::*;
 pub use bpdl::machine_account::{AccountCheck, SignInRequest, SignedOut};
 pub use bpdl::machine_actions::{ActionRequest, ActionResult};
 pub use bpdl::machine_allowances::MachineAllowance;
+pub use bpdl::machine_attempts::{AttemptName, AttemptRequest, AttemptResult, Refusal};
 pub use bpdl::machine_care::{
     KeptMachine, KeptMachines, LogRequest, MachineAmount, MachineLog, MachineUsage, RenameRequest,
 };
@@ -45,6 +48,8 @@ pub use bpdl::machine_provider::{
     Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
     MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
 };
+pub use bpdl::machine_room::{OtherUse, Pool, Room, RoomRequest};
+pub use bpdl::machine_sizes::{Price, Rate, Size, SizeList, SizesRequest};
 pub use bpdl::machine_sleep::SleepingMachines;
 pub use bpdl::machine_snapshots::{
     Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotRequest, SnapshotSaveRequest,
@@ -52,7 +57,8 @@ pub use bpdl::machine_snapshots::{
 };
 pub use bpdl::{
     machine_account as account, machine_actions as actions, machine_allowances as allowances,
-    machine_care as care, machine_offers as offers, machine_sleep as sleep,
+    machine_attempts as attempts, machine_care as care, machine_offers as offers,
+    machine_room as room, machine_sizes as sizes, machine_sleep as sleep,
     machine_snapshots as snapshots,
 };
 
@@ -91,16 +97,74 @@ pub use credential_bpdl::machine_credential as credential;
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     /// Plugins that were built with an interface send and expect its identity. A change of it locks
     /// all of them out, so what is new needs an interface of its own.
     #[test]
     fn published_interfaces_stay_as_they_are() {
-        assert_eq!(
-            crate::contract::SERVICE_CONTRACT,
-            [
-                97, 211, 36, 155, 20, 145, 145, 126, 183, 98, 84, 112, 104, 249, 78, 227, 46, 104,
-                50, 2, 86, 255, 48, 58, 208, 151, 186, 66, 124, 177, 40, 200
-            ]
-        );
+        for (interface, identity, published) in [
+            (
+                "machine-provider",
+                crate::contract::SERVICE_CONTRACT,
+                "61d3249b1491917eb762547068f94ee32e68320256ff303ad097ba427cb128c8",
+            ),
+            (
+                "machine-offers",
+                crate::offers::SERVICE_CONTRACT,
+                "0d1af6528c080951a48e9a23c58fc47152120419cfb3931468357aaf69a976a2",
+            ),
+            (
+                "machine-account",
+                crate::account::SERVICE_CONTRACT,
+                "21e8c9fd303c2247d8dfb58e389a81e1be4efbb699fdb94b4d6120b102896306",
+            ),
+            (
+                "machine-care",
+                crate::care::SERVICE_CONTRACT,
+                "b62021f13838d46aaf842b2673887c03588591dadb5a54e23983d760873ec727",
+            ),
+            (
+                "machine-snapshots",
+                crate::snapshots::SERVICE_CONTRACT,
+                "00cf80a2f0c3b7d4891d1dc6d0679f8b8114ed4b425b53c479e9fb12581e58bf",
+            ),
+            (
+                "machine-allowances",
+                crate::allowances::SERVICE_CONTRACT,
+                "fa9bf91a5367a8ed5fb676963abfb04e964049df4ab2bf1b7c4f61321fb59409",
+            ),
+            (
+                "machine-sleep",
+                crate::sleep::SERVICE_CONTRACT,
+                "b67073cdb6faea25746d108d1db0994d744f9e6e37d45789375f9465710c48c1",
+            ),
+            (
+                "machine-actions",
+                crate::actions::SERVICE_CONTRACT,
+                "4dbda4c3bda65a37bccbd6f07eacf6c961524da979fcf6a7e8c31c1caece12f8",
+            ),
+            (
+                "machine-sizes",
+                crate::sizes::SERVICE_CONTRACT,
+                "b47c1ca8b0b63cc0a0d47e86efd48c3eeb30d06552adc3fdd5f69618cbbd786d",
+            ),
+            (
+                "machine-room",
+                crate::room::SERVICE_CONTRACT,
+                "0d03797f117ac793bc40b271721de9eac7adfb4ef42db4882804ab0ff3e64924",
+            ),
+            (
+                "machine-attempts",
+                crate::attempts::SERVICE_CONTRACT,
+                "4dda87c5af19365557437267dae951ff0aae133a83ae436fe952a35a83e7f6ec",
+            ),
+        ] {
+            let identity = identity.iter().fold(String::new(), |mut text, byte| {
+                let _ = write!(text, "{byte:02x}");
+                text
+            });
+            assert_eq!(identity, published, "{interface}/v1 changed");
+        }
     }
 }

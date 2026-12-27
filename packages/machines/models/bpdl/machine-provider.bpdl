@@ -492,3 +492,198 @@ interface machine-actions {
     /// it is taken for a stopped one costs money without an end.
     command act(request: action-request) -> action-result;
 }
+
+/// What sizes have and cost, and how their machines end. It may ask the service.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-sizes {
+    record rate {
+        /// What an hour is charged for: `time`, or one `processor`, or one GB (10^9 bytes) of
+        /// `memory` or `disk`, each as far as it is in use. What is charged by its full size,
+        /// such as a disk, goes into `time`. With any other word only `at_most` of the price is
+        /// known.
+        what: string,
+        amount: f64,
+    }
+
+    /// What a machine costs.
+    record price {
+        /// Such as `USD`.
+        unit: string,
+        /// All that is charged while it is awake, except what `not_included` names. Empty is free.
+        awake: list<rate>,
+        /// While it sleeps or is off. Absent when that is not known.
+        @default asleep: list<rate>?,
+        /// How much an hour takes from the plan, in the unit of `machine-allowances`. Absent when
+        /// the plan does not pay for it.
+        @default plan_per_hour: f64?,
+        /// What is charged besides, in a few words, such as `traffic`.
+        @default not_included: string?,
+        /// The most that an awake hour can cost, with everything. Of what has no bound, such as
+        /// traffic, it has what heavy work needs, and `not_included` names it.
+        @default at_most: f64?,
+        /// Time is charged in steps of so many seconds, such as 3600 for each started hour.
+        @default step_seconds: u64?,
+        /// The least time that is charged.
+        @default least_seconds: u64?,
+        /// Absolute UNIX-seconds time until which these prices hold. Absent when they are fixed.
+        @default holds_until: u64?,
+    }
+
+    /// One size. What is absent is not known.
+    record size {
+        /// As in `machine-offers`.
+        value: string,
+        /// Whole ones, rounded down. Absent for less than one.
+        @default processors: u32?,
+        @default memory_bytes: u64?,
+        @default disk_bytes: u64?,
+        /// Such as `linux` or `macos`.
+        @default system: string?,
+        /// Such as `x86_64` or `aarch64`.
+        @default architecture: string?,
+        @default price: price?,
+        /// Why the service may take the machine away before its end, such as `spot capacity`.
+        @default may_end_early: string?,
+    }
+
+    /// As in `machine-create-request`.
+    @strict
+    record sizes-request {
+        @default project: string?,
+        @default origin: string?,
+    }
+
+    record size-list {
+        /// The usual one first.
+        sizes: list<size>,
+        /// What happens at the end that `create`, `start` and `extend` set with
+        /// `lifetime_seconds`, also while the user's computer is off.
+        /// `stops`: the service stops or removes the machine. `sleeps`: it has no end, but sleeps
+        /// when nothing keeps it awake, and nothing of the provider does so past the time in
+        /// `$HOME/.local/state/bcode/ends` on the machine: absolute UNIX seconds in decimal, by the
+        /// machine's own clock, whatever `XDG_STATE_HOME` says. Absent, or another word: nothing.
+        @default ends: string?,
+        /// Where `create` would make a machine for this request. Clients pass it on as the
+        /// `project` of all that follows, so that everything is about the same place.
+        @default project: string?,
+        /// The only repositories that may be worked on there, as host and path in small letters
+        /// without `.git`, such as `github.com/me/web`. Absent when nothing is told; never empty.
+        @default only_for: list<string>?,
+    }
+
+    command sizes(request: sizes-request) -> size-list;
+}
+
+/// Whether another machine can run.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-room {
+    /// As in `machine-create-request`.
+    @strict
+    record room-request {
+        @default size: string?,
+        @default project: string?,
+        @default origin: string?,
+    }
+
+    /// Something else that takes from the same pool.
+    record other-use {
+        /// Such as `CI`.
+        what: string,
+        used: f64,
+        /// How much more waits for it. Absent when that is not known.
+        @default waiting: f64?,
+    }
+
+    /// Something of which there is only so much. What is absent is not known.
+    record pool {
+        /// The same for all sizes and projects that share it.
+        id: string,
+        /// What it is, for people, such as `macOS jobs of me`.
+        title: string,
+        /// `machines`, `processors`, `memory` (GB), or another word.
+        unit: string,
+        /// How much a machine of this size takes.
+        takes: f64,
+        @default most: f64?,
+        /// What everything takes now, also what Bcode did not make.
+        @default used: f64?,
+        /// Whether `used` has all of it. Otherwise it is at least that.
+        complete: bool,
+        /// How much of `unit` is free now, for a service that only tells that.
+        @default free: f64?,
+        @default others: list<other-use>,
+    }
+
+    record room {
+        /// Every one of them must have room. The narrowest first. Empty when nothing is known.
+        pools: list<pool>,
+        /// The time until a machine of this size could start, as the service expects it.
+        @default wait_seconds: u64?,
+    }
+
+    command room(request: room-request) -> room;
+}
+
+/// Creating a machine at most once, and saying for certain when none was made.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-attempts {
+    record refusal {
+        /// `full`: no place now, later it may work. `limit`: one of the account. `down`: the
+        /// service does not work now. `impossible`: this machine cannot be made there, also when
+        /// the user has to do something first, such as signing in. `none`: there is no machine of
+        /// this attempt. `unsupported`: an attempt could not be recognised here, but `create`
+        /// works. Any other word counts as `impossible`.
+        reason: string,
+        message: string,
+        @default retry_after_seconds: u64?,
+    }
+
+    @strict
+    record attempt-request {
+        /// 1 to 32 small letters and digits, beginning with a letter, never used for another
+        /// machine.
+        attempt: string,
+        /// Absolute UNIX-seconds time after which nothing may create it any more, by the clock of
+        /// the computer that asks, on which the provider runs too.
+        create_before: u64,
+        /// Its `project` is the one that `sizes` told. A provider that would need it to find the
+        /// machine again refuses without it.
+        machine: machine-provider.machine-create-request,
+        /// Snapshot to create it from.
+        @default snapshot: string?,
+    }
+
+    @strict
+    record attempt-name {
+        attempt: string,
+        /// As it was asked for: the provider may never have heard of the attempt.
+        create_before: u64,
+        /// What `create-once` was given, by which it may be found.
+        name: string,
+        /// The one that `create-once` was given, also when it is no longer offered. A provider
+        /// that needs it and does not get it returns an error, never `none`.
+        @default project: string?,
+    }
+
+    /// Exactly one of them.
+    record attempt-result {
+        /// It may have another name than was asked for, when that could not be given to it.
+        @default made: machine-provider.machine?,
+        /// There is no machine. None will come either, unless the service failed for longer than
+        /// the provider allows for. So clients go on looking for a day, and delete what they find.
+        @default refused: refusal?,
+        /// Not certain before this absolute UNIX-seconds time: `create_before`, and as long as the
+        /// provider allows for what the service shows late. Ask again then.
+        @default unclear_until: u64?,
+    }
+
+    /// Create a machine. It is asked for once with each attempt, and later only looked for. An
+    /// error means the same as `unclear_until`.
+    command create-once(request: attempt-request) -> attempt-result;
+
+    /// What became of an attempt. An error only means that the service could not be asked.
+    command find-attempt(request: attempt-name) -> attempt-result;
+}

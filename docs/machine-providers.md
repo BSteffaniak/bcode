@@ -20,6 +20,11 @@ bundled ones do.
 | `machine-care/v1` | Rename, bring back, usage, logs, and how long stopped machines are kept. |
 | `machine-snapshots/v1` | Copies of disks that are kept apart from their machines. |
 | `machine-actions/v1` | Runs the actions that it declared. |
+| `machine-sizes/v1` | What sizes have and cost, and what happens to a machine at its end. |
+| `machine-room/v1` | Whether another machine can run now, and what else takes the places. |
+| `machine-attempts/v1` | Create a machine at most once, and say for certain when none was made. |
+
+The last three are for [choosing where a machine runs](machine-placement.md). Nothing asks them yet.
 
 Beside these, `machine-credential/v1` in `machine-credentials.bpdl` is for the plugin that owns a service
 whose [credentials](machine-credentials.md) machines get. It describes the kind, says how one is made,
@@ -49,8 +54,9 @@ When `declare` fails, it is asked again. Until it answers, no ability is used, b
 would be lost. Listing and reaching machines goes on. So does ending them, as they cost money: deleting
 always asks, and stopping then asks too and says that the losses are not known.
 
-Two things are told by serving their interface alone and have no ability: `machine-allowances/v1` and
-`machine-sleep/v1`.
+Some things are told by serving their interface alone and have no ability: `machine-allowances/v1`,
+`machine-sleep/v1`, `machine-sizes/v1`, `machine-room/v1` and `machine-attempts/v1`.
+Where the service does not tell something, leave it out rather than guess: what is absent is not known.
 
 What only this service has is an **action**: an identifier, a title, its parameters, whether it is done to
 one machine, and what it `loses` if anything. Clients show it, check the parameters, ask where something is
@@ -67,6 +73,23 @@ An interface never changes once it is published, not even by an optional field: 
 identity of the whole interface, and a plugin built with another one refuses it. What comes later gets a new
 interface, or a new version beside the old one. So a plugin that was built earlier goes on working and
 offers less. Names of abilities that a client does not know are ignored.
+
+### Attempts
+
+After a lost answer nobody knows whether there is a machine that costs money. `create-once` gives each request
+a name that the service keeps with the machine, such as a label, and `find-attempt` looks for that. It has at most
+32 small letters and digits, as labels and names of many services take no more.
+
+* Refuse only what is certain. When the service says no, no machine was made. When the connection breaks, the
+  service fails, or the answer is not understood, return an error: Bcode then looks for the machine.
+* Ask the service once, and stop asking at `create_before`.
+* "Not found" is certain only after `create_before` and a margin, because a request may still be on its way, and
+  another process may be about to send it. `AttemptResult::not_found` has that rule with five minutes. A service
+  that shows new machines later needs a longer margin.
+* Look where the machine was made. When you need the `project` for that and it is missing, refuse in `create-once`
+  and return an error in `find-attempt`, never `none`.
+* A machine that exists is `made`, even when it could not get its name.
+* A machine that was deleted is `none`, and never made again.
 
 ### Rules
 
@@ -107,6 +130,9 @@ impl offers::v1::MachineOffers for Shelf {
 Test a plugin with `bcode_machine_contract_tests::check`, as the example does and as all bundled ones do. It
 needs a stand-in for the service, goes through what the plugin declares, and fails when something that is
 offered does not work or something that is not offered does.
+
+With `machine-attempts/v1`, also call `check_lost`, once with a stand-in that makes the machine and loses the
+answer, and once with one that never gets the request.
 
 ## What the bundled providers do
 

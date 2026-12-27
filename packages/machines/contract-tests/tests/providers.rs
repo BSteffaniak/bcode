@@ -1,19 +1,21 @@
 //! The check itself, on a provider that has everything and on one that has nothing optional.
-use bcode_machine_contract_tests::{Given, Provider, check};
+use bcode_machine_contract_tests::{Given, Lost, Provider, check, check_lost};
 use bcode_machine_models::{
-    Ability, AccountCheck, ActionRequest, ActionResult, KeptMachine, KeptMachines, LogRequest,
-    Machine, MachineAbility, MachineAction, MachineAllowance, MachineAmount, MachineChoice,
-    MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
-    MachineExtendRequest, MachineList, MachineLog, MachineParameter, MachineProviderInfo,
-    MachineRequest, MachineState, MachineUsage, Offers, RenameRequest, SignInRequest, SignedOut,
-    SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotRequest,
-    SnapshotSaveRequest, SnapshotState, account, actions, allowances, care, contract, offers,
-    sleep, snapshots,
+    Ability, AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
+    KeptMachine, KeptMachines, LogRequest, Machine, MachineAbility, MachineAction,
+    MachineAllowance, MachineAmount, MachineChoice, MachineCommand, MachineCommandRequest,
+    MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
+    MachineParameter, MachineProviderInfo, MachineRequest, MachineState, MachineUsage, Offers,
+    OtherUse, Pool, Price, Rate, Refused, RenameRequest, Room, RoomRequest, SignInRequest,
+    SignedOut, Size, SizeList, SizesRequest, SleepingMachines, Snapshot, SnapshotCreateRequest,
+    SnapshotList, SnapshotRequest, SnapshotSaveRequest, SnapshotState, account, actions,
+    allowances, attempts, care, contract, is_attempt, offers, room, sizes, sleep, snapshots,
 };
 use bmux_plugin_sdk::author::{Call, Error, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// A service in memory.
@@ -23,6 +25,12 @@ struct Service {
     snapshots: Mutex<BTreeSet<String>>,
     /// What it says that it cannot do, although it can.
     denies: Option<Ability>,
+    /// The machine of each attempt.
+    attempts: Mutex<BTreeMap<String, String>>,
+    /// What goes wrong with every attempt.
+    loses: Option<Lost>,
+    /// It says that there is no machine before that is certain.
+    is_hasty: bool,
     /// It keeps nothing and can do nothing that is optional.
     is_plain: bool,
 }
@@ -312,6 +320,113 @@ impl sleep::v1::MachineSleep for Service {
     }
 }
 
+/// Where its machines are, without which it finds none.
+const PLACE: &str = "shelf";
+
+impl sizes::v1::MachineSizes for Service {
+    async fn sizes(&self, _cx: &Call, _request: SizesRequest) -> Result<SizeList> {
+        let price = Price {
+            unit: "USD".to_owned(),
+            awake: vec![Rate {
+                what: "time".to_owned(),
+                amount: 0.1,
+            }],
+            asleep: Some(Vec::new()),
+            plan_per_hour: Some(1.0),
+            not_included: Some("traffic".to_owned()),
+            at_most: Some(0.2),
+            step_seconds: Some(3600),
+            least_seconds: Some(60),
+            holds_until: None,
+        };
+        Ok(SizeList {
+            sizes: vec![Size {
+                value: "one".to_owned(),
+                processors: Some(1),
+                memory_bytes: Some(1_000_000_000),
+                disk_bytes: None,
+                system: Some("linux".to_owned()),
+                architecture: None,
+                price: Some(price),
+                may_end_early: Some("spot capacity".to_owned()),
+            }],
+            ends: Some("sleeps".to_owned()),
+            project: Some(PLACE.to_owned()),
+            only_for: Some(vec!["example.org/me/web".to_owned()]),
+        })
+    }
+}
+
+impl room::v1::MachineRoom for Service {
+    async fn room(&self, _cx: &Call, _request: RoomRequest) -> Result<Room> {
+        Ok(Room {
+            pools: vec![Pool {
+                id: "shelf".to_owned(),
+                title: "the shelf".to_owned(),
+                unit: "machines".to_owned(),
+                takes: 1.0,
+                most: Some(9.0),
+                used: Some(4.0),
+                complete: true,
+                free: None,
+                others: vec![OtherUse {
+                    what: "books".to_owned(),
+                    used: 1.0,
+                    waiting: Some(2.0),
+                }],
+            }],
+            wait_seconds: None,
+        })
+    }
+}
+
+fn now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.expect("time").as_secs()
+}
+
+impl attempts::v1::MachineAttempts for Service {
+    async fn create_once(&self, cx: &Call, request: AttemptRequest) -> Result<AttemptResult> {
+        if !is_attempt(&request.attempt) {
+            let message = "that is no name of an attempt";
+            return Ok(AttemptResult::refused(Refused::Impossible, message));
+        }
+        if request.machine.project.as_deref() != Some(PLACE) {
+            let message = "it would not be found again";
+            return Ok(AttemptResult::refused(Refused::Impossible, message));
+        }
+        if now() >= request.create_before {
+            return Ok(AttemptResult::refused(Refused::None, "it is too late"));
+        }
+        let lost = || Error::failed("the connection was lost");
+        if self.loses == Some(Lost::Question) {
+            return Err(lost());
+        }
+        let made = contract::v1::MachineProvider::create(self, cx, request.machine).await?;
+        let mut attempts = self.attempts.lock().expect("attempts");
+        attempts.insert(request.attempt, made.id.clone());
+        drop(attempts);
+        if self.loses == Some(Lost::Answer) {
+            return Err(lost());
+        }
+        Ok(AttemptResult::made(made))
+    }
+
+    async fn find_attempt(&self, _cx: &Call, request: AttemptName) -> Result<AttemptResult> {
+        if request.project.as_deref() != Some(PLACE) {
+            return Err(Error::failed("nobody said where to look"));
+        }
+        let id = self.attempts.lock().expect("attempts");
+        let id = id.get(&request.attempt).cloned();
+        let machine = id.and_then(|id| self.change(&id, |_| ()).ok());
+        Ok(match machine {
+            Some(machine) => AttemptResult::made(machine),
+            None if self.is_hasty => AttemptResult::refused(Refused::None, "there is none"),
+            None => AttemptResult::not_found(request.create_before, now()),
+        })
+    }
+}
+
 const GIVEN: Given<'_> = Given {
     running: "on",
     stopped: Some("off"),
@@ -337,6 +452,9 @@ fn with_everything(service: Service) -> Provider {
         "actions",
         "allowances",
         "sleep",
+        "sizes",
+        "room",
+        "attempts",
     ];
     Provider::new(&service, &manifest(&kinds))
         .with_offers(&service)
@@ -346,6 +464,9 @@ fn with_everything(service: Service) -> Provider {
         .with_actions(&service)
         .with_allowances(&service)
         .with_sleep(&service)
+        .with_sizes(&service)
+        .with_room(&service)
+        .with_attempts(&service)
 }
 
 #[tokio::test]
@@ -373,6 +494,32 @@ async fn one_that_cannot_do_what_it_says_is_caught() {
     let service = Arc::new(Service::new(true));
     let provider = Provider::new(&service, &manifest(&["provider", "offers"]));
     check(&provider.with_offers(&Arc::new(OnlyStop)), GIVEN).await;
+}
+
+#[tokio::test]
+async fn one_that_loses_an_answer_or_a_question_passes() {
+    for lost in [Lost::Answer, Lost::Question] {
+        let mut service = Service::new(false);
+        service.loses = Some(lost);
+        check_lost(&with_everything(service), GIVEN, lost).await;
+    }
+}
+
+#[tokio::test]
+#[should_panic(expected = "a machine may still come")]
+async fn one_that_is_certain_too_early_is_caught() {
+    let mut service = Service::new(false);
+    service.is_hasty = true;
+    check(&with_everything(service), GIVEN).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "after a lost Answer")]
+async fn one_that_forgets_what_it_may_have_made_is_caught() {
+    let mut service = Service::new(false);
+    // The machine was made, and the plugin looks for it in the wrong way.
+    service.loses = Some(Lost::Question);
+    check_lost(&with_everything(service), GIVEN, Lost::Answer).await;
 }
 
 /// Declares that a machine can be turned off.
