@@ -54,8 +54,8 @@ pub struct IntakeReceipt {
 /// their candidate and use the winner.
 ///
 /// # Errors
-/// * [`FeedbackClientError::IntakeIncompatible`] when this Bcode cannot write the stored
-///   session.
+/// * [`FeedbackClientError::IntakeIncompatible`] when this Bcode cannot even read the stored
+///   session. One that it can read but not write is returned, and submitting to it fails.
 /// * [`FeedbackClientError::IntakeOwnedElsewhere`] when another daemon owns it.
 /// * [`FeedbackClientError::Intake`] when the session cannot be checked, created, or claimed.
 /// * [`call`]'s errors when the stored session cannot be read or claimed in the store.

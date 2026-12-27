@@ -170,7 +170,8 @@ pub fn worktree_name(items: &[WorkItem]) -> String {
 /// applied.
 ///
 /// # Errors
-/// [`FeedbackClientError::Work`] when the worktree cannot be created.
+/// [`FeedbackClientError::Work`] when the worktree cannot be created or its setup fails. A failed
+/// setup leaves the worktree in place, and calling again creates another.
 pub async fn create_work_worktree(
     client: &BcodeClient,
     items: &[WorkItem],

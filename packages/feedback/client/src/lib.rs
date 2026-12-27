@@ -78,7 +78,7 @@ pub enum FeedbackClientError {
     IntakeIncompatible {
         /// The stored intake session.
         session_id: String,
-        /// The daemon's explanation, naming the missing features.
+        /// The daemon's explanation.
         message: String,
     },
     /// Another Bcode daemon currently owns the intake session, so this daemon cannot use it.
