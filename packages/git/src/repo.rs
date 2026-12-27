@@ -1645,8 +1645,8 @@ impl Repository {
     /// staged changes go into the commit too. Pre-commit and commit-msg hooks are skipped.
     ///
     /// # Errors
-    /// * [`GitError::Unsupported`] when the commit is not on the current branch, or a merge
-    ///   commit lies between it and `HEAD`.
+    /// * [`GitError::Unsupported`] when the commit is not on the current branch, or, for one older
+    ///   than `HEAD`, when it or a later commit is a merge.
     /// * [`GitError`] when the rebase stops or git fails.
     pub fn reword(&self, oid: &str, message: &str) -> Result<(), GitError> {
         let head = self.rev_parse("HEAD")?;

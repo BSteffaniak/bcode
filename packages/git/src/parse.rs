@@ -487,7 +487,7 @@ pub fn parse_worktrees(output: &str) -> Vec<Worktree> {
 /// Parse `git submodule status` output.
 ///
 /// # Panics
-/// * When a line starts with a multi-byte character, which git's status markers never are.
+/// * When a line starts with a multi-byte character.
 #[must_use]
 pub fn parse_submodules(output: &str) -> Vec<Submodule> {
     output
