@@ -1441,7 +1441,8 @@ if not reached then
 end
 "#;
 
-/// Render a buffer to the content that Vim would write for it.
+/// Render a buffer to the content that Vim would write for it, but without adding
+/// a missing final line break.
 ///
 /// An empty buffer and one with a single empty line have the same lines; only the
 /// byte count tells them apart.
