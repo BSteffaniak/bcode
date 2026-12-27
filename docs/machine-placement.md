@@ -1,7 +1,7 @@
 # Choosing where work runs
 
-> **Status: design. Nothing of it is built.** [Machines](../plugins/machines-plugin/README.md) and
-> [Providers of machines](machine-providers.md) describe what exists.
+> **Status: a design that is being built**, in the [order below](#order-of-work), which says what is there.
+> [Machines](../plugins/machines-plugin/README.md) and [Providers of machines](machine-providers.md) describe that.
 
 You say what is to be done, and Bcode finds the machine for it. It goes by rules that you can configure, and an
 agent may use its judgment inside them. You can name a place everywhere, and never have to.
@@ -678,12 +678,15 @@ sleep in the rest. Here Sprites cost 8 × (1.6 × 0.0385 + 4 × 0.021875 + 20 ×
 
 ## Order of work
 
-1. This document.
+1. This document. *Done.*
 2. The three interfaces in boat and github, why ssh has none, and the contract tests. Sprites follow on their branch.
+   *Done.*
 3. `task "PROMPT"`, `open` and `create` without a name, `--on`, and the order without any rules. Targets, need from
    flags and configuration, the size by that need, ends and hard rules, `order`, reservations, records, `place`, and
    their use in `extend`, `start` and when work moves on, with the choice before the pause. When all is full, `ask`
-   and `fail`.
+   and `fail`. *Done, except for: the use in `extend`, `start` and when work moves on; the file `ends` for machines that
+   sleep; finishing the setup of an interrupted start in the background, of which a message tells instead; and keeping
+   the providers' last answers in `told.json`.*
 4. An idle or sleeping machine again, `cheapest`, `shares`, nested groups, and what earlier tasks used, also for the
    size.
 5. The queue, which is the default from then on.
