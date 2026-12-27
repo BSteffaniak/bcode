@@ -2124,9 +2124,9 @@ fn one_command_lets_every_agent_go_on_that_a_limit_stopped_and_no_other() {
 }
 
 /// A session whose first turn ends at a limit that resets in `seconds`, with `turn-2` queued behind
-/// it, and that was told to go on with `turn-3`. That is queued behind `turn-2`, which runs.
+/// it, and that was told to go on with `text`. That is queued behind `turn-2`, which runs.
 #[cfg(feature = "static-bundled-harness-plugin")]
-fn queued_go_on(cli: &Cli, seconds: &str) -> String {
+fn queued_go_on(cli: &Cli, seconds: &str, text: &[&str]) -> String {
     for turn in ["turn-1", "turn-2"] {
         std::fs::write(cli.native.join(format!("holds-{turn}")), "").unwrap();
     }
@@ -2137,22 +2137,26 @@ fn queued_go_on(cli: &Cli, seconds: &str) -> String {
     assert!(sent.output.contains("Queued"), "{}", sent.output);
     std::fs::write(cli.native.join("end-turn-1"), "").unwrap();
     cli.await_activity(&session, |states| states.contains(&"limit_wait"));
-    let words = ["session", "go-on", &session, "--text", "turn-3"];
-    let told = cli.run(&cli.config, &words);
-    assert!(
-        told.ok && told.output.contains("goes on as soon as"),
-        "{}",
-        told.output
-    );
+    let told = cli.run(&cli.config, &go_on_words(&session, text));
+    assert!(told.ok, "{}", told.output);
+    assert!(told.output.contains(GOES_ON_LATER), "{}", told.output);
     cli.await_effect("turn-2");
     session
 }
 
-#[test]
 #[cfg(feature = "static-bundled-harness-plugin")]
-fn a_queued_message_to_go_on_arrives_once_although_its_daemon_ended() {
+const GOES_ON_LATER: &str = "goes on as soon as";
+
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn go_on_words<'a>(session: &'a str, text: &[&'a str]) -> Vec<&'a str> {
+    [&["session", "go-on", session], text].concat()
+}
+
+/// Queue `turn-3` to go on, end the daemon, and tell the session with `text` to go on again.
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn told_again_after_a_restart(text: &[&str]) -> (Cli, String) {
     let cli = Cli::registered("multi_turn");
-    let session = queued_go_on(&cli, "7200");
+    let session = queued_go_on(&cli, "7200", &["--text", "turn-3"]);
     std::fs::remove_file(cli.native.join("usage-limit")).unwrap();
     // Whoever stayed for the message leaves with the daemon.
     cli.stop();
@@ -2162,41 +2166,120 @@ fn a_queued_message_to_go_on_arrives_once_although_its_daemon_ended() {
         assert!(Instant::now() < deadline, "no daemon");
     }
     assert!(!cli.native.join("turn-3.effect").exists());
-    let words = ["session", "go-on", &session, "--text", "turn-4"];
+    std::fs::write(cli.native.join("holds-turn-3"), "").unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     let told = loop {
-        let told = cli.run(&cli.config, &words);
+        let told = cli.run(&cli.config, &go_on_words(&session, text));
         if told.ok {
             break told;
         }
         assert!(Instant::now() < deadline, "{}", told.output);
     };
-    assert!(
-        told.output.contains("goes on as soon as"),
-        "{}",
-        told.output
-    );
+    assert!(told.output.contains(GOES_ON_LATER), "{}", told.output);
+    cli.await_effect("turn-3");
+    (cli, session)
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_queued_message_to_go_on_arrives_once_although_its_daemon_ended() {
+    // Neither the words of Bcode nor the same ones say anything new.
+    std::thread::scope(|scope| {
+        for text in [&[][..], &["--text", "turn-3"]] {
+            scope.spawn(move || {
+                let (cli, session) = told_again_after_a_restart(text);
+                std::fs::write(cli.native.join("end-turn-3"), "").unwrap();
+                cli.await_activity(&session, at_rest);
+                assert!(!cli.native.join("turn-3.duplicate").exists());
+                assert!(!cli.native.join("turn-after-limit.effect").exists());
+                cli.stop();
+            });
+        }
+    });
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn two_texts_to_go_on_with_both_arrive_in_their_order() {
+    let (cli, session) = told_again_after_a_restart(&["--text", "turn-4"]);
+    assert!(!cli.native.join("turn-4.effect").exists());
+    std::fs::write(cli.native.join("end-turn-3"), "").unwrap();
+    cli.await_effect("turn-4");
+    cli.await_activity(&session, at_rest);
+    for turn in ["turn-3", "turn-4"] {
+        assert!(!cli.native.join(format!("{turn}.duplicate")).exists());
+    }
+    cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_text_to_go_on_with_replaces_the_queued_words_of_bcode() {
+    let cli = Cli::registered("multi_turn");
+    let session = queued_go_on(&cli, "7200", &[]);
+    std::fs::remove_file(cli.native.join("usage-limit")).unwrap();
+    // While `turn-2` runs, the session is not stopped. It is again with the next daemon.
+    cli.stop();
+    cli.await_daemon_exit();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let words = go_on_words(&session, &["--text", "turn-3"]);
+        let told = cli.run(&cli.config, &words);
+        if told.ok {
+            assert!(told.output.contains(GOES_ON_LATER), "{}", told.output);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", told.output);
+    }
     cli.await_effect("turn-3");
     cli.await_activity(&session, at_rest);
-    assert!(!cli.native.join("turn-3.duplicate").exists());
-    assert!(!cli.native.join("turn-4.effect").exists());
+    assert!(!cli.native.join("turn-after-limit.effect").exists());
     cli.stop();
 }
 
 #[test]
 #[cfg(feature = "static-bundled-harness-plugin")]
 fn a_limit_that_is_reached_again_before_a_queued_message_to_go_on_leaves_one_message() {
-    let cli = Cli::registered("multi_turn");
-    let session = queued_go_on(&cli, "40");
-    std::fs::write(cli.native.join("end-turn-2"), "").unwrap();
-    cli.await_activity(&session, |states| states.contains(&"limit_wait"));
-    std::fs::remove_file(cli.native.join("usage-limit")).unwrap();
-    // The daemon asks after the reset, so that the other message is not needed.
-    cli.await_effect("turn-after-limit");
-    cli.await_activity(&session, at_rest);
-    assert!(!cli.native.join("turn-3.effect").exists());
-    assert!(!cli.native.join("turn-after-limit.duplicate").exists());
-    cli.stop();
+    let one_message = |refuses: bool| {
+        let cli = Cli::registered("multi_turn");
+        let session = queued_go_on(&cli, "40", &["--text", "turn-3"]);
+        if refuses {
+            std::fs::write(cli.native.join("asks-after-turn-2"), "").unwrap();
+        }
+        std::fs::write(cli.native.join("end-turn-2"), "").unwrap();
+        cli.await_activity(&session, |states| states.contains(&"limit_wait"));
+        std::fs::remove_file(cli.native.join("usage-limit")).unwrap();
+        if refuses {
+            let listed = || {
+                let limits = cli.run(&cli.config, &["session", "limits", "--json"]);
+                limits.value["sessions"].as_array().unwrap().clone()
+            };
+            let deadline = Instant::now() + Duration::from_secs(150);
+            while !listed().is_empty() {
+                assert!(Instant::now() < deadline, "it does not go on");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            // Time to be sent and refused.
+            std::thread::sleep(Duration::from_secs(5));
+            cli.await_activity(&session, |states| {
+                // An agent that refused a message counts as busy.
+                states.contains(&"permission_wait") && states.contains(&"running")
+            });
+            assert!(!cli.native.join("turn-3.effect").exists());
+            std::fs::write(cli.native.join("asks-no-longer"), "").unwrap();
+        }
+        // The daemon goes on after the reset, in the words of the user.
+        cli.await_effect("turn-3");
+        cli.await_activity(&session, at_rest);
+        assert!(!cli.native.join("turn-3.duplicate").exists());
+        assert!(!cli.native.join("turn-after-limit.effect").exists());
+        cli.stop();
+    };
+    std::thread::scope(|scope| {
+        for refuses in [false, true] {
+            scope.spawn(move || one_message(refuses));
+        }
+    });
 }
 
 #[test]

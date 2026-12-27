@@ -2338,6 +2338,50 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         }
     }
 
+    /// Take a message by which somebody lets a session go on while another such message is queued, as
+    /// by an earlier daemon. `None` when none is queued.
+    ///
+    /// Whoever asks again stays attached like the first, who may be gone, so that the queue goes out.
+    /// Only words that are not queued yet are queued too, and they replace those of Bcode.
+    async fn queue_another_go_on(
+        &self,
+        state: &Arc<crate::ServerState>,
+        owner: &HarnessOwner,
+        request_id: &str,
+        submission: &bcode_harness_models::HarnessSubmission,
+    ) -> Result<Option<HarnessServiceResponse>, ManagedHarnessError> {
+        let session = owner.session_id;
+        let queued = queued_go_ons(state, session).await?;
+        if queued.is_empty() {
+            return Ok(None);
+        }
+        if state.usage_limits.was_cancelled(session) {
+            return Err(ManagedHarnessError::WentOn);
+        }
+        let says_nothing_new = says_only_go_on(&submission.text)
+            || queued.iter().any(|input| input.text == submission.text);
+        let receipt = if says_nothing_new {
+            queued_receipt(request_id, submission)
+        } else {
+            let held = self
+                .hold_while_busy(state, owner, request_id, submission)
+                .await?;
+            // The queue may have gone out meanwhile.
+            let Some(held) = held else {
+                return Ok(None);
+            };
+            for input in queued.iter().filter(|input| says_only_go_on(&input.text)) {
+                self.withdraw_queued_input(session, &input.submission_id)
+                    .await?;
+            }
+            held
+        };
+        // The limit may have been reached again meanwhile, which would hold the queue back.
+        let now = crate::current_unix_millis();
+        let _ = (state.usage_limits).turn_begins(session, &submission.submission_id, now);
+        Ok(Some(receipt))
+    }
+
     /// Deliver a message, or hold it while the agent is busy.
     async fn submit_admitted(
         &self,
@@ -2370,16 +2414,12 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             if goes_on && self.runtime.holds_input(session) {
                 return Err(ManagedHarnessError::Conflict);
             }
-            // One is queued already, as by an earlier daemon. Whoever asks again stays attached like
-            // the first, who may be gone, so that it goes out.
-            if asked && !queued_go_ons(state, session).await?.is_empty() {
-                if state.usage_limits.was_cancelled(session) {
-                    return Err(ManagedHarnessError::WentOn);
-                }
-                // The limit may have been reached again meanwhile, which would hold it back.
-                let now = crate::current_unix_millis();
-                let _ = (state.usage_limits).turn_begins(session, &submission.submission_id, now);
-                return Ok(queued_receipt(request_id, &submission));
+            if asked
+                && let Some(queued) = self
+                    .queue_another_go_on(state, owner, request_id, &submission)
+                    .await?
+            {
+                return Ok(queued);
             }
             if let Some(position) = state.usage_limits.position(session)
                 && crate::usage_limits::moved_on(&state.sessions, session, position)
@@ -2401,12 +2441,10 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             .turn_begins(owner.session_id, counts_as, now)
             .map_err(|_| ManagedHarnessError::WentOn)?;
         let result = async {
-            if goes_on {
-                // The limit was reached again while these were queued. One message is enough.
-                for queued in queued_go_ons(state, owner.session_id).await? {
-                    self.withdraw_queued_input(owner.session_id, &queued)
-                        .await?;
-                }
+            // The limit was reached again while somebody's message to go on was queued. That one says
+            // it now, perhaps in words of its own.
+            if goes_on && !queued_go_ons(state, owner.session_id).await?.is_empty() {
+                return Ok(queued_receipt(request_id, &submission));
             }
             let Some(app) = application else {
                 return self.runtime.submit(owner, submission).await;
@@ -3496,16 +3534,25 @@ fn queued_receipt(
 async fn queued_go_ons(
     state: &crate::ServerState,
     session_id: SessionId,
-) -> Result<Vec<String>, ManagedHarnessError> {
+) -> Result<Vec<bcode_session_models::external_harness::QueuedNativeInput>, ManagedHarnessError> {
     let queued = state
         .sessions
         .native_input_queue(session_id, bcode_session::NativeInputQueueChange::List)
         .await
         .map_err(|_| ManagedHarnessError::Storage)?;
     Ok((queued.into_iter())
-        .map(|input| input.submission_id)
-        .filter(|id| id.starts_with(crate::usage_limits::ASKED_ID))
+        .filter(|input| {
+            input
+                .submission_id
+                .starts_with(crate::usage_limits::ASKED_ID)
+        })
         .collect())
+}
+
+/// Whether `text` tells the agent to go on in the words of Bcode, and nothing else.
+fn says_only_go_on(text: &str) -> bool {
+    let (_, words) = bcode_session_models::external_harness::split_agent_block(text);
+    words.trim() == crate::usage_limits::GO_ON
 }
 
 /// Neither wait for a usage limit any longer nor go on, also when the message for that is queued
@@ -3518,14 +3565,14 @@ pub async fn cancel_limit_wait(
     session_id: SessionId,
 ) -> Result<bool, ErrorResponse> {
     let mut ended = state.usage_limits.cancel(session_id);
-    for submission_id in queued_go_ons(state, session_id).await.map_err(failure)? {
+    for input in queued_go_ons(state, session_id).await.map_err(failure)? {
         let backend = state
             .managed_sessions
             .get()
             .ok_or_else(|| failure(ManagedHarnessError::Unavailable))?;
         // One that is being sent now is past this, and its turn has to be stopped.
         if backend
-            .withdraw_queued_input(session_id, &submission_id)
+            .withdraw_queued_input(session_id, &input.submission_id)
             .await
             .map_err(failure)?
         {

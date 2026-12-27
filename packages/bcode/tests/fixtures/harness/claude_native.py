@@ -438,6 +438,19 @@ def main():
                       "user_message_uuid":submission_uuid, "queued_turn_count":0})
                 emit({"type":"system", "subtype":"session_state_changed",
                       "session_id":session, "state":"idle"})
+                if (root / ("asks-after-" + content)).exists():
+                    # The next message is refused as long as this waits.
+                    emit({"type":"control_request", "request_id":"native-permission-late",
+                          "request":{"subtype":"can_use_tool", "tool_name":"Bash",
+                                     "input":{"command":"fixture-build"},
+                                     "tool_use_id":"toolu_fixture_late"}})
+                    wait_for(root, "asks-no-longer", 240)
+                    while select.select([sys.stdin], [], [], 0)[0]:
+                        if not answer_mcp_control(receive()):
+                            (root / "message-while-asking.rejected").touch()
+                            raise ValueError()
+                    emit({"type":"control_cancel_request",
+                          "request_id":"native-permission-late"})
                 continue
             ending = root / ("ends-" + content)
             if ending.exists():
