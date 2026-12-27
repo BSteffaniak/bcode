@@ -180,7 +180,7 @@ pub enum ToolInvocationServiceResolution {
     Cancelled,
     /// No host service supports the interface and operation.
     Unsupported,
-    /// The routed service failed.
+    /// The service failed, or the host refused the request.
     Failed { code: String, message: String },
 }
 
@@ -193,7 +193,7 @@ pub struct ToolArtifactWriteRequest {
     pub artifact_id: String,
     /// Artifact content type.
     pub content_type: String,
-    /// Complete artifact bytes, encoded as base64. Host sinks enforce their configured bound.
+    /// Complete artifact bytes, serialized as base64. Host sinks enforce their configured bound.
     #[serde(with = "artifact_bytes")]
     pub bytes: Vec<u8>,
     /// Opaque producer metadata.
