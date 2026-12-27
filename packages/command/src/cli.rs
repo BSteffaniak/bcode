@@ -64,7 +64,7 @@ pub enum CliHostAction {
     },
 }
 
-/// Explicit, bounded output transported by both packaging paths. Command
+/// Explicit, bounded output transported by `cli-invoke/v1`. Command
 /// failures are values, not SDK thread-local state or plugin process stderr.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
