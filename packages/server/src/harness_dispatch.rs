@@ -2371,14 +2371,25 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 return Ok(None);
             };
             for input in queued.iter().filter(|input| says_only_go_on(&input.text)) {
-                self.withdraw_queued_input(session, &input.submission_id)
-                    .await?;
+                // The new text is queued, so this is no failure of it.
+                if let Err(error) = self
+                    .withdraw_queued_input(session, &input.submission_id)
+                    .await
+                {
+                    tracing::warn!(target: "bcode_server::harness", session_id = %session, category = %error, "a queued message to go on stays beside the text that replaces it");
+                }
             }
             held
         };
         // The limit may have been reached again meanwhile, which would hold the queue back.
         let now = crate::current_unix_millis();
         let _ = (state.usage_limits).turn_begins(session, &submission.submission_id, now);
+        // Whoever cancelled it after the look above may not have seen this one in the queue.
+        if state.usage_limits.was_cancelled(session) {
+            self.withdraw_queued_input(session, &submission.submission_id)
+                .await?;
+            return Err(ManagedHarnessError::WentOn);
+        }
         Ok(Some(receipt))
     }
 
@@ -2434,18 +2445,20 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 return Err(ManagedHarnessError::WentOn);
             }
         }
+        // The limit was reached again while somebody's message to go on was queued. That one says it
+        // now, perhaps in words of its own. It is looked for before the wait ends: a cancellation
+        // after that withdraws it, and nothing may be sent in its place.
+        let is_said = goes_on && !queued_go_ons(state, owner.session_id).await?.is_empty();
         // Whoever sends something goes on before the usage limit is known to be reset.
         let now = crate::current_unix_millis();
         let waited = state
             .usage_limits
             .turn_begins(owner.session_id, counts_as, now)
             .map_err(|_| ManagedHarnessError::WentOn)?;
+        if is_said {
+            return Ok(queued_receipt(request_id, &submission));
+        }
         let result = async {
-            // The limit was reached again while somebody's message to go on was queued. That one says
-            // it now, perhaps in words of its own.
-            if goes_on && !queued_go_ons(state, owner.session_id).await?.is_empty() {
-                return Ok(queued_receipt(request_id, &submission));
-            }
             let Some(app) = application else {
                 return self.runtime.submit(owner, submission).await;
             };
