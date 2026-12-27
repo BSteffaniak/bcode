@@ -332,7 +332,7 @@ impl App {
         ));
         if self.depth == bcode_recap::contracts::Depth::Detailed {
             form = form.child(Self::label(
-                "Detailed inventories the source, writes chapters, audits coverage and repairs gaps. More model work; limitations remain explicit.",
+                "Detailed rewrites the source in order as readable passages, reviews them against it and repairs gaps. More model work.",
                 p.quiet(),
             ));
         }
@@ -739,7 +739,7 @@ impl App {
         body = body.child(self.field(
             5,
             "EXPORT DESTINATION · OPTIONAL",
-            "Defaults to <recap-id>.html; existing files are not overwritten",
+            "Defaults to <recap-id>.html in the store, with a number if taken",
         ));
         Element::new(body)
     }
@@ -793,7 +793,10 @@ pub(super) fn reader_lines(
             Style::new().fg(p.violet),
         );
         push(section.title.clone(), p.title());
-        push("Source times refer to the original video; playback is available in HTML. Reported coverage limitations remain in chapter text, including the final chapter.".into(), p.quiet());
+        push(
+            "Source times refer to the original video; playback is available in HTML.".into(),
+            p.quiet(),
+        );
         push(String::new(), p.text());
         for block in &section.blocks {
             match &block.content {
