@@ -99,6 +99,9 @@ impl Transcript {
     }
 
     /// Count images that are not imported.
+    ///
+    /// The warning says that a note marks their place, so the caller must leave one there, such as
+    /// [`crate::IMAGE_PLACEHOLDER`].
     pub fn images(&mut self, number: usize) {
         self.count_many(
             "omitted_images",

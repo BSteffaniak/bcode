@@ -141,7 +141,8 @@ pub trait LogReader {
     /// Whether [`Self::survey`] must see the whole log before the first entry is read.
     const SURVEYS: bool = false;
 
-    /// Learn how an entry relates to the others. Called for every entry, in order.
+    /// Learn how an entry relates to the others. Called for every entry, in order, but only when
+    /// [`Self::SURVEYS`] is `true`.
     fn survey(&mut self, _entry: &Value) {}
 
     /// Import an entry. Called for every entry, in order.
@@ -176,7 +177,8 @@ pub fn list_sources<S: SessionLog>() -> ListImportSourcesResponse {
 ///
 /// # Errors
 ///
-/// Returns `discover_failed` when a root cannot be read and no other could be.
+/// Returns `discover_failed` when a root cannot be read and no other could be, unless the
+/// request asks for diagnostics; then only the root's row reports it.
 pub fn discover<S: SessionLog>(
     settings: &Settings,
     request: &DiscoverImportableSessionsRequest,
