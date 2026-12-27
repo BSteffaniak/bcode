@@ -316,6 +316,33 @@ mod tests {
     }
 
     #[test]
+    fn a_call_waits_for_the_host_in_every_permission_mode() {
+        let input = json!({"file_path": "/kept/a.txt"});
+        for mode in [
+            "default",
+            "acceptEdits",
+            "auto",
+            "bypassPermissions",
+            "dontAsk",
+            "plan",
+        ] {
+            for tool in ["Write", "Edit", "MultiEdit", "NotebookEdit"] {
+                let mut calls = calls();
+                assert!(
+                    matches!(
+                        calls.admit("a", &report(tool, &input, mode)),
+                        Admission::Waits
+                    ),
+                    "{tool} in {mode}"
+                );
+                calls.decide(&[verdict("a", HarnessNativeVerdictKind::Deny)]);
+                let answers = calls.take_answers();
+                assert_eq!(decision(&answers[0].1), Some("deny"), "{tool} in {mode}");
+            }
+        }
+    }
+
+    #[test]
     fn a_call_whose_page_was_lost_is_offered_at_once() {
         let mut calls = calls();
         for id in ["a", "b"] {
